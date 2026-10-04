@@ -54,7 +54,7 @@ Native multi-GPU execution for 512-expert routed models (`ISTA-DASLab/Qwen3.8-Fl
 
 ## 📊 Benchmark Verification
 
-### Benchmark Matrix (Dual NVIDIA RTX 4090 24GB, PCIe 4.0 x16, Ubuntu 24.04)
+### Benchmark Matrix (Dual NVIDIA GeForce RTX 4090 24GB, AMD Ryzen 9 5950X, 96 GB DDR4-3200 RAM, WD_BLACK SN850X 4TB NVMe, Ubuntu 24.04)
 
 | Configuration | Model / Quant | Context | Concurrency ($C$) | Decode Speed | Cold Prefill | VRAM Residency |
 |---|---|---:|:---:|---:|---:|---:|
