@@ -77,6 +77,8 @@ def _make_engine(batch: int = 4) -> StrataEngine:
     eng.slot_gs = 0
     eng.mtp_piped = False
     eng.slot_cv = threading.Condition()
+    eng._ctl_seq = 0
+    eng._pre_admit = 0
     eng.waiting = 0
     eng.wait_lens = []
     eng.arrivals = collections.deque(maxlen=64)
@@ -712,6 +714,118 @@ class TestBatchAdmitPickSlot(unittest.TestCase):
             got = eng.pick_slot([1, 2, 3], session_id="nvme-sess", allow_nvme_promote=False)
             self.assertEqual(got, 0)
         self.assertEqual(eng.session_leases.promoted, [])
+
+
+class TestBatchAdmitWake(unittest.TestCase):
+    """STRATA_BATCH_ADMIT_WAKE is opt-in: every path here is unchanged with the flag off."""
+
+    def tearDown(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            server._refresh_env_settings()
+
+    def test_env_flag_parsing_and_refresh(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            server._refresh_env_settings()
+        self.assertFalse(server.BATCH_ADMIT_WAKE)
+        with mock.patch.dict(os.environ, {"STRATA_BATCH_ADMIT_WAKE": "1"}, clear=True):
+            server._refresh_env_settings()
+        self.assertTrue(server.BATCH_ADMIT_WAKE)
+        with mock.patch.dict(os.environ, {"STRATA_BATCH_ADMIT_WAKE": "0"}, clear=True):
+            server._refresh_env_settings()
+        self.assertFalse(server.BATCH_ADMIT_WAKE)
+
+    def _fake_cohort(self, eng):
+        def cohort(ticket, born, lines_q, ownership=None):
+            if False:
+                yield
+            eng._set_admit_outcome(ticket, "cohort")
+            return True
+        return cohort
+
+    def test_release_control_wakes_follower_immediately(self):
+        eng = _make_engine(batch=2)
+        eng.waiting = 1                              # force the ticket path, not the c=1 fast path
+        cancel = threading.Event()
+        done = threading.Event()
+        result = {}
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "BATCH_ADMIT_WAKE", True), \
+             mock.patch.object(server, "ADMIT_FIFO", False), \
+             mock.patch.object(eng, "_admit_cohort", self._fake_cohort(eng)):
+            eng.ctl.acquire()
+            def follower():
+                result["ok"] = _run(eng._take_control(cancel, 64, new=True, prompt=[1, 2, 3]))
+                done.set()
+            th = threading.Thread(target=follower, daemon=True)
+            th.start()
+            time.sleep(0.01)
+            self.assertFalse(done.is_set())
+            t0 = time.perf_counter()
+            eng._release_control()
+            self.assertTrue(done.wait(0.5))
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 50.0)
+        self.assertTrue(result["ok"])
+
+    def test_release_control_off_keeps_bounded_ticket_wait(self):
+        eng = _make_engine(batch=2)
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "BATCH_ADMIT_WAKE", False), \
+             mock.patch.object(server, "ADMIT_FIFO", False):
+            seq = eng._ctl_seq
+            eng.ctl.acquire()
+            eng._release_control()
+            self.assertEqual(eng._ctl_seq, seq)
+            self.assertFalse(eng.ctl.locked())
+
+    def test_prepare_suppresses_fast_path_and_releases_on_exception(self):
+        eng = _make_engine(batch=2)
+        eng.arrivals.clear()
+        svc = server.Service.__new__(server.Service)
+        svc.engine = eng
+        cancel = threading.Event()
+        done = threading.Event()
+        result = {}
+        calls = []
+        def cohort(ticket, born, lines_q, ownership=None):
+            if False:
+                yield
+            calls.append(ticket)
+            eng._set_admit_outcome(ticket, "cohort")
+            return True
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "BATCH_ADMIT_WAKE", True), \
+             mock.patch.object(server, "ADMIT_FIFO", False), \
+             mock.patch.object(eng, "_admit_cohort", cohort):
+            with svc.admit_preparing():
+                self.assertEqual(eng._pre_admit, 1)
+                def follower():
+                    result["ok"] = _run(eng._take_control(cancel, 64, new=True, prompt=[1, 2, 3]))
+                    done.set()
+                th = threading.Thread(target=follower, daemon=True)
+                th.start()
+                self.assertTrue(done.wait(0.5))
+                self.assertTrue(calls)             # ticket path taken, not the c=1 fast path
+            self.assertEqual(eng._pre_admit, 0)
+        self.assertTrue(result["ok"])
+
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "BATCH_ADMIT_WAKE", True):
+            with self.assertRaises(RuntimeError):
+                with svc.admit_preparing():
+                    self.assertEqual(eng._pre_admit, 1)
+                    raise RuntimeError("prepare failed")
+            self.assertEqual(eng._pre_admit, 0)
+
+    def test_noop_when_flag_off(self):
+        eng = _make_engine(batch=2)
+        svc = server.Service.__new__(server.Service)
+        svc.engine = eng
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "BATCH_ADMIT_WAKE", False):
+            with svc.admit_preparing():
+                self.assertEqual(eng._pre_admit, 0)
+            self.assertEqual(eng._pre_admit, 0)
 
 
 if __name__ == "__main__":

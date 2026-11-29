@@ -16594,6 +16594,12 @@ int main(int argc, char** argv) {
             return e != nullptr && e[0] != '\0' ? std::clamp((int) std::atoi(e), 2, 64) : 8; }();
         const int64_t batch_admit_max_delta = [] { const char* e = std::getenv("STRATA_BATCH_ADMIT_MAX_DELTA");
             return e != nullptr && e[0] != '\0' ? std::max<int64_t>(256, (int64_t) std::atoll(e)) : 2048; }();
+        // STRATA_BATCH_ADMIT_WAKE: strictly opt-in. Reuse the slot's exact SuffixDrafter prefix on a warm
+        // BADMIT turn instead of re-appending the whole (up to 400k-token) history.
+        const bool batch_admit_wake = [] {
+            const char* e = std::getenv("STRATA_BATCH_ADMIT_WAKE");
+            return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
@@ -18777,9 +18783,22 @@ int main(int argc, char** argv) {
                     }
                     if (plk) {
                         strata::spec::SuffixDrafter& sx = slot_sfx[(size_t) b];
-                        sx.reset();
-                        const std::vector<int32_t> sfx(t.all.begin(), t.all.end());
-                        sx.append(sfx.data(), sfx.size());
+                        if (batch_admit_wake && t.pfx > 0) {
+                            const std::vector<int32_t>& h = sx.history();
+                            const size_t n_all = t.all.size();
+                            const bool reuse = !h.empty() && h.size() <= n_all &&
+                                               std::equal(h.begin(), h.end(), t.all.begin());
+                            const size_t have = reuse ? h.size() : 0;
+                            if (!reuse) sx.reset();
+                            if (have < n_all) {
+                                const std::vector<int32_t> sfx(t.all.begin() + (std::ptrdiff_t) have, t.all.end());
+                                sx.append(sfx.data(), sfx.size());
+                            }
+                        } else {
+                            sx.reset();
+                            const std::vector<int32_t> sfx(t.all.begin(), t.all.end());
+                            sx.append(sfx.data(), sfx.size());
+                        }
                     }
                 }
                 ba_setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_setup_t0).count();

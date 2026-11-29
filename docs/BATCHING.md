@@ -164,6 +164,27 @@ qualify, no `BADMIT` is written and every request takes the serial path. A membe
 retried alone with the full prompt, without disturbing the other slots. A client that disconnects mid-cohort sends
 `BSTOP` for its slot; that slot stays claimed until its `BDONE` arrives.
 
+### Instant wake and warm-prefix reuse (`STRATA_BATCH_ADMIT_WAKE`, opt-in)
+
+A second switch, `STRATA_BATCH_ADMIT_WAKE`, removes two small waits from cohort admission. It is **off by
+default** and only has an effect when `STRATA_BATCH_ADMIT=1`: with it unset or `0`, both the server and the
+engine follow exactly the same code as before.
+
+* On the server, a request that releases the control lines now notifies the followers waiting on them, so a
+  follower no longer spends up to 250 ms in its bounded ticket wait after a leader (or a serial request) is
+  done. Followers wait on a condition with a step no longer than 250 ms, so cancellation, the queue deadline
+  and the periodic yield stay responsive.
+* A request preparing its prompt (encoding the conversation, or fetching a picture) is counted as a peer for
+  the few milliseconds it is in `prepare()`. A lone request cannot take the `c=1` fast path while another is
+  about to arrive, so both are picked up by one cohort. The cohort window is still bounded by
+  `STRATA_BATCH_ADMIT_WINDOW_MS`, so a slow image fetch cannot hold the control lines open.
+* In the engine, a warm `BADMIT` slot keeps its exact `SuffixDrafter` history when it is a prefix of the
+  incoming prompt and appends only the new tail. A cold slot, a checkpoint rewind or a mismatch still resets
+  and appends the whole prompt. Draft proposals are unchanged.
+
+There is no token splitter or overflow splitting: prompts are never cut into 560-token pieces, and a prompt
+that exceeds `STRATA_BATCH_ADMIT_MAX_DELTA` continues on the serial admission path as before.
+
 ### What a slot costs, and what setup recommends
 
 Every slot's session takes VRAM that the expert cache would otherwise hold: 0.56 GiB at a 32K context with 8-bit
