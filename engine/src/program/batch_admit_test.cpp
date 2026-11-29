@@ -145,6 +145,36 @@ int64_t batch_max_super(int64_t total, const std::vector<int64_t>& seg_n, bool m
     return max_super;
 }
 
+// WAKE: append() is a deterministic left-to-right state transition, so keeping an exact
+// history prefix and appending only [have, n_all) must equal reset(); append(all).
+struct MirrorDraft {
+    std::vector<int32_t> hist;
+    uint64_t state = 1469598103934665603ull;
+    void reset() { hist.clear(); state = 1469598103934665603ull; }
+    void append(const std::vector<int32_t>& ids) {
+        for (int32_t id : ids) {
+            state ^= (uint64_t)(uint32_t)id;
+            state *= 1099511628211ull;
+            hist.push_back(id);
+        }
+    }
+    uint64_t propose() const { return state; }
+};
+
+bool reuse_warm_prefix(MirrorDraft& sx, const std::vector<int32_t>& all) {
+    const std::vector<int32_t>& h = sx.hist;
+    const size_t n_all = all.size();
+    const bool reuse = !h.empty() && h.size() <= n_all &&
+                       std::equal(h.begin(), h.end(), all.begin());
+    const size_t have = reuse ? h.size() : 0;
+    if (!reuse) sx.reset();
+    if (have < n_all) {
+        const std::vector<int32_t> sfx(all.begin() + (std::ptrdiff_t) have, all.end());
+        sx.append(sfx);
+    }
+    return reuse;
+}
+
 int main() {
     // Framing: the four binary commands are consumed with their payload; control lines are not.
     check(batch_binary_line("BGBD 4 bin=3"), "BGBD is binary");
@@ -279,6 +309,27 @@ int main() {
     // ok_out is per-ticket: a declined segment marks only its own owner false.
     std::vector<bool> ok_out = {true, false, true};
     check(ok_out[0] && !ok_out[1] && ok_out[2], "per-ticket ok_out");
+
+    // STRATA_BATCH_ADMIT_WAKE: warm exact-prefix reuse matches a full reset+append.
+    const std::vector<int32_t> warm_ids = {11, 22, 33, 44, 55, 66, 77};
+    MirrorDraft full, incr;
+    full.reset(); full.append(warm_ids);
+    incr.reset(); incr.append(std::vector<int32_t>{11, 22, 33});
+    bool reused = reuse_warm_prefix(incr, warm_ids);
+    check(reused && incr.hist == full.hist && incr.propose() == full.propose(),
+          "BADMIT_WAKE exact prefix reuse equals full reset+append");
+
+    // A rewound/mismatched slot must reset cleanly, never keep a stale tail.
+    incr.reset(); incr.append(std::vector<int32_t>{11, 22, 99});
+    reused = reuse_warm_prefix(incr, warm_ids);
+    check(!reused && incr.hist == full.hist && incr.propose() == full.propose(),
+          "BADMIT_WAKE rewind/mismatch resets cleanly");
+
+    // A cold slot (empty history) also resets.
+    MirrorDraft cold;
+    reused = reuse_warm_prefix(cold, warm_ids);
+    check(!reused && cold.hist == full.hist && cold.propose() == full.propose(),
+          "BADMIT_WAKE cold turn resets cleanly");
 
     if (failures != 0) {
         std::fprintf(stderr, "batch_admit_test: %d assertion(s) failed\n", failures);

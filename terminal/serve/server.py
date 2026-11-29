@@ -528,17 +528,19 @@ try:
     BATCH_ADMIT_WINDOW_MS = max(0, int(os.environ.get("STRATA_BATCH_ADMIT_WINDOW_MS") or 12))
     BATCH_ADMIT_MAX = max(2, min(64, int(os.environ.get("STRATA_BATCH_ADMIT_MAX") or 8)))
     BATCH_ADMIT_MAX_DELTA = max(256, int(os.environ.get("STRATA_BATCH_ADMIT_MAX_DELTA") or 2048))
+    BATCH_ADMIT_WAKE = os.environ.get("STRATA_BATCH_ADMIT_WAKE", "0").strip() == "1"
 except ValueError:
     BATCH_ADMIT = False
     BATCH_ADMIT_WINDOW_MS = 12
     BATCH_ADMIT_MAX = 8
     BATCH_ADMIT_MAX_DELTA = 2048
+    BATCH_ADMIT_WAKE = False
 
 
 def _refresh_env_settings() -> None:
     """Re-read module-level STRATA_* globals after _main() injects cfg['env'] into os.environ."""
     global ADMIT_SHORT_FIRST, ADMIT_MAX_WAIT_S, ADMIT_FIFO
-    global BATCH_ADMIT, BATCH_ADMIT_WINDOW_MS, BATCH_ADMIT_MAX, BATCH_ADMIT_MAX_DELTA
+    global BATCH_ADMIT, BATCH_ADMIT_WINDOW_MS, BATCH_ADMIT_MAX, BATCH_ADMIT_MAX_DELTA, BATCH_ADMIT_WAKE
     global STREAM_WRITE_TIMEOUT_S, ENGINE_STALL_S, VISION_READY_S, VISION_ENCODE_S, ENGINE_READY_S, PEER_STALL_S, START_RETRIES
     global COALESCE_PREFILL, COALESCE_TOKENS, COALESCE_WAIT_MS, COALESCE_MIN_REQS, COALESCE_BURST_MS
     try:
@@ -552,11 +554,13 @@ def _refresh_env_settings() -> None:
         BATCH_ADMIT_WINDOW_MS = max(0, int(os.environ.get("STRATA_BATCH_ADMIT_WINDOW_MS") or 12))
         BATCH_ADMIT_MAX = max(2, min(64, int(os.environ.get("STRATA_BATCH_ADMIT_MAX") or 8)))
         BATCH_ADMIT_MAX_DELTA = max(256, int(os.environ.get("STRATA_BATCH_ADMIT_MAX_DELTA") or 2048))
+        BATCH_ADMIT_WAKE = os.environ.get("STRATA_BATCH_ADMIT_WAKE", "0").strip() == "1"
     except ValueError:
         BATCH_ADMIT = False
         BATCH_ADMIT_WINDOW_MS = 12
         BATCH_ADMIT_MAX = 8
         BATCH_ADMIT_MAX_DELTA = 2048
+        BATCH_ADMIT_WAKE = False
     STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
     ENGINE_STALL_S = _timeout_env("STRATA_ENGINE_STALL_S", 90.0)
     VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
@@ -1529,6 +1533,8 @@ class StrataEngine:
         # new lists.
         if "slot_cv" not in self.__dict__:
             self.slot_cv = threading.Condition()
+            self._ctl_seq = 0                           # WAKE: control-line release generation
+            self._pre_admit = 0                         # WAKE: requests inside svc.prepare()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
@@ -2304,10 +2310,27 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
+    def begin_prepare(self) -> None:
+        """WAKE: mark a request as preparing its prompt off the control lines."""
+        with self.slot_cv:
+            self._pre_admit = getattr(self, "_pre_admit", 0) + 1
+            self.slot_cv.notify_all()
+
+    def end_prepare(self) -> None:
+        with self.slot_cv:
+            self._pre_admit = max(0, getattr(self, "_pre_admit", 0) - 1)
+            self.slot_cv.notify_all()
+
     def _release_control(self) -> None:
         if ADMIT_FIFO:
             with self.slot_cv:
                 self._ctl_owner = None
+                self.ctl.release()
+                self.slot_cv.notify_all()
+        elif BATCH_ADMIT and BATCH_ADMIT_WAKE:
+            # WAKE: no follower may sit in the bounded 250 ms ticket wait after ctl is freed.
+            with self.slot_cv:
+                self._ctl_seq = getattr(self, "_ctl_seq", 0) + 1
                 self.ctl.release()
                 self.slot_cv.notify_all()
         else:
@@ -2580,7 +2603,9 @@ class StrataEngine:
                 now = time.monotonic()
                 recent = sum(1 for ts in self.arrivals if now - ts <= window)
                 enough = len(cand) >= min(BATCH_ADMIT_MAX, max(1, self.batch))
-                if enough or now >= deadline or (len(cand) < 2 and self.waiting == 0 and recent < 2):
+                pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
+                if enough or now >= deadline or (len(cand) < 2 and self.waiting == 0
+                                                 and pre_admit == 0 and recent < 2):
                     break
                 self.slot_cv.wait(timeout=min(0.05, max(0.001, deadline - now)))
         if ADMIT_SHORT_FIRST > 0:
@@ -2703,7 +2728,8 @@ class StrataEngine:
             with self.slot_cv:
                 recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
                 waiting = self.waiting
-            if waiting == 0 and recent < 2 and self.ctl.acquire(blocking=False):
+                pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
+            if waiting == 0 and pre_admit == 0 and recent < 2 and self.ctl.acquire(blocking=False):
                 if cancel.is_set():
                     self.ctl.release()
                     return False
@@ -2739,6 +2765,11 @@ class StrataEngine:
                 # The leader acquired ctl nonblocking; followers sleep on their ticket's event and
                 # wake only when the leader has published every outcome.  A fallback member drops
                 # its ticket and joins the normal serial path below.
+                seen_seq = None
+                if ticket is not None and BATCH_ADMIT_WAKE:
+                    # A releaser bumps _ctl_seq under slot_cv, so this cannot miss a wakeup.
+                    with self.slot_cv:
+                        seen_seq = getattr(self, "_ctl_seq", 0)
                 if ticket is not None:
                     outcome = ticket.outcome
                     if outcome == "cohort":
@@ -2766,7 +2797,21 @@ class StrataEngine:
                                 self._release_control()   # exactly once, by the leader
                         continue
                     else:
-                        ticket.ready_ev.wait(timeout=0.25)   # bounded: cancel / engine death still checked
+                        if BATCH_ADMIT_WAKE:
+                            # Bounded step keeps cancel, the queue deadline and the 10 s beat responsive.
+                            with self.slot_cv:
+                                step = 0.25
+                                deadline = getattr(cancel, "_strata_queue_deadline", None)
+                                if deadline is not None:
+                                    step = min(step, max(0.001, deadline - time.monotonic()))
+                                def _woke():
+                                    return (ticket.outcome is not None
+                                            or getattr(self, "_ctl_seq", 0) != seen_seq
+                                            or cancel.is_set()
+                                            or (not self.alive() and not getattr(self, "starting", False)))
+                                self.slot_cv.wait_for(_woke, timeout=step)
+                        else:
+                            ticket.ready_ev.wait(timeout=0.25)   # bounded: cancel / engine death still checked
                         if cancel.is_set():
                             return False
                         if not self.alive() and not getattr(self, "starting", False):
@@ -5398,6 +5443,22 @@ class Service:
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
 
+    @contextlib.contextmanager
+    def admit_preparing(self):
+        """WAKE: keep a peer that is inside svc.prepare() visible to cohort admission.
+
+        With the flag off (the default) this is a no-op and the wire path is unchanged.
+        """
+        eng = getattr(self, "engine", None)
+        active = BATCH_ADMIT and BATCH_ADMIT_WAKE and isinstance(eng, StrataEngine)
+        if active:
+            eng.begin_prepare()
+        try:
+            yield
+        finally:
+            if active:
+                eng.end_prepare()
+
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
         self.family = family
@@ -7712,7 +7773,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 "Explain any gaps in the available evidence. Do not request or emit further tool calls."})
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
         try:
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
+            with svc.admit_preparing():
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
             break
@@ -9355,7 +9417,8 @@ def make_handler(svc: Service):
                     svc.session_leases.release(sid)
                 setattr(cancel, "_strata_session_release", True)
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            with svc.admit_preparing():
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
@@ -9610,21 +9673,22 @@ def make_handler(svc: Service):
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
-            try:
+            with svc.admit_preparing():
                 try:
-                    ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
-                except ValueError:
-                    if shown is tools:
-                        raise
-                    shown = tools                            # too long with the kept tools: the request as sent
-                    ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                          req=req, cancel=cancel)
-            except ResponsesError:
-                raise
-            except ValueError as e:                          # too long for the context, an image without vision
-                raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
-                    from None
+                    try:
+                        ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+                                                              req=req, cancel=cancel)
+                    except ValueError:
+                        if shown is tools:
+                            raise
+                        shown = tools                            # too long with the kept tools: the request as sent
+                        ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+                                                              req=req, cancel=cancel)
+                except ResponsesError:
+                    raise
+                except ValueError as e:                          # too long for the context, an image without vision
+                    raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
+                        from None
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
@@ -9667,7 +9731,8 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
-                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+                with svc.admit_preparing():
+                    ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             except ContextOverflow as e:
                 raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, Strata's sentence after it
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
