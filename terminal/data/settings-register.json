@@ -35597,6 +35597,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_PROMPT_ATTN_Q4_IMMA",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+          "line": 2934,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "kernels/cuda",
+      "note": "Opt-in Q4_0 INT8-MMA (imma16832) prompt attention kernel on sm_80+; unset or non-'1' keeps baseline launch<4> byte-identical.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_PROMPT_ATTN_Q4_TC",
       "backends": [
         "cuda-hip"

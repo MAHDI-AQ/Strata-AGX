@@ -210,7 +210,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                                      scratch, d_old + t0 * NH * HD, std::min(batch, nq - t0), nullptr);
     };
     // int8 KV: v2 here, and the opt-in INT8-MMA kernel (STRATA_PROMPT_ATTN_IMMA) checked and timed below beside it
-    if (fmt == 1) k::qsa_prompt_attn_set_imma(0);
+    if (fmt == 1) k::qsa_prompt_attn_set_imma(0); else if (fmt == 2) k::qsa_prompt_attn_set_q4_imma(0);
     auto new_run = [&]() {
         if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)) {
             std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools\n");
@@ -220,17 +220,17 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     float* d_im = nullptr;
     ck(cudaMalloc(&d_im, nq * NH * HD * 4), "malloc");
     auto imma_run = [&]() {
-        k::qsa_prompt_attn_set_imma(1);
+        if (fmt == 2) k::qsa_prompt_attn_set_q4_imma(1); else k::qsa_prompt_attn_set_imma(1);
         const bool ok = k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_im, nq, nullptr);
-        k::qsa_prompt_attn_set_imma(0);
+        if (fmt == 2) k::qsa_prompt_attn_set_q4_imma(0); else k::qsa_prompt_attn_set_imma(0);
         if (!ok) { std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools (imma)\n"); std::exit(2); }
     };
     old_run();
     new_run();
-    if (fmt == 1) imma_run();
+    if (fmt == 1 || fmt == 2) imma_run();
     ck(cudaDeviceSynchronize(), "run");
-    std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size()), im(fmt == 1 ? o.size() : 0);
-    if (fmt == 1) ck(cudaMemcpy(im.data(), d_im, im.size() * 4, cudaMemcpyDeviceToHost), "down");
+    std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size()), im((fmt == 1 || fmt == 2) ? o.size() : 0);
+    if (fmt == 1 || fmt == 2) ck(cudaMemcpy(im.data(), d_im, im.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
     {   // a hash of the new kernel's output bits (bitwise A/B of two builds / switches)
@@ -240,6 +240,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     }
     // 1. FP64 reference on a sample of queries
     double err_old = 0, err_new = 0, err_im = 0, ref_scale = 0;
+    double blk_fp64[8] = {}, blk_base[8] = {};   // fmt==2: error per 32-dim q4_0 scale block (b0..b7)
     for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
         const int64_t w = steps[i * k::kStepCount + k::kStepWidth];
         const int32_t* sel = ids.data() + i * cap;
@@ -273,7 +274,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 ref_scale = std::max(ref_scale, std::fabs(r));
                 err_old = std::max(err_old, std::fabs(o[at] - r));
                 err_new = std::max(err_new, std::fabs(nw[at] - r));
-                if (fmt == 1) err_im = std::max(err_im, std::fabs(im[at] - r));
+                if (fmt == 1 || fmt == 2) err_im = std::max(err_im, std::fabs(im[at] - r));
+                if (fmt == 2) blk_fp64[d / 32] = std::max(blk_fp64[d / 32], std::fabs(im[at] - r));
             }
         }
     }
@@ -299,9 +301,16 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     ck(cudaEventSynchronize(e1), "time");
     cudaEventElapsedTime(&ms_new, e0, e1);
     bool ok_im = true;
-    if (fmt == 1) {   // the INT8-MMA kernel: the same bounds as v2's, against FP64 and against v2
+    if (fmt == 1 || fmt == 2) {   // the INT8/Q4_0 MMA kernel: the FP32 path's bounds, vs FP64 and vs the FP32 path
         double d_iv = 0;
-        for (size_t i = 0; i < o.size(); ++i) d_iv = std::max(d_iv, (double) std::fabs(im[i] - nw[i]));
+        for (size_t i = 0; i < o.size(); ++i) {
+            const double e = (double) std::fabs(im[i] - nw[i]);
+            d_iv = std::max(d_iv, e);
+            if (fmt == 2) {
+                const int bi = (int) ((i % (size_t) HD) / 32);
+                blk_base[bi] = std::max(blk_base[bi], e);
+            }
+        }
         float ms_im = 0, ms_v2 = 0;
         for (int round = 0; round < 2; ++round) {   // alternating, v2 then imma, twice; the second round counts
             cudaEventRecord(e0);
@@ -315,12 +324,24 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             ck(cudaEventSynchronize(e1), "time");
             cudaEventElapsedTime(&ms_im, e0, e1);
         }
-        ok_im = err_im <= std::max(4.0 * err_old, 1e-6 * ref_scale) && d_iv <= 1e-4 * scale;
-        std::printf("%s int8 IMMA ctx %lld, %lld queries: vs FP64 %.3g (v2 %.3g, FP32 %.3g); IMMA vs v2 %.3g (%.2g of scale); "
-                    "v2 %.3f -> IMMA %.3f ms per chunk (%.2fx)\n", ok_im ? "PASS" : "FAIL", (long long) ctx, (long long) nq,
-                    err_im, err_new, err_old, d_iv, d_iv / scale, ms_v2 / reps, ms_im / reps, ms_v2 / ms_im);
+        const double bound_fp = std::max(4.0 * err_old, 1e-6 * ref_scale), bound_base = 1e-4 * scale;
+        bool blocks_ok = true;
+        if (fmt == 2) {
+            std::printf("q4_0 per-32-dim-block max error (b0..b7, vs FP64 / vs baseline):");
+            for (int b = 0; b < 8; ++b) {
+                std::printf(" b%d %.3g/%.3g", b, blk_fp64[b], blk_base[b]);
+                if (blk_fp64[b] > bound_fp || blk_base[b] > bound_base) blocks_ok = false;
+            }
+            std::printf("\n");
+        }
+        ok_im = err_im <= bound_fp && d_iv <= bound_base && blocks_ok;
+        std::printf("%s %s IMMA ctx %lld, %lld queries: vs FP64 %.3g (%s %.3g, FP32 %.3g); IMMA vs baseline %.3g (%.2g of scale); "
+                    "baseline %.3f -> IMMA %.3f ms per chunk (%.2fx)\n", ok_im ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : "int8",
+                    (long long) ctx, (long long) nq, err_im, fmt == 2 ? "q4_0" : "v2", err_new, err_old, d_iv, d_iv / scale,
+                    ms_v2 / reps, ms_im / reps, ms_v2 / ms_im);
     }
     k::qsa_prompt_attn_set_imma(-1);
+    k::qsa_prompt_attn_set_q4_imma(-1);
     cudaFree(d_im);
     const bool ok1 = err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale) && ok_im;
     const bool ok2 = diff <= 1e-4 * scale;
@@ -370,6 +391,9 @@ int main(int argc, char** argv) {
     fails += run(0, ctx, nq, reps);   // FP16 KV: the RDNA4 kernel takes int8 KV only
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
+    fails += run(2, 2100, std::min<int64_t>(nq, 256), reps);   // identity-to-sparse edge, w % 32 == 20
+    fails += run(2, 65, std::min<int64_t>(nq, 17), 1);         // nq = 17; w % 32 in {17..31, 0, 1}
+    fails += run(2, 33, 1, 1);                                 // n_q = 1; one full chunk + one-cell tail
 #endif
     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
     fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
