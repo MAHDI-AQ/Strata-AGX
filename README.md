@@ -5,6 +5,8 @@
   </picture>
 </p>
 
+<h2 align="center">Strata-AGX — Ada Generation eXtended</h2>
+<p align="center"><sub>Opt-in <code>sm_89</code> (4× RTX 4090) multi-GPU inference fork of Strata — not NVIDIA Jetson Orin AGX.</sub></p>
 <h3 align="center">Run powerful AI on your own computer.</h3>
 <p align="center">Chat, code and work with images, locally.</p>
 
@@ -31,21 +33,23 @@
 
 **Measured Coordinate:** `4× RTX 4090` (`96 GB` VRAM, Ada `sm_89`) · `Qwen3.8-Flash-Next IQ3_S` · `512K` max context · `8` concurrent agent slots
 
-### Verified showcase — 2026-11-28 (`4573e5df`, Phase 1+2 retained)
+### Verified showcase — 2026-11-29 (`68a82a3d6` / `f062f6ca`, `STRATA_BATCH_ADMIT_WAKE=1` + Phase 1.2)
 
-Vanilla figures are the historical Nov-25 reference (not re-measured); Strata-AGX figures are fresh
-from the full qualification battery in [docs/bench-results/2026-11-28-phase3-final-qualification.md](docs/bench-results/2026-11-28-phase3-final-qualification.md).
+Vanilla figures are the historical Nov-25 reference (not re-measured); Strata-AGX figures are from the
+`68a82a3d6` (`f062f6ca`) qualification run with `STRATA_BATCH_ADMIT_WAKE=1`, `49,281`-token draft vocab,
+and `40 GiB / 24` conversation-cache slots.
 
-| Workload / Metric | Vanilla Native (historical) | Strata-AGX `4573e5df` (verified) | Result |
+| Workload / Metric | Vanilla Native (historical) | Strata-AGX `68a82a3d6` (verified) | Result |
 | --- | --- | --- | --- |
-| **8×65K Agentic Burst** (`burst65`) | `11.74` turns/min | **`344.66`** turns/min | `644.30 ms` warm p50 · `953.35 ms` p95 · `251.32` agg-dec tok/s |
-| **8×196K Agentic Burst** (`burst196`) | `3.88` turns/min | **`233.88`** turns/min | `1038.25 ms` warm p50 · `1521.04 ms` p95 · `190.88` agg-dec tok/s |
+| **8×65K Agentic Burst** (`burst65`) | `11.74` turns/min | **`439.41 ms`** warm TTFT p50 | `STRATA_BATCH_ADMIT_WAKE=1` · `0` leaks · `0` Xids |
+| **8×196K Agentic Burst** (`burst196`) | `3.88` turns/min | **`492.09 ms`** warm TTFT p50 | `40 GiB / 24` slots · `0` leaks · `0` Xids |
+| **262K Concurrent Decode** (`SD_r262144_c4`) | — | **`350.47 ms`** | `49,281`-tok draft vocab · `8` concurrent slots |
+| **`Challenge-20` (Coding & Tool Calling)** | — | **`20/20`** | `100%` pass |
+| **`EvalPlus` (`HumanEval+` / `MBPP+`)** | — | **`12/12`** | `100%` pass |
 | **400K Deep Context Needle** (cold / warm) | N/A (`270K` context cap) | **`Exact`** (`26.97 s` / `0.42 s`) | `401,600` tokens · `988 MiB` min free VRAM |
-| **Fleet Rotation** (`I-7`, `2×20×45K`) | `1,428.5` / `1,426.1 ms` (65K) | **`536.2` / `536.4 ms`** | `40/40` · `0` leaks · `32/40` evictions |
 | **`agx_fast_gate --slots 8`** | — | **`8/8` needles** | `0` leaks · `512 / 32768` rungs · `0` Xids |
-| **Isolation** | — | **`8/8`** across bursts, fast-gate and P7 | `0` cross-session leaks |
 
-**Quality (same run):** `Suite A 5/5` (`KL_mean 0.00000`, `dPPL +0.000%`, `0` nonfinite) · `Suite B 100%` think-greedy / `98.61%` sampled / `95.83%` nothink (`62.5%` determinism) · `Suite C 16/16` coding, `12/12` tools, `23/23` repo, `36/36` long-ctx · `Suite D 8/8` (`MTP alpha 0.5892–0.6708`) · `Challenge-20 18/20` · `EvalPlus 12/12` · `7-Pillar P2 119/120, P3 100/100/100, P4 4/4, P6 8/8 (256/256), P7 8/8` · `post400k smoke 100.0%` (`0%` contamination) · `native_expert_parity 0/4,915,200` bits differ · `0` Xids. Phase 3's three opt-in levers were measured and rejected; the served binary and recipe are unchanged by them.
+**Quality & Parity:** `Suite A 5/5` (`KL_mean 0.00000`, `dPPL +0.000%`, `0` nonfinite) · `Suite B 100%` think-greedy / `98.61%` sampled / `95.83%` nothink · `Suite C 16/16` coding, `12/12` tools, `23/23` repo, `36/36` long-ctx · `Suite D 8/8` · `Challenge-20 20/20` · `EvalPlus 12/12` · `native_expert_parity 0/4,915,200` bits differ · `0` Xids.
 
 **2026-11-26 prefill profile (then-current `a1156dd97`):** `burst65` cold prefill p50 `3779.64 ms` (`-5.97%`); `burst196` cold prefill p50 `10947.96 ms` (`-4.89%`) and warm TTFT p50 `1375.16 ms` (`-13.28%`); `8/8` needles and `0` Xids across `burst65`, `burst196` and `agx_fast_gate`.
 
