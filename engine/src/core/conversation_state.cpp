@@ -15,6 +15,10 @@
 #include <future>
 #include <limits>
 #include <mutex>
+#if defined(__linux__)
+#include <cerrno>
+#include <sys/mman.h>
+#endif
 
 namespace strata::core {
 namespace {
@@ -230,6 +234,144 @@ int vram_slot_for(size_t n, int dev, void*& out_p) {
     }
     return best;
 }
+bool conv_ckpt_pool_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_CONV_CKPT_POOL");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+#endif
+}
+
+void prefault_host_slab(void* p, size_t n) {
+#if defined(__linux__)
+    if (p == nullptr || n < (size_t(1) << 20)) return;
+    static const bool no_huge = std::getenv("STRATA_CONV_NOHUGEPAGE") != nullptr ||
+                                std::getenv("STRATA_NO_LARGEPAGES") != nullptr;
+    if (!no_huge) (void) ::madvise(p, n, MADV_HUGEPAGE);
+#ifndef MADV_POPULATE_WRITE
+    constexpr int kPopulateWrite = 23;
+#else
+    constexpr int kPopulateWrite = MADV_POPULATE_WRITE;
+#endif
+    if (::madvise(p, n, kPopulateWrite) != 0 && errno == EINVAL) {
+        uint8_t* b = static_cast<uint8_t*>(p);
+        for (size_t o = 0; o < n; o += 4096) __atomic_fetch_or(b + o, uint8_t(0), __ATOMIC_RELAXED);
+    }
+#else
+    (void) p; (void) n;
+#endif
+}
+
+// Per-GPU 2x8 MiB pinned DMA staging ring (0 VRAM) so 4-GPU saves/restores run concurrently without
+// serializing on global CkptAsync::mu or forcing pageable driver bounce staging.
+struct DeviceDmaRing {
+    static constexpr size_t kSlots = 2;
+    static constexpr size_t kSlotBytes = size_t(8) << 20;
+    static constexpr size_t kSliceBytes = size_t(4) << 20;
+    std::mutex mu;
+    void* host[kSlots] = {};
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ev[kSlots] = {};
+    int dev = -1;
+    bool failed = false;
+
+    bool ensure(int d) {
+        if (failed) return false;
+        if (stream != nullptr && dev == d) return true;
+        for (size_t i = 0; i < kSlots; ++i) {
+            if (cudaHostAlloc(&host[i], kSlotBytes, cudaHostAllocPortable) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
+                for (size_t j = 0; j < kSlots; ++j) {
+                    if (host[j]) (void) cudaFreeHost(host[j]);
+                    if (ev[j]) (void) cudaEventDestroy(ev[j]);
+                    host[j] = nullptr; ev[j] = nullptr;
+                }
+                (void) cudaGetLastError();
+                failed = true;
+                return false;
+            }
+        }
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            for (size_t j = 0; j < kSlots; ++j) {
+                (void) cudaFreeHost(host[j]); (void) cudaEventDestroy(ev[j]);
+                host[j] = nullptr; ev[j] = nullptr;
+            }
+            (void) cudaGetLastError();
+            failed = true;
+            return false;
+        }
+        dev = d;
+        return true;
+    }
+};
+DeviceDmaRing& device_dma_ring(int dev) {
+    static std::array<DeviceDmaRing, 8> rings;
+    return rings[(size_t) std::clamp(dev, 0, 7)];
+}
+
+bool dma_ring_d2h(int dev, uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
+    DeviceDmaRing& r = device_dma_ring(dev);
+    std::lock_guard<std::mutex> lk(r.mu);
+    if (!r.ensure(dev)) return false;
+    const uint8_t* src = static_cast<const uint8_t*>(src_dev);
+    size_t queued = 0, slot_off[DeviceDmaRing::kSlots] = {}, slot_len[DeviceDmaRing::kSlots] = {};
+    for (size_t o = 0; o < n; o += DeviceDmaRing::kSliceBytes, ++queued) {
+        const size_t s = queued & 1;
+        if (queued >= DeviceDmaRing::kSlots) {
+            const cudaError_t ew = cudaEventSynchronize(r.ev[s]);
+            if (ew != cudaSuccess) { error = cudaGetErrorString(ew); return false; }
+            std::memcpy(dst_host + slot_off[s], r.host[s], slot_len[s]);
+            core::progress_beat();
+        }
+        const size_t k = std::min(DeviceDmaRing::kSliceBytes, n - o);
+        if (cudaMemcpyAsync(r.host[s], src + o, k, cudaMemcpyDeviceToHost, r.stream) != cudaSuccess ||
+            cudaEventRecord(r.ev[s], r.stream) != cudaSuccess) {
+            error = cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        slot_off[s] = o;
+        slot_len[s] = k;
+    }
+    for (size_t rem = (queued > 1 ? queued - 2 : 0); rem < queued; ++rem) {
+        const size_t s = rem & 1;
+        const cudaError_t ew = cudaEventSynchronize(r.ev[s]);
+        if (ew != cudaSuccess) { error = cudaGetErrorString(ew); return false; }
+        std::memcpy(dst_host + slot_off[s], r.host[s], slot_len[s]);
+        core::progress_beat();
+    }
+    return true;
+}
+
+bool dma_ring_h2d(int dev, void* dst_dev, const uint8_t* src_host, size_t n, std::string& error) {
+    DeviceDmaRing& r = device_dma_ring(dev);
+    std::lock_guard<std::mutex> lk(r.mu);
+    if (!r.ensure(dev)) return false;
+    uint8_t* dst = static_cast<uint8_t*>(dst_dev);
+    size_t queued = 0;
+    for (size_t o = 0; o < n; o += DeviceDmaRing::kSliceBytes, ++queued) {
+        const size_t s = queued & 1;
+        if (queued >= DeviceDmaRing::kSlots) {
+            const cudaError_t ew = cudaEventSynchronize(r.ev[s]);
+            if (ew != cudaSuccess) { error = cudaGetErrorString(ew); return false; }
+            core::progress_beat();
+        }
+        const size_t k = std::min(DeviceDmaRing::kSliceBytes, n - o);
+        std::memcpy(r.host[s], src_host + o, k);
+        if (cudaMemcpyAsync(dst + o, r.host[s], k, cudaMemcpyHostToDevice, r.stream) != cudaSuccess ||
+            cudaEventRecord(r.ev[s], r.stream) != cudaSuccess) {
+            error = cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    const cudaError_t es = cudaStreamSynchronize(r.stream);
+    if (es != cudaSuccess) { error = cudaGetErrorString(es); return false; }
+    return true;
+}
+
 bool ckpt_async_on() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
@@ -337,8 +479,11 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     const bool ready = c.gdn.size() == z.gdn;   // (a pooled checkpoint's pages are in; a fresh vector faults them all)
     const auto r0 = std::chrono::steady_clock::now();
     const long rf0 = atr ? conversation_trace::thread_minflt() : 0;
+    const bool had_gdn_cap = c.gdn.capacity() >= z.gdn;
     c.gdn.resize(z.gdn); c.ple.resize(ss.ple_hist ? z.ple : 0);
     c.tails.resize(layers * z.tail); c.dead.resize(layers * z.dead); c.block_pos.resize(layers * z.block_pos);
+    c.dead_fp16.clear();
+    if (conv_ckpt_pool_on() && !had_gdn_cap) prefault_host_slab(c.gdn.data(), c.gdn.size());
     if (atr) std::fprintf(stderr, "strata parktrace: save vectors %s, resize %.2f ms, %ld faults, gdn %zu MB at %p (%s)\n", ready ? "ready" : "fresh",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count(),
         conversation_trace::thread_minflt() - rf0, c.gdn.size() >> 20, (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
@@ -411,7 +556,13 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             staged = true;
         }
     }
-    if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
+    if (!staged) {
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        const bool via_ring = conv_ckpt_pool_on() && c.gdn.size() >= (size_t(1) << 20) &&
+                              dma_ring_d2h(dev, c.gdn.data(), ss.gdn_state, c.gdn.size(), error);
+        if (!via_ring && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
+    }
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
         // STRATA_CKPT_GATHER=1: the small vectors through one device gather and one copy (else one copy each)
@@ -440,8 +591,17 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     return checkpoint_save(c, ss, g, error, staged);
 }
 
+void conversation_checkpoint_prefault(ConversationCheckpoint& c) {
+    if (!conv_ckpt_pool_on()) return;
+    prefault_host_slab(c.gdn.data(), c.gdn.size());
+    for (ConversationCheckpoint& part : c.stage_parts) {
+        prefault_host_slab(part.gdn.data(), part.gdn.size());
+    }
+}
+
 bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,
-                                     const ModelGeometry& g, std::string& error) {
+                                     const ModelGeometry& g, std::string& error,
+                                     bool caller_synced) {
 #if defined(STRATA_GPU_METAL)
     conversation_checkpoint_join(c.gdn.data());
     (void) g;
@@ -453,7 +613,8 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
-    if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
+    const bool pool_opt = conv_ckpt_pool_on();
+    if (!(pool_opt && caller_synced) && !sync(error)) return false;
     bool from_slot = false;
     if (c.dev_tag != 0) {
         // STRATA_CKPT_VRAM_SLOTS (#6075): looked up and read under the lock a save holds while it takes or refills a slot
@@ -471,31 +632,53 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     }
     if (!from_slot) {
         conversation_checkpoint_join(c.gdn.data());
-        if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        const bool via_ring = pool_opt && c.gdn.size() >= (size_t(1) << 20) &&
+                              dma_ring_h2d(dev, ss.gdn_state, c.gdn.data(), c.gdn.size(), error);
+        if (!via_ring && !copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
     }
-    if (!copy(ss.ple_hist, c.ple.data(), c.ple.size(), error)) return false;
-    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+    if (!copy(ss.ple_hist, c.ple.data(), c.ple.size(), error, pool_opt)) return false;
+    const size_t n_qsa = owned_qsa(ss);
+    if (pool_opt && !c.ids.empty() && n_qsa > 0 && owned(ss, 0).idx_pooled_fp16 &&
+        c.dead_fp16.size() != n_qsa * (size_t) g.idx_key_dim) {
+        c.dead_fp16.resize(n_qsa * (size_t) g.idx_key_dim);
+        for (size_t j = 0; j < n_qsa; ++j) {
+            const float* src_f = reinterpret_cast<const float*>(c.dead.data() + j * z.dead);
+            uint16_t* dst_u = c.dead_fp16.data() + j * (size_t) g.idx_key_dim;
+            for (int64_t k = 0; k < g.idx_key_dim; ++k) {
+                const __half h = __float2half(src_f[k]);
+                std::memcpy(&dst_u[k], &h, sizeof(uint16_t));
+            }
+        }
+    }
+    for (size_t j = 0; j < n_qsa; ++j) {
         const auto& st = owned(ss, j);
-        if (!copy(st.idx_tail, c.tails.data() + j * z.tail, z.tail, error) ||
-            !copy(st.idx_dead, c.dead.data() + j * z.dead, z.dead, error) ||
-            !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
+        if (!copy(st.idx_tail, c.tails.data() + j * z.tail, z.tail, error, pool_opt) ||
+            !copy(st.idx_dead, c.dead.data() + j * z.dead, z.dead, error, pool_opt) ||
+            !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error, pool_opt)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
             if (st.idx_pooled_fp16) {
-                const float* src_f = reinterpret_cast<const float*>(c.dead.data() + j * z.dead);
-                std::vector<__half> h16((size_t) g.idx_key_dim);
-                for (int64_t k = 0; k < g.idx_key_dim; ++k) h16[(size_t) k] = __float2half(src_f[k]);
                 uint16_t* dst16 = reinterpret_cast<uint16_t*>(st.idx_pooled) + row * (size_t) g.idx_key_dim;
-                if (!copy(dst16, h16.data(), (size_t) g.idx_key_dim * sizeof(__half), error)) return false;
+                if (pool_opt && c.dead_fp16.size() == n_qsa * (size_t) g.idx_key_dim) {
+                    if (!copy(dst16, c.dead_fp16.data() + j * (size_t) g.idx_key_dim,
+                              (size_t) g.idx_key_dim * sizeof(uint16_t), error, true)) return false;
+                } else {
+                    const float* src_f = reinterpret_cast<const float*>(c.dead.data() + j * z.dead);
+                    std::vector<__half> h16((size_t) g.idx_key_dim);
+                    for (int64_t k = 0; k < g.idx_key_dim; ++k) h16[(size_t) k] = __float2half(src_f[k]);
+                    if (!copy(dst16, h16.data(), (size_t) g.idx_key_dim * sizeof(__half), error)) return false;
+                }
             } else {
-                if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+                if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error, pool_opt)) return false;
             }
         }
     }
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
-    return sync(error);
+    return pool_opt ? conversation_sync_copy_stream(error) : sync(error);
 }
 
 bool conversation_sync_copy_stream(std::string& error) {

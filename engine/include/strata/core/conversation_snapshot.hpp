@@ -80,6 +80,7 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& checkpoint, 
                                       const ModelGeometry& g, std::string& error);
 bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const SessionState& session,
                                   const ModelGeometry& g, std::string& error);
+void conversation_checkpoint_prefault(ConversationCheckpoint& checkpoint);
 /// STRATA_CKPT_ASYNC=1 (CUDA, opt-in): conversation_checkpoint_save copies the GDN state into a device staging buffer
 /// and moves it into the checkpoint's host vector on a background thread (the PCIe copy overlaps what follows: the
 /// rest of the prompt, the reply).  This waits for that copy; every reader of a checkpoint's bytes calls it first
@@ -116,7 +117,8 @@ size_t conversation_park_vram_release_all();
 /// the background copy could still be filling; a layer that falls back to the host joins for itself).
 void conversation_park_join_for(const SavedConversation& image);
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
-                                     const ModelGeometry& g, std::string& error);
+                                     const ModelGeometry& g, std::string& error,
+                                     bool caller_synced = false);
 // conversation_checkpoint_save(from) + conversation_checkpoint_restore(to) of `ids` without a host image, for two
 // sessions carved alike on the same device; the caller synchronizes the device before (as for the restore).
 // `queued`: the copies are only queued (the private copy stream), and the caller synchronizes the device after too.
