@@ -239,6 +239,146 @@ void check_combine_add(int64_t T, bool aligned, std::mt19937& g) {
     cudaFree(d_sg);
     cudaFree(d_slot);
 }
+
+void check_gdn_ragged(const std::vector<int32_t>& seg_T, std::mt19937& g) {
+    constexpr auto& G = strata::core::kCompiledGeometry;
+    constexpr int C = (int) G.ssm_conv_channels;
+    constexpr int S = (int) G.ssm_state_size;
+    constexpr int HV = (int) G.ssm_v_heads;
+    constexpr int ZV = (int) G.ssm_value_dim;
+    constexpr float eps = 1e-6f;
+    const int n_segs = (int) seg_T.size();
+    int64_t Sn = 0;
+    for (int32_t t : seg_T) Sn += t;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> gd(-1.5f, -0.05f);
+    std::uniform_real_distribution<float> bd(0.01f, 0.99f);
+
+    std::vector<float> qkv((size_t) Sn * C), conv_w((size_t) C * 4), gate((size_t) Sn * HV), beta((size_t) Sn * HV),
+        z((size_t) Sn * ZV), gamma((size_t) S);
+    for (auto& x : qkv) x = nd(g) * 0.5f;
+    for (auto& x : conv_w) x = nd(g) * 0.25f;
+    for (auto& x : gate) x = gd(g);
+    for (auto& x : beta) x = bd(g);
+    for (auto& x : z) x = nd(g) * 0.5f;
+    for (auto& x : gamma) x = nd(g) * 0.5f + 1.0f;
+
+    const size_t state_floats = (size_t) S * HV * S;
+    const size_t conv_floats = (size_t) C * 3;
+    std::vector<std::vector<float>> state0(n_segs, std::vector<float>(state_floats)),
+        conv0(n_segs, std::vector<float>(conv_floats));
+    for (int s = 0; s < n_segs; ++s) {
+        for (auto& x : state0[s]) x = nd(g) * 0.1f;
+        for (auto& x : conv0[s]) x = nd(g) * 0.2f;
+    }
+
+    float *d_qkv = dalloc<float>(qkv.size()), *d_w = dalloc<float>(conv_w.size()),
+          *d_gate = dalloc<float>(gate.size()), *d_beta = dalloc<float>(beta.size()),
+          *d_z = dalloc<float>(z.size()), *d_gamma = dalloc<float>(gamma.size()),
+          *d_h_ref = dalloc<float>(qkv.size()), *d_h_rag = dalloc<float>(qkv.size()),
+          *d_y_ref = dalloc<float>(z.size()), *d_y_rag = dalloc<float>(z.size());
+    uint16_t *d_y16_ref = dalloc<uint16_t>(z.size()), *d_y16_rag = dalloc<uint16_t>(z.size());
+    up(d_qkv, qkv);
+    up(d_w, conv_w);
+    up(d_gate, gate);
+    up(d_beta, beta);
+    up(d_z, z);
+    up(d_gamma, gamma);
+    cudaMemset(d_h_ref, 0, qkv.size() * 4);
+    cudaMemset(d_h_rag, 0, qkv.size() * 4);
+    cudaMemset(d_y_ref, 0, z.size() * 4);
+    cudaMemset(d_y_rag, 0, z.size() * 4);
+    cudaMemset(d_y16_ref, 0, z.size() * 2);
+    cudaMemset(d_y16_rag, 0, z.size() * 2);
+
+    std::vector<float*> d_ref_state(n_segs), d_ref_conv(n_segs), d_rag_state(n_segs), d_rag_conv(n_segs);
+    strata::prefill::GdnRaggedDesc desc{};
+    desc.n_segs = n_segs;
+    int32_t t0 = 0;
+    for (int s = 0; s < n_segs; ++s) {
+        d_ref_state[s] = dalloc<float>(state_floats);
+        d_ref_conv[s] = dalloc<float>(conv_floats);
+        d_rag_state[s] = dalloc<float>(state_floats);
+        d_rag_conv[s] = dalloc<float>(conv_floats);
+        up(d_ref_state[s], state0[s]);
+        up(d_ref_conv[s], conv0[s]);
+        up(d_rag_state[s], state0[s]);
+        up(d_rag_conv[s], conv0[s]);
+        desc.state[s] = d_rag_state[s];
+        desc.conv[s] = d_rag_conv[s];
+        desc.t0[s] = t0;
+        desc.T[s] = seg_T[s];
+        t0 += seg_T[s];
+    }
+
+    for (int s = 0; s < n_segs; ++s) {
+        const int64_t st0 = desc.t0[s], sT = desc.T[s];
+        strata::prefill::gdn_conv(d_ref_conv[s], d_qkv + st0 * C, d_w, d_h_ref + st0 * C, sT, eps, nullptr);
+        strata::prefill::gdn_recurrence(d_ref_state[s], d_h_ref + st0 * C, d_gate + st0 * HV, d_beta + st0 * HV,
+                                        d_z + st0 * ZV, d_gamma, eps, d_y_ref + st0 * ZV, d_y16_ref + st0 * ZV, sT,
+                                        nullptr);
+    }
+    strata::prefill::gdn_conv_ragged(desc, d_qkv, d_w, d_h_rag, Sn, eps, nullptr);
+    strata::prefill::gdn_rec_ragged(desc, d_h_rag, d_gate, d_beta, d_z, d_gamma, eps, d_y_rag, d_y16_rag, Sn, nullptr);
+    ck(cudaDeviceSynchronize(), "sync gdn_ragged");
+
+    std::vector<float> h_ref(qkv.size()), h_rag(qkv.size()), y_ref(z.size()), y_rag(z.size());
+    std::vector<uint16_t> y16_ref(z.size()), y16_rag(z.size());
+    ck(cudaMemcpy(h_ref.data(), d_h_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost), "dl h_ref");
+    ck(cudaMemcpy(h_rag.data(), d_h_rag, h_rag.size() * 4, cudaMemcpyDeviceToHost), "dl h_rag");
+    ck(cudaMemcpy(y_ref.data(), d_y_ref, y_ref.size() * 4, cudaMemcpyDeviceToHost), "dl y_ref");
+    ck(cudaMemcpy(y_rag.data(), d_y_rag, y_rag.size() * 4, cudaMemcpyDeviceToHost), "dl y_rag");
+    ck(cudaMemcpy(y16_ref.data(), d_y16_ref, y16_ref.size() * 2, cudaMemcpyDeviceToHost), "dl y16_ref");
+    ck(cudaMemcpy(y16_rag.data(), d_y16_rag, y16_rag.size() * 2, cudaMemcpyDeviceToHost), "dl y16_rag");
+
+    size_t h_diff = 0, y_diff = 0, y16_diff = 0, st_diff = 0, cv_diff = 0;
+    double max_abs = 0.0;
+    for (size_t i = 0; i < h_ref.size(); ++i) {
+        h_diff += std::memcmp(&h_ref[i], &h_rag[i], 4) != 0;
+        max_abs = std::fmax(max_abs, std::fabs((double) h_ref[i] - h_rag[i]));
+    }
+    for (size_t i = 0; i < y_ref.size(); ++i) {
+        y_diff += std::memcmp(&y_ref[i], &y_rag[i], 4) != 0;
+        y16_diff += y16_ref[i] != y16_rag[i];
+        max_abs = std::fmax(max_abs, std::fabs((double) y_ref[i] - y_rag[i]));
+    }
+    std::vector<float> s_ref(state_floats), s_rag(state_floats), c_ref(conv_floats), c_rag(conv_floats);
+    for (int s = 0; s < n_segs; ++s) {
+        ck(cudaMemcpy(s_ref.data(), d_ref_state[s], state_floats * 4, cudaMemcpyDeviceToHost), "dl s_ref");
+        ck(cudaMemcpy(s_rag.data(), d_rag_state[s], state_floats * 4, cudaMemcpyDeviceToHost), "dl s_rag");
+        ck(cudaMemcpy(c_ref.data(), d_ref_conv[s], conv_floats * 4, cudaMemcpyDeviceToHost), "dl c_ref");
+        ck(cudaMemcpy(c_rag.data(), d_rag_conv[s], conv_floats * 4, cudaMemcpyDeviceToHost), "dl c_rag");
+        for (size_t i = 0; i < state_floats; ++i) {
+            st_diff += std::memcmp(&s_ref[i], &s_rag[i], 4) != 0;
+            max_abs = std::fmax(max_abs, std::fabs((double) s_ref[i] - s_rag[i]));
+        }
+        for (size_t i = 0; i < conv_floats; ++i) {
+            cv_diff += std::memcmp(&c_ref[i], &c_rag[i], 4) != 0;
+            max_abs = std::fmax(max_abs, std::fabs((double) c_ref[i] - c_rag[i]));
+        }
+        cudaFree(d_ref_state[s]);
+        cudaFree(d_ref_conv[s]);
+        cudaFree(d_rag_state[s]);
+        cudaFree(d_rag_conv[s]);
+    }
+    cudaFree(d_qkv);
+    cudaFree(d_w);
+    cudaFree(d_gate);
+    cudaFree(d_beta);
+    cudaFree(d_z);
+    cudaFree(d_gamma);
+    cudaFree(d_h_ref);
+    cudaFree(d_h_rag);
+    cudaFree(d_y_ref);
+    cudaFree(d_y_rag);
+    cudaFree(d_y16_ref);
+    cudaFree(d_y16_rag);
+
+    const bool ok = h_diff == 0 && y_diff == 0 && y16_diff == 0 && st_diff == 0 && cv_diff == 0 && max_abs == 0.0;
+    std::printf("gdn_ragged n_segs=%d Sn=%lld: h_diff=%zu y_diff=%zu y16_diff=%zu st_diff=%zu cv_diff=%zu max_abs=%.2e %s\n",
+                n_segs, (long long) Sn, h_diff, y_diff, y16_diff, st_diff, cv_diff, max_abs, ok ? "ok" : "FAIL");
+    fails += ok ? 0 : 1;
+}
 }  // namespace
 
 int main() {
@@ -260,6 +400,11 @@ int main() {
         check_combine_add(t, true, g);
         check_combine_add(t, false, g);
     }
+    check_gdn_ragged({1, 128}, g);
+    check_gdn_ragged({17, 30}, g);
+    check_gdn_ragged({1, 7, 64, 128}, g);
+    check_gdn_ragged({30, 17, 7, 1}, g);
+    check_gdn_ragged({1, 7, 17, 30, 64, 128, 7, 30}, g);
     std::printf(fails == 0 ? "PASS\n" : "FAIL (%d)\n", fails);
     return fails == 0 ? 0 : 1;
 }
