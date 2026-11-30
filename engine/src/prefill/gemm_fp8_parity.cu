@@ -234,6 +234,11 @@ int main() {
     // A control run with a deliberately wrong amax proves the gate is read: on changes x8, off ignores the slot.
     int pf1a_ok = 0, pf1a_failed = 0;
     {
+        const char* orig_pf1a_pt_c = std::getenv("STRATA_PF_FP8_PER_TOKEN");
+        const std::string orig_pf1a_pt = orig_pf1a_pt_c ? std::string(orig_pf1a_pt_c) : std::string("__UNSET__");
+        const char* orig_pf1a_fa_c = std::getenv("STRATA_PF_FP8_FUSED_AMAX");
+        const std::string orig_pf1a_fa = orig_pf1a_fa_c ? std::string(orig_pf1a_fa_c) : std::string("__UNSET__");
+        setenv("STRATA_PF_FP8_PER_TOKEN", "0", 1);
         const int64_t N = 2560, K = 2560, ldy = N, ldx_max = K + 64;
         const int64_t Ts_pf[] = {128, 512, 2048};
         const int64_t Tmax_pf = 2048;
@@ -336,6 +341,10 @@ int main() {
             }
         }
         cudaFree(W8); cudaFree(d_inv_w); cudaFree(Xp); cudaFree(Yp); cudaFree(d_ref); cudaFree(d_ref2);
+        if (orig_pf1a_pt == "__UNSET__") unsetenv("STRATA_PF_FP8_PER_TOKEN");
+        else setenv("STRATA_PF_FP8_PER_TOKEN", orig_pf1a_pt.c_str(), 1);
+        if (orig_pf1a_fa == "__UNSET__") unsetenv("STRATA_PF_FP8_FUSED_AMAX");
+        else setenv("STRATA_PF_FP8_FUSED_AMAX", orig_pf1a_fa.c_str(), 1);
     }
 
     // Free w8_ test buffers before Wave A1 per-token stress
@@ -1028,6 +1037,298 @@ int main() {
         put_saved_var("STRATA_PF_W8_CACHE_MIB", orig_w8_mib);
         put_saved_var("STRATA_PF_W8_PER_ROW", orig_per_row);
         put_saved_var("STRATA_PF_FP8_PER_TOKEN", orig_per_tok);
+        put_saved_var("STRATA_PF_W16_CACHE_MIB", orig_w16);
+    }
+
+
+    // ---- Track 1 (Xid 31): STRATA_PF_FP8_PAD_ALIGN16=1 unaligned T >= 128 + exact-Y memcheck + toggle ----
+    int pad_align16_ok = 0;
+    {
+        auto get_saved_var = [](const char* k) -> std::string {
+            const char* v = std::getenv(k);
+            return v ? std::string(v) : std::string("__UNSET__");
+        };
+        auto put_saved_var = [](const char* k, const std::string& v) {
+            if (v == "__UNSET__") unsetenv(k);
+            else setenv(k, v.c_str(), 1);
+        };
+        const std::string orig_w8 = get_saved_var("STRATA_PF_W8_CACHE");
+        const std::string orig_w8_mib = get_saved_var("STRATA_PF_W8_CACHE_MIB");
+        const std::string orig_per_row = get_saved_var("STRATA_PF_W8_PER_ROW");
+        const std::string orig_per_tok = get_saved_var("STRATA_PF_FP8_PER_TOKEN");
+        const std::string orig_pad_small = get_saved_var("STRATA_PF_FP8_PAD_SMALL_T");
+        const std::string orig_pair = get_saved_var("STRATA_PF_FP8_PAIR_TICKET");
+        const std::string orig_pad16 = get_saved_var("STRATA_PF_FP8_PAD_ALIGN16");
+        const std::string orig_min_t = get_saved_var("STRATA_PF_FP8_MIN_T");
+        const std::string orig_w16 = get_saved_var("STRATA_PF_W16_CACHE_MIB");
+
+        setenv("STRATA_PF_W8_CACHE", "1", 1);
+        setenv("STRATA_PF_W8_CACHE_MIB", "4096", 1);
+        setenv("STRATA_PF_W8_PER_ROW", "1", 1);
+        setenv("STRATA_PF_FP8_PER_TOKEN", "1", 1);
+        setenv("STRATA_PF_FP8_PAD_SMALL_T", "1", 1);
+        setenv("STRATA_PF_FP8_PAIR_TICKET", "1", 1);
+        setenv("STRATA_PF_FP8_MIN_T", "128", 1);
+        setenv("STRATA_PF_W16_CACHE_MIB", "0", 1);
+
+        // Allocate Q8_0 production shapes locally (ws was freed after w8_ section)
+        const Shape pad_shape_specs[] = {
+            {0, 12288, 2560, "attn_q"},
+            {0, 10240, 2560, "attn_qkv"},
+            {0, 6144,  2560, "attn_gate"},
+            {0, 2560,  6144, "ssm_out"},
+            {0, 512,   2560, "attn_k"},
+        };
+        std::vector<Weight> q8_shapes;
+        std::mt19937 pad_rng(20261130u);
+        for (const Shape& s : pad_shape_specs) {
+            const QType& q = qts[s.qt];
+            const size_t blocks = (size_t) (s.N * s.K / q.elems);
+            const size_t bytes = blocks * (size_t) q.bytes;
+            std::vector<uint8_t> h(bytes);
+            for (auto& b : h) b = (uint8_t) (pad_rng() & 0xff);
+            for (size_t k = 0; k < blocks; ++k) {
+                const uint16_t v = sane_half(pad_rng);
+                std::memcpy(&h[k * (size_t) q.bytes], &v, 2);
+            }
+            Weight w; w.s = s;
+            if (!ok(cudaMalloc(&w.dev, bytes), "pad W") ||
+                !ok(cudaMemcpy(w.dev, h.data(), bytes, cudaMemcpyHostToDevice), "pad W copy")) {
+                return 1;
+            }
+            q8_shapes.push_back(w);
+        }
+
+        auto check_cos_rel = [&](const char* tag, const std::vector<float>& ref, const std::vector<float>& got,
+                                 int64_t T, int64_t N, int64_t ldy) -> bool {
+            double dot = 0.0, n0 = 0.0, n1 = 0.0, dsq = 0.0;
+            for (int64_t t = 0; t < T; ++t) {
+                for (int64_t n = 0; n < N; ++n) {
+                    const float r = ref[(size_t) t * ldy + n];
+                    const float g = got[(size_t) t * ldy + n];
+                    if (std::isnan(r) || std::isnan(g) || std::isinf(r) || std::isinf(g)) {
+                        std::printf("FAIL: pad_align16 %s NaN/Inf at (%lld,%lld)\n", tag, (long long) t, (long long) n);
+                        return false;
+                    }
+                    dot += (double) r * (double) g;
+                    n0 += (double) r * (double) r;
+                    n1 += (double) g * (double) g;
+                    const double d = (double) r - (double) g;
+                    dsq += d * d;
+                }
+            }
+            const double cos_s = (n0 > 0.0 && n1 > 0.0) ? (dot / (std::sqrt(n0) * std::sqrt(n1))) : 0.0;
+            const double rel_l2 = (n0 > 0.0) ? (std::sqrt(dsq) / std::sqrt(n0)) : 1.0;
+            if (!(cos_s > 0.995 && rel_l2 < 0.05)) {
+                std::printf("FAIL: pad_align16 %s cos=%.6f rel=%.4f\n", tag, cos_s, rel_l2);
+                return false;
+            }
+            return true;
+        };
+
+        strata::prefill::Gemm g_fp16, g_pad;
+        std::string err;
+        if (!g_fp16.init(st, scratch_elems, err) || !g_pad.init(st, scratch_elems, err)) {
+            std::printf("FAIL: pad_align16 init: %s\n", err.c_str());
+            return 1;
+        }
+
+        const int64_t pad_Ts[] = {128, 129, 149, 150, 197, 255, 256, 700};
+        for (const Weight& w : q8_shapes) {
+            for (int64_t T : pad_Ts) {
+                for (int strided : {0, 1}) {
+                    const int64_t ldx = strided ? (w.s.K + 64) : w.s.K;
+                    const int64_t ldy = strided ? (w.s.N + 64) : w.s.N;
+                    // Exact-sized X and Y allocations so memcheck catches any OOB past T-1 / N-1
+                    uint16_t* X_ex = nullptr;
+                    float* Y_ref = nullptr;
+                    float* Y_got = nullptr;
+                    if (!ok(cudaMalloc((void**) &X_ex, (size_t) T * ldx * sizeof(uint16_t)), "pad X_ex") ||
+                        !ok(cudaMalloc((void**) &Y_ref, (size_t) T * ldy * sizeof(float)), "pad Y_ref") ||
+                        !ok(cudaMalloc((void**) &Y_got, (size_t) T * ldy * sizeof(float)), "pad Y_got")) {
+                        return 1;
+                    }
+                    fill_f16<<<(unsigned) ((T * ldx + 255) / 256), 256, 0, st>>>((__half*) X_ex, T * ldx, 1001u + (unsigned) T, 1.25f);
+                    if (!ok(cudaStreamSynchronize(st), "pad fill_x")) return 1;
+
+                    for (float beta : {0.0f, 1.0f}) {
+                        std::vector<float> y_seed((size_t) T * ldy, 0.0f);
+                        if (beta != 0.0f) {
+                            for (size_t i = 0; i < y_seed.size(); ++i) y_seed[i] = 0.25f + 0.01f * (float) (i % 19);
+                        }
+                        cudaMemcpy(Y_ref, y_seed.data(), y_seed.size() * 4, cudaMemcpyHostToDevice);
+                        cudaMemcpy(Y_got, y_seed.data(), y_seed.size() * 4, cudaMemcpyHostToDevice);
+
+                        setenv("STRATA_PF_W8_CACHE", "0", 1);
+                        g_fp16.native(X_ex, qts[w.s.qt].type, w.dev, Y_ref, T, w.s.N, w.s.K, ldy, beta, ldx);
+                        setenv("STRATA_PF_W8_CACHE", "1", 1);
+                        setenv("STRATA_PF_FP8_PAD_ALIGN16", "1", 1);
+                        g_pad.native(X_ex, qts[w.s.qt].type, w.dev, Y_got, T, w.s.N, w.s.K, ldy, beta, ldx);
+                        if (!ok(cudaStreamSynchronize(st), "pad sync")) return 1;
+
+                        std::vector<float> h_ref((size_t) T * ldy), h_got((size_t) T * ldy);
+                        cudaMemcpy(h_ref.data(), Y_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(h_got.data(), Y_got, h_got.size() * 4, cudaMemcpyDeviceToHost);
+
+                        char tag[128];
+                        std::snprintf(tag, sizeof(tag), "%s_T%lld_s%d_b%.0f", w.s.what, (long long) T, strided, beta);
+                        if (check_cos_rel(tag, h_ref, h_got, T, w.s.N, ldy)) {
+                            ++pad_align16_ok;
+                        } else {
+                            ++failed;
+                        }
+
+                        // Verify PAD_ALIGN16=0 vs 1 byte-identical on aligned T={128, 256}
+                        if (!strided && (T == 128 || T == 256)) {
+                            float* Y_off = nullptr;
+                            if (!ok(cudaMalloc((void**) &Y_off, (size_t) T * ldy * sizeof(float)), "pad Y_off")) return 1;
+                            cudaMemcpy(Y_off, y_seed.data(), y_seed.size() * 4, cudaMemcpyHostToDevice);
+                            setenv("STRATA_PF_FP8_PAD_ALIGN16", "0", 1);
+                            g_pad.native(X_ex, qts[w.s.qt].type, w.dev, Y_off, T, w.s.N, w.s.K, ldy, beta, ldx);
+                            if (!ok(cudaStreamSynchronize(st), "pad off sync")) return 1;
+                            std::vector<float> h_off((size_t) T * ldy);
+                            cudaMemcpy(h_off.data(), Y_off, h_off.size() * 4, cudaMemcpyDeviceToHost);
+                            cudaFree(Y_off);
+                            if (h_off == h_got) {
+                                ++pad_align16_ok;
+                            } else {
+                                std::printf("FAIL: pad_align16 aligned %s not byte-identical between 0 and 1\n", tag);
+                                ++failed;
+                            }
+                        }
+                    }
+                    cudaFree(X_ex); cudaFree(Y_ref); cudaFree(Y_got);
+                }
+            }
+        }
+
+        // Pair-ticket reuse on unaligned T in {149, 150} across (10240, 2560) and (6144, 2560)
+        if (q8_shapes.size() >= 3) {
+            const Weight* w_a = nullptr;
+            const Weight* w_b = nullptr;
+            for (const Weight& w : q8_shapes) {
+                if (w.s.N == 10240 && w.s.K == 2560) w_a = &w;
+                if (w.s.N == 6144  && w.s.K == 2560) w_b = &w;
+            }
+            if (w_a && w_b) {
+                for (int64_t T : {int64_t(149), int64_t(150)}) {
+                    const int64_t K = 2560;
+                    uint16_t* X_ex = nullptr;
+                    float *Y_ref_a = nullptr, *Y_got_a = nullptr, *Y_ref_b = nullptr, *Y_got_b = nullptr;
+                    cudaMalloc((void**) &X_ex, (size_t) T * K * sizeof(uint16_t));
+                    cudaMalloc((void**) &Y_ref_a, (size_t) T * w_a->s.N * sizeof(float));
+                    cudaMalloc((void**) &Y_got_a, (size_t) T * w_a->s.N * sizeof(float));
+                    cudaMalloc((void**) &Y_ref_b, (size_t) T * w_b->s.N * sizeof(float));
+                    cudaMalloc((void**) &Y_got_b, (size_t) T * w_b->s.N * sizeof(float));
+                    fill_f16<<<(unsigned) ((T * K + 255) / 256), 256, 0, st>>>((__half*) X_ex, T * K, 5555u + (unsigned) T, 1.1f);
+                    cudaStreamSynchronize(st);
+
+                    setenv("STRATA_PF_W8_CACHE", "0", 1);
+                    g_fp16.native(X_ex, qts[w_a->s.qt].type, w_a->dev, Y_ref_a, T, w_a->s.N, K, w_a->s.N, 0.0f, K);
+                    g_fp16.native(X_ex, qts[w_b->s.qt].type, w_b->dev, Y_ref_b, T, w_b->s.N, K, w_b->s.N, 0.0f, K);
+
+                    setenv("STRATA_PF_W8_CACHE", "1", 1);
+                    setenv("STRATA_PF_FP8_PAD_ALIGN16", "1", 1);
+                    strata::prefill::PrefillFp8Activation ticket;
+                    g_pad.native(X_ex, qts[w_a->s.qt].type, w_a->dev, Y_got_a, T, w_a->s.N, K, w_a->s.N, 0.0f, K, nullptr, false, &ticket);
+                    g_pad.native(X_ex, qts[w_b->s.qt].type, w_b->dev, Y_got_b, T, w_b->s.N, K, w_b->s.N, 0.0f, K, nullptr, false, &ticket);
+                    cudaStreamSynchronize(st);
+
+                    std::vector<float> hra((size_t) T * w_a->s.N), hga((size_t) T * w_a->s.N);
+                    std::vector<float> hrb((size_t) T * w_b->s.N), hgb((size_t) T * w_b->s.N);
+                    cudaMemcpy(hra.data(), Y_ref_a, hra.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hga.data(), Y_got_a, hga.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hrb.data(), Y_ref_b, hrb.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hgb.data(), Y_got_b, hgb.size() * 4, cudaMemcpyDeviceToHost);
+                    if (check_cos_rel("pair_ticket_a", hra, hga, T, w_a->s.N, w_a->s.N) &&
+                        check_cos_rel("pair_ticket_b", hrb, hgb, T, w_b->s.N, w_b->s.N)) {
+                        ++pad_align16_ok;
+                    } else {
+                        ++failed;
+                    }
+                    cudaFree(X_ex); cudaFree(Y_ref_a); cudaFree(Y_got_a); cudaFree(Y_ref_b); cudaFree(Y_got_b);
+                }
+            }
+        }
+
+        // In-process PAD_ALIGN16 0 -> 1 toggle on same Gemm instance (must not poison algo_cache_ or [T, T_pad) tail)
+        if (!q8_shapes.empty()) {
+            const Weight& w0 = q8_shapes[0];
+            const int64_t T = 149;
+            uint16_t* X_ex = nullptr;
+            float* Y_ref = nullptr;
+            float* Y_0 = nullptr;
+            float* Y_1 = nullptr;
+            cudaMalloc((void**) &X_ex, (size_t) T * w0.s.K * sizeof(uint16_t));
+            cudaMalloc((void**) &Y_ref, (size_t) T * w0.s.N * sizeof(float));
+            cudaMalloc((void**) &Y_0, (size_t) T * w0.s.N * sizeof(float));
+            cudaMalloc((void**) &Y_1, (size_t) T * w0.s.N * sizeof(float));
+            fill_f16<<<(unsigned) ((T * w0.s.K + 255) / 256), 256, 0, st>>>((__half*) X_ex, T * w0.s.K, 8888u, 1.0f);
+            cudaStreamSynchronize(st);
+
+            setenv("STRATA_PF_W8_CACHE", "0", 1);
+            g_fp16.native(X_ex, qts[w0.s.qt].type, w0.dev, Y_ref, T, w0.s.N, w0.s.K, w0.s.N, 0.0f, w0.s.K);
+
+            {
+                strata::prefill::Gemm g_tog;
+                if (!g_tog.init(st, scratch_elems, err)) return 1;
+                strata::prefill::PrefillFp8Activation tog_ticket;
+                setenv("STRATA_PF_W8_CACHE", "1", 1);
+                setenv("STRATA_PF_FP8_PAD_ALIGN16", "0", 1);
+                g_tog.native(X_ex, qts[w0.s.qt].type, w0.dev, Y_0, T, w0.s.N, w0.s.K, w0.s.N, 0.0f, w0.s.K, nullptr, false, &tog_ticket);
+                setenv("STRATA_PF_FP8_PAD_ALIGN16", "1", 1);
+                g_tog.native(X_ex, qts[w0.s.qt].type, w0.dev, Y_1, T, w0.s.N, w0.s.K, w0.s.N, 0.0f, w0.s.K, nullptr, false, &tog_ticket);
+                cudaStreamSynchronize(st);
+            }
+
+            std::vector<float> href((size_t) T * w0.s.N), h1((size_t) T * w0.s.N);
+            cudaMemcpy(href.data(), Y_ref, href.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(h1.data(), Y_1, h1.size() * 4, cudaMemcpyDeviceToHost);
+            if (check_cos_rel("inproc_toggle_0_to_1", href, h1, T, w0.s.N, w0.s.N)) {
+                ++pad_align16_ok;
+            } else {
+                ++failed;
+            }
+
+            // init_external + rebind workspace shrink check (32 MiB -> 1 MiB)
+            uint16_t* ext_scratch = nullptr;
+            void* ext_ws = nullptr;
+            cudaMalloc((void**) &ext_scratch, (size_t) scratch_elems * sizeof(uint16_t));
+            cudaMalloc((void**) &ext_ws, 32u << 20);
+            {
+                strata::prefill::Gemm g_ext;
+                if (!g_ext.init_external(st, ext_scratch, scratch_elems, ext_ws, 32u << 20, err)) {
+                    std::printf("FAIL: init_external: %s\n", err.c_str());
+                    ++failed;
+                } else {
+                    g_ext.native(X_ex, qts[w0.s.qt].type, w0.dev, Y_1, T, w0.s.N, w0.s.K, w0.s.N, 0.0f, w0.s.K);
+                    g_ext.rebind(ext_scratch, scratch_elems, ext_ws, 1u << 20);
+                    g_ext.native(X_ex, qts[w0.s.qt].type, w0.dev, Y_1, T, w0.s.N, w0.s.K, w0.s.N, 0.0f, w0.s.K);
+                    cudaStreamSynchronize(st);
+                    cudaMemcpy(h1.data(), Y_1, h1.size() * 4, cudaMemcpyDeviceToHost);
+                    if (check_cos_rel("init_external_rebind_1m", href, h1, T, w0.s.N, w0.s.N)) {
+                        ++pad_align16_ok;
+                    } else {
+                        ++failed;
+                    }
+                }
+            }
+            cudaFree(ext_scratch);
+            cudaFree(ext_ws);
+            cudaFree(X_ex); cudaFree(Y_ref); cudaFree(Y_0); cudaFree(Y_1);
+        }
+
+        for (Weight& w : q8_shapes) cudaFree(w.dev);
+        std::printf("STRATA_PF_FP8_PAD_ALIGN16 parity checks: %d PASS\n", pad_align16_ok);
+
+        put_saved_var("STRATA_PF_W8_CACHE", orig_w8);
+        put_saved_var("STRATA_PF_W8_CACHE_MIB", orig_w8_mib);
+        put_saved_var("STRATA_PF_W8_PER_ROW", orig_per_row);
+        put_saved_var("STRATA_PF_FP8_PER_TOKEN", orig_per_tok);
+        put_saved_var("STRATA_PF_FP8_PAD_SMALL_T", orig_pad_small);
+        put_saved_var("STRATA_PF_FP8_PAIR_TICKET", orig_pair);
+        put_saved_var("STRATA_PF_FP8_PAD_ALIGN16", orig_pad16);
+        put_saved_var("STRATA_PF_FP8_MIN_T", orig_min_t);
         put_saved_var("STRATA_PF_W16_CACHE_MIB", orig_w16);
     }
 

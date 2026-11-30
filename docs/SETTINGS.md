@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (382)
+## Switches you can turn on (383)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -237,6 +237,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PF_FP8_FORCE_NO_ALGO` | number | NVIDIA and AMD | - |
 | `STRATA_PF_FP8_FUSED_AMAX` | number | NVIDIA and AMD | - |
 | `STRATA_PF_FP8_MIN_T` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [AGENTS.md](../AGENTS.md) |
+| `STRATA_PF_FP8_PAD_ALIGN16` | on / off | NVIDIA and AMD | - |
 | `STRATA_PF_FP8_PAD_SMALL_T` | text | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md), [AGENTS.md](../AGENTS.md) |
 | `STRATA_PF_FP8_PAIR_TICKET` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
 | `STRATA_PF_FP8_PER_TOKEN` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |

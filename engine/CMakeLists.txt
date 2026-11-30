@@ -775,7 +775,7 @@ if(STRATA_ENABLE_ADA_FP8)
   if(STRATA_ENABLE_CUDA)
     add_executable(ada_fp8_parity_test tests/ada_fp8_parity_test.cu)
     target_include_directories(ada_fp8_parity_test PRIVATE include )
-    target_link_libraries(ada_fp8_parity_test PRIVATE )
+    target_link_libraries(ada_fp8_parity_test PRIVATE strata_prefill CUDA::cublasLt )
     set_target_properties(ada_fp8_parity_test PROPERTIES
       CUDA_ARCHITECTURES "89"
       CUDA_STANDARD 17
