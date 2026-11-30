@@ -97,6 +97,21 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 /// either.  Declared here for the CUDA build; the SYCL tree keeps its own recurrence and does not reference it.
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream);
+/// Ragged multi-slot GDN descriptor (up to 8 segments packed contiguously in [0..Sn)): 0 device alloc, 0 H2D copy.
+struct GdnRaggedDesc {
+    float* state[8];
+    float* conv[8];
+    int32_t t0[8];
+    int32_t T[8];
+    int n_segs;
+};
+/// Multi-segment ragged GDN conv + single L2 norm across all Sn rows (bit-exact with sequential gdn_conv per segment).
+void gdn_conv_ragged(const GdnRaggedDesc& d, const float* qkv, const float* conv_w, float* h, int64_t Sn, float eps,
+                     void* stream);
+/// Multi-segment ragged GDN recurrence + single output norm across all Sn rows (bit-exact with gdn_recurrence).
+void gdn_rec_ragged(const GdnRaggedDesc& d, const float* h, const float* gate, const float* beta, const float* z,
+                    const float* gamma, float eps, float* y, uint16_t* y16, int64_t Sn, void* stream,
+                    int64_t ld16 = 0);
 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
