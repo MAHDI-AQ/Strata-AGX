@@ -2474,6 +2474,43 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
     bo[i] = make_float4(s.x + sh.x * g, s.y + sh.y * g, s.z + sh.z * g, s.w + sh.w * g);
 }
 
+__global__ void moe_combine_add_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                       const float* __restrict__ w, float* __restrict__ acc, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, d = i % N;
+    float s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < KU; ++k) {
+        const int64_t r = slot[t * KU + k];
+        s = fmaf(w[t * KU + k], Dm[r * N + d], s);
+    }
+    acc[i] += s;
+}
+
+__global__ void moe_combine4_add_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                        const float* __restrict__ w, float4* __restrict__ acc, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // float4 index
+    if (i >= T * (N / 4)) return;
+    const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 v[KU];
+    float ww[KU];
+#pragma unroll
+    for (int k = 0; k < KU; ++k) {
+        ww[k] = w[t * KU + k];
+        const int64_t r = slot[t * KU + k];
+        v[k] = *reinterpret_cast<const float4*>(Dm + r * N + d);
+    }
+#pragma unroll
+    for (int k = 0; k < KU; ++k) {
+        s.x = fmaf(ww[k], v[k].x, s.x); s.y = fmaf(ww[k], v[k].y, s.y);
+        s.z = fmaf(ww[k], v[k].z, s.z); s.w = fmaf(ww[k], v[k].w, s.w);
+    }
+    const float4 prev = acc[i];
+    acc[i] = make_float4(prev.x + s.x, prev.y + s.y, prev.z + s.z, prev.w + s.w);
+}
+
 // moe_combine4_kernel with the expert rows as FP16 (fused::dm_f16_used(): the down kernels wrote 2,560 halves a row): the same fmaf order, the rows
 // widened to FP32 first.  Half the bytes of the layer's rows, read once.  (Round 0215, from the Strix dm16 patch.)
 __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
@@ -3568,6 +3605,19 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
 #endif
     moe_combine_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
     check("moe_combine");
+}
+void moe_combine_add(const float* Dm, const int32_t* slot, const float* w, float* acc, int64_t T, void* stream) {
+    if (T <= 0) return;
+#ifndef STRATA_W_NO_COMB
+    if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(acc)) & 15) == 0) {
+        moe_combine4_add_kernel<<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+            Dm, slot, w, reinterpret_cast<float4*>(acc), T);
+        check("moe_combine_add");
+        return;
+    }
+#endif
+    moe_combine_add_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, acc, T);
+    check("moe_combine_add");
 }
 void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
                    void* stream) {

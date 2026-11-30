@@ -18493,6 +18493,34 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_LM_RESIDENT_GPU_GROUP",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 8283,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Opt-in: run all-resident fused layer-major MoE directly on GPU without D2H sync or CPU CSR",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_LM_STAGE_R_VRAM",
       "backends": [
         "cuda-hip"
