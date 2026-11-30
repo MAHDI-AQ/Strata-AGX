@@ -148,11 +148,15 @@ bool doorbell_wait_payload(const uint32_t* h_seq, const float* h_x, int64_t n, c
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 /// Up to 8 copies from mapped host memory in one launch: `words` 4-byte words each (16 bytes a load where both
 /// ends are 16-byte aligned and the count a multiple of 4).  Graph-capturable.
+struct BatchStepMeta;
+
 struct MappedCopy {
     void* dst = nullptr;
     const void* src = nullptr;
     int64_t words = 0;
 };
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream);
+void copy_mapped_handoff_meta(float* dst, const float* src, int64_t hb_stride, int64_t sub_off,
+                              int64_t row_elems, const BatchStepMeta* meta, bool dst_at_hbase, void* stream);
 
 }  // namespace strata::kernels

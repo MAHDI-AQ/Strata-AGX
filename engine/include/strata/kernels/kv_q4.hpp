@@ -17,6 +17,9 @@
 #include <cstdint>
 
 namespace strata::kernels {
+struct BatchStepMeta;
+struct SlotQsaPtrs;
+struct PairChainCtrl;
 
 inline constexpr int QK4_0 = 32;
 
@@ -61,5 +64,10 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
 void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,
                        const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
                        uint16_t* v_scratch, void* stream);
+
+void kv_append_q4_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const int32_t* step, int step_stride,
+                       int cap_S, bool v_only, const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
+void kv_append_q4_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const int32_t* step, int step_stride, int cap_S,
+                            const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
 
 }  // namespace strata::kernels

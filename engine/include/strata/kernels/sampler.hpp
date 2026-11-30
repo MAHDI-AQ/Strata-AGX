@@ -66,6 +66,16 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                           void* scratch, int32_t* out_id, float* out_prob, void* stream);
+void coupled_draft_stage_indirect(const SamplerParams* const* mapped_params, const int32_t* const* mapped_hist,
+                                  SamplerParams* const* params, int32_t* const* ring, int cap, void* stream);
+void coupled_draft_sample_indirect(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                                   int id_vocab, const SamplerParams* const* params, int32_t* const* ring, int cap,
+                                   int j, const int32_t* step_rec, void* const* scratch, int32_t* out_id,
+                                   float* out_prob, void* stream);
+void spec_draft_sample_indirect(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                                const SamplerParams* const* params, int32_t* const* ring, int cap, int j,
+                                const int32_t* step_rec, void* const* scratch, int32_t* out_id, float* out_prob,
+                                int32_t* const* qrows, int gate_pick, float tscale, void* stream);
 
 // ---- PROBABILISTIC DRAFT ACCEPTANCE (include/strata/core/spec_prob.hpp, STRATA_SPEC_PROB=1).  Device pointers.
 // The drafter's last step in this mode: as coupled_draft_sample, but the draft is drawn from the chain's distribution

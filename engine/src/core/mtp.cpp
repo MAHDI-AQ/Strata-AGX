@@ -219,6 +219,8 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : chain_exec_c_) if (e) cudaGraphExecDestroy(e);
     for (auto& pg : pair_exec_) if (pg.exec) cudaGraphExecDestroy(pg.exec);
     for (auto& pg : pair_chain_exec_) if (pg.exec) cudaGraphExecDestroy(pg.exec);
+    if (d_pair_ctrl_) cudaFree(d_pair_ctrl_);
+    if (h_pair_ctrl_ring_) cudaFreeHost(h_pair_ctrl_ring_);
     if (cparams_) cudaFree(cparams_);
     if (cring_) cudaFree(cring_);
     if (dinv_) cudaFree(dinv_);
@@ -1210,7 +1212,20 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
-        auto append_range = [&](const QsaState& dst_st, int t_off, int count) {
+        if (pair_ctrl_rec_ && pair_ctrl_dev_ != nullptr) {
+        const bool fp_ok = !no_batch_kv && (st_.kv_q4 || st_.kv_int8) &&
+                           (st1 == nullptr || (st_.kv_q4 == st1->kv_q4 && st_.kv_int8 == st1->kv_int8));
+        if (fp_ok) {
+            const int mode = (T0_split == 1 && st1 != nullptr) ? 3 : pair_ctrl_slot_mode_;
+            if (st_.kv_q4)
+                kv_append_q4_pair_ctrl(pair_ctrl_dev_, mode, step, 4, T, kcur_, vcur_, s, cs);
+            else
+                kv_append_q8_pair_ctrl(pair_ctrl_dev_, mode, step, 4, kcur_, vcur_, (int) (NKV * HD), T, s, cs);
+            g_mp.stamp(4, cs);
+            return true;
+        }
+    }
+    auto append_range = [&](const QsaState& dst_st, int t_off, int count) {
             const int32_t* stp = step + t_off * 4;
             float* kc = kcur_ + t_off * NKV * HD;
             float* vc = vcur_ + t_off * NKV * HD;
@@ -1299,6 +1314,18 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
             else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
             if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
                 qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        } else if (pair_ctrl_rec_ && pair_ctrl_dev_ != nullptr && T == 2) {
+            if (floor_on_) {
+                if (m_floor_ != nullptr)
+                    window_ids_floor_pair_ctrl(const_cast<int32_t*>(step), window_ > 0 ? (int) window_ : 0x7fffffff,
+                                               ident_, cap_, m_floor_, pair_ctrl_dev_, cs);
+                else if (window_ > 0)
+                    window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+            } else if (window_ > 0) {
+                window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
+            }
+            const int kv_mode = st_.kv_q4 ? 2 : (st_.kv_hybrid ? 3 : (st_.kv_int8 ? 1 : 0));
+            qsa_decode_attn_pair_ctrl(qcur_, pair_ctrl_dev_, ident_, step, cap_, kv_mode, s, attn_scratch_, attn_, cs);
         } else {
             const int64_t row_scratch = (int64_t) qsa_decode_attn_scratch_floats(cap_, s);
             const bool same_fmt = st_.kv_q4 == st1->kv_q4 && st_.kv_int8 == st1->kv_int8 && st_.kv_hybrid == st1->kv_hybrid;
@@ -1504,8 +1531,23 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             for (int t = 0; t < T; ++t) {
-                const MtpDrafter& dc = (t == 0 || d1_coupled == nullptr) ? *this : *d1_coupled;
                 float* hl = head_logits_ + (size_t) t * (size_t) nv;
+                if (t == 1 && pair_ctrl_rec_ && pair_ctrl_dev_ != nullptr) {
+                    const auto* cp_ind = reinterpret_cast<const SamplerParams* const*>(&pair_ctrl_dev_->cparams1);
+                    if (d1_coupled != nullptr && d1_coupled->m_q_ != nullptr)
+                        spec_draft_sample_indirect(
+                            hl, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+                            cp_ind, &pair_ctrl_dev_->cring1, kCoupledHistCap, coupled_j_, step + t * 4,
+                            &pair_ctrl_dev_->cscratch1, out_ids_ + t, probs_ + t, &pair_ctrl_dev_->m_q1,
+                            spec_gate_pick(), spec_draft_temp_scale(), cs);
+                    else
+                        coupled_draft_sample_indirect(
+                            hl, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+                            cp_ind, &pair_ctrl_dev_->cring1, kCoupledHistCap, coupled_j_, step + t * 4,
+                            &pair_ctrl_dev_->cscratch1, out_ids_ + t, probs_ + t, cs);
+                    continue;
+                }
+                const MtpDrafter& dc = (t == 0 || d1_coupled == nullptr) ? *this : *d1_coupled;
                 if (dc.m_q_ != nullptr)
                     spec_draft_sample(hl, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                       dc.cparams_, dc.cring_, kCoupledHistCap, coupled_j_, step + t * 4,
@@ -1614,10 +1656,35 @@ bool MtpDrafter::capture_pair_round(const MtpDrafter& d1, int T0, int T1, bool c
     return finish_capture(cs_, ok, out_exec, coupled ? "pair_round (coupled)" : "pair_round", err);
 }
 
+static bool pair_chain_ctrl_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PAIR_CHAIN_CTRL");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool MtpDrafter::ensure_pair_ctrl(std::string& err) {
+    if (d_pair_ctrl_ != nullptr && h_pair_ctrl_ring_ != nullptr) return true;
+    const size_t hb = (size_t) strata::kernels::kMetaRingSlots * sizeof(strata::kernels::PairChainCtrl);
+    if (cudaMalloc(&d_pair_ctrl_, sizeof(strata::kernels::PairChainCtrl)) != cudaSuccess ||
+        cudaMallocHost(&h_pair_ctrl_ring_, hb) != cudaSuccess) {
+        err = "mtp: failed allocating PairChainCtrl";
+        return false;
+    }
+    std::memset(h_pair_ctrl_ring_, 0, hb);
+    return true;
+}
+
 bool MtpDrafter::capture_pair_chain(MtpDrafter& d1, int T0, int T1, int n_out, bool coupled,
                                     cudaGraphExec_t& out_exec, std::string& err) {
     using namespace strata::kernels;
+    const bool use_ctrl = pair_chain_ctrl_on() && d_pair_ctrl_ != nullptr &&
+                          st_.kv_q4 == d1.st_.kv_q4 && st_.kv_int8 == d1.st_.kv_int8 &&
+                          (st_.kv_q4 || st_.kv_int8) && !st_.kv_hybrid;
     const int T = T0 + T1;
+    const int tier = (T <= 2) ? 0 : (T <= max_t_ ? 1 : 2);
+    const int T_cap = (use_ctrl && tier == 0) ? 2 : max_t_;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int64_t N = g_->n_embd, NH = g_->n_head;
     const int sr0 = max_t_;
@@ -1628,7 +1695,25 @@ bool MtpDrafter::capture_pair_chain(MtpDrafter& d1, int T0, int T1, int n_out, b
     }
     g_mp.base = 0;
     bool ok = true;
-    if (T <= max_t_) {
+    if (use_ctrl && tier < 2) {
+        const MappedCopy in[6] = {
+            {tok_, m_tok_, T_cap},
+            {step_, m_step_, (int64_t) T_cap * 4},
+            {pos_, m_pos_, (int64_t) T_cap * NH},
+            {row_, m_row_, 4},
+            {step_ + (size_t) sr0 * 4, m_step_ + (size_t) sr0 * 4, (int64_t) (2 * n_out) * 4},
+            {pos_ + (size_t) sr0 * (size_t) NH, m_pos_ + (size_t) sr0 * (size_t) NH, (int64_t) (2 * n_out) * NH},
+        };
+        copy_from_mapped_multi(in, 6, cs_);
+        pair_ctrl_rec_ = true;
+        pair_ctrl_slot_mode_ = 0;
+        pair_ctrl_dev_ = d_pair_ctrl_;
+        ok = record_front(T_cap, 0, cs_, err, 0, &d1.st_);
+        if (ok) {
+            copy_row_to_idx(row_, 0, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
+            copy_row_to_idx(row_ + 1, 1, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
+        }
+    } else if (T <= max_t_) {
         const MappedCopy in[8] = {
             {tok_, m_tok_, T},
             {step_, m_step_, (int64_t) T * 4},
@@ -1646,29 +1731,44 @@ bool MtpDrafter::capture_pair_chain(MtpDrafter& d1, int T0, int T1, int n_out, b
             copy_row_to_idx(row_ + 1, 1, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
         }
     } else {
+        const int cT0 = use_ctrl ? max_t_ : T0;
+        const int cT1 = use_ctrl ? max_t_ : T1;
         const MappedCopy in0[7] = {
-            {tok_, m_tok_, T0},
-            {step_, m_step_, (int64_t) T0 * 4},
-            {pos_, m_pos_, (int64_t) T0 * NH},
+            {tok_, m_tok_, cT0},
+            {step_, m_step_, (int64_t) cT0 * 4},
+            {pos_, m_pos_, (int64_t) cT0 * NH},
             {row_, m_row_, 4},
-            {Rin_, window_R_, (int64_t) T0 * HCN},
+            {Rin_, window_R_, (int64_t) cT0 * HCN},
             {step_ + (size_t) sr0 * 4, m_step_ + (size_t) sr0 * 4, (int64_t) (2 * n_out) * 4},
             {pos_ + (size_t) sr0 * (size_t) NH, m_pos_ + (size_t) sr0 * (size_t) NH, (int64_t) (2 * n_out) * NH},
         };
         copy_from_mapped_multi(in0, 7, cs_);
         const MappedCopy in1[5] = {
-            {d1.tok_, d1.m_tok_, T1},
-            {d1.step_, d1.m_step_, (int64_t) T1 * 4},
-            {d1.pos_, d1.m_pos_, (int64_t) T1 * NH},
+            {d1.tok_, d1.m_tok_, cT1},
+            {d1.step_, d1.m_step_, (int64_t) cT1 * 4},
+            {d1.pos_, d1.m_pos_, (int64_t) cT1 * NH},
             {d1.row_, d1.m_row_, 1},
-            {d1.Rin_, d1.window_R_, (int64_t) T1 * HCN},
+            {d1.Rin_, d1.window_R_, (int64_t) cT1 * HCN},
         };
         copy_from_mapped_multi(in1, 5, cs_);
-        ok = record_front(T0, 0, cs_, err);
+        if (use_ctrl) {
+            pair_ctrl_rec_ = true;
+            pair_ctrl_slot_mode_ = 1;
+            pair_ctrl_dev_ = d_pair_ctrl_;
+        }
+        ok = record_front(cT0, 0, cs_, err);
         if (ok) {
             const int saved_base = g_mp.base;
             g_mp.base = -1;
-            ok = d1.record_front(T1, 0, cs_, err);
+            if (use_ctrl) {
+                d1.pair_ctrl_rec_ = true;
+                d1.pair_ctrl_slot_mode_ = 2;
+                d1.pair_ctrl_dev_ = d_pair_ctrl_;
+            }
+            ok = d1.record_front(cT1, 0, cs_, err);
+            d1.pair_ctrl_rec_ = false;
+            d1.pair_ctrl_slot_mode_ = 0;
+            d1.pair_ctrl_dev_ = nullptr;
             g_mp.base = saved_base;
         }
         if (ok) {
@@ -1681,10 +1781,15 @@ bool MtpDrafter::capture_pair_chain(MtpDrafter& d1, int T0, int T1, int n_out, b
         }
     }
     if (ok && coupled) {
-        // Once per capture, not per output: both slots' sampling parameters and penalty rings come from their own
-        // mapped host buffers.  A paired launch carries no forced tokens, so the Philox counter stays row-derived.
         coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
-        coupled_draft_stage(d1.m_cparams_, d1.m_chist_, d1.cparams_, d1.cring_, kCoupledHistCap, cs_);
+        if (use_ctrl && tier < 2)
+            coupled_draft_stage_indirect(
+                reinterpret_cast<const SamplerParams* const*>(&d_pair_ctrl_->m_cparams1),
+                &d_pair_ctrl_->m_chist1,
+                reinterpret_cast<SamplerParams* const*>(&d_pair_ctrl_->cparams1),
+                &d_pair_ctrl_->cring1, kCoupledHistCap, cs_);
+        else
+            coupled_draft_stage(d1.m_cparams_, d1.m_chist_, d1.cparams_, d1.cring_, kCoupledHistCap, cs_);
     }
     if (ok) {
         native_quantize_q8_1(mixed_, xq_, (int) N, 2, cs_);
@@ -1694,7 +1799,10 @@ bool MtpDrafter::capture_pair_chain(MtpDrafter& d1, int T0, int T1, int n_out, b
     }
     if (ok) {
         mtp_select(R_, HCN, out_ids_, row_ + 2, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
-        mtp_select(R_, HCN, out_ids_, row_ + 3, Rin_ + HCN, tok_ + 1, d1.m_out_, 0, cs_, probs_, d1.m_prob_);
+        if (use_ctrl && tier < 2)
+            mtp_select_indirect(R_, HCN, out_ids_, row_ + 3, Rin_ + HCN, tok_ + 1, d_pair_ctrl_, 0, cs_, probs_);
+        else
+            mtp_select(R_, HCN, out_ids_, row_ + 3, Rin_ + HCN, tok_ + 1, d1.m_out_, 0, cs_, probs_, d1.m_prob_);
         g_mp.stamp(16, cs_);
     }
     g_mp.base = -1;
@@ -1709,11 +1817,17 @@ bool MtpDrafter::capture_pair_chain(MtpDrafter& d1, int T0, int T1, int n_out, b
         }
         if (ok) {
             mtp_select(R_, HCN, out_ids_, row_ + 2, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
-            mtp_select(R_, HCN, out_ids_, row_ + 3, Rin_ + HCN, tok_ + 1, d1.m_out_, j, cs_, probs_, d1.m_prob_);
+            if (use_ctrl && tier < 2)
+                mtp_select_indirect(R_, HCN, out_ids_, row_ + 3, Rin_ + HCN, tok_ + 1, d_pair_ctrl_, j, cs_, probs_);
+            else
+                mtp_select(R_, HCN, out_ids_, row_ + 3, Rin_ + HCN, tok_ + 1, d1.m_out_, j, cs_, probs_, d1.m_prob_);
             g_mp.stamp(16, cs_);
         }
         g_mp.base = -1;
     }
+    pair_ctrl_rec_ = false;
+    pair_ctrl_slot_mode_ = 0;
+    pair_ctrl_dev_ = nullptr;
     if (!finish_capture(cs_, ok, out_exec, coupled ? "pair_chain (coupled)" : "pair_chain", err)) return false;
     if (coupled) {
         static bool noted = false;
@@ -2524,17 +2638,32 @@ bool MtpDrafter::chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, 
     }
     int lT0 = T0, lT1 = T1;
     if (mtp_kept_round()) { lT0 = a0 + 1; lT1 = a1 + 1; }
+    const bool use_ctrl = pair_chain_ctrl_on() &&
+                          st_.kv_q4 == d1.st_.kv_q4 && st_.kv_int8 == d1.st_.kv_int8 &&
+                          (st_.kv_q4 || st_.kv_int8) && !st_.kv_hybrid;
+    if (use_ctrl && !ensure_pair_ctrl(err)) return false;
+    const int f_tier = (lT0 + lT1 <= 2) ? 0 : (lT0 + lT1 <= max_t_ ? 1 : 2);
     cudaGraphExec_t exec = nullptr;
     for (const auto& pg : pair_chain_exec_) {
-        if (pg.d1 == &d1 && pg.st1 == &d1.st_ && pg.win_R1 == d1.window_R_ &&
-            pg.T0 == lT0 && pg.T1 == lT1 && pg.n_out == n_out && pg.coupled == coupled_active_) {
+        if (use_ctrl) {
+            const bool slot_match = (f_tier < 2) || (pg.d1 == &d1 && pg.st1 == &d1.st_ && pg.win_R1 == d1.window_R_);
+            if (slot_match && pg.front_tier == f_tier && pg.n_out == n_out && pg.coupled == coupled_active_) {
+                exec = pg.exec;
+                break;
+            }
+        } else if (pg.d1 == &d1 && pg.st1 == &d1.st_ && pg.win_R1 == d1.window_R_ &&
+                   pg.T0 == lT0 && pg.T1 == lT1 && pg.n_out == n_out && pg.coupled == coupled_active_) {
             exec = pg.exec;
             break;
         }
     }
     if (!exec) {
         if (!capture_pair_chain(d1, lT0, lT1, n_out, coupled_active_, exec, err)) return false;
-        pair_chain_exec_.push_back({&d1, &d1.st_, d1.window_R_, lT0, lT1, n_out, coupled_active_, exec});
+        if (use_ctrl)
+            pair_chain_exec_.push_back({f_tier < 2 ? nullptr : &d1, f_tier < 2 ? nullptr : &d1.st_,
+                                        f_tier < 2 ? nullptr : d1.window_R_, 0, 0, n_out, coupled_active_, f_tier, exec});
+        else
+            pair_chain_exec_.push_back({&d1, &d1.st_, d1.window_R_, lT0, lT1, n_out, coupled_active_, -1, exec});
     }
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
@@ -2546,15 +2675,21 @@ bool MtpDrafter::chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, 
         for (int64_t h = 0; h < NH; ++h) ps[row * NH + h] = (int32_t) cell;
     };
     if (lT0 + lT1 <= max_t_) {
+        const int T_cap = use_ctrl ? (f_tier == 0 ? 2 : max_t_) : (lT0 + lT1);
         for (int t = 0; t < lT0; ++t) { h_tok_[t] = tok0[t]; put(h_step_, h_pos_, t, p0 + t); }
         for (int t = 0; t < lT1; ++t) { h_tok_[lT0 + t] = tok1[t]; put(h_step_, h_pos_, lT0 + t, p1 + t); }
+        for (int t = lT0 + lT1; t < T_cap; ++t) { h_tok_[t] = 0; put(h_step_, h_pos_, t, 0); }
         h_row_[0] = a0;
         h_row_[1] = lT0 + a1;
         h_row_[2] = 0;
         h_row_[3] = 1;
     } else {
+        const int cT0 = use_ctrl ? max_t_ : lT0;
+        const int cT1 = use_ctrl ? max_t_ : lT1;
         for (int t = 0; t < lT0; ++t) { h_tok_[t] = tok0[t]; put(h_step_, h_pos_, t, p0 + t); }
+        for (int t = lT0; t < cT0; ++t) { h_tok_[t] = 0; put(h_step_, h_pos_, t, 0); }
         for (int t = 0; t < lT1; ++t) { d1.h_tok_[t] = tok1[t]; put(d1.h_step_, d1.h_pos_, t, p1 + t); }
+        for (int t = lT1; t < cT1; ++t) { d1.h_tok_[t] = 0; put(d1.h_step_, d1.h_pos_, t, 0); }
         h_row_[0] = a0;
         h_row_[1] = 0;
         h_row_[2] = 0;
@@ -2576,6 +2711,37 @@ bool MtpDrafter::chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, 
                         cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
         err = "mtp: staging the paired window's residual rows failed";
         return false;
+    }
+    if (use_ctrl) {
+        const int rslot = pair_ctrl_ring_idx_;
+        pair_ctrl_ring_idx_ = (pair_ctrl_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
+        strata::kernels::PairChainCtrl& pc = h_pair_ctrl_ring_[rslot];
+        pc.st0_pools = qsa_attn_pools(st_);
+        pc.st1_pools = qsa_attn_pools(d1.st_);
+        pc.host0 = st_.host;
+        pc.host1 = d1.st_.host;
+        pc.m_floor1 = d1.m_floor_;
+        pc.m_out1 = d1.m_out_;
+        pc.m_prob1 = d1.m_prob_;
+        pc.m_cparams1 = d1.m_cparams_;
+        pc.m_chist1 = d1.m_chist_;
+        pc.cparams1 = d1.cparams_;
+        pc.cring1 = d1.cring_;
+        pc.cscratch1 = d1.cscratch_;
+        pc.m_q1 = d1.m_q_;
+        pc.lT0 = lT0;
+        pc.lT1 = lT1;
+        pc.T_total = lT0 + lT1;
+        pc.kv_q4 = st_.kv_q4 ? 1 : 0;
+        pc.kv_int8 = st_.kv_int8 ? 1 : 0;
+        const size_t HCN = (size_t) g_->hc * (size_t) g_->n_embd;
+        if (cudaMemcpyAsync(d_pair_ctrl_, &pc, sizeof(pc), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+            (f_tier < 2 &&
+             (cudaMemcpyAsync(Rin_, window_R_, (size_t) lT0 * HCN * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+              cudaMemcpyAsync(Rin_ + (size_t) lT0 * HCN, d1.window_R_, (size_t) lT1 * HCN * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess))) {
+            err = "mtp: PairChainCtrl staging copy failed";
+            return false;
+        }
     }
     if (cudaGraphLaunch(exec, cs_) != cudaSuccess ||
         cudaEventRecord(ev_chain_, cs_) != cudaSuccess ||

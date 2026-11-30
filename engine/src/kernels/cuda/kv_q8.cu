@@ -1,5 +1,6 @@
 // src/kernels/cuda/kv_q8.cu - see include/strata/kernels/kv_q8.hpp.
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
@@ -65,6 +66,96 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
+    }
+    if (host.k_q != nullptr) {
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+    }
+}
+
+__global__ void kv_append_q8_meta_kernel(const BatchStepMeta* __restrict__ meta,
+                                         const SlotQsaPtrs* __restrict__ slot_qsa,
+                                         const int32_t* __restrict__ step, const float* __restrict__ kcur,
+                                         const float* __restrict__ vcur, int kv_heads, int head_dim, int page_size,
+                                         int step_stride, int cur_stride, int k_only) {
+    const int j = k_only ? (int) blockIdx.z : ((int) blockIdx.z >> 1);
+    if (j >= meta->active_S) return;
+    const SlotQsaPtrs& sq = slot_qsa[meta->row_slot[j]];
+    const QsaAttnPools& p = sq.attn_pools;
+    const KvHostPools& host = sq.host;
+    step += (size_t) j * step_stride;
+    kcur += (size_t) j * cur_stride;
+    vcur += (size_t) j * cur_stride;
+    const long long pos = (long long) __ldg(step + kStepPos);
+    const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
+    const bool is_v = k_only ? false : ((blockIdx.z & 1) == 1);
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __shared__ float warp_max[2];
+    if ((t & 31) == 0) warp_max[t >> 5] = a;
+    __syncthreads();
+    const float amax = fmaxf(warp_max[0], warp_max[1]);
+    const uint16_t sbits = f16_from_f32(amax / 127.0f);
+    const float sf = f32_from_f16(sbits);
+    int q = 0;
+    if (sf > 0.0f) {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    const long long page = (long long) p.page_table[pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        const_cast<int8_t*>(is_v ? p.v_q : p.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) const_cast<uint16_t*>(is_v ? p.v_scale : p.k_scale)[row * groups + g] = sbits;
+    }
+    int8_t* hq = is_v ? host.v_q : host.k_q;
+    uint16_t* hs = is_v ? host.v_scale : host.k_scale;
+    if (hq != nullptr && hs != nullptr) {
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        hq[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) hs[row * groups + g] = sbits;
+    }
+}
+
+__global__ void kv_append_q8_pair_ctrl_kernel(const PairChainCtrl* __restrict__ ctrl, int slot_mode,
+                                              const int32_t* __restrict__ step, const float* __restrict__ kcur,
+                                              const float* __restrict__ vcur, int kv_heads, int head_dim, int page_size,
+                                              int step_stride, int cur_stride) {
+    const int j = (int) blockIdx.z >> 1;
+    const int lim = slot_mode == 0 ? ctrl->T_total : (slot_mode == 1 ? ctrl->lT0 : ctrl->lT1);
+    if (j >= lim) return;
+    const bool use_s1 = (slot_mode == 2) || (slot_mode == 0 && j >= ctrl->lT0);
+    const QsaAttnPools& p = use_s1 ? ctrl->st1_pools : ctrl->st0_pools;
+    const KvHostPools& host = use_s1 ? ctrl->host1 : ctrl->host0;
+    step += (size_t) j * step_stride;
+    kcur += (size_t) j * cur_stride;
+    vcur += (size_t) j * cur_stride;
+    const long long pos = (long long) __ldg(step + kStepPos);
+    const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
+    const bool is_v = (blockIdx.z & 1) == 1;
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __shared__ float warp_max[2];
+    if ((t & 31) == 0) warp_max[t >> 5] = a;
+    __syncthreads();
+    const float amax = fmaxf(warp_max[0], warp_max[1]);
+    const uint16_t sbits = f16_from_f32(amax / 127.0f);
+    const float sf = f32_from_f16(sbits);
+    int q = 0;
+    if (sf > 0.0f) {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    const long long page = (long long) p.page_table[pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        const_cast<int8_t*>(is_v ? p.v_q : p.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) const_cast<uint16_t*>(is_v ? p.v_scale : p.k_scale)[row * groups + g] = sbits;
     }
     if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
@@ -244,6 +335,31 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
         k_q, v_q, k_scale, v_scale, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
         k_scratch, v_scratch);
     check("kv_gather_q8 launch");
+}
+
+void kv_append_q8_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const int32_t* step, int step_stride,
+                       const float* kcur, const float* vcur, int cur_stride, int cap_S, bool k_only,
+                       const QsaShapes& s, void* stream) {
+    validate(s, "kv_append_q8_meta");
+    if (cap_S < 1 || !meta || !slot_qsa) return;
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP),
+                    (unsigned) (k_only ? cap_S : 2 * cap_S));
+    kv_append_q8_meta_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        meta, slot_qsa, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, step_stride,
+        cur_stride, k_only ? 1 : 0);
+    check("kv_append_q8_meta launch");
+}
+
+void kv_append_q8_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const int32_t* step, int step_stride,
+                            const float* kcur, const float* vcur, int cur_stride, int cap_S, const QsaShapes& s,
+                            void* stream) {
+    validate(s, "kv_append_q8_pair_ctrl");
+    if (cap_S < 1 || !ctrl) return;
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * cap_S));
+    kv_append_q8_pair_ctrl_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        ctrl, slot_mode, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, step_stride,
+        cur_stride);
+    check("kv_append_q8_pair_ctrl launch");
 }
 
 }  // namespace strata::kernels

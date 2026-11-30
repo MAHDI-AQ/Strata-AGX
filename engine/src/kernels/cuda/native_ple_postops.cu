@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_ple_postops.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -86,6 +87,28 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
     const float activation = sum / (1.0f + expf(-sum));
     conv[c] = activation;
     // Exact hidden/result alias is safe: each thread owns one element.
+    result[c] = __fadd_rn(hidden[c], __fadd_rn(gated[c], activation));
+}
+
+__global__ void conv_residual_meta_kernel(const BatchStepMeta* __restrict__ meta, float* const* __restrict__ slot_hists,
+                                          int row_t, const float* __restrict__ normalized,
+                                          const uint16_t* __restrict__ weights, const float* __restrict__ hidden,
+                                          const float* __restrict__ gated, float* __restrict__ conv,
+                                          float* __restrict__ result) {
+    if (row_t >= meta->active_S) return;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D) return;
+    const float* history = slot_hists[meta->row_slot[row_t]];
+    float sum = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float x = k == 3 ? normalized[c] : history[c * HISTORY + 3 * k];
+        const float w = __half2float(__ushort_as_half(weights[c * 4 + k]));
+        const float term = __fmul_rn(x, w);
+        sum = k == 0 ? term : __fadd_rn(sum, term);
+    }
+    const float activation = sum / (1.0f + expf(-sum));
+    conv[c] = activation;
     result[c] = __fadd_rn(hidden[c], __fadd_rn(gated[c], activation));
 }
 // ---- the batch: T tokens, the same arithmetic per element as the kernels above
@@ -252,6 +275,22 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     launch_check();
     native_gr_rms_norm_weighted(b.gated,w.norm_conv,b.normalized,N,H,NG_RMS_EPS,stream);
     conv_residual_kernel<<<D/256,256,0,st>>>(history,b.normalized,w.conv1d_f16,hidden,b.gated,b.conv,b.result);
+    launch_check();
+}
+
+void native_ple_postops_meta(const float* projected_key, const float* hidden, const float* value,
+                             int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                             const PleWeights& w, const NativePlePostopsBuffers& b, void* stream) {
+    if (!stream || !meta || !slot_hists) throw std::invalid_argument("native PLE postops meta: null stream or meta");
+    native_gr_rms_norm_weighted(projected_key, w.norm_key, b.key, N, H, NG_RMS_EPS, stream);
+    native_gr_rms_norm_weighted(hidden, w.norm_query, b.query, N, H, NG_RMS_EPS, stream);
+    auto st = static_cast<cudaStream_t>(stream);
+    gate_kernel<<<H, 512, 0, st>>>(b.key, b.query, b.gate, 1.0f / std::sqrt(float(N)));
+    broadcast_kernel<<<D / 256, 256, 0, st>>>(value, b.gate, b.gated);
+    launch_check();
+    native_gr_rms_norm_weighted(b.gated, w.norm_conv, b.normalized, N, H, NG_RMS_EPS, stream);
+    conv_residual_meta_kernel<<<D / 256, 256, 0, st>>>(meta, slot_hists, row_t, b.normalized, w.conv1d_f16,
+                                                       hidden, b.gated, b.conv, b.result);
     launch_check();
 }
 
