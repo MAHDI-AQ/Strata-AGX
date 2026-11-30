@@ -1701,10 +1701,12 @@ class StrataEngine:
                     self.__init__(*self.spawn)
                     break
                 except RuntimeError:
-                    try:
-                        self.proc.wait(timeout=60)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
+                    proc = self.proc
+                    if proc is not None:
+                        try:
+                            proc.wait(timeout=60)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
                     if i == tries - 1:
                         raise
                     print(f"[strata] the engine did not start (try {i + 1} of {tries}); again in "

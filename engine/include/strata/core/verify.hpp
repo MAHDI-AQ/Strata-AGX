@@ -500,6 +500,7 @@ private:
     std::map<BatchKey, cudaGraphExec_t> exec_bm_, exec_bm_long_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     bool last_batch_sel_long_ = false;
     std::map<BatchKey, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
+    std::map<BatchKey, int> bm_pinned_;      ///< in-flight pipelined group keys (launch -> deferred commit)
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
@@ -563,6 +564,11 @@ private:
     std::map<BatchKey, cudaGraphExec_t> save_bm_, dcommit_bm_;
     bool capture_deferred(const int* rows, int S, int hbase, std::string& err);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
+    void pin_batch_key(const BatchKey& k) { ++bm_pinned_[k]; }
+    void unpin_batch_key(const BatchKey& k) {
+        const auto it = bm_pinned_.find(k);
+        if (it != bm_pinned_.end() && --it->second <= 0) bm_pinned_.erase(it);
+    }
     bool evict_batch_graph(const BatchKey& keep, bool& evicted, std::string& err);
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits, and then (a
     /// single-request window, `keep_t` > 0) the graphs of the other window sizes, largest first (#3702): a window size
@@ -589,7 +595,7 @@ private:
 #endif
     void note_prio_fork(cudaStream_t from);
     void note_prio_tail(cudaStream_t on, int prio);
-    void apply_node_priorities(cudaGraph_t graph, int T);
+    bool apply_node_priorities(cudaGraph_t graph, int T);
     void collect_profile();   ///< STRATA_VERIFY_PROFILE: add the last window's stamps to prof_sum_
     void accumulate_profile(const unsigned long long* stamps);
     void accumulate_profile_inner(const unsigned long long* stamps);   ///< one window's stamps (host copy) into prof_sum_
