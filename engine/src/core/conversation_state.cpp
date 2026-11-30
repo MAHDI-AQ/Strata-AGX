@@ -266,14 +266,14 @@ void prefault_host_slab(void* p, size_t n) {
 #endif
 }
 
-// Per-GPU 2x8 MiB pinned DMA staging ring (0 VRAM) so 4-GPU saves/restores run concurrently without
-// serializing on global CkptAsync::mu or forcing pageable driver bounce staging.
+// Per-GPU pinned DMA staging ring (0 VRAM): 2x8 MiB for checkpoint pool, or 2x32 MiB when
+// STRATA_KV_PARK_RING=1 so 4-GPU KV/checkpoint saves pipeline continuously across segments.
 struct DeviceDmaRing {
     static constexpr size_t kSlots = 2;
-    static constexpr size_t kSlotBytes = size_t(8) << 20;
-    static constexpr size_t kSliceBytes = size_t(4) << 20;
     std::mutex mu;
     void* host[kSlots] = {};
+    size_t slot_bytes = 0;
+    size_t slice_bytes = 0;
     cudaStream_t stream = nullptr;
     cudaEvent_t ev[kSlots] = {};
     int dev = -1;
@@ -281,9 +281,22 @@ struct DeviceDmaRing {
 
     bool ensure(int d) {
         if (failed) return false;
-        if (stream != nullptr && dev == d) return true;
+        const size_t want_slot = conversation_detail::kv_park_ring_on() ? (size_t(32) << 20) : (size_t(8) << 20);
+        const size_t want_slice = conversation_detail::kv_park_ring_on() ? (size_t(16) << 20) : (size_t(4) << 20);
+        if (stream != nullptr && dev == d && slot_bytes >= want_slot) return true;
+        if (stream != nullptr && dev == d && slot_bytes < want_slot) {
+            (void) cudaStreamSynchronize(stream);
+            for (size_t j = 0; j < kSlots; ++j) {
+                if (host[j]) (void) cudaFreeHost(host[j]);
+                if (ev[j]) (void) cudaEventDestroy(ev[j]);
+                host[j] = nullptr; ev[j] = nullptr;
+            }
+            (void) cudaStreamDestroy(stream);
+            stream = nullptr;
+            slot_bytes = 0;
+        }
         for (size_t i = 0; i < kSlots; ++i) {
-            if (cudaHostAlloc(&host[i], kSlotBytes, cudaHostAllocPortable) != cudaSuccess ||
+            if (cudaHostAlloc(&host[i], want_slot, cudaHostAllocPortable) != cudaSuccess ||
                 cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
                 for (size_t j = 0; j < kSlots; ++j) {
                     if (host[j]) (void) cudaFreeHost(host[j]);
@@ -304,6 +317,8 @@ struct DeviceDmaRing {
             failed = true;
             return false;
         }
+        slot_bytes = want_slot;
+        slice_bytes = want_slice;
         dev = d;
         return true;
     }
@@ -314,36 +329,8 @@ DeviceDmaRing& device_dma_ring(int dev) {
 }
 
 bool dma_ring_d2h(int dev, uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
-    DeviceDmaRing& r = device_dma_ring(dev);
-    std::lock_guard<std::mutex> lk(r.mu);
-    if (!r.ensure(dev)) return false;
-    const uint8_t* src = static_cast<const uint8_t*>(src_dev);
-    size_t queued = 0, slot_off[DeviceDmaRing::kSlots] = {}, slot_len[DeviceDmaRing::kSlots] = {};
-    for (size_t o = 0; o < n; o += DeviceDmaRing::kSliceBytes, ++queued) {
-        const size_t s = queued & 1;
-        if (queued >= DeviceDmaRing::kSlots) {
-            const cudaError_t ew = cudaEventSynchronize(r.ev[s]);
-            if (ew != cudaSuccess) { error = cudaGetErrorString(ew); return false; }
-            std::memcpy(dst_host + slot_off[s], r.host[s], slot_len[s]);
-            core::progress_beat();
-        }
-        const size_t k = std::min(DeviceDmaRing::kSliceBytes, n - o);
-        if (cudaMemcpyAsync(r.host[s], src + o, k, cudaMemcpyDeviceToHost, r.stream) != cudaSuccess ||
-            cudaEventRecord(r.ev[s], r.stream) != cudaSuccess) {
-            error = cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        slot_off[s] = o;
-        slot_len[s] = k;
-    }
-    for (size_t rem = (queued > 1 ? queued - 2 : 0); rem < queued; ++rem) {
-        const size_t s = rem & 1;
-        const cudaError_t ew = cudaEventSynchronize(r.ev[s]);
-        if (ew != cudaSuccess) { error = cudaGetErrorString(ew); return false; }
-        std::memcpy(dst_host + slot_off[s], r.host[s], slot_len[s]);
-        core::progress_beat();
-    }
-    return true;
+    conversation_detail::DmaRingBatch batch(dev);
+    return batch.enqueue_d2h(dst_host, src_dev, n, error) && batch.finish(error);
 }
 
 bool dma_ring_h2d(int dev, void* dst_dev, const uint8_t* src_host, size_t n, std::string& error) {
@@ -352,14 +339,14 @@ bool dma_ring_h2d(int dev, void* dst_dev, const uint8_t* src_host, size_t n, std
     if (!r.ensure(dev)) return false;
     uint8_t* dst = static_cast<uint8_t*>(dst_dev);
     size_t queued = 0;
-    for (size_t o = 0; o < n; o += DeviceDmaRing::kSliceBytes, ++queued) {
+    for (size_t o = 0; o < n; o += r.slice_bytes, ++queued) {
         const size_t s = queued & 1;
         if (queued >= DeviceDmaRing::kSlots) {
             const cudaError_t ew = cudaEventSynchronize(r.ev[s]);
             if (ew != cudaSuccess) { error = cudaGetErrorString(ew); return false; }
             core::progress_beat();
         }
-        const size_t k = std::min(DeviceDmaRing::kSliceBytes, n - o);
+        const size_t k = std::min(r.slice_bytes, n - o);
         std::memcpy(r.host[s], src_host + o, k);
         if (cudaMemcpyAsync(dst + o, r.host[s], k, cudaMemcpyHostToDevice, r.stream) != cudaSuccess ||
             cudaEventRecord(r.ev[s], r.stream) != cudaSuccess) {
@@ -1111,4 +1098,128 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
         return ConversationRestore::transfer_failed;
     return ConversationRestore::restored;
 }
+
+namespace conversation_detail {
+
+bool kv_park_ring_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_KV_PARK_RING");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+#endif
+}
+
+DmaRingBatch::DmaRingBatch(int dev) noexcept : dev_(dev) {}
+
+DmaRingBatch::~DmaRingBatch() {
+    if (!locked_) return;
+    DeviceDmaRing* r = static_cast<DeviceDmaRing*>(ring_);
+    if (dirty_ && r != nullptr && r->stream != nullptr) {
+        (void) cudaStreamSynchronize(r->stream);
+    }
+    if (r != nullptr) r->mu.unlock();
+    locked_ = false;
+}
+
+bool DmaRingBatch::ensure_locked() {
+    if (locked_) return true;
+    if (fallback_) return false;
+    DeviceDmaRing& r = device_dma_ring(dev_);
+    r.mu.lock();
+    if (!r.ensure(dev_)) {
+        r.mu.unlock();
+        fallback_ = true;
+        return false;
+    }
+    ring_ = &r;
+    locked_ = true;
+    return true;
+}
+
+bool DmaRingBatch::flush_active_slot(std::string& error) {
+    DeviceDmaRing* r = static_cast<DeviceDmaRing*>(ring_);
+    if (items_[slot_].empty()) return true;
+    if (cudaEventRecord(r->ev[slot_], r->stream) != cudaSuccess) {
+        error = std::string("conversation dma ring record: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    dirty_ = true;
+    const int next = slot_ ^ 1;
+    slot_ = next;
+    if (!items_[next].empty()) {
+        const cudaError_t ew = cudaEventSynchronize(r->ev[next]);
+        if (ew != cudaSuccess) {
+            error = std::string("conversation dma ring sync: ") + cudaGetErrorString(ew);
+            return false;
+        }
+        const uint8_t* src_base = static_cast<const uint8_t*>(r->host[next]);
+        for (const Item& it : items_[next]) {
+            std::memcpy(it.dst, src_base + it.slot_off, it.len);
+        }
+        items_[next].clear();
+        fill_[next] = 0;
+        core::progress_beat();
+    }
+    return true;
+}
+
+bool DmaRingBatch::enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
+    if (n == 0) return true;
+    if (!ensure_locked()) return false;
+    DeviceDmaRing* r = static_cast<DeviceDmaRing*>(ring_);
+    const uint8_t* src = static_cast<const uint8_t*>(src_dev);
+    size_t off = 0;
+    while (off < n) {
+        if (fill_[slot_] >= r->slot_bytes && !flush_active_slot(error)) return false;
+        const size_t chunk = std::min(n - off, r->slot_bytes - fill_[slot_]);
+        uint8_t* dst_slot = static_cast<uint8_t*>(r->host[slot_]) + fill_[slot_];
+        if (cudaMemcpyAsync(dst_slot, src + off, chunk, cudaMemcpyDeviceToHost, r->stream) != cudaSuccess) {
+            error = std::string("conversation dma ring D2H: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        items_[slot_].push_back({dst_host + off, fill_[slot_], chunk});
+        fill_[slot_] += chunk;
+        off += chunk;
+        dirty_ = true;
+    }
+    return true;
+}
+
+bool DmaRingBatch::finish(std::string& error) {
+    if (!locked_) return true;
+    DeviceDmaRing* r = static_cast<DeviceDmaRing*>(ring_);
+    if (!items_[slot_].empty()) {
+        if (cudaEventRecord(r->ev[slot_], r->stream) != cudaSuccess) {
+            error = std::string("conversation dma ring tail record: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        slot_ ^= 1;
+    }
+    for (int k : {slot_, slot_ ^ 1}) {
+        if (items_[k].empty()) continue;
+        const cudaError_t ew = cudaEventSynchronize(r->ev[k]);
+        if (ew != cudaSuccess) {
+            error = std::string("conversation dma ring tail sync: ") + cudaGetErrorString(ew);
+            return false;
+        }
+        const uint8_t* src_base = static_cast<const uint8_t*>(r->host[k]);
+        for (const Item& it : items_[k]) {
+            std::memcpy(it.dst, src_base + it.slot_off, it.len);
+        }
+        items_[k].clear();
+        fill_[k] = 0;
+        core::progress_beat();
+    }
+    dirty_ = false;
+    r->mu.unlock();
+    locked_ = false;
+    return true;
+}
+
+}  // namespace conversation_detail
+
 } // namespace strata::core
