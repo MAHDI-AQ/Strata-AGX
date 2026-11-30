@@ -19,6 +19,9 @@
 #include <cstdint>
 
 namespace strata::kernels {
+struct BatchStepMeta;
+struct SlotQsaPtrs;
+struct PairChainCtrl;
 
 struct QsaAttnPools {
     const uint16_t* k_pool = nullptr;   ///< fp16 [page][kv_head][page_size][head_dim], or null when int8
@@ -83,5 +86,12 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
 /// over rows.p[z] - one launch instead of one per query, the same per-query arithmetic (bit-identical outputs).
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+
+void qsa_decode_attn_batch_meta(const float* q, const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa,
+                                const int32_t* ids, const int32_t* steps, int64_t cap, int kv_mode, const QsaShapes& s,
+                                float* scratch, float* attn, int64_t cap_S, void* stream);
+
+void qsa_decode_attn_pair_ctrl(const float* q, const PairChainCtrl* ctrl, const int32_t* ids, const int32_t* steps,
+                               int64_t cap, int kv_mode, const QsaShapes& s, float* scratch, float* attn, void* stream);
 
 }  // namespace strata::kernels

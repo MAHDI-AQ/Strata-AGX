@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -825,7 +826,9 @@ template <int PER>
 __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
                                                               int64_t cap, int32_t* __restrict__ ids,
-                                                              float tau_prune = 0.0f) {
+                                                              float tau_prune = 0.0f,
+                                                              const BatchStepMeta* __restrict__ meta = nullptr) {
+    if (meta != nullptr && (int) blockIdx.x >= meta->active_S) return;
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_warp[33];
     __shared__ int s_digit, s_above;
@@ -994,7 +997,9 @@ template <bool ONLY_FAILED = false>
 __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                int64_t cap, int32_t* __restrict__ ids,
-                                                               float tau_prune = 0.0f) {
+                                                               float tau_prune = 0.0f,
+                                                               const BatchStepMeta* __restrict__ meta = nullptr) {
+    if (meta != nullptr && (int) blockIdx.x >= meta->active_S) return;
     if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
@@ -1229,6 +1234,26 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
 
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
 // single-query call of block_scores_multi_kernel (qsa_block_scores_slots).
+template <bool FP16 = false>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_runs_meta_kernel(
+    const BatchStepMeta* __restrict__ meta, const SlotQsaPtrs* __restrict__ slot_qsa,
+    const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
+    float* __restrict__ out, bool early_exit) {
+    const int r = blockIdx.y;
+    if (r >= meta->n_runs) return;
+    const int first = meta->run_first[r];
+    const int ntok = meta->run_ntok[r];
+    const SlotQsaPtrs& sq = slot_qsa[meta->row_slot[first]];
+    for (int off = 0; off < ntok; off += MQ) {
+        const int m = ntok - off < MQ ? (ntok - off) : MQ;
+        block_scores_multi_body<FP16>(sq.idx_pooled, sq.idx_dead,
+                                      q_idx + (size_t) (first + off) * IDX_HEADS * IDX_DIM,
+                                      steps + (size_t) (first + off) * kStepCount, m, max_blocks,
+                                      out + (size_t) (first + off) * max_blocks, early_exit, QsaScoreRows{});
+        if (off + MQ < ntok) __syncthreads();
+    }
+}
+
 struct ScoreSlotKeys {
     const float* pooled[MQ];
     const float* dead[MQ];
@@ -4171,6 +4196,69 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
         reinterpret_cast<const int*>(base + L.tiles));
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa two-pass check: %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void qsa_block_scores_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,
+                           const int32_t* steps, int64_t cap_S, int cap_runs, int64_t max_blocks, const QsaShapes& s,
+                           float* scores, void* stream, bool pooled_fp16) {
+    (void) cap_S;
+    if (cap_runs <= 0 || !meta || !slot_qsa) return;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
+        std::fprintf(stderr, "qsa_block_scores_meta: unsupported geometry\n");
+        std::exit(1);
+    }
+    const bool early = scores_early_exit();
+    const dim3 grid(256u, (unsigned) cap_runs);
+    if (pooled_fp16)
+        block_scores_runs_meta_kernel<true><<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+            meta, slot_qsa, q_idx, steps, max_blocks, scores, early);
+    else
+        block_scores_runs_meta_kernel<false><<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+            meta, slot_qsa, q_idx, steps, max_blocks, scores, early);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_meta: %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void qsa_block_topk_meta(const BatchStepMeta* meta, const float* scores, const int32_t* steps, int64_t cap_S,
+                         int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids, void* stream) {
+    if (cap_S <= 0 || !meta) return;
+    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
+        std::fprintf(stderr, "qsa_block_topk_meta: unsupported geometry or cap\n");
+        std::exit(1);
+    }
+    const int64_t fit = (int64_t) TK_T * TK_PER;
+    const float tau_prune = qsa_tau_prune();
+    if (max_blocks > fit)
+        block_topk_wide_kernel<false><<<(unsigned) cap_S, TK_T, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids, tau_prune, meta);
+    else
+        block_topk_reg_kernel<TK_PER><<<(unsigned) cap_S, TK_T, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids, tau_prune, meta);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk_meta: %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void qsa_block_topk_long_meta(const BatchStepMeta* meta, const float* scores, const int32_t* steps, int64_t cap_S,
+                              int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
+                              int32_t* multi_scratch) {
+    (void) multi_scratch;
+    if (cap_S <= 0 || !meta) return;
+    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
+        std::fprintf(stderr, "qsa_block_topk_long_meta: unsupported geometry or cap\n");
+        std::exit(1);
+    }
+    const float tau_prune = qsa_tau_prune();
+    if (max_blocks > (int64_t) TK_T * TK_PER_MAX)
+        block_topk_wide_kernel<false><<<(unsigned) cap_S, TK_T, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids, tau_prune, meta);
+    else if (max_blocks <= (int64_t) TK_T * TK_PER)
+        block_topk_reg_kernel<TK_PER><<<(unsigned) cap_S, TK_T, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids, tau_prune, meta);
+    else
+        block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) cap_S, TK_T, 0, (cudaStream_t) stream>>>(
+            scores, steps, max_blocks, cap, ids, tau_prune, meta);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk_long_meta: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {

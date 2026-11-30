@@ -3,6 +3,10 @@
 #include "strata/kernels/rope_scaling.hpp"
 
 namespace strata::kernels {
+struct BatchStepMeta;
+struct BatchCommitMeta;
+struct SlotQsaPtrs;
+struct PairChainCtrl;
 
 // Configure before session construction/capture. Disabled independently of the
 // native QSA norm/gate switch; existing captures retain their selected kernels.
@@ -68,5 +72,22 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream);
+
+void native_qsa_indexer_append_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* raw,
+                                    const int32_t* step_base, int step_stride, const float* gamma, float epsilon,
+                                    const QsaShapes& shapes, bool pooled_fp16, int64_t max_cells_ref,
+                                    const RopeScaling& scaling, int cap_runs, void* stream);
+
+void native_qsa_indexer_append_steps_layers_meta(const BatchCommitMeta* cmeta, const SlotQsaPtrs* slot_qsa_table,
+                                                 int n_slots, const float* dc_idx, int64_t qsa0, int64_t R,
+                                                 const int32_t* commitd_base, int64_t CB,
+                                                 const float* const* gammas_dev, int n_layers, float epsilon,
+                                                 const QsaShapes& shapes, bool pooled_fp16, int64_t max_cells_ref,
+                                                 const RopeScaling& scaling, int cap_runs, void* stream);
+
+void native_qsa_indexer_append_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const float* raw,
+                                         const int32_t* step_base, int step_stride, const float* gamma, float epsilon,
+                                         const QsaShapes& shapes, bool pooled_fp16, int64_t max_cells_ref,
+                                         const RopeScaling& scaling, void* stream);
 
 } // namespace strata::kernels

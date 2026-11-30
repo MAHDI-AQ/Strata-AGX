@@ -2,6 +2,7 @@
 #include "strata/kernels/ple.hpp"
 
 namespace strata::kernels {
+struct BatchStepMeta;
 
 // Fixed qwen4exp single-token geometry: embd=2560, streams=4, history=9,
 // convolution kernel=4/dilation=3. All buffers are caller-owned and capture-safe.
@@ -41,5 +42,8 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
 /// as the per-token path's copies leave it for the commit.
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                                    float* query_norm, float* gated, float* gate, int T, float* snap, void* stream);
+void native_ple_postops_meta(const float* projected_key, const float* hidden, const float* value,
+                             int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                             const PleWeights& weights, const NativePlePostopsBuffers& buffers, void* stream);
 
 } // namespace strata::kernels

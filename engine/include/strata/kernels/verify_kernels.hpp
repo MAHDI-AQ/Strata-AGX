@@ -19,6 +19,11 @@
 #include <cstdint>
 
 namespace strata::kernels {
+struct BatchStepMeta;
+struct BatchCommitMeta;
+struct SlotGdnPtrs;
+struct SlotQsaPtrs;
+struct PairChainCtrl;
 
 /// The most rows one verify / batch window holds (8; 16 in the CUDA / HIP builds, window_limits.hpp).  A window of up to
 /// kVerifyNarrowT rows runs the kernels it always ran.
@@ -240,5 +245,32 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 /// selects exactly what window_ids selects.  CUDA / HIP only.
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
+
+void gdn_conv_l2_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, const float* qkv, const float* conv_w,
+                      float* h, int channels, int qk_heads, float eps, bool commit, int cap_S, int cap_runs,
+                      void* stream);
+void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, const float* h, int conv_channels,
+                        const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y,
+                        int h_k, int h_v, const int32_t* n_keep_one, int cap_runs, void* stream,
+                        void* xq_out = nullptr, int t_out_begin = 0);
+void dc_save_rows_meta(const BatchStepMeta* meta, float* dc_qkv, float* dc_h, float* dc_gate, float* dc_beta,
+                       float* dc_idx, float* dc_hist, const float* qkv_L, const float* h_L, const float* gate_L,
+                       const float* beta_L, const float* idx_L, const float* hist_snap, int64_t R, int64_t gdn0,
+                       int64_t nG_stage, int64_t qsa0, int64_t nQ_stage, int64_t C, int64_t HV, int64_t ID,
+                       int64_t HS, int64_t MT, bool ple, void* stream);
+bool gdn_commit_layers_meta(const BatchCommitMeta* cmeta, const SlotGdnPtrs* slot_gdn_table, int n_slots,
+                            int64_t n_gdn_stage, int64_t gdn0, int64_t R, const float* dc_qkv, const float* dc_h,
+                            const float* dc_gate, const float* dc_beta, const int32_t* commitd_base, int64_t CB,
+                            int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream);
+void copy_tail_snaps_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, float* tail_snap_b,
+                          int64_t nQall, int64_t qi, int64_t ts_floats, int cap_S, void* stream);
+void copy_indexed_ple_meta(float* const* slot_ple_hist, const float* dc_hist, int64_t hs,
+                           const int32_t* commitd_base, int64_t CB, const BatchCommitMeta* cmeta,
+                           int cap_runs, void* stream);
+void window_ids_floor_pair_ctrl(int32_t* steps, int window, int32_t* ids, int64_t ids_stride,
+                                const int32_t* floor0, const PairChainCtrl* ctrl, void* stream);
+void mtp_select_indirect(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev,
+                         float* R_dst, int32_t* tok_dst, const PairChainCtrl* ctrl, int j, void* stream,
+                         const float* probs);
 
 }  // namespace strata::kernels

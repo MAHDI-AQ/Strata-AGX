@@ -1,5 +1,6 @@
 // src/kernels/cuda/kv_stream.cu - see include/strata/kernels/kv_stream.hpp.
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 
@@ -33,18 +34,19 @@ struct Runs {
     int n;
 };
 
-Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
+__host__ __device__ Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
+    const int q4_per_head = (int) (s.head_dim / QK4_0) * (int) sizeof(block_q4_0);
     Runs r{};
     if (fmt == kKvHybrid) {   // K8V4: int8 K codes, their scales, rotated q4_0 V
         const int codes = rows * (int) s.head_dim, scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
-        const int v = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
+        const int v = rows * q4_per_head;
         r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = codes;
         r.src[1] = (const uint8_t*) host.k_scale; r.dst[1] = (uint8_t*) slots.k_scale; r.len[1] = scales;
         r.src[2] = (const uint8_t*) host.v_q4;    r.dst[2] = (uint8_t*) slots.v_q4;    r.len[2] = v;
         r.n = 3;
     } else if (fmt == kKvQ4) {
-        const int bytes = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
+        const int bytes = rows * q4_per_head;
         r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
         r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
         r.n = 2;
@@ -257,6 +259,28 @@ __global__ void copy_batch_kernel(KvResolveBatchDev b) {
     copy_one(b.map[s], b.r[s], blockIdx.x, gridDim.x);
 }
 
+__global__ void __launch_bounds__(RT) resolve_meta_kernel(
+    const BatchStepMeta* __restrict__ meta, const SlotQsaPtrs* __restrict__ slot_qsa,
+    const int32_t* __restrict__ ids, const int32_t* __restrict__ steps, int cap, int page_size) {
+    const int r = (int) blockIdx.x;
+    if (r >= meta->n_runs) return;
+    const SlotQsaPtrs& sq = slot_qsa[meta->run_slot[r]];
+    if (sq.kv_mode != 1 || !sq.host.present() || sq.map.n_slots < RT) return;
+    const int first = meta->run_first[r];
+    resolve_one(sq.map, ids + (long long) first * cap, steps + (long long) first * kStepCount,
+                meta->run_ntok[r], cap, page_size);
+}
+
+__global__ void copy_meta_kernel(
+    const BatchStepMeta* __restrict__ meta, const SlotQsaPtrs* __restrict__ slot_qsa,
+    int fmt, QsaShapes s) {
+    const int r = (int) blockIdx.y;
+    if (r >= meta->n_runs) return;
+    const SlotQsaPtrs& sq = slot_qsa[meta->run_slot[r]];
+    if (sq.kv_mode != 1 || !sq.host.present() || sq.map.ctl[2] == 0) return;
+    copy_one(sq.map, runs_of(sq.attn_pools, sq.host, fmt, s), blockIdx.x, gridDim.x);
+}
+
 __global__ void init_identity_kernel(KvStreamMap m) {
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     const long long st = (long long) gridDim.x * blockDim.x;
@@ -387,6 +411,26 @@ void kv_stream_resolve_batch(const KvResolveBatch& b, int64_t cap, const QsaShap
     }();
     copy_batch_kernel<<<dim3(32, b.n), wide ? 256 : 128, 0, (cudaStream_t) stream>>>(d);
     check("copy_batch");
+}
+
+void kv_stream_resolve_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const int32_t* ids,
+                            const int32_t* steps, int cap_runs, int fmt, int64_t cap, const QsaShapes& s,
+                            void* stream) {
+    if (cap_runs <= 0 || !meta || !slot_qsa || !ids || !steps) return;
+    if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
+        std::fprintf(stderr, "kv_stream_resolve_meta: scale run must be a multiple of 16 bytes\n");
+        std::exit(1);
+    }
+    resolve_meta_kernel<<<(unsigned) cap_runs, RT, 0, (cudaStream_t) stream>>>(
+        meta, slot_qsa, ids, steps, (int) cap, (int) s.page_size);
+    check("resolve_meta");
+    static const bool wide = [] {
+        const char* v = std::getenv("STRATA_KV_STREAM_WIDE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    copy_meta_kernel<<<dim3(32, (unsigned) cap_runs), wide ? 256 : 128, 0, (cudaStream_t) stream>>>(
+        meta, slot_qsa, fmt, s);
+    check("copy_meta");
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {

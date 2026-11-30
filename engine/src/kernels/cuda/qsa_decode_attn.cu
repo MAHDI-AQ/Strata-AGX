@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/geometry.hpp"
@@ -425,8 +426,14 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* _
                                                                   float* __restrict__ part_acc,
                                                                   float* __restrict__ part_m,
                                                                   float* __restrict__ part_l, int n_chunks, int cap,
-                                                                  long long scratch_stride) {
-    attn_chunk_body<KV_MODE, false, false, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+                                                                  long long scratch_stride,
+                                                                  const BatchStepMeta* __restrict__ meta = nullptr,
+                                                                  const SlotQsaPtrs* __restrict__ slot_qsa = nullptr,
+                                                                  const PairChainCtrl* __restrict__ pair_ctrl = nullptr) {
+    if (meta != nullptr && (int) blockIdx.z >= meta->active_S) return;
+    const QsaAttnPools p = pair_ctrl != nullptr ? (blockIdx.z == 0 ? pair_ctrl->st0_pools : pair_ctrl->st1_pools)
+                           : (meta != nullptr ? slot_qsa[meta->row_slot[blockIdx.z]].attn_pools : rows.p[blockIdx.z]);
+    attn_chunk_body<KV_MODE, false, false, false>(q, p, ids, step, n_kv_heads, page_size, scale,
                                                   part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
@@ -1209,8 +1216,13 @@ template <bool SPLIT_HEAD>
 __global__ void __launch_bounds__(THREADS, 4) attn_chunk_rows_q4_fast_kernel(
     const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
     int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
-    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
-    attn_chunk_q4_fast_body<SPLIT_HEAD, false>(q, rows.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
+    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride,
+    const BatchStepMeta* __restrict__ meta = nullptr, const SlotQsaPtrs* __restrict__ slot_qsa = nullptr,
+    const PairChainCtrl* __restrict__ pair_ctrl = nullptr) {
+    if (meta != nullptr && (int) blockIdx.z >= meta->active_S) return;
+    const QsaAttnPools p = pair_ctrl != nullptr ? (blockIdx.z == 0 ? pair_ctrl->st0_pools : pair_ctrl->st1_pools)
+                           : (meta != nullptr ? slot_qsa[meta->row_slot[blockIdx.z]].attn_pools : rows.p[blockIdx.z]);
+    attn_chunk_q4_fast_body<SPLIT_HEAD, false>(q, p, ids, step, n_kv_heads, page_size, scale,
                                                part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
@@ -2058,6 +2070,124 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn_batch_rows: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+template <int U = kMergeU>
+__global__ void __launch_bounds__(HD) attn_merge_v2_meta_kernel(
+    const float* __restrict__ part_acc, const float* __restrict__ part_m, const float* __restrict__ part_l,
+    int n_chunks, const int32_t* __restrict__ steps, float* __restrict__ attn, long long scratch_stride,
+    const BatchStepMeta* __restrict__ meta) {
+    if (meta != nullptr && (int) blockIdx.y >= meta->active_S) return;
+    part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
+    part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
+    part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
+    attn += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
+    const int width = __ldg(steps + (size_t) blockIdx.y * kStepCount + kStepWidth);
+    const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
+    const int h = blockIdx.x;
+    const int kvh = h / G, hl = h % G;
+    const int d = threadIdx.x;
+    const size_t base = (size_t) kvh * (size_t) n_chunks * G + (size_t) hl;
+    const float* pm = part_m + base;
+    const float* pl = part_l + base;
+    const float* pa = part_acc + base * HD + (size_t) d;
+    const int n_full = n_act - n_act % U;
+    float M = -FLT_MAX;
+    for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
+    if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
+    float L = 0.0f, acc = 0.0f;
+    for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
+    if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
+    merge_epilogue_fwht_gate(acc, L, h, gridDim.x, blockIdx.y, d, attn, nullptr, nullptr, false);
+}
+
+void qsa_decode_attn_batch_meta(const float* q, const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa,
+                                const int32_t* ids, const int32_t* steps, int64_t cap, int kv_mode, const QsaShapes& s,
+                                float* scratch, float* attn, int64_t cap_S, void* stream) {
+    if (cap_S <= 0 || !meta || !slot_qsa) return;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
+        std::fprintf(stderr, "qsa_decode_attn_batch_meta: unsupported geometry or missing buffers\n");
+        std::exit(1);
+    }
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    float* part_acc = scratch;
+    float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const float scale = 1.0f / sqrtf((float) HD);
+    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) cap_S);
+    cudaStream_t st = (cudaStream_t) stream;
+    QsaAttnPoolsRows dummy_rows{};
+#define STRATA_ATTN_META(M) attn_chunk_rows_kernel<M><<<grid, THREADS, 0, st>>>(q, dummy_rows, ids, steps, \
+        (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, \
+        meta, slot_qsa, nullptr)
+    if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+        if ((long long) n_chunks * s.n_head_kv * cap_S < 128) {
+            const dim3 grid_split((unsigned) n_chunks, (unsigned) (s.n_head_kv * 2), (unsigned) cap_S);
+            attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
+        } else {
+            attn_chunk_rows_q4_fast_kernel<false><<<grid, THREADS, 0, st>>>(
+                q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
+        }
+    } else if (kv_mode == 3) STRATA_ATTN_META(3);
+    else if (kv_mode == 2) STRATA_ATTN_META(2);
+    else if (kv_mode == 1) STRATA_ATTN_META(1);
+    else STRATA_ATTN_META(0);
+#undef STRATA_ATTN_META
+    attn_merge_v2_meta_kernel<<<dim3((unsigned) s.n_head, (unsigned) cap_S), HD, 0, st>>>(
+        part_acc, part_m, part_l, n_chunks, steps, attn, stride, meta);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_batch_meta: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void qsa_decode_attn_pair_ctrl(const float* q, const PairChainCtrl* ctrl, const int32_t* ids, const int32_t* steps,
+                               int64_t cap, int kv_mode, const QsaShapes& s, float* scratch, float* attn, void* stream) {
+    if (!ctrl) return;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps) {
+        std::fprintf(stderr, "qsa_decode_attn_pair_ctrl: unsupported geometry or missing buffers\n");
+        std::exit(1);
+    }
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    float* part_acc = scratch;
+    float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const float scale = 1.0f / sqrtf((float) HD);
+    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, 2u);
+    cudaStream_t st = (cudaStream_t) stream;
+    QsaAttnPoolsRows dummy_rows{};
+#define STRATA_ATTN_PCTRL(M) attn_chunk_rows_kernel<M><<<grid, THREADS, 0, st>>>(q, dummy_rows, ids, steps, \
+        (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, \
+        nullptr, nullptr, ctrl)
+    if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+        if ((long long) n_chunks * s.n_head_kv * 2 < 128) {
+            const dim3 grid_split((unsigned) n_chunks, (unsigned) (s.n_head_kv * 2), 2u);
+            attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+        } else {
+            attn_chunk_rows_q4_fast_kernel<false><<<grid, THREADS, 0, st>>>(
+                q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+        }
+    } else if (kv_mode == 3) STRATA_ATTN_PCTRL(3);
+    else if (kv_mode == 2) STRATA_ATTN_PCTRL(2);
+    else if (kv_mode == 1) STRATA_ATTN_PCTRL(1);
+    else STRATA_ATTN_PCTRL(0);
+#undef STRATA_ATTN_PCTRL
+    launch_merge_mut(attn_merge_v2(), part_acc, part_m, part_l, n_chunks, steps, attn, stride, (unsigned) s.n_head,
+                     2u, st);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_pair_ctrl: %s\n", cudaGetErrorString(e));
         std::exit(1);
     }
 }
