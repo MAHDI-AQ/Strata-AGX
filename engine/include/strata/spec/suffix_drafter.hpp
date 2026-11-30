@@ -39,11 +39,14 @@ public:
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
+    uint64_t hash64() const { return hash64_; }
+    static uint64_t step_hash64(uint64_t h, int32_t tok);
 
 private:
     struct Slot {
         uint64_t key = 0;             // trigram hash + 1 (0 = empty)
         uint32_t pos[WAYS] = {};      // end positions, most recent first
+        uint32_t epoch = 0;           // STRATA_SUFFIX_EPOCH_TABLE: valid iff == epoch_
         uint8_t n = 0;
     };
     Slot* find_slot(uint64_t key, bool insert);
@@ -54,6 +57,9 @@ private:
     std::vector<Slot> table_;
     size_t mask_ = 0;
     int last_match_ = 0;
+    uint32_t epoch_ = 1;
+    uint64_t hash64_ = 0;
+    bool epoch_mode_ = false;
 };
 
 }  // namespace strata::spec
