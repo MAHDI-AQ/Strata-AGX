@@ -1867,7 +1867,10 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
     const OnDevice on_device(device_);
     const int64_t per_row = 1 + 4 + g_->n_head;
     if (pf_cap_ < (int64_t) max_t_ * per_row) {
-        if (pf_dev_) cudaFree(pf_dev_);
+        if (pf_dev_) {
+            if (cs_) (void) cudaStreamSynchronize(cs_);
+            cudaFree(pf_dev_);
+        }
         pf_dev_ = nullptr;
         pf_cap_ = 0;
         if (cudaMalloc((void**) &pf_dev_, (size_t) (max_t_ * per_row) * sizeof(int32_t)) != cudaSuccess) {
@@ -1946,7 +1949,10 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync && n > 0) {
         if (pf_cap_ < n * per_row) {
-            if (pf_dev_) cudaFree(pf_dev_);
+            if (pf_dev_) {
+                if (cs_) (void) cudaStreamSynchronize(cs_);
+                cudaFree(pf_dev_);
+            }
             pf_dev_ = nullptr;
             pf_cap_ = 0;
             if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
@@ -1960,6 +1966,10 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         int32_t* stp = tk + n;
         int32_t* ps = stp + 4 * n;
         for (int64_t i = 0; i < n; ++i) {
+            if (n_vocab_ > 0 && (next_tokens[i] < 0 || next_tokens[i] >= n_vocab_)) {
+                err = "mtp prefill: token id out of range";
+                return false;
+            }
             const int64_t cell = cell0 + i;
             tk[i] = next_tokens[i];
             stp[i * 4 + 0] = (int32_t) cell;
@@ -2008,6 +2018,10 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         if (cell0 + c + T <= first_needed) continue;
         if (!capture_prefill(T, err)) return false;
         for (int t = 0; t < T; ++t) {
+            if (n_vocab_ > 0 && (next_tokens[c + t] < 0 || next_tokens[c + t] >= n_vocab_)) {
+                err = "mtp prefill: token id out of range";
+                return false;
+            }
             const int64_t cell = cell0 + c + t;
             h_tok_[t] = next_tokens[c + t];
             h_step_[t * 4 + 0] = (int32_t) cell;
