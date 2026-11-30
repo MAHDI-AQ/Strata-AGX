@@ -26,6 +26,8 @@
 #include <cstdint>
 
 namespace strata::kernels {
+struct BatchStepMeta;
+struct SlotQsaPtrs;
 
 /// The host copy of one layer's K/V: device-mapped pointers (UVA) into pinned memory, identity layout
 /// `[block][kv_head][page_size][head_dim]`. All null when the layer is fully resident.
@@ -38,6 +40,9 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 
@@ -146,5 +151,10 @@ struct KvResolveBatch {
     int n = 0;
 };
 void kv_stream_resolve_batch(const KvResolveBatch& b, int64_t cap, const QsaShapes& s, void* stream);
+
+/// Collapsed batch window KV resolve: reads slot runs and per-slot stream maps/hosts from BatchStepMeta & SlotQsaPtrs.
+void kv_stream_resolve_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const int32_t* ids,
+                            const int32_t* steps, int cap_runs, int fmt, int64_t cap, const QsaShapes& s,
+                            void* stream);
 
 }  // namespace strata::kernels

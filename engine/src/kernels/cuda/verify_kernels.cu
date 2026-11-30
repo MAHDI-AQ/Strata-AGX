@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/emulate.hpp"
@@ -91,6 +92,20 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_groups_kernel(GdnConvGroups grp
     const int f = grp.first[gi];
     gdn_conv_l2_body(blockIdx.x, t, const_cast<float*>(grp.hist[gi]), qkv + (size_t) f * C, w, h + (size_t) f * C,
                      C, qk_heads, eps, 0, commit);
+}
+
+__global__ void __launch_bounds__(S) gdn_conv_l2_meta_kernel(const BatchStepMeta* __restrict__ meta,
+                                                             const SlotGdnPtrs* __restrict__ slot_gdn,
+                                                             const float* __restrict__ qkv,
+                                                             const float* __restrict__ w, float* __restrict__ h,
+                                                             int C, int qk_heads, float eps, bool commit) {
+    const int gi = blockIdx.z;
+    if (gi >= meta->n_runs) return;
+    const int t = blockIdx.y;
+    if (t >= meta->run_ntok[gi]) return;
+    const int f = meta->run_first[gi];
+    float* hist = slot_gdn[meta->run_slot[gi]].conv;
+    gdn_conv_l2_body(blockIdx.x, t, hist, qkv + (size_t) f * C, w, h + (size_t) f * C, C, qk_heads, eps, 0, commit);
 }
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
@@ -254,6 +269,52 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* 
                          h_v, n);
 }
 
+__global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_meta_kernel(
+    const BatchCommitMeta* __restrict__ cmeta, const SlotGdnPtrs* __restrict__ slot_gdn_table, int n_slots,
+    int n_gdn_stage, long long gdn0, long long R, const float* __restrict__ dc_h, const float* __restrict__ dc_gate,
+    const float* __restrict__ dc_beta, int C, int h_k, int h_v, const int32_t* __restrict__ commitd_base,
+    long long CB) {
+    const int z = (int) blockIdx.z;
+    const int r = z / n_gdn_stage;
+    const int local_gi = z % n_gdn_stage;
+    if (r >= cmeta->n_runs) return;
+    const int slot = cmeta->run_slot[r];
+    const int n = commitd_base[(size_t) slot * CB];
+    if (n <= 0) return;
+    const int first = cmeta->run_first[r];
+    const long long row = (gdn0 + local_gi) * R + cmeta->hbase + first;
+    const SlotGdnPtrs& sg = slot_gdn_table[(size_t) local_gi * n_slots + slot];
+    gdn_step_commit_body(sg.state, dc_h + (size_t) row * C, C, dc_gate + (size_t) row * h_v,
+                         dc_beta + (size_t) row * h_v, h_k, h_v, n);
+}
+
+__global__ void gdn_conv_commit_layers_meta_kernel(
+    const BatchCommitMeta* __restrict__ cmeta, const SlotGdnPtrs* __restrict__ slot_gdn_table, int n_slots,
+    long long gdn0, long long R, const float* __restrict__ dc_qkv, int C,
+    const int32_t* __restrict__ commitd_base, long long CB) {
+    const int r = (int) blockIdx.z;
+    if (r >= cmeta->n_runs) return;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int local_gi = (int) blockIdx.y;
+    const int slot = cmeta->run_slot[r];
+    const int n = commitd_base[(size_t) slot * CB];
+    if (n <= 0) return;
+    const int first = cmeta->run_first[r];
+    const long long row = (gdn0 + local_gi) * R + cmeta->hbase + first;
+    float* hist = slot_gdn_table[(size_t) local_gi * n_slots + slot].conv;
+    const float* qkv = dc_qkv + (size_t) row * C;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;
+        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+
 // engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
 __global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long long hist_stride, const float* __restrict__ qkv0,
                                               long long qkv_stride, int C, const int32_t* __restrict__ n_keep) {
@@ -345,9 +406,21 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      const float* __restrict__ gamma, float eps,
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin,
-                                                                     GdnQ81* __restrict__ xq, GdnGroups grp = {}) {
-    const int f = (grp.n > 0) ? grp.first[blockIdx.y] : 0;
-    if (grp.n > 0) {   // group blockIdx.y - its slot's state and its rows of the window's buffers
+                                                                     GdnQ81* __restrict__ xq, GdnGroups grp = {},
+                                                                     const BatchStepMeta* __restrict__ meta = nullptr,
+                                                                     const SlotGdnPtrs* __restrict__ slot_gdn = nullptr) {
+    if (meta != nullptr && (int) blockIdx.y >= meta->n_runs) return;
+    const int f = meta != nullptr ? meta->run_first[blockIdx.y] : ((grp.n > 0) ? grp.first[blockIdx.y] : 0);
+    if (meta != nullptr) {
+        const int gi = blockIdx.y;
+        state = slot_gdn[meta->run_slot[gi]].state;
+        hbuf += (size_t) f * C;
+        gate += (size_t) f * h_v;
+        beta += (size_t) f * h_v;
+        z += (size_t) f * S * h_v;
+        y += (size_t) f * S * h_v;
+        T = meta->run_ntok[gi];
+    } else if (grp.n > 0) {   // group blockIdx.y - its slot's state and its rows of the window's buffers
         const int gi = blockIdx.y;
         state = grp.state[gi];
         hbuf += (size_t) f * C;
@@ -779,7 +852,8 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
 
 __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t stride, const int32_t* __restrict__ ids,
                                   const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
-                                  int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
+                                  int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p,
+                                  int32_t* const* out_ind = nullptr, float* const* out_p_ind = nullptr) {
     const int row = *row_dev;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += (int64_t) gridDim.x * blockDim.x)
         R_dst[i] = R_src[(size_t) row * stride + i];
@@ -787,9 +861,11 @@ __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t strid
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const int32_t tok = ids[row];
         *tok_dst = tok;
-        if (probs != nullptr && out_p != nullptr) ((volatile float*) out_p)[j] = probs[row];
+        float* op = out_p_ind != nullptr ? *out_p_ind : out_p;
+        int32_t* oo = out_ind != nullptr ? *out_ind : out;
+        if (probs != nullptr && op != nullptr) ((volatile float*) op)[j] = probs[row];
         __threadfence_system();
-        if (out != nullptr) ((volatile int32_t*) out)[j] = tok;
+        if (oo != nullptr) ((volatile int32_t*) oo)[j] = tok;
     }
 }
 
@@ -1198,11 +1274,222 @@ __global__ void window_ids_floor_kernel(int32_t* steps, int window, int32_t* ids
 }
 }  // namespace
 
+__global__ void window_ids_floor_pair_ctrl_kernel(int32_t* steps, int window, int32_t* ids, long long stride,
+                                                  const volatile int32_t* floor0,
+                                                  const PairChainCtrl* __restrict__ ctrl) {
+    const int q = blockIdx.y;
+    int32_t* st = steps + q * 4;
+    const int n_kv = st[1];
+    const volatile int32_t* fl = (q == 0) ? floor0 : (const volatile int32_t*) ctrl->m_floor1;
+    const int fval = fl != nullptr ? *fl : 0;
+    const int start = strata::kernels::window_start(n_kv, window, fval);
+    const int width = n_kv - start;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < width; j += gridDim.x * blockDim.x)
+        ids[q * stride + j] = start + j;
+    __syncthreads();
+    if (blockIdx.x == 0 && threadIdx.x == 0) st[3] = width;
+}
+
+__global__ void dc_save_rows_meta_kernel(const BatchStepMeta* __restrict__ meta,
+                                         float* __restrict__ dc_qkv, float* __restrict__ dc_h,
+                                         float* __restrict__ dc_gate, float* __restrict__ dc_beta,
+                                         float* __restrict__ dc_idx, float* __restrict__ dc_hist,
+                                         const float* __restrict__ qkv_L, const float* __restrict__ h_L,
+                                         const float* __restrict__ gate_L, const float* __restrict__ beta_L,
+                                         const float* __restrict__ idx_L, const float* __restrict__ hist_snap,
+                                         long long R, long long gdn0, long long nG_stage, long long qsa0,
+                                         long long nQ_stage, long long C, long long HV, long long ID, long long HS,
+                                         long long MT, int ple) {
+    const int act = meta->active_S;
+    if (act <= 0) return;
+    const long long hb = meta->hbase;
+    const long long qkv_w = act * C;
+    const long long gb_w = act * HV;
+    const long long idx_w = act * ID;
+    const long long total_gdn = nG_stage * (2 * qkv_w + 2 * gb_w);
+    const long long total_qsa = nQ_stage * idx_w;
+    const long long total_ple = ple ? (act * HS) : 0;
+    const long long total = total_gdn + total_qsa + total_ple;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long) gridDim.x * blockDim.x) {
+        if (i < total_gdn) {
+            const long long per_g = 2 * qkv_w + 2 * gb_w;
+            const long long lgi = i / per_g;
+            const long long gi = gdn0 + lgi;
+            long long rem = i - lgi * per_g;
+            if (rem < qkv_w) {
+                dc_qkv[(gi * R + hb) * C + rem] = qkv_L[gi * MT * C + rem];
+            } else if ((rem -= qkv_w) < qkv_w) {
+                dc_h[(gi * R + hb) * C + rem] = h_L[gi * MT * C + rem];
+            } else if ((rem -= qkv_w) < gb_w) {
+                dc_gate[(gi * R + hb) * HV + rem] = gate_L[gi * MT * HV + rem];
+            } else {
+                rem -= gb_w;
+                dc_beta[(gi * R + hb) * HV + rem] = beta_L[gi * MT * HV + rem];
+            }
+        } else if (i < total_gdn + total_qsa) {
+            const long long qi_rem = i - total_gdn;
+            const long long lqi = qi_rem / idx_w;
+            const long long qi = qsa0 + lqi;
+            const long long off = qi_rem - lqi * idx_w;
+            dc_idx[(qi * R + hb) * ID + off] = idx_L[qi * MT * ID + off];
+        } else {
+            const long long off = i - total_gdn - total_qsa;
+            dc_hist[hb * HS + off] = hist_snap[off];
+        }
+    }
+}
+
+__global__ void copy_tail_snaps_meta_kernel(const BatchStepMeta* __restrict__ meta,
+                                            const SlotQsaPtrs* __restrict__ slot_qsa,
+                                            float* __restrict__ tail_snap_b, long long nQall, long long qi,
+                                            long long ts_floats) {
+    const int row = blockIdx.x;
+    if (row >= meta->active_S || !meta->row_is_run_head[row]) return;
+    const int slot = meta->row_slot[row];
+    const float4* src = reinterpret_cast<const float4*>(slot_qsa[slot].idx_tail);
+    float4* dst = reinterpret_cast<float4*>(tail_snap_b + ((size_t) slot * nQall + qi) * ts_floats);
+    const long long n4 = ts_floats / 4;
+    for (long long i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
+}
+
+__global__ void copy_indexed_ple_meta_kernel(float* const* __restrict__ slot_ple_hist,
+                                             const float* __restrict__ dc_hist, long long hs,
+                                             const int32_t* __restrict__ commitd_base, long long CB,
+                                             const BatchCommitMeta* __restrict__ cmeta) {
+    const int r = blockIdx.y;
+    if (r >= cmeta->n_runs) return;
+    const int slot = cmeta->run_slot[r];
+    const int idx = commitd_base[(size_t) slot * CB + 1];
+    if (idx < 0) return;
+    const int first = cmeta->run_first[r];
+    const float4* src = reinterpret_cast<const float4*>(dc_hist + ((size_t) cmeta->hbase + first + idx) * hs);
+    float4* dst = reinterpret_cast<float4*>(slot_ple_hist[slot]);
+    const long long n4 = hs / 4;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4;
+         i += (long long) gridDim.x * blockDim.x)
+        dst[i] = src[i];
+}
+
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream) {
     window_ids_floor_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(steps, window, ids, (long long) ids_stride,
                                                                                     floor_cell);
     check("window_ids_floor");
+}
+
+void window_ids_floor_pair_ctrl(int32_t* steps, int window, int32_t* ids, int64_t ids_stride,
+                                const int32_t* floor0, const PairChainCtrl* ctrl, void* stream) {
+    window_ids_floor_pair_ctrl_kernel<<<dim3(8, 2u), 256, 0, (cudaStream_t) stream>>>(
+        steps, window, ids, (long long) ids_stride, floor0, ctrl);
+    check("window_ids_floor_pair_ctrl");
+}
+
+void gdn_conv_l2_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, const float* qkv, const float* conv_w,
+                      float* h, int channels, int qk_heads, float eps, bool commit, int cap_S, int cap_runs,
+                      void* stream) {
+    if (cap_S < 1 || cap_runs < 1 || !meta || !slot_gdn) return;
+    gdn_conv_l2_meta_kernel<<<dim3((unsigned) (channels / S), (unsigned) cap_S, (unsigned) cap_runs), S, 0,
+                              (cudaStream_t) stream>>>(meta, slot_gdn, qkv, conv_w, h, channels, qk_heads, eps, commit);
+    check("gdn_conv_l2_meta");
+}
+
+void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, const float* h, int conv_channels,
+                        const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y,
+                        int h_k, int h_v, const int32_t* n_keep_one, int cap_runs, void* stream,
+                        void* xq_out, int t_out_begin) {
+    if (cap_runs < 1 || !meta || !slot_gdn) return;
+    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+    const dim3 g1((unsigned) h_v, (unsigned) cap_runs), b1(S, RG);
+    const bool keep = n_keep_one != nullptr;
+    if (xq) {
+        if (keep)
+            gdn_step_norm_multi_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, n_keep_one, t_out_begin, xq,
+                GdnGroups{}, meta, slot_gdn);
+        else
+            gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, t_out_begin, xq,
+                GdnGroups{}, meta, slot_gdn);
+    } else {
+        if (keep)
+            gdn_step_norm_multi_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, n_keep_one, 0, nullptr,
+                GdnGroups{}, meta, slot_gdn);
+        else
+            gdn_step_norm_multi_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr,
+                GdnGroups{}, meta, slot_gdn);
+    }
+    check("gdn_step_norm_meta");
+}
+
+void dc_save_rows_meta(const BatchStepMeta* meta, float* dc_qkv, float* dc_h, float* dc_gate, float* dc_beta,
+                       float* dc_idx, float* dc_hist, const float* qkv_L, const float* h_L, const float* gate_L,
+                       const float* beta_L, const float* idx_L, const float* hist_snap, int64_t R, int64_t gdn0,
+                       int64_t nG_stage, int64_t qsa0, int64_t nQ_stage, int64_t C, int64_t HV, int64_t ID,
+                       int64_t HS, int64_t MT, bool ple, void* stream) {
+    if (!meta) return;
+    dc_save_rows_meta_kernel<<<256, 256, 0, (cudaStream_t) stream>>>(
+        meta, dc_qkv, dc_h, dc_gate, dc_beta, dc_idx, dc_hist, qkv_L, h_L, gate_L, beta_L, idx_L, hist_snap,
+        (long long) R, (long long) gdn0, (long long) nG_stage, (long long) qsa0, (long long) nQ_stage,
+        (long long) C, (long long) HV, (long long) ID, (long long) HS, (long long) MT, ple ? 1 : 0);
+    check("dc_save_rows_meta");
+}
+
+bool gdn_commit_layers_meta(const BatchCommitMeta* cmeta, const SlotGdnPtrs* slot_gdn_table, int n_slots,
+                            int64_t n_gdn_stage, int64_t gdn0, int64_t R, const float* dc_qkv, const float* dc_h,
+                            const float* dc_gate, const float* dc_beta, const int32_t* commitd_base, int64_t CB,
+                            int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream) {
+    static const bool per_layer = [] {
+        const char* sp = std::getenv("STRATA_GDN_SPLIT");
+        const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
+        const char* dbg = std::getenv("STRATA_DBG_GDN");
+        return (sp && sp[0] == '1') || (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+    }();
+    if (per_layer || !cmeta || !slot_gdn_table || n_gdn_stage <= 0 || cap_runs <= 0 || n_max < 1 ||
+        n_max > kVerifyLongT || h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
+        return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    gdn_conv_commit_layers_meta_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_gdn_stage,
+                                              (unsigned) cap_runs),
+                                         256, 0, st>>>(
+        cmeta, slot_gdn_table, n_slots, (long long) gdn0, (long long) R, dc_qkv, conv_channels, commitd_base,
+        (long long) CB);
+    gdn_step_commit_layers_meta_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) (n_gdn_stage * cap_runs)), dim3(32, RG),
+                                         0, st>>>(
+        cmeta, slot_gdn_table, n_slots, (int) n_gdn_stage, (long long) gdn0, (long long) R, dc_h, dc_gate, dc_beta,
+        conv_channels, h_k, h_v, commitd_base, (long long) CB);
+    check("gdn_commit_layers_meta");
+    return true;
+}
+
+void copy_tail_snaps_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, float* tail_snap_b,
+                          int64_t nQall, int64_t qi, int64_t ts_floats, int cap_S, void* stream) {
+    if (!meta || !slot_qsa || !tail_snap_b || cap_S < 1 || (ts_floats & 3) != 0) return;
+    copy_tail_snaps_meta_kernel<<<(unsigned) cap_S, 256, 0, (cudaStream_t) stream>>>(
+        meta, slot_qsa, tail_snap_b, (long long) nQall, (long long) qi, (long long) ts_floats);
+    check("copy_tail_snaps_meta");
+}
+
+void copy_indexed_ple_meta(float* const* slot_ple_hist, const float* dc_hist, int64_t hs,
+                           const int32_t* commitd_base, int64_t CB, const BatchCommitMeta* cmeta,
+                           int cap_runs, void* stream) {
+    if (!slot_ple_hist || !dc_hist || !cmeta || cap_runs < 1 || (hs & 3) != 0) return;
+    const int64_t n4 = hs / 4;
+    const int blocks = (int) std::min<int64_t>(64, std::max<int64_t>(1, (n4 + 255) / 256));
+    copy_indexed_ple_meta_kernel<<<dim3((unsigned) blocks, (unsigned) cap_runs), 256, 0, (cudaStream_t) stream>>>(
+        slot_ple_hist, dc_hist, (long long) hs, commitd_base, (long long) CB, cmeta);
+    check("copy_indexed_ple_meta");
+}
+
+void mtp_select_indirect(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev,
+                         float* R_dst, int32_t* tok_dst, const PairChainCtrl* ctrl, int j, void* stream,
+                         const float* probs) {
+    mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        R_src, R_stride, ids, row_dev, R_dst, tok_dst, nullptr, j, probs, nullptr,
+        &ctrl->m_out1, &ctrl->m_prob1);
+    check("mtp_select_indirect");
 }
 
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {

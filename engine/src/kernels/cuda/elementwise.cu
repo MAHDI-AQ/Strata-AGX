@@ -1,5 +1,6 @@
 // src/kernels/cuda/elementwise.cu - P2.S5's glue kernels.  See the header for why each exists.
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include "strata/kernels/bf16_bits.hpp"
@@ -233,6 +234,18 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
     }
 }
 
+__global__ void copy_mapped_handoff_meta_kernel(float* dst_base, const float* src_base, long long hb_stride,
+                                                long long sub_off, long long row_elems,
+                                                const BatchStepMeta* __restrict__ meta, int dst_at_hbase) {
+    const long long n4 = ((long long) meta->active_S * row_elems) / 4;
+    const long long off = (long long) meta->hbase * hb_stride + sub_off;
+    float4* dst = reinterpret_cast<float4*>(dst_at_hbase ? (dst_base + off) : dst_base);
+    const float4* src = reinterpret_cast<const float4*>(dst_at_hbase ? src_base : (src_base + off));
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
 __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
@@ -418,6 +431,20 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
     copy_i32_from_mapped_kernel<<<bx < 1 ? 1 : bx, 128, 0, (cudaStream_t) stream>>>(
         dst, (const volatile int32_t*) src, n);
     check_launch("copy_i32_from_mapped");
+}
+
+void copy_mapped_handoff_meta(float* dst, const float* src, int64_t hb_stride, int64_t sub_off,
+                              int64_t row_elems, const BatchStepMeta* meta, bool dst_at_hbase, void* stream) {
+    if (!meta || row_elems <= 0) return;
+    if ((row_elems & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0 ||
+        (hb_stride & 3) != 0 || (sub_off & 3) != 0) {
+        std::fprintf(stderr, "copy_mapped_handoff_meta: alignment/divisibility error\n");
+        std::exit(1);
+    }
+    copy_mapped_handoff_meta_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(
+        dst, src, (long long) hb_stride, (long long) sub_off, (long long) row_elems, meta,
+        dst_at_hbase ? 1 : 0);
+    check_launch("copy_mapped_handoff_meta");
 }
 
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {

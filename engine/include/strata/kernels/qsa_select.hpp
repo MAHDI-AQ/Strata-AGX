@@ -22,6 +22,8 @@
 #include <cstdint>
 
 namespace strata::kernels {
+struct BatchStepMeta;
+struct SlotQsaPtrs;
 
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
 /// Batch windows: query q's own indexer keys - pooled[q], dead[q] (q < n <= 8).
@@ -127,5 +129,14 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
                         void* scratch, void* stream);
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
+
+void qsa_block_scores_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,
+                           const int32_t* steps, int64_t cap_S, int cap_runs, int64_t max_blocks, const QsaShapes& s,
+                           float* scores, void* stream, bool pooled_fp16);
+void qsa_block_topk_meta(const BatchStepMeta* meta, const float* scores, const int32_t* steps, int64_t cap_S,
+                         int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids, void* stream);
+void qsa_block_topk_long_meta(const BatchStepMeta* meta, const float* scores, const int32_t* steps, int64_t cap_S,
+                              int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
+                              int32_t* multi_scratch);
 
 }  // namespace strata::kernels

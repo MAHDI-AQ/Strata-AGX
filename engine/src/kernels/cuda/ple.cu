@@ -14,6 +14,7 @@
 // The opt-in native BF16 path replaces only ple_value with the pinned CUDA single-token BF16/F32 MMVF.
 // A separate opt-in native postops path follows the pinned CUDA arithmetic after both projections.
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -50,6 +51,30 @@ __global__ void history_advance_kernel(float* __restrict__ history, const float*
     float* column = history + (size_t) channel * NG_HIST;
     for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
     column[NG_HIST - 1] = normalized[channel];
+}
+
+__global__ void history_advance_meta_kernel(int row_t, const BatchStepMeta* __restrict__ meta,
+                                            float* const* __restrict__ slot_hists,
+                                            const float* __restrict__ normalized) {
+    if (row_t >= meta->active_S) return;
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= NG_HC_DIM) return;
+    float* column = slot_hists[meta->row_slot[row_t]] + (size_t) channel * NG_HIST;
+    for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
+    column[NG_HIST - 1] = normalized[channel];
+}
+
+__global__ void hist_snap_meta_kernel(int row_t, const BatchStepMeta* __restrict__ meta,
+                                      float* const* __restrict__ slot_hists, float* __restrict__ hist_snap,
+                                      long long hs) {
+    if (row_t >= meta->active_S) return;
+    const float* src = slot_hists[meta->row_slot[row_t]];
+    float* dst = hist_snap + (long long) row_t * hs;
+    const long long n4 = hs / 4;
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x)
+        d4[i] = s4[i];
 }
 
 __device__ __forceinline__ uint16_t bf16_bits(float f) {
@@ -408,6 +433,41 @@ void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* strea
     const int64_t n = rows * PLE_HEAD_DIM;
     if (n <= 0) return;
     ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+}
+
+void ple_block_projected_meta(const float* projected_key, const float* projected_value, const float* hidden,
+                              int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                              const PleWeights& w, PleOut& out, void* scratch, void* stream) {
+    if (!projected_key || !projected_value || !hidden || !meta || !slot_hists || !out.result || !scratch) return;
+    const int n_embd = NG_N_EMBD, hc_dim = NG_HC_DIM;
+    float* d_scratch = (float*) scratch;
+    float* d_key = d_scratch;
+    float* d_query = d_key + hc_dim;
+    float* d_norm = d_query + hc_dim;
+    float* d_gated = d_norm + hc_dim;
+    float* d_conv = d_gated + hc_dim;
+    float* d_value = d_conv + hc_dim;
+    float* d_gate = d_value + n_embd;
+    float* norm_dst = out.normalized ? out.normalized : d_norm;
+    NativePlePostopsBuffers buffers{d_query, norm_dst, d_gate, d_gated, norm_dst, d_conv, out.result};
+    native_ple_postops_meta(projected_key, hidden, projected_value, row_t, meta, slot_hists, w, buffers, stream);
+}
+
+void ple_history_advance_meta(int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                              const float* normalized, void* stream) {
+    if (!meta || !slot_hists || !normalized)
+        throw std::invalid_argument("ple_history_advance_meta: null input");
+    history_advance_meta_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(
+        row_t, meta, slot_hists, normalized);
+    ck(cudaGetLastError(), "history advance meta launch");
+}
+
+void ple_hist_snap_meta(int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                        float* hist_snap, int64_t hs, void* stream) {
+    if (!meta || !slot_hists || !hist_snap || (hs & 3) != 0) return;
+    const int blocks = (int) std::min<int64_t>(64, std::max<int64_t>(1, ((hs / 4) + 255) / 256));
+    hist_snap_meta_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(row_t, meta, slot_hists, hist_snap, (long long) hs);
+    ck(cudaGetLastError(), "hist snap meta launch");
 }
 
 }  // namespace strata::kernels

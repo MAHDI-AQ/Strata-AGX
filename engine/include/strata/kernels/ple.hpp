@@ -29,6 +29,7 @@
 #include <cstdint>
 
 namespace strata::kernels {
+struct BatchStepMeta;
 
 /// Opt in to pinned CUDA BF16/F32 MMVF for the PLE value projection only (default false).
 /// Configure before session capture; captured graphs retain their selected projection kernels.
@@ -128,5 +129,13 @@ bool ple_block_available();
 /// STRATA_PLE_COMPACT: `rows` raw IQ4_NL PLE rows (PleTable::gather_raw_iq4nl, PLE_ROW_BYTES each) to 160 floats each,
 /// the floats iq4nl_dequant_row writes (d times the code's value, one multiply), on `stream`.
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
+
+void ple_block_projected_meta(const float* projected_key, const float* projected_value, const float* hidden,
+                              int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                              const PleWeights& w, PleOut& out, void* scratch, void* stream);
+void ple_history_advance_meta(int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                              const float* normalized, void* stream);
+void ple_hist_snap_meta(int row_t, const BatchStepMeta* meta, float* const* slot_hists,
+                        float* hist_snap, int64_t hs, void* stream);
 
 }  // namespace strata::kernels

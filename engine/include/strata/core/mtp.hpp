@@ -21,6 +21,7 @@
 
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -294,8 +295,15 @@ private:
     bool capture_pair_chain(MtpDrafter& d1, int T0, int T1, int n_out, bool coupled, cudaGraphExec_t& out_exec,
                             std::string& err);
     struct PairChainGraph { const void* d1; const void* st1; const void* win_R1; int T0; int T1; int n_out;
-                            bool coupled; cudaGraphExec_t exec; };
+                            bool coupled; int front_tier; cudaGraphExec_t exec; };
     std::vector<PairChainGraph> pair_chain_exec_;
+    strata::kernels::PairChainCtrl* d_pair_ctrl_ = nullptr;
+    strata::kernels::PairChainCtrl* h_pair_ctrl_ring_ = nullptr;
+    int pair_ctrl_ring_idx_ = 0;
+    bool pair_ctrl_rec_ = false;
+    int pair_ctrl_slot_mode_ = 0;
+    const strata::kernels::PairChainCtrl* pair_ctrl_dev_ = nullptr;
+    bool ensure_pair_ctrl(std::string& err);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)

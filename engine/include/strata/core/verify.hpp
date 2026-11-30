@@ -23,6 +23,9 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include "strata/kernels/batch_meta.hpp"
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
@@ -101,6 +104,27 @@ public:
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
+    static bool graph_key_collapse_on() noexcept {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_GRAPH_KEY_COLLAPSE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static bool graph_s_tiers_on() noexcept {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_GRAPH_S_TIERS");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return graph_key_collapse_on() && on;
+    }
+    static int batch_s_tier(int S) noexcept {
+        if (S <= 1) return 1;
+        if (S <= 4) return 4;
+        if (S <= 8) return 8;
+        if (S <= 16) return 16;
+        return S;
+    }
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
@@ -504,7 +528,8 @@ private:
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     int last_rows_[strata::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
-    BatchKey bkey(const int* rows, int S, int hbase) const noexcept {   // #871: the doorbell variant has its own graphs
+    bool use_collapsed_batch_key(const int* rows, int S) const noexcept;
+    BatchKey legacy_bkey(const int* rows, int S, int hbase) const noexcept {
         BatchKey k;
         k.data[0] = hbase;
         const int n = S < strata::kernels::kWindowMaxT ? S : strata::kernels::kWindowMaxT;
@@ -512,6 +537,32 @@ private:
         k.data[(size_t) (n + 1)] = ar_off_ ? 1 : 0;
         k.len = n + 2;
         return k;
+    }
+    int effective_s_key(int S) const noexcept {
+        if (!graph_s_tiers_on()) return S;
+        const int t = batch_s_tier(S);
+        return t <= max_t_ ? t : S;
+    }
+    BatchKey bkey(const int* rows, int S, int hbase) const noexcept {   // #871: the doorbell variant has its own graphs
+        if (use_collapsed_batch_key(rows, S)) {
+            BatchKey k;
+            k.data[0] = -1;
+            k.data[1] = effective_s_key(S);
+            k.data[2] = ar_off_ ? 1 : 0;
+            k.len = 3;
+            return k;
+        }
+        return legacy_bkey(rows, S, hbase);
+    }
+    BatchKey persist_bkey(const int* rows, int S, int hbase) const noexcept {
+        if (use_collapsed_batch_key(rows, S)) {
+            BatchKey k;
+            k.data[0] = -2;
+            k.data[1] = effective_s_key(S);
+            k.len = 2;
+            return k;
+        }
+        return bkey(rows, S, hbase);
     }
     // batch_launch / batch_poll (with external serving, batch_serve runs on another thread: running and the served
     // layer count are atomics, set by batch_launch before running)
@@ -562,6 +613,28 @@ private:
     void* dc_arena_ = nullptr;
     int32_t *h_commitd_ = nullptr, *m_commitd_ = nullptr, *commitd_ = nullptr;
     std::map<BatchKey, cudaGraphExec_t> save_bm_, dcommit_bm_;
+    struct RetiredGraph {
+        cudaGraphExec_t exec[3] = {};
+        cudaEvent_t done = nullptr;
+    };
+    std::deque<RetiredGraph> retired_graphs_;
+    std::vector<cudaEvent_t> retire_event_pool_;
+    strata::kernels::BatchStepMeta* d_batch_step_meta_ = nullptr;
+    strata::kernels::BatchStepMeta* h_meta_ring_ = nullptr;
+    int meta_ring_idx_ = 0;
+    strata::kernels::BatchCommitMeta* d_commit_meta_ = nullptr;
+    strata::kernels::BatchCommitMeta* h_commit_meta_ring_ = nullptr;
+    int cmeta_ring_idx_ = 0;
+    strata::kernels::SlotGdnPtrs* d_slot_gdn_table_ = nullptr;
+    strata::kernels::SlotQsaPtrs* d_slot_qsa_table_ = nullptr;
+    float** d_slot_ple_hist_ = nullptr;
+    const float** d_qsa_gammas_ = nullptr;
+    int n_gdn_stage_ = 0, n_qsa_stage_ = 0, n_slots_table_ = 0;
+    int64_t qsa0_stage_ = 0;
+    std::vector<strata::kernels::SlotQsaPtrs> h_slot_qsa_table_;
+    bool batch_meta_collapsed_ = false;
+    int batch_cap_S_ = 0;
+    bool drain_retired_graphs(bool wait_one, std::string& err);
     bool capture_deferred(const int* rows, int S, int hbase, std::string& err);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
     void pin_batch_key(const BatchKey& k) { ++bm_pinned_[k]; }
