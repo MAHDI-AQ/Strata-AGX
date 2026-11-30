@@ -8271,6 +8271,13 @@ int lm_r_env() {            // 0 auto, 1 vram, 2 host
     }();
     return v;
 }
+bool lm_stage_r_vram() {   // opt-in: keep later-stage residual rows in VRAM across LB..LE
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_LM_STAGE_R_VRAM");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return v;
+}
 // VRAM left free while a prompt runs (the verify windows, the driver): 96 MiB when STRATA_PREFILL_LAYER_MAJOR=1 asked for the walk, 512 MiB when
 // it is on by default (a user who set nothing gets the wider margin)
 int64_t lm_margin_bytes(bool by_default) {
@@ -8425,7 +8432,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         return s >= min_s ? s : (int64_t) 0;
     };
     // a stage after the first: its rows arrive in R_host (the previous stage writes them there), so they stay there
-    const int mode = stage_lb_ > 0 ? 2 : lm_r_env();
+    // unless STRATA_LM_STAGE_R_VRAM=1 promotes them into VRAM across LB..LE when the whole super-chunk fits
+    const int mode = stage_lb_ > 0 ? (lm_stage_r_vram() ? 0 : 2) : lm_r_env();
     bool r_dev = false;
     int64_t s_use = 0;
     if (mode == 1) { s_use = fit(true); r_dev = true; }
@@ -8453,7 +8461,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     if (!host_grow(lb.idsw_host, lb.idsw_host_n, idsw) || !host_grow(lb.tab_host, lb.tab_host_n, tab)) {
         why = "no pinned RAM for the routing tables"; return 0;
     }
-    if (!r_dev) {
+    if (!r_dev || stage_lb_ > 0) {
         int32_t* rh = (int32_t*) lb.R_host;
         if (!host_grow(rh, lb.R_host_n, (size_t) s_use * D)) { why = "no pinned RAM for the residual rows"; lb.R_host = nullptr; return 0; }
         lb.R_host = (float*) rh;
@@ -9218,7 +9226,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 m.copy);
                 cudaEventRecord(lb.ev_in[c & 1], m.copy);
             };
+            auto issue_up_dev = [&](int64_t c) -> bool {
+                const int64_t TT = subs[(size_t) c].T;
+                const int64_t tt0 = subs[(size_t) c].t0;
+                if (cudaMemcpyAsync(lb.R + (size_t) tt0 * D, lb.R_host + (size_t) tt0 * D, (size_t) TT * D * 4,
+                                    cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
+                    err = "prefill (layer-major): the residual rows' upload failed";
+                    return false;
+                }
+                cudaEventRecord(lb.ev_in[c & 1], m.copy);
+                return true;
+            };
             if (!lb.r_dev && l > 0) issue_up(0);
+            else if (lb.r_dev && stage_lb_ > 0 && l == LB && !issue_up_dev(0)) return false;
             int64_t qsa_index = 0, gdn_index = 0;
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
@@ -9244,6 +9264,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     } else {
                         cudaStreamWaitEvent(cs, lb.ev_out[c & 1], 0);   // its last download (sub-chunk c - 2) is done
                     }
+                } else if (stage_lb_ > 0 && l == LB) {
+                    if (c + 1 < nc && !issue_up_dev(c + 1)) return false;
+                    cudaStreamWaitEvent(cs, lb.ev_in[c & 1], 0);
                 }
                 m.mixed = lb.mixed + t0 * N;
                 m.mixed_h = lb.mixed_h + t0 * N;   // the FFN half's FP16 rows stay for the layer's FP16 expert pass
