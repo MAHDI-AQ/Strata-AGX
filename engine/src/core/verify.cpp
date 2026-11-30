@@ -857,6 +857,8 @@ Verifier::~Verifier() {
     if (h_slot_hist_) cudaFreeHost(h_slot_hist_);
     if (h_counters_) cudaFreeHost(h_counters_);
     if (d_counters_) cudaFree(d_counters_);
+    if (h_hetero_rows_) cudaFreeHost(h_hetero_rows_);
+    if (d_hetero_rows_) cudaFree(d_hetero_rows_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
@@ -6234,6 +6236,123 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
             }
             strata::kernels::sample_tokens(head_logits_, S, (int) n_vocab_, pen ? slot_hist_d_ : nullptr, hlen,
                                            sp0, m_out_, cs_, d_counters_);
+            if (!sync) {
+                if (!ev_sample_ && cudaEventCreateWithFlags(&ev_sample_, cudaEventDisableTiming) != cudaSuccess) {
+                    err = "verify batch: sampler event creation failed"; return false;
+                }
+                if (cudaEventRecord(ev_sample_, cs_) != cudaSuccess) {
+                    err = "verify batch: sampler event record failed"; return false;
+                }
+                if (async_pending) *async_pending = true;
+                return true;
+            }
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+            return true;
+        }
+    }
+    static const bool hetero_batch_on = [] {
+        const char* v = std::getenv("STRATA_VERIFY_HETERO_BATCH");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (batch_rows_on && hetero_batch_on && S > 0) {
+        constexpr int kSlotHistMax = 4096;
+        const OnDevice on_dev(device_);
+        if (hetero_rows_cap_ < (size_t) S) {
+            if (h_hetero_rows_) { cudaFreeHost(h_hetero_rows_); h_hetero_rows_ = nullptr; }
+            if (d_hetero_rows_) { cudaFree(d_hetero_rows_); d_hetero_rows_ = nullptr; }
+            hetero_rows_cap_ = 0;
+            if (cudaHostAlloc((void**) &h_hetero_rows_, (size_t) S * sizeof(strata::kernels::HeteroSampleRow),
+                              cudaHostAllocDefault) != cudaSuccess ||
+                cudaMalloc((void**) &d_hetero_rows_, (size_t) S * sizeof(strata::kernels::HeteroSampleRow)) != cudaSuccess) {
+                err = "verify batch: hetero sampler buffer allocation failed";
+                return false;
+            }
+            hetero_rows_cap_ = (size_t) S;
+        }
+        if (counters_cap_ < (size_t) S) {
+            if (h_counters_) { cudaFreeHost(h_counters_); h_counters_ = nullptr; }
+            if (d_counters_) { cudaFree(d_counters_); d_counters_ = nullptr; }
+            counters_cap_ = 0;
+            if (cudaHostAlloc((void**) &h_counters_, (size_t) S * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess ||
+                cudaMalloc((void**) &d_counters_, (size_t) S * sizeof(uint64_t)) != cudaSuccess) {
+                err = "verify batch: counter buffer allocation failed";
+                return false;
+            }
+            counters_cap_ = (size_t) S;
+        }
+        int max_hlen = 0;
+        bool any_pen = false, any_draw = false;
+        for (int t = 0; t < S; ++t) {
+            h_counters_[t] = (uint64_t) last_pos_b_[t];
+            strata::kernels::HeteroSampleRow& hr = h_hetero_rows_[t];
+            hr = {};
+            hr.sp = slot_sp_[(size_t) last_rows_[t]];
+            const bool pen = hr.sp.penalty_last_n > 0 &&
+                             (hr.sp.penalty_repeat != 1.0f || hr.sp.penalty_freq != 0.0f || hr.sp.penalty_present != 0.0f);
+            const bool bias = hr.sp.logit_bias != nullptr;
+            const bool greedy = hr.sp.greedy || hr.sp.temperature <= 0.0f;
+            if (greedy && !pen && !bias) {
+                hr.mode = 0;
+                continue;
+            }
+            any_draw = true;
+            hr.mode = greedy ? 1 : 2;
+            hr.sp.counter = (uint64_t) last_pos_b_[t];
+            if (pen) {
+                any_pen = true;
+                max_hlen = std::max(max_hlen, std::min(hr.sp.penalty_last_n, kSlotHistMax));
+            } else {
+                hr.sp.penalty_last_n = 0;
+            }
+        }
+        if (!any_draw) return true;
+        if (any_pen && max_hlen > 0) {
+            const size_t need = (size_t) S * (size_t) max_hlen;
+            if (h_slot_hist_cap_ < need) {
+                if (h_slot_hist_) { cudaFreeHost(h_slot_hist_); h_slot_hist_ = nullptr; }
+                h_slot_hist_cap_ = 0;
+                if (cudaHostAlloc((void**) &h_slot_hist_, need * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                    err = "verify batch: pinned penalty-history allocation failed";
+                    return false;
+                }
+                h_slot_hist_cap_ = need;
+            }
+            if (slot_hist_cap_ < need) {
+                if (slot_hist_d_) { cudaFree(slot_hist_d_); slot_hist_d_ = nullptr; }
+                slot_hist_cap_ = 0;
+                if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) {
+                    err = "verify batch: the penalty-history allocation failed";
+                    return false;
+                }
+                slot_hist_cap_ = need;
+            }
+            std::vector<const int32_t*> tails(slots_.size(), nullptr);
+            std::vector<int64_t> n_tails(slots_.size(), 0);
+            for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) {
+                tails[b] = slot_tail_[b].data();
+                n_tails[b] = (int64_t) slot_tail_[b].size();
+            }
+            std::fill_n(h_slot_hist_, need, -1);
+            strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), max_hlen, h_slot_hist_);
+            if (cudaMemcpyAsync(slot_hist_d_, h_slot_hist_, need * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                err = "verify batch: the penalty-history copy failed";
+                return false;
+            }
+            for (int t = 0; t < S; ++t) {
+                strata::kernels::HeteroSampleRow& hr = h_hetero_rows_[t];
+                if (hr.mode != 0 && hr.sp.penalty_last_n > 0) {
+                    const int lh = std::min(hr.sp.penalty_last_n, kSlotHistMax);
+                    hr.hist = slot_hist_d_ + (size_t) t * (size_t) max_hlen + (max_hlen - lh);
+                    hr.hlen = lh;
+                }
+            }
+        }
+        if (cudaMemcpyAsync(d_counters_, h_counters_, (size_t) S * sizeof(uint64_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "verify batch: counter copy failed";
+            return false;
+        }
+        if (strata::kernels::sample_tokens_hetero(head_logits_, S, (int) n_vocab_, h_hetero_rows_, d_hetero_rows_,
+                                                  d_counters_, m_out_, cs_)) {
             if (!sync) {
                 if (!ev_sample_ && cudaEventCreateWithFlags(&ev_sample_, cudaEventDisableTiming) != cudaSuccess) {
                     err = "verify batch: sampler event creation failed"; return false;

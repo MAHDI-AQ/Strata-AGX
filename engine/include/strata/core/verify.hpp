@@ -594,6 +594,9 @@ private:
     uint64_t* h_counters_ = nullptr;
     uint64_t* d_counters_ = nullptr;
     size_t counters_cap_ = 0;
+    strata::kernels::HeteroSampleRow* h_hetero_rows_ = nullptr;
+    strata::kernels::HeteroSampleRow* d_hetero_rows_ = nullptr;
+    size_t hetero_rows_cap_ = 0;
     bool b_sampling_ = false;
     cudaEvent_t ev_sample_ = nullptr;
     bool sample_rows(int S, std::string& err, bool sync = true, bool* async_pending = nullptr);

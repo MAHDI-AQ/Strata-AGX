@@ -485,7 +485,40 @@ int main(int argc, char** argv) {
                     if (std::memcmp(&href[i], &hfus[i], 4) != 0) ++fbad;
                 }
 
-                // (b) contiguous in-place (in_stride = hd6, output == input)
+                // (b) strided multi-token position lookup (T = 2, heads_per_tok = 2, pos_tok_stride = 4)
+                {
+                    constexpr int kToks = 2, kKv = 2, kStridePos = 4;
+                    const int s_rows = kToks * kKv;
+                    int* d_spos = nullptr;
+                    check(cudaMalloc(&d_spos, (size_t) (kToks * kStridePos) * sizeof(int)), "malloc spos");
+                    int* d_cpos = nullptr;
+                    check(cudaMalloc(&d_cpos, (size_t) s_rows * sizeof(int)), "malloc cpos");
+                    std::vector<int> hspos(kToks * kStridePos), hcpos(s_rows);
+                    for (int tk = 0; tk < kToks; ++tk) {
+                        for (int h = 0; h < kStridePos; ++h) hspos[tk * kStridePos + h] = 100 + tk * 17 + h;
+                        for (int h = 0; h < kKv; ++h) hcpos[tk * kKv + h] = hspos[tk * kStridePos + h];
+                    }
+                    check(cudaMemcpy(d_spos, hspos.data(), hspos.size() * sizeof(int), cudaMemcpyHostToDevice), "copy spos");
+                    check(cudaMemcpy(d_cpos, hcpos.data(), hcpos.size() * sizeof(int), cudaMemcpyHostToDevice), "copy cpos");
+                    check(cudaMemcpy2DAsync(d_ref6, (size_t) hd6 * sizeof(float), d_xs6, (size_t) 2 * hd6 * sizeof(float),
+                                            (size_t) hd6 * sizeof(float), (size_t) s_rows, cudaMemcpyDeviceToDevice, cs5),
+                          "split6s");
+                    strata::kernels::native_qsa_rms_norm_weighted(d_ref6, d_g6, d_ref6, hd6, s_rows, 1e-6f, cs5);
+                    strata::kernels::native_rope_apply(d_ref6, d_ref6, s_rows, hd6, nr6, sc6, d_cpos, cs5);
+                    strata::kernels::native_qsa_rms_norm_rope_strided(
+                        d_xs6, 2 * hd6, d_g6, d_fus6, s_rows, hd6, nr6, 1e-6f, sc6, d_spos, kStridePos, kKv, cs5);
+                    check(cudaStreamSynchronize(cs5), "sync6s");
+                    std::vector<float> hrefs((size_t) s_rows * hd6), hfuss((size_t) s_rows * hd6);
+                    check(cudaMemcpy(hrefs.data(), d_ref6, hrefs.size() * sizeof(float), cudaMemcpyDeviceToHost), "back refs");
+                    check(cudaMemcpy(hfuss.data(), d_fus6, hfuss.size() * sizeof(float), cudaMemcpyDeviceToHost), "back fuss");
+                    for (size_t i = 0; i < hrefs.size(); ++i) {
+                        if (std::memcmp(&hrefs[i], &hfuss[i], 4) != 0) ++fbad;
+                    }
+                    cudaFree(d_spos);
+                    cudaFree(d_cpos);
+                }
+
+                // (c) contiguous in-place (in_stride = hd6, output == input)
                 check(cudaMemcpy2DAsync(d_ref6, (size_t) hd6 * sizeof(float), d_xs6, (size_t) 2 * hd6 * sizeof(float),
                                         (size_t) hd6 * sizeof(float), (size_t) rows6, cudaMemcpyDeviceToDevice, cs5),
                       "contig6_ref");

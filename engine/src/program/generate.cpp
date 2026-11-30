@@ -16610,7 +16610,10 @@ int main(int argc, char** argv) {
             std::array<int32_t, strata::kernels::kVerifyNarrowT> draft{}; ///< the slot's next MTP proposal
             bool draft_ready = false;
             std::array<float, strata::kernels::kVerifyNarrowT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
+            std::array<float, strata::kernels::kVerifyNarrowT> dmaxp{};   ///< F_{s-1}-measurable max_v q_s(v) per draft step
             int n_drafts = 1;              ///< STRATA_PIPED_MTP: how many of `draft` its next window checks
+            float ema_alpha = 0.60f;       ///< rolling per-slot MTP acceptance rate (EMA)
+            int64_t alpha_obs = 0;
             // STRATA_PIPED_LOOKUP: the lookup's proposal at position lk_at (asked once a position: lk_n tokens behind a
             // match of lk_m), and the drafts its window in flight carries (w_n of them; w_lk: the lookup's, else the
             // draft layer's)
@@ -17702,6 +17705,16 @@ int main(int argc, char** argv) {
                     }
             }
         }
+        static const bool adaptive_nout_on = [] {
+            const char* v = std::getenv("STRATA_MTP_PAIR_ADAPTIVE_NOUT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        static const bool spec_cost_maxp_on = [] {
+            const char* v = std::getenv("STRATA_SPEC_COST_MAXP");
+            return (v != nullptr && std::atoi(v) != 0) || adaptive_nout_on;
+        }();
+        strata::spec::DraftPolicy bpolicy(std::max(2, pmtp_rows_per_slot));
+        bpolicy.set_robust(true);   // (a round that waited for something else counts little, it does not price a size out)
         // the chain of slot b has landed: its proposals are the slot's next drafts (1), still drafting (0), or an error (-1)
         auto pmtp_poll_draft = [&](int b, bool wait) -> int {
             if (!pm_drafting[(size_t) b]) return 1;
@@ -17717,22 +17730,25 @@ int main(int argc, char** argv) {
             BSlot& sl = bs[(size_t) b];
             const int32_t* tok = slot_mtp[(size_t) b]->chain_tok();
             const float* prob = slot_mtp[(size_t) b]->chain_prob();
+            const float* maxp = slot_mtp[(size_t) b]->chain_max_prob();
+            const int cn = std::max(1, std::min(pm_drafts, slot_mtp[(size_t) b]->chain_n()));
+            const float* gatep = spec_cost_maxp_on ? maxp : prob;
             sl.n_drafts = 1;
             sl.draft[0] = tok[0];
             if (spec_cost) {
-                // Same keep_draft the solo path installs with set_chain_rule. It chooses how many proposals
-                // this group verifies. Unset: the --spec-min-p loop below, including a 0.50 cutoff, is unchanged.
+                // Use batch policy (bpolicy) and F_{s-1}-measurable max_v q_s(v) when STRATA_SPEC_COST_MAXP=1.
                 strata::spec::DraftPolicy::ChainState st;
-                for (int j = 0; j < pm_drafts; ++j)
-                    if (!policy.keep_draft(st, j, prob[j], 1 + pm_drafts)) break;
-                sl.n_drafts = st.kept < 0 ? 0 : st.kept > pm_drafts ? pm_drafts : st.kept;
+                for (int j = 0; j < cn; ++j)
+                    if (!bpolicy.keep_draft(st, j, gatep[j], 1 + cn)) break;
+                sl.n_drafts = st.kept < 0 ? 0 : st.kept > cn ? cn : st.kept;
                 for (int j = 0; j < sl.n_drafts; ++j) sl.draft[(size_t) j] = tok[j];
             } else {
-            while (sl.n_drafts < pm_drafts && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
-                sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
-                ++sl.n_drafts;
+                while (sl.n_drafts < cn && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
+                    sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
+                    ++sl.n_drafts;
+                }
             }
-            }
+            for (int j = 0; j < cn && j < (int) sl.dmaxp.size(); ++j) sl.dmaxp[(size_t) j] = maxp[j];
             if (piped_suffix)
                 for (int j = 0; j < sl.n_drafts && j < (int) sl.dprob.size(); ++j)
                     sl.dprob[(size_t) j] = prob[j];
@@ -17752,8 +17768,6 @@ int main(int argc, char** argv) {
                                  "rows, the prompt lookup's drafts where they promise more than the draft layer's\n",
                          pmtp_rows_per_slot);
         }
-        strata::spec::DraftPolicy bpolicy(std::max(2, pmtp_rows_per_slot));
-        bpolicy.set_robust(true);   // (a round that waited for something else counts little, it does not price a size out)
         int64_t bt_lk_windows = 0, bt_lk_drafts = 0, bt_lk_ok = 0;
         int64_t bt_rd_rows = 0, bt_rd_turns = 0;   // STRATA_SLOT_READ: prompt rows the slots read themselves, turns read
         int rd_ck_pending = 0;                      // ... and slots whose read stands at its turn boundary (rd_ck_due)
@@ -17877,6 +17891,14 @@ int main(int argc, char** argv) {
                 if (!blk.rd) {
                     bt_accepted += blk.keep - 1;
                     bt_tokens += blk.n - 1;   // (proposals checked)
+                    if (blk.n > 1 && !sl.w_lk) {
+                        const float obs = (float) (blk.keep - 1) / (float) (blk.n - 1);
+                        const float lr = sl.alpha_obs < 8 ? 1.0f / (float) (sl.alpha_obs + 1) : 0.15f;
+                        sl.ema_alpha = (1.0f - lr) * sl.ema_alpha + lr * obs;
+                        ++sl.alpha_obs;
+                        if (spec_cost_maxp_on || adaptive_nout_on)
+                            bpolicy.observe_probs(sl.dmaxp.data(), blk.n - 1, blk.keep - 1);
+                    }
                 }
                 if (plk && !blk.rd) {
                     // The policy's sample: the window's size and what it kept, in the slot's time since its last verdict
@@ -18066,10 +18088,25 @@ int main(int argc, char** argv) {
                     int32_t nxt1[strata::kernels::kVerifyMaxT] = {};
                     const int32_t* toks0 = blk_toks(blk0, nxt0);
                     const int32_t* toks1 = blk_toks(blk1, nxt1);
+                    int pair_n_out = pm_drafts;
+                    if (adaptive_nout_on && pm_drafts > 1) {
+                        int active_slots = 0;
+                        for (const BSlot& ab : bs)
+                            if (ab.active && !ab.rd_on) ++active_slots;
+                        const float a_pair = std::max(bs[(size_t) blk0.b].ema_alpha, bs[(size_t) blk1.b].ema_alpha);
+                        const float a_mean = 0.5f * (bs[(size_t) blk0.b].ema_alpha + bs[(size_t) blk1.b].ema_alpha);
+                        if (active_slots >= 6) {
+                            if (a_pair < 0.40f) pair_n_out = 1;
+                            else if (a_mean < 0.68f) pair_n_out = std::min(2, pm_drafts);
+                        } else if (active_slots >= 3) {
+                            if (a_pair < 0.30f) pair_n_out = 1;
+                            else if (a_pair < 0.50f) pair_n_out = std::min(2, pm_drafts);
+                        }
+                    }
                     if (cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk0.b], 0) != cudaSuccess ||
                         cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk1.b], 0) != cudaSuccess ||
                         !d0.chain_pair_launch(d1, blk0.n, toks0, G.pos[blk0.f], blk0.keep - 1,
-                                              blk1.n, toks1, G.pos[blk1.f], blk1.keep - 1, pm_drafts, err)) {
+                                              blk1.n, toks1, G.pos[blk1.f], blk1.keep - 1, pair_n_out, err)) {
                         std::printf("ERR batch MTP slots %d+%d: %s\n", blk0.b, blk1.b,
                                     err.empty() ? "the paired proposal chain did not start" : err.c_str());
                         return false;
