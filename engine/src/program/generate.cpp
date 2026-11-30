@@ -529,6 +529,14 @@ size_t batch_graph_cap_env(size_t def) {
 }
 // STRATA_CKPT_POOL: unset = the engine's default (on in a single-stage serve with a conversation cache: park_pool_plan), 0 = off, any
 // other value = on.  -1 unset, 0 off, 1 on (read once)
+bool conv_ckpt_pool_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_CONV_CKPT_POOL");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
 int ckpt_pool_env_state() {
     static const int state = [] {
         const char* v = std::getenv("STRATA_CKPT_POOL");
@@ -2605,9 +2613,9 @@ bool checkpoint_failure_is_survivable() {
 }
 
 /// Puts a checkpoint's running state back; the positional cells below it are the caller's to guarantee.
-bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss, const strata::core::ModelGeometry& g) {
+bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss, const strata::core::ModelGeometry& g, bool caller_synced = false) {
     std::string error;
-    if (strata::core::conversation_checkpoint_restore(c, ss, g, error)) return true;
+    if (strata::core::conversation_checkpoint_restore(c, ss, g, error, caller_synced)) return true;
     std::fprintf(stderr, "strata serve: checkpoint restore: %s\n", error.c_str());
     return false;
 }
@@ -2663,7 +2671,7 @@ public:
     }
 private:
     static void clear_marks(ConvCheckpoint& c) {
-        c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0;
+        c.ids.clear(); c.imgs.clear(); c.dead_fp16.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0;
         for (ConvCheckpoint& part : c.stage_parts) clear_marks(part);
     }
     bool on_;
@@ -13578,9 +13586,11 @@ int main(int argc, char** argv) {
 #else
         constexpr bool ckpt_default_build = true;
 #endif
-        const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && stages.empty() && park_ckpt_bytes > 0;
+        const bool ckpt_slab_on = conv_ckpt_pool_env();
+        const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && (stages.empty() || ckpt_slab_on) && park_ckpt_bytes > 0;
         if (ckpt_default_on) ckpt_pool_ready_default().store(park_plan.ckpt_ready);
-        ckpt_pool.configure(ckpt_pool_env() || slot_ckpt_move_env() || ckpt_default_on, ckpt_pool_cap_env());
+        ckpt_pool.configure(ckpt_pool_env() || slot_ckpt_move_env() || ckpt_default_on || ckpt_slab_on,
+                            std::max<size_t>(ckpt_pool_cap_env(), ckpt_slab_on ? (size_t) std::max(o.batch, 8) : 2));
         auto segpool_kick = [&] {
             if (segpool == nullptr || !segpool_filler) return;
             const size_t budget = o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0;
@@ -13915,6 +13925,7 @@ int main(int argc, char** argv) {
                         p.tails.resize(sh.layers * sh.z.tail); p.dead.resize(sh.layers * sh.z.dead);
                         p.block_pos.resize(sh.layers * sh.z.block_pos);
                     }
+                    strata::core::conversation_checkpoint_prefault(c);
                     ckpt_pool.give(std::move(c));
                 }
             });
@@ -14463,7 +14474,7 @@ int main(int argc, char** argv) {
                     }
                 };
                 const Clock::time_point t0 = Clock::now();
-                if (ckpt_threads_env()) {
+                if (ckpt_threads_env() || conv_ckpt_pool_env()) {
                     ckpt_threads.run(n, save_part);
                 } else {
                     for (size_t k = 0; k < n; ++k) {
@@ -16619,6 +16630,25 @@ int main(int argc, char** argv) {
             // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
             // instead of reading its history again (see `slot_source` in the request path).
             std::vector<int32_t> ids;
+            uint64_t ids_hash64 = 0;
+            void push_id(int32_t tok) {
+                ids.push_back(tok);
+                ids_hash64 = strata::spec::SuffixDrafter::step_hash64(ids_hash64, tok);
+            }
+            void recompute_ids_hash64() {
+                uint64_t h = 0;
+                for (int32_t tok : ids) h = strata::spec::SuffixDrafter::step_hash64(h, tok);
+                ids_hash64 = h;
+            }
+            void reset_keep_cap() {
+                std::vector<int32_t> saved_ids = std::move(ids);
+                std::vector<int32_t> saved_rd = std::move(rd);
+                *this = BSlot{};
+                saved_ids.clear();
+                saved_rd.clear();
+                ids = std::move(saved_ids);
+                rd = std::move(saved_rd);
+            }
             int64_t reply0 = 0;            ///< the index in `ids` where its penalty window starts (the last prompt token; 0 with STRATA_PENALTY_PROMPT=1)
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
@@ -17327,7 +17357,7 @@ int main(int argc, char** argv) {
                 }
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
-                    sl.ids.push_back(tok[first[t] + j]);
+                    sl.push_id(tok[first[t] + j]);
                     std::printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
@@ -17922,7 +17952,7 @@ int main(int argc, char** argv) {
                 if (blk.rd) {
                     // STRATA_SLOT_READ: prompt rows.  They are the slot's now; its next window feeds the next prompt
                     // token or, the turn read, the token its last row picked - the reply's first.
-                    for (int j = 0; j < blk.keep; ++j) sl.ids.push_back(G.tok[blk.f + j]);
+                    for (int j = 0; j < blk.keep; ++j) sl.push_id(G.tok[blk.f + j]);
                     sl.p += blk.keep;
                     sl.rd_at += (size_t) (blk.keep - 1);
                     bt_rd_rows += blk.keep;
@@ -17977,7 +18007,7 @@ int main(int argc, char** argv) {
                     const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
-                    sl.ids.push_back(G.tok[blk.f + j]);
+                    sl.push_id(G.tok[blk.f + j]);
                     if (piped_suffix && !plk && (size_t) blk.b < slot_sfx.size())
                         slot_sfx[(size_t) blk.b].append(y);
                     if (fin != nullptr) {
@@ -18201,7 +18231,7 @@ int main(int argc, char** argv) {
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
-                    sl.ids.push_back(sl.x);
+                    sl.push_id(sl.x);
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
@@ -18794,11 +18824,55 @@ int main(int argc, char** argv) {
                 ba_settle_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_parse_end).count();
                 const auto ba_setup_t0 = Clock::now();
                 // Per-ticket session / drafter setup.  A failure here marks only that ticket as failed.
+                static StageThreads badmit_setup_threads;
+                if (conv_ckpt_pool_env()) {
+                    for (BaTicket& t : tk) {
+                        if (!t.ok) continue;
+                        const int b = t.b;
+                        if ((t.pfx == 0 || t.pfx < (int64_t) bs[(size_t) b].ids.size()) && bs[(size_t) b].cached) {
+                            park_slot(b);
+                        }
+                    }
+                    std::vector<uint8_t> sync_ok(bslot_ss.size(), 0);
+                    badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
+                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                        sync_ok[k] = (cudaDeviceSynchronize() == cudaSuccess) ? 1 : 0;
+                    });
+                    bool all_sync_ok = true;
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) if (!sync_ok[k]) { all_sync_ok = false; break; }
+                    if (!all_sync_ok) { badmit_err("stage sync failed"); std::fflush(stdout); continue; }
+                    static std::vector<cudaStream_t> zero_streams;
+                    if (zero_streams.size() < bslot_ss.size()) zero_streams.resize(bslot_ss.size(), nullptr);
+                    std::vector<int> cold_slots;
+                    for (BaTicket& t : tk) {
+                        if (!t.ok) continue;
+                        if (o.kv_resident > 0 && (int64_t) t.all.size() > o.kv_resident) {
+                            if (!ensure_all_stages_host(t.b, (int64_t) t.all.size(), err) ||
+                                !kvg_ensure((int64_t) t.all.size() + 256, [] { cudaDeviceSynchronize(); })) {
+                                std::printf("ERR BADMIT_SLOT %d host KV alloc failed\n", t.b);
+                                t.ok = false;
+                                continue;
+                            }
+                        }
+                        if (t.pfx == 0) cold_slots.push_back(t.b);
+                    }
+                    if (!cold_slots.empty()) {
+                        badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
+                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                            if (zero_streams[k] == nullptr)
+                                (void) cudaStreamCreateWithFlags(&zero_streams[k], cudaStreamNonBlocking);
+                            cudaStream_t zs = zero_streams[k];
+                            for (int b : cold_slots)
+                                strata::core::session_zero(*bslot_ss[k][(size_t) b], g, nullptr, (void*) zs);
+                            if (zs != nullptr) (void) cudaStreamSynchronize(zs);
+                        });
+                    }
+                }
                 for (BaTicket& t : tk) {
                     if (!t.ok) continue;
                     const int b = t.b;
                     const int64_t n_i = (int64_t) t.all.size();
-                    if (o.kv_resident > 0 && n_i > o.kv_resident) {
+                    if (!conv_ckpt_pool_env() && o.kv_resident > 0 && n_i > o.kv_resident) {
                         if (!ensure_all_stages_host(b, n_i, err)) {
                             std::printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str()); t.ok = false; continue;
                         }
@@ -18807,19 +18881,15 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (t.pfx == 0) {
-                        if (bs[(size_t) b].cached) park_slot(b);
-                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                            strata::core::session_zero(*bslot_ss[k][(size_t) b], g, nullptr, nullptr);
+                        if (!conv_ckpt_pool_env()) {
+                            if (bs[(size_t) b].cached) park_slot(b);
+                            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                strata::core::session_zero(*bslot_ss[k][(size_t) b], g, nullptr, nullptr);
+                            }
                         }
                     } else if (t.pfx < (int64_t) bs[(size_t) b].ids.size()) {
-                        // The prefix is older than the slot's live sessions: the checkpoint restore overwrites
-                        // them, so park the cached conversation first (exactly as the cold-prompt branch does).
-                        // At t.pfx == live history size nothing is overwritten and no park is needed.
-                        if (bs[(size_t) b].cached) park_slot(b);
-                        // Restore the matching checkpoint into every stage.  At t.pfx == live history size
-                        // there is nothing to restore - the sessions already hold [0 .. t.pfx) and only the
-                        // drafter's ring is rewound below.
+                        if (!conv_ckpt_pool_env() && bs[(size_t) b].cached) park_slot(b);
                         const ConvCheckpoint* cp = nullptr;
                         for (const ConvCheckpoint& c : bs[(size_t) b].checks)
                             if ((int64_t) c.ids.size() == t.pfx && c.stage_parts.size() == stages.size()) {
@@ -18828,14 +18898,13 @@ int main(int argc, char** argv) {
                         if (cp == nullptr) {
                             std::printf("ERR BADMIT_SLOT %d no such checkpoint\n", b); t.ok = false; continue;
                         }
-                        if (parallel_stage_park_on() && bslot_ss.size() > 1) {
+                        if ((conv_ckpt_pool_env() || parallel_stage_park_on()) && bslot_ss.size() > 1) {
                             std::vector<uint8_t> ck_ok(bslot_ss.size(), 0);
-                            static StageThreads badmit_restore_threads;
-                            badmit_restore_threads.run(bslot_ss.size(), [&](size_t k) {
+                            badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
                                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                                if (cudaDeviceSynchronize() == cudaSuccess &&
+                                if ((conv_ckpt_pool_env() || cudaDeviceSynchronize() == cudaSuccess) &&
                                     checkpoint_restore(k == 0 ? *cp : cp->stage_parts[k - 1],
-                                                       *bslot_ss[k][(size_t) b], g)) {
+                                                       *bslot_ss[k][(size_t) b], g, conv_ckpt_pool_env())) {
                                     ck_ok[k] = 1;
                                 }
                             });
@@ -18872,21 +18941,41 @@ int main(int argc, char** argv) {
                     }
                     if (plk) {
                         strata::spec::SuffixDrafter& sx = slot_sfx[(size_t) b];
+                        static const bool sfx_epoch = [] {
+                            const char* v = std::getenv("STRATA_SUFFIX_EPOCH_TABLE");
+                            return v != nullptr && v[0] == '1' && v[1] == '\0';
+                        }();
+                        static thread_local std::vector<int32_t> sfx_scratch;
                         if (batch_admit_wake && t.pfx > 0) {
                             const std::vector<int32_t>& h = sx.history();
                             const size_t n_all = t.all.size();
-                            const bool reuse = !h.empty() && h.size() <= n_all &&
-                                               std::equal(h.begin(), h.end(), t.all.begin());
+                            bool reuse = false;
+                            if (!h.empty() && h.size() <= n_all) {
+                                if (sfx_epoch) {
+                                    if (h.size() == (size_t) t.pfx && sx.hash64() == bs[(size_t) b].ids_hash64) {
+                                        reuse = true;
+                                    } else {
+                                        uint64_t th = 0;
+                                        for (size_t hi = 0; hi < h.size(); ++hi)
+                                            th = strata::spec::SuffixDrafter::step_hash64(th, (int32_t) t.all[hi]);
+                                        reuse = (th == sx.hash64());
+                                    }
+                                } else {
+                                    reuse = std::equal(h.begin(), h.end(), t.all.begin());
+                                }
+                            }
                             const size_t have = reuse ? h.size() : 0;
                             if (!reuse) sx.reset();
                             if (have < n_all) {
-                                const std::vector<int32_t> sfx(t.all.begin() + (std::ptrdiff_t) have, t.all.end());
-                                sx.append(sfx.data(), sfx.size());
+                                sfx_scratch.resize(n_all - have);
+                                for (size_t si = 0; si < n_all - have; ++si) sfx_scratch[si] = (int32_t) t.all[have + si];
+                                sx.append(sfx_scratch.data(), sfx_scratch.size());
                             }
                         } else {
                             sx.reset();
-                            const std::vector<int32_t> sfx(t.all.begin(), t.all.end());
-                            sx.append(sfx.data(), sfx.size());
+                            sfx_scratch.resize(t.all.size());
+                            for (size_t si = 0; si < t.all.size(); ++si) sfx_scratch[si] = (int32_t) t.all[si];
+                            sx.append(sfx_scratch.data(), sfx_scratch.size());
                         }
                     }
                 }
@@ -18920,7 +19009,8 @@ int main(int argc, char** argv) {
                             u.ok = false;
                             return true;
                         }
-                        std::vector<int32_t> nxt((size_t) n_tok);
+                        static thread_local std::vector<int32_t> nxt;
+                        nxt.resize((size_t) n_tok);
                         for (int64_t j = 0; j < n_tok; ++j)
                             nxt[(size_t) j] = (int32_t) u.all[(size_t) (pos + j + 1)];
                         const auto mtp_t0 = Clock::now();
@@ -18969,10 +19059,11 @@ int main(int argc, char** argv) {
                     const bool was_cvec = sl.cvec;
                     const bool was_img = sl.img;
                     const int64_t n_i = (int64_t) t.all.size();
-                    sl = BSlot{};
+                    sl.reset_keep_cap();
                     // pump() evaluates sl.x in the slot's first window and pushes it onto sl.ids there, so the
                     // stored history must stop at n_i - 1 and x must be read from t.all, not from sl.ids.
                     sl.ids.assign(t.all.begin(), t.all.begin() + (size_t) (n_i - 1));
+                    sl.recompute_ids_hash64();
                     sl.checks = std::move(kept);
                     sl.cvec = was_cvec;
                     sl.img = was_img;
@@ -20012,8 +20103,9 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> held = std::move(sl.ids);
                     held.resize((size_t) rd_from);
                     const bool held_cvec = sl.cvec;
-                    sl = BSlot{};
+                    sl.reset_keep_cap();
                     sl.ids = std::move(held);
+                    sl.recompute_ids_hash64();
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
                     sl.active = true;
@@ -21574,8 +21666,9 @@ int main(int argc, char** argv) {
                     if (can) park_slot(ys);   // the conversation the slot holds, before this read overwrites it
                     if (can && copy_to_slot(ys, pre, ye)) {
                         BSlot& sl = bs[(size_t) ys];
-                        sl = BSlot{};
+                        sl.reset_keep_cap();
                         sl.ids = std::move(pre);
+                        sl.recompute_ids_hash64();
                         sl.cached = true;
                         sl.partial = true;
                         sl.partial_from0 = read_from == 0 || resumed_from0;
@@ -24271,7 +24364,7 @@ int main(int argc, char** argv) {
                     BSlot& sl = bs[(size_t) admit_slot];
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
-                    sl = BSlot{};
+                    sl.reset_keep_cap();
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
                     sl.x = x;
@@ -24281,6 +24374,7 @@ int main(int argc, char** argv) {
                     sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);   // the thinking budget goes on in the slot's windows (hold_on: the first token was not ID)
                     sl.t0 = Clock::now();
                     sl.ids = live;
+                    sl.recompute_ids_hash64();
                     {   // the penalty window of the slot's decode: the reply, from the last prompt token (the first window fed it), as the solo loop counts it
                         const bool slot_pen = req_sp.penalty_last_n > 0 && (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f || req_sp.penalty_present != 0.0f);
                         sl.pen_n = slot_pen ? std::min(req_sp.penalty_last_n, kPenaltyWindowCap) : 0;

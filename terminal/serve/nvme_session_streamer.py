@@ -9,6 +9,8 @@ Achieves sequential read speeds > 6.0 GB/s on PCIe 4.0 WD_BLACK SN850X.
 import os
 import sys
 import time
+import array
+import hashlib
 import json
 import ctypes
 import struct
@@ -111,11 +113,17 @@ def free_aligned(ptr):
         _lib.nvme_free_aligned(ptr)
 
 
+def _bin_tokens_enabled() -> bool:
+    return os.environ.get("STRATA_NVME_BIN_TOKENS", "0") == "1"
+
+
 def pack_header(session_id: str, total_payload_size: int, num_tokens: int = 0,
                 gdn_bytes: int = 123387904, qsa_bytes: int = 0,
                 model_name: str = "Qwen3.8-Flash-Next-IQ3_S-Stock",
-                token_ids: list = None) -> bytes:
+                token_ids: list = None,
+                trailer_meta: dict | None = None) -> bytes:
     """Pack 2MiB aligned binary header."""
+    version = 2 if trailer_meta else 1
     meta = {
         "session_id": session_id,
         "model": model_name,
@@ -125,9 +133,14 @@ def pack_header(session_id: str, total_payload_size: int, num_tokens: int = 0,
         "payload_size": total_payload_size,
         "total_file_size": total_payload_size + HEADER_SIZE,
         "timestamp": time.time(),
-        "format": "strata_v1_direct_nvme",
+        "format": "strata_v2_direct_nvme" if trailer_meta else "strata_v1_direct_nvme",
     }
-    meta["token_ids"] = list(token_ids or [])
+    if trailer_meta:
+        meta.update(trailer_meta)
+        meta["total_file_size"] = total_payload_size + HEADER_SIZE + int(trailer_meta.get("token_trailer_aligned_bytes", 0))
+        meta["token_ids_elided"] = False
+    else:
+        meta["token_ids"] = list(token_ids or [])
     meta_json = json.dumps(meta).encode("utf-8")
     # The on-disk layout is fixed: the payload begins at HEADER_SIZE and readers
     # index raw_ptr + HEADER_SIZE. A long token list must never grow this block --
@@ -146,13 +159,14 @@ def pack_header(session_id: str, total_payload_size: int, num_tokens: int = 0,
 
     hdr = bytearray(HEADER_SIZE)
     hdr[:len(MAGIC)] = MAGIC
+    # MAGIC is 13 bytes ending in \x01 (byte 12); keep binary slot version=1 and signal v2 via JSON format.
     hdr[12:16] = struct.pack("<I", 1)
     hdr[16:20] = struct.pack("<I", len(meta_json))
     hdr[20:20 + len(meta_json)] = meta_json
     return bytes(hdr)
 
 
-def unpack_header(path: str) -> dict | None:
+def unpack_header(path: str, load_tokens: bool = True) -> dict | None:
     """Read and unpack header from .slot file using buffered I/O."""
     if not os.path.exists(path):
         return None
@@ -164,9 +178,29 @@ def unpack_header(path: str) -> dict | None:
             _version = struct.unpack("<I", hdr[12:16])[0]
             json_len = struct.unpack("<I", hdr[16:20])[0]
             meta_bytes = f.read(json_len)
-        if len(meta_bytes) < json_len:
-            return None
-        return json.loads(meta_bytes.decode("utf-8"))
+            if len(meta_bytes) < json_len:
+                return None
+            meta = json.loads(meta_bytes.decode("utf-8"))
+            if load_tokens and "token_ids" not in meta:
+                cnt = int(meta.get("token_trailer_count") or 0)
+                off = int(meta.get("token_trailer_offset") or 0)
+                if cnt > 0 and off >= HEADER_SIZE:
+                    f.seek(off)
+                    raw = f.read(cnt * 4)
+                    if len(raw) != cnt * 4:
+                        return None
+                    exp_sha = meta.get("token_trailer_sha256")
+                    if exp_sha and hashlib.sha256(raw).hexdigest() != exp_sha:
+                        logger.error(f"Token trailer sha256 mismatch in {path}")
+                        return None
+                    arr = array.array("i")
+                    arr.frombytes(raw)
+                    if sys.byteorder != "little":
+                        arr.byteswap()
+                    meta["token_ids"] = arr.tolist()
+                elif cnt == 0 and meta.get("format") == "strata_v2_direct_nvme":
+                    meta["token_ids"] = []
+        return meta
     except Exception as e:
         logger.error(f"Failed to unpack header from {path}: {e}")
         return None
@@ -175,7 +209,7 @@ def unpack_header(path: str) -> dict | None:
 def session_exists(session_id: str) -> bool:
     """Check if session checkpoint exists on NVMe."""
     path = get_session_path(session_id)
-    return os.path.exists(path) and (unpack_header(path) is not None)
+    return os.path.exists(path) and (unpack_header(path, load_tokens=False) is not None)
 
 
 def get_session_metadata(session_id: str) -> dict | None:
@@ -213,7 +247,7 @@ def list_sessions() -> list[dict]:
     for fn in os.listdir(SESSIONS_DIR):
         if fn.endswith(".slot") or fn.endswith(".bin"):
             path = os.path.join(SESSIONS_DIR, fn)
-            meta = unpack_header(path)
+            meta = unpack_header(path, load_tokens=False)
             if meta:
                 meta["file_name"] = fn
                 results.append(meta)
@@ -237,7 +271,26 @@ def write_session_checkpoint(session_id: str,
     aligned_payload = ((payload_size + ALIGNMENT - 1) // ALIGNMENT) * ALIGNMENT
     total_size = HEADER_SIZE + aligned_payload
 
-    hdr_bytes = pack_header(session_id, aligned_payload, num_tokens=num_tokens, model_name=model_name, token_ids=token_ids)
+    trailer_bytes = b""
+    trailer_aligned_len = 0
+    trailer_meta = None
+    if _bin_tokens_enabled():
+        tids = [int(x) for x in (token_ids or [])]
+        arr = array.array("i", tids)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        trailer_bytes = arr.tobytes()
+        trailer_aligned_len = ((len(trailer_bytes) + ALIGNMENT - 1) // ALIGNMENT) * ALIGNMENT if trailer_bytes else 0
+        trailer_meta = {
+            "token_trailer_offset": total_size,
+            "token_trailer_count": len(tids),
+            "token_trailer_dtype": "int32",
+            "token_trailer_aligned_bytes": trailer_aligned_len,
+            "token_trailer_sha256": hashlib.sha256(trailer_bytes).hexdigest() if trailer_bytes else "",
+        }
+
+    hdr_bytes = pack_header(session_id, aligned_payload, num_tokens=num_tokens,
+                            model_name=model_name, token_ids=token_ids, trailer_meta=trailer_meta)
     if len(hdr_bytes) != HEADER_SIZE:
         raise ValueError("pack_header returned %d bytes, expected %d"
                          % (len(hdr_bytes), HEADER_SIZE))
@@ -311,6 +364,21 @@ def write_session_checkpoint(session_id: str,
             if managed and raw_ptr:
                 free_aligned(raw_ptr)
 
+    if trailer_aligned_len > 0:
+        tr_buf = alloc_aligned(trailer_aligned_len)
+        try:
+            ctypes.memset(tr_buf, 0, trailer_aligned_len)
+            ctypes.memmove(tr_buf, trailer_bytes, len(trailer_bytes))
+            fd_tr = os.open(path, os.O_RDWR | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0))
+            try:
+                mv_tr = (ctypes.c_char * trailer_aligned_len).from_address(tr_buf)
+                os.pwrite(fd_tr, mv_tr, total_size)
+            finally:
+                os.close(fd_tr)
+        finally:
+            free_aligned(tr_buf)
+        total_size += trailer_aligned_len
+
     gb_s = (total_size / 1e9) / dur if dur > 0 else 0.0
     gib_s = (total_size / (1024.0 ** 3)) / dur if dur > 0 else 0.0
     logger.info(f"Wrote session {session_id} ({total_size} B) to NVMe in {dur:.3f}s: {gb_s:.2f} GB/s")
@@ -341,6 +409,11 @@ def read_session_checkpoint(session_id: str,
 
     total_size = os.path.getsize(path)
     direct_size = (total_size // 4096) * 4096
+    if out_buf is not None:
+        hdr_meta = unpack_header(path, load_tokens=False)
+        if hdr_meta and hdr_meta.get("token_trailer_aligned_bytes"):
+            max_payload_bytes = HEADER_SIZE + int(hdr_meta.get("payload_size") or 0)
+            direct_size = min(direct_size, (max_payload_bytes // 4096) * 4096)
 
     if out_buf is None:
         # Ring buffer mode: reads entire file over PCIe direct DMA with zero RAM allocation
