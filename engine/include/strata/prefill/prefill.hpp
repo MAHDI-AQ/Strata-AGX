@@ -414,10 +414,17 @@ private:
         return hand_in_ != nullptr || fp8_hand_in_ != nullptr || bf16_hand_in_ != nullptr;
     }
 
+    const void* lm_hand_ev_ = nullptr;
+    int lm_hand_slot_ = 0;
+    std::shared_ptr<std::promise<void>> lm_hand_prom_;
     std::string next_err_;
     std::future<bool> next_run_;
     int hand_buf_ = 0;
 
+    bool lm_bf16_send_slice(const float* dev_R, uint16_t* dst_host, int64_t rows, bool is_last, int slot,
+                            std::string& err);
+    bool lm_bf16_recv_slice(float* dev_R, const uint16_t* src_host, int64_t rows, const void* prev_ev,
+                            bool is_last, int slot, std::string& err);
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
