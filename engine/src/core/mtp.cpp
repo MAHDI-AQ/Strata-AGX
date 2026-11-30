@@ -91,6 +91,23 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
 
 namespace strata::core {
 namespace {
+bool mtp_t2_batch_kernels_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_T2_BATCH_KERNELS");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+bool spec_cost_maxp_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SPEC_COST_MAXP");
+        const char* a = std::getenv("STRATA_MTP_PAIR_ADAPTIVE_NOUT");
+        return (v != nullptr && std::atoi(v) != 0) || (a != nullptr && std::atoi(a) != 0);
+    }();
+    return on;
+}
+}  // namespace
+namespace {
 
 constexpr float EPS = 1e-6f;
 
@@ -254,7 +271,7 @@ MtpDrafter::~MtpDrafter() {
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_};
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_max_prob_, h_force_, h_floor_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
 
@@ -507,6 +524,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               mapped(64, (void**) &h_row_, (void**) &m_row_) &&
               mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
               mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
+              mapped(T * 4 + 64, (void**) &h_max_prob_, (void**) &m_max_prob_) &&
               (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_));
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
@@ -752,8 +770,9 @@ bool MtpDrafter::setup_coupled(std::string& err) {
         return true;
     }
     const size_t ring = (size_t) (kCoupledHistCap + max_t_) * sizeof(int32_t);
+    const size_t scratch_alloc = mtp_t2_batch_kernels_on() ? 2 * scratch : scratch;
     if (cudaMalloc((void**) &cparams_, sizeof(strata::kernels::SamplerParams)) != cudaSuccess ||
-        cudaMalloc((void**) &cring_, ring) != cudaSuccess || cudaMalloc(&cscratch_, scratch) != cudaSuccess ||
+        cudaMalloc((void**) &cring_, ring) != cudaSuccess || cudaMalloc(&cscratch_, scratch_alloc) != cudaSuccess ||
         !mapped(sizeof(strata::kernels::SamplerParams), (void**) &h_cparams_, (void**) &m_cparams_) ||
         !mapped((size_t) kCoupledHistCap * sizeof(int32_t), (void**) &h_chist_, (void**) &m_chist_)) {
         err = "mtp: the coupled draft sampler's buffers do not fit";
@@ -766,7 +785,7 @@ bool MtpDrafter::setup_coupled(std::string& err) {
     }
     cudaMemset(cring_, 0xff, ring);   // -1: no token
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
-    vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;
+    vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch_alloc;
     if (dhead_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
         std::vector<int32_t> sub((size_t) n_dvocab_), inv((size_t) n_vocab_, -1);
         cudaMemcpy(sub.data(), dvocab_, sub.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
@@ -1200,6 +1219,9 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         if (T == 1 && fuse_nr) {
             native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) NKV, (int) HD,
                                      (int) s.n_rot, EPS, rope_scaling(), pos, cs);
+        } else if (T >= 2 && fuse_nr && mtp_t2_batch_kernels_on()) {
+            native_qsa_rms_norm_rope_strided(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) (T * NKV),
+                                             (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos, (int) NH, (int) NKV, cs);
         } else {
             native_qsa_rms_norm_weighted(kcur_, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS, cs);
             for (int t = 0; t < T; ++t) {
@@ -1530,6 +1552,33 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
                     (int) nv, T, cs);
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
+            if (T == 2 && mtp_t2_batch_kernels_on() && cscratch_ != nullptr) {
+                const PairChainCtrl* ctrl1 = (pair_ctrl_rec_ && pair_ctrl_dev_ != nullptr) ? pair_ctrl_dev_ : nullptr;
+                const MtpDrafter& d1c = (d1_coupled != nullptr) ? *d1_coupled : *this;
+                CoupledPairDesc desc{};
+                desc.dp[0] = cparams_;
+                desc.dp[1] = d1c.cparams_;
+                desc.ring[0] = cring_;
+                desc.ring[1] = d1c.cring_;
+                desc.step_rec[0] = step;
+                desc.step_rec[1] = step + 4;
+                desc.out_id[0] = out_ids_;
+                desc.out_id[1] = out_ids_ + 1;
+                desc.out_prob[0] = probs_;
+                desc.out_prob[1] = probs_ + 1;
+                desc.out_max_prob[0] = m_max_prob_ != nullptr ? m_max_prob_ + coupled_j_ : nullptr;
+                desc.out_max_prob[1] = (ctrl1 == nullptr && d1c.m_max_prob_ != nullptr) ? (d1c.m_max_prob_ + coupled_j_) : nullptr;
+                desc.qrow[0] = m_q_ != nullptr ? m_q_ + (size_t) coupled_j_ * kSpecQStride : nullptr;
+                desc.qrow[1] = (ctrl1 == nullptr && d1c.m_q_ != nullptr) ? (d1c.m_q_ + (size_t) coupled_j_ * kSpecQStride) : nullptr;
+                if (m_q_ != nullptr)
+                    spec_draft_sample_pair(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr,
+                                           (int) n_vocab_, desc, ctrl1, kCoupledHistCap, coupled_j_, cscratch_,
+                                           spec_gate_pick(), spec_draft_temp_scale(), cs);
+                else
+                    coupled_draft_sample_pair(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr,
+                                              (int) n_vocab_, desc, ctrl1, kCoupledHistCap, coupled_j_, cscratch_, cs);
+                return true;
+            }
             for (int t = 0; t < T; ++t) {
                 float* hl = head_logits_ + (size_t) t * (size_t) nv;
                 if (t == 1 && pair_ctrl_rec_ && pair_ctrl_dev_ != nullptr) {
@@ -1539,24 +1588,25 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
                             hl, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                             cp_ind, &pair_ctrl_dev_->cring1, kCoupledHistCap, coupled_j_, step + t * 4,
                             &pair_ctrl_dev_->cscratch1, out_ids_ + t, probs_ + t, &pair_ctrl_dev_->m_q1,
-                            spec_gate_pick(), spec_draft_temp_scale(), cs);
+                            spec_gate_pick(), spec_draft_temp_scale(), cs, &pair_ctrl_dev_->m_max_prob1);
                     else
                         coupled_draft_sample_indirect(
                             hl, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                             cp_ind, &pair_ctrl_dev_->cring1, kCoupledHistCap, coupled_j_, step + t * 4,
-                            &pair_ctrl_dev_->cscratch1, out_ids_ + t, probs_ + t, cs);
+                            &pair_ctrl_dev_->cscratch1, out_ids_ + t, probs_ + t, cs, &pair_ctrl_dev_->m_max_prob1);
                     continue;
                 }
                 const MtpDrafter& dc = (t == 0 || d1_coupled == nullptr) ? *this : *d1_coupled;
+                float* mprob = dc.m_max_prob_ != nullptr ? dc.m_max_prob_ + coupled_j_ : nullptr;
                 if (dc.m_q_ != nullptr)
                     spec_draft_sample(hl, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                       dc.cparams_, dc.cring_, kCoupledHistCap, coupled_j_, step + t * 4,
                                       dc.cscratch_, out_ids_ + t, probs_ + t, dc.m_q_,
-                                      spec_gate_pick(), spec_draft_temp_scale(), cs);
+                                      spec_gate_pick(), spec_draft_temp_scale(), cs, mprob);
                 else
                     coupled_draft_sample(hl, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                          dc.cparams_, dc.cring_, kCoupledHistCap, coupled_j_, step + t * 4,
-                                         dc.cscratch_, out_ids_ + t, probs_ + t, cs);
+                                         dc.cscratch_, out_ids_ + t, probs_ + t, cs, mprob);
             }
             return true;
         }
@@ -1633,8 +1683,13 @@ bool MtpDrafter::capture_pair_round(const MtpDrafter& d1, int T0, int T1, bool c
         return false;
     }
     if (coupled) {
-        coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
-        coupled_draft_stage(d1.m_cparams_, d1.m_chist_, d1.cparams_, d1.cring_, kCoupledHistCap, cs_);
+        if (mtp_t2_batch_kernels_on())
+            coupled_draft_stage_pair(m_cparams_, m_chist_, cparams_, cring_, nullptr,
+                                     d1.m_cparams_, d1.m_chist_, d1.cparams_, d1.cring_, kCoupledHistCap, cs_);
+        else {
+            coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
+            coupled_draft_stage(d1.m_cparams_, d1.m_chist_, d1.cparams_, d1.cring_, kCoupledHistCap, cs_);
+        }
     }
     const int ra0 = 2 * max_t_ - 2;
     const MappedCopy in[6] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) T * 4},
@@ -1663,6 +1718,7 @@ static bool pair_chain_ctrl_on() {
     }();
     return on;
 }
+
 
 bool MtpDrafter::ensure_pair_ctrl(std::string& err) {
     if (d_pair_ctrl_ != nullptr && h_pair_ctrl_ring_ != nullptr) return true;
@@ -1781,15 +1837,21 @@ bool MtpDrafter::capture_pair_chain(MtpDrafter& d1, int T0, int T1, int n_out, b
         }
     }
     if (ok && coupled) {
-        coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
-        if (use_ctrl && tier < 2)
-            coupled_draft_stage_indirect(
-                reinterpret_cast<const SamplerParams* const*>(&d_pair_ctrl_->m_cparams1),
-                &d_pair_ctrl_->m_chist1,
-                reinterpret_cast<SamplerParams* const*>(&d_pair_ctrl_->cparams1),
-                &d_pair_ctrl_->cring1, kCoupledHistCap, cs_);
-        else
-            coupled_draft_stage(d1.m_cparams_, d1.m_chist_, d1.cparams_, d1.cring_, kCoupledHistCap, cs_);
+        if (mtp_t2_batch_kernels_on())
+            coupled_draft_stage_pair(m_cparams_, m_chist_, cparams_, cring_,
+                                     (use_ctrl && tier < 2) ? d_pair_ctrl_ : nullptr,
+                                     d1.m_cparams_, d1.m_chist_, d1.cparams_, d1.cring_, kCoupledHistCap, cs_);
+        else {
+            coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
+            if (use_ctrl && tier < 2)
+                coupled_draft_stage_indirect(
+                    reinterpret_cast<const SamplerParams* const*>(&d_pair_ctrl_->m_cparams1),
+                    &d_pair_ctrl_->m_chist1,
+                    reinterpret_cast<SamplerParams* const*>(&d_pair_ctrl_->cparams1),
+                    &d_pair_ctrl_->cring1, kCoupledHistCap, cs_);
+            else
+                coupled_draft_stage(d1.m_cparams_, d1.m_chist_, d1.cparams_, d1.cring_, kCoupledHistCap, cs_);
+        }
     }
     if (ok) {
         native_quantize_q8_1(mixed_, xq_, (int) N, 2, cs_);
@@ -2342,9 +2404,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (dt) g_dt.wait0_ms += hms(tl);
         drafts[0] = ((volatile int32_t*) h_out_)[0];
         float pj = ((volatile float*) h_prob_)[0];
-        if (probs) probs[0] = pj;
+        float pj_gate = (cp && spec_cost_maxp_on() && h_max_prob_ != nullptr) ? ((volatile float*) h_max_prob_)[0] : pj;
+        if (probs) probs[0] = chain_rule_ ? pj_gate : pj;
         n = 1;
-        for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
+        for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj_gate) : pj >= min_p); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
             tl = Clock::now();
             if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
@@ -2362,10 +2425,11 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (dt) g_dt.waitj_ms += hms(tl);
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             pj = ((volatile float*) h_prob_)[j];
-            if (probs) probs[j] = pj;
+            pj_gate = (cp && spec_cost_maxp_on() && h_max_prob_ != nullptr) ? ((volatile float*) h_max_prob_)[j] : pj;
+            if (probs) probs[j] = chain_rule_ ? pj_gate : pj;
             ++n;
         }
-        if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
+        if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj_gate);   // the last step of a full chain
         prefetch_ple(drafts[n - 1]);
         const Clock::time_point t_pre_sync = Clock::now();
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
@@ -2723,6 +2787,7 @@ bool MtpDrafter::chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, 
         pc.m_floor1 = d1.m_floor_;
         pc.m_out1 = d1.m_out_;
         pc.m_prob1 = d1.m_prob_;
+        pc.m_max_prob1 = d1.m_max_prob_;
         pc.m_cparams1 = d1.m_cparams_;
         pc.m_chist1 = d1.m_chist_;
         pc.cparams1 = d1.cparams_;
@@ -2816,8 +2881,9 @@ int MtpDrafter::chain_poll(std::string& err) {
     for (int j = 0; j < chain_n_; ++j) {
         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
         chain_prob_[j] = ((volatile float*) h_prob_)[j];
+        chain_max_prob_[j] = (coupled_active_ && h_max_prob_ != nullptr) ? ((volatile float*) h_max_prob_)[j] : chain_prob_[j];
     }
-    for (int j = chain_n_; j < 8; ++j) { chain_tok_[j] = 0; chain_prob_[j] = 0.0f; }
+    for (int j = chain_n_; j < 8; ++j) { chain_tok_[j] = 0; chain_prob_[j] = 0.0f; chain_max_prob_[j] = 0.0f; }
     return 1;
 }
 

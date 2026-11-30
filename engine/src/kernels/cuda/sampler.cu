@@ -20,6 +20,7 @@
 //   - `sampler_kernel` (`STRATA_OLD_SAMPLER=1`), the kernel of engine 0.1.20, kept as the reference.
 // The two new ones share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
@@ -483,7 +484,8 @@ template <bool kProb = false>
 __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, int k, const SamplerParams& p, int t,
                                   int* __restrict__ out, float* prob_out = nullptr,
                                   const int32_t* __restrict__ sub_to_id = nullptr,
-                                  const uint64_t* __restrict__ counters_d = nullptr) {
+                                  const uint64_t* __restrict__ counters_d = nullptr,
+                                  float* max_prob_out = nullptr) {
     const int lane = (int) (threadIdx.x & 31);
     const float inv_t = p.temperature > 0.01f ? (1.0f / p.temperature) : 100.0f;
 
@@ -505,7 +507,10 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
         if (lane == 0) {
             const int pi = (k > 0) ? (k - 1) : 0;
             out[t] = sel_ids[pi];
-            if constexpr (kProb) { if (prob_out != nullptr) *prob_out = 1.0f; }
+            if constexpr (kProb) {
+                if (prob_out != nullptr) *prob_out = 1.0f;
+                if (max_prob_out != nullptr) *max_prob_out = 1.0f;
+            }
         }
         return;
     }
@@ -616,6 +621,9 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
         int win = 0;
         if (wmask0 != 0) win = __ffs(wmask0) - 1;
         else if (wmask1 != 0) win = 32 + __ffs(wmask1) - 1;
+        if constexpr (kProb) {
+            if (max_prob_out != nullptr && lane == 0) *max_prob_out = (n_keep > 0) ? (float) sp0 : 1.0f;
+        }
         if (lane == (win & 31)) {
             const int s = (win < 32) ? id0 : id1;
             out[t] = s;
@@ -652,6 +660,9 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     else if (pmask1 != 0) win = 32 + __ffs(pmask1) - 1;
     else win = (n_keep > 0) ? (n_keep - 1) : 0;
 
+    if constexpr (kProb) {
+        if (max_prob_out != nullptr && lane == 0) *max_prob_out = (n_keep > 0) ? (float) sp0 : 1.0f;
+    }
     if (lane == (win & 31)) {
         const int s = (win < 32) ? id0 : id1;
         out[t] = s;
@@ -979,10 +990,13 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
                      float* __restrict__ out_prob,
                      void* const* __restrict__ cand_ind = nullptr,
                      const SamplerParams* const* __restrict__ dp_ind = nullptr,
-                     int* const* __restrict__ ring_ind = nullptr) {
+                     int* const* __restrict__ ring_ind = nullptr,
+                     float* out_max_prob = nullptr,
+                     float* const* out_max_prob_ind = nullptr) {
     if (cand_ind != nullptr) cand = static_cast<const int2*>(*cand_ind);
     if (dp_ind != nullptr) dp = *dp_ind;
     if (ring_ind != nullptr) ring = *ring_ind;
+    if (out_max_prob_ind != nullptr && *out_max_prob_ind != nullptr) out_max_prob = *out_max_prob_ind + j;
     const int lane = (int) threadIdx.x;
     SamplerParams p = *dp;
     p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
@@ -1000,9 +1014,13 @@ coupled_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int kp
     });
     __syncwarp();
     if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax, defensively
-        if (lane == 0) { pick[0] = sel_ids[0]; prob[0] = 1.0f; }
+        if (lane == 0) {
+            pick[0] = sel_ids[0];
+            prob[0] = 1.0f;
+            if (out_max_prob != nullptr) *out_max_prob = 1.0f;
+        }
     } else {
-        sampled_tail_warp<true>(sel_ids, sel_logit, k, p, 0, pick, prob, sub_to_id);
+        sampled_tail_warp<true>(sel_ids, sel_logit, k, p, 0, pick, prob, sub_to_id, nullptr, out_max_prob);
     }
     __syncwarp();
     if (lane == 0) {
@@ -1081,11 +1099,14 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
                         void* const* __restrict__ cand_ind = nullptr,
                         const SamplerParams* const* __restrict__ dp_ind = nullptr,
                         int* const* __restrict__ ring_ind = nullptr,
-                        int* const* __restrict__ qrows_ind = nullptr) {
+                        int* const* __restrict__ qrows_ind = nullptr,
+                        float* out_max_prob = nullptr,
+                        float* const* out_max_prob_ind = nullptr) {
     if (cand_ind != nullptr) cand = static_cast<const int2*>(*cand_ind);
     if (dp_ind != nullptr) dp = *dp_ind;
     if (ring_ind != nullptr) ring = *ring_ind;
     if (qrows_ind != nullptr) qrow = *qrows_ind + (size_t) j * strata::core::kSpecQStride;
+    if (out_max_prob_ind != nullptr && *out_max_prob_ind != nullptr) out_max_prob = *out_max_prob_ind + j;
     const int lane = (int) threadIdx.x;
     SamplerParams p = *dp;
     p.temperature *= tscale;   // 1 unless STRATA_SPEC_PROB_DT: any q is valid, a sharper one may be kept more often
@@ -1140,6 +1161,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
         const int id = sub_to_id != nullptr ? sub_to_id[s] : s;
         *out_id = id;
         *out_prob = prob[0];
+        if (out_max_prob != nullptr) *out_max_prob = n_keep > 0 ? (float) ex[0] : 1.0f;
         ring[cap + j] = id;
     }
 }
@@ -1559,7 +1581,7 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
 
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
-                          void* scratch, int32_t* out_id, float* out_prob, void* stream) {
+                          void* scratch, int32_t* out_id, float* out_prob, void* stream, float* out_max_prob) {
     const cudaStream_t s = (cudaStream_t) stream;
     const int n_blocks = coupled_blocks(nv), kpart = coupled_kpart(nv);
     if (nv <= 0 || n_blocks > kSplitMaxBlocks || scratch == nullptr) {
@@ -1569,13 +1591,11 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);
     coupled_check("coupled_penalize");
-    // the selection of the split sampler, unchanged: every 4,096-logit block's first `kpart` (the widest list,
-    // since the request's top_k is only known on the device), penalties already applied above
     sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
         logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
     coupled_check("coupled_draft split part");
     coupled_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id, ring,
-                                          cap, j, out_id, out_prob);
+                                          cap, j, out_id, out_prob, nullptr, nullptr, nullptr, out_max_prob);
     coupled_check("coupled_draft merge");
 }
 
@@ -1590,7 +1610,7 @@ void coupled_draft_stage_indirect(const SamplerParams* const* mapped_params, con
 void coupled_draft_sample_indirect(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
                                    int id_vocab, const SamplerParams* const* params, int32_t* const* ring, int cap,
                                    int j, const int32_t* step_rec, void* const* scratch, int32_t* out_id,
-                                   float* out_prob, void* stream) {
+                                   float* out_prob, void* stream, float* const* out_max_prob_ind) {
     const cudaStream_t s = (cudaStream_t) stream;
     const int n_blocks = coupled_blocks(nv), kpart = coupled_kpart(nv);
     if (nv <= 0 || n_blocks > kSplitMaxBlocks || !params || !ring || !scratch) {
@@ -1604,14 +1624,15 @@ void coupled_draft_sample_indirect(float* logits, int nv, const int32_t* sub_to_
         logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, nullptr, scratch);
     coupled_check("coupled_draft split part indirect");
     coupled_merge_kernel<<<1, 32, 0, s>>>(nullptr, n_blocks, nv, kpart, nullptr, step_rec, sub_to_id, nullptr,
-                                          cap, j, out_id, out_prob, scratch, params, ring);
+                                          cap, j, out_id, out_prob, scratch, params, ring, nullptr, out_max_prob_ind);
     coupled_check("coupled_draft merge indirect");
 }
 
 void spec_draft_sample_indirect(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                                 const SamplerParams* const* params, int32_t* const* ring, int cap, int j,
                                 const int32_t* step_rec, void* const* scratch, int32_t* out_id, float* out_prob,
-                                int32_t* const* qrows, int gate_pick, float tscale, void* stream) {
+                                int32_t* const* qrows, int gate_pick, float tscale, void* stream,
+                                float* const* out_max_prob_ind) {
     const cudaStream_t s = (cudaStream_t) stream;
     const int n_blocks = coupled_blocks(nv), kpart = coupled_kpart(nv);
     if (nv <= 0 || n_blocks > kSplitMaxBlocks || !params || !ring || !scratch || !qrows) {
@@ -1626,8 +1647,379 @@ void spec_draft_sample_indirect(float* logits, int nv, const int32_t* sub_to_id,
     coupled_check("spec_draft split part indirect");
     spec_draft_merge_kernel<<<1, 32, 0, s>>>(nullptr, n_blocks, nv, kpart, nullptr, step_rec, sub_to_id, nullptr,
                                              cap, j, out_id, out_prob, nullptr, gate_pick, tscale, scratch, params,
-                                             ring, qrows);
+                                             ring, qrows, nullptr, out_max_prob_ind);
     coupled_check("spec_draft merge indirect");
+}
+
+namespace {
+
+__global__ void coupled_stage_pair_kernel(
+    const SamplerParams* mp0, const int32_t* mh0, SamplerParams* dp0, int32_t* ring0,
+    const PairChainCtrl* ctrl1, const SamplerParams* mp1, const int32_t* mh1, SamplerParams* dp1, int32_t* ring1,
+    int cap, int gumbel) {
+    const int b = (int) blockIdx.x;
+    const SamplerParams* mp = b == 0 ? mp0 : (ctrl1 ? static_cast<const SamplerParams*>(ctrl1->m_cparams1) : mp1);
+    const int32_t* mh = b == 0 ? mh0 : (ctrl1 ? ctrl1->m_chist1 : mh1);
+    SamplerParams* dp = b == 0 ? dp0 : (ctrl1 ? static_cast<SamplerParams*>(ctrl1->cparams1) : dp1);
+    int32_t* ring = b == 0 ? ring0 : (ctrl1 ? ctrl1->cring1 : ring1);
+    if (!mp || !mh || !dp || !ring) return;
+    const volatile int* s = (const volatile int*) mp;
+    int* d = (int*) dp;
+    for (int i = threadIdx.x; i < (int) (sizeof(SamplerParams) / sizeof(int)); i += blockDim.x) d[i] = s[i];
+    __syncthreads();
+    if (threadIdx.x == 0) dp->gumbel = gumbel != 0;
+    const int h = strata::core::coupled_hist_len(((const volatile SamplerParams*) mp)->penalty_last_n, cap);
+    const volatile int* vh = (const volatile int*) mh;
+    for (int i = cap - h + (int) threadIdx.x; i < cap; i += blockDim.x) ring[i] = vh[i];
+}
+
+__global__ void coupled_penalize_pair_kernel(
+    float* __restrict__ logits, int nv, const int32_t* __restrict__ id_to_sub, int id_vocab,
+    CoupledPairDesc desc, const PairChainCtrl* __restrict__ ctrl1, int cap, int j) {
+    const int t = (int) blockIdx.y;
+    const SamplerParams* dp = (t == 1 && ctrl1 != nullptr) ? static_cast<const SamplerParams*>(ctrl1->cparams1) : (t == 0 ? desc.dp[0] : desc.dp[1]);
+    const int32_t* ring = (t == 1 && ctrl1 != nullptr) ? ctrl1->cring1 : (t == 0 ? desc.ring[0] : desc.ring[1]);
+    const SamplerParams p = *dp;
+    const int h = strata::core::coupled_hist_len(p.penalty_last_n, cap);
+    if (h <= 0) return;
+    float* row_logits = logits + (size_t) t * (size_t) nv;
+    const int32_t* hrow = ring + strata::core::coupled_hist_start(cap, j, h);
+    extern __shared__ unsigned int seen[];
+    const int words = (nv + 31) / 32;
+    for (int w = threadIdx.x; w < words; w += blockDim.x) seen[w] = 0u;
+    __syncthreads();
+    for (int i = threadIdx.x; i < h; i += blockDim.x) {
+        const int v = hrow[i];
+        if (v < 0 || v >= id_vocab) continue;
+        const int s = id_to_sub != nullptr ? id_to_sub[v] : v;
+        if (s < 0 || s >= nv) continue;
+        const unsigned bit = 1u << (s & 31);
+        if (atomicOr(&seen[s >> 5], bit) & bit) continue;
+        row_logits[s] = apply_penalties(row_logits[s], history_count(hrow, h, v), p);
+    }
+}
+
+__global__ void __launch_bounds__(32, 3)
+coupled_merge_pair_kernel(
+    const int2* __restrict__ cand_base, int n_blocks, int nv, int kpart,
+    CoupledPairDesc desc, const PairChainCtrl* __restrict__ ctrl1,
+    const int32_t* __restrict__ sub_to_id, int cap, int j) {
+    const int t = (int) blockIdx.y;
+    const int lane = (int) threadIdx.x;
+    const int2* cand = cand_base + (size_t) t * (size_t) n_blocks * (size_t) kpart;
+    const SamplerParams* dp = (t == 1 && ctrl1 != nullptr) ? static_cast<const SamplerParams*>(ctrl1->cparams1) : (t == 0 ? desc.dp[0] : desc.dp[1]);
+    int32_t* ring = (t == 1 && ctrl1 != nullptr) ? ctrl1->cring1 : (t == 0 ? desc.ring[0] : desc.ring[1]);
+    const int32_t* step_rec = (t == 0 ? desc.step_rec[0] : desc.step_rec[1]);
+    int32_t* out_id = (t == 0 ? desc.out_id[0] : desc.out_id[1]);
+    float* out_prob = (t == 0 ? desc.out_prob[0] : desc.out_prob[1]);
+    float* out_max_prob = (t == 1 && ctrl1 != nullptr)
+        ? (ctrl1->m_max_prob1 != nullptr ? ctrl1->m_max_prob1 + j : nullptr)
+        : (t == 0 ? desc.out_max_prob[0] : desc.out_max_prob[1]);
+
+    SamplerParams p = *dp;
+    p.counter = strata::core::coupled_draft_counter((int64_t) step_rec[0]);
+    const int k = sampled_k(p.top_k, nv);
+    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ int pick[1];
+    __shared__ float prob[1];
+    for (int e = lane; e < n_blocks * kpart; e += 32) lists[e] = cand[e];
+    __syncwarp();
+    warp_merge_lists(lists, n_blocks, kpart, k, nv, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    if (p.greedy || p.temperature <= 0.0f) {
+        if (lane == 0) {
+            pick[0] = sel_ids[0];
+            prob[0] = 1.0f;
+            if (out_max_prob != nullptr) *out_max_prob = 1.0f;
+        }
+    } else {
+        sampled_tail_warp<true>(sel_ids, sel_logit, k, p, 0, pick, prob, sub_to_id, nullptr, out_max_prob);
+    }
+    __syncwarp();
+    if (lane == 0) {
+        const int s = pick[0];
+        const int id = sub_to_id != nullptr ? sub_to_id[s] : s;
+        *out_id = id;
+        *out_prob = prob[0];
+        ring[cap + j] = id;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+spec_draft_merge_pair_kernel(
+    const int2* __restrict__ cand_base, int n_blocks, int nv, int kpart,
+    CoupledPairDesc desc, const PairChainCtrl* __restrict__ ctrl1,
+    const int32_t* __restrict__ sub_to_id, int cap, int j, int gate_pick, float tscale) {
+    const int t = (int) blockIdx.y;
+    const int lane = (int) threadIdx.x;
+    const int2* cand = cand_base + (size_t) t * (size_t) n_blocks * (size_t) kpart;
+    const SamplerParams* dp = (t == 1 && ctrl1 != nullptr) ? static_cast<const SamplerParams*>(ctrl1->cparams1) : (t == 0 ? desc.dp[0] : desc.dp[1]);
+    int32_t* ring = (t == 1 && ctrl1 != nullptr) ? ctrl1->cring1 : (t == 0 ? desc.ring[0] : desc.ring[1]);
+    const int32_t* step_rec = (t == 0 ? desc.step_rec[0] : desc.step_rec[1]);
+    int32_t* out_id = (t == 0 ? desc.out_id[0] : desc.out_id[1]);
+    float* out_prob = (t == 0 ? desc.out_prob[0] : desc.out_prob[1]);
+    float* out_max_prob = (t == 1 && ctrl1 != nullptr)
+        ? (ctrl1->m_max_prob1 != nullptr ? ctrl1->m_max_prob1 + j : nullptr)
+        : (t == 0 ? desc.out_max_prob[0] : desc.out_max_prob[1]);
+    int32_t* qrow = (t == 1 && ctrl1 != nullptr)
+        ? (ctrl1->m_q1 != nullptr ? ctrl1->m_q1 + (size_t) j * strata::core::kSpecQStride : nullptr)
+        : (t == 0 ? desc.qrow[0] : desc.qrow[1]);
+
+    SamplerParams p = *dp;
+    p.temperature *= tscale;
+    const int k = sampled_k(p.top_k, nv);
+    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    __shared__ double ex[kSelMax];
+    __shared__ int pick[1];
+    __shared__ float prob[1];
+    for (int e = lane; e < n_blocks * kpart; e += 32) lists[e] = cand[e];
+    __syncwarp();
+    warp_merge_lists(lists, n_blocks, kpart, k, nv, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    int n_keep = 1;
+    if (p.greedy || p.temperature <= 0.0f) {
+        if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
+        __syncwarp();
+    } else {
+        n_keep = sampled_probs_warp(sel_logit, k, p, ex);
+        if (lane == 0) {
+            const float u = philox_uniform(p.seed, strata::core::coupled_draft_counter((int64_t) step_rec[0]) |
+                                                       strata::core::kSpecCtrDraft);
+            double cum = 0.0;
+            int pi = n_keep > 0 ? n_keep - 1 : 0;
+            for (int i = 0; i < n_keep; ++i) {
+                cum += ex[i];
+                if ((double) u < cum) { pi = i; break; }
+            }
+            pick[0] = pi;
+            prob[0] = n_keep > 0 ? (float) ex[gate_pick ? pi : 0] : 1.0f;
+        }
+        __syncwarp();
+    }
+    if (qrow != nullptr) {
+        for (int i = lane; i < strata::core::kSpecQEntries; i += 32) {
+            if (i < n_keep) {
+                const int s = sel_ids[i];
+                qrow[i] = sub_to_id != nullptr ? sub_to_id[s] : s;
+                ((float*) qrow)[strata::core::kSpecQEntries + i] = (float) ex[i];
+            } else {
+                qrow[i] = -1;
+                ((float*) qrow)[strata::core::kSpecQEntries + i] = 0.0f;
+            }
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        const int s = sel_ids[pick[0]];
+        const int id = sub_to_id != nullptr ? sub_to_id[s] : s;
+        *out_id = id;
+        *out_prob = prob[0];
+        if (out_max_prob != nullptr) *out_max_prob = n_keep > 0 ? (float) ex[0] : 1.0f;
+        ring[cap + j] = id;
+    }
+}
+
+__global__ void __launch_bounds__(kSplitWarps * 32, 4)
+sampler_split_part_hetero_kernel(const float* __restrict__ logits, int n_vocab,
+                                 const HeteroSampleRow* __restrict__ rows_d, int k_part, int n_blocks,
+                                 int2* __restrict__ cand) {
+    const int t = (int) blockIdx.y;
+    const HeteroSampleRow r = rows_d[t];
+    if (r.mode == 0) return;
+    const SamplerParams p = r.sp;
+    const int k = r.k;
+    const float* l = logits + (size_t) t * n_vocab;
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int blo = (int) blockIdx.x * kSplitBlockSpan;
+
+    const int* hrow = r.hist;
+    int hlen = r.hlen;
+    if (hrow == nullptr || hlen < 0) hlen = 0;
+
+    __shared__ unsigned int bits[kSplitBlockSpan / 32];
+    const bool use_bits = hrow != nullptr && hlen > 0;
+    if (use_bits) {
+        for (int w = threadIdx.x; w < kSplitBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
+        __syncthreads();
+        for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
+            const int h = hrow[i];
+            if (h >= 0 && h < n_vocab && h >= blo && h - blo < kSplitBlockSpan)
+                atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
+        }
+        __syncthreads();
+    }
+
+    const int lo = blo + warp * kSplitWarpSpan;
+    float s[kSplitPerLane];
+#pragma unroll
+    for (int j = 0; j < kSplitPerLane; ++j) {
+        const int v = lo + 32 * j + lane;
+        if (v < n_vocab) {
+            float val = p.logit_bias ? (l[v] + p.logit_bias[v]) : l[v];
+            if (use_bits && (bits[(v - blo) >> 5] & (1u << ((v - blo) & 31)))) {
+                const int cnt = history_count(hrow, hlen, v);
+                if (cnt > 0) val = apply_penalties(val, cnt, p);
+            }
+            s[j] = val;
+        } else {
+            s[j] = __int_as_float(0xff800000);
+        }
+    }
+
+    __shared__ int2 wl[kSplitWarps][kSelMax];
+    float prev_v = __int_as_float(0x7f800000);
+    int prev_i = -1;
+    float min_p_cut = __int_as_float(0xff800000);
+    const bool use_min_p_prune = (r.mode == 2 && p.min_p > 0.0f && p.min_p <= 1.0f && p.top_p >= 1.0f && p.min_keep <= 1);
+    int i = 0;
+    for (; i < k; ++i) {
+        float b0 = __int_as_float(0xff800000), b1 = __int_as_float(0xff800000);
+        int i0 = n_vocab, i1 = n_vocab;
+#pragma unroll
+        for (int j = 0; j < kSplitPerLane; j += 2) {
+            const int v0 = lo + 32 * j + lane, v1 = v0 + 32;
+            const float x0 = s[j], x1 = s[j + 1];
+            if ((x0 < prev_v || (x0 == prev_v && v0 > prev_i)) && x0 > b0) { b0 = x0; i0 = v0; }
+            if ((x1 < prev_v || (x1 == prev_v && v1 > prev_i)) && x1 > b1) { b1 = x1; i1 = v1; }
+        }
+        take_first(b0, i0, b1, i1);
+        warp_first(b0, i0);
+        if (i0 >= n_vocab) break;
+        if (i == 0 && use_min_p_prune) min_p_cut = b0 + logf(p.min_p);
+        if (i > 0 && use_min_p_prune && b0 < min_p_cut) break;
+        if (lane == 0) wl[warp][i] = make_int2(i0, __float_as_int(b0));
+        prev_v = b0;
+        prev_i = i0;
+    }
+    for (int rr = i + lane; rr < k; rr += 32) wl[warp][rr] = make_int2(n_vocab, (int) 0xff800000u);
+    __syncthreads();
+    if (warp == 0) {
+        int2* dst = cand + ((size_t) t * n_blocks + blockIdx.x) * k_part;
+        warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax, k, n_vocab, [&](int rr, float v, int id) {
+            if (lane == 0) dst[rr] = make_int2(id, __float_as_int(v));
+        });
+        for (int rr = k + lane; rr < k_part; rr += 32) dst[rr] = make_int2(n_vocab, (int) 0xff800000u);
+    }
+}
+
+__global__ void __launch_bounds__(32, 3)
+sampler_split_merge_hetero_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab,
+                                  const HeteroSampleRow* __restrict__ rows_d, int k_part,
+                                  int* __restrict__ out, const uint64_t* __restrict__ counters_d) {
+    const int t = (int) blockIdx.x;
+    const HeteroSampleRow r = rows_d[t];
+    if (r.mode == 0) return;
+    const int lane = (int) threadIdx.x;
+    const int k = r.k;
+    __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
+    __shared__ int sel_ids[kSelMax];
+    __shared__ float sel_logit[kSelMax];
+    const int2* src = cand + (size_t) t * n_blocks * k_part;
+    for (int e = lane; e < n_blocks * k_part; e += 32) lists[e] = src[e];
+    __syncwarp();
+    warp_merge_lists(lists, n_blocks, k_part, k, n_vocab, [&](int i, float v, int id) {
+        if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
+    });
+    __syncwarp();
+    if (r.mode == 1) {
+        if (lane == 0) out[t] = sel_ids[0];
+        return;
+    }
+    sampled_tail_warp(sel_ids, sel_logit, k, r.sp, t, out, nullptr, nullptr, counters_d);
+}
+
+}  // namespace
+
+void coupled_draft_stage_pair(const SamplerParams* mp0, const int32_t* mh0, SamplerParams* dp0, int32_t* ring0,
+                              const PairChainCtrl* ctrl1, const SamplerParams* mp1, const int32_t* mh1,
+                              SamplerParams* dp1, int32_t* ring1, int cap, void* stream) {
+    coupled_stage_pair_kernel<<<2, 256, 0, (cudaStream_t) stream>>>(
+        mp0, mh0, dp0, ring0, ctrl1, mp1, mh1, dp1, ring1, cap, gumbel_env() ? 1 : 0);
+    coupled_check("coupled_draft_stage_pair");
+}
+
+void coupled_draft_sample_pair(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                               const CoupledPairDesc& desc, const PairChainCtrl* ctrl1, int cap, int j,
+                               void* scratch, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int n_blocks = coupled_blocks(nv), kpart = coupled_kpart(nv);
+    if (nv <= 0 || n_blocks > kSplitMaxBlocks || !scratch) {
+        std::fprintf(stderr, "coupled_draft_sample_pair: invalid args\n");
+        std::exit(1);
+    }
+    coupled_penalize_pair_kernel<<<dim3(1u, 2u), 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(
+        logits, nv, id_to_sub, id_vocab, desc, ctrl1, cap, j);
+    coupled_check("coupled_penalize_pair");
+    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 2u), kSplitWarps * 32, 0, s>>>(
+        logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
+    coupled_check("coupled_draft split part pair");
+    coupled_merge_pair_kernel<<<dim3(1u, 2u), 32, 0, s>>>(
+        (const int2*) scratch, n_blocks, nv, kpart, desc, ctrl1, sub_to_id, cap, j);
+    coupled_check("coupled_draft merge pair");
+}
+
+void spec_draft_sample_pair(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                            const CoupledPairDesc& desc, const PairChainCtrl* ctrl1, int cap, int j,
+                            void* scratch, int gate_pick, float tscale, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int n_blocks = coupled_blocks(nv), kpart = coupled_kpart(nv);
+    if (nv <= 0 || n_blocks > kSplitMaxBlocks || !scratch) {
+        std::fprintf(stderr, "spec_draft_sample_pair: invalid args\n");
+        std::exit(1);
+    }
+    coupled_penalize_pair_kernel<<<dim3(1u, 2u), 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(
+        logits, nv, id_to_sub, id_vocab, desc, ctrl1, cap, j);
+    coupled_check("spec_penalize_pair");
+    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 2u), kSplitWarps * 32, 0, s>>>(
+        logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
+    coupled_check("spec_draft split part pair");
+    spec_draft_merge_pair_kernel<<<dim3(1u, 2u), 32, 0, s>>>(
+        (const int2*) scratch, n_blocks, nv, kpart, desc, ctrl1, sub_to_id, cap, j, gate_pick, tscale);
+    coupled_check("spec_draft merge pair");
+}
+
+bool sample_tokens_hetero(const float* logits, int n_tokens, int n_vocab, const HeteroSampleRow* rows_host,
+                          HeteroSampleRow* rows_dev, const uint64_t* counters_d, int* out, void* stream) {
+    if (n_tokens <= 0 || n_vocab <= 0 || !logits || !rows_host || !rows_dev || !out) return false;
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
+        stream_capturing(stream))
+        return false;
+    int k_part = 0;
+    const bool gumbel = gumbel_env();
+    for (int t = 0; t < n_tokens; ++t) {
+        if (rows_host[t].mode == 0) continue;
+        const int kt = rows_host[t].mode == 1 ? 1 : sampled_k(rows_host[t].sp.top_k, n_vocab);
+        if (kt > k_part) k_part = kt;
+        HeteroSampleRow& rw = const_cast<HeteroSampleRow&>(rows_host[t]);
+        rw.k = kt;
+        rw.sp.gumbel = rw.sp.gumbel || gumbel;
+    }
+    if (k_part <= 0) return true;
+    int2* scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
+    if (scratch == nullptr) return false;
+    if (cudaMemcpyAsync(rows_dev, rows_host, (size_t) n_tokens * sizeof(HeteroSampleRow),
+                        cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess)
+        return false;
+    sampler_split_part_hetero_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
+                                       (cudaStream_t) stream>>>(logits, n_vocab, rows_dev, k_part, n_blocks, scratch);
+    sampler_split_merge_hetero_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+        scratch, n_blocks, n_vocab, rows_dev, k_part, out, counters_d);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "sample_tokens_hetero launch: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (stream == nullptr) cudaDeviceSynchronize();
+    return true;
 }
 
 
@@ -1679,7 +2071,8 @@ bool sample_tokens_proposal(const float* logits, int n_tokens, int n_vocab, cons
 
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
-                       void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream) {
+                       void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale,
+                       void* stream, float* out_max_prob) {
     const cudaStream_t s = (cudaStream_t) stream;
     const int n_blocks = coupled_blocks(nv), kpart = coupled_kpart(nv);
     if (nv <= 0 || n_blocks > kSplitMaxBlocks || scratch == nullptr) {
@@ -1694,7 +2087,8 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
     coupled_check("spec_draft split part");
     spec_draft_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id,
                                              ring, cap, j, out_id, out_prob,
-                                             qrows + (size_t) j * strata::core::kSpecQStride, gate_pick, tscale);
+                                             qrows + (size_t) j * strata::core::kSpecQStride, gate_pick, tscale,
+                                             nullptr, nullptr, nullptr, nullptr, out_max_prob);
     coupled_check("spec_draft merge");
 }
 
