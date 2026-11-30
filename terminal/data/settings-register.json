@@ -25874,6 +25874,34 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_PARALLEL_STAGE_PARK",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/program/generate.cpp",
+          "line": 616,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "program",
+      "note": "Opt-in: parallelize all 4 GPU stages concurrently in park_source, BADMIT checkpoint_restore, and conversation_snapshot_restore",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_PARITY_DUMP",
       "backends": [
         "cuda-hip"
