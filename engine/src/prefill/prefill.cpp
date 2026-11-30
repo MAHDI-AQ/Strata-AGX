@@ -8278,6 +8278,13 @@ bool lm_stage_r_vram() {   // opt-in: keep later-stage residual rows in VRAM acr
     }();
     return v;
 }
+bool lm_resident_gpu_group_on() {   // opt-in: run all-resident fused layer-major MoE directly on GPU without D2H sync or CPU CSR
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_LM_RESIDENT_GPU_GROUP");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return v;
+}
 // VRAM left free while a prompt runs (the verify windows, the driver): 96 MiB when STRATA_PREFILL_LAYER_MAJOR=1 asked for the walk, 512 MiB when
 // it is on by default (a user who set nothing gets the wider margin)
 int64_t lm_margin_bytes(bool by_default) {
@@ -8809,8 +8816,29 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::vector<int> pf_job((size_t) NE, -1);   // the layer's prefetch: expert -> stager job (-1: not streamed)
     // every streamed expert of layer l, in id order, to the stager - started with the layer's attention halves, so
     // the NVMe / page-cache reads overlap them (at a super-chunk's size nearly every expert is routed)
+    auto lm_all_resident = [&](int64_t l) -> bool {
+        if (!m.host_res || !m.cache) return false;
+        for (int32_t e = 0; e < NE; ++e) {
+            if (m.host_res[(size_t) l * NE + e] < 0) return false;
+        }
+        return true;
+    };
+    auto lm_gpu_group_eligible = [&](int64_t l) -> bool {
+        return lm_resident_gpu_group_on() &&
+               lb.xa != nullptr &&
+               lm_fused_layer(l, m.group_cap > 0) &&
+               m.slot_dev != nullptr && m.src_dev != nullptr &&
+               m.GU != nullptr && m.H != nullptr && m.Dm != nullptr &&
+               lay.native &&
+               l >= 0 && l < (int64_t) lay.fmt.size() &&
+               !lay.fmt[(size_t) l].had_gu &&
+               !lay.fmt[(size_t) l].had_d &&
+               !lay.fmt[(size_t) l].tail_off &&
+               lm_all_resident(l);
+    };
     static const bool pf_on = [] { const char* e = std::getenv("STRATA_LM_PREFETCH"); return e == nullptr || e[0] != '0'; }();
     auto lm_prefetch = [&](int64_t l) -> bool {
+        if (lm_gpu_group_eligible(l)) return true;
         std::fill(pf_job.begin(), pf_job.end(), -1);
         if (m.src == nullptr || !pf_on) return true;
         std::vector<Stager::Job> js;
@@ -8843,6 +8871,49 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     // ---- one layer's experts over the super-chunk's Sn tokens
     auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
         const auto th0 = Clock::now();
+        if (lm_gpu_group_eligible(l)) {
+            core::progress_at("reading the prompt (layer-major): the experts of layer", l, pos0);
+            pt.fold();
+            const auto& f = lay.fmt[(size_t) l];
+            const fused::NativeGeom fz_geom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+            const bool wide = fused::native_wide();
+            const int per_launch = wide ? fused::kBatchRoom : fused::kMaxBatch;
+            fused::want_dm_f16(false);
+            for (int64_t t_off = 0; t_off < Sn; t_off += m.T) {
+                const int64_t slice_T = std::min(m.T, Sn - t_off);
+                pt.mark(kPfGather, cs);
+                fused::quantize_act_native(lb.mixed + t_off * N, slice_T, N, lb.xa, cs);
+                fused::group(lb.ids + t_off * K, slice_T * K, (int) K, (int) NE, m.GU, m.slot_dev, m.src_dev, cs);
+                for (int32_t e = 0; e < NE; e += per_launch) {
+                    const int32_t e1 = std::min<int32_t>(e + per_launch, (int32_t) NE);
+                    pt.mark(kPfGemmGU, cs);
+                    if (wide) {
+                        fused::WideBatch wb;
+                        wb.e0 = e;
+                        wb.e1 = e1;
+                        for (int32_t i = e; i < e1; ++i)
+                            wb.blob[i - e] = m.cache->device_slot(m.host_res[(size_t) l * NE + i]);
+                        fused::experts_native(wb, fz_geom, (int) NE, slice_T * K, m.GU, lb.xa, m.src_dev, m.H, m.Dm, cs);
+                    } else {
+                        fused::Batch fb;
+                        fb.e0 = e;
+                        fb.e1 = e1;
+                        for (int32_t i = e; i < e1; ++i)
+                            fb.blob[i - e] = m.cache->device_slot(m.host_res[(size_t) l * NE + i]);
+                        fused::experts_native(fb, fz_geom, (int) NE, slice_T * K, m.GU, lb.xa, m.src_dev, m.H, m.Dm, cs);
+                    }
+                    ++lm_groups;
+                    ++lm_groups_fz;
+                }
+                pt.mark(kPfCombine, cs);
+                moe_combine_add(m.Dm, m.slot_dev, lb.w + t_off * K, lb.acc + t_off * N, slice_T, cs);
+                core::progress_beat();
+            }
+            lm_resident += NE;
+            stats_.experts_resident += NE;
+            ms_experts += ms_since(th0);
+            return true;
+        }
         const int64_t rows = Sn * K;
         int32_t* idsw = lb.idsw_host;
         cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
