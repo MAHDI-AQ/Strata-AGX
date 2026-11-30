@@ -6,6 +6,7 @@
 //                     second launch (deterministic)
 // Exit 0 pass, 1 fail, 77 no CUDA device (ctest SKIP_RETURN_CODE).
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
 
@@ -143,6 +144,101 @@ void check_scatter(int64_t tokens, int64_t rows, int max_per_tok, uint32_t seed)
     cudaFree(d_ur);
 }
 
+
+void check_combine_add(int64_t T, bool aligned, std::mt19937& g) {
+    constexpr int KU = (int) strata::core::kCompiledGeometry.n_expert_used;
+    const int64_t rows = T * KU;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_int_distribution<int32_t> slot_dist(0, (int32_t) (rows - 1));
+    std::vector<float> Dm((size_t) rows * N), w((size_t) rows), shared((size_t) T * N), sg((size_t) T), acc0((size_t) T * N);
+    std::vector<int32_t> slot((size_t) rows);
+    for (auto& x : Dm) x = nd(g);
+    for (auto& x : w) x = std::fabs(nd(g)) * 0.2f;
+    for (auto& x : shared) x = nd(g);
+    for (auto& x : sg) x = nd(g) * 3.0f;
+    for (auto& x : acc0) x = nd(g);
+    for (auto& s : slot) s = slot_dist(g);
+
+    // 1) Pure moe_combine_add over pre-populated acc0: bitwise match vs CPU fma chain
+    std::vector<float> ref_add = acc0;
+    for (int64_t t = 0; t < T; ++t) {
+        for (int d = 0; d < N; ++d) {
+            float s = 0.0f;
+            for (int k = 0; k < KU; ++k) {
+                s = std::fma(w[(size_t) t * KU + k], Dm[(size_t) slot[(size_t) t * KU + k] * N + d], s);
+            }
+            ref_add[(size_t) t * N + d] += s;
+        }
+    }
+
+    // 2) moe_shared_init + moe_combine_add: rel err < 1e-5 vs CPU FP32 ref AND <= 1e-5 (1-ULP FMA vs unfused) vs moe_combine
+    std::vector<float> ref_full((size_t) T * N), ref_scale((size_t) T * N);
+    for (int64_t t = 0; t < T; ++t) {
+        const float g_val = 1.0f / (1.0f + std::exp(-sg[(size_t) t]));
+        for (int d = 0; d < N; ++d) {
+            float s = 0.0f;
+            for (int k = 0; k < KU; ++k) {
+                s = std::fma(w[(size_t) t * KU + k], Dm[(size_t) slot[(size_t) t * KU + k] * N + d], s);
+            }
+            const float sh_term = shared[(size_t) t * N + d] * g_val;
+            ref_full[(size_t) t * N + d] = sh_term + s;
+            ref_scale[(size_t) t * N + d] = std::fabs(sh_term) + std::fabs(s) + 1e-6f;
+        }
+    }
+
+    const size_t pad = aligned ? 0 : 1;   // +4 bytes forces scalar fallback path
+    float* d_Dm_raw = dalloc<float>(Dm.size() + pad);
+    float* d_acc_raw = dalloc<float>(acc0.size() + pad);
+    float* d_bo_raw = dalloc<float>(acc0.size() + pad);
+    float* d_Dm = d_Dm_raw + pad;
+    float* d_acc = d_acc_raw + pad;
+    float* d_bo = d_bo_raw + pad;
+    float* d_w = dalloc<float>(w.size());
+    float* d_sh = dalloc<float>(shared.size());
+    float* d_sg = dalloc<float>(sg.size());
+    int32_t* d_slot = dalloc<int32_t>(slot.size());
+
+    if (!ck(cudaMemcpy(d_Dm, Dm.data(), Dm.size() * sizeof(float), cudaMemcpyHostToDevice), "upload Dm")) std::exit(1);
+    if (!ck(cudaMemcpy(d_acc, acc0.data(), acc0.size() * sizeof(float), cudaMemcpyHostToDevice), "upload acc0")) std::exit(1);
+    up(d_w, w);
+    up(d_sh, shared);
+    up(d_sg, sg);
+    up(d_slot, slot);
+
+    strata::prefill::moe_combine_add(d_Dm, d_slot, d_w, d_acc, T, nullptr);
+    ck(cudaDeviceSynchronize(), "sync combine_add");
+    std::vector<float> got_add(acc0.size());
+    ck(cudaMemcpy(got_add.data(), d_acc, got_add.size() * 4, cudaMemcpyDeviceToHost), "download add");
+    size_t diff_add = 0;
+    for (size_t i = 0; i < ref_add.size(); ++i) diff_add += std::memcmp(&ref_add[i], &got_add[i], 4) != 0;
+
+    strata::prefill::moe_shared_init(d_sh, d_sg, d_acc, T, nullptr);
+    strata::prefill::moe_combine_add(d_Dm, d_slot, d_w, d_acc, T, nullptr);
+    strata::prefill::moe_combine(d_Dm, d_slot, d_w, d_sh, d_sg, d_bo, T, nullptr, nullptr);
+    ck(cudaDeviceSynchronize(), "sync shared+combine_add");
+
+    std::vector<float> got_full(acc0.size()), got_comb(acc0.size());
+    ck(cudaMemcpy(got_full.data(), d_acc, got_full.size() * 4, cudaMemcpyDeviceToHost), "download full");
+    ck(cudaMemcpy(got_comb.data(), d_bo, got_comb.size() * 4, cudaMemcpyDeviceToHost), "download combine");
+
+    double worst = 0.0, worst_comb = 0.0;
+    for (size_t i = 0; i < got_full.size(); ++i) {
+        worst = std::fmax(worst, std::fabs((double) got_full[i] - ref_full[i]) / ref_scale[i]);
+        worst_comb = std::fmax(worst_comb, std::fabs((double) got_full[i] - got_comb[i]) / ref_scale[i]);
+    }
+    const bool ok = diff_add == 0 && worst < 1e-5 && worst_comb < 1e-5;
+    std::printf("moe_combine_add T=%lld (%s): add_diff=%zu, rel_err=%.2e, vs_combine_rel=%.2e %s\n",
+                (long long) T, aligned ? "float4" : "scalar", diff_add, worst, worst_comb, ok ? "ok" : "FAIL");
+    fails += ok ? 0 : 1;
+
+    cudaFree(d_Dm_raw);
+    cudaFree(d_acc_raw);
+    cudaFree(d_bo_raw);
+    cudaFree(d_w);
+    cudaFree(d_sh);
+    cudaFree(d_sg);
+    cudaFree(d_slot);
+}
 }  // namespace
 
 int main() {
@@ -160,6 +256,10 @@ int main() {
     check_scatter(4096, 5000, 8, 3);    // several sub-chunks of a super-chunk
     check_scatter(8192, 8192, 1, 4);    // every token once
     check_scatter(300, 2400, 8, 5);     // every token at its limit
+    for (int64_t t : {1, 7, 16, 111, 149, 256, 512}) {
+        check_combine_add(t, true, g);
+        check_combine_add(t, false, g);
+    }
     std::printf(fails == 0 ? "PASS\n" : "FAIL (%d)\n", fails);
     return fails == 0 ? 0 : 1;
 }
