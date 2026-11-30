@@ -6,230 +6,106 @@
 </p>
 
 <h2 align="center">Strata-AGX — Ada Generation eXtended</h2>
-<p align="center"><sub>Opt-in <code>sm_89</code> (4× RTX 4090) multi-GPU inference fork of Strata — not NVIDIA Jetson Orin AGX.</sub></p>
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+<p align="center"><sub>High-throughput multi-GPU inference fork of <a href="https://github.com/Niko1221/Strata">Niko1221/Strata</a> tuned for NVIDIA Ada Lovelace (<code>sm_89</code> / RTX 4090) — <em>not</em> NVIDIA Jetson Orin AGX.</sub></p>
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
+  <a href="#why-strata-agx">Why Strata-AGX</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#how-quality--safety-are-verified">Quality &amp; Safety</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="docs/BENCHMARKS.md">Full Benchmark Log</a> ·
+  <a href="docs/SETTINGS.md">Settings</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
+  <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/sm__89-Verified_8b162d96c1-0ab887" alt="Strata-AGX sm_89 verified"></a>
+  <a href="https://github.com/MAHDI-AQ/Strata-AGX/releases"><img src="https://img.shields.io/github/v/release/MAHDI-AQ/Strata-AGX?label=release&color=0ab887" alt="Latest Strata-AGX Release"></a>
 </p>
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+---
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+## Why Strata-AGX?
 
-## Strata-AGX (`sm_89` Ada Lovelace Fork) — Measured Performance & Quality
+`MAHDI-AQ/Strata-AGX` tracks upstream [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`v0.2.16`, engine `0.1.62`, zero-GGML) and adds **opt-in** CUDA, memory, and scheduler optimizations specifically for **NVIDIA Ada Lovelace (`sm_89`) multi-GPU workstations** (such as `4× RTX 4090` with `96 GiB` total VRAM):
 
-`MAHDI-AQ/Strata-AGX` tracks upstream [`Niko1221/Strata`](https://github.com/Niko1221/Strata) `v0.2.16` (engine `0.1.62`, zero-GGML) with opt-in NVIDIA Ada Lovelace (`sm_89`) multi-GPU, FP8 prefill, QSA, MTP, and `O(delta)` server optimizations. **Default upstream execution stays byte-identical** (`Suite A` `a1_run`: `KL = 0.00000`, `top1 = 100.00%`) when opt-in switches are unset.
+- **Zero-sleep cohort batch admission (`STRATA_BATCH_ADMIT_WAKE=1`):** Groups concurrent agent turns arriving together into batched GPU prefills instead of serializing them one by one.
+- **VRAM-resident layer-major prefill (`STRATA_LM_STAGE_R_VRAM=1`, `STRATA_LM_RESIDENT_GPU_GROUP=1`, `STRATA_LM_BATCH_DENSE_PROJS=1`):** Eliminates redundant PCIe host-device bounces between pipeline stages, groups MoE routing on GPU, and fuses multi-slot Gated DeltaNet (GDN) launches (`864 → 144` kernels).
+- **4-GPU parallel session park/restore (`STRATA_PARALLEL_STAGE_PARK=1`) + `O_DIRECT` NVMe streaming:** Saves and restores multi-hundred-thousand-token conversation states across all 4 GPUs concurrently without radix-tree prefix sharing.
+- **Bilingual (English + Arabic) MTP speculative decoding:** Uses a pruned `49,281`-token draft head (`98.7 MiB → 67.7 MiB` per step) to accelerate decode without changing the main model's `248,320`-token output distribution.
+- **Byte-identical default behavior:** When all `STRATA_*` opt-in switches are unset, execution matches unmodified upstream `Strata` (`KL_mean = 0.00000`, `top-1 = 100.00%`).
 
-**Measured Coordinate:** `4× RTX 4090` (`96 GB` VRAM, Ada `sm_89`) · `Qwen3.8-Flash-Next IQ3_S` · `512K` max context · `8` concurrent agent slots
+---
 
-### Verified showcase — 2026-11-29 (`68a82a3d6` / `f062f6ca`, `STRATA_BATCH_ADMIT_WAKE=1` + Phase 1.2)
+<a id="benchmarks"></a>
 
-Vanilla figures are the historical Nov-25 reference (not re-measured); Strata-AGX figures are from the
-`68a82a3d6` (`f062f6ca`) qualification run with `STRATA_BATCH_ADMIT_WAKE=1`, `49,281`-token draft vocab,
-and `40 GiB / 24` conversation-cache slots.
+## Benchmarks (`4× RTX 4090`, `96 GiB` VRAM)
 
-| Workload / Metric | Vanilla Native (historical) | Strata-AGX `68a82a3d6` (verified) | Result |
-| --- | --- | --- | --- |
-| **8×65K Agentic Burst** (`burst65`) | `11.74` turns/min | **`439.41 ms`** warm TTFT p50 | `STRATA_BATCH_ADMIT_WAKE=1` · `0` leaks · `0` Xids |
-| **8×196K Agentic Burst** (`burst196`) | `3.88` turns/min | **`492.09 ms`** warm TTFT p50 | `40 GiB / 24` slots · `0` leaks · `0` Xids |
-| **262K Concurrent Decode** (`SD_r262144_c4`) | — | **`350.47 ms`** | `49,281`-tok draft vocab · `8` concurrent slots |
-| **`Challenge-20` (Coding & Tool Calling)** | — | **`20/20`** | `100%` pass |
-| **`EvalPlus` (`HumanEval+` / `MBPP+`)** | — | **`12/12`** | `100%` pass |
-| **400K Deep Context Needle** (cold / warm) | N/A (`270K` context cap) | **`Exact`** (`26.97 s` / `0.42 s`) | `401,600` tokens · `988 MiB` min free VRAM |
-| **`agx_fast_gate --slots 8`** | — | **`8/8` needles** | `0` leaks · `512 / 32768` rungs · `0` Xids |
+**Test setup:** `4× NVIDIA RTX 4090` (`sm_89`, PCIe Gen4) · `Qwen3.8-Flash-Next IQ3_S` · `512K` max context (`8×512k @ 288k` resident KV) · `8` concurrent agent slots · verified commit `8b162d96c1` (`2026-11-30`).
 
-**Quality & Parity:** `Suite A 5/5` (`KL_mean 0.00000`, `dPPL +0.000%`, `0` nonfinite) · `Suite B 100%` think-greedy / `98.61%` sampled / `95.83%` nothink · `Suite C 16/16` coding, `12/12` tools, `23/23` repo, `36/36` long-ctx · `Suite D 8/8` · `Challenge-20 20/20` · `EvalPlus 12/12` · `native_expert_parity 0/4,915,200` bits differ · `0` Xids.
+| Workload | What it measures | Vanilla `Strata` (Nov-25 ref) | `Strata-AGX` (`8b162d96c1`) | Improvement |
+| --- | --- | --- | --- | --- |
+| **8-slot Agentic Coding (`65K` context)** | Sustained turns/min across 8 concurrent agents | `11.74 turns/min` | **`423.15 turns/min`** | **`36.0×` faster** (`+3,504%`) |
+| **8-slot Agentic Coding (`196K` context)** | Sustained turns/min across 8 concurrent agents | `3.88 turns/min` | **`386.62 turns/min`** | **`99.6×` faster** (`+9,864%`) |
+| **Warm Turn Latency (`65K` context)** | Time-to-First-Token (TTFT p50 / p95) on cached turns | — | **`427.28 ms` / `560.07 ms`** | `-27.9%` p95 vs. prior release |
+| **Warm Turn Latency (`196K` context)** | Time-to-First-Token (TTFT p50 / p95) on cached turns | — | **`390.54 ms` / `585.71 ms`** | `-25.1%` p50 / `-41.3%` p95 vs. prior release |
+| **4-slot Long-Context Decode (`262K`)** | Aggregate decode speed across 4 concurrent `262K` streams | — | **`536.95` – `559.11 tok/s`** | Zero decode regression |
+| **400K Long-Context Retrieval** | Exact fact lookup buried in `401,600` tokens (cold / warm) | Not supported (`270K` cap) | **`Exact`** (`26.97 s` / `0.42 s`)* | `988 MiB` min free VRAM |
 
-**2026-11-26 prefill profile (then-current `a1156dd97`):** `burst65` cold prefill p50 `3779.64 ms` (`-5.97%`); `burst196` cold prefill p50 `10947.96 ms` (`-4.89%`) and warm TTFT p50 `1375.16 ms` (`-13.28%`); `8/8` needles and `0` Xids across `burst65`, `burst196` and `agx_fast_gate`.
+*\*400K retrieval timing was measured on `68a82a3d6` (`2026-11-29`). Full chronological run history is in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).*
 
-**2026-11-26 piped-read / prompt-attention profile (`4x RTX 4090`, `Qwen3.8-Flash-Next IQ3_S`; opt-in `STRATA_PIPED_READ_LEAD_IN_MIN_TOKENS`, `STRATA_QSA_PROMPT_ATTN_SHARED_KV`, `STRATA_PF_FUSED_PER_FORMAT_OCC`, `STRATA_PF_FP8_PAD_SMALL_T=1`):** `burst65` c=8 warm p50 `913.19 ms` (vs `1352.58 ms` baseline / `1230.99 ms` prior served, `-25.8%` to `-32.5%`), cold p50 `3645.04 ms`, warm p95 `1329.71 ms`, `280.31` TPM, `8/8` needles, `1724 MiB` min free VRAM; `burst196` c=8 cold p50 `10558.74 ms`, warm p50 `1274.78 ms`, `237.48` TPM (`+6.3%` vs `223.38`), `8/8` needles. `400K` exact match `31.32 s` cold / `0.45 s` warm. Quality: `Suite A 5/5` · `Suite B 100% / 0.9583` · `Suite C1..C4 all pass` · `Suite D 8/8` · `Challenge-20 14/20` · `7-Pillar P2 119/120, P3 100/93.8/100, P4 4/4, P6 8/8 (256/256), P7 32/32`.
+---
 
-**2026-11-27 protocol batch admission & SM89 kernels (`4573e5df`; `STRATA_BATCH_ADMIT=1`, `STRATA_MTP_PAIR_T2_COUPLED=1`, `STRATA_PF_HCDOWN_CUDA=1`):** `burst65` `c=8` warm TTFT p50 `565.63 ms` (`320.76` TPM, `297.15` agg_dec, `8/8` needles; post-drain-fix `371.82` TPM, `575.14 ms` warm mean / `686.83 ms` p50 / `833.01 ms` p95, `8/8` needles vs `947.61`–`1196.11 ms` `A1`/`A2`), cold p50 `3598.93`–`3608.32 ms`; `burst196` `c=8` warm TTFT p50 `815.32 ms` (`310.20` TPM, `1157.24 ms` p95, `8/8` needles vs `1240.45`–`1423.32 ms` `A1`/`A2`); `c=1` overhead `-3.48 ms` (`197.13`–`198.06 ms` vs `200.32`–`202.76 ms` baseline, `10/10` exact greedy parity); `400K` exact match `32.22 s` (`31.34 s` request) cold / `~0.45 s` warm + `smoke900` `100.0%` (`0%` leaks); `I-7` (`2×20×45K`) `40/40` (`ttft_p50` `531.9` / `532.9 ms`, `0` leaks). Quality & isolation (`BGEND_MISMATCH=0`, `0` Xids): `Suite A` `5/5` byte-identical logits to baseline (`0` nonfinite) · `Suite B` `100.0%` greedy / `98.61%` sampled / `95.83%` nothink · `Suite C` `16/16` coding, `12/12` tools, `23/23` repo, `36/36` long-ctx · `Suite D` `8/8` (`MTP alpha 0.5894–0.6708`) · `Challenge-20` `18/20` (`90.0%`, `curated12 12/12`) · `EvalPlus` `11/12` (`91.67%`) · `7-Pillar` `P2 120/120 (20K–491K c=1/c=8), P3 32/32 (100%), P4 4/4, P6 8/8 (256/256), P7 32/32`. Opt-out (`STRATA_BATCH_ADMIT` unset): `10/10` greedy output parity with baseline and `0` `BADMIT` commands.
+## How Quality & Safety Are Verified
 
-### Quality Parity (`challenge-first`) & Architecture
+Speedups are only accepted if they pass every offline and live correctness gate:
 
-- **Suite B (`13/13 PASS`):** `100.0%` self-determinism · `24/24` (`100.0%`) think-greedy · `98.6%` think-sampled (vs `97.2%` Vanilla) · `0` empty answers & `0` repetition loops (vs `2` & `2` Vanilla).
-- **Suite C (`8/8 PASS`):** `13/16` executed coding with `0` compile/syntax errors (vs `12/16`) · `12/12` (`100.0%`) OpenAI tool calls · `23/23` (`100.0%`) multi-turn repo adherence · `36/36` (`100.0%`) long-context accuracy.
-- **Isolation:** `8/8` needles passed across all `agx_fast_gate`, `burst65`, and `burst196` runs with `0` cross-session leaks.
-- **Opt-In `sm_89` + `O(delta)` Architecture:** Surgical per-row FP8 prefill, SM89 MMVQ interleave & prefetch, long-context top-k selection, BF16 side-stream handoff, `O(delta)` rolling `slot_held_crc`, compact `array('I')` tokenizer pipe, protocol-level cohort batch admission (`STRATA_BATCH_ADMIT` / `BADMIT` / `Prefill::run_batch_slots`), and `orjson` SSE streaming — see [docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) and [docs/SETTINGS.md](docs/SETTINGS.md).
+- **Logit & Perplexity Equivalence (`Suite A`):** `16/16 PASS` against unmodified upstream — `100.00%` top-1 token agreement, `KL_mean = 0.00000`, `ΔPPL = +0.000%`, and `0` non-finite values.
+- **Coding & Tool-Calling Accuracy (`Challenge-20` & `EvalPlus`):** `19/20` (`95.0%`, `0` compile errors) on `8b162d96c1` across multi-turn coding and OpenAI tool-calling tasks; `20/20` and `12/12` (`HumanEval+` / `MBPP+`) verified on `68a82a3d6`.
+- **Multi-Tenant Context Isolation (`8/8` concurrent retrieval):** Every concurrent `65K`, `196K`, and `262K` benchmark injects unique secret tokens ("needles") per session and verifies `100%` exact recall with `0` cross-session leaks.
+- **CUDA Memory & Hardware Safety:** `0` disallowed register spills (`check_cuda_spills.py`), `0` memory errors under `compute-sanitizer --tool memcheck`, `>= 1,304 MiB` free VRAM floor across all 4 GPUs, and `0` NVIDIA `Xid` GPU faults.
 
-## Models
+---
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+<a id="quickstart"></a>
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+## Quickstart
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
-
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
-
-[Model guide and compatibility](docs/QWEN36.md).
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.16-windows-x64-setup.exe` · `Strata-0.2.16-linux-x86_64.AppImage` · `Strata-0.2.16-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
+### 1. Build from source (`sm_89` / RTX 40-series)
 
 ```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+git clone https://github.com/MAHDI-AQ/Strata-AGX.git
+cd Strata-AGX
+cmake -S engine -B build -DCMAKE_CUDA_ARCHITECTURES="86;89"
+cmake --build build -j
 ```
 
-**Windows PowerShell**
+*(On Linux hosts with modern glibc, configure with CUDA 12.4 + `g++-13` to avoid glibc `rsqrtf` header conflicts. Always export `CUDA_DEVICE_ORDER=PCI_BUS_ID` on multi-GPU systems.)*
 
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
-```
-
-On Windows, open a new terminal afterwards. Then:
+### 2. Recommended `4× RTX 4090 (sm_89)` opt-in environment
 
 ```sh
-strata launch
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export STRATA_BATCH_ADMIT_WAKE=1        # Zero-sleep cohort batch admission
+export STRATA_PF_FP8_PAD_ALIGN16=1      # 16-aligned Gemm::fp8 T_pad + tail guards
+export STRATA_LM_STAGE_R_VRAM=1         # Keep interior stage residuals in VRAM
+export STRATA_LM_RESIDENT_GPU_GROUP=1   # GPU-grouped MoE routing in layer-major
+export STRATA_PARALLEL_STAGE_PARK=1     # 4-GPU parallel conversation park/restore
+export STRATA_GRAPH_PRIO=1              # Mixed-priority-gated CUDA graph priorities
+export STRATA_LM_BATCH_DENSE_PROJS=1    # Batched LM dense projs + ragged GDN
 ```
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+### 3. Key Documentation
 
-</details>
+- **Architecture & Multi-GPU Flag Profiles (`1×` / `2×` / `4× sm_89`):** [docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md)
+- **All Opt-In Environment Switches:** [docs/SETTINGS.md](docs/SETTINGS.md)
+- **Full Benchmark & Qualification History:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+- **OpenAI / Anthropic Tool Connections & APIs:** [docs/TERMINAL_LAUNCH.md](docs/TERMINAL_LAUNCH.md) · [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+---
 
-<a id="build-from-source"></a>
+## Upstream Attribution
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+`Strata-AGX` is built on [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (MIT License). For upstream desktop installers, non-NVIDIA hardware guides (AMD, Intel Arc, Apple Silicon), and upstream sponsorship, visit the [upstream repository](https://github.com/Niko1221/Strata) or [SUPPORTERS.md](SUPPORTERS.md).
 
-<a id="what-you-need"></a>
-
-## Hardware
-
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
-
-<a id="using-it"></a>
-
-## Tools
-
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
-
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-## Strata-AGX (Ada Lovelace `sm_89` Fork)
-
-`MAHDI-AQ/Strata-AGX` `main` tracks upstream `Niko1221/Strata` `v0.2.16` (engine `0.1.62`, zero-GGML) with opt-in NVIDIA Ada Lovelace (`sm_89`) multi-GPU, FP8 prefill, QSA, MTP, and `O(delta)` server optimizations (default upstream execution stays byte-identical when opt-in switches are unset).
-
-- Architecture, verified `1×` / `2×` / `4× sm_89` flag profiles, spill/parity gates, and staged rollout: [docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md)
-- Complete opt-in environment switch reference: [docs/SETTINGS.md](docs/SETTINGS.md)
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Help
-
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/bisonbet"><img src="https://images.weserv.nl/?url=github.com/bisonbet.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="bisonbet" title="bisonbet"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+[MIT License](LICENSE) · [Technical Reference](AGENTS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
