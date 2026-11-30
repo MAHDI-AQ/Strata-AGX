@@ -27465,6 +27465,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_PF_FP8_PAD_ALIGN16",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/gemm.cu",
+          "line": 2232,
+          "backend": "cuda-hip",
+          "fn": "env_is_1"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "",
+      "first_date": "",
+      "since": null,
+      "last_commit": "",
+      "last_date": "",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Pad T >= STRATA_PF_FP8_MIN_T to multiple of 16 and validate cuBLASLt algo for exact T_pad",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_PF_FP8_PAD_SMALL_T",
       "backends": [
         "cuda-hip"

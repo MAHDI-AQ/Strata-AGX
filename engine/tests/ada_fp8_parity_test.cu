@@ -4,6 +4,8 @@
 #include <cassert>
 #include <cstring>
 #include <random>
+#include <cstdlib>
+#include <string>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -11,6 +13,7 @@
 #include "strata/kernels/native_embed_norm.cuh"
 #include "strata/kernels/native_head_gemv.cuh"
 #include "strata/pipeline/pipeline_dma.hpp"
+#include "strata/prefill/gemm.hpp"
 
 #define TEST_ASSERT(cond, msg) \
     do { \
@@ -431,6 +434,131 @@ int test_fused_embed_fp32_parity() {
     return 0;
 }
 
+
+// ============================================================================
+// Test 6: Gemm::fp8 Unaligned T >= 128 Padding (STRATA_PF_FP8_PAD_ALIGN16=1)
+// ============================================================================
+static void test_set_env(const char* k, const char* v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) setenv(k, v, 1);
+    else unsetenv(k);
+#endif
+}
+
+int test_gemm_fp8_pad_align16_unaligned_t() {
+    std::cout << ">>> Running Test 6: Gemm::fp8 PAD_ALIGN16 Unaligned T >= 128..." << std::endl;
+
+    const char* prev_pad16 = std::getenv("STRATA_PF_FP8_PAD_ALIGN16");
+    const std::string saved_pad16 = prev_pad16 ? std::string(prev_pad16) : std::string();
+    const char* prev_pt = std::getenv("STRATA_PF_FP8_PER_TOKEN");
+    const std::string saved_pt = prev_pt ? std::string(prev_pt) : std::string();
+    const char* prev_min = std::getenv("STRATA_PF_FP8_MIN_T");
+    const std::string saved_min = prev_min ? std::string(prev_min) : std::string();
+
+    test_set_env("STRATA_PF_FP8_PAD_ALIGN16", "1");
+    test_set_env("STRATA_PF_FP8_PER_TOKEN", "1");
+    test_set_env("STRATA_PF_FP8_MIN_T", "128");
+
+    cudaStream_t st = nullptr;
+    TEST_ASSERT(cudaStreamCreate(&st) == cudaSuccess, "cudaStreamCreate failed");
+
+    {
+    strata::prefill::Gemm gemm;
+    std::string err;
+    TEST_ASSERT(gemm.init(st, 16ll << 20, err), "Gemm::init failed: " + err);
+
+    struct Fp8Shape { int64_t N, K; };
+    const Fp8Shape shapes[] = {{12288, 2560}, {2560, 6144}};
+    const int64_t Ts[] = {129, 149, 150, 197, 255};
+    std::mt19937 rng(20261130u);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+
+    for (const Fp8Shape& sh : shapes) {
+        std::vector<uint8_t> h_w8((size_t) sh.N * sh.K);
+        std::vector<uint16_t> h_wf16((size_t) sh.N * sh.K);
+        std::vector<float> h_inv_w((size_t) sh.N);
+        for (int64_t n = 0; n < sh.N; ++n) {
+            const float inv_s = 0.01f + 0.0002f * (float) (n % 31);
+            h_inv_w[(size_t) n] = inv_s;
+            for (int64_t k = 0; k < sh.K; ++k) {
+                const uint8_t q = float_to_fp8_e4m3(nd(rng));
+                h_w8[(size_t) n * sh.K + k] = q;
+                const float w_real = fp8_e4m3_to_float(q) * inv_s;
+                const __half wh = __float2half(w_real);
+                std::memcpy(&h_wf16[(size_t) n * sh.K + k], &wh, 2);
+            }
+        }
+        uint8_t* d_w8 = nullptr;
+        uint16_t* d_wf16 = nullptr;
+        float* d_inv_w = nullptr;
+        TEST_ASSERT(cudaMalloc(&d_w8, h_w8.size()) == cudaSuccess, "d_w8 alloc");
+        TEST_ASSERT(cudaMalloc(&d_wf16, h_wf16.size() * 2) == cudaSuccess, "d_wf16 alloc");
+        TEST_ASSERT(cudaMalloc(&d_inv_w, h_inv_w.size() * 4) == cudaSuccess, "d_inv_w alloc");
+        cudaMemcpy(d_w8, h_w8.data(), h_w8.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wf16, h_wf16.data(), h_wf16.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_inv_w, h_inv_w.data(), h_inv_w.size() * 4, cudaMemcpyHostToDevice);
+
+        for (int64_t T : Ts) {
+            std::vector<uint16_t> h_x((size_t) T * sh.K);
+            for (size_t i = 0; i < h_x.size(); ++i) {
+                const __half xh = __float2half(nd(rng));
+                std::memcpy(&h_x[i], &xh, 2);
+            }
+            uint16_t* d_x = nullptr;
+            float* d_y_ref = nullptr;
+            float* d_y_got = nullptr;
+            TEST_ASSERT(cudaMalloc(&d_x, h_x.size() * 2) == cudaSuccess, "d_x alloc");
+            TEST_ASSERT(cudaMalloc(&d_y_ref, (size_t) T * sh.N * 4) == cudaSuccess, "d_y_ref alloc");
+            TEST_ASSERT(cudaMalloc(&d_y_got, (size_t) T * sh.N * 4) == cudaSuccess, "d_y_got alloc");
+            cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice);
+
+            for (float beta : {0.0f, 1.0f}) {
+                std::vector<float> y_init((size_t) T * sh.N, beta != 0.0f ? 0.5f : 0.0f);
+                cudaMemcpy(d_y_ref, y_init.data(), y_init.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_y_got, y_init.data(), y_init.size() * 4, cudaMemcpyHostToDevice);
+
+                gemm.f16(d_x, d_wf16, d_y_ref, T, sh.N, sh.K, sh.N, beta);
+                TEST_ASSERT(gemm.fp8(d_x, d_w8, d_inv_w, d_y_got, T, sh.N, sh.K, sh.N, beta, sh.K,
+                                     nullptr, false, nullptr, true),
+                            "Gemm::fp8 returned false");
+                TEST_ASSERT(cudaStreamSynchronize(st) == cudaSuccess, "stream sync failed");
+
+                std::vector<float> h_ref((size_t) T * sh.N), h_got((size_t) T * sh.N);
+                cudaMemcpy(h_ref.data(), d_y_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_got.data(), d_y_got, h_got.size() * 4, cudaMemcpyDeviceToHost);
+
+                double dot = 0.0, n0 = 0.0, n1 = 0.0, dsq = 0.0;
+                for (size_t i = 0; i < h_ref.size(); ++i) {
+                    const float r = h_ref[i], g = h_got[i];
+                    TEST_ASSERT(!std::isnan(g) && !std::isinf(g), "NaN/Inf in Gemm::fp8 output");
+                    dot += (double) r * (double) g;
+                    n0 += (double) r * (double) r;
+                    n1 += (double) g * (double) g;
+                    const double d = (double) r - (double) g;
+                    dsq += d * d;
+                }
+                const double cos_s = (n0 > 0.0 && n1 > 0.0) ? (dot / (std::sqrt(n0) * std::sqrt(n1))) : 0.0;
+                const double rel_l2 = (n0 > 0.0) ? (std::sqrt(dsq) / std::sqrt(n0)) : 1.0;
+                TEST_ASSERT(cos_s > 0.995, "cos_sim <= 0.995");
+                TEST_ASSERT(rel_l2 < 0.05, "rel_l2 >= 0.05");
+            }
+            cudaFree(d_x); cudaFree(d_y_ref); cudaFree(d_y_got);
+        }
+        cudaFree(d_w8); cudaFree(d_wf16); cudaFree(d_inv_w);
+    }
+    }
+    cudaStreamDestroy(st);
+
+    test_set_env("STRATA_PF_FP8_PAD_ALIGN16", prev_pad16 ? saved_pad16.c_str() : nullptr);
+    test_set_env("STRATA_PF_FP8_PER_TOKEN", prev_pt ? saved_pt.c_str() : nullptr);
+    test_set_env("STRATA_PF_FP8_MIN_T", prev_min ? saved_min.c_str() : nullptr);
+
+    std::cout << ">>> Test 6 PASSED: Gemm::fp8 unaligned T in {129,149,150,197,255} verified." << std::endl;
+    return 0;
+}
+
 // ============================================================================
 // Main Execution Gate
 // ============================================================================
@@ -456,6 +584,7 @@ int main() {
     if (test_identical_logits_tie_breaking() != 0) return 1;
     if (test_fp8_gemv_parity() != 0) return 1;
     if (test_fused_embed_fp32_parity() != 0) return 1;
+    if (test_gemm_fp8_pad_align16_unaligned_t() != 0) return 1;
 
     std::cout << "========================================================" << std::endl;
     std::cout << " ALL VERIFICATION GATES PASSED! Total Assertions: " << num_assertions << std::endl;
