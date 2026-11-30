@@ -11,6 +11,7 @@
 #include <cstdint>
 
 namespace strata::kernels {
+struct PairChainCtrl;
 
 struct SamplerParams {
     int top_k = 20;              // sampled path: 1..64 as given; 0 (off) or more than 64 keep the widest list, 64
@@ -65,17 +66,51 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
 // the id to ring[cap + j].
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
-                          void* scratch, int32_t* out_id, float* out_prob, void* stream);
+                          void* scratch, int32_t* out_id, float* out_prob, void* stream,
+                          float* out_max_prob = nullptr);
 void coupled_draft_stage_indirect(const SamplerParams* const* mapped_params, const int32_t* const* mapped_hist,
                                   SamplerParams* const* params, int32_t* const* ring, int cap, void* stream);
 void coupled_draft_sample_indirect(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
                                    int id_vocab, const SamplerParams* const* params, int32_t* const* ring, int cap,
                                    int j, const int32_t* step_rec, void* const* scratch, int32_t* out_id,
-                                   float* out_prob, void* stream);
+                                   float* out_prob, void* stream, float* const* out_max_prob_ind = nullptr);
 void spec_draft_sample_indirect(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                                 const SamplerParams* const* params, int32_t* const* ring, int cap, int j,
                                 const int32_t* step_rec, void* const* scratch, int32_t* out_id, float* out_prob,
-                                int32_t* const* qrows, int gate_pick, float tscale, void* stream);
+                                int32_t* const* qrows, int gate_pick, float tscale, void* stream,
+                                float* const* out_max_prob_ind = nullptr);
+
+/// Batched B=2 coupled/spec draft descriptor: row t in {0, 1} has completely isolated params, ring, step, and outputs.
+struct alignas(16) CoupledPairDesc {
+    const SamplerParams* dp[2] = {};
+    int32_t* ring[2] = {};
+    const int32_t* step_rec[2] = {};
+    int32_t* out_id[2] = {};
+    float* out_prob[2] = {};
+    float* out_max_prob[2] = {};
+    int32_t* qrow[2] = {};
+};
+void coupled_draft_stage_pair(const SamplerParams* mp0, const int32_t* mh0, SamplerParams* dp0, int32_t* ring0,
+                              const PairChainCtrl* ctrl1, const SamplerParams* mp1, const int32_t* mh1,
+                              SamplerParams* dp1, int32_t* ring1, int cap, void* stream);
+void coupled_draft_sample_pair(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                               const CoupledPairDesc& desc, const PairChainCtrl* ctrl1, int cap, int j,
+                               void* scratch, void* stream);
+void spec_draft_sample_pair(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                            const CoupledPairDesc& desc, const PairChainCtrl* ctrl1, int cap, int j,
+                            void* scratch, int gate_pick, float tscale, void* stream);
+
+/// Heterogeneous per-row verify sampling descriptor (STRATA_VERIFY_HETERO_BATCH=1).
+struct alignas(16) HeteroSampleRow {
+    SamplerParams sp{};
+    const int32_t* hist = nullptr;
+    int32_t hlen = 0;
+    int32_t k = 0;
+    uint8_t mode = 0;   ///< 0 = skip (plain greedy already argmaxed), 1 = greedy w/ pen|bias, 2 = sampled
+    uint8_t _pad[7] = {};
+};
+bool sample_tokens_hetero(const float* logits, int n_tokens, int n_vocab, const HeteroSampleRow* rows_host,
+                          HeteroSampleRow* rows_dev, const uint64_t* counters_d, int* out, void* stream);
 
 // ---- PROBABILISTIC DRAFT ACCEPTANCE (include/strata/core/spec_prob.hpp, STRATA_SPEC_PROB=1).  Device pointers.
 // The drafter's last step in this mode: as coupled_draft_sample, but the draft is drawn from the chain's distribution
@@ -84,7 +119,8 @@ void spec_draft_sample_indirect(float* logits, int nv, const int32_t* sub_to_id,
 // drawn token's own when gate_pick (what --spec-min-p gates a further draft on).
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
-                       void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream);
+                       void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale,
+                       void* stream, float* out_max_prob = nullptr);
 // The verify window's head under rejection sampling: row t (< n_tokens - 1) judges the draft dtok[t] (n_tokens - 1
 // ids, device); rows < n_q have the drafter's list at qbuf + t * kSpecQStride (device), the others are point masses.
 // out[t] = the draft when kept, the residual sample when not, a plain sample on the last row; `p.counter` is the

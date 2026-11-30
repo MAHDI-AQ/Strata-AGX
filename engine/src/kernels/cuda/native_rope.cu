@@ -67,14 +67,16 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     out[start + pair + n_rot / 2] = a * s + b * c;
 }
 
-template <bool TAB>
+template <bool TAB, bool STRIDED_POS = false>
 __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __restrict__ gamma, float* out,
                                  int n_cols, int n_rot, float epsilon, float theta_scale,
                                  float freq_scale, float corr_low, float corr_high,
                                  float ext_factor, float mscale, const int* positions,
-                                 const int32_t* mtab, RopeTab rt) {
+                                 const int32_t* mtab, RopeTab rt,
+                                 int pos_tok_stride = 0, int heads_per_tok = 1) {
     const int tid = threadIdx.x;
     const int row = blockIdx.x;
+    const int pos_idx = STRIDED_POS ? ((row / heads_per_tok) * pos_tok_stride + (row % heads_per_tok)) : row;
     const float* in_row = x + size_t(row) * in_stride;
     float* out_row = out + size_t(row) * n_cols;
     float partial = 0.0f;
@@ -109,8 +111,8 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
         asm volatile("mov.f32 %0, %1;" : "=f"(b) : "f"(b));
 #endif
         float c, s;
-        if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[row], pair), pair, c, s))) {
-            const float theta_extrap = mrope_pos(mtab, positions[row], pair) * powf(theta_scale, float(pair));
+        if (!(TAB && rope_tab_cs(rt, mrope_pos(mtab, positions[pos_idx], pair), pair, c, s))) {
+            const float theta_extrap = mrope_pos(mtab, positions[pos_idx], pair) * powf(theta_scale, float(pair));
             rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
         }
         float bs = b * s;
@@ -239,6 +241,36 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
         norm_rope_kernel<false><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+void native_qsa_rms_norm_rope_strided(const float* x, int in_stride, const float* gamma, float* out,
+                                      int rows, int head_dim, int n_rot, float epsilon,
+                                      const RopeScaling& scaling, const int* positions,
+                                      int pos_tok_stride, int heads_per_tok, void* stream) {
+    if (!x || !gamma || !out || !positions || !stream || rows < 1 || rows > 65535 ||
+        (head_dim != 128 && head_dim != 256) || in_stride < head_dim || n_rot != 64 ||
+        heads_per_tok < 1 || pos_tok_stride < heads_per_tok ||
+        !std::isfinite(epsilon) || epsilon < 0.0f ||
+        rope_scaling_invalid(scaling) != nullptr ||
+        reinterpret_cast<uintptr_t>(x) % 4 || reinterpret_cast<uintptr_t>(gamma) % 4 ||
+        reinterpret_cast<uintptr_t>(out) % 4 || reinterpret_cast<uintptr_t>(positions) % 4) {
+        throw std::invalid_argument("native_qsa_rms_norm_rope_strided: invalid arguments");
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
+    const RopeKernelArgs k = scaling.kernel_args(n_rot);
+    const RopeTab rt = rope_table_for(scaling);
+    if (rt.cos != nullptr)
+        norm_rope_kernel<true, true><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt,
+            pos_tok_stride, heads_per_tok);
+    else
+        norm_rope_kernel<false, true><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt,
+            pos_tok_stride, heads_per_tok);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

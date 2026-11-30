@@ -76,6 +76,7 @@ struct alignas(16) PairChainCtrl {
     const int32_t* m_floor1 = nullptr;
     int32_t* m_out1 = nullptr;
     float* m_prob1 = nullptr;
+    float* m_max_prob1 = nullptr;
     const void* m_cparams1 = nullptr;
     const int32_t* m_chist1 = nullptr;
     void* cparams1 = nullptr;
