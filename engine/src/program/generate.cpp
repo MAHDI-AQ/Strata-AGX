@@ -379,7 +379,11 @@ void crash_bt_handler(int sig) {
 }
 const bool crash_bt_installed = [] {
     const char* v = std::getenv("STRATA_CRASH_BT");
-    if (v == nullptr || v[0] == '\0' || v[0] == '0') return false;
+    if (v != nullptr && v[0] == '0' && v[1] == '\0') return false;
+    if (v == nullptr || v[0] == '\0') {
+        signal(SIGSEGV, crash_bt_handler);
+        return true;
+    }
     if (v[0] != '1' || v[1] != '\0') std::snprintf(g_crash_path, sizeof g_crash_path, "%s", v);
     for (int sg : {SIGFPE, SIGSEGV, SIGBUS, SIGABRT}) signal(sg, crash_bt_handler);
     return true;
@@ -14586,6 +14590,10 @@ int main(int argc, char** argv) {
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
             if (use_mtp && mtp.cell_floor_enabled() && sp.kva_floor() > mtp.cell_floor()) mtp.set_cell_floor(sp.kva_floor());
+            if (p0 < 0 || T < 0 || (size_t) (p0 + T) >= cur.size()) {
+                e = "on_chunk: prompt token range out of bounds";
+                return false;
+            }
             std::vector<int32_t> nxt((size_t) T);
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
             // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
@@ -14677,6 +14685,7 @@ int main(int argc, char** argv) {
                 stage_sp.on_stage_chunk = [&, i](int64_t done, std::string& e) -> bool {
                     if (o.prompt_cache <= 0 || o.prompt_cache_every <= 0 || done < part_next[i]) return true;
                     part_next[i] = strata::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
+                    if (done < 0 || (size_t) done > cur.size()) return true;
                     ConvCheckpoint part;   // this stage's state at `done` (its stream is synchronized)
                     part.ids.assign(cur.begin(), cur.begin() + done);
                     if (!checkpoint_save(part, stage_ss, g)) {
@@ -18906,14 +18915,22 @@ int main(int argc, char** argv) {
                         // MTP prefill takes the token at cell+1 for each residual row.  With the last prompt
                         // token excluded from this read, pos + n_tok <= n_i - 1 keeps every next-token lookup
                         // inside u.all (the same shape as the request path's `nxt`).
+                        if (pos < 0 || (size_t) (pos + n_tok) >= u.all.size()) {
+                            ce = "batch admit: MTP next-token range out of bounds";
+                            u.ok = false;
+                            return true;
+                        }
                         std::vector<int32_t> nxt((size_t) n_tok);
                         for (int64_t j = 0; j < n_tok; ++j)
                             nxt[(size_t) j] = (int32_t) u.all[(size_t) (pos + j + 1)];
                         const auto mtp_t0 = Clock::now();
-                        const bool mtp_ok = slot_mtp[(size_t) u.b]->prefill(R, nxt.data(), n_tok, pos, ce, false);
+                        const bool mtp_ok = slot_mtp[(size_t) u.b]->prefill(R, nxt.data(), n_tok, pos, ce, true);
                         ba_mtp_ms += std::chrono::duration<double, std::milli>(Clock::now() - mtp_t0).count();
                         if (!mtp_ok) {
-                            ce = ce.empty() ? "batch admit: slot MTP prefill failed" : ce;
+                            std::fprintf(stderr, "strata batch: slot %d MTP prefill failed: %s\n",
+                                         u.b, ce.empty() ? "unknown error" : ce.c_str());
+                            if (cudaPeekAtLastError() != cudaSuccess) return false;
+                            ce.clear();
                             u.ok = false;   // only this ticket falls back
                         }
                         return true;

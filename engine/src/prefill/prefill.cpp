@@ -8626,16 +8626,29 @@ bool Prefill::run_batch_slots(const std::vector<Seg>& segs, std::vector<bool>& o
     }
     if (use.empty()) { err = "prefill: no readable batch slot prompt"; return false; }
     struct BatchGuard {
-        std::vector<std::pair<Prefill*, int64_t>> saved;
+        struct Saved {
+            Prefill* q;
+            int64_t force_chunk;
+            decltype(Prefill::on_chunk) on_chunk;
+            decltype(Prefill::on_stage_chunk) on_stage_chunk;
+        };
+        std::vector<Saved> saved;
         explicit BatchGuard(Prefill* h) {
             for (Prefill* q = h; q != nullptr; q = q->next_) {
-                saved.emplace_back(q, q->force_chunk_);
+                saved.push_back({q, q->force_chunk_, std::move(q->on_chunk), std::move(q->on_stage_chunk)});
                 q->force_chunk_ = 0;
+                q->on_chunk = nullptr;
+                q->on_stage_chunk = nullptr;
                 q->allow_fused_lm_ = true;
             }
         }
         ~BatchGuard() {
-            for (auto& e : saved) { e.first->force_chunk_ = e.second; e.first->allow_fused_lm_ = false; }
+            for (auto& e : saved) {
+                e.q->force_chunk_ = e.force_chunk;
+                e.q->on_chunk = std::move(e.on_chunk);
+                e.q->on_stage_chunk = std::move(e.on_stage_chunk);
+                e.q->allow_fused_lm_ = false;
+            }
         }
     } guard(this);
     int64_t total = 0;
