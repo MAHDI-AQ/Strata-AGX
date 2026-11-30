@@ -4082,6 +4082,24 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_CONV_CKPT_POOL",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
+    },
+    {
       "name": "STRATA_CONV_JEMALLOC_PURGE",
       "backends": [
         "cuda-hip"
@@ -11326,6 +11344,24 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_GRAPH_KEY_COLLAPSE",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
+    },
+    {
       "name": "STRATA_GRAPH_PRIO",
       "backends": [
         "cuda"
@@ -11359,6 +11395,24 @@
       "note": "[reviewed] Documented in the DETAILS settings table as =1 graph node priority. [docs/DETAILS.md:1622]",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_GRAPH_S_TIERS",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
     },
     {
       "name": "STRATA_GROUPED_PAIR_MIN_HITS",
@@ -12100,6 +12154,24 @@
       "note": "[auto] tunable with a built-in default 2 (src/kernels/cuda/fused_gr.cu:1595)",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_GR_SMEM_SWIZZLE",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
     },
     {
       "name": "STRATA_GR_SPLIT",
@@ -17512,6 +17584,24 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_KV_PARK_RING",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
+    },
+    {
       "name": "STRATA_KV_PARTIAL_INVALIDATE",
       "backends": [
         "cuda-hip"
@@ -18358,6 +18448,24 @@
       "note": "Opt-in: batch dense projections, HC ops, l==LE write/D2H, and ragged GDN across multi-slot BADMIT super-chunks",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_LM_HANDOFF_BF16",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
     },
     {
       "name": "STRATA_LM_HEAD_FP8",
@@ -23480,6 +23588,24 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_MTP_PAIR_ADAPTIVE_NOUT",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
+    },
+    {
       "name": "STRATA_MTP_PAIR_T2",
       "backends": [
         "cuda-hip"
@@ -23913,6 +24039,24 @@
       "note": "[reviewed] Overlap option reported slower on Turing; no engine verdict. [phaseA-tests/_issues_dump/3497.md:8]",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_MTP_T2_BATCH_KERNELS",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
     },
     {
       "name": "STRATA_MTP_TOP2",
@@ -25900,6 +26044,24 @@
       "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_PAIR_CHAIN_CTRL",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
     },
     {
       "name": "STRATA_PARALLEL_STAGE_PARK",
@@ -28807,6 +28969,24 @@
       "note": "[auto] documented for users (docs/DETAILS.md:1629), 1 more",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_PF_FUSE_GATE_ATTN",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
     },
     {
       "name": "STRATA_PF_GEMM",
@@ -37945,6 +38125,24 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QSA_MERGE_SPLIT_MIN",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "number",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
+    },
+    {
       "name": "STRATA_QSA_PROMPT_ATTN_SHARED_KV",
       "backends": [
         "cuda-hip"
@@ -38333,6 +38531,24 @@
       "note": "[reviewed] Forced Turing-warp scorer switch; crashes P100, not for sm_60. [phaseA-tests/notes-145-perfprs.md:48]",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_QSA_WAVE_ALIGN",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
     },
     {
       "name": "STRATA_QUANT_GATHER",
@@ -42412,6 +42628,24 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_SPEC_COST_MAXP",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "number",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
+    },
+    {
       "name": "STRATA_SPEC_COST_TABLE",
       "backends": [
         "cuda-hip"
@@ -44608,6 +44842,24 @@
       "note": "[reviewed] #6011: every stage of a layer split sees STOP (the later stages get the first stage's should_stop); on by default, 0 turns it back to the first stage only. Internal: users never set it.",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_SUFFIX_EPOCH_TABLE",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
     },
     {
       "name": "STRATA_SWITCH_POINT",
@@ -48304,6 +48556,24 @@
       "note": "[auto] not documented for users; code default not readable from the call",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_VERIFY_HETERO_BATCH",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "status": "opt-in",
+      "since": null,
+      "doc_mentions": [],
+      "note": ""
     },
     {
       "name": "STRATA_VERIFY_HOST_UNCACHED",
