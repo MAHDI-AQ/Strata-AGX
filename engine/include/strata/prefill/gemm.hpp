@@ -129,6 +129,7 @@ private:
     void* workspace_ = nullptr;
     size_t ws_bytes_ = 32u << 20;
     bool external_ = false;
+    int dev_ = -1;
     // STRATA_DEQUANT_SIDE (set_dequant_side): the second scratch, the side stream and, per scratch, "the dequant
     // landed" (recorded on the side stream) and "the GEMM read it" (recorded on the compute stream); side_cur_ is
     // the scratch the next native() dequantizes into (0: scratch_, 1: side_scratch_)
@@ -158,7 +159,7 @@ private:
 
     // Dense FP8 Prefill Weight Cache (w8_):
     // Weights cached as CUDA_R_8F_E4M3 (N * K * 1 byte), saving 50% VRAM vs FP16 cache.
-    struct W8Entry { const void* p; int type; int64_t n, k; uint8_t* d; float* scale_w; bool per_row = false; };
+    struct W8Entry { const void* p; int type; int64_t n, k; uint8_t* d; float* scale_w; bool per_row = false; int64_t total_bytes = 0; };
     // STRATA_PF_W8_MIN_WEIGHT_MIB=N (opt-in): weights under N MiB are left uncached so the byte budget goes to the
     // larger prefill GEMM layers. STRATA_PF_W8_SIZE_PRIORITY=1 (opt-in): on a free-VRAM-floor / allocation failure,
     // evict the smallest cached entry (when at most half the incoming weight) before freezing the budget.
@@ -177,6 +178,7 @@ private:
     uint8_t* x8_ = nullptr;
     int64_t x8_bytes_ = 0;
     bool fp8_image_ready_ = false;
+    bool x8_padded_ = false;
     bool x8_key_valid_ = false;
     const uint16_t* x8_key_x_ = nullptr;
     const float* x8_key_amax_ = nullptr;
@@ -195,18 +197,19 @@ private:
     float* d_max_w_ = nullptr;
     // Discretized T-bucket algorithm memoization for FP8 cuBLASLt
     struct AlgoCacheKey {
-        int64_t n, k, ldy, t_bucket;
+        int64_t n, k, ldy, t_bucket, exact_t;
         bool per_token;
         bool per_row_w;
         bool operator==(const AlgoCacheKey& o) const noexcept {
             return n == o.n && k == o.k && ldy == o.ldy && t_bucket == o.t_bucket &&
-                   per_token == o.per_token && per_row_w == o.per_row_w;
+                   exact_t == o.exact_t && per_token == o.per_token && per_row_w == o.per_row_w;
         }
     };
     struct AlgoCacheKeyHash {
         size_t operator()(const AlgoCacheKey& x) const noexcept {
             uint64_t h = (uint64_t) x.n ^ ((uint64_t) x.k << 16) ^ ((uint64_t) x.ldy << 32) ^
-                         ((uint64_t) x.t_bucket << 48) ^ (x.per_token ? 0x9e3779b97f4a7c15ULL : 0ULL) ^
+                         ((uint64_t) x.t_bucket << 48) ^ ((uint64_t) x.exact_t * 0x9ddfea08eb382d69ULL) ^
+                         (x.per_token ? 0x9e3779b97f4a7c15ULL : 0ULL) ^
                          (x.per_row_w ? 0x517cc1b727220a95ULL : 0ULL);
             h ^= h >> 33;
             h *= 0xff51afd7ed558ccdULL;

@@ -672,7 +672,29 @@ bool gemm_dequant_side() {
 #endif
 }
 
+static bool stream_capturing_safe(void* stream) {
+#if !defined(__HIPCC__)
+    if (stream == nullptr) return false;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing((cudaStream_t) stream, &st) != cudaSuccess) return true;
+    return st != cudaStreamCaptureStatusNone;
+#else
+    (void) stream;
+    return false;
+#endif
+}
+
 Gemm::~Gemm() {
+    int prev_dev = -1;
+    bool switched_dev = false;
+    if (dev_ >= 0) {
+        if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_) {
+            if (cudaSetDevice(dev_) == cudaSuccess) switched_dev = true;
+        }
+    }
+    if (stream_ != nullptr && !stream_capturing_safe(stream_)) {
+        (void) cudaStreamSynchronize((cudaStream_t) stream_);
+    }
     for (W8Entry& e : w8_) {
         if (e.d) (void) cudaFree(e.d);
         if (e.scale_w) (void) cudaFree(e.scale_w);
@@ -712,6 +734,9 @@ Gemm::~Gemm() {
         if (scratch_) cudaFree(scratch_);
         if (workspace_) cudaFree(workspace_);
     }
+    if (switched_dev && prev_dev >= 0) {
+        (void) cudaSetDevice(prev_dev);
+    }
 }
 
 bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
@@ -724,6 +749,10 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     handle_ = h;
     stream_ = stream;
     external_ = true;
+    {
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess) dev_ = dev;
+    }
     note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
@@ -736,8 +765,8 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
             lt_handle_ = lt;
             cublasLtMatmulPreference_t pref = nullptr;
             if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
-                size_t ws_bytes = 32u << 20;
-                cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+                size_t pref_ws = ws_bytes_;
+                cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &pref_ws, sizeof(pref_ws));
                 lt_pref_ = pref;
             }
         }
@@ -760,6 +789,13 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
+#if !defined(STRATA_USE_HIP)
+    if (lt_pref_) {
+        size_t pref_ws = ws_bytes_;
+        cublasLtMatmulPreferenceSetAttribute(
+            (cublasLtMatmulPreference_t) lt_pref_, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &pref_ws, sizeof(pref_ws));
+    }
+#endif
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
         auto* state = static_cast<HipLtState*>(hipblaslt_state_);
@@ -810,6 +846,10 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     }
     handle_ = h;
     stream_ = stream;
+    {
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess) dev_ = dev;
+    }
     note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
     // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
     const size_t ws = 32u << 20;
@@ -2142,6 +2182,24 @@ bool stream_capturing(void* stream) {
     return st != cudaStreamCaptureStatusNone;
 }
 
+bool is_sticky_fatal_cuda_error(cudaError_t e) {
+    switch (e) {
+        case cudaErrorIllegalAddress:
+        case cudaErrorLaunchFailure:
+        case cudaErrorAssert:
+        case cudaErrorHardwareStackError:
+        case cudaErrorIllegalInstruction:
+        case cudaErrorMisalignedAddress:
+        case cudaErrorInvalidAddressSpace:
+        case cudaErrorInvalidPc:
+        case cudaErrorECCUncorrectable:
+        case cudaErrorNvlinkUncorrectable:
+            return true;
+        default:
+            return false;
+    }
+}
+
 } // namespace
 
 static bool gdn_qkvz_on() {
@@ -2162,22 +2220,40 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
     if (ldx <= 0) ldx = K;
 
     if (!lt_handle_ || !lt_pref_) return false;
+    if (dev_ >= 0) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev_) {
+            std::fprintf(stderr, "strata fp8 prefill: device mismatch (owning dev=%d, current dev=%d)\n",
+                         dev_, cur_dev);
+            return false;
+        }
+    }
     const bool pad_small_t = (T < pf_fp8_min_t()) && env_is_1("STRATA_PF_FP8_PAD_SMALL_T");
-    const int64_t T_pad = pad_small_t ? (T < 16 ? 16 : ((T + 15) / 16) * 16) : T;
-    // 1. Ensure transient activation buffer x8_ is allocated
+    const bool pad_align16_env = env_is_1("STRATA_PF_FP8_PAD_ALIGN16");
+    const bool pad_align16 = (T >= pf_fp8_min_t()) && ((T & 15) != 0) && pad_align16_env;
+    const bool pad_t = pad_small_t || pad_align16;
+    const int64_t T_pad = pad_t ? (T < 16 ? 16 : ((T + 15) / 16) * 16) : T;
+    // 1. Ensure transient activation buffer x8_ is allocated (+64 KiB zeroed tail guard)
+    static constexpr int64_t kX8TailGuardBytes = 64ll << 10;
     int64_t want_bytes = T_pad * K;
     if (x8_bytes_ < want_bytes) {
-        if (x8_) cudaFree(x8_);
+        if (stream_capturing(stream_)) return false;
+        if (x8_) {
+            (void) cudaStreamSynchronize((cudaStream_t) stream_);
+            cudaFree(x8_);
+        }
         x8_ = nullptr;
         x8_bytes_ = 0;
+        x8_padded_ = false;
         x8_key_valid_ = false;
         ++x8_gen_;
         int64_t alloc_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
-        if (cudaMalloc((void**) &x8_, (size_t) alloc_bytes) != cudaSuccess) {
+        if (cudaMalloc((void**) &x8_, (size_t) alloc_bytes + (size_t) kX8TailGuardBytes) != cudaSuccess) {
             cudaGetLastError();
             x8_ = nullptr;
             return false;
         }
+        (void) cudaMemsetAsync(x8_ + alloc_bytes, 0, (size_t) kX8TailGuardBytes, (cudaStream_t) stream_);
         x8_bytes_ = alloc_bytes;
     }
 
@@ -2188,17 +2264,26 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
 
     if (per_token) {
         if (inv_scale_tok_cap_ < (size_t) T) {
-            if (d_inv_scale_tok_) cudaFree(d_inv_scale_tok_);
+            if (stream_capturing(stream_)) return false;
+            if (d_inv_scale_tok_) {
+                (void) cudaStreamSynchronize((cudaStream_t) stream_);
+                cudaFree(d_inv_scale_tok_);
+            }
             d_inv_scale_tok_ = nullptr;
             inv_scale_tok_cap_ = 0;
+            x8_padded_ = false;
             x8_key_valid_ = false;
             ++x8_gen_;
+            static constexpr size_t kScaleTailGuardBytes = 4096u;
             const size_t alloc_elems = std::max<size_t>((size_t) T, 4096u);
-            if (cudaMalloc((void**) &d_inv_scale_tok_, alloc_elems * sizeof(float)) != cudaSuccess) {
+            const size_t usable_bytes = alloc_elems * sizeof(float);
+            if (cudaMalloc((void**) &d_inv_scale_tok_, usable_bytes + kScaleTailGuardBytes) != cudaSuccess) {
                 cudaGetLastError();
                 d_inv_scale_tok_ = nullptr;
                 return false;
             }
+            (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_inv_scale_tok_) + usable_bytes, 0,
+                                   kScaleTailGuardBytes, (cudaStream_t) stream_);
             inv_scale_tok_cap_ = alloc_elems;
         }
     } else if (!d_scale_x_) {
@@ -2227,6 +2312,7 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
                               bufs_ok && act_ticket->matches(X, T, K, ldx, act_amax, per_token, x8_gen_);
     if (!gdn_reuse && !ticket_reuse) {
         ++x8_gen_;
+        x8_padded_ = false;
         if (per_token) {
             x16_per_token_quantize_e4m3_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
                 (const half*) X, x8_, d_inv_scale_tok_, T, K, ldx);
@@ -2256,8 +2342,9 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
     if (!ticket_reuse && act_ticket != nullptr && pf_fp8_pair_ticket_on()) {
         *act_ticket = {X, T, K, ldx, act_amax, per_token, x8_gen_, true};
     }
-    if ((allow_pad_reuse ? (!gdn_reuse && !ticket_reuse) : true) && pad_small_t && T_pad > T) {
+    if (((!gdn_reuse && !ticket_reuse) || !allow_pad_reuse || !x8_padded_) && pad_t && T_pad > T) {
         cudaMemsetAsync(x8_ + T * K, 0, (size_t) (T_pad - T) * (size_t) K, (cudaStream_t) stream_);
+        x8_padded_ = true;
     }
     if (gdn_qkvz_on() && (allow_pad_reuse || !pad_small_t)) {
         x8_key_valid_ = true;
@@ -2274,17 +2361,24 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
     float* matmul_y = Y;
     float matmul_beta = beta;
     int64_t c_ldy = ldy;
-    if (pad_small_t || (need_scale_epilogue && beta != 0.0f)) {
+    if (pad_t || (need_scale_epilogue && beta != 0.0f)) {
+        static constexpr size_t kYTmpTailGuardBytes = 64u << 10;
         const size_t need_bytes = (size_t) T_pad * (size_t) N * sizeof(float);
         if (y_tmp_bytes_ < need_bytes) {
-            if (y_tmp_) cudaFree(y_tmp_);
+            if (stream_capturing(stream_)) return false;
+            if (y_tmp_) {
+                (void) cudaStreamSynchronize((cudaStream_t) stream_);
+                cudaFree(y_tmp_);
+            }
             y_tmp_ = nullptr;
             y_tmp_bytes_ = 0;
-            if (cudaMalloc((void**) &y_tmp_, need_bytes) != cudaSuccess) {
+            if (cudaMalloc((void**) &y_tmp_, need_bytes + kYTmpTailGuardBytes) != cudaSuccess) {
                 cudaGetLastError();
                 y_tmp_ = nullptr;
                 return false;
             }
+            (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(y_tmp_) + need_bytes, 0,
+                                   kYTmpTailGuardBytes, (cudaStream_t) stream_);
             y_tmp_bytes_ = need_bytes;
         }
         matmul_y = y_tmp_;
@@ -2294,7 +2388,8 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
 
     // 3. cuBLASLt Tiered Memoization & Execution
     int64_t t_bucket = get_t_bucket(T_pad);
-    AlgoCacheKey key{N, K, c_ldy, t_bucket, per_token, per_row_w};
+    const int64_t exact_t = pad_align16_env ? T_pad : 0;
+    AlgoCacheKey key{N, K, c_ldy, t_bucket, exact_t, per_token, per_row_w};
 
     cublasLtMatmulDescOpaque_t opDesc;
     cublasLtMatmulDescInit(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
@@ -2327,8 +2422,19 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
     // Timing during capture is illegal; beta != 0 would accumulate into Y across the timed runs.
     const bool tune = !force_no_algo && beta == 0.0f && T >= pf_fp8_min_t() && env_is_1("STRATA_PF_FP8_AUTOTUNE") &&
                       !stream_capturing(stream_);
+    auto algo_valid_for_exact = [&](const cublasLtMatmulAlgo_t& algo, size_t* out_ws = nullptr) -> bool {
+        cublasLtMatmulHeuristicResult_t chk{};
+        const cublasStatus_t cst = cublasLtMatmulAlgoCheck(
+            (cublasLtHandle_t) lt_handle_, &opDesc, &aLayout, &bLayout, &cLayout, &cLayout, &algo, &chk);
+        if (cst != CUBLAS_STATUS_SUCCESS || chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > actual_ws_bytes) {
+            return false;
+        }
+        if (out_ws) *out_ws = chk.workspaceSize;
+        return true;
+    };
     if (tune && it != algo_cache_.end() && it->second.tuned && !it->second.valid) return false;
-    if (it != algo_cache_.end() && it->second.valid && (!tune || it->second.tuned)) {
+    if (it != algo_cache_.end() && it->second.valid && (!tune || it->second.tuned) &&
+        it->second.workspace_bytes <= actual_ws_bytes) {
         cached_algo = it->second;
     } else if (tune) {
         cublasLtMatrixLayoutOpaque_t bLayoutBucket, cLayoutBucket;
@@ -2343,8 +2449,25 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
         int nvalid = 0;
         if (hst == CUBLAS_STATUS_SUCCESS) {
             for (int i = 0; i < nret && i < 8; ++i) {
-                if (found[i].state == CUBLAS_STATUS_SUCCESS && found[i].workspaceSize <= actual_ws_bytes)
-                    valid_i[nvalid++] = i;
+                if (found[i].state == CUBLAS_STATUS_SUCCESS && found[i].workspaceSize <= actual_ws_bytes) {
+                    size_t exact_ws = found[i].workspaceSize;
+                    if (!pad_align16_env || algo_valid_for_exact(found[i].algo, &exact_ws)) {
+                        found[i].workspaceSize = exact_ws;
+                        valid_i[nvalid++] = i;
+                    }
+                }
+            }
+        }
+        if (pad_align16_env && nvalid == 0) {
+            nret = 0;
+            hst = cublasLtMatmulAlgoGetHeuristic(
+                (cublasLtHandle_t) lt_handle_, &opDesc, &aLayout, &bLayout, &cLayout, &cLayout,
+                (cublasLtMatmulPreference_t) lt_pref_, 8, found, &nret);
+            if (hst == CUBLAS_STATUS_SUCCESS) {
+                for (int i = 0; i < nret && i < 8; ++i) {
+                    if (found[i].state == CUBLAS_STATUS_SUCCESS && found[i].workspaceSize <= actual_ws_bytes)
+                        valid_i[nvalid++] = i;
+                }
             }
         }
         int best = -1;
@@ -2415,7 +2538,7 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
                 first_algo.tuned = true;
             }
         }
-    } else if (it != algo_cache_.end() && it->second.valid) {
+    } else if (it != algo_cache_.end() && it->second.valid && it->second.workspace_bytes <= actual_ws_bytes) {
         cached_algo = it->second;
     } else {
         // Query heuristic for bucketed layout
@@ -2429,10 +2552,24 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
             (cublasLtHandle_t) lt_handle_, &opDesc, &aLayout, &bLayoutBucket, &cLayoutBucket, &cLayoutBucket,
             (cublasLtMatmulPreference_t) lt_pref_, 1, &heuristicResult, &returnedResults);
 
-        if (hst == CUBLAS_STATUS_SUCCESS && returnedResults > 0 &&
-            heuristicResult.state == CUBLAS_STATUS_SUCCESS &&
-            heuristicResult.workspaceSize <= actual_ws_bytes) {
-            cached_algo.workspace_bytes = heuristicResult.workspaceSize;
+        bool accept = hst == CUBLAS_STATUS_SUCCESS && returnedResults > 0 &&
+                      heuristicResult.state == CUBLAS_STATUS_SUCCESS &&
+                      heuristicResult.workspaceSize <= actual_ws_bytes;
+        size_t chosen_ws = accept ? heuristicResult.workspaceSize : 0;
+        if (pad_align16_env) {
+            if (!accept || !algo_valid_for_exact(heuristicResult.algo, &chosen_ws)) {
+                returnedResults = 0;
+                hst = cublasLtMatmulAlgoGetHeuristic(
+                    (cublasLtHandle_t) lt_handle_, &opDesc, &aLayout, &bLayout, &cLayout, &cLayout,
+                    (cublasLtMatmulPreference_t) lt_pref_, 1, &heuristicResult, &returnedResults);
+                accept = hst == CUBLAS_STATUS_SUCCESS && returnedResults > 0 &&
+                         heuristicResult.state == CUBLAS_STATUS_SUCCESS &&
+                         heuristicResult.workspaceSize <= actual_ws_bytes;
+                chosen_ws = accept ? heuristicResult.workspaceSize : 0;
+            }
+        }
+        if (accept) {
+            cached_algo.workspace_bytes = chosen_ws;
             std::memcpy(cached_algo.algo_data, &heuristicResult.algo, sizeof(cublasLtMatmulAlgo_t));
             cached_algo.valid = true;
             algo_cache_[key] = cached_algo;
@@ -2456,13 +2593,40 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
             workspace_, actual_ws_bytes, (cudaStream_t) stream_);
     };
     if (cached_algo.valid) {
+        const cudaError_t pre_err = cudaPeekAtLastError();
+        if (is_sticky_fatal_cuda_error(pre_err)) {
+            std::fprintf(stderr,
+                "strata fp8 prefill: sticky fatal CUDA error before cublasLtMatmul: %d (%s) "
+                "(dev=%d T=%lld T_pad=%lld N=%lld K=%lld ldx=%lld ldy=%lld c_ldy=%lld t_bucket=%lld "
+                "per_token=%d per_row_w=%d pad_small_t=%d pad_align16=%d)\n",
+                (int) pre_err, cudaGetErrorString(pre_err), dev_,
+                (long long) T, (long long) T_pad, (long long) N, (long long) K,
+                (long long) ldx, (long long) ldy, (long long) c_ldy, (long long) t_bucket,
+                per_token ? 1 : 0, per_row_w ? 1 : 0, pad_small_t ? 1 : 0, pad_align16 ? 1 : 0);
+            std::fflush(stderr);
+            std::exit(1);
+        }
         cublasStatus_t mst = launch(cached_algo);
         if (mst != CUBLAS_STATUS_SUCCESS && first_algo.valid) {
             mst = launch(first_algo);   // the timed choice failed: the first heuristic
             if (mst == CUBLAS_STATUS_SUCCESS) algo_cache_[key] = first_algo;
         }
         if (mst != CUBLAS_STATUS_SUCCESS) {
-            std::fprintf(stderr, "strata fp8 prefill: cublasLtMatmul failed with status %d\n", (int) mst);
+            const cudaError_t post_err = cudaPeekAtLastError();
+            std::fprintf(stderr,
+                "strata fp8 prefill: cublasLtMatmul failed with status %d "
+                "(dev=%d T=%lld T_pad=%lld N=%lld K=%lld ldx=%lld ldy=%lld c_ldy=%lld t_bucket=%lld "
+                "per_token=%d per_row_w=%d pad_small_t=%d pad_align16=%d pre_err=%d[%s] post_err=%d[%s])\n",
+                (int) mst, dev_,
+                (long long) T, (long long) T_pad, (long long) N, (long long) K,
+                (long long) ldx, (long long) ldy, (long long) c_ldy, (long long) t_bucket,
+                per_token ? 1 : 0, per_row_w ? 1 : 0, pad_small_t ? 1 : 0, pad_align16 ? 1 : 0,
+                (int) pre_err, cudaGetErrorString(pre_err),
+                (int) post_err, cudaGetErrorString(post_err));
+            if (is_sticky_fatal_cuda_error(pre_err) || is_sticky_fatal_cuda_error(post_err)) {
+                std::fflush(stderr);
+                std::exit(1);
+            }
             // Remember a tuned shape that produced nothing, so the next call falls through without timing again.
             if (cached_algo.tuned) {
                 cached_algo.valid = false;
@@ -2473,7 +2637,7 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
         if (need_scale_epilogue) {
             const float* tok_ptr = per_token ? d_inv_scale_tok_ : nullptr;
             const float* w_ptr = per_row_w ? d_inv_scale_w : nullptr;
-            if (pad_small_t && beta == 0.0f) {
+            if (pad_t && beta == 0.0f) {
                 y32_per_token_scale_copy_epilogue_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
                     Y, y_tmp_, tok_ptr, w_ptr, T, N, ldy);
             } else if (beta == 0.0f) {
@@ -2483,7 +2647,7 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
                 y32_per_token_accum_epilogue_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
                     Y, y_tmp_, tok_ptr, w_ptr, T, N, ldy, beta);
             }
-        } else if (pad_small_t) {
+        } else if (pad_t) {
             y32_copy_or_accum_epilogue_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
                 Y, y_tmp_, T, N, ldy, beta);
         }
@@ -2792,11 +2956,25 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             w8_reserve_ = kW8AutoReserve;
         }
     }
-    if (w8_budget_ > 0) {
+    bool w8_dev_ok = true;
+    if (w8_budget_ > 0 && dev_ >= 0) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev_) {
+            w8_dev_ok = false;
+            std::fprintf(stderr, "strata prefill: w8 cache skipped on device mismatch (owning dev=%d, current dev=%d)\n",
+                         dev_, cur_dev);
+        }
+    }
+    if (w8_budget_ > 0 && w8_dev_ok) {
         const bool per_row = env_is_1("STRATA_PF_W8_PER_ROW");
         const int64_t bytes = N * K;
         const int64_t scale_bytes = per_row ? (N * (int64_t) sizeof(float)) : (int64_t) sizeof(float);
-        const int64_t total_bytes = bytes + scale_bytes;
+        const int64_t logical_bytes = bytes + scale_bytes;
+        static constexpr int64_t kW8DataGuardBytes = 64ll << 10;
+        static constexpr int64_t kW8ScaleGuardBytes = 4ll << 10;
+        const int64_t alloc_bytes = bytes + kW8DataGuardBytes;
+        const int64_t alloc_scale_bytes = scale_bytes + kW8ScaleGuardBytes;
+        const int64_t total_bytes = alloc_bytes + alloc_scale_bytes;
         uint8_t* cw8 = nullptr;
         float* d_scale_w = nullptr;
         bool cw8_per_row = false;
@@ -2809,7 +2987,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             }
         }
         if (cw8 == nullptr && w8_used_ + total_bytes <= w8_budget_ &&
-            N * K <= scratch_elems_ && total_bytes >= w8_min_weight_bytes) {
+            N * K <= scratch_elems_ && logical_bytes >= w8_min_weight_bytes) {
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                 // Hard 1,400 MiB boot-free safety floor whenever PF_W8_CACHE is active (prevents Xid 31).
@@ -2820,8 +2998,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 for (;;) {
                     bool amax_alloc_failed = false;
                     if (fb > (size_t) total_bytes + (size_t) effective_reserve &&
-                        cudaMalloc((void**) &cw8, (size_t) bytes) == cudaSuccess &&
-                        cudaMalloc((void**) &d_scale_w, (size_t) scale_bytes) == cudaSuccess) {
+                        cudaMalloc((void**) &cw8, (size_t) alloc_bytes) == cudaSuccess &&
+                        cudaMalloc((void**) &d_scale_w, (size_t) alloc_scale_bytes) == cudaSuccess) {
                         bool q_ok = true;
                         if (!per_row) {
                             if (!d_max_w_ && cudaMalloc((void**) &d_max_w_, sizeof(float)) != cudaSuccess) {
@@ -2830,6 +3008,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                             }
                         }
                         if (q_ok) {
+                            (void) cudaMemsetAsync(cw8 + bytes, 0, (size_t) kW8DataGuardBytes, (cudaStream_t) stream_);
+                            (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_scale_w) + scale_bytes, 0,
+                                                   (size_t) kW8ScaleGuardBytes, (cudaStream_t) stream_);
                             strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
                             if (per_row) {
                                 w16_per_row_quantize_e4m3_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
@@ -2840,7 +3021,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                 w16_scale_and_quantize_vectorized_kernel<<<64, 256, 0, (cudaStream_t) stream_>>>(
                                     (const half*) scratch_, cw8, N * K, d_max_w_, d_scale_w);
                             }
-                            w8_.push_back({W_blocks, ggml_type, N, K, cw8, d_scale_w, per_row});
+                            w8_.push_back({W_blocks, ggml_type, N, K, cw8, d_scale_w, per_row, total_bytes});
                             cw8_per_row = per_row;
                             w8_used_ += total_bytes;
                             if (!w8_logged_) {
@@ -2863,14 +3044,19 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         int64_t smallest_bytes = 0;
                         for (size_t i = 0; i < w8_.size(); ++i) {
                             const W8Entry& e = w8_[i];
-                            const int64_t eb = e.n * e.k +
-                                (e.per_row ? e.n * (int64_t) sizeof(float) : (int64_t) sizeof(float));
+                            const int64_t eb = e.total_bytes > 0
+                                ? e.total_bytes
+                                : (e.n * e.k + kW8DataGuardBytes +
+                                   (e.per_row ? e.n * (int64_t) sizeof(float) : (int64_t) sizeof(float)) +
+                                   kW8ScaleGuardBytes);
                             if (smallest_bytes == 0 || eb < smallest_bytes) {
                                 smallest = i;
                                 smallest_bytes = eb;
                             }
                         }
                         if (smallest_bytes > 0 && smallest_bytes <= total_bytes / 2) {
+                            if (stream_capturing_safe(stream_)) break;
+                            (void) cudaStreamSynchronize((cudaStream_t) stream_);
                             W8Entry& e = w8_[smallest];
                             (void) cudaFree(e.d);
                             (void) cudaFree(e.scale_w);
