@@ -144,6 +144,39 @@ inline void background_thread_placement() {
 
 /// `queued`: the copy is only queued on the private stream, and the caller synchronizes the device (or orders a
 /// later launch after it with order_after_queued) before anything reads the target or writes the source.
+bool kv_park_ring_on();
+
+/// Bounded 0-VRAM per-GPU pinned double-buffer ring (2x32 MiB when STRATA_KV_PARK_RING=1) for
+/// pipelined D2H copies across ConversationBuffer segments and checkpoint state.
+class DmaRingBatch {
+public:
+    explicit DmaRingBatch(int dev) noexcept;
+    ~DmaRingBatch();
+    DmaRingBatch(const DmaRingBatch&) = delete;
+    DmaRingBatch& operator=(const DmaRingBatch&) = delete;
+
+    bool enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error);
+    bool finish(std::string& error);
+    bool fallback_needed() const noexcept { return fallback_; }
+
+private:
+    bool ensure_locked();
+    bool flush_active_slot(std::string& error);
+    struct Item {
+        uint8_t* dst;
+        size_t slot_off;
+        size_t len;
+    };
+    void* ring_ = nullptr;
+    int dev_ = 0;
+    int slot_ = 0;
+    size_t fill_[2] = {0, 0};
+    std::vector<Item> items_[2];
+    bool locked_ = false;
+    bool fallback_ = false;
+    bool dirty_ = false;
+};
+
 inline cudaError_t sync_private_stream() {
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
