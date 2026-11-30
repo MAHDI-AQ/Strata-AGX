@@ -18493,6 +18493,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_LM_STAGE_R_VRAM",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 8276,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "",
+      "first_date": "",
+      "since": null,
+      "last_commit": "",
+      "last_date": "",
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Opt-in: keep later-stage layer-major residual rows in VRAM across LB..LE when the super-chunk fits",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_LOGITS",
       "backends": [
         "cuda-hip"
