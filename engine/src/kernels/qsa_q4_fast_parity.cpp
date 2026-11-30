@@ -189,6 +189,10 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&stream), "cudaStreamCreate");
     const char* fast_env = std::getenv("STRATA_QSA_ATTN_FAST");
     const int fast_mode = (fast_env && *fast_env) ? std::atoi(fast_env) : 0;
+    const char* split_env = std::getenv("STRATA_QSA_MERGE_SPLIT_MIN");
+    const int merge_split_min = (split_env && *split_env) ? std::max(16, std::atoi(split_env)) : 64;
+    const char* wave_env = std::getenv("STRATA_QSA_WAVE_ALIGN");
+    const bool wave_align = (wave_env && *wave_env && std::atoi(wave_env) != 0);
     std::printf("qsa_q4_fast_parity on device %d (%s, %d.%d), STRATA_QSA_ATTN_FAST=%d\n",
                 device, prop.name, prop.major, prop.minor, fast_mode);
     if (fast_mode == 0) {
@@ -259,8 +263,10 @@ int main(int argc, char** argv) {
                     const auto href = download(d_ref, (size_t) (n_q * NH * HD));
                     const auto hgot = download(d_got, (size_t) (n_q * NH * HD));
                     const DiffStats ds = compare_vecs(href, hgot);
-                    const bool expect_split_merge = (fast_mode == 1) && (n_q * NH < 64) && (n_chunks >= 64);
-                    const bool ok = expect_split_merge
+                    const bool expect_split_merge = (fast_mode == 1) && (n_q * NH < 64) && (n_chunks >= merge_split_min);
+                    const bool expect_wave_tail = (fast_mode == 1) && wave_align && (n_chunks > 32) && (n_q * s.n_head_kv <= 16);
+                    const bool allow_tol = expect_split_merge || expect_wave_tail;
+                    const bool ok = allow_tol
                                         ? (ds.nonfinite == 0 && ds.bad_tol == 0 && ds.l1_rel <= 1e-5f)
                                         : (ds.nonfinite == 0 && ds.diffs == 0);
                     if (expect_split_merge) {
@@ -285,7 +291,7 @@ int main(int argc, char** argv) {
                         ck(cudaStreamSynchronize(stream), "sync step");
                         const auto hs = download(d_got, (size_t) (NH * HD));
                         const DiffStats dss = compare_vecs(href, hs);
-                        const bool ok_s = expect_split_merge
+                        const bool ok_s = allow_tol
                                               ? (dss.nonfinite == 0 && dss.bad_tol == 0 && dss.l1_rel <= 1e-5f)
                                               : (dss.nonfinite == 0 && dss.diffs == 0);
                         if (!ok_s) {
@@ -339,9 +345,13 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(stream), "rows sync");
             const auto href = download(d_ref, (size_t) (n_q * NH * HD));
             auto hgot = download(d_got, (size_t) (n_q * NH * HD));
+            const bool allow_tol_rows = (fast_mode == 1) && (((n_q * NH < 64) && (33 >= merge_split_min)) || (wave_align && (n_q * s.n_head_kv <= 16)));
             const DiffStats dsr = compare_vecs(href, hgot);
-            if (dsr.nonfinite != 0 || dsr.diffs != 0) {
-                std::printf("FAIL batch_rows shift=%zu n_q=%d: diffs=%zu max_abs=%.3e\n", shift, n_q, dsr.diffs, dsr.max_abs);
+            const bool ok_r = allow_tol_rows
+                                  ? (dsr.nonfinite == 0 && dsr.bad_tol == 0 && dsr.l1_rel <= 1e-5f)
+                                  : (dsr.nonfinite == 0 && dsr.diffs == 0);
+            if (!ok_r) {
+                std::printf("FAIL batch_rows shift=%zu n_q=%d: diffs=%zu bad_tol=%zu max_abs=%.3e\n", shift, n_q, dsr.diffs, dsr.bad_tol, dsr.max_abs);
                 ++failed;
             }
             ++cases;
@@ -350,8 +360,11 @@ int main(int argc, char** argv) {
                 ck(cudaStreamSynchronize(stream), "slots sync");
                 hgot = download(d_got, (size_t) (n_q * NH * HD));
                 const DiffStats dss = compare_vecs(href, hgot);
-                if (dss.nonfinite != 0 || dss.diffs != 0) {
-                    std::printf("FAIL slots shift=%zu n_q=%d: diffs=%zu max_abs=%.3e\n", shift, n_q, dss.diffs, dss.max_abs);
+                const bool ok_sl = allow_tol_rows
+                                       ? (dss.nonfinite == 0 && dss.bad_tol == 0 && dss.l1_rel <= 1e-5f)
+                                       : (dss.nonfinite == 0 && dss.diffs == 0);
+                if (!ok_sl) {
+                    std::printf("FAIL slots shift=%zu n_q=%d: diffs=%zu bad_tol=%zu max_abs=%.3e\n", shift, n_q, dss.diffs, dss.bad_tol, dss.max_abs);
                     ++failed;
                 }
                 ++cases;

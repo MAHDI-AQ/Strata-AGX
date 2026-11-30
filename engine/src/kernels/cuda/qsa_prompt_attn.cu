@@ -117,12 +117,13 @@ struct Smem {
     long long row[CH];
 };
 
-template <int KV_MODE, bool PF = false>
+template <int KV_MODE, bool PF = false, bool GATE = false, bool ROT_OUT = false>
 __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                               const int32_t* __restrict__ ids,
                                                               const int32_t* __restrict__ steps, int n_kv_heads,
                                                               int page_size, float scale_log2, float* __restrict__ attn,
-                                                              int cap) {
+                                                              int cap, const float* __restrict__ qf = nullptr,
+                                                              uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem<KV_MODE, PF>& S = *reinterpret_cast<Smem<KV_MODE, PF>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
@@ -504,6 +505,75 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     __syncthreads();
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    if constexpr (GATE) {
+        auto hf_bits = [](float f) __attribute__((always_inline)) -> uint16_t {
+            return __half_as_ushort(__float2half_rn(f));
+        };
+        const float* qf_q = qf + (size_t) qi * (size_t) n_head * 2 * HD + (size_t) kvh * G * 2 * HD;
+        uint16_t* o_q = o16 + (size_t) qi * (size_t) ld16 + (size_t) kvh * G * HD;
+        if constexpr (ROT_OUT) {
+            static_assert(sizeof(Smem<KV_MODE, PF>) >= (size_t) G * HD * sizeof(float), "Smem fits rotated epilogue");
+            float (*sm_out)[HD] = reinterpret_cast<float (*)[HD]>(smem_raw);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = warp * 64 + j * 8 + 2 * tig;
+                *reinterpret_cast<float2*>(&sm_out[gid][d]) = make_float2(acc[j][0] * i0, acc[j][1] * i0);
+                if (gid + 8 < G)
+                    *reinterpret_cast<float2*>(&sm_out[gid + 8][d]) = make_float2(acc[j][2] * i1, acc[j][3] * i1);
+            }
+            __syncthreads();
+            for (int h = warp; h < G; h += 4) {
+                float reg[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) reg[i] = sm_out[h][i * 32 + lane] * (1.0f / 16.0f);
+#pragma unroll
+                for (int b = 1; b < 32; b <<= 1) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float v = reg[j], v2 = __shfl_xor_sync(0xffffffffu, v, b, 32);
+                        reg[j] = (lane & b) == 0 ? v + v2 : v2 - v;
+                    }
+                }
+#pragma unroll
+                for (int b = 32; b < 256; b <<= 1) {
+                    const int stp = b / 32;
+#pragma unroll
+                    for (int j = 0; j < 8; j += 2 * stp) {
+#pragma unroll
+                        for (int k = 0; k < stp; ++k) {
+                            const float x = reg[j + k], y = reg[j + k + stp];
+                            reg[j + k] = x + y;
+                            reg[j + k + stp] = x - y;
+                        }
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int d = i * 32 + lane;
+                    const float g = qf_q[(size_t) h * 2 * HD + HD + d];
+                    o_q[(size_t) h * HD + d] = hf_bits(reg[i] * (1.0f / (1.0f + expf(-g))));
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = warp * 64 + j * 8 + 2 * tig;
+                const float2 g0 = *reinterpret_cast<const float2*>(qf_q + (size_t) gid * 2 * HD + HD + d);
+                const float x00 = (acc[j][0] * i0) * (1.0f / (1.0f + expf(-g0.x)));
+                const float x01 = (acc[j][1] * i0) * (1.0f / (1.0f + expf(-g0.y)));
+                *reinterpret_cast<uint32_t*>(o_q + (size_t) gid * HD + d) =
+                    (uint32_t) hf_bits(x00) | ((uint32_t) hf_bits(x01) << 16);
+                if (gid + 8 < G) {
+                    const float2 g1 = *reinterpret_cast<const float2*>(qf_q + (size_t) (gid + 8) * 2 * HD + HD + d);
+                    const float x10 = (acc[j][2] * i1) * (1.0f / (1.0f + expf(-g1.x)));
+                    const float x11 = (acc[j][3] * i1) * (1.0f / (1.0f + expf(-g1.y)));
+                    *reinterpret_cast<uint32_t*>(o_q + (size_t) (gid + 8) * HD + d) =
+                        (uint32_t) hf_bits(x10) | ((uint32_t) hf_bits(x11) << 16);
+                }
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = warp * 64 + j * 8 + 2 * tig;
@@ -1809,16 +1879,17 @@ bool launch_q4v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     return true;
 }
 
-template <int KV_MODE, bool PF = false>
+template <int KV_MODE, bool PF = false, bool GATE = false, bool ROT_OUT = false>
 bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-            const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+            const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
+            const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0) {
     static bool attr[64] = {};   // per device, as above
     int dev = 0;
     cudaGetDevice(&dev);
     const int bytes = (int) sizeof(Smem<KV_MODE, PF>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, PF>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, PF, GATE, ROT_OUT>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1828,9 +1899,10 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_kernel<KV_MODE, PF><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_kernel<KV_MODE, PF, GATE, ROT_OUT><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+            (int) s.page_size, scale_log2, GATE ? nullptr : (attn + q0 * s.n_head * HD), (int) cap,
+            GATE ? (qf + q0 * s.n_head * 2 * HD) : nullptr, GATE ? (o16 + q0 * ld16) : nullptr, ld16);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -2839,17 +2911,70 @@ bool qsa_prompt_attn_matrix_cores_gfx12() {
 
 bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }
 
+int64_t prompt_attn_split_kv_min_blocks() {
+    static const int64_t v = []() -> int64_t {
+        const char* e = std::getenv("STRATA_PROMPT_ATTN_SPLIT_KV");
+        if (e == nullptr || *e == '\0') return 0;
+        char* end = nullptr;
+        const long long parsed = std::strtoll(e, &end, 10);
+        if (end == e || *end != '\0' || parsed <= 0) return 0;
+        return parsed == 1 ? 128 : (int64_t) parsed;
+    }();
+    return v;
+}
+
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q,
-                                 void* stream) {
+                                 void* stream, bool rot_out) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
+    if (rot_out || n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
     if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
 #else
-    (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream;
+    static const bool pf_fuse_gate = [] {
+        const char* v = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!pf_fuse_gate || n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
+        return false;
+    const int64_t split_kv_min = prompt_attn_split_kv_min_blocks();
+    if (split_kv_min > 0 && n_q * s.n_head_kv < split_kv_min) return false;
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        strata::cc_major_of(major) < 8) {
+        cudaGetLastError();
+        return false;
+    }
+    cudaStream_t st = (cudaStream_t) stream;
+    if (pools.k_q4 != nullptr) {
+        static const bool q4_off = [] {
+            const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");
+            return v != nullptr && v[0] == '0';
+        }();
+        if (q4_off || pools.v_q4 == nullptr) return false;
+        static const bool q4_shared_kv = [] {
+            const char* v = std::getenv("STRATA_QSA_PROMPT_ATTN_SHARED_KV");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (q4_shared_kv)
+            return rot_out ? launch<4, true, true, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16)
+                           : launch<4, true, true, false>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
+        return rot_out ? launch<4, false, true, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16)
+                       : launch<4, false, true, false>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
+    }
+    if (pools.k_q != nullptr && pools.v_q4 != nullptr) {
+        if (!pools.k_scale) return false;
+        return rot_out ? launch<3, false, true, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16)
+                       : launch<3, false, true, false>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
+    }
+    if (pools.k_q != nullptr && !rot_out && pools.v_q && pools.k_scale && pools.v_scale)
+        return launch<1, false, true, false>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
+    if (!rot_out && pools.k_pool && pools.v_pool)
+        return launch<0, false, true, false>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
 #endif
     return false;
 }
@@ -2857,14 +2982,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
-    static const int64_t split_kv_min_blocks = []() -> int64_t {
-        const char* v = std::getenv("STRATA_PROMPT_ATTN_SPLIT_KV");
-        if (v == nullptr || *v == '\0') return 0;
-        char* end = nullptr;
-        const long long parsed = std::strtoll(v, &end, 10);
-        if (end == v || *end != '\0' || parsed <= 0) return 0;
-        return parsed == 1 ? 128 : (int64_t) parsed;
-    }();
+    const int64_t split_kv_min_blocks = prompt_attn_split_kv_min_blocks();
     if (split_kv_min_blocks > 0 && n_q * s.n_head_kv < split_kv_min_blocks) {
         static std::atomic<bool> logged_split{false};
         if (!logged_split.exchange(true, std::memory_order_relaxed)) {

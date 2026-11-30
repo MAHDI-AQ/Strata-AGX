@@ -5819,10 +5819,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
+                    static const bool pf_fuse_gate = [] {
+                        const char* e = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+                        return e != nullptr && e[0] == '1' && e[1] == '\0';
+                    }();
+                    const bool rot_out = st.kv_rot || st.kv_hybrid;
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                    const bool gated = !old_attn && (!rot_out || pf_fuse_gate) && qsa_fuse_gate() &&
                                        strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                                                    m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
+                                                                                    m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs, rot_out);
                     {
                         static bool told = false;   // once: which of the two fusions this run took
                         if (!told) {
@@ -5849,7 +5854,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
                                                                    s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
                         }
-                    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
+                    if (!gated && (st.kv_rot || st.kv_hybrid)) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
@@ -10072,10 +10077,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 staged ? pools_of(m.stage, m.ident_table) : core::qsa_attn_pools(st);
                             pt.mark(kPfQsaAttn, cs);
                             static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
-                            const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                            static const bool pf_fuse_gate = [] {
+                                const char* e = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+                                return e != nullptr && e[0] == '1' && e[1] == '\0';
+                            }();
+                            const bool rot_out = st.kv_rot || st.kv_hybrid;
+                            const bool gated = !old_attn && (!rot_out || pf_fuse_gate) && qsa_fuse_gate() &&
                                                strata::kernels::qsa_prompt_attn_batch_gated(
                                                    q_c, pools, sel_ids_c, steps_dev_c, m.cap, s, Qf_c, attn_h_c, ZV, T,
-                                                   cs);
+                                                   cs, rot_out);
                             slot_gated[(size_t) c] = gated ? 1 : 0;
                             if (gated) any_gated = true;
                             else any_ungated = true;
@@ -10088,7 +10098,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                         steps_dev_c + q0 * strata::kernels::kStepCount, m.cap, s, m.attn_scratch,
                                         attn_c + q0 * kQW, nb, cs);
                                 }
-                            if (st.kv_rot || st.kv_hybrid)
+                            if (!gated && rot_out)
                                 strata::kernels::fwht256_inplace_cuda(attn_c, T * kNHead, cs);
                         }
                         pt.mark(kPfQsa, cs);
@@ -10639,9 +10649,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                            : core::qsa_attn_pools(st);
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
-                        const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                        static const bool pf_fuse_gate = [] {
+                            const char* e = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+                            return e != nullptr && e[0] == '1' && e[1] == '\0';
+                        }();
+                        const bool rot_out = st.kv_rot || st.kv_hybrid;
+                        const bool gated = !old_attn && (!rot_out || pf_fuse_gate) && qsa_fuse_gate() &&
                                            strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                        m.Qf, m.attn_h, ZV, T, cs);
+                                                                                        m.Qf, m.attn_h, ZV, T, cs, rot_out);
                         if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                             m.attn, T, cs)))
                             for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
@@ -10650,7 +10665,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                        m.steps_dev + q0 * strata::kernels::kStepCount, m.cap,
                                                                        s, m.attn_scratch, m.attn + q0 * kQW, nb, cs);
                             }
-                        if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
+                        if (!gated && rot_out) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
