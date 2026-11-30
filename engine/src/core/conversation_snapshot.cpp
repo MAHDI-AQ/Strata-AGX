@@ -353,6 +353,10 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
+    const bool use_kv_ring = conversation_detail::kv_park_ring_on();
+    int ring_dev = 0;
+    if (use_kv_ring) (void) cudaGetDevice(&ring_dev);
+    conversation_detail::DmaRingBatch ring_batch(ring_dev);
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
@@ -395,22 +399,29 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         auto tick = [trace] { return trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
         const auto t0 = tick();
         // (kv_mode 0: the pools are device memory by construction, so no pointer-attribute query)
-        const bool staged = a.active && src[i] != nullptr && sizes[i] > keep && a.used + (sizes[i] - keep) <= a.cap &&
-                            (st.kv_mode == 0 || on_device(src[i]));
+        const bool dev_src = src[i] != nullptr && sizes[i] > keep && (st.kv_mode == 0 || on_device(src[i]));
+        const bool staged = a.active && dev_src && a.used + (sizes[i] - keep) <= a.cap;
+        const bool ringed = !staged && use_kv_ring && dev_src && !ring_batch.fallback_needed();
         const auto t1 = tick();
         const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
-        if (staged) dst[i]->resize_for_overwrite(sizes[i]);
+        if (staged || ringed) dst[i]->resize_for_overwrite(sizes[i]);
         else dst[i]->resize(sizes[i]);
         const auto t2 = tick();
         if (trace) kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
         const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 const uint8_t* s = src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr;
-                if (!staged) return transfer(p, s, n, error);
-                const cudaError_t e = conversation_detail::copy_nonblocking(a.stage + a.used, s, n, true);
-                if (e != cudaSuccess) { error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e); return false; }
-                a.items.push_back({p, n, a.used});
-                a.used += n;
-                return true;
+                if (staged) {
+                    const cudaError_t e = conversation_detail::copy_nonblocking(a.stage + a.used, s, n, true);
+                    if (e != cudaSuccess) { error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e); return false; }
+                    a.items.push_back({p, n, a.used});
+                    a.used += n;
+                    return true;
+                }
+                if (ringed) {
+                    if (ring_batch.enqueue_d2h(p, s, n, error)) return true;
+                    if (!ring_batch.fallback_needed()) return false;
+                }
+                return transfer(p, s, n, error);
             });
         if (trace) {
             auto ms = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) {
@@ -421,6 +432,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (!copied) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
+    if (!ring_batch.finish(error)) return false;
     return true;
 }
 
