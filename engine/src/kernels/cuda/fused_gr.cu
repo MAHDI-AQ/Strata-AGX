@@ -396,14 +396,24 @@ constexpr int UPM_BLOCKS = N / UPM_COLS;          // 160
 
 // `gr_up_kernel` for T tokens: each row of w_up read once; the T dots reduced by xor so every lane holds every
 // sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.
-template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false, bool Q8 = false>
+template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false, bool Q8 = false, bool SWIZZLE = false>
 __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
-    __shared__ __align__(16) float lo[MAX_T][LR];
-    __shared__ float g[MAX_T][HC][UPM_COLS];
+    __shared__ union {
+        __align__(16) float lo[MAX_T][LR];
+        __align__(16) float4 lo2[MAX_T][2][LR / 8];
+    } s_lo;
+    __shared__ float g[MAX_T][HC * UPM_COLS + (SWIZZLE ? 1 : 0)];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = EXACT_T ? MAX_T : m.T;
     const int d0 = blockIdx.x * UPM_COLS;
-    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    if constexpr (SWIZZLE) {
+        for (int i = t; i < T * (LR / 4); i += THREADS) {
+            const int k = i / (LR / 4), s4 = i - k * (LR / 4);
+            s_lo.lo2[k][s4 & 1][s4 >> 1] = *reinterpret_cast<const float4*>(m.a[k].lo + s4 * 4);
+        }
+    } else {
+        for (int i = t; i < T * LR; i += THREADS) s_lo.lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    }
     __syncthreads();
     for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
         const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
@@ -434,11 +444,14 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
             if (!EXACT_T && k >= T) break;
             float acc;
             if constexpr (Q8) {
-                acc = dotw<true>(true, qa, lo[k] + lane * 8);
-                if (lane < LR / 8 - 32) acc += dotw<true>(true, qb, lo[k] + (32 + lane) * 8);
+                acc = dotw<true>(true, qa, s_lo.lo[k] + lane * 8);
+                if (lane < LR / 8 - 32) acc += dotw<true>(true, qb, s_lo.lo[k] + (32 + lane) * 8);
+            } else if constexpr (SWIZZLE) {
+                acc = dot8u(wa, s_lo.lo2[k][0][lane], s_lo.lo2[k][1][lane]);
+                if (lane < LR / 8 - 32) acc += dot8u(wb, s_lo.lo2[k][0][32 + lane], s_lo.lo2[k][1][32 + lane]);
             } else {
-                acc = dot8u_ptr(wa, lo[k] + lane * 8);
-                if (lane < LR / 8 - 32) acc += dot8u_ptr(wb, lo[k] + (32 + lane) * 8);
+                acc = dot8u_ptr(wa, s_lo.lo[k] + lane * 8);
+                if (lane < LR / 8 - 32) acc += dot8u_ptr(wb, s_lo.lo[k] + (32 + lane) * 8);
             }
             acc = warp_sum(acc);
             if (lane == k) mine = acc;
@@ -449,7 +462,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
                 m.a[lane].R_out[i] = rv;
             }
             const float x = rv * wn * rsc;
-            g[lane][c][dd] = x * sigmoidf_(mine);
+            g[lane][c * UPM_COLS + dd] = x * sigmoidf_(mine);
         }
     }
     __syncthreads();
@@ -457,7 +470,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
         const int k = i / UPM_COLS, col = i - k * UPM_COLS;
         float s = 0.0f;
 #pragma unroll
-        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        for (int c = 0; c < HC; ++c) s += g[k][c * UPM_COLS + col];
         m.a[k].mixed[d0 + col] = s / (float) HC;
     }
     if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);   // S26 STRATA_QFUSE
@@ -1735,15 +1748,32 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
             case 6: gr_up75_kernel<6, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
             default: gr_up75_kernel<kFusedGrMaxT, false><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
         }
-    } else
-    switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
-        case 1: gr_up_multi_kernel<1, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 2: gr_up_multi_kernel<2, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 3: gr_up_multi_kernel<3, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 4: gr_up_multi_kernel<4, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 5: gr_up_multi_kernel<5, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        case 6: gr_up_multi_kernel<6, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        default: gr_up_multi_kernel<kFusedGrMaxT, false><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+    } else {
+        static const bool gr_smem_swizzle = [] {
+            const char* e = std::getenv("STRATA_GR_SMEM_SWIZZLE");
+            return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        if (gr_smem_swizzle) {
+            switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
+                case 1: gr_up_multi_kernel<1, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 2: gr_up_multi_kernel<2, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 3: gr_up_multi_kernel<3, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 4: gr_up_multi_kernel<4, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 5: gr_up_multi_kernel<5, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 6: gr_up_multi_kernel<6, true, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                default: gr_up_multi_kernel<kFusedGrMaxT, false, false, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+            }
+        } else {
+            switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
+                case 1: gr_up_multi_kernel<1, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 2: gr_up_multi_kernel<2, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 3: gr_up_multi_kernel<3, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 4: gr_up_multi_kernel<4, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 5: gr_up_multi_kernel<5, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 6: gr_up_multi_kernel<6, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                default: gr_up_multi_kernel<kFusedGrMaxT, false><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+            }
+        }
     }
 }
 

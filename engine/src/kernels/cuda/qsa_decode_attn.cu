@@ -917,23 +917,14 @@ __device__ __forceinline__ void fold_cell_fast(float (&acc)[GG], const float* w,
     }
 }
 
-template <bool SPLIT_HEAD, bool ROT>
+template <bool SPLIT_HEAD, bool ROT, bool WAVE_ALIGN = false, typename PoolSrc>
 __device__ __forceinline__ void attn_chunk_q4_fast_body(
-    const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
-    int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
-    float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
-    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    ids += (size_t) blockIdx.z * (size_t) cap;
-    step += (size_t) blockIdx.z * kStepCount;
-    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
-    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
-    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
-
+    const float* __restrict__ q_base, PoolSrc pool_src, const int32_t* __restrict__ ids_base,
+    const int32_t* __restrict__ step_base, int n_kv_heads, int page_size, float scale,
+    float* __restrict__ part_acc_base, float* __restrict__ part_m_base, float* __restrict__ part_l_base,
+    int n_chunks, int cap, long long scratch_stride) {
     constexpr int G_ACT = SPLIT_HEAD ? (G / 2) : G;
     constexpr int SPT_STRIDE = (G_ACT + 3) & ~3;
-    const int kvh = SPLIT_HEAD ? (blockIdx.y / 2) : blockIdx.y;
-    const int sub_head = SPLIT_HEAD ? (blockIdx.y % 2) : 0;
-    const int head_offset = sub_head * G_ACT;
 
     union SharedMem {
         struct {
@@ -949,6 +940,17 @@ __device__ __forceinline__ void attn_chunk_q4_fast_body(
     __shared__ float sp[G_ACT][CHUNK];
     __shared__ long long srow[CHUNK];
 
+    {
+    const float* q = q_base + (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
+    const int32_t* ids = ids_base + (size_t) blockIdx.z * (size_t) cap;
+    const int32_t* step = step_base + (size_t) blockIdx.z * kStepCount;
+    float* part_acc = part_acc_base + (size_t) blockIdx.z * (size_t) scratch_stride;
+    float* part_m = part_m_base + (size_t) blockIdx.z * (size_t) scratch_stride;
+    float* part_l = part_l_base + (size_t) blockIdx.z * (size_t) scratch_stride;
+    const QsaAttnPools p = pool_src();
+    const int kvh = SPLIT_HEAD ? (blockIdx.y / 2) : blockIdx.y;
+    const int sub_head = SPLIT_HEAD ? (blockIdx.y % 2) : 0;
+    const int head_offset = sub_head * G_ACT;
     const int n_ids = __ldg(step + kStepWidth);
     const int chunk = blockIdx.x;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -960,9 +962,8 @@ __device__ __forceinline__ void attn_chunk_q4_fast_body(
             part_m[slot * G + head_offset + t] = -FLT_MAX;
             part_l[slot * G + head_offset + t] = 0.0f;
         }
-        return;
-    }
-
+        if constexpr (!WAVE_ALIGN) return;
+    } else {
     const float* q_sub = q + ((size_t) (kvh * G + head_offset)) * HD;
     if constexpr (ROT) {
         for (int h_rot = warp; h_rot < G_ACT; h_rot += WARPS) {
@@ -1192,27 +1193,162 @@ __device__ __forceinline__ void attn_chunk_q4_fast_body(
 #pragma unroll
     for (int h = 0; h < G_ACT; ++h)
         part_acc[((size_t) slot * G + head_offset + h) * HD + t] = acc[h];
+    }
+    }
+    if constexpr (WAVE_ALIGN) {
+        if ((int) blockIdx.x + (int) gridDim.x < n_chunks) {
+        const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+        const int kvh = SPLIT_HEAD ? (blockIdx.y / 2) : blockIdx.y;
+        const int sub_head = SPLIT_HEAD ? (blockIdx.y % 2) : 0;
+        const int head_offset = sub_head * G_ACT;
+        const int n_ids = __ldg(step_base + (size_t) blockIdx.z * kStepCount + kStepWidth);
+        const float* q_sub = q_base + (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD + ((size_t) (kvh * G + head_offset)) * HD;
+        const int32_t* ids = ids_base + (size_t) blockIdx.z * (size_t) cap;
+        float* part_acc = part_acc_base + (size_t) blockIdx.z * (size_t) scratch_stride;
+        float* part_m = part_m_base + (size_t) blockIdx.z * (size_t) scratch_stride;
+        float* part_l = part_l_base + (size_t) blockIdx.z * (size_t) scratch_stride;
+        const QsaAttnPools p = pool_src();
+        for (int tc = (int) blockIdx.x + (int) gridDim.x; tc < n_chunks; tc += (int) gridDim.x) {
+            __syncthreads();
+            const int tc0 = tc * CHUNK;
+            const int t_here = min(CHUNK, n_ids - tc0);
+            const int t_slot = kvh * n_chunks + tc;
+            if (t_here <= 0) {
+                if (t < G_ACT) {
+                    part_m[t_slot * G + head_offset + t] = -FLT_MAX;
+                    part_l[t_slot * G + head_offset + t] = 0.0f;
+                }
+                continue;
+            }
+            if (t < t_here) {
+                long long r = -1;
+                const int cell = __ldg(&ids[tc0 + t]);
+                if (cell >= 0) {
+                    const long long page = (long long) __ldg(&p.page_table[cell / page_size]);
+                    if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
+                srow[t] = r;
+            }
+            __syncthreads();
+            const int blk_t = t >> 5, rem_t = t & 31;
+            const int blk_byte = blk_t * 18 + 2 + (rem_t & 15);
+            const int nib_sh = (rem_t >= 16) ? 4 : 0;
+            const int d_byte = blk_t * 18;
+            float* sm_q = &sm.score.sq[0][0];
+            float* sm_red = &sm.score.sq[1][0];
+            for (int h = 0; h < G_ACT; ++h) {
+                float qt = __ldg(&q_sub[(size_t) h * HD + t]);
+                if constexpr (ROT) {
+                    sm_q[t] = qt;
+                    __syncthreads();
+                    if (warp == 0) {
+                        float reg[8];
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) reg[i] = sm_q[i * 32 + lane] * (1.0f / 16.0f);
+#pragma unroll
+                        for (int b = 1; b < 32; b <<= 1) {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                const float val = reg[j];
+                                const float val2 = __shfl_xor_sync(0xffffffffu, val, b, 32);
+                                reg[j] = (lane & b) == 0 ? val + val2 : val2 - val;
+                            }
+                        }
+#pragma unroll
+                        for (int b = 32; b < 256; b <<= 1) {
+                            const int stp = b / 32;
+#pragma unroll
+                            for (int j = 0; j < 8; j += 2 * stp) {
+#pragma unroll
+                                for (int k = 0; k < stp; ++k) {
+                                    const float x = reg[j + k];
+                                    const float y = reg[j + k + stp];
+                                    reg[j + k] = x + y;
+                                    reg[j + k + stp] = x - y;
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) sm_q[i * 32 + lane] = reg[i];
+                    }
+                    __syncthreads();
+                    qt = sm_q[t];
+                }
+                float m_h = -FLT_MAX;
+                for (int c = 0; c < t_here; ++c) {
+                    const long long r = srow[c];
+                    float kv = 0.0f;
+                    if (r >= 0) {
+                        const uint8_t* kp = p.k_q4 + r * 144;
+                        const float d_k = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(kp + d_byte)));
+                        const int qn = (int) ((kp[blk_byte] >> nib_sh) & 0xFu) - 8;
+                        kv = (float) qn * d_k;
+                    }
+                    const float s_val = warp_sum(qt * kv);
+                    if (lane == 0) sm_red[warp] = s_val;
+                    __syncthreads();
+                    if (t == 0) {
+                        float tot = 0.0f;
+                        for (int w = 0; w < WARPS; ++w) tot += sm_red[w];
+                        const float sc = tot * scale;
+                        sp[h][c] = sc;
+                        if (sc > m_h) m_h = sc;
+                    }
+                    __syncthreads();
+                }
+                if (t == 0) sm_red[8] = m_h;
+                __syncthreads();
+                m_h = sm_red[8];
+                if (t < t_here) {
+                    sp[h][t] = (srow[t] >= 0) ? __expf(sp[h][t] - m_h) : 0.0f;
+                }
+                __syncthreads();
+                float l_h = 0.0f;
+                float acc_h = 0.0f;
+                for (int c = 0; c < t_here; ++c) {
+                    const float p_c = sp[h][c];
+                    if (t == 0) l_h += p_c;
+                    const long long r = srow[c];
+                    if (r >= 0) {
+                        const uint8_t* vp = p.v_q4 + r * 144;
+                        const float d_v = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(vp + d_byte)));
+                        const int qn = (int) ((vp[blk_byte] >> nib_sh) & 0xFu) - 8;
+                        acc_h = fmaf(p_c, (float) qn * d_v, acc_h);
+                    }
+                }
+                if (t == 0) {
+                    part_m[t_slot * G + head_offset + h] = m_h;
+                    part_l[t_slot * G + head_offset + h] = l_h;
+                }
+                part_acc[((size_t) t_slot * G + head_offset + h) * HD + t] = acc_h;
+                __syncthreads();
+            }
+        }
+        }
+    }
 }
 
-template <bool SPLIT_HEAD, bool ROT>
+template <bool SPLIT_HEAD, bool ROT, bool WAVE_ALIGN = false>
 __global__ void __launch_bounds__(THREADS, 4) attn_chunk_q4_fast_kernel(
     const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
     int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
     float* __restrict__ part_l, int n_chunks, int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_q4_fast_body<SPLIT_HEAD, ROT>(q, p, ids, step, n_kv_heads, page_size, scale,
-                                             part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+    auto src = [&]() __attribute__((always_inline)) -> QsaAttnPools { return p; };
+    attn_chunk_q4_fast_body<SPLIT_HEAD, ROT, WAVE_ALIGN>(q, src, ids, step, n_kv_heads, page_size, scale,
+                                                         part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
-template <bool SPLIT_HEAD>
+template <bool SPLIT_HEAD, bool WAVE_ALIGN = false>
 __global__ void __launch_bounds__(THREADS, 4) attn_chunk_slots_q4_fast_kernel(
     const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
     int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
     float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
-    attn_chunk_q4_fast_body<SPLIT_HEAD, false>(q, ps.p[blockIdx.z], ids, step, n_kv_heads, page_size, scale,
-                                               part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+    auto src = [&]() __attribute__((always_inline)) -> QsaAttnPools { return ps.p[blockIdx.z]; };
+    attn_chunk_q4_fast_body<SPLIT_HEAD, false, WAVE_ALIGN>(q, src, ids, step, n_kv_heads, page_size, scale,
+                                                           part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
-template <bool SPLIT_HEAD>
+template <bool SPLIT_HEAD, bool WAVE_ALIGN = false>
 __global__ void __launch_bounds__(THREADS, 4) attn_chunk_rows_q4_fast_kernel(
     const float* __restrict__ q, QsaAttnPoolsRows rows, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
     int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
@@ -1220,10 +1356,12 @@ __global__ void __launch_bounds__(THREADS, 4) attn_chunk_rows_q4_fast_kernel(
     const BatchStepMeta* __restrict__ meta = nullptr, const SlotQsaPtrs* __restrict__ slot_qsa = nullptr,
     const PairChainCtrl* __restrict__ pair_ctrl = nullptr) {
     if (meta != nullptr && (int) blockIdx.z >= meta->active_S) return;
-    const QsaAttnPools p = pair_ctrl != nullptr ? (blockIdx.z == 0 ? pair_ctrl->st0_pools : pair_ctrl->st1_pools)
-                           : (meta != nullptr ? slot_qsa[meta->row_slot[blockIdx.z]].attn_pools : rows.p[blockIdx.z]);
-    attn_chunk_q4_fast_body<SPLIT_HEAD, false>(q, p, ids, step, n_kv_heads, page_size, scale,
-                                               part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
+    auto src = [&]() __attribute__((always_inline)) -> QsaAttnPools {
+        return pair_ctrl != nullptr ? (blockIdx.z == 0 ? pair_ctrl->st0_pools : pair_ctrl->st1_pools)
+                                    : (meta != nullptr ? slot_qsa[meta->row_slot[blockIdx.z]].attn_pools : rows.p[blockIdx.z]);
+    };
+    attn_chunk_q4_fast_body<SPLIT_HEAD, false, WAVE_ALIGN>(q, src, ids, step, n_kv_heads, page_size, scale,
+                                                           part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
 
@@ -1416,7 +1554,9 @@ constexpr int kMergeFastU1 = 8;
 template <int S_MAX, int U>
 __global__ void __launch_bounds__(HD) attn_merge_v2_split1_kernel(
     float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
-    int n_chunks, const int32_t* __restrict__ steps, long long scratch_stride) {
+    int n_chunks, const int32_t* __restrict__ steps, long long scratch_stride,
+    const BatchStepMeta* __restrict__ meta = nullptr) {
+    if (meta != nullptr && (int) blockIdx.y >= meta->active_S) return;
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m   += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l   += (size_t) blockIdx.y * (size_t) scratch_stride;
@@ -1461,7 +1601,9 @@ template <int S_MAX>
 __global__ void __launch_bounds__(HD, 4) attn_merge_v2_split2_kernel(
     const float* __restrict__ part_acc, const float* __restrict__ part_m, const float* __restrict__ part_l,
     int n_chunks, const int32_t* __restrict__ steps, float* __restrict__ attn, long long scratch_stride,
-    const float* __restrict__ q_full = nullptr, float* __restrict__ attn_gated = nullptr, bool rot = false) {
+    const float* __restrict__ q_full = nullptr, float* __restrict__ attn_gated = nullptr, bool rot = false,
+    const BatchStepMeta* __restrict__ meta = nullptr) {
+    if (meta != nullptr && (int) blockIdx.y >= meta->active_S) return;
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m   += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l   += (size_t) blockIdx.y * (size_t) scratch_stride;
@@ -1695,6 +1837,24 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
                                                             q_full, attn_gated, rot_out);
 }
 
+int qsa_merge_split_min() {
+    static const int v = [] {
+        const char* s = std::getenv("STRATA_QSA_MERGE_SPLIT_MIN");
+        if (s == nullptr || *s == '\0') return 64;
+        const int parsed = std::atoi(s);
+        return parsed > 0 ? (parsed < 16 ? 16 : parsed) : 64;
+    }();
+    return v;
+}
+
+bool qsa_wave_align() {
+    static const bool v = [] {
+        const char* s = std::getenv("STRATA_QSA_WAVE_ALIGN");
+        return s != nullptr && s[0] == '1' && s[1] == '\0';
+    }();
+    return v;
+}
+
 void launch_merge_mut(int v2, float* part_acc, float* part_m, float* part_l, int n_chunks,
                       const int32_t* steps, float* attn, long long stride, unsigned n_head, unsigned n_q,
                       cudaStream_t st, const float* q_full = nullptr, float* attn_gated = nullptr,
@@ -1703,13 +1863,22 @@ void launch_merge_mut(int v2, float* part_acc, float* part_m, float* part_l, int
         const char* v = std::getenv("STRATA_ATTN_MERGE_V2");
         return v != nullptr && *v != '\0' && std::atoi(v) == 0;
     }();
+    const int split_min = qsa_merge_split_min();
     const bool use_split = (qsa_attn_fast_mode() == 1) && (v2 != 0 || !merge_v2_explicit_zero) &&
-                           ((unsigned long long) n_q * (unsigned long long) n_head < 64ull) && (n_chunks >= 64);
+                           ((unsigned long long) n_q * (unsigned long long) n_head < 64ull) && (n_chunks >= split_min);
     if (use_split) {
-        attn_merge_v2_split1_kernel<kMergeFastSplits, kMergeFastU1><<<dim3(n_head, n_q, kMergeFastSplits), HD, 0, st>>>(
-            part_acc, part_m, part_l, n_chunks, steps, stride);
-        attn_merge_v2_split2_kernel<kMergeFastSplits><<<dim3(n_head, n_q), HD, 0, st>>>(
-            part_acc, part_m, part_l, n_chunks, steps, attn, stride, q_full, attn_gated, rot_out);
+        if (n_chunks < 48) {
+            constexpr int kSmallSplits = 8;
+            attn_merge_v2_split1_kernel<kSmallSplits, kMergeFastU1><<<dim3(n_head, n_q, kSmallSplits), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, steps, stride);
+            attn_merge_v2_split2_kernel<kSmallSplits><<<dim3(n_head, n_q), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, steps, attn, stride, q_full, attn_gated, rot_out);
+        } else {
+            attn_merge_v2_split1_kernel<kMergeFastSplits, kMergeFastU1><<<dim3(n_head, n_q, kMergeFastSplits), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, steps, stride);
+            attn_merge_v2_split2_kernel<kMergeFastSplits><<<dim3(n_head, n_q), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, steps, attn, stride, q_full, attn_gated, rot_out);
+        }
         return;
     }
     launch_merge(v2, part_acc, part_m, part_l, n_chunks, steps, attn, stride, n_head, n_q, st,
@@ -1784,13 +1953,30 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
 #endif
     if (kernel < 0 && kv_mode == 2 && qsa_attn_fast_mode() > 0) {
         const int nosplit_min = attn_nosplit_min_chunks();
+        const bool wave_align = qsa_wave_align() && (n_chunks > 32) && ((n_chunks % 32) == 1);
+        const unsigned gx = wave_align ? 32u : (unsigned) n_chunks;
         if (!rot_q && nosplit_min > 0 && n_chunks >= nosplit_min) {
-            attn_chunk_q4_fast_kernel<false, false><<<grid_orig, THREADS, 0, st>>>(
-                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
-                part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            const dim3 grid_ns(gx, (unsigned) s.n_head_kv, (unsigned) n_q);
+            if (wave_align)
+                attn_chunk_q4_fast_kernel<false, false, true><<<grid_ns, THREADS, 0, st>>>(
+                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            else
+                attn_chunk_q4_fast_kernel<false, false><<<grid_ns, THREADS, 0, st>>>(
+                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         } else {
-            const dim3 grid_split((unsigned) n_chunks, (unsigned) (s.n_head_kv * 2), (unsigned) n_q);
-            if (rot_q)
+            const dim3 grid_split(gx, (unsigned) (s.n_head_kv * 2), (unsigned) n_q);
+            if (wave_align) {
+                if (rot_q)
+                    attn_chunk_q4_fast_kernel<true, true, true><<<grid_split, THREADS, 0, st>>>(
+                        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+                else
+                    attn_chunk_q4_fast_kernel<true, false, true><<<grid_split, THREADS, 0, st>>>(
+                        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            } else if (rot_q)
                 attn_chunk_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
                     q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride);
@@ -1984,15 +2170,28 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         else if (kv_mode == 1) STRATA_ATTN_SLOTS(1, true);
         else STRATA_ATTN_SLOTS(0, true);
     } else if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+        const bool wave_align = qsa_wave_align() && (n_chunks > 32) && ((n_chunks % 32) == 1);
+        const unsigned gx = wave_align ? 32u : (unsigned) n_chunks;
         if ((long long) n_chunks * s.n_head_kv * n_q < 128) {
-            const dim3 grid_split((unsigned) n_chunks, (unsigned) (s.n_head_kv * 2), (unsigned) n_q);
-            attn_chunk_slots_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
-                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
-                part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            const dim3 grid_split(gx, (unsigned) (s.n_head_kv * 2), (unsigned) n_q);
+            if (wave_align)
+                attn_chunk_slots_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
+                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            else
+                attn_chunk_slots_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         } else {
-            attn_chunk_slots_q4_fast_kernel<false><<<grid, THREADS, 0, st>>>(
-                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
-                part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            const dim3 grid_ns(gx, (unsigned) s.n_head_kv, (unsigned) n_q);
+            if (wave_align)
+                attn_chunk_slots_q4_fast_kernel<false, true><<<grid_ns, THREADS, 0, st>>>(
+                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            else
+                attn_chunk_slots_q4_fast_kernel<false><<<grid_ns, THREADS, 0, st>>>(
+                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         }
     } else {
         if (kv_mode == 3) STRATA_ATTN_SLOTS(3, false);
@@ -2050,15 +2249,28 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 #define STRATA_ATTN_ROWS(M) attn_chunk_rows_kernel<M><<<grid, THREADS, 0, st>>>(q, rows, ids, steps, (int) s.n_head_kv, \
         (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+        const bool wave_align = qsa_wave_align() && (n_chunks > 32) && ((n_chunks % 32) == 1);
+        const unsigned gx = wave_align ? 32u : (unsigned) n_chunks;
         if ((long long) n_chunks * s.n_head_kv * n_q < 128) {
-            const dim3 grid_split((unsigned) n_chunks, (unsigned) (s.n_head_kv * 2), (unsigned) n_q);
-            attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
-                q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
-                part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            const dim3 grid_split(gx, (unsigned) (s.n_head_kv * 2), (unsigned) n_q);
+            if (wave_align)
+                attn_chunk_rows_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
+                    q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            else
+                attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                    q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         } else {
-            attn_chunk_rows_q4_fast_kernel<false><<<grid, THREADS, 0, st>>>(
-                q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
-                part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            const dim3 grid_ns(gx, (unsigned) s.n_head_kv, (unsigned) n_q);
+            if (wave_align)
+                attn_chunk_rows_q4_fast_kernel<false, true><<<grid_ns, THREADS, 0, st>>>(
+                    q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+            else
+                attn_chunk_rows_q4_fast_kernel<false><<<grid_ns, THREADS, 0, st>>>(
+                    q, rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         }
     } else if (kv_mode == 3) STRATA_ATTN_ROWS(3);
     else if (kv_mode == 2) STRATA_ATTN_ROWS(2);
@@ -2124,23 +2336,52 @@ void qsa_decode_attn_batch_meta(const float* q, const BatchStepMeta* meta, const
         (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, \
         meta, slot_qsa, nullptr)
     if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+        const bool wave_align = qsa_wave_align() && (n_chunks > 32) && ((n_chunks % 32) == 1);
+        const unsigned gx = wave_align ? 32u : (unsigned) n_chunks;
         if ((long long) n_chunks * s.n_head_kv * cap_S < 128) {
-            const dim3 grid_split((unsigned) n_chunks, (unsigned) (s.n_head_kv * 2), (unsigned) cap_S);
-            attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
-                q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
-                part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
+            const dim3 grid_split(gx, (unsigned) (s.n_head_kv * 2), (unsigned) cap_S);
+            if (wave_align)
+                attn_chunk_rows_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
+            else
+                attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
         } else {
-            attn_chunk_rows_q4_fast_kernel<false><<<grid, THREADS, 0, st>>>(
-                q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
-                part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
+            const dim3 grid_ns(gx, (unsigned) s.n_head_kv, (unsigned) cap_S);
+            if (wave_align)
+                attn_chunk_rows_q4_fast_kernel<false, true><<<grid_ns, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
+            else
+                attn_chunk_rows_q4_fast_kernel<false><<<grid_ns, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, meta, slot_qsa, nullptr);
         }
     } else if (kv_mode == 3) STRATA_ATTN_META(3);
     else if (kv_mode == 2) STRATA_ATTN_META(2);
     else if (kv_mode == 1) STRATA_ATTN_META(1);
     else STRATA_ATTN_META(0);
 #undef STRATA_ATTN_META
-    attn_merge_v2_meta_kernel<<<dim3((unsigned) s.n_head, (unsigned) cap_S), HD, 0, st>>>(
-        part_acc, part_m, part_l, n_chunks, steps, attn, stride, meta);
+    if ((qsa_attn_fast_mode() == 1) && ((unsigned long long) cap_S * (unsigned long long) s.n_head < 64ull) &&
+        (n_chunks >= qsa_merge_split_min())) {
+        if (n_chunks < 48) {
+            constexpr int kSmallSplits = 8;
+            attn_merge_v2_split1_kernel<kSmallSplits, kMergeFastU1><<<dim3((unsigned) s.n_head, (unsigned) cap_S, kSmallSplits), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, steps, stride, meta);
+            attn_merge_v2_split2_kernel<kSmallSplits><<<dim3((unsigned) s.n_head, (unsigned) cap_S), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, steps, attn, stride, nullptr, nullptr, false, meta);
+        } else {
+            attn_merge_v2_split1_kernel<kMergeFastSplits, kMergeFastU1><<<dim3((unsigned) s.n_head, (unsigned) cap_S, kMergeFastSplits), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, steps, stride, meta);
+            attn_merge_v2_split2_kernel<kMergeFastSplits><<<dim3((unsigned) s.n_head, (unsigned) cap_S), HD, 0, st>>>(
+                part_acc, part_m, part_l, n_chunks, steps, attn, stride, nullptr, nullptr, false, meta);
+        }
+    } else {
+        attn_merge_v2_meta_kernel<<<dim3((unsigned) s.n_head, (unsigned) cap_S), HD, 0, st>>>(
+            part_acc, part_m, part_l, n_chunks, steps, attn, stride, meta);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_decode_attn_batch_meta: %s\n", cudaGetErrorString(e));
@@ -2168,15 +2409,28 @@ void qsa_decode_attn_pair_ctrl(const float* q, const PairChainCtrl* ctrl, const 
         (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride, \
         nullptr, nullptr, ctrl)
     if (kv_mode == 2 && qsa_attn_fast_mode() > 0) {
+        const bool wave_align = qsa_wave_align() && (n_chunks > 32) && ((n_chunks % 32) == 1);
+        const unsigned gx = wave_align ? 32u : (unsigned) n_chunks;
         if ((long long) n_chunks * s.n_head_kv * 2 < 128) {
-            const dim3 grid_split((unsigned) n_chunks, (unsigned) (s.n_head_kv * 2), 2u);
-            attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
-                q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
-                part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+            const dim3 grid_split(gx, (unsigned) (s.n_head_kv * 2), 2u);
+            if (wave_align)
+                attn_chunk_rows_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+            else
+                attn_chunk_rows_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
         } else {
-            attn_chunk_rows_q4_fast_kernel<false><<<grid, THREADS, 0, st>>>(
-                q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
-                part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+            const dim3 grid_ns(gx, (unsigned) s.n_head_kv, 2u);
+            if (wave_align)
+                attn_chunk_rows_q4_fast_kernel<false, true><<<grid_ns, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
+            else
+                attn_chunk_rows_q4_fast_kernel<false><<<grid_ns, THREADS, 0, st>>>(
+                    q, dummy_rows, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, (int) cap, stride, nullptr, nullptr, ctrl);
         }
     } else if (kv_mode == 3) STRATA_ATTN_PCTRL(3);
     else if (kv_mode == 2) STRATA_ATTN_PCTRL(2);
@@ -2227,14 +2481,30 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 
     if (!pre && kv_mode == 2 && qsa_attn_fast_mode() > 0) {
         const int nosplit_min = attn_nosplit_min_chunks();
+        const bool wave_align = qsa_wave_align() && (n_chunks > 32) && ((n_chunks % 32) == 1);
+        const unsigned gx = wave_align ? 32u : (unsigned) n_chunks;
         if (!rot_q && nosplit_min > 0 && n_chunks >= nosplit_min) {
-            const dim3 grid_ns((unsigned) n_chunks, (unsigned) s.n_head_kv);
-            attn_chunk_q4_fast_kernel<false, false><<<grid_ns, THREADS, 0, st>>>(
-                q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
-                part_acc, part_m, part_l, n_chunks, 0, 0);
+            const dim3 grid_ns(gx, (unsigned) s.n_head_kv);
+            if (wave_align)
+                attn_chunk_q4_fast_kernel<false, false, true><<<grid_ns, THREADS, 0, st>>>(
+                    q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, 0, 0);
+            else
+                attn_chunk_q4_fast_kernel<false, false><<<grid_ns, THREADS, 0, st>>>(
+                    q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
+                    part_acc, part_m, part_l, n_chunks, 0, 0);
         } else {
-            const dim3 grid_split((unsigned) n_chunks, (unsigned) (s.n_head_kv * 2));
-            if (rot_q)
+            const dim3 grid_split(gx, (unsigned) (s.n_head_kv * 2));
+            if (wave_align) {
+                if (rot_q)
+                    attn_chunk_q4_fast_kernel<true, true, true><<<grid_split, THREADS, 0, st>>>(
+                        q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, 0, 0);
+                else
+                    attn_chunk_q4_fast_kernel<true, false, true><<<grid_split, THREADS, 0, st>>>(
+                        q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
+                        part_acc, part_m, part_l, n_chunks, 0, 0);
+            } else if (rot_q)
                 attn_chunk_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
                     q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, 0, 0);
