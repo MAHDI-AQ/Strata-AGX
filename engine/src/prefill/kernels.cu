@@ -434,6 +434,28 @@ __global__ void gdn_conv_kernel(float* __restrict__ hist, const float* __restric
     }
     hist[c * 3] = v0; hist[c * 3 + 1] = v1; hist[c * 3 + 2] = v2;
 }
+__global__ void gdn_conv_ragged_kernel(GdnRaggedDesc d, const float* __restrict__ qkv, const float* __restrict__ w,
+                                       float* __restrict__ h) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int s_idx = (int) blockIdx.y;
+    if (s_idx >= d.n_segs) return;
+    const int64_t T = d.T[s_idx];
+    if (T <= 0) return;
+    float* __restrict__ hist = d.conv[s_idx];
+    const int64_t seg_t0 = d.t0[s_idx];
+    const float* __restrict__ qkv_s = qkv + seg_t0 * C;
+    float* __restrict__ h_s = h + seg_t0 * C;
+    float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2];
+    const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    for (int64_t t = 0; t < T; ++t) {
+        const float x = qkv_s[t * C + c];
+        const float sv = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+        h_s[t * C + c] = sv / (1.0f + __expf(-sv));
+        v0 = v1; v1 = v2; v2 = x;
+    }
+    hist[c * 3] = v0; hist[c * 3 + 1] = v1; hist[c * 3 + 2] = v2;
+}
 // C-3: the same 4-tap causal conv, tiled over tokens: thread (c, tile) reads its tile's 3 predecessors from the
 // chunk (or the history before it) instead of carrying them - the conv reads inputs, not its own outputs, so the
 // tiles are independent. The same expression per element (so the same bits); the history is written afterwards.
@@ -788,6 +810,122 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __res
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
 }
+__global__ void __launch_bounds__(CB * RG) gdn_rec_cols_ragged_kernel(GdnRaggedDesc d, const float* __restrict__ h,
+                                                                       const float* __restrict__ gate,
+                                                                       const float* __restrict__ beta,
+                                                                       float* __restrict__ oc_out) {
+    const int s_idx = (int) blockIdx.y;
+    if (s_idx >= d.n_segs) return;
+    const int64_t T = d.T[s_idx];
+    if (T <= 0) return;
+    const int64_t seg_t0 = d.t0[s_idx];
+    float* __restrict__ state = d.state[s_idx];
+    const float* __restrict__ h_s = h + seg_t0 * C;
+    const float* __restrict__ gate_s = gate + seg_t0 * HV;
+    const float* __restrict__ beta_s = beta + seg_t0 * HV;
+    float* __restrict__ oc_s = oc_out + seg_t0 * (size_t) HV * S;
+    __shared__ float sk[S], sq[S], red[RG][CB];
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    const int qh = head % HK;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
+    for (int64_t t = 0; t < T; ++t) {
+        const float* ht = h_s + t * C;
+        __syncthreads();
+        if (tid < S) { sq[tid] = ht[qh * S + tid]; sk[tid] = ht[HK * S + qh * S + tid]; }
+        __syncthreads();
+        const float g = __expf(gate_s[t * HV + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][c] = kv;
+        __syncthreads();
+        const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
+        const float delta = (ht[2 * HK * S + head * S + col] - g * kv_col) * beta_s[t * HV + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        __syncthreads();
+        red[rg][c] = o;
+        __syncthreads();
+        if (rg == 0) oc_s[t * HV * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
+__global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_ragged_kernel(GdnRaggedDesc d, const float* __restrict__ h,
+                                                                            const float* __restrict__ gate,
+                                                                            const float* __restrict__ beta,
+                                                                            float* __restrict__ oc_out) {
+    const int s_idx = (int) blockIdx.y;
+    if (s_idx >= d.n_segs) return;
+    const int64_t T = d.T[s_idx];
+    if (T <= 0) return;
+    const int64_t seg_t0 = d.t0[s_idx];
+    float* __restrict__ state = d.state[s_idx];
+    const float* __restrict__ h_s = h + seg_t0 * C;
+    const float* __restrict__ gate_s = gate + seg_t0 * HV;
+    const float* __restrict__ beta_s = beta + seg_t0 * HV;
+    float* __restrict__ oc_s = oc_out + seg_t0 * (size_t) HV * S;
+    constexpr int NT = CB * RG, LPT = S / NT;
+    __shared__ float sk[S], sq[S], red[RG][CB];
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    const int qh = head % HK;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
+    float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    auto fetch = [&](int64_t t) {
+        const float* ht = h_s + t * C;
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { nq[u] = ht[qh * S + tid + u * NT]; nk[u] = ht[HK * S + qh * S + tid + u * NT]; }
+        nv = ht[2 * HK * S + head * S + col];
+        ng = gate_s[t * HV + head];
+        nb = beta_s[t * HV + head];
+    };
+    fetch(0);
+    for (int64_t t = 0; t < T; ++t) {
+        float cq[LPT], ck[LPT];
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { cq[u] = nq[u]; ck[u] = nk[u]; }
+        const float cv = nv, cg = ng, cbt = nb;
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = cq[u]; sk[tid + u * NT] = ck[u]; }
+        __syncthreads();
+        if (t + 1 < T) fetch(t + 1);
+        const float g = __expf(cg);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][c] = kv;
+        __syncthreads();
+        const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
+        const float delta = (cv - g * kv_col) * cbt;
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        __syncthreads();
+        red[rg][c] = o;
+        __syncthreads();
+        if (rg == 0) oc_s[t * HV * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
 // v100/gdn-chunk: gdn_rec_cols_pipe_kernel with the two 32-deep FMA chains (k^T W and q^T W) split into 4
 // accumulators each.  The chain is the recurrence's per-token floor (a 32-step dependent FFMA chain is ~128
 // cycles before the barriers); the split keeps the load pattern, the barriers and the (S, h_v, S) state
@@ -978,6 +1116,108 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
             __syncthreads();
             if (rg < VPK)   // row group j writes head j's output
                 oc_out[t * HV * S + (qh + rg * HK) * S + col] =
+                    (ro[rg][0][c] + ro[rg][1][c] + ro[rg][2][c] + ro[rg][3][c]) * rsqrtf((float) S);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < VPK; ++j) {
+        float* base = state + ((size_t) (rg * RPG) * HV + qh + j * HK) * S + col;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * rs] = s[j][r];
+    }
+}
+__global__ void __launch_bounds__(CB * RG) gdn_rec_kh_ragged_kernel(GdnRaggedDesc d, const float* __restrict__ h,
+                                                                     const float* __restrict__ gate,
+                                                                     const float* __restrict__ beta,
+                                                                     float* __restrict__ oc_out) {
+    const int s_idx = (int) blockIdx.y;
+    if (s_idx >= d.n_segs) return;
+    const int64_t T = d.T[s_idx];
+    if (T <= 0) return;
+    const int64_t seg_t0 = d.t0[s_idx];
+    float* __restrict__ state = d.state[s_idx];
+    const float* __restrict__ h_s = h + seg_t0 * C;
+    const float* __restrict__ gate_s = gate + seg_t0 * HV;
+    const float* __restrict__ beta_s = beta + seg_t0 * HV;
+    float* __restrict__ oc_s = oc_out + seg_t0 * (size_t) HV * S;
+    constexpr int TB = GDN_TB, NT = CB * RG, QKP = S / 4, VP = CB / 4;
+    __shared__ __align__(16) float sq[2][TB][S];
+    __shared__ __align__(16) float sk[2][TB][S];
+    __shared__ __align__(16) float sv[2][TB][VPK][CB];
+    __shared__ float sg[2][TB][VPK], sb[2][TB][VPK], rkv[VPK][RG][CB], ro[VPK][RG][CB];
+    const int qh = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    float s[VPK][RPG];
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int j = 0; j < VPK; ++j) {
+        const float* base = state + ((size_t) (rg * RPG) * HV + qh + j * HK) * S + col;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[j][r] = base[r * rs];
+    }
+    const int64_t nblk = (T + TB - 1) / TB;
+    auto stage = [&](int64_t k) {
+        const int bb = (int) (k & 1);
+        const int64_t t0 = k * TB;
+        for (int p = tid; p < TB * 2 * QKP; p += NT) {
+            const int i = p / (2 * QKP), w = p % (2 * QKP), isk = w / QKP, jj = (w % QKP) * 4;
+            if (t0 + i < T)
+                gdn_cp16(isk ? &sk[bb][i][jj] : &sq[bb][i][jj], h_s + (t0 + i) * C + (isk ? HK * S : 0) + qh * S + jj);
+        }
+        for (int p = tid; p < TB * VPK * VP; p += NT) {
+            const int i = p / (VPK * VP), w = p % (VPK * VP), j = w / VP, jj = (w % VP) * 4;
+            if (t0 + i < T)
+                gdn_cp16(&sv[bb][i][j][jj], h_s + (t0 + i) * C + 2 * HK * S + (qh + j * HK) * S + cb * CB + jj);
+        }
+        for (int p = tid; p < 2 * TB * VPK; p += NT) {
+            const int isb = p / (TB * VPK), w = p % (TB * VPK), i = w / VPK, j = w % VPK;
+            if (t0 + i < T)
+                gdn_cp4(isb ? &sb[bb][i][j] : &sg[bb][i][j], (isb ? beta_s : gate_s) + (t0 + i) * HV + qh + j * HK);
+        }
+    };
+    if (nblk > 0) stage(0);
+    gdn_cp_commit();
+    for (int64_t k = 0; k < nblk; ++k) {
+        if (k + 1 < nblk) stage(k + 1);
+        gdn_cp_commit();
+        gdn_cp_wait_prev();
+        __syncthreads();
+        const int bb = (int) (k & 1);
+        const int n = (int) ((T - k * TB) < TB ? (T - k * TB) : TB);
+        for (int i = 0; i < n; ++i) {
+            const int64_t t = k * TB + i;
+            float kc[RPG];
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) kc[r] = sk[bb][i][rg * RPG + r];
+            float g[VPK], kv[VPK], delta[VPK], o[VPK];
+#pragma unroll
+            for (int j = 0; j < VPK; ++j) { g[j] = __expf(sg[bb][i][j]); kv[j] = 0.0f; o[j] = 0.0f; }
+#pragma unroll
+            for (int r = 0; r < RPG; ++r)
+#pragma unroll
+                for (int j = 0; j < VPK; ++j) kv[j] = fmaf(s[j][r], kc[r], kv[j]);
+#pragma unroll
+            for (int j = 0; j < VPK; ++j) rkv[j][rg][c] = kv[j];
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < VPK; ++j) {
+                const float kv_col = rkv[j][0][c] + rkv[j][1][c] + rkv[j][2][c] + rkv[j][3][c];
+                delta[j] = (sv[bb][i][j][c] - g[j] * kv_col) * sb[bb][i][j];
+            }
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) {
+                const float qr = sq[bb][i][rg * RPG + r];
+#pragma unroll
+                for (int j = 0; j < VPK; ++j) {
+                    s[j][r] = fmaf(g[j], s[j][r], kc[r] * delta[j]);
+                    o[j] = fmaf(s[j][r], qr, o[j]);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < VPK; ++j) ro[j][rg][c] = o[j];
+            __syncthreads();
+            if (rg < VPK)
+                oc_s[t * HV * S + (qh + rg * HK) * S + col] =
                     (ro[rg][0][c] + ro[rg][1][c] + ro[rg][2][c] + ro[rg][3][c]) * rsqrtf((float) S);
         }
     }
@@ -3411,6 +3651,39 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
                         stream, 0, /*with_out=*/false);
+}
+void gdn_conv_ragged(const GdnRaggedDesc& d, const float* qkv, const float* conv_w, float* h, int64_t Sn, float eps,
+                     void* stream) {
+    if (d.n_segs <= 0 || Sn <= 0) return;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    gdn_conv_ragged_kernel<<<dim3((C + 127) / 128, (unsigned) d.n_segs), 128, 0, cs>>>(d, qkv, conv_w, h);
+    gdn_l2_kernel<<<dim3(2 * HK, (unsigned) Sn), S, 0, cs>>>(h, eps);
+    check("gdn_conv_ragged");
+}
+void gdn_rec_ragged(const GdnRaggedDesc& d, const float* h, const float* gate, const float* beta, const float* z,
+                    const float* gamma, float eps, float* y, uint16_t* y16, int64_t Sn, void* stream,
+                    int64_t ld16) {
+    if (d.n_segs <= 0 || Sn <= 0) return;
+    if (ld16 <= 0) ld16 = (int64_t) HV * S;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    static const bool pipe = [] { const char* v = std::getenv("STRATA_GDN_PIPELINE"); return v == nullptr || std::atoi(v) != 0; }();
+#if !defined(__HIPCC__)
+    if (pipe && gdn_keyhead_ok()) {
+        gdn_rec_kh_ragged_kernel<<<dim3(HK * NCB, (unsigned) d.n_segs), dim3(CB, RG), 0, cs>>>(d, h, gate, beta, y);
+    } else if (pipe) {
+        gdn_rec_cols_pipe_ragged_kernel<<<dim3(HV * NCB, (unsigned) d.n_segs), dim3(CB, RG), 0, cs>>>(d, h, gate, beta, y);
+    } else {
+        gdn_rec_cols_ragged_kernel<<<dim3(HV * NCB, (unsigned) d.n_segs), dim3(CB, RG), 0, cs>>>(d, h, gate, beta, y);
+    }
+#else
+    if (pipe) {
+        gdn_rec_cols_pipe_ragged_kernel<<<dim3(HV * NCB, (unsigned) d.n_segs), dim3(CB, RG), 0, cs>>>(d, h, gate, beta, y);
+    } else {
+        gdn_rec_cols_ragged_kernel<<<dim3(HV * NCB, (unsigned) d.n_segs), dim3(CB, RG), 0, cs>>>(d, h, gate, beta, y);
+    }
+#endif
+    gdn_out_norm_kernel<<<dim3((unsigned) Sn, HV), S, 0, cs>>>(z, gamma, eps, y, y16, ld16);
+    check("gdn_rec_ragged");
 }
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
     if (n_expert == 512)
