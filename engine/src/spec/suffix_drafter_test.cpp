@@ -176,6 +176,26 @@ void unit_tests() {
         check(bad == 0, "randomized proposals are real continuations within bounds");
         check(proposals > 1000, "randomized test exercised proposals");
     }
+    {   // epoch++ reset and deterministic token_ids replay (no cross-session trigram leak)
+        SuffixDrafter d;
+        const uint32_t e0 = d.epoch();
+        const std::vector<int32_t> sess_a = {501, 502, 503, 901, 902, 903, 501, 502, 503};
+        d.append(sess_a.data(), sess_a.size());
+        int32_t out[4]{};
+        check(d.propose(3, out) == 3 && out[0] == 901, "session A proposes 901");
+        d.reset();
+        const uint32_t e1 = d.epoch();
+        check(e1 != e0 && d.size() == 0, "reset increments epoch and clears history");
+        const std::vector<int32_t> sess_b_prefix = {501, 502, 503};
+        d.append(sess_b_prefix.data(), sess_b_prefix.size());
+        check(d.propose(3, out) == 0, "session A trigrams do not leak after reset");
+        // Replay session A tokens deterministically -> restores exact proposal
+        d.reset();
+        check(d.epoch() != e1, "second reset increments epoch again");
+        d.append(sess_a.data(), sess_a.size());
+        check(d.propose(3, out) == 3 && out[0] == 901 && out[1] == 902 && out[2] == 903,
+              "deterministic token_ids replay restores exact proposals");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace
