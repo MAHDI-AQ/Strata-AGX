@@ -15,6 +15,7 @@ Manages <v2_root>/{sessions/<2hex>/<64hex>.strsess, bases/b_<64hex>.strsess, tmp
 
 from __future__ import annotations
 
+import array
 import errno
 try:
     import fcntl
@@ -24,16 +25,145 @@ import hashlib
 import logging
 import os
 import re
+import stat
+import struct
+import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Sequence
 
 logger = logging.getLogger("strata.nvme_reaper")
 
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HEX2_RE = re.compile(r"^[0-9a-fA-F]{2}$")
 _GIB = 1024 ** 3
+
+_SH_P1 = 0x9E3779B185EBCA87
+_SH_P2 = 0xC2B2AE3D27D4EB4F
+_SH_P3 = 0x165667B19E3779F9
+_SH_P4 = 0x85EBCA77C2B2AE63
+_SH_P5 = 0x27D4EB2F165667C5
+_U64 = 0xFFFFFFFFFFFFFFFF
+
+STRSESS_V2_MAGIC = b"STRSESS\x02"
+STRSESS_V2_VERSION = 2
+STRSESS_V2_HEADER_BYTES = 12288
+STRSESS_V2_FOOTER_BYTES = 4096
+STRSESS_V2_ALIGN_BYTES = 4096
+
+
+def _rotl64(x: int, r: int) -> int:
+    return ((x << r) | (x >> (64 - r))) & _U64
+
+
+def _round1(acc: int, w: int) -> int:
+    return (_rotl64((acc + w * _SH_P2) & _U64, 31) * _SH_P1) & _U64
+
+
+def session_hash64(data: bytes | bytearray | memoryview, seed: int = 0) -> int:
+    """Bit-exact Python port of C++ strata::core::session_hash64 (SessionHasher)."""
+    mv = memoryview(data)
+    n = len(mv)
+    l0 = (seed + _SH_P1 + _SH_P2) & _U64
+    l1 = (seed + _SH_P2) & _U64
+    l2 = seed & _U64
+    l3 = (seed - _SH_P1) & _U64
+    off = 0
+    while off + 32 <= n:
+        w0, w1, w2, w3 = struct.unpack_from("<4Q", mv, off)
+        l0 = _round1(l0, w0)
+        l1 = _round1(l1, w1)
+        l2 = _round1(l2, w2)
+        l3 = _round1(l3, w3)
+        off += 32
+    h = (_rotl64(l0, 1) + _rotl64(l1, 7) + _rotl64(l2, 12) + _rotl64(l3, 18)) & _U64
+    for lane in (l0, l1, l2, l3):
+        h ^= _round1(0, lane)
+        h = (h * _SH_P1 + _SH_P4) & _U64
+    h = (h + n) & _U64
+    while off + 8 <= n:
+        (w,) = struct.unpack_from("<Q", mv, off)
+        h ^= _round1(0, w)
+        h = (_rotl64(h, 27) * _SH_P1 + _SH_P4) & _U64
+        off += 8
+    while off < n:
+        h ^= (mv[off] * _SH_P5) & _U64
+        h = (_rotl64(h, 11) * _SH_P1) & _U64
+        off += 1
+    h ^= h >> 33
+    h = (h * _SH_P2) & _U64
+    h ^= h >> 29
+    h = (h * _SH_P3) & _U64
+    h ^= h >> 32
+    return h
+
+
+def tokens_prefix64_hash64(tokens: Sequence[int]) -> int:
+    """Compute C++ prefix64_hash64 over up to the first 64 int32 token IDs."""
+    n = min(64, len(tokens))
+    if n <= 0:
+        return session_hash64(b"", 0)
+    raw = struct.pack(f"<{n}i", *tokens[:n])
+    return session_hash64(raw, 0)
+
+
+def tokens_hash64(tokens: Sequence[int]) -> int:
+    """Compute C++ token_hash64 over int32 token IDs."""
+    n = len(tokens)
+    if n <= 0:
+        return session_hash64(b"", 0)
+    if sys.byteorder == "little":
+        return session_hash64(array.array("i", tokens).tobytes(), 0)
+    return session_hash64(struct.pack(f"<{n}i", *tokens), 0)
+
+
+@dataclass(slots=True)
+class StrsessV2HeaderInfo:
+    seq_len: int
+    total_file_bytes: int
+    token_hash64: int
+    prefix64_hash64: int
+
+
+def probe_strsess_v2_header(path: str, *, verify_checksum: bool = True) -> StrsessV2HeaderInfo | None:
+    """Read and validate the 12 KiB STRSESS v2 header without touching KV payload."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return None
+    size = int(st.st_size)
+    if size < STRSESS_V2_HEADER_BYTES + STRSESS_V2_FOOTER_BYTES or (size % STRSESS_V2_ALIGN_BYTES) != 0:
+        return None
+    try:
+        with open(path, "rb") as f:
+            hdr = bytearray(f.read(STRSESS_V2_HEADER_BYTES))
+    except OSError:
+        return None
+    if len(hdr) != STRSESS_V2_HEADER_BYTES or hdr[:8] != STRSESS_V2_MAGIC:
+        return None
+    version, hsize = struct.unpack_from("<II", hdr, 8)
+    if version != STRSESS_V2_VERSION or hsize != STRSESS_V2_HEADER_BYTES:
+        return None
+    (seq_len,) = struct.unpack_from("<Q", hdr, 40)
+    (total_file_bytes,) = struct.unpack_from("<Q", hdr, 64)
+    (token_h64,) = struct.unpack_from("<Q", hdr, 184)
+    (prefix64_h64,) = struct.unpack_from("<Q", hdr, 224)
+    (hdr_hash,) = struct.unpack_from("<Q", hdr, 248)
+    if total_file_bytes != size:
+        return None
+    if verify_checksum:
+        hdr[248:256] = b"\x00" * 8
+        if session_hash64(hdr, 0) != hdr_hash:
+            return None
+    return StrsessV2HeaderInfo(
+        seq_len=int(seq_len),
+        total_file_bytes=int(total_file_bytes),
+        token_hash64=int(token_h64),
+        prefix64_hash64=int(prefix64_h64),
+    )
 
 
 def env_flag(name: str, default: str = "0") -> bool:
@@ -180,6 +310,8 @@ class NvmeReaper:
 
         self._touch_lock = threading.Lock()
         self._last_touch: dict[str, float] = {}
+        self._hdr_lock = threading.Lock()
+        self._hdr_cache: dict[str, tuple[int, int, int, StrsessV2HeaderInfo | None]] = {}
 
         self._run_lock = threading.Lock()
         self._stop_ev = threading.Event()
@@ -354,6 +486,32 @@ class NvmeReaper:
             return True
         except OSError:
             return False
+
+    def probe_key_header(self, raw_key: str, *, is_base: bool = False) -> StrsessV2HeaderInfo | None:
+        """Cached os.stat + 12 KiB STRSESS v2 header probe keyed by (ino, mtime_ns, size)."""
+        k = normalize_nvme_key(raw_key)
+        if not k:
+            return None
+        path = base_path(self.root_dir, k) if is_base else session_path(self.root_dir, k)
+        if not path:
+            return None
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            with self._hdr_lock:
+                self._hdr_cache.pop(path, None)
+            return None
+        sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+        with self._hdr_lock:
+            cached = self._hdr_cache.get(path)
+            if cached is not None and cached[:3] == sig:
+                return cached[3]
+        info = probe_strsess_v2_header(path)
+        with self._hdr_lock:
+            if len(self._hdr_cache) >= 4096:
+                self._hdr_cache.pop(next(iter(self._hdr_cache)), None)
+            self._hdr_cache[path] = (sig[0], sig[1], sig[2], info)
+        return info
 
     def _safe_unlink(self, entry: NvmeCatalogEntry, *, verify_expired_before: float | None = None) -> bool:
         """
