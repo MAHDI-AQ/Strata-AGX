@@ -1,0 +1,562 @@
+# -*- coding: utf-8 -*-
+"""
+NVMe v2 Persistent Context Cache Reaper & Catalog Manager (Lever 2).
+
+Manages <v2_root>/{sessions/<2hex>/<64hex>.strsess, bases/b_<64hex>.strsess, tmp/*.tmp}:
+- Startup os.scandir catalog (< 200 ms) + dead-PID tmp/*.tmp orphan sweep.
+- Background reaper (STRATA_NVME_REAPER=1):
+  1. 7-day TTL (STRATA_NVME_TTL_SEC=604800) on st_mtime.
+  2. Watermark LRU (STRATA_NVME_HIGH_GIB=700 -> STRATA_NVME_LOW_GIB=600) evicting
+     sessions/ before bases/, oldest st_mtime first.
+  3. statvfs emergency free-space floor (STRATA_NVME_MIN_FREE_GIB=350).
+- Safe POSIX flock + inode verification protocol preventing unlink/renameat races.
+- Throttled (<= 1/60s) mtime touch on RAM/VRAM/NVMe hits for ext4 noatime LRU accuracy.
+"""
+
+from __future__ import annotations
+
+import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+import hashlib
+import logging
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable, Iterable
+
+logger = logging.getLogger("strata.nvme_reaper")
+
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX2_RE = re.compile(r"^[0-9a-fA-F]{2}$")
+_GIB = 1024 ** 3
+
+
+def env_flag(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip() == "1"
+
+
+def env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
+def env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
+def resolve_nvme_v2_dir() -> str:
+    """Resolve persistent NVMe v2 root matching C++ NvmePersistStore."""
+    explicit = os.environ.get("STRATA_NVME_PERSIST_DIR", "").strip()
+    if explicit:
+        return explicit
+    base = os.environ.get("STRATA_CONVERSATION_CACHE_DIR", "").strip()
+    if base:
+        return os.path.join(base, "v2")
+    return os.path.join(os.path.expanduser("~"), ".cache", "strata", "conversation_cache", "v2")
+
+
+def normalize_nvme_key(raw: str) -> str:
+    """Normalize a session or base key identically to C++ NvmePersistStore::normalize_key."""
+    if not raw:
+        return ""
+    if "/" in raw or "\\" in raw or ".." in raw:
+        return ""
+    s = raw
+    if s.startswith("b_") and len(s) == 66:
+        s = s[2:]
+    elif s.startswith("base_") and len(s) == 69:
+        s = s[5:]
+    if _HEX64_RE.match(s):
+        return s.lower()
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def session_path(root: str, raw_key: str) -> str:
+    k = normalize_nvme_key(raw_key)
+    if not k:
+        return ""
+    return os.path.join(root, "sessions", k[:2], f"{k}.strsess")
+
+
+def base_path(root: str, raw_key: str) -> str:
+    k = normalize_nvme_key(raw_key)
+    if not k:
+        return ""
+    return os.path.join(root, "bases", f"b_{k}.strsess")
+
+
+def session_shard_lock(root: str, raw_key: str) -> str:
+    k = normalize_nvme_key(raw_key)
+    if not k:
+        return ""
+    return os.path.join(root, "sessions", k[:2], ".shard.lock")
+
+
+def base_shard_lock(root: str) -> str:
+    return os.path.join(root, "bases", ".shard.lock")
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return True if a process with PID `pid` exists on this host."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
+@dataclass(slots=True)
+class NvmeCatalogEntry:
+    key: str
+    kind: str  # "session" or "base"
+    path: str
+    shard_dir: str
+    shard_lock_path: str
+    name: str
+    size: int
+    mtime: float
+    ino: int
+
+
+class NvmeReaper:
+    """Startup catalog scanner, orphan sweeper, mtime touch tracker, and TTL/LRU reaper."""
+
+    def __init__(
+        self,
+        root_dir: str | None = None,
+        *,
+        ttl_sec: float | None = None,
+        high_bytes: int | None = None,
+        low_bytes: int | None = None,
+        min_free_bytes: int | None = None,
+        interval_sec: float | None = None,
+        touch_min_interval_sec: float | None = None,
+        pid_alive_fn: Callable[[int], bool] | None = None,
+        active_keys_fn: Callable[[], Iterable[str]] | None = None,
+    ) -> None:
+        self.root_dir = root_dir or resolve_nvme_v2_dir()
+        self.ttl_sec = float(ttl_sec) if ttl_sec is not None else float(env_int("STRATA_NVME_TTL_SEC", 604800))
+        self.high_bytes = (
+            int(high_bytes) if high_bytes is not None else env_int("STRATA_NVME_HIGH_GIB", 700) * _GIB
+        )
+        self.low_bytes = (
+            int(low_bytes) if low_bytes is not None else env_int("STRATA_NVME_LOW_GIB", 600) * _GIB
+        )
+        self.min_free_bytes = (
+            int(min_free_bytes) if min_free_bytes is not None else env_int("STRATA_NVME_MIN_FREE_GIB", 350) * _GIB
+        )
+        self.interval_sec = (
+            float(interval_sec) if interval_sec is not None else env_float("STRATA_NVME_REAPER_INTERVAL_SEC", 300.0)
+        )
+        self.touch_min_interval_sec = (
+            float(touch_min_interval_sec)
+            if touch_min_interval_sec is not None
+            else env_float("STRATA_NVME_TOUCH_MIN_INTERVAL_SEC", 60.0)
+        )
+        self._pid_alive = pid_alive_fn or is_pid_alive
+        self._active_keys_fn = active_keys_fn
+
+        self._touch_lock = threading.Lock()
+        self._last_touch: dict[str, float] = {}
+
+        self._run_lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._wake_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self.last_scan_ms: float = 0.0
+        self.last_stats: dict = {
+            "sessions": 0,
+            "bases": 0,
+            "total_bytes": 0,
+            "swept_tmp": 0,
+            "reaped_ttl": 0,
+            "reaped_lru": 0,
+            "reaped_bytes": 0,
+        }
+
+    def ensure_dirs(self) -> None:
+        for sub in ("sessions", "bases", "tmp"):
+            os.makedirs(os.path.join(self.root_dir, sub), exist_ok=True)
+
+    def sweep_tmp_orphans(self, now: float | None = None) -> int:
+        """Sweep dead-PID orphan files in <v2_root>/tmp/ without touching sessions/ or bases/."""
+        tmp_dir = os.path.join(self.root_dir, "tmp")
+        if not os.path.isdir(tmp_dir):
+            return 0
+        swept = 0
+        cur = time.time() if now is None else now
+        try:
+            with os.scandir(tmp_dir) as it:
+                for entry in it:
+                    if not entry.name.endswith(".tmp"):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    head = entry.name.split("_", 1)[0]
+                    remove = False
+                    if head.isdigit():
+                        pid = int(head)
+                        if not self._pid_alive(pid):
+                            remove = True
+                    else:
+                        # Non-PID tmp orphan older than 1 hour.
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            if cur - st.st_mtime > 3600.0:
+                                remove = True
+                        except OSError:
+                            continue
+                    if remove:
+                        try:
+                            os.unlink(entry.path)
+                            swept += 1
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        return swept
+
+    def scan_catalog(self) -> tuple[list[NvmeCatalogEntry], int]:
+        """Fast os.scandir + stat catalog across v2/sessions/<2hex>/ and v2/bases/."""
+        t0 = time.perf_counter()
+        entries: list[NvmeCatalogEntry] = []
+        total_bytes = 0
+
+        sessions_dir = os.path.join(self.root_dir, "sessions")
+        if os.path.isdir(sessions_dir):
+            try:
+                with os.scandir(sessions_dir) as shard_it:
+                    for shard in shard_it:
+                        if not _HEX2_RE.match(shard.name):
+                            continue
+                        try:
+                            if not shard.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        lock_path = os.path.join(shard.path, ".shard.lock")
+                        try:
+                            with os.scandir(shard.path) as file_it:
+                                for f in file_it:
+                                    name = f.name
+                                    if len(name) != 72 or not name.endswith(".strsess"):
+                                        continue
+                                    key = name[:64]
+                                    if not _HEX64_RE.match(key):
+                                        continue
+                                    try:
+                                        st = f.stat(follow_symlinks=False)
+                                    except OSError:
+                                        continue
+                                    entries.append(
+                                        NvmeCatalogEntry(
+                                            key=key.lower(),
+                                            kind="session",
+                                            path=f.path,
+                                            shard_dir=shard.path,
+                                            shard_lock_path=lock_path,
+                                            name=name,
+                                            size=int(st.st_size),
+                                            mtime=float(st.st_mtime),
+                                            ino=int(st.st_ino),
+                                        )
+                                    )
+                                    total_bytes += int(st.st_size)
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+
+        bases_dir = os.path.join(self.root_dir, "bases")
+        if os.path.isdir(bases_dir):
+            lock_path = os.path.join(bases_dir, ".shard.lock")
+            try:
+                with os.scandir(bases_dir) as file_it:
+                    for f in file_it:
+                        name = f.name
+                        if not (name.startswith("b_") and name.endswith(".strsess") and len(name) == 74):
+                            continue
+                        key = name[2:66]
+                        if not _HEX64_RE.match(key):
+                            continue
+                        try:
+                            st = f.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        entries.append(
+                            NvmeCatalogEntry(
+                                key=key.lower(),
+                                kind="base",
+                                path=f.path,
+                                shard_dir=bases_dir,
+                                shard_lock_path=lock_path,
+                                name=name,
+                                size=int(st.st_size),
+                                mtime=float(st.st_mtime),
+                                ino=int(st.st_ino),
+                            )
+                        )
+                        total_bytes += int(st.st_size)
+            except OSError:
+                pass
+
+        self.last_scan_ms = (time.perf_counter() - t0) * 1000.0
+        return entries, total_bytes
+
+    def touch_key(self, raw_key: str, *, is_base: bool = False, now: float | None = None) -> bool:
+        """Throttled (<= 1/60s) mtime touch on RAM/VRAM/NVMe hits for ext4 noatime LRU."""
+        k = normalize_nvme_key(raw_key)
+        if not k:
+            return False
+        cur = time.time() if now is None else float(now)
+        cache_id = ("b:" if is_base else "s:") + k
+        with self._touch_lock:
+            prev = self._last_touch.get(cache_id)
+            if prev is not None and (cur - prev) < self.touch_min_interval_sec:
+                return False
+            self._last_touch[cache_id] = cur
+            if len(self._last_touch) > 8192:
+                # Trim oldest entries without unbounded memory growth.
+                oldest = next(iter(self._last_touch))
+                self._last_touch.pop(oldest, None)
+
+        path = base_path(self.root_dir, k) if is_base else session_path(self.root_dir, k)
+        if not path or not os.path.exists(path):
+            return False
+        try:
+            os.utime(path, None)
+            return True
+        except OSError:
+            return False
+
+    def _safe_unlink(self, entry: NvmeCatalogEntry, *, verify_expired_before: float | None = None) -> bool:
+        """
+        Race-safe unlink matching C++ NvmePersistStore:
+        1. open(entry.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        2. flock(fd, LOCK_EX | LOCK_NB)  -- skips active readers/writers
+        3. flock(.shard.lock, LOCK_EX)   -- serializes against writer renameat
+        4. fstat(fd).st_ino == stat(entry.path).st_ino (and mtime still expired if TTL)
+        5. unlink(entry.path) + fsync(shard_dir)
+        """
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = -1
+        lock_fd = -1
+        dir_fd = -1
+        try:
+            try:
+                fd = os.open(entry.path, flags)
+            except OSError:
+                return False
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return False
+
+            lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+            lock_fd = os.open(entry.shard_lock_path, lock_flags, 0o600)
+            if fcntl is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+            st_fd = os.fstat(fd)
+            try:
+                dir_fd = os.open(entry.shard_dir, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+                st_path = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                return False
+
+            if st_fd.st_ino != st_path.st_ino or st_fd.st_dev != st_path.st_dev:
+                # A writer replaced the path with a new inode; never delete the new file.
+                return False
+            if verify_expired_before is not None and st_fd.st_mtime >= verify_expired_before:
+                # Touched concurrently before lock acquired.
+                return False
+
+            if dir_fd >= 0:
+                os.unlink(entry.name, dir_fd=dir_fd)
+                try:
+                    os.fsync(dir_fd)
+                except OSError:
+                    pass
+            else:
+                os.unlink(entry.path)
+            return True
+        except OSError:
+            return False
+        finally:
+            if lock_fd >= 0:
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+            if dir_fd >= 0:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
+            if fd >= 0:
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def run_reap_pass(
+        self,
+        *,
+        active_keys: Iterable[str] | None = None,
+        now: float | None = None,
+        statvfs_fn: Callable[[str], object] | None = None,
+    ) -> dict:
+        """Execute startup/periodic orphan sweep, TTL pass, and watermark/statvfs LRU pass."""
+        with self._run_lock:
+            self.ensure_dirs()
+            cur = time.time() if now is None else float(now)
+            swept_tmp = self.sweep_tmp_orphans(now=cur)
+            entries, total_bytes = self.scan_catalog()
+
+            pinned: set[str] = set()
+            if active_keys is not None:
+                for k in active_keys:
+                    nk = normalize_nvme_key(k)
+                    if nk:
+                        pinned.add(nk)
+            if self._active_keys_fn is not None:
+                try:
+                    for k in self._active_keys_fn() or ():
+                        nk = normalize_nvme_key(k)
+                        if nk:
+                            pinned.add(nk)
+                except Exception:
+                    pass
+
+            reaped_ttl = 0
+            reaped_lru = 0
+            reaped_bytes = 0
+            surviving: list[NvmeCatalogEntry] = []
+
+            # Pass 1: 7-day TTL (skip pinned keys).
+            cutoff = cur - self.ttl_sec if self.ttl_sec > 0 else None
+            for e in entries:
+                if cutoff is not None and e.key not in pinned and e.mtime < cutoff:
+                    if self._safe_unlink(e, verify_expired_before=cutoff):
+                        reaped_ttl += 1
+                        reaped_bytes += e.size
+                        total_bytes = max(0, total_bytes - e.size)
+                        continue
+                surviving.append(e)
+
+            # Pass 2: High/Low watermark LRU + statvfs free-space floor (sessions before bases).
+            sv_fn = statvfs_fn if statvfs_fn is not None else getattr(os, "statvfs", None)
+            free_bytes: int | None = None
+            if sv_fn is not None:
+                try:
+                    sv = sv_fn(self.root_dir)
+                    free_bytes = int(sv.f_bavail) * int(sv.f_frsize)
+                except OSError:
+                    free_bytes = None
+
+            over_high = self.high_bytes > 0 and total_bytes > self.high_bytes
+            under_floor = free_bytes is not None and self.min_free_bytes > 0 and free_bytes < self.min_free_bytes
+            unlinked_paths: set[str] = set()
+
+            if over_high or under_floor:
+                candidates = [e for e in surviving if e.key not in pinned]
+                candidates.sort(key=lambda e: (0 if e.kind == "session" else 1, e.mtime, e.name))
+                for e in candidates:
+                    need_water = self.high_bytes > 0 and total_bytes > self.low_bytes
+                    need_floor = free_bytes is not None and self.min_free_bytes > 0 and free_bytes < self.min_free_bytes
+                    if not (need_water or need_floor):
+                        break
+                    if self._safe_unlink(e):
+                        unlinked_paths.add(e.path)
+                        reaped_lru += 1
+                        reaped_bytes += e.size
+                        total_bytes = max(0, total_bytes - e.size)
+                        if free_bytes is not None:
+                            free_bytes += e.size
+
+            remaining = [e for e in surviving if e.path not in unlinked_paths]
+            stats = {
+                "sessions": sum(1 for e in remaining if e.kind == "session"),
+                "bases": sum(1 for e in remaining if e.kind == "base"),
+                "total_bytes": total_bytes,
+                "swept_tmp": swept_tmp,
+                "reaped_ttl": reaped_ttl,
+                "reaped_lru": reaped_lru,
+                "reaped_bytes": reaped_bytes,
+                "scan_ms": round(self.last_scan_ms, 2),
+                "free_bytes": free_bytes,
+            }
+            self.last_stats = stats
+            return stats
+
+    def start(self) -> None:
+        """Start background reaper daemon thread (only when STRATA_NVME_REAPER=1)."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_ev.clear()
+        self._wake_ev.clear()
+        # Run startup catalog + tmp orphan sweep immediately.
+        try:
+            self.ensure_dirs()
+            self.sweep_tmp_orphans()
+            self.scan_catalog()
+        except Exception as exc:
+            logger.warning("NVMe reaper startup scan failed: %s", exc)
+
+        def _loop() -> None:
+            while not self._stop_ev.is_set():
+                try:
+                    self.run_reap_pass()
+                except Exception as exc:
+                    logger.warning("NVMe reaper pass failed: %s", exc)
+                self._wake_ev.wait(timeout=max(1.0, self.interval_sec))
+                self._wake_ev.clear()
+
+        self._thread = threading.Thread(target=_loop, daemon=True, name="strata-nvme-reaper")
+        self._thread.start()
+
+    def wake(self) -> None:
+        self._wake_ev.set()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_ev.set()
+        self._wake_ev.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)

@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import os
 import re
 import time
 import uuid
@@ -605,10 +606,11 @@ def text_format(req: dict):
 
 def check_request(req: dict) -> None:
     """What this stateless server cannot do, refused before anything runs."""
-    if req.get("previous_response_id"):
+    unified = os.environ.get("STRATA_UNIFIED_SESSION_LEASE", "0").strip() == "1"
+    if req.get("previous_response_id") and not unified:
         raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
                              "instead of previous_response_id", "previous_response_id", "unsupported_parameter")
-    if req.get("conversation"):
+    if req.get("conversation") and not unified:
         raise ResponsesError("this server keeps no conversations (stateless): send the whole conversation in input",
                              "conversation", "unsupported_parameter")
     if req.get("background"):
@@ -658,7 +660,7 @@ class Assembler:
             "background": False, "error": None, "incomplete_details": None,
             "instructions": req.get("instructions"), "max_output_tokens": req.get("max_output_tokens"),
             "model": model, "output": [], "parallel_tool_calls": req.get("parallel_tool_calls", True),
-            "previous_response_id": None,
+            "previous_response_id": req.get("previous_response_id") if os.environ.get("STRATA_UNIFIED_SESSION_LEASE", "0").strip() == "1" else None,
             "reasoning": {"effort": reasoning.get("effort"), "summary": reasoning.get("summary")},
             "store": False, "temperature": req.get("temperature"),
             "text": req.get("text") if isinstance(req.get("text"), dict) else {"format": {"type": "text"}},

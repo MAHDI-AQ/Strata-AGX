@@ -117,8 +117,12 @@ def _bin_tokens_enabled() -> bool:
     return os.environ.get("STRATA_NVME_BIN_TOKENS", "0") == "1"
 
 
+def _nvme_persist_v2_enabled() -> bool:
+    return os.environ.get("STRATA_NVME_PERSIST", "0").strip() == "1"
+
+
 def pack_header(session_id: str, total_payload_size: int, num_tokens: int = 0,
-                gdn_bytes: int = 123387904, qsa_bytes: int = 0,
+                gdn_bytes: int = 117669888, qsa_bytes: int = 0,
                 model_name: str = "Qwen3.8-Flash-Next-IQ3_S-Stock",
                 token_ids: list = None,
                 trailer_meta: dict | None = None) -> bytes:
@@ -266,6 +270,18 @@ def write_session_checkpoint(session_id: str,
     Bypasses Linux page cache and swap.
     If payload_buf is None, streams with thread-local ring buffers (zero anonymous RAM overhead).
     """
+    if _nvme_persist_v2_enabled() and payload_buf is None:
+        return {
+            "status": "disabled_v2_cpp_owned",
+            "session_id": session_id,
+            "path": "",
+            "bytes_written": 0,
+            "payload_bytes": 0,
+            "tokens": num_tokens,
+            "duration_s": 0.0,
+            "throughput_gb_s": 0.0,
+            "throughput_gib_s": 0.0,
+        }
     note_session_written(session_id)
     path = get_session_path(session_id)
     aligned_payload = ((payload_size + ALIGNMENT - 1) // ALIGNMENT) * ALIGNMENT
@@ -481,6 +497,8 @@ def prefetch_async(session_id: str) -> threading.Thread | None:
     Initiates asynchronous speculative warmup / hydration of an NVMe session in background.
     Pre-hydrates memory buffers so slot is ready for Turn N+1 before HTTP request arrives.
     """
+    if _nvme_persist_v2_enabled():
+        return None
     path = get_session_path(session_id)
     if not os.path.exists(path):
         return None
