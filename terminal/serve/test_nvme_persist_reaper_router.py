@@ -34,6 +34,7 @@ from serve.session_router import (  # noqa: E402
     BasePrefixSingleflight,
     ResponseLineageStore,
     canonicalize_tools,
+    clear_router_caches,
     extract_base_prefix,
     record_turn_lineage,
     resolve_and_acquire_session,
@@ -666,6 +667,132 @@ class TestUnifiedRouterHashV2AndBaseClone(unittest.TestCase):
             self.assertIn(f"base_save_key={bkey} base_save_len=2048", opts_cold)
         with mock.patch.dict(os.environ, {"STRATA_NVME_PERSIST": "0"}):
             self.assertEqual(eng._nvme_ipc_opts(c1, is_badmit=True, include_base_save=True), "")
+
+    def test_base_prefix_cache_hits_under_5ms_with_single_encode_and_vram_isolation(self) -> None:
+        clear_router_caches()
+        with tempfile.TemporaryDirectory() as tmp:
+            tok = ByteTokenizer()
+            encode_calls = {"n": 0}
+            orig_encode = tok.encode
+
+            def counting_encode(*args, **kwargs):
+                encode_calls["n"] += 1
+                return orig_encode(*args, **kwargs)
+
+            tok.encode = counting_encode
+            eng = FakeEngine()
+            eng.batch = 2
+            eng.slot_busy = [False, False]
+            eng.slot_held = [[], []]
+            eng.slot_used = [0.0, 0.0]
+            eng.slot_group = [0, 0]
+            eng.slot_groups = 1
+            eng.slot_order = [0, 1]
+            eng.slot_q = [queue.Queue(), queue.Queue()]
+            eng.slot_live = [None, None]
+            eng.slot_claims = set()
+            eng.slot_releasing = set()
+            eng.slot_cv = threading.Condition()
+            eng.ctl = threading.Lock()
+            eng.wlock = threading.Lock()
+            eng.nvme_lines = queue.Queue()
+            eng._nvme_cmd_lock = threading.Lock()
+            eng.TURN_ID = 248045
+            eng.session_leases = SessionLeaseRegistry(cache_dir=tmp)
+            eng.alive = lambda: True
+
+            tpl = ChatTemplate(Path(__file__).parent / "chat_template.jinja")
+            svc = Service(eng, tok, tpl, model_name="qwen-test")
+            svc.nvme_reaper.root_dir = tmp
+            svc.lineage_store = ResponseLineageStore(root_dir=tmp)
+
+            # Verify PromptEncoder path is used when svc.prompts exists (0 raw tok.encode calls)
+            prompts_calls = {"n": 0}
+
+            class _FakePrompts:
+                def encode(self_p, text, plain=(), store=True):
+                    prompts_calls["n"] += 1
+                    return orig_encode(text, parse_special=True)
+
+            svc.prompts = _FakePrompts()
+
+            tools = [{"name": "alpha", "description": "a", "parameters": {"type": "object", "properties": {}}}]
+            sys_text = "Repo rules: " + ("x" * 2400)
+            msgs1 = [{"role": "system", "content": sys_text}, {"role": "user", "content": "Thread 1"}]
+            msgs2 = [{"role": "system", "content": sys_text}, {"role": "user", "content": "Thread 2"}]
+            full1 = orig_encode(tpl.render(msgs1, tools=tools), parse_special=True)
+            full2 = orig_encode(tpl.render(msgs2, tools=tools), parse_special=True)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "STRATA_BASE_PREFIX_CLONE": "1",
+                    "STRATA_BASE_MIN_TOKENS": "2048",
+                    "STRATA_CANONICAL_TOOLS": "1",
+                    "STRATA_NVME_PERSIST": "1",
+                },
+            ):
+                encode_calls["n"] = 0
+                base1 = extract_base_prefix(svc, {}, msgs1, tools, {}, full1, "openai")
+                self.assertIsNotNone(base1)
+                self.assertEqual(encode_calls["n"], 0)
+                self.assertEqual(prompts_calls["n"], 1)
+
+                # Repeated calls with identical system+tools hit _BASE_PREFIX_CACHE in < 5ms with 0 extra encodes
+                t0 = time.perf_counter()
+                for _ in range(8):
+                    base2 = extract_base_prefix(svc, {}, msgs2, tools, {}, full2, "openai")
+                    self.assertIsNotNone(base2)
+                    self.assertEqual(base2.base_key, base1.base_key)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(elapsed_ms, 5.0)
+                self.assertEqual(encode_calls["n"], 0)
+                self.assertEqual(prompts_calls["n"], 1)
+
+                # Verify _pre_admit_nvme VRAM short-circuit for exact owning session_key vs cross-session isolation
+                skey_owner = _hex_key("owner-sess")
+                skey_other = _hex_key("other-sess")
+                eng.session_leases.acquire("owner-sess", slot=0, held_count=len(full1), token_ids=full1, session_key=skey_owner)
+                eng.slot_held[0] = list(full1)
+
+                nvme_cmds: list[str] = []
+
+                def fake_send(cmd: str) -> None:
+                    nvme_cmds.append(cmd)
+                    if cmd == "NVME_CACHE_STATUS":
+                        eng.nvme_lines.put("NVME_CACHE_STATUS ram_slots=0 ram_bytes=0 ram_cap=4096 evictions=0 evicted_keys=none\n")
+                    elif cmd.startswith(("NVME_HYDRATE_START ", "NVME_CLONE_BASE ")):
+                        req_id = cmd.split()[1]
+                        if cmd.startswith("NVME_CLONE_BASE "):
+                            eng.nvme_lines.put(f"QUEUED {req_id}\n")
+                        else:
+                            eng.nvme_lines.put("MISS\n")
+                    elif cmd.startswith("NVME_HYDRATE_POLL "):
+                        eng.nvme_lines.put(f"READY {base1.root_len}\n")
+
+                eng._send = fake_send
+                eng._nvme_status_last = time.monotonic()
+
+                # Exact owner hits VRAM slot 0 -> 0 NVMe commands sent
+                c_owner = threading.Event()
+                setattr(c_owner, "_strata_session_id", "owner-sess")
+                setattr(c_owner, "_strata_nvme_key", skey_owner)
+                setattr(c_owner, "_strata_base_key", base1.base_key)
+                setattr(c_owner, "_strata_base_len", base1.root_len)
+                eng._pre_admit_nvme(full1 + [99], c_owner)
+                self.assertEqual(nvme_cmds, [])
+
+                # Different Turn-1 session NEVER reuses slot 0's VRAM; sends NVME_CLONE_BASE directly
+                c_other = threading.Event()
+                setattr(c_other, "_strata_session_id", "other-sess")
+                setattr(c_other, "_strata_nvme_key", skey_other)
+                setattr(c_other, "_strata_base_key", base1.base_key)
+                setattr(c_other, "_strata_base_len", base1.root_len)
+                setattr(c_other, "_strata_is_turn1", True)
+                eng._pre_admit_nvme(full2, c_other)
+                self.assertTrue(any(c.startswith(f"NVME_CLONE_BASE ") and f"{skey_other} {base1.base_key}" in c for c in nvme_cmds))
+                self.assertEqual(getattr(c_other, "_strata_nvme_hydrated_tokens", 0), base1.root_len)
+            svc.lineage_store.close()
 
 
 if __name__ == "__main__":

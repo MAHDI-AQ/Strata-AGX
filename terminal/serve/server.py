@@ -3316,17 +3316,29 @@ class StrataEngine:
         reaper = getattr(self, "nvme_reaper", None)
         self.nvme_cache_status()
 
-        # If session already has a warm VRAM slot prefix match, skip NVMe hydrate and just touch mtime.
+        # If THIS exact session_key already owns a live VRAM slot prefix match, skip NVMe I/O (< 0.1 ms).
+        # Never match or reuse another session's VRAM slot.
         leases = getattr(self, "session_leases", None)
         if session_id and leases is not None and getattr(self, "slot_held", None):
             leased_b = leases.get_slot(session_id)
-            if leased_b is not None and 0 <= leased_b < len(self.slot_held):
+            lease_info = leases.get_lease(session_id) if hasattr(leases, "get_lease") else None
+            lease_key_ok = bool(
+                lease_info
+                and (not lease_info.get("session_key") or lease_info.get("session_key") == session_key)
+            )
+            if leased_b is not None and lease_key_ok and 0 <= leased_b < len(self.slot_held):
                 held = self.slot_held[leased_b]
-                if held and len(held) < len(prompt) and prompt[:len(held)] == held:
+                vram_match = bool(held and len(held) <= len(prompt) and prompt[:len(held)] == held)
+                if not vram_match and held and self.TURN_ID in held:
+                    turn_k = len(held) - 1 - held[::-1].index(self.TURN_ID)
+                    if 0 < turn_k < len(prompt) and prompt[:turn_k] == held[:turn_k]:
+                        vram_match = True
+                if vram_match:
                     if reaper is not None and session_key:
                         reaper.touch_key(session_key, is_base=False)
                     return
 
+        is_turn1 = bool(getattr(cancel, "_strata_is_turn1", False))
         if leases is not None and hasattr(leases, "mark_hydrating") and session_key:
             leases.mark_hydrating(session_key, True)
         try:
@@ -3335,6 +3347,7 @@ class StrataEngine:
                 base_key=base_key,
                 base_len=base_len,
                 cancel=cancel,
+                is_base_clone=(is_turn1 and bool(base_key)),
             )
             if status in ("HIT_RAM", "READY") and toks > 0:
                 setattr(cancel, "_strata_nvme_hydrated_tokens", toks)
@@ -9739,6 +9752,7 @@ def make_handler(svc: Service):
                     svc, self.headers, req, "openai",
                     messages=messages, tools=eff_tools, kwargs=kw,
                     lineage_store=getattr(svc, "lineage_store", None),
+                    allow_hash_v2=False,
                 )
                 sid = sres.session_id
             else:
@@ -9753,6 +9767,7 @@ def make_handler(svc: Service):
                 setattr(cancel, "_strata_nvme_key", sres.session_key)
                 setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                 setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
             if self.headers.get("X-Session-Release") == "true" or req.get("session_action") == "release":
                 if hasattr(svc, "session_leases") and sid:
                     svc.session_leases.release(sid)
@@ -9760,6 +9775,20 @@ def make_handler(svc: Service):
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             with svc.admit_preparing():
                 ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
+            if use_router and sres is not None and not sres.session_id:
+                sres = _resolve_and_acquire_session(
+                    svc, self.headers, req, "openai",
+                    messages=messages, tools=eff_tools, kwargs=kw,
+                    lineage_store=getattr(svc, "lineage_store", None),
+                    allow_hash_v2=True,
+                )
+                sid = sres.session_id
+                req["_session_id"] = sid
+                setattr(cancel, "_strata_session_id", sid)
+                setattr(cancel, "_strata_nvme_key", sres.session_key)
+                setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
             if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
                 binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "openai")
                 if binfo is not None:
@@ -10089,6 +10118,7 @@ def make_handler(svc: Service):
                     svc, self.headers, req, "responses",
                     messages=messages, tools=tools, kwargs=None,
                     lineage_store=getattr(svc, "lineage_store", None),
+                    allow_hash_v2=False,
                 )
                 if sres.previous_messages:
                     prev_sys = [m for m in sres.previous_messages if m.get("role") == "system"]
@@ -10102,6 +10132,7 @@ def make_handler(svc: Service):
                     setattr(cancel, "_strata_nvme_key", sres.session_key)
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                    setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
             try:
@@ -10163,6 +10194,19 @@ def make_handler(svc: Service):
                 tools = tools + [t for t in found if t["name"] not in names]
                 names = {**found_names, **names}
             include = req.get("include") if isinstance(req.get("include"), list) else []
+            if use_router and sres is not None and not sres.session_id:
+                sres = _resolve_and_acquire_session(
+                    svc, self.headers, req, "responses",
+                    messages=messages, tools=shown, kwargs=kw,
+                    lineage_store=getattr(svc, "lineage_store", None),
+                    allow_hash_v2=True,
+                )
+                if cancel is not None and sres.session_id:
+                    setattr(cancel, "_strata_session_id", sres.session_id)
+                    setattr(cancel, "_strata_nvme_key", sres.session_key)
+                    setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                    setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                    setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
             if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") and cancel is not None:
                 binfo = _extract_base_prefix(svc, req, messages, shown, kw, ids, "responses")
                 if binfo is not None:
@@ -10206,6 +10250,7 @@ def make_handler(svc: Service):
                     svc, self.headers, req, "anthropic",
                     messages=messages, tools=eff_tools, kwargs=kw,
                     lineage_store=getattr(svc, "lineage_store", None),
+                    allow_hash_v2=False,
                 )
             cancel = threading.Event()
             if sres is not None and sres.session_id:
@@ -10213,12 +10258,26 @@ def make_handler(svc: Service):
                 setattr(cancel, "_strata_nvme_key", sres.session_key)
                 setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                 setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
                 with svc.admit_preparing():
                     ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
             except ContextOverflow as e:
                 raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, Strata's sentence after it
+            if use_router and sres is not None and not sres.session_id:
+                sres = _resolve_and_acquire_session(
+                    svc, self.headers, req, "anthropic",
+                    messages=messages, tools=eff_tools, kwargs=kw,
+                    lineage_store=getattr(svc, "lineage_store", None),
+                    allow_hash_v2=True,
+                )
+                if sres.session_id:
+                    setattr(cancel, "_strata_session_id", sres.session_id)
+                    setattr(cancel, "_strata_nvme_key", sres.session_key)
+                    setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                    setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                    setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
             if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
                 binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "anthropic")
                 if binfo is not None:
