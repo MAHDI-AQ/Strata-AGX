@@ -478,9 +478,26 @@ void install(int dev) {
 
 namespace nvme_sig_exit {
 inline std::atomic<bool> g_cancel_req{false};
+inline std::atomic<bool> g_main_done{false};
 inline int g_pipe[2] = {-1, -1};
 inline std::function<void()> g_on_sig;
+inline std::function<void()> g_on_fallback;
 inline std::mutex g_mu;
+inline std::condition_variable g_done_cv;
+
+inline void mark_main_done() {
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_main_done.store(true, std::memory_order_release);
+    }
+    g_done_cv.notify_all();
+}
+
+inline void uninstall() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_on_sig = nullptr;
+    g_on_fallback = nullptr;
+}
 
 inline void handler(int sig) {
     g_cancel_req.store(true, std::memory_order_relaxed);
@@ -491,10 +508,12 @@ inline void handler(int sig) {
     }
 }
 
-inline void install(std::function<void()> on_sig) {
+inline void install(std::function<void()> on_sig, std::function<void()> on_fallback = {}) {
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        g_main_done.store(false, std::memory_order_release);
         g_on_sig = std::move(on_sig);
+        g_on_fallback = std::move(on_fallback);
     }
 #ifndef _WIN32
     if (g_pipe[0] >= 0) return;
@@ -505,12 +524,21 @@ inline void install(std::function<void()> on_sig) {
         for (;;) {
             const ssize_t n = ::read(g_pipe[0], &b, 1);
             if (n == 1) {
-                std::function<void()> fn;
+                std::function<void()> fn, fb;
                 {
                     std::lock_guard<std::mutex> lk(g_mu);
                     fn = g_on_sig;
+                    fb = g_on_fallback;
                 }
                 if (fn) fn();
+                bool done = false;
+                {
+                    std::unique_lock<std::mutex> lk(g_mu);
+                    done = g_done_cv.wait_for(lk, std::chrono::milliseconds(6000), [] {
+                        return g_main_done.load(std::memory_order_acquire);
+                    });
+                }
+                if (!done && fb) fb();
                 std::fflush(stdout);
                 std::fflush(stderr);
                 const int sig = static_cast<int>(b);
@@ -13808,10 +13836,12 @@ int main(int argc, char** argv) {
                     const uint64_t floor_b = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
                     size_t tmp_cleaned = 0;
                     if (nvme_mgr.start(nvme_root, nid, ls, floor_b, nerr, &tmp_cleaned)) {
-                        nvme_sig_exit::install([&] {
-                            nvme_mgr.cancel_and_drain_writes();
-                            nvme_mgr.wait_writes_idle();
-                        });
+                        nvme_sig_exit::install(
+                            {},
+                            [&] {
+                                nvme_mgr.cancel_and_drain_writes();
+                                (void) nvme_mgr.wait_writes_idle_for(1000);
+                            });
                         std::fprintf(stderr, "strata serve: persistent NVMe v2 cache at %s (tmp swept=%zu, threads=%d)\n",
                                      nvme_root.string().c_str(), tmp_cleaned, strata::core::session_spill_io_threads());
                     } else {
@@ -14459,6 +14489,7 @@ int main(int argc, char** argv) {
             return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
         }();
         std::string live_nvme_key;
+        uint64_t live_nvme_committed = 0;
         auto park_current_body = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
             if (skip_short_park_max > 0 && (int64_t) live.size() <= skip_short_park_max) return true;
@@ -16023,6 +16054,21 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(&stop_req);   // EXIT (kfd_quiet.hpp): a signal ends the running request like STOP (nothing without the handler)
 #endif
+        if (nvme_persist_on && nvme_mgr.active()) {
+            nvme_sig_exit::install(
+                [in_shared] {
+                    in_shared->stop_req.store(true, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(in_shared->mu);
+                        in_shared->eof = true;
+                    }
+                    in_shared->cv.notify_all();
+                },
+                [&] {
+                    nvme_mgr.cancel_and_drain_writes();
+                    (void) nvme_mgr.wait_writes_idle_for(1000);
+                });
+        }
         // A layer split: the later stages look at STOP too.  They read each chunk the first stage hands on, so a cancelled prompt
         // waited for the last stage to finish its chunk (2x P100, 8192-token chunks: ~12 s of a 24 s stop).  The set of
         // checkpoint parts at a position is kept only when every stage made its part, so a stage that stops early leaves none.
@@ -16792,6 +16838,8 @@ int main(int argc, char** argv) {
             bool cvec = true;              ///< the control vector setting `ids` were read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             std::string nvme_key;          ///< persistent NVMe session key when STRATA_NVME_PERSIST=1
+            uint64_t nvme_committed_seq = 0; ///< token count last queued/committed to NVMe for this key
+            bool nvme_dirty = false;       ///< true after BDONE until persisted or overwritten
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
@@ -17288,6 +17336,138 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        auto persist_slot_nvme = [&](int b, bool force_small_delta) {
+            if (!nvme_persist_on || !nvme_mgr.active()) return;
+            if (b < 0 || b >= (int) bs.size()) return;
+            BSlot& sl = bs[(size_t) b];
+            if (sl.active || !sl.cached || sl.img || sl.tainted || sl.nvme_key.empty()) return;
+            if (sl.ids.size() < 512) return;
+#if defined(STRATA_GPU_METAL)
+            return;
+#endif
+            const uint64_t committed = std::max(sl.nvme_committed_seq, nvme_mgr.committed_seq(sl.nvme_key));
+            if (force_small_delta) {
+                if (sl.ids.size() <= committed) {
+                    sl.nvme_committed_seq = std::max(sl.nvme_committed_seq, committed);
+                    sl.nvme_dirty = false;
+                    return;
+                }
+            } else {
+                if (committed > 0 && sl.ids.size() < committed + 128) {
+                    sl.nvme_committed_seq = std::max(sl.nvme_committed_seq, committed);
+                    sl.nvme_dirty = false;
+                    return;
+                }
+            }
+            if (use_mtp && !batch_mtp) return;
+            if (batch_mtp && !batch_df2) {
+                std::string why;
+                if (!slot_mtp[(size_t) b]->idle(why)) return;
+            }
+            try {
+                auto snap = std::make_shared<strata::core::SavedConversation>();
+                const std::vector<ImgKey> no_imgs;
+                std::vector<ConvCheckpoint> no_cks;
+                const strata::core::ConversationView view{sl.ids, no_imgs, no_cks, sl.cvec};
+                const size_t n_st = stages.size();
+                const strata::core::QsaState* d0 = (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2
+                    ? nullptr : &slot_mtp[(size_t) b]->kv_state();
+                if (n_st > 0) {
+                    std::vector<strata::core::SavedConversation> parts(n_st);
+                    std::vector<std::string> stage_errs(n_st);
+                    std::vector<uint8_t> stage_ok(n_st, 0);
+                    std::string err0;
+                    bool ok0 = false;
+                    static StageThreads nvme_snap_threads;
+                    nvme_snap_threads.run(n_st + 1, [&](size_t idx) {
+                        if (idx == 0) {
+                            const strata::core::OnDevice on0(0);
+                            if (cudaDeviceSynchronize() != cudaSuccess) { err0 = "stage 0 sync failed"; return; }
+                            ok0 = strata::core::conversation_snapshot_save(
+                                *snap, view, *bslot_ss[0][(size_t) b], g, d0, err0);
+                        } else {
+                            const size_t k = idx - 1;
+                            const strata::core::OnDevice onk(stages[k]->dev);
+                            if (cudaDeviceSynchronize() != cudaSuccess) { stage_errs[k] = "stage sync failed"; return; }
+                            const strata::core::QsaState* dk =
+                                (!mtp_first && batch_mtp && !batch_df2 && k + 1 == n_st)
+                                ? &slot_mtp[(size_t) b]->kv_state() : nullptr;
+                            stage_ok[k] = strata::core::conversation_snapshot_save(
+                                parts[k], view, *bslot_ss[k + 1][(size_t) b], g, dk, stage_errs[k]) ? 1 : 0;
+                        }
+                    });
+                    if (!ok0) {
+                        std::fprintf(stderr, "strata serve: nvme slot %d snapshot failed (%s)\n", b, err0.c_str());
+                        return;
+                    }
+                    for (size_t k = 0; k < n_st; ++k) {
+                        if (!stage_ok[k]) {
+                            std::fprintf(stderr, "strata serve: nvme slot %d stage %zu snapshot failed (%s)\n",
+                                         b, k + 1, stage_errs[k].c_str());
+                            return;
+                        }
+                        snap->stage_images.push_back(std::move(parts[k]));
+                    }
+                } else {
+                    const strata::core::OnDevice on0(0);
+                    std::string err0;
+                    if (cudaDeviceSynchronize() != cudaSuccess ||
+                        !strata::core::conversation_snapshot_save(*snap, view, *bslot_ss[0][(size_t) b], g, d0, err0)) {
+                        std::fprintf(stderr, "strata serve: nvme slot %d snapshot failed (%s)\n", b, err0.c_str());
+                        return;
+                    }
+                }
+                snap->nvme_key = sl.nvme_key;
+                if (nvme_mgr.enqueue_write(snap, sl.nvme_key, false)) {
+                    sl.nvme_committed_seq = sl.ids.size();
+                    sl.nvme_dirty = false;
+                }
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "strata serve: nvme slot %d snapshot skipped (host allocation failed)\n", b);
+            }
+        };
+        auto persist_all_dirty_nvme = [&](bool force_small_delta) {
+            if (!nvme_persist_on || !nvme_mgr.active()) return;
+            for (size_t b = 0; b < bs.size(); ++b) {
+                if (force_small_delta || bs[b].nvme_dirty) {
+                    persist_slot_nvme((int) b, force_small_delta);
+                }
+            }
+            if (force_small_delta && live_handed_to_slot < 0 && live_ok && live_imgs.empty() && !live_nvme_key.empty() && live.size() >= 512) {
+                const uint64_t committed = nvme_mgr.committed_seq(live_nvme_key);
+                if (live.size() > committed) {
+                    try {
+                        auto snap = std::make_shared<strata::core::SavedConversation>();
+                        const std::vector<ImgKey> no_imgs;
+                        std::vector<ConvCheckpoint> no_cks;
+                        const strata::core::ConversationView view{live, no_imgs, no_cks, cvec_cached};
+                        const size_t n_st = stages.size();
+                        const strata::core::QsaState* d0 =
+                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state();
+                        bool ok = true;
+                        std::string err0;
+                        {
+                            const strata::core::OnDevice on0(0);
+                            ok = (cudaDeviceSynchronize() == cudaSuccess) &&
+                                 strata::core::conversation_snapshot_save(*snap, view, ss, g, d0, err0);
+                        }
+                        for (size_t k = 0; ok && k < n_st; ++k) {
+                            const strata::core::OnDevice onk(stages[k]->dev);
+                            strata::core::SavedConversation part;
+                            const strata::core::QsaState* dk =
+                                (use_mtp && !mtp_first && k + 1 == n_st) ? &mtp.kv_state() : nullptr;
+                            ok = (cudaDeviceSynchronize() == cudaSuccess) &&
+                                 strata::core::conversation_snapshot_save(part, view, stages[k]->ss, g, dk, err0);
+                            if (ok) snap->stage_images.push_back(std::move(part));
+                        }
+                        if (ok) {
+                            snap->nvme_key = live_nvme_key;
+                            (void) nvme_mgr.enqueue_write(snap, live_nvme_key, false);
+                        }
+                    } catch (const std::bad_alloc&) {}
+                }
+            }
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -17508,6 +17688,7 @@ int main(int argc, char** argv) {
                         std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        if (sl.cached && !sl.nvme_key.empty()) sl.nvme_dirty = true;
                         break;
                     }
                     sl.x = y;
@@ -18104,6 +18285,7 @@ int main(int argc, char** argv) {
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                     // (pmtp_settle, before anything reads the slot's sessions)
                     sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                    if (sl.cached && !sl.nvme_key.empty()) sl.nvme_dirty = true;
                     blk.ended = true;
                 };
                 if (blk.rd) {
@@ -18412,6 +18594,7 @@ int main(int argc, char** argv) {
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        if (sl.cached && !sl.nvme_key.empty()) sl.nvme_dirty = true;
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -18740,6 +18923,10 @@ int main(int argc, char** argv) {
             if (kv_idle_now) {
                 pool_topup();
                 segpool_kick();
+                if (nvme_persist_on && nvme_mgr.active()) {
+                    if (pmtp && !pmtp_settle()) return 1;
+                    persist_all_dirty_nvme(false);
+                }
                 // K21 4C-ii: once per idle period, after STRATA_KV_HOST_TRIM_IDLE_S without a request, give back the
                 // host K/V of dead slots (!active && !cached && !partial; when idle no request references a slot as a
                 // reuse source) and of the main session only when !live_ok.  Never mid-burst: this runs only with
@@ -18758,7 +18945,13 @@ int main(int argc, char** argv) {
             }
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
+                    if (nvme_sig_exit::g_cancel_req.load(std::memory_order_relaxed)) {
+                        for (BSlot& sl : bs) if (sl.active) sl.stop = true;
+                    }
                     if (!(piped ? pump(true) : batch_step())) return 1;
+                    if (!piped && nvme_persist_on && nvme_mgr.active()) persist_all_dirty_nvme(false);
+                    if (nvme_sig_exit::g_cancel_req.load(std::memory_order_relaxed) &&
+                        !batch_on() && !(piped && pipe_inflight())) break;
                     continue;
                 }
                 // a request reads its prompt through every stage: the groups in flight finish first
@@ -18769,6 +18962,7 @@ int main(int argc, char** argv) {
                                                       return G.inflight; }) : 0;
                     const auto td = Clock::now();
                     if (!pipe_drain()) return 1;
+                    if (nvme_persist_on && nvme_mgr.active()) persist_all_dirty_nvme(false);
                     // BADMIT's trace needs the drain cost even without STRATA_TRACE.  A new variable keeps the
                     // trace-only `line_drain_ms` (and the BGEN DONE line that reads it) byte-identical.
                     ba_drain_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
@@ -19260,6 +19454,9 @@ int main(int argc, char** argv) {
                         rsl.recompute_ids_hash64();
                         rsl.cvec = t.nvme_conv->cvec;
                         rsl.nvme_key = t.nvme_key;
+                        rsl.nvme_committed_seq = (!t.nvme_conv->is_immutable_base &&
+                            t.nvme_conv->parent_base_key.empty() && t.nvme_conv->nvme_key == t.nvme_key)
+                            ? (uint64_t) t.pfx : 0;
                         rsl.checks.clear();
                         if (stages.empty()) {
                             for (const auto& c : t.nvme_conv->checkpoints)
@@ -19538,6 +19735,8 @@ int main(int argc, char** argv) {
                     }
                     const bool was_cvec = sl.cvec;
                     const bool was_img = sl.img;
+                    const uint64_t was_nvme_committed =
+                        (!t.nvme_key.empty() && sl.nvme_key == t.nvme_key) ? sl.nvme_committed_seq : 0;
                     const int64_t n_i = (int64_t) t.all.size();
                     sl.reset_keep_cap();
                     // pump() evaluates sl.x in the slot's first window and pushes it onto sl.ids there, so the
@@ -19548,6 +19747,8 @@ int main(int argc, char** argv) {
                     sl.cvec = was_cvec;
                     sl.img = was_img;
                     sl.nvme_key = t.nvme_key;
+                    sl.nvme_committed_seq = was_nvme_committed;
+                    sl.nvme_dirty = false;
                     sl.active = true;
                     sl.x = (int32_t) t.all[(size_t) (n_i - 1)];
                     sl.p = n_i - 1;
@@ -21207,6 +21408,9 @@ int main(int argc, char** argv) {
                     live_nvme_key = incoming->nvme_key;
                     conversations.unpin_admission(incoming->nvme_key);
                 }
+                live_nvme_committed = (incoming->from_nvme && !incoming->is_immutable_base &&
+                    incoming->parent_base_key.empty() && !live_nvme_key.empty() &&
+                    incoming->nvme_key == live_nvme_key) ? (uint64_t) taken.tokens : 0;
                 cvec_cached = incoming->cvec;
                 resume = taken.tokens;   // (parked.tokens unless the image came from the SSD tier)
                 from_live = taken.live;
@@ -24892,6 +25096,10 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     BSlot& sl = bs[(size_t) admit_slot];
+                    const std::string next_nvme_key = !req_nvme_key.empty() ? req_nvme_key : (resume > 0 ? live_nvme_key : std::string());
+                    const uint64_t prev_nvme_committed =
+                        (continuing_own_slot && !next_nvme_key.empty() && sl.nvme_key == next_nvme_key) ? sl.nvme_committed_seq
+                        : (resume > 0 && !next_nvme_key.empty() && live_nvme_key == next_nvme_key) ? live_nvme_committed : 0;
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                     sl.reset_keep_cap();
@@ -24974,7 +25182,9 @@ int main(int argc, char** argv) {
                         sl.rounds = 0;
                     }
                     sl.cvec = cvec_cached;
-                    sl.nvme_key = !req_nvme_key.empty() ? req_nvme_key : (resume > 0 ? live_nvme_key : std::string());
+                    sl.nvme_key = next_nvme_key;
+                    sl.nvme_committed_seq = prev_nvme_committed;
+                    sl.nvme_dirty = false;
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
                     if (o.prompt_cache > 0 && !sl.img && !sl.tainted) live_handed_to_slot = admit_slot;
                     const ConvCheckpoint* best = nullptr;
@@ -25254,8 +25464,28 @@ int main(int argc, char** argv) {
                 helper_bytes_before = bytes;
             }
         }
-        if (nvme_persist_on) nvme_mgr.shutdown();
+        if (nvme_persist_on && nvme_mgr.active()) {
+            if (piped && pipe_inflight()) (void) pipe_drain();
+            else if (pmtp) (void) pmtp_settle();
+            persist_all_dirty_nvme(true);
+            if (!nvme_mgr.wait_writes_idle_for(5000)) {
+                nvme_mgr.cancel_and_drain_writes();
+                (void) nvme_mgr.wait_writes_idle_for(1000);
+            }
+            nvme_mgr.shutdown();
+        } else if (nvme_persist_on) {
+            nvme_mgr.shutdown();
+        }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
+        if (nvme_persist_on) {
+            nvme_sig_exit::uninstall();
+            nvme_sig_exit::mark_main_done();
+            if (nvme_sig_exit::g_cancel_req.load(std::memory_order_acquire)) {
+                std::fflush(stdout);
+                std::fflush(stderr);
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
         kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
 #endif
