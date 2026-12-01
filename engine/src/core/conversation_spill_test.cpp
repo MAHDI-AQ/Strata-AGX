@@ -307,7 +307,7 @@ int main() {
             auto base_img = make_img(500, 300);
             check(mgr.enqueue_write(sess_img, skey, false), "enqueue session write");
             check(mgr.enqueue_write(base_img, bkey, true), "enqueue base write");
-            mgr.wait_writes_idle();
+            check(mgr.wait_writes_idle_for(5000), "wait_writes_idle_for finishes within budget");
             check(fs::exists(mgr.store().session_path(skey)), "session file committed in v2/sessions/<2hex>/<64hex>.strsess");
             check(fs::exists(mgr.store().base_path(bkey)), "base file committed in v2/bases/b_<64hex>.strsess");
             mgr.shutdown();
