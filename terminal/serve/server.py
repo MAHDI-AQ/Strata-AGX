@@ -426,6 +426,21 @@ from serve.structured import StructuredOutputError, prepare_format, validated_js
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
+from serve.nvme_reaper import (  # noqa: E402
+    NvmeReaper,
+    env_flag as _nvme_env_flag,
+    normalize_nvme_key as _normalize_nvme_key,
+    session_path as _nvme_session_path,
+)
+from serve.session_router import (  # noqa: E402
+    BasePrefixSingleflight,
+    ResponseLineageStore,
+    SessionResolution,
+    canonicalize_tools as _canonicalize_tools,
+    extract_base_prefix as _extract_base_prefix,
+    record_turn_lineage as _record_turn_lineage,
+    resolve_and_acquire_session as _resolve_and_acquire_session,
+)
 
 
 def popen(what: str, args: list, role: str = "engine", **kw):
@@ -874,13 +889,59 @@ class SessionLeaseRegistry:
         self.ram_ttl = 1800.0      # 30 minutes in RAM before spilling to NVMe
         self.cache_dir = cache_dir
         self.leases: dict[str, dict] = {}
+        self._key_to_sid: dict[str, str] = {}
+        self._hydrating_keys: set[str] = set()
         try:
             os.makedirs(self.cache_dir, exist_ok=True)
         except Exception:
             pass
 
+    def mark_hydrating(self, session_key: str, active: bool) -> None:
+        k = _normalize_nvme_key(session_key)
+        if not k:
+            return
+        with self.lock:
+            if active:
+                self._hydrating_keys.add(k)
+            else:
+                self._hydrating_keys.discard(k)
+
+    def sync_cpp_evictions(self, evicted_keys: list[str] | tuple[str, ...]) -> int:
+        """Synchronize SessionLeaseRegistry with C++ ConversationCache RAM evictions."""
+        if not evicted_keys:
+            return 0
+        now = time.time()
+        updated = 0
+        with self.lock:
+            for raw_k in evicted_keys:
+                k = _normalize_nvme_key(raw_k)
+                if not k:
+                    continue
+                sid = self._key_to_sid.get(k)
+                lease = self.leases.get(sid) if sid else self.leases.get(k)
+                if lease is not None and lease.get("tier") == "ram":
+                    lease["tier"] = "nvme"
+                    lease["slot"] = None
+                    lease["expires_at"] = now + 86400.0 * 7
+                    lease["last_accessed"] = now
+                    updated += 1
+        return updated
+
+    def active_nvme_keys(self) -> set[str]:
+        """Return normalized 64-hex keys currently active in VRAM/RAM/hydration (protected from reaper)."""
+        now = time.time()
+        with self.lock:
+            keys = set(self._hydrating_keys)
+            for sid, info in self.leases.items():
+                tier = info.get("tier", "vram")
+                if tier == "vram" or (tier == "ram" and info.get("expires_at", 0) > now):
+                    sk = info.get("session_key") or _normalize_nvme_key(sid)
+                    if sk:
+                        keys.add(sk)
+            return keys
+
     def acquire(self, session_id: str, slot: int, ttl: float | None = None, held_count: int = 0,
-                prompt_hash: str = "", token_ids: list | None = None) -> dict:
+                prompt_hash: str = "", token_ids: list | None = None, session_key: str = "") -> dict:
         if not session_id or slot is None:
             return {}
         ttl = ttl if ttl is not None else self.default_ttl
@@ -899,8 +960,10 @@ class SessionLeaseRegistry:
                     info["slot"] = None
                     info["expires_at"] = now + self.ram_ttl
 
+            norm_key = _normalize_nvme_key(session_key) if session_key else (old.get("session_key") if old else "") or _normalize_nvme_key(session_id)
             lease = {
                 "session_id": session_id,
+                "session_key": norm_key,
                 "tier": "vram",
                 "slot": slot,
                 "expires_at": expires_at,
@@ -910,6 +973,8 @@ class SessionLeaseRegistry:
                 "last_accessed": now
             }
             self.leases[session_id] = lease
+            if norm_key:
+                self._key_to_sid[norm_key] = session_id
             logger.info(f"[strata 3-tier] Tier 1 (VRAM) lease acquired: session={session_id} slot={slot} ttl={ttl:.1f}s tokens={held_count}")
             return lease
 
@@ -939,16 +1004,17 @@ class SessionLeaseRegistry:
             token_ids = lease.get("token_ids", [])
             tokens = lease.get("held_count", len(token_ids))
             try:
-                from serve import nvme_session_streamer
-                nvme_session_streamer.write_session_checkpoint(
-                    session_id=session_id,
-                    num_tokens=tokens,
-                    token_ids=token_ids,
-                    payload_size=2 * 1024 * 1024
-                )
+                if not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+                    from serve import nvme_session_streamer
+                    nvme_session_streamer.write_session_checkpoint(
+                        session_id=session_id,
+                        num_tokens=tokens,
+                        token_ids=token_ids,
+                        payload_size=2 * 1024 * 1024
+                    )
                 lease["tier"] = "nvme"
                 lease["slot"] = None
-                lease["expires_at"] = now + 86400.0 * 30  # Persistent on NVMe for 30 days
+                lease["expires_at"] = now + 86400.0 * (7 if _nvme_env_flag("STRATA_NVME_PERSIST", "0") else 30)
                 lease["last_accessed"] = now
                 logger.info(f"[strata 3-tier] Spilled session {session_id} to Tier 3 (NVMe Overflow): tokens={tokens}")
                 print(f"[strata 3-tier] Spilled session {session_id} from RAM to Tier 3 (NVMe Overflow): tokens={tokens}", flush=True)
@@ -1001,25 +1067,26 @@ class SessionLeaseRegistry:
                         cleaned += 1
                         print(f"[strata 3-tier] VRAM lease expired for {sid} -> demoted to Tier 2 (RAM).", flush=True)
                     elif tier == "ram":
-                        # RAM expired -> mark nvme and spill asynchronously outside locks
+                        # RAM expired -> mark nvme; when STRATA_NVME_PERSIST=1 C++ owns O_DIRECT spill (no 0x5A stub write)
                         token_ids = list(info.get("token_ids", []))
                         tokens = info.get("held_count", len(token_ids))
                         info["tier"] = "nvme"
-                        info["expires_at"] = now + 86400.0 * 30
+                        info["expires_at"] = now + 86400.0 * (7 if _nvme_env_flag("STRATA_NVME_PERSIST", "0") else 30)
                         cleaned += 1
-                        def _spill_nvme(_sid=sid, _tokens=tokens, _tids=token_ids):
-                            try:
-                                from serve import nvme_session_streamer
-                                nvme_session_streamer.write_session_checkpoint(
-                                    session_id=_sid,
-                                    num_tokens=_tokens,
-                                    token_ids=_tids,
-                                    payload_size=2 * 1024 * 1024,
-                                )
-                                print(f"[strata 3-tier] RAM lease expired for {_sid} -> spilled to Tier 3 (NVMe Overflow).", flush=True)
-                            except Exception as e:
-                                logger.error(f"[strata 3-tier] Background spill to NVMe failed for {_sid}: {e}")
-                        threading.Thread(target=_spill_nvme, daemon=True).start()
+                        if not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+                            def _spill_nvme(_sid=sid, _tokens=tokens, _tids=token_ids):
+                                try:
+                                    from serve import nvme_session_streamer
+                                    nvme_session_streamer.write_session_checkpoint(
+                                        session_id=_sid,
+                                        num_tokens=_tokens,
+                                        token_ids=_tids,
+                                        payload_size=2 * 1024 * 1024,
+                                    )
+                                    print(f"[strata 3-tier] RAM lease expired for {_sid} -> spilled to Tier 3 (NVMe Overflow).", flush=True)
+                                except Exception as e:
+                                    logger.error(f"[strata 3-tier] Background spill to NVMe failed for {_sid}: {e}")
+                            threading.Thread(target=_spill_nvme, daemon=True).start()
         return cleaned
 
     def get_leased_slots(self) -> dict[int, str]:
@@ -1052,13 +1119,19 @@ class SessionLeaseRegistry:
                 elif tier == "nvme":
                     return "nvme", lease
 
-        # Check direct NVMe disk storage only when in-memory index knows session_id
+        # Check direct NVMe disk storage
         try:
-            from serve import nvme_session_streamer
-            if nvme_session_streamer.has_session(session_id):
-                meta = nvme_session_streamer.get_session_metadata(session_id)
-                if meta is not None:
-                    return "nvme", meta
+            if _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+                from serve.nvme_reaper import resolve_nvme_v2_dir
+                v2_path = _nvme_session_path(resolve_nvme_v2_dir(), session_id)
+                if v2_path and os.path.isfile(v2_path):
+                    return "nvme", {"file_path": v2_path}
+            else:
+                from serve import nvme_session_streamer
+                if nvme_session_streamer.has_session(session_id):
+                    meta = nvme_session_streamer.get_session_metadata(session_id)
+                    if meta is not None:
+                        return "nvme", meta
         except Exception:
             pass
 
@@ -1066,6 +1139,9 @@ class SessionLeaseRegistry:
 
     def promote_from_nvme(self, session_id: str, slot: int, engine) -> bool:
         """Hydrates session state from Tier 3 (NVMe) directly into an engine VRAM slot in <40ms."""
+        if _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+            self.acquire(session_id=session_id, slot=slot, ttl=self.default_ttl)
+            return True
         try:
             from serve import nvme_session_streamer
             res = nvme_session_streamer.read_session_checkpoint(session_id)
@@ -1185,7 +1261,7 @@ def maybe_acquire_session_lease(svc, session_id: str, cancel: threading.Event, f
 
     # Standardize VRAM lease TTL to 10 minutes (600s) across all sessions (Owner mandate 2026-11-12)
     ttl = 600.0
-    lease = svc.session_leases.acquire(session_id=session_id, slot=slot, ttl=ttl, held_count=held_tokens, token_ids=token_ids)
+    lease = svc.session_leases.acquire(session_id=session_id, slot=slot, ttl=ttl, held_count=held_tokens, token_ids=token_ids, session_key=getattr(cancel, "_strata_nvme_key", ""))
     return lease
 
 
@@ -1484,6 +1560,9 @@ class StrataEngine:
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so
         #                                                 a request that sees the new number sees the new queues (#4451)
         self.lines: queue.Queue = queue.Queue()
+        self.nvme_lines: queue.Queue = queue.Queue()
+        self._nvme_cmd_lock = threading.Lock()
+        self._nvme_status_last = 0.0
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
@@ -1554,6 +1633,7 @@ class StrataEngine:
 
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
+        nvme_lines = getattr(self, "nvme_lines", None)
         slot_q = self.slot_q
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
         line = None
@@ -1593,12 +1673,21 @@ class StrataEngine:
                     continue
                 except (IndexError, ValueError):
                     pass
+            sline = line.rstrip("\r\n")
+            if nvme_lines is not None and (
+                sline.startswith(("NVME_CACHE_STATUS ", "HIT_RAM ", "QUEUED ", "READY ", "FAILED "))
+                or sline in ("MISS", "PENDING")
+            ):
+                nvme_lines.put(line)
+                continue
             lines.put(line)
         if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
             self.ended = True                           # its output closed: it is gone, even before the OS says so
             if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
         lines.put(None)
+        if nvme_lines is not None:
+            nvme_lines.put(None)
         for q in slot_q:
             q.put(None)
 
@@ -2631,6 +2720,17 @@ class StrataEngine:
                     continue
                 held = list(self.slot_held[slot]) if self.slot_held[slot] else []
                 pfx = len(held) if held and t.prompt[:len(held)] == held else 0
+                if pfx == 0 and _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+                    hyd = int(getattr(t.cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
+                    if 0 < hyd < len(t.prompt):
+                        exp_seq = int(getattr(t.cancel, "_strata_expected_seq", 0) or 0)
+                        exp_crc = int(getattr(t.cancel, "_strata_expected_crc32", 0) or 0)
+                        if exp_seq > 0 and hyd == exp_seq and exp_crc:
+                            actual_crc = zlib.crc32(array.array("i", t.prompt[:hyd]).tobytes()) & 0xFFFFFFFF
+                            if actual_crc == exp_crc:
+                                pfx = hyd
+                        else:
+                            pfx = hyd
                 if len(t.prompt) - pfx > BATCH_ADMIT_MAX_DELTA:
                     continue                            # no claim: leave t for the serial BGENB fallback
                 chosen_slots.add(slot)
@@ -2663,7 +2763,8 @@ class StrataEngine:
                 return False
             records = []
             for t in chosen:
-                head = f"BGBD {t.slot} {t.max_new}{t.opts}"
+                nvme_opts = self._nvme_ipc_opts(t.cancel, is_badmit=True, include_base_save=(t.pfx == 0))
+                head = f"BGBD {t.slot} {t.max_new}{t.opts}{nvme_opts}"
                 head += f" pfx={t.pfx} pfx_hash={t.held_crc:08x}"
                 ids = t.prompt[t.pfx:] if t.pfx else t.prompt
                 records.append((t.slot, head, ids))
@@ -3086,6 +3187,204 @@ class StrataEngine:
                     best_k = k
         return max(1, plen - best_k)
 
+    def _nvme_ipc(self, cmd: str, timeout: float = 30.0) -> str:
+        """Send one NVME_* command outside ctl and read its dedicated reply line."""
+        nvme_q = getattr(self, "nvme_lines", None)
+        if nvme_q is None or not self.alive():
+            return "MISS"
+        lock = self.__dict__.setdefault("_nvme_cmd_lock", threading.Lock())
+        with lock:
+            while not nvme_q.empty():
+                try:
+                    nvme_q.get_nowait()
+                except queue.Empty:
+                    break
+            self._send(cmd)
+            try:
+                line = nvme_q.get(timeout=timeout)
+            except queue.Empty:
+                return "FAILED timeout"
+            if line is None:
+                return "FAILED engine_died"
+            return line.strip()
+
+    def nvme_cache_status(self, force: bool = False, min_interval: float = 2.0) -> dict | None:
+        """Query C++ NVME_CACHE_STATUS and sync RAM evictions into SessionLeaseRegistry."""
+        if not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+            return None
+        if getattr(self, "nvme_lines", None) is None or not self.alive():
+            return None
+        now = time.monotonic()
+        last = float(self.__dict__.get("_nvme_status_last", 0.0) or 0.0)
+        if not force and (now - last) < min_interval:
+            return None
+        self._nvme_status_last = now
+        reply = self._nvme_ipc("NVME_CACHE_STATUS", timeout=5.0)
+        if not reply.startswith("NVME_CACHE_STATUS "):
+            return None
+        out: dict[str, object] = {}
+        evicted: list[str] = []
+        for kv in reply.split()[1:]:
+            k, eq, v = kv.partition("=")
+            if not eq:
+                continue
+            if k == "evicted_keys":
+                if v and v != "none":
+                    evicted = [x.strip() for x in v.split(",") if x.strip()]
+                out[k] = evicted
+            elif v.isdigit():
+                out[k] = int(v)
+            else:
+                out[k] = v
+        leases = getattr(self, "session_leases", None)
+        if leases is not None and evicted and hasattr(leases, "sync_cpp_evictions"):
+            leases.sync_cpp_evictions(evicted)
+        return out
+
+    def nvme_pre_admit_hydrate(
+        self,
+        session_key: str,
+        *,
+        base_key: str = "",
+        base_len: int = 0,
+        expect_seq: int = -1,
+        expect_sha: str = "",
+        cancel: threading.Event | None = None,
+        is_base_clone: bool = False,
+        timeout_s: float = 30.0,
+    ) -> tuple[str, int]:
+        """2-phase non-blocking NVME_HYDRATE_START/NVME_CLONE_BASE + NVME_HYDRATE_POLL."""
+        req_id = uuid.uuid4().hex[:12]
+        if is_base_clone and base_key:
+            cmd = f"NVME_CLONE_BASE {req_id} {session_key} {base_key}"
+            if base_len > 0:
+                cmd += f" expect_len={int(base_len)}"
+        else:
+            cmd = f"NVME_HYDRATE_START {req_id} {session_key}"
+            if base_key:
+                cmd += f" base={base_key}"
+            if expect_seq >= 0:
+                cmd += f" expect_seq={int(expect_seq)}"
+            if expect_sha:
+                cmd += f" expect_sha={expect_sha}"
+
+        resp = self._nvme_ipc(cmd, timeout=min(10.0, timeout_s))
+        if resp.startswith("HIT_RAM "):
+            try:
+                toks = int(resp.split()[1])
+            except (IndexError, ValueError):
+                toks = 0
+            return "HIT_RAM", toks
+        if resp == "MISS" or not resp.startswith("QUEUED "):
+            return ("MISS", 0) if resp == "MISS" else ("FAILED", 0)
+
+        deadline = time.monotonic() + max(0.5, timeout_s)
+        while time.monotonic() < deadline:
+            if cancel is not None and cancel.is_set():
+                return "FAILED", 0
+            if not self.alive():
+                return "FAILED", 0
+            poll = self._nvme_ipc(f"NVME_HYDRATE_POLL {req_id}", timeout=5.0)
+            if poll.startswith("READY "):
+                try:
+                    toks = int(poll.split()[1])
+                except (IndexError, ValueError):
+                    toks = 0
+                return "READY", toks
+            if poll == "PENDING":
+                time.sleep(0.005)
+                continue
+            return "FAILED", 0
+        return "FAILED", 0
+
+    def _pre_admit_nvme(self, prompt: list[int], cancel: threading.Event | None) -> None:
+        """Pre-hydrate session/base from NVMe into C++ RAM outside ctl/BADMIT lock."""
+        if cancel is None or not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+            return
+        if getattr(self, "nvme_lines", None) is None:
+            return
+        session_id = getattr(cancel, "_strata_session_id", "") or ""
+        session_key = getattr(cancel, "_strata_nvme_key", "") or (_normalize_nvme_key(session_id) if session_id else "")
+        base_key = getattr(cancel, "_strata_base_key", "") or ""
+        base_len = int(getattr(cancel, "_strata_base_len", 0) or 0)
+        if not session_key and not base_key:
+            return
+        if not session_key and base_key:
+            session_key = _normalize_nvme_key(f"anon-{uuid.uuid4().hex}")
+            setattr(cancel, "_strata_nvme_key", session_key)
+
+        reaper = getattr(self, "nvme_reaper", None)
+        self.nvme_cache_status()
+
+        # If session already has a warm VRAM slot prefix match, skip NVMe hydrate and just touch mtime.
+        leases = getattr(self, "session_leases", None)
+        if session_id and leases is not None and getattr(self, "slot_held", None):
+            leased_b = leases.get_slot(session_id)
+            if leased_b is not None and 0 <= leased_b < len(self.slot_held):
+                held = self.slot_held[leased_b]
+                if held and len(held) < len(prompt) and prompt[:len(held)] == held:
+                    if reaper is not None and session_key:
+                        reaper.touch_key(session_key, is_base=False)
+                    return
+
+        if leases is not None and hasattr(leases, "mark_hydrating") and session_key:
+            leases.mark_hydrating(session_key, True)
+        try:
+            status, toks = self.nvme_pre_admit_hydrate(
+                session_key,
+                base_key=base_key,
+                base_len=base_len,
+                cancel=cancel,
+            )
+            if status in ("HIT_RAM", "READY") and toks > 0:
+                setattr(cancel, "_strata_nvme_hydrated_tokens", toks)
+                if reaper is not None:
+                    if base_key and toks == base_len:
+                        reaper.touch_key(base_key, is_base=True)
+                    else:
+                        reaper.touch_key(session_key, is_base=False)
+                return
+
+            setattr(cancel, "_strata_nvme_hydrated_tokens", 0)
+            if base_key and base_len > 0 and len(prompt) > base_len and _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
+                sf = getattr(self, "base_singleflight", None)
+                if sf is None:
+                    sf = self.__dict__.setdefault("_base_singleflight", BasePrefixSingleflight())
+                if sf.try_acquire(base_key):
+                    setattr(cancel, "_strata_base_save_key", base_key)
+                    setattr(cancel, "_strata_base_save_len", base_len)
+                    setattr(cancel, "_strata_base_singleflight_owned", True)
+        finally:
+            if leases is not None and hasattr(leases, "mark_hydrating") and session_key:
+                leases.mark_hydrating(session_key, False)
+
+    @staticmethod
+    def _nvme_ipc_opts(cancel: threading.Event | None, *, is_badmit: bool = False, include_base_save: bool = True) -> str:
+        if cancel is None or not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+            return ""
+        parts = []
+        nkey = getattr(cancel, "_strata_nvme_key", "") or ""
+        if nkey:
+            parts.append(f"nvme_key={nkey}")
+        if is_badmit:
+            parts.append("allow_nvme=0")
+        if include_base_save:
+            bkey = getattr(cancel, "_strata_base_save_key", "") or ""
+            blen = int(getattr(cancel, "_strata_base_save_len", 0) or 0)
+            if bkey and blen > 0:
+                parts.append(f"base_save_key={bkey} base_save_len={blen}")
+        return (" " + " ".join(parts)) if parts else ""
+
+    @staticmethod
+    def _release_base_singleflight(eng_or_self, cancel: threading.Event | None) -> None:
+        if cancel is None or not getattr(cancel, "_strata_base_singleflight_owned", False):
+            return
+        bkey = getattr(cancel, "_strata_base_save_key", "") or ""
+        sf = getattr(eng_or_self, "base_singleflight", None) or eng_or_self.__dict__.get("_base_singleflight")
+        if sf is not None and bkey:
+            sf.release(bkey)
+        setattr(cancel, "_strata_base_singleflight_owned", False)
+
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
@@ -3097,6 +3396,7 @@ class StrataEngine:
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        self._pre_admit_nvme(list(ids), cancel)
         session_id = getattr(cancel, "_strata_session_id", None)
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
@@ -3179,10 +3479,11 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
                     if not embeddings and os.environ.get("STRATA_BINARY_IPC", "0") == "1" and array.array("i").itemsize == 4:
-                        self._send_bin(head.replace("GEN ", "GENB ", 1), prompt)
+                        self._send_bin(head.replace("GEN ", "GENB ", 1) + nvme_opts, prompt)
                     else:
-                        self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                        self._send(f"{head}{nvme_opts} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -3351,12 +3652,15 @@ class StrataEngine:
                             h = self._get_slot_held_crc(slot, held_snap)
                             delta_prev_len = len(held_snap)
                             delta_prev_crc = h
-                            dhead = head.replace("BGEN ", "BGEND ", 1) + f" pfx={len(held_snap)} pfx_hash={h:08x}"
+                            nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=False)
+                            dhead = head.replace("BGEN ", "BGEND ", 1) + nvme_opts + f" pfx={len(held_snap)} pfx_hash={h:08x}"
                             self._send_bin(dhead, prompt[len(held_snap):])
                         elif not embeddings and os.environ.get("STRATA_BINARY_IPC", "0") == "1" and array.array("i").itemsize == 4:
-                            self._send_bin(head.replace("BGEN ", "BGENB ", 1), prompt)
+                            nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
+                            self._send_bin(head.replace("BGEN ", "BGENB ", 1) + nvme_opts, prompt)
                         else:
-                            self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                            nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
+                            self._send(f"{head}{nvme_opts} {','.join(str(int(t)) for t in prompt)}")
                         if deadline is not None:
                             cancel._strata_queue_deadline = None
                         started = getattr(cancel, "_strata_queue_started", None)
@@ -3569,6 +3873,7 @@ class StrataEngine:
                             break
                         return
         finally:
+            self._release_base_singleflight(self, cancel)
             cancel._strata_admit_ticket = None      # no cohort ticket may outlive its leg
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
@@ -3891,8 +4196,10 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        self._pre_admit_nvme(list(ids), cancel)
+        nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})}{nvme_opts} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}{nvme_opts}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -3997,6 +4304,7 @@ class StrataEngine:
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
         finally:
+            self._release_base_singleflight(self, cancel)
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a
                 # write then raises ValueError) before it clears `proc` (None then) - the STOP has nobody to reach, and
@@ -5337,6 +5645,17 @@ class Service:
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
         self.session_leases = getattr(self.engine, "session_leases", None) or SessionLeaseRegistry(default_ttl=180.0)
+        self.nvme_reaper = NvmeReaper(active_keys_fn=self.session_leases.active_nvme_keys)
+        self.lineage_store = ResponseLineageStore(root_dir=self.nvme_reaper.root_dir)
+        self.base_singleflight = BasePrefixSingleflight()
+        if self.engine is not None:
+            try:
+                self.engine.nvme_reaper = self.nvme_reaper
+                self.engine.base_singleflight = self.base_singleflight
+            except Exception:
+                pass
+        if _nvme_env_flag("STRATA_NVME_REAPER", "0"):
+            self.nvme_reaper.start()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -6688,6 +7007,8 @@ class Service:
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
+        if tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0"):
+            tools = _canonicalize_tools(tools)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and kwargs.get("enable_thinking", True) is False:
@@ -7661,6 +7982,8 @@ class Service:
                 # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
                 # never ran for it, and a cut by max tokens would only meet the same cap again.
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
+        if cancel is not None:
+            setattr(cancel, "_strata_generated_ids", list(raw_ids))
         yield "done", done
 
 
@@ -9408,19 +9731,40 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
-            sid = extract_session_id(self.headers, req, messages)
+            use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
+                          or _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"))
+            eff_tools = _canonicalize_tools(tools) if (tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0")) else tools
+            if use_router:
+                sres = _resolve_and_acquire_session(
+                    svc, self.headers, req, "openai",
+                    messages=messages, tools=eff_tools, kwargs=kw,
+                    lineage_store=getattr(svc, "lineage_store", None),
+                )
+                sid = sres.session_id
+            else:
+                sres = None
+                sid = extract_session_id(self.headers, req, messages)
             prio = self.headers.get("X-Priority", "interactive").lower()
             req["_prio"] = prio
             req["_session_id"] = sid
             cancel = threading.Event()
             setattr(cancel, "_strata_session_id", sid)
+            if sres is not None:
+                setattr(cancel, "_strata_nvme_key", sres.session_key)
+                setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
             if self.headers.get("X-Session-Release") == "true" or req.get("session_action") == "release":
                 if hasattr(svc, "session_leases") and sid:
                     svc.session_leases.release(sid)
                 setattr(cancel, "_strata_session_release", True)
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             with svc.admit_preparing():
-                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+                ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
+            if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
+                binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "openai")
+                if binfo is not None:
+                    setattr(cancel, "_strata_base_key", binfo.base_key)
+                    setattr(cancel, "_strata_base_len", binfo.root_len)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
@@ -9433,9 +9777,22 @@ def make_handler(svc: Service):
                 fr = res["choices"][0].get("finish_reason")
                 has_tools = bool(res["choices"][0]["message"].get("tool_calls"))
                 maybe_acquire_session_lease(svc, sid, cancel, fr, has_tools)
+                if sres is not None and sres.session_key:
+                    _record_turn_lineage(
+                        svc, self.headers, sres,
+                        messages=messages, tools=eff_tools, kwargs=kw,
+                        prompt_tokens=ids,
+                        generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                        assistant_message=res["choices"][0]["message"],
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        reaper=getattr(svc, "nvme_reaper", None),
+                    )
                 return self._json(200, res)
             last_fr = None
             has_tools = False
+            stream_content: list[str] = []
+            stream_reasoning: list[str] = []
+            stream_calls: dict[int, dict] = {}
             self._sse()
             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
@@ -9461,8 +9818,22 @@ def make_handler(svc: Service):
                             if fr:
                                 last_fr = fr
                             delta = choices[0].get("delta") or {}
+                            if delta.get("content"):
+                                stream_content.append(delta["content"])
+                            if delta.get("reasoning_content"):
+                                stream_reasoning.append(delta["reasoning_content"])
                             if delta.get("tool_calls"):
                                 has_tools = True
+                                for tc in delta["tool_calls"]:
+                                    idx = tc.get("index", 0)
+                                    slot_tc = stream_calls.setdefault(idx, {"id": tc.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}})
+                                    if tc.get("id"):
+                                        slot_tc["id"] = tc["id"]
+                                    fn = tc.get("function") or {}
+                                    if fn.get("name"):
+                                        slot_tc["function"]["name"] += fn["name"]
+                                    if fn.get("arguments"):
+                                        slot_tc["function"]["arguments"] += fn["arguments"]
                         self.wfile.write(b"data: " + _json_dumps_bytes(c) + b"\n\n")
                     if c is None or not getattr(cancel, "_strata_burst_pending", False):
                         self.wfile.flush()
@@ -9487,6 +9858,21 @@ def make_handler(svc: Service):
                 self._chat_failed(self._stream_crashed())
             finally:
                 maybe_acquire_session_lease(svc, sid, cancel, last_fr, has_tools)
+                if sres is not None and sres.session_key and last_fr is not None:
+                    asst_msg = {"role": "assistant", "content": "".join(stream_content)}
+                    if stream_reasoning:
+                        asst_msg["reasoning_content"] = "".join(stream_reasoning)
+                    if stream_calls:
+                        asst_msg["tool_calls"] = [stream_calls[k] for k in sorted(stream_calls)]
+                    _record_turn_lineage(
+                        svc, self.headers, sres,
+                        messages=messages, tools=eff_tools, kwargs=kw,
+                        prompt_tokens=ids,
+                        generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                        assistant_message=asst_msg,
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        reaper=getattr(svc, "nvme_reaper", None),
+                    )
 
         def _stream_crashed(self):
             """An unexpected error in a started stream: the traceback for the log, a plain sentence for the client."""
@@ -9567,6 +9953,50 @@ def make_handler(svc: Service):
                         raise ServerStopping("this instance is draining; retry against the next instance")
                     raise ClientGone()
             items = self._capture(events(), "responses")
+            def _finish_resp_lease(resp_obj: dict | None):
+                rctx = getattr(cancel, "_strata_resp_ctx", None)
+                if rctx is None:
+                    return
+                r_sres, r_msgs, r_tools, r_kw = rctx
+                has_t = bool(asm.called)
+                fr = "tool_calls" if has_t else "stop"
+                if r_sres.session_id:
+                    maybe_acquire_session_lease(svc, r_sres.session_id, cancel, fr, has_t)
+                if r_sres.session_key and isinstance(resp_obj, dict) and resp_obj.get("status") in ("completed", "incomplete"):
+                    asst_txt = []
+                    asst_rsn = []
+                    asst_calls = []
+                    for item in resp_obj.get("output") or []:
+                        if item.get("type") == "message":
+                            for part in item.get("content") or []:
+                                if part.get("type") == "output_text" and part.get("text"):
+                                    asst_txt.append(part["text"])
+                        elif item.get("type") == "reasoning":
+                            for part in item.get("content") or []:
+                                if part.get("text"):
+                                    asst_rsn.append(part["text"])
+                        elif item.get("type") == "function_call":
+                            try:
+                                args_obj = json.loads(item.get("arguments") or "{}")
+                            except Exception:
+                                args_obj = {}
+                            asst_calls.append({"function": {"name": item.get("name"), "arguments": args_obj}})
+                    asst_msg = {"role": "assistant", "content": "".join(asst_txt)}
+                    if asst_rsn:
+                        asst_msg["reasoning_content"] = "".join(asst_rsn)
+                    if asst_calls:
+                        asst_msg["tool_calls"] = asst_calls
+                    _record_turn_lineage(
+                        svc, self.headers, r_sres,
+                        messages=r_msgs, tools=r_tools, kwargs=r_kw,
+                        prompt_tokens=ids,
+                        generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                        assistant_message=asst_msg,
+                        response_id=str(resp_obj.get("id") or ""),
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        reaper=getattr(svc, "nvme_reaper", None),
+                    )
+
             if not req.get("stream"):
                 try:
                     result = responses_api.collect(items)
@@ -9586,6 +10016,7 @@ def make_handler(svc: Service):
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
                 except ValueError as e:                      # the engine's ERR line
                     return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
+                _finish_resp_lease(result)
                 return self._json(200, result)
             self._sse()
             last = time.monotonic()
@@ -9594,6 +10025,7 @@ def make_handler(svc: Service):
                 self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
                                  json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
 
+            final_resp_obj = None
             try:
                 for e in items:
                     if e is None:
@@ -9605,6 +10037,8 @@ def make_handler(svc: Service):
                         else:
                             self.wfile.write(b": keep-alive\n\n")
                     else:
+                        if e.get("type") in ("response.completed", "response.incomplete"):
+                            final_resp_obj = e.get("response")
                         send(e)
                         last = time.monotonic()
                     self.wfile.flush()
@@ -9628,6 +10062,9 @@ def make_handler(svc: Service):
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._responses_failed(asm, self._stream_crashed(), "server_error", send)
+            finally:
+                if final_resp_obj is not None:
+                    _finish_resp_lease(final_resp_obj)
 
         def _responses_failed(self, asm, message, code, send):
             e = asm.failed(message, code)
@@ -9642,6 +10079,29 @@ def make_handler(svc: Service):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
+            use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
+                          or _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"))
+            if tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0"):
+                tools = _canonicalize_tools(tools)
+            sres = None
+            if use_router:
+                sres = _resolve_and_acquire_session(
+                    svc, self.headers, req, "responses",
+                    messages=messages, tools=tools, kwargs=None,
+                    lineage_store=getattr(svc, "lineage_store", None),
+                )
+                if sres.previous_messages:
+                    prev_sys = [m for m in sres.previous_messages if m.get("role") == "system"]
+                    prev_tail = [m for m in sres.previous_messages if m.get("role") != "system"]
+                    cur_sys = [m for m in messages if m.get("role") == "system"]
+                    cur_tail = [m for m in messages if m.get("role") != "system"]
+                    if not (len(cur_tail) > len(prev_tail) and cur_tail[:len(prev_tail)] == prev_tail):
+                        messages = (cur_sys or prev_sys) + prev_tail + cur_tail
+                if cancel is not None and sres.session_id:
+                    setattr(cancel, "_strata_session_id", sres.session_id)
+                    setattr(cancel, "_strata_nvme_key", sres.session_key)
+                    setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                    setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
             try:
@@ -9703,8 +10163,15 @@ def make_handler(svc: Service):
                 tools = tools + [t for t in found if t["name"] not in names]
                 names = {**found_names, **names}
             include = req.get("include") if isinstance(req.get("include"), list) else []
+            if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") and cancel is not None:
+                binfo = _extract_base_prefix(svc, req, messages, shown, kw, ids, "responses")
+                if binfo is not None:
+                    setattr(cancel, "_strata_base_key", binfo.base_key)
+                    setattr(cancel, "_strata_base_len", binfo.root_len)
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                           "reasoning.encrypted_content" in include, validator is not None)
+            if cancel is not None and sres is not None:
+                setattr(cancel, "_strata_resp_ctx", (sres, messages, shown, kw))
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
 
@@ -9730,26 +10197,95 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
+                          or _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"))
+            eff_tools = _canonicalize_tools(tools) if (tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0")) else tools
+            sres = None
+            if use_router:
+                sres = _resolve_and_acquire_session(
+                    svc, self.headers, req, "anthropic",
+                    messages=messages, tools=eff_tools, kwargs=kw,
+                    lineage_store=getattr(svc, "lineage_store", None),
+                )
             cancel = threading.Event()
+            if sres is not None and sres.session_id:
+                setattr(cancel, "_strata_session_id", sres.session_id)
+                setattr(cancel, "_strata_nvme_key", sres.session_key)
+                setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
                 with svc.admit_preparing():
-                    ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+                    ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
             except ContextOverflow as e:
                 raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, Strata's sentence after it
-            _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
+            if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
+                binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "anthropic")
+                if binfo is not None:
+                    setattr(cancel, "_strata_base_key", binfo.base_key)
+                    setattr(cancel, "_strata_base_len", binfo.root_len)
+            _debug_req("anthropic", req, messages, eff_tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
                                       deferred=deferred)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
-                return self._json(200, anthropic_collect(events))
+                res = anthropic_collect(events)
+                if sres is not None and sres.session_id:
+                    sr = res.get("stop_reason")
+                    has_t = (sr == "tool_use")
+                    fr = "tool_calls" if has_t else "stop"
+                    maybe_acquire_session_lease(svc, sres.session_id, cancel, fr, has_t)
+                    asst_txt = []
+                    asst_rsn = []
+                    asst_calls = []
+                    for blk in res.get("content") or []:
+                        if blk.get("type") == "text" and blk.get("text"):
+                            asst_txt.append(blk["text"])
+                        elif blk.get("type") == "thinking" and blk.get("thinking"):
+                            asst_rsn.append(blk["thinking"])
+                        elif blk.get("type") == "tool_use":
+                            asst_calls.append({"function": {"name": blk.get("name"), "arguments": blk.get("input") or {}}})
+                    asst_msg = {"role": "assistant", "content": "".join(asst_txt)}
+                    if asst_rsn:
+                        asst_msg["reasoning_content"] = "".join(asst_rsn)
+                    if asst_calls:
+                        asst_msg["tool_calls"] = asst_calls
+                    _record_turn_lineage(
+                        svc, self.headers, sres,
+                        messages=messages, tools=eff_tools, kwargs=kw,
+                        prompt_tokens=ids,
+                        generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                        assistant_message=asst_msg,
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        reaper=getattr(svc, "nvme_reaper", None),
+                    )
+                return self._json(200, res)
             self._sse()
+            anth_stop = None
+            anth_txt: list[str] = []
+            anth_rsn: list[str] = []
+            anth_blocks: dict[int, dict] = {}
             try:
                 for item in events:
                     if item is None:
                         self.wfile.write(b": keep-alive\n\n")
                     else:
                         name, e = item
+                        if name == "content_block_start":
+                            anth_blocks[e.get("index", 0)] = dict(e.get("content_block") or {}, _arg_parts=[])
+                        elif name == "content_block_delta":
+                            delta = e.get("delta") or {}
+                            dtype = delta.get("type")
+                            if dtype == "text_delta" and delta.get("text"):
+                                anth_txt.append(delta["text"])
+                            elif dtype == "thinking_delta" and delta.get("thinking"):
+                                anth_rsn.append(delta["thinking"])
+                            elif dtype == "input_json_delta" and delta.get("partial_json"):
+                                blk = anth_blocks.get(e.get("index", 0))
+                                if blk is not None:
+                                    blk["_arg_parts"].append(delta["partial_json"])
+                        elif name == "message_delta":
+                            anth_stop = (e.get("delta") or {}).get("stop_reason")
                         self.wfile.write(f"event: {name}\n".encode() + b"data: " +
                                          json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
@@ -9776,6 +10312,35 @@ def make_handler(svc: Service):
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._anthropic_failed(self._stream_crashed(), "api_error")
+            finally:
+                if sres is not None and sres.session_id and anth_stop is not None:
+                    has_t = (anth_stop == "tool_use")
+                    fr = "tool_calls" if has_t else "stop"
+                    maybe_acquire_session_lease(svc, sres.session_id, cancel, fr, has_t)
+                    asst_calls = []
+                    for idx in sorted(anth_blocks):
+                        blk = anth_blocks[idx]
+                        if blk.get("type") == "tool_use":
+                            raw_args = "".join(blk.get("_arg_parts") or [])
+                            try:
+                                args_obj = json.loads(raw_args) if raw_args else {}
+                            except Exception:
+                                args_obj = {}
+                            asst_calls.append({"function": {"name": blk.get("name"), "arguments": args_obj}})
+                    asst_msg = {"role": "assistant", "content": "".join(anth_txt)}
+                    if anth_rsn:
+                        asst_msg["reasoning_content"] = "".join(anth_rsn)
+                    if asst_calls:
+                        asst_msg["tool_calls"] = asst_calls
+                    _record_turn_lineage(
+                        svc, self.headers, sres,
+                        messages=messages, tools=eff_tools, kwargs=kw,
+                        prompt_tokens=ids,
+                        generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                        assistant_message=asst_msg,
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        reaper=getattr(svc, "nvme_reaper", None),
+                    )
 
         def _anthropic_failed(self, message, kind):
             err = {"type": "error", "error": {"type": kind, "message": message}}
