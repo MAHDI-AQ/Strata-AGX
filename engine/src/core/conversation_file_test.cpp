@@ -881,6 +881,82 @@ int main() {
         check(back.live.dead_fp16 == expected_fp16 && back.live.dead_fp16 != multi.live.dead_fp16,
               "v2 materialized fresh dead_fp16 instead of serializing stale dead_fp16");
 
+        // Multi-stage SessionStageReadLimits: 4 uniform stages summed allow full container > single-stage bound
+        {
+            auto make_uni_stage = [&](int s_idx) {
+                SavedConversation st;
+                for (size_t i = 0; i < st.geometry.size(); ++i) st.geometry[i] = int64_t(300 + s_idx * 10 + i);
+                st.layer_lo = s_idx * 12; st.layer_hi = (s_idx + 1) * 12;
+                st.cvec = true;
+                st.live = checkpoint(600, uint8_t(10 + s_idx));
+                st.live.gdn = bytes_of(1u << 20, uint8_t(30 + s_idx));
+                ConversationKv qsa;
+                qsa.format = 2; qsa.cells = 512; qsa.heads = 2; qsa.head_dim = 128;
+                qsa.page_size = 64; qsa.pooled_rows = 4; qsa.idx_dim = 64;
+                qsa.k = pattern(1u << 20, uint8_t(1 + s_idx));
+                qsa.v = pattern(1u << 20, uint8_t(2 + s_idx));
+                qsa.k_scale = pattern(256, uint8_t(3 + s_idx));
+                qsa.v_scale = pattern(256, uint8_t(4 + s_idx));
+                qsa.pooled = pattern(4 * 64 * 2, uint8_t(5 + s_idx));
+                st.kv.push_back(std::move(qsa));
+                return st;
+            };
+            SavedConversation m4 = make_uni_stage(0);
+            for (int k = 1; k < 4; ++k) m4.stage_images.push_back(make_uni_stage(k));
+            const fs::path m4_path = v2dir / "multi4_limits.strsess";
+            SessionV2WriteOptions m4_wo = wo;
+            m4_wo.is_immutable_base = false;
+            size_t m4_written = 0;
+            check(session_file_write_v2(m4_path.string(), m4, id, m4_written, error, m4_wo), "write uniform 4-stage file");
+
+            auto make_stage_lim = [&](const SavedConversation& sc) {
+                SessionStageReadLimits sl;
+                sl.geometry = sc.geometry;
+                sl.layer_range = std::make_pair(sc.layer_lo, sc.layer_hi);
+                sl.max_kv_layers = sc.kv.size();
+                sl.max_state_bytes = {
+                    std::max<uint64_t>(sc.live.gdn.size(), 64),
+                    std::max<uint64_t>(sc.live.ple.size(), 64),
+                    std::max<uint64_t>(sc.live.tails.size(), 64),
+                    std::max<uint64_t>(sc.live.dead.size(), 64),
+                    std::max<uint64_t>(sc.live.block_pos.size(), 64),
+                };
+                for (const auto& k : sc.kv) {
+                    sl.max_kv_bytes.push_back({k.k.size(), k.v.size(), k.k_scale.size(), k.v_scale.size(), k.pooled.size()});
+                }
+                return sl;
+            };
+            const SessionStageReadLimits s0_lim = make_stage_lim(m4);
+            SessionReadLimits single_only;
+            single_only.max_tokens = 1024;
+            single_only.max_checkpoints = 0;
+            single_only.max_kv_layers = s0_lim.max_kv_layers;
+            single_only.geometry = s0_lim.geometry;
+            single_only.layer_range = s0_lim.layer_range;
+            single_only.max_state_bytes = s0_lim.max_state_bytes;
+            single_only.max_kv_bytes = s0_lim.max_kv_bytes;
+            SavedConversation lim_out;
+            size_t lim_bytes = 0;
+            check(session_read_max_file_bytes(single_only) < m4_written,
+                  "stage-0-only limits smaller than 4-stage container");
+            check(!session_file_read_v2(m4_path.string(), id, lim_out, lim_bytes, error, single_only),
+                  "stage-0-only limits reject full 4-stage file without stage_limits");
+
+            SessionReadLimits multi_lim = single_only;
+            multi_lim.stage_limits.push_back(s0_lim);
+            for (const auto& si : m4.stage_images) multi_lim.stage_limits.push_back(make_stage_lim(si));
+            check(session_read_max_file_bytes(multi_lim) >= m4_written,
+                  "multi-stage stage_limits covers 4-stage container size");
+            check(session_file_read_v2(m4_path.string(), id, lim_out, lim_bytes, error, multi_lim) &&
+                  lim_bytes == m4_written,
+                  "multi-stage stage_limits admits full 4-stage container");
+
+            SessionReadLimits bad_stage3 = multi_lim;
+            bad_stage3.stage_limits[3].max_kv_bytes[0][0] = 1;
+            check(!session_file_read_v2(m4_path.string(), id, lim_out, lim_bytes, error, bad_stage3),
+                  "stage_limits enforces per-stage bounds on stage > 0");
+        }
+
         // Fail-closed: corrupt 1 byte inside interior 4 MiB chunk #1 (past header + chunk 0) -> MUST fail!
         {
             const fs::path bad_chunk = v2dir / "bad_chunk.strsess";
