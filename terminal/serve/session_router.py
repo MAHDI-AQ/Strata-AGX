@@ -14,9 +14,14 @@ Strictly opt-in via environment flags (all default 0):
 from __future__ import annotations
 
 import array
+import collections
 import hashlib
 import json
 import logging
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover
+    _orjson = None
 import os
 import re
 import sqlite3
@@ -32,6 +37,28 @@ from serve.nvme_reaper import env_flag, env_int, normalize_nvme_key, resolve_nvm
 logger = logging.getLogger("strata.session_router")
 
 _ANTHROPIC_USER_SESSION_RE = re.compile(r"(?:^|_)session_([A-Za-z0-9._-]+)$")
+
+_PREFIX_TOKEN_CACHE_MAX = 256
+_PREFIX_TOKEN_CACHE_LOCK = threading.Lock()
+_PREFIX_TOKEN_CACHE: collections.OrderedDict[tuple[str, str, str], tuple[int, ...]] = collections.OrderedDict()
+
+_BASE_PREFIX_CACHE_MAX = 256
+_BASE_PREFIX_CACHE_LOCK = threading.Lock()
+_BASE_PREFIX_CACHE: collections.OrderedDict[tuple[str, str, str], tuple[str, int, tuple[int, ...]]] = collections.OrderedDict()
+
+
+def _fast_json_bytes(obj: Any) -> bytes:
+    if _orjson is not None:
+        return _orjson.dumps(obj, option=_orjson.OPT_SORT_KEYS)
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+
+
+def clear_router_caches() -> None:
+    """Clear in-memory prefix/base memoization caches (primarily for tests)."""
+    with _PREFIX_TOKEN_CACHE_LOCK:
+        _PREFIX_TOKEN_CACHE.clear()
+    with _BASE_PREFIX_CACHE_LOCK:
+        _BASE_PREFIX_CACHE.clear()
 
 _EXPLICIT_HEADERS = (
     "X-Strata-Session-Id",
@@ -401,15 +428,38 @@ class BasePrefixInfo:
     root_ids: list[int]
 
 
+def _encode_with_svc_cache(svc: Any, rendered: str, plain: tuple = ()) -> list[int]:
+    """Tokenize via Service.prompts (PromptEncoder) with store=False when available."""
+    prompts = getattr(svc, "prompts", None)
+    if prompts is not None:
+        return list(prompts.encode(rendered, plain=plain, store=False))
+    tok = getattr(svc, "tok", None)
+    if tok is None:
+        return []
+    if plain:
+        return list(tok.encode(rendered, parse_special=True, plain=plain))
+    return list(tok.encode(rendered, parse_special=True))
+
+
 def _encode_messages_no_gen_prompt(svc: Any, messages: list[dict], tools: list[dict] | None, kwargs: dict | None) -> list[int]:
-    """Render and tokenize `messages` with add_generation_prompt=False matching Service.encode_prompt."""
-    kw = dict(kwargs or {})
-    kw["add_generation_prompt"] = False
-    literals = getattr(svc, "literals", None) or ()
+    """Render and tokenize `messages` with add_generation_prompt=False using LRU memo + PromptEncoder."""
     tpl = getattr(svc, "template", None)
     tok = getattr(svc, "tok", None)
     if tpl is None or tok is None:
         return []
+    kw = dict(kwargs or {})
+    kw["add_generation_prompt"] = False
+    mfp = model_fingerprint(svc)
+    tfp = template_fingerprint(svc, kw)
+    canonical_sha = hashlib.sha256(_fast_json_bytes({"m": messages, "t": tools or [], "k": kw})).hexdigest()
+    ckey = (mfp, tfp, canonical_sha)
+    with _PREFIX_TOKEN_CACHE_LOCK:
+        cached = _PREFIX_TOKEN_CACHE.get(ckey)
+        if cached is not None:
+            _PREFIX_TOKEN_CACHE.move_to_end(ckey)
+            return list(cached)
+
+    literals = getattr(svc, "literals", None) or ()
     if literals:
         from serve.frontend import mark_think_literals, unmark_think_literals
         marked, marked_tools, changed = mark_think_literals(messages, tools, literals)
@@ -417,9 +467,18 @@ def _encode_messages_no_gen_prompt(svc: Any, messages: list[dict], tools: list[d
         plain = ()
         if changed:
             rendered, plain = unmark_think_literals(rendered, literals)
-        return tok.encode(rendered, parse_special=True, plain=plain) if plain else tok.encode(rendered, parse_special=True)
-    rendered = tpl.render(messages, tools=tools, **kw)
-    return tok.encode(rendered, parse_special=True)
+        ids = _encode_with_svc_cache(svc, rendered, plain=plain)
+    else:
+        rendered = tpl.render(messages, tools=tools, **kw)
+        ids = _encode_with_svc_cache(svc, rendered)
+
+    if ids:
+        with _PREFIX_TOKEN_CACHE_LOCK:
+            _PREFIX_TOKEN_CACHE[ckey] = tuple(ids)
+            _PREFIX_TOKEN_CACHE.move_to_end(ckey)
+            while len(_PREFIX_TOKEN_CACHE) > _PREFIX_TOKEN_CACHE_MAX:
+                _PREFIX_TOKEN_CACHE.popitem(last=False)
+    return ids
 
 
 def compute_prefix_alias(tenant_fp: str, model_fp: str, prefix_tokens: Sequence[int]) -> str:
@@ -519,6 +578,7 @@ def resolve_and_acquire_session(
     tools: list[dict] | None = None,
     kwargs: dict | None = None,
     lineage_store: ResponseLineageStore | None = None,
+    allow_hash_v2: bool = True,
 ) -> SessionResolution:
     """
     Unified session resolution across /v1/chat/completions ('openai'), /v1/responses ('responses'),
@@ -575,7 +635,7 @@ def resolve_and_acquire_session(
         )
 
     # Priority 2: STRATA_SESSION_HASH_V2 (collision-proof Turn-1 UUIDv4 + post-turn token prefix alias).
-    if hash_v2_on:
+    if hash_v2_on and allow_hash_v2:
         msgs = messages or []
         last_asst_idx = max((i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "assistant"), default=-1)
         if last_asst_idx < 0:
@@ -632,7 +692,7 @@ def resolve_and_acquire_session(
             source="previous_response_id_fallback",
             previous_response_id=prev_resp_id,
         )
-    if unified_on and endpoint == "responses":
+    if unified_on and endpoint == "responses" and (allow_hash_v2 or not hash_v2_on):
         skey = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
         return SessionResolution(
             session_id=f"resp-{skey[:16]}",
@@ -781,13 +841,33 @@ def extract_base_prefix(
             lead += 1
         root_msgs = messages[:lead] if lead > 0 else []
 
+    if not root_msgs and not tools:
+        return None
     tpl = getattr(svc, "template", None)
     tok = getattr(svc, "tok", None)
     if tpl is None or tok is None:
         return None
 
+    mfp = model_fingerprint(svc)
+    tfp = template_fingerprint(svc, kwargs)
     kw = dict(kwargs or {})
     kw["add_generation_prompt"] = False
+    root_canon_sha = hashlib.sha256(_fast_json_bytes({"m": root_msgs, "t": tools or [], "k": kw})).hexdigest()
+    b_cache_key = (mfp, tfp, root_canon_sha)
+
+    with _BASE_PREFIX_CACHE_LOCK:
+        cached_base = _BASE_PREFIX_CACHE.get(b_cache_key)
+        if cached_base is not None:
+            _BASE_PREFIX_CACHE.move_to_end(b_cache_key)
+
+    if cached_base is not None:
+        base_key, root_len, root_ids_tup = cached_base
+        if root_len < min_tokens or len(full_ids) <= root_len:
+            return None
+        if tuple(full_ids[:root_len]) != root_ids_tup:
+            return None
+        return BasePrefixInfo(base_key=base_key, root_len=root_len, root_ids=list(root_ids_tup))
+
     literals = getattr(svc, "literals", None) or ()
     try:
         if root_msgs:
@@ -807,28 +887,32 @@ def extract_base_prefix(
             if cut_pos <= 0:
                 return None
             root_str = rendered[:cut_pos]
-            root_ids = tok.encode(root_str, parse_special=True)
+            root_ids = _encode_with_svc_cache(svc, root_str)
         else:
             return None
     except Exception:
         return None
 
     root_len = len(root_ids)
-    if root_len < min_tokens:
-        return None
-    if len(full_ids) <= root_len:
-        return None
-    if list(full_ids[:root_len]) != list(root_ids):
-        # BPE cross-boundary merge detected: fail closed (do not capture/clone stale base).
-        return None
-
-    mfp = model_fingerprint(svc)
-    tfp = template_fingerprint(svc, kwargs)
+    root_ids_tup = tuple(root_ids)
     h = hashlib.sha256()
     h.update(b"strata-base-v2\x00")
     h.update(mfp.encode("utf-8"))
     h.update(b"\x00")
     h.update(tfp.encode("utf-8"))
     h.update(b"\x00")
-    h.update(tokens_to_le_bytes(root_ids))
-    return BasePrefixInfo(base_key=h.hexdigest(), root_len=root_len, root_ids=list(root_ids))
+    h.update(tokens_to_le_bytes(root_ids_tup))
+    base_key = h.hexdigest()
+
+    with _BASE_PREFIX_CACHE_LOCK:
+        _BASE_PREFIX_CACHE[b_cache_key] = (base_key, root_len, root_ids_tup)
+        _BASE_PREFIX_CACHE.move_to_end(b_cache_key)
+        while len(_BASE_PREFIX_CACHE) > _BASE_PREFIX_CACHE_MAX:
+            _BASE_PREFIX_CACHE.popitem(last=False)
+
+    if root_len < min_tokens or len(full_ids) <= root_len:
+        return None
+    if tuple(full_ids[:root_len]) != root_ids_tup:
+        # BPE cross-boundary merge detected: fail closed (do not capture/clone stale base).
+        return None
+    return BasePrefixInfo(base_key=base_key, root_len=root_len, root_ids=list(root_ids_tup))
