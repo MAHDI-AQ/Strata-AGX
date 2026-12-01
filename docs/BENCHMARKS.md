@@ -4,9 +4,205 @@ All runs below were measured on `4× RTX 4090` (`96 GiB` VRAM, Ada `sm_89`, `CUD
 
 ---
 
+## 2026-12-01 — Upstream Vanilla (`58ee32277`) vs. `Strata-AGX` (`d18a4209d`) Full Showdown
+
+### Tested Tuples & Build Configuration
+
+| Field | Best-Configured Vanilla (`Niko1221/Strata`) | Best-Configured `Strata-AGX` |
+| --- | --- | --- |
+| **Commit SHA** | `58ee3227720629ff2e41d640165ebe89c880dfef` | `d18a4209d2480356e15067d0ff32003d0028f7cb` |
+| **Binary SHA-256** | `0dd664dd8ba927421e969a3d219dca0caf02d2d2b4753fd11b564d59884cdc78` | `68eb38a355ca09f1d8e99b3653142a5052b1ac4903fac44387166137dfbeba0d` |
+| **Config SHA-256** | `d70384c1e1b575981009fb2d747405f2eb6e2fd6ad74468359ae4f9faaff76dd` | `c3e15d090386cbce9136b5937403aa417bfcb96a41272eb6a8c95576b38ec249` |
+| **Compiler / CUDA** | `g++-13` / CUDA `12.4.131` (`sm_86;sm_89`) | `g++-13` / CUDA `12.4.131` (`sm_86;sm_89`) |
+| **Boot `VmRSS` / `MemAvail`** | `55,119,408 kB` (`52.57 GiB`) / `40,012,464 kB` (`38.16 GiB`) | `13,139,040 kB` (`12.53 GiB`) / `75,276,896 kB` (`71.79 GiB`) |
+| **Boot `VmSwap` / `min_vram`** | `0 kB` / `1,340 MiB` (`CUDA3`) | `0 kB` / `2,590 MiB` (`CUDA3`) |
+| **Resident Experts** | `24,576 / 24,576` (`7168 + 6656 + 6144 + 4608`) | `24,576 / 24,576` (`7168 + 6656 + 6144 + 4608`) |
+
+**CMake Build Commands:**
+
+```sh
+# Arm 1: Upstream Vanilla (Niko1221/Strata @ 58ee32277)
+cmake -S engine -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES="86;89" \
+  -DCMAKE_CXX_COMPILER=g++-13 \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_BUILD_SPLIT=ON \
+  -DSTRATA_NATIVE_EXPERTS=ON \
+  -DSTRATA_OWN_CPU_QUANT=ON \
+  -DSTRATA_Q6K_EXPERTS=ON \
+  -DSTRATA_GEOMETRY=flash_next
+cmake --build build -j
+
+# Arm 2: Strata-AGX (@ d18a4209d)
+cmake -S engine -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES="86;89" \
+  -DCMAKE_CXX_COMPILER=g++-13 \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_BUILD_SPLIT=ON \
+  -DSTRATA_NATIVE_EXPERTS=ON \
+  -DSTRATA_OWN_CPU_QUANT=ON \
+  -DSTRATA_Q6K_EXPERTS=ON \
+  -DSTRATA_GEOMETRY=flash_next \
+  -DSTRATA_ENABLE_ADA_FP8=ON \
+  -DSTRATA_ENABLE_FP8_EXPERIMENTAL=ON \
+  -DSTRATA_MMQ_KQUANTS=ON \
+  -DSTRATA_MMQ_TQ_OVERLAY=ON
+cmake --build build -j
+```
+
+**Sanitized Launch Config — Arm 1 (Best Upstream Vanilla `58ee32277`, `64` upstream env vars + `48` config CLI flags / `51` total with `--serve --host --port`):**
+
+```sh
+STRATA_SPLIT_OWN=0 STRATA_QSA_ROWS=1 STRATA_GDN_TC=1 STRATA_GDN_TC_FUSE=0 \
+STRATA_PF_FUSED_NT=256 STRATA_PF_BATCH=256 STRATA_PLE_COMPACT=1 STRATA_PLE_COPY_STREAM=1 \
+STRATA_DEQUANT_SIDE=0 STRATA_SPEC_COUPLED=1 STRATA_SPEC_GUMBEL=1 STRATA_SPEC_WATCH=60 \
+STRATA_SPLIT_MTP_BATCH=0 STRATA_KV_PREFETCH=1 STRATA_PREFILL_HELP=0 STRATA_ADMIT_SHORT_FIRST=2048 \
+STRATA_ATTN_DAILY=0 STRATA_HC_UPMIX=1 STRATA_PROMPT_ATTN_IMMA=1 STRATA_BATCH_MTP=1 \
+STRATA_PARK_ASYNC=1 STRATA_PIPED_MTP=3 STRATA_BATCH_SELF_COMMIT=0 STRATA_PIPED_READ_PIECE=4096 \
+STRATA_BATCH_DECODE_SHARE=0.70 STRATA_PIPED_DECODE_MIN_MS=10 STRATA_PIPED_DECODE_MAX_MS=500 \
+STRATA_CKPT_POOL=1 STRATA_CKPT_POOL_READY=8 STRATA_SLOT_CKPT_MOVE=1 STRATA_SLOT_COPY_DIRECT=1 \
+STRATA_SLOT_COPY_BATCHSYNC=1 STRATA_PARALLEL_SOLO=0 STRATA_ADMIT_MERGE_FIRST=1 \
+STRATA_PIPE_BYIELD_NODRAIN=1 STRATA_PIPED_CONCURRENT=1 STRATA_PF_FUSED=1 STRATA_QFUSE=1 \
+STRATA_SELECT_TWO_PASS=1 LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
+STRATA_CKPT_ASYNC=0 STRATA_CKPT_VRAM_SLOTS=0 STRATA_CKPT_GATHER=0 STRATA_EMBED_VRAM=0 \
+STRATA_PARK_SEGPOOL_MIB=2560 STRATA_COMMIT_BATCH=1 STRATA_GRAPH_PRIO=1 STRATA_LFUSE=1 \
+STRATA_TOPK_SPLIT=0 STRATA_GU_SWIGLU=0 STRATA_ROPE_TABLE=0 STRATA_BATCH_SLOT_RUNS=1 \
+STRATA_SLOT_CKPT_KV_DIRECT=1 STRATA_PIPED_LOOKUP=1 STRATA_SSD_KEEPALIVE=100 \
+STRATA_ATTN_MERGE_V2=1 STRATA_GR_V3=0 CUDA_DEVICE_ORDER=PCI_BUS_ID \
+STRATA_TOOL_MARKUP_RETRY=0 STRATA_HANDOFF_PIPE=4 STRATA_SMALL_UNR=3 STRATA_QIL=1 \
+STRATA_MMVQ_IL_PF=1 STRATA_SELECT_LONG=1 \
+./build/strata --serve --host 127.0.0.1 --port 8096 \
+  --mmap-experts --pack <PACK_DIR> --native <MODEL_GGUF> --ple-gguf <PLE_GGUF> \
+  --ple-io direct --ple-row-cache 16777216 --expert-cache auto --expert-profile <EXPERT_PROFILE> \
+  --prefill 2048 --prefill-pipe 1 --spec 4 --mtp-max-t 4 --suffix-draft 3 --spec-min-p 0.50 \
+  --mtp <MTP_DIR> --mtp-window 32768 --max-context 524288 --rope-scaling yarn --rope-scale 2.0 \
+  --yarn-orig-ctx 262144 --kv-resident 294912 --kv q4_0 --layer-split 14,27,39 --split-device 3,2,1 \
+  --trim-stage-weights --prompt-cache 12 --prompt-cache-spread --prompt-cache-root 2048 \
+  --prompt-cache-every 8192 --conversation-cache-mib 16384 --conversation-cache-slots 16 \
+  --conversation-cache-min-tokens 512 --conversation-cache-park-gain 128 \
+  --conversation-cache-min-free-mib 16384 --vram-reserve-mib 200 --pcie-frac 0.85 \
+  --short-read 2048 --pipeline-windows 1 --lookup-chain 3 --lookup-chain-min 3 --vision \
+  --batch 8 --batch-groups auto --batch-mtp --vram-reserve-later-mib 0 --aux-cpus 1-7,17-23 \
+  --mtp-q4 all --mtp-draft-vocab <DRAFT_VOCAB>
+```
+
+**Sanitized Launch Config — Arm 2 (Best `Strata-AGX` `d18a4209d`, `187` env vars + `56` config CLI flags / `59` total with `--serve --host --port`):**
+
+```sh
+STRATA_SPLIT_OWN=0 STRATA_QSA_ROWS=1 STRATA_GDN_TC=1 STRATA_GDN_TC_FUSE=0 \
+STRATA_PF_FUSED_NT=256 STRATA_PF_BATCH=256 STRATA_PLE_COMPACT=1 STRATA_PLE_COPY_STREAM=1 \
+STRATA_DEQUANT_SIDE=0 STRATA_SPEC_COUPLED=1 STRATA_SPEC_GUMBEL=1 STRATA_SPEC_WATCH=60 \
+STRATA_SPLIT_MTP_BATCH=0 STRATA_KV_PREFETCH=1 STRATA_PREFILL_HELP=0 STRATA_ADMIT_SHORT_FIRST=2048 \
+STRATA_ATTN_DAILY=0 STRATA_HC_UPMIX=1 STRATA_PROMPT_ATTN_IMMA=1 STRATA_BATCH_MTP=1 \
+STRATA_PARK_ASYNC=1 STRATA_PIPED_MTP=3 STRATA_BATCH_SELF_COMMIT=0 STRATA_PIPED_READ_PIECE=4096 \
+STRATA_BATCH_DECODE_SHARE=0.70 STRATA_PIPED_DECODE_MIN_MS=10 STRATA_PIPED_DECODE_MAX_MS=500 \
+STRATA_CKPT_POOL=1 STRATA_CKPT_POOL_READY=8 STRATA_SLOT_CKPT_MOVE=1 STRATA_SLOT_COPY_DIRECT=1 \
+STRATA_SLOT_COPY_BATCHSYNC=1 STRATA_PARALLEL_SOLO=0 STRATA_DISTRIBUTED_MTP=0 \
+STRATA_ADMIT_MERGE_FIRST=1 STRATA_PIPE_BYIELD_NODRAIN=1 STRATA_PIPED_CONCURRENT=1 \
+STRATA_DYNAMIC_PREFILL=1 STRATA_HANDOFF_FP8=0 STRATA_LM_HEAD_FP8=0 STRATA_QSA_TAU_PRUNE=0 \
+STRATA_ZERO_DRAM_SAMPLER=0 STRATA_PF_FP8_FUSED_AMAX=0 STRATA_PF_FUSED=1 \
+STRATA_HANDOFF_FP8_ASYNC=0 STRATA_PF_FP8_PER_TOKEN=1 STRATA_BATCH_DOORBELL=1 STRATA_QFUSE=1 \
+STRATA_SELECT_TWO_PASS=1 STRATA_SHORT_READ_MAX=32 STRATA_SKIP_REDUNDANT_MAIN_PARK=1 \
+LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 STRATA_SKIP_REDUNDANT_SLOT_PARK=1 \
+STRATA_BATCH_MTP_MODE=shared STRATA_GROUP_SPREAD_MTP=1 STRATA_QSA_SLOT_RESOLVE=1 \
+STRATA_MTP_KEPT_ROUND=1 STRATA_MTP_P2P_STREAM=1 STRATA_DELTA_ADMIT=1 \
+STRATA_KV_PARTIAL_INVALIDATE=1 STRATA_READ_WIN_MAX_T=0 STRATA_MTP_FUSED_CHAIN=1 \
+STRATA_CKPT_ASYNC=0 STRATA_CKPT_VRAM_SLOTS=0 STRATA_CKPT_GATHER=0 STRATA_PF_FP8_PAIR_TICKET=1 \
+STRATA_WARM_DELTA_CKPT_MIN=2048 STRATA_MTP_FUSED_CHAIN_COUPLED=1 STRATA_BATCH_GRAPH_CAP=64 \
+STRATA_SKIP_SMALL_GAIN_PARK=1 STRATA_CONV_MADV_DONTNEED=1 STRATA_CONV_NO_MLOCK=1 \
+STRATA_QSA_HALVE_SM89=1 STRATA_L2_PERSIST=1 STRATA_SKIP_SHORT_PARK_MAX=2048 \
+STRATA_BYIELD_SUBCHUNK=1024 STRATA_PREFILL_SMALL_T_RESIDENT=1 STRATA_BINARY_IPC=1 \
+STRATA_EMBED_VRAM=0 STRATA_CONVERSATION_CACHE_DIR=<CONV_CACHE_DIR> STRATA_SAMPLER_BATCH_ROWS=1 \
+STRATA_PARK_STAGE_THREADS=1 STRATA_TOPK_ACTIVE_SM89=1 STRATA_KV_STREAM_WIDE=1 \
+STRATA_PARK_SEGPOOL_MIB=2560 STRATA_KV_STAGE_SEL_GPU=1 STRATA_SAMPLER_ASYNC=1 \
+STRATA_GDN_NORM_QFUSE=1 STRATA_GDN_CONV_GROUPS=1 STRATA_CONC_SUBCHUNK=512 \
+STRATA_PREFILL_LOW_PRIO=1 STRATA_PARK_STAGE_POOL=1 STRATA_MLOCK_CODE=1 \
+STRATA_DROP_STARTUP_MMAP=1 STRATA_COMMIT_BATCH=1 STRATA_GRAPH_PRIO=1 STRATA_LFUSE=1 \
+STRATA_PF_FP8_MIN_T=128 STRATA_PF_FUSED_PER_FORMAT_OCC=1 STRATA_QSA_PROMPT_ATTN_SHARED_KV=1 \
+STRATA_PIPED_READ_LEAD_IN_MIN_TOKENS=512 STRATA_CONV_JEMALLOC_PURGE=1 STRATA_CONV_NOHUGEPAGE=1 \
+STRATA_MSG_PREFIX_CACHE=2 STRATA_PF_FP8_PAD_SMALL_T=1 STRATA_PF_SMALL_T_RUN=1 \
+STRATA_SLOT_COPY_STREAM_SYNC=1 STRATA_ASYNC_STAGE_WAIT=1 STRATA_PF_SMALL_T_RESIDENT_STAGED=1 \
+STRATA_PF_RESIDENT_SMALL_T=1 STRATA_PF_FP8_SMALL_T_REUSE=0 STRATA_READ_WIN_NO_HEAD=0 \
+STRATA_SLOT_PROMPT_CACHE=4 STRATA_CONV_CACHE_MEM_FLOOR=1 STRATA_STRICT_SESSION_LEASE=1 \
+STRATA_TOPK_SPLIT=0 STRATA_PIPED_SUFFIX=0 STRATA_GDN_QKVZ=0 STRATA_GU_SWIGLU=0 \
+STRATA_SESSION_HASH=1 STRATA_ROPE_TABLE=0 STRATA_QSA_IDX_FP16=1 STRATA_KV_HOST_LAZY=1 \
+STRATA_KV_RESOLVE_BATCH=1 STRATA_IPC_DELTA=1 STRATA_KV_STAGE_LAZY=1 \
+STRATA_PROMPT_ATTN_SPLIT_KV=1 STRATA_PICK_SLOT_GROUP_SPREAD=1 STRATA_DROP_GGUF_PAGECACHE=1 \
+STRATA_TOK_OFFLOAD_WORKERS=2 STRATA_BATCH_SLOT_RUNS=1 STRATA_SLOT_CKPT_KV_DIRECT=1 \
+STRATA_ADMIT_FIFO=0 STRATA_THP_DISABLE=1 STRATA_PIPED_LOOKUP=1 STRATA_SSD_KEEPALIVE=100 \
+STRATA_VISION_LAZY=1 STRATA_VISION_IDLE_S=300 STRATA_KV_HOST_TRIM_IDLE=0 \
+STRATA_KV_HOST_TRIM_MAIN=0 STRATA_ATTN_MERGE_V2=1 STRATA_LM_HEAD_FP8_FAST=0 \
+STRATA_MTP_Q4_SHARED=1 STRATA_QSA_ROWS_RUNS=1 STRATA_ATTN_NOSPLIT_MIN_CHUNKS=64 \
+STRATA_MTP_PAIR_T2=1 STRATA_QSA_ATTN_FAST=1 STRATA_GR_V3=0 CUDA_DEVICE_ORDER=PCI_BUS_ID \
+STRATA_PF_W8_CACHE=1 STRATA_TOOL_MARKUP_RETRY=0 STRATA_BOOT_WEIGHT_CRC=1 \
+STRATA_HANDOFF_PIPE=4 STRATA_SMALL_UNR=3 STRATA_PF_W8_CACHE_MIB=768 STRATA_PF_W8_PER_ROW=1 \
+STRATA_PF_W8_SIZE_PRIORITY=1 STRATA_PF_W8_MIN_WEIGHT_MIB=8 STRATA_HANDOFF_BF16=1 \
+STRATA_HANDOFF_PACK_ASYNC=1 STRATA_QIL=1 STRATA_MMVQ_IL_89_WIDE=1 STRATA_MMVQ_IL_PF=1 \
+STRATA_SELECT_LONG=1 STRATA_BATCH_HANDOFF=0 STRATA_MTP_PAIR_T2_COUPLED=1 \
+STRATA_PF_HCDOWN_CUDA=1 STRATA_BATCH_ADMIT=1 STRATA_BATCH_ADMIT_WAKE=1 \
+STRATA_PF_FP8_PAD_ALIGN16=1 STRATA_LM_STAGE_R_VRAM=1 STRATA_LM_RESIDENT_GPU_GROUP=1 \
+STRATA_PARALLEL_STAGE_PARK=1 STRATA_LM_BATCH_DENSE_PROJS=1 STRATA_GRAPH_KEY_COLLAPSE=1 \
+STRATA_GRAPH_S_TIERS=0 STRATA_PAIR_CHAIN_CTRL=1 STRATA_CONV_CKPT_POOL=1 \
+STRATA_SUFFIX_EPOCH_TABLE=1 STRATA_NVME_BIN_TOKENS=1 STRATA_LM_HANDOFF_BF16=1 \
+STRATA_MTP_T2_BATCH_KERNELS=1 STRATA_VERIFY_HETERO_BATCH=1 STRATA_GR_SMEM_SWIZZLE=1 \
+STRATA_PF_FUSE_GATE_ATTN=1 STRATA_KV_PARK_RING=1 STRATA_HTTP_KEEPALIVE=1 \
+./build/strata --serve --host 127.0.0.1 --port 8096 \
+  --mmap-experts --pack <PACK_DIR> --native <MODEL_GGUF> --ple-gguf <PLE_GGUF> \
+  --ple-io direct --ple-row-cache 16777216 --expert-cache auto --expert-profile <EXPERT_PROFILE> \
+  --prefill 2048 --prefill-pipe 1 --spec 4 --mtp-max-t 4 --suffix-draft 3 --spec-min-p 0.50 \
+  --mtp <MTP_DIR> --max-context 524288 --rope-scaling yarn --rope-scale 2.0 \
+  --yarn-orig-ctx 262144 --kv-resident 294912 --kv q4_0 --layer-split 14,27,39 --split-device 3,2,1 \
+  --trim-stage-weights --prompt-cache 12 --prompt-cache-spread --prompt-cache-root 2048 \
+  --prompt-cache-every 8192 --conversation-cache-mib 40960 --conversation-cache-slots 24 \
+  --conversation-cache-min-tokens 512 --conversation-cache-park-gain 128 \
+  --conversation-cache-min-free-mib 16384 --vram-reserve-mib 200 --pcie-frac 0.85 \
+  --short-read 2048 --pipeline-windows 1 --lookup-chain 3 --lookup-chain-min 3 --vision \
+  --batch 8 --batch-groups auto --batch-mtp --vram-reserve-later-mib 0 \
+  --resident-experts-only --prefill-slim-workspace --skip-redundant-park --aux-cpus 1-7,17-23 \
+  --share-batch-rope --no-solo-buffers --parallel-stage-checkpoints --batch-mtp-mode shared \
+  --concurrent-prefill --group-spread-mtp --mtp-q4 all --mtp-draft-vocab <DRAFT_VOCAB>
+```
+
+*(Note: `STRATA_GRAPH_KEY_COLLAPSE=1`, `STRATA_PAIR_CHAIN_CTRL=1`, `STRATA_CONV_CKPT_POOL=1`, `STRATA_SUFFIX_EPOCH_TABLE=1`, `STRATA_NVME_BIN_TOKENS=1`, `STRATA_LM_HANDOFF_BF16=1`, `STRATA_MTP_T2_BATCH_KERNELS=1`, `STRATA_VERIFY_HETERO_BATCH=1`, `STRATA_GR_SMEM_SWIZZLE=1`, `STRATA_PF_FUSE_GATE_ATTN=1`, and `STRATA_KV_PARK_RING=1` capture the Waves 1–3 additions over `8b162d96c1`.)*
+
+### Raw Showdown Metrics (`2026-12-01`)
+
+| Benchmark | Metric | Best Vanilla (`58ee32277`) | Best `Strata-AGX` (`d18a4209d`) | Delta / Speedup |
+| --- | --- | --- | --- | --- |
+| **`burst65` (`8×65K`, 6 turns)** | `turns_per_min` (`total_burst_wall_s`) | `39.81` (`72.352 s`) | **`396.26`** (`7.268 s`) | **`9.95×`** faster |
+| `burst65` (`8×65K`, 6 turns) | Warm TTFT `p50` / `p95` / `mean` / `max` | `2,723.11` / `7,488.07` / `3,199.58` / `12,789.93 ms` | **`420.08` / `575.12` / `398.97` / `597.68 ms`** | **`-84.6%`** p50 / **`-92.3%`** p95 |
+| `burst65` (`8×65K`, 6 turns) | Cold TTFT `p50` (`cold_prefill_tok_s_mean`) | `23,404.99 ms` (`2,801.20 tok/s`) | **`3,820.88 ms`** (`16,949.57 tok/s`) | **`6.13×`** faster (`6.05×` prefill) |
+| `burst65` (`8×65K`, 6 turns) | `agg_decode_tok_s` (`per_turn p50 / mean`) | `40.54 tok/s` (`9.15 / 22.78`) | **`367.50 tok/s`** (`116.26 / 125.59`) | **`9.07×`** faster |
+| `burst65` (`8×65K`, 6 turns) | `delta_read_tok_s p50` / `eff_prompt_tok_s p50` | `77.29` / `24,481.71 tok/s` | **`558.47`** / **`158,513.82 tok/s`** | **`7.23×`** / **`6.47×`** |
+| `burst65` (`8×65K`, 6 turns) | `park_65k p50` (`from slot` log) | `380.60 ms` (`n=11`) | **`92.85 ms`** (`n=6`) | **`4.10×`** faster (`-75.6%`) |
+| `burst65` (`8×65K`, 6 turns) | Needles / Leaks / `min_vram_free_mib` / Xids | `8/8` / `0` / `1,048 MiB` / `0` | **`8/8` / `0` / `1,640 MiB` / `0`** | Parity (`+592 MiB` VRAM) |
+| **`burst196` (`8×196K`, 4 turns)** | `turns_per_min` (`total_burst_wall_s`) | `3.4` (`564.949 s`) | **`379.94`** (`5.053 s`) | **`111.7×`** faster |
+| `burst196` (`8×196K`, 4 turns) | Warm TTFT `p50` / `p95` / `mean` / `max` | `115,927.10` / `400,700.75` / `126,704.23` / `450,295.63 ms` | **`521.74` / `556.19` / `445.16` / `564.51 ms`** | **`222.2×`** p50 / **`720.4×`** p95 |
+| `burst196` (`8×196K`, 4 turns) | Cold TTFT `p50` (`cold_prefill_tok_s_mean`) | `69,729.21 ms` (`2,823.85 tok/s`) | **`11,105.58 ms`** (`17,683.74 tok/s`) | **`6.28×`** faster (`6.26×` prefill) |
+| `burst196` (`8×196K`, 4 turns) | `agg_decode_tok_s` (`per_turn p50 / mean`) | `3.79 tok/s` (`9.37 / 14.97`) | **`313.25 tok/s`** (`109.33 / 128.25`) | **`82.7×`** faster |
+| `burst196` (`8×196K`, 4 turns) | `delta_read_tok_s p50` / `eff_prompt_tok_s p50` | `2.79` / `1,821.17 tok/s` | **`471.77`** / **`378,149.61 tok/s`** | **`169.1×`** / **`207.6×`** |
+| `burst196` (`8×196K`, 4 turns) | Needles / Leaks / `min_vram_free_mib` / Xids | `8/8` / `0` / `958 MiB` / `0` | **`8/8` / `0` / `1,636 MiB` / `0`** | Parity (`+678 MiB` VRAM) |
+| **`fg262` (`8×262K`)** | `hydration_agg_tok_s` | `2,741.97 tok/s` | **`17,553.94 tok/s`** | **`6.40×`** faster |
+| `fg262` (`SD_r262144_c1`) | `agg_decode` (`wall`) / `ttft_p50` / `itl_p95` | `153.75` (`1.98`) / `95,063.6 ms` / `16.01 ms` | **`152.53`** (`133.89`) / **`171.89 ms`** / **`15.76 ms`** | **`67.6×`** wall / **`553.0×`** TTFT |
+| `fg262` (`SD_r262144_c4`) | `agg_decode` (`wall`) / `ttft_p50` / `itl_p95` | `135.89` (`2.58`) / `195,765.9 ms` / `19.76 ms` | **`530.18`** (`413.16`) / **`290.95 ms`** / **`18.72 ms`** | **`3.90×`** decode / **`672.9×`** TTFT |
+| `fg262` (`SD_r262144_c8`) | `agg_decode` (`wall`) / `ttft_p50` / `itl_p95` | `168.25` (`2.55`) / `249,336.7 ms` / `23.96 ms` | **`625.41`** (`432.82`) / **`622.43 ms`** / **`45.59 ms`** | **`3.72×`** decode / **`400.6×`** TTFT |
+| `fg262` (`MPD_a65536_4D_4P`) | `decode_during_pf` / `p_prefill` / `p_ttft_p50` / `itl_p95` | `99.74` / `1,763.65 tok/s` / `23,680.37 ms` / `31.45 ms` | **`261.13` / `11,127.68 tok/s` / `3,749.65 ms` / `46.17 ms`** | **`2.62×`** decode / **`6.31×`** prefill |
+| `fg262` (`park_262k p50`) | `conversation_kv_save` (`from slot` log) | `1,110.80 ms` (`n=27`) | **`282.45 ms`** (`n=8`) | **`3.93×`** faster (`-74.6%`) |
+| `fg262` (`NEEDLE_GATE`) | Needles / Leaks / `min_vram_free_mib` / Xids | `8/8` / `0` / `1,076 MiB` / `0` | **`8/8` / `0` / `1,630 MiB` / `0`** | Parity (`+554 MiB` VRAM) |
+| **`400K` Needle (isolated)** | Cold `401,600` tok (`elapsed_s` / `prompt_tok_s` / `min_vram`) | `150.10 s` / `2,682.1 tok/s` / `1,222 MiB` (`Exact`) | **`33.00 s` / `13,320.4 tok/s` / `1,418 MiB`** (`Exact`) | **`4.55×`** faster (`4.97×` prefill) |
+| `400K` Needle (isolated) | Warm (`elapsed_s` / `min_vram`) + `post400k_smoke900` | `0.37 s` / `1,218 MiB` + `100%/0%/100%` (`21.58 s`) | **`0.46 s` / `1,418 MiB`** + `100%/0%/100%` (`7.66 s`) | **`2.82×`** faster post-400K smoke |
+| **`Challenge-20` (`c=4`)** | Pass rate (`curated_12` / `new_8` / `trunc` / `syntax_err`) | `19/20` (`95.0%`, `11/12`, `8/8`, `0`, `0`; failed `py_11`) | **`20/20`** (`100.0%`, `12/12`, `8/8`, `0`, `0`) | **`+1` task** (`+5.0 pp`) |
+| **`EvalPlus` (`Pillar 4`)** | `evalplus` (`12`) / `trajectories` (`4`) / `schema_errors` | `12/12` / `4/4` / `0` (`strict_schema=PASS`) | **`12/12` / `4/4` / `0`** (`strict_schema=PASS`) | `100%` parity |
+
+**Hardware & Telemetry Floor (`2026-12-01`):** `0` new NVIDIA Xids (`XID 3 → 3`) across all runs on both arms; `max_gpu_temp_c <= 58°C` (`bar0_max <= 48.0°C`); `0` cross-session leaks; `463` total `sm_89` spills reported on `Strata-AGX` binary vs `504` on Vanilla (`0` disallowed in `tools/check_cuda_spills.py` across `libstrata_kernels.a`, `libstrata_core.a`, `libstrata_engine.a`).
+
+---
+
 ## 2026-11-30 — `8b162d96c1` (`Track 1 + 2A + 2B + 2D + P0 Stability + 2C-v3`)
 
-Active opt-in flags on top of Phase 1.2 + Phase 2 (`STRATA_BATCH_ADMIT_WAKE=1`):
+Active opt-in flags on top of `68a82a3d6` (`STRATA_BATCH_ADMIT_WAKE=1` + `49,281`-token draft vocab):
 - `STRATA_PF_FP8_PAD_ALIGN16=1` (16-aligned `Gemm::fp8` `T_pad` + tail/lifecycle guards)
 - `STRATA_LM_STAGE_R_VRAM=1` (interior stage residuals in VRAM)
 - `STRATA_LM_RESIDENT_GPU_GROUP=1` (GPU-grouped MoE in `layer-major`)
@@ -22,9 +218,9 @@ Active opt-in flags on top of Phase 1.2 + Phase 2 (`STRATA_BATCH_ADMIT_WAKE=1`):
 
 ---
 
-## 2026-11-29 — `68a82a3d6` / `f062f6ca` (`STRATA_BATCH_ADMIT_WAKE=1` + Phase 1.2)
+## 2026-11-29 — `68a82a3d6` / `f062f6ca` (`STRATA_BATCH_ADMIT_WAKE=1` + EN+AR Draft Vocab)
 
-Phase 1.2 (`--mtp-draft-vocab draft_vocab_en_ar.bin` `49,281` tokens, `answer_room_reserve_frac=0.40`, `--conversation-cache-mib 40960 --conversation-cache-slots 24`) + Phase 2 (`STRATA_BATCH_ADMIT_WAKE=1`):
+`--mtp-draft-vocab` (`49,281` tokens), `answer_room_reserve_frac=0.40`, `--conversation-cache-mib 40960 --conversation-cache-slots 24`, plus `STRATA_BATCH_ADMIT_WAKE=1`:
 - **`burst65`:** `439.41 ms` warm TTFT p50, `8/8` needles, `0` leaks, `0` Xids.
 - **`burst196`:** `492.09 ms` warm TTFT p50, `8/8` needles, `0` leaks, `0` Xids.
 - **`SD_r262144_c4`:** `350.47 ms` (`522.76 tok/s` agg_dec in Gate 0).
@@ -39,7 +235,7 @@ Phase 1.2 (`--mtp-draft-vocab draft_vocab_en_ar.bin` `49,281` tokens, `answer_ro
 - **`burst65` (`c=8`):** warm TTFT p50 `565.63 ms` (`320.76` TPM, `297.15` agg_dec, `8/8` needles; post-drain-fix `371.82` TPM, `575.14 ms` warm mean / `686.83 ms` p50 / `833.01 ms` p95, `8/8` needles vs `947.61`–`1196.11 ms` `A1`/`A2`), cold p50 `3598.93`–`3608.32 ms`.
 - **`burst196` (`c=8`):** warm TTFT p50 `815.32 ms` (`310.20` TPM, `1157.24 ms` p95, `8/8` needles vs `1240.45`–`1423.32 ms` `A1`/`A2`).
 - **`c=1` overhead:** `-3.48 ms` (`197.13`–`198.06 ms` vs `200.32`–`202.76 ms` baseline, `10/10` exact greedy parity).
-- **`400K`:** exact match `32.22 s` (`31.34 s` request) cold / `~0.45 s` warm + `smoke900` `100.0%` (`0%` leaks); `I-7` (`2×20×45K`) `40/40` (`ttft_p50` `531.9` / `532.9 ms`, `0` leaks).
+- **`400K`:** exact match `32.22 s` (`31.34 s` request) cold / `0.45 s` warm + `smoke900` `100.0%` (`0%` leaks); `I-7` (`2×20×45K`) `40/40` (`ttft_p50` `531.9` / `532.9 ms`, `0` leaks).
 - **Quality & isolation (`BGEND_MISMATCH=0`, `0` Xids):** `Suite A 5/5` byte-identical logits (`0` nonfinite) · `Suite B 100.0%` greedy / `98.61%` sampled / `95.83%` nothink · `Suite C` `16/16` coding, `12/12` tools, `23/23` repo, `36/36` long-ctx · `Suite D 8/8` (`MTP alpha 0.5894–0.6708`) · `Challenge-20 18/20` (`90.0%`, `curated12 12/12`) · `EvalPlus 11/12` (`91.67%`) · `7-Pillar` `P2 120/120 (20K–491K c=1/c=8), P3 32/32 (100%), P4 4/4, P6 8/8 (256/256), P7 32/32`. Opt-out (`STRATA_BATCH_ADMIT` unset): `10/10` greedy parity with `0` `BADMIT` commands.
 
 ---
@@ -47,7 +243,7 @@ Phase 1.2 (`--mtp-draft-vocab draft_vocab_en_ar.bin` `49,281` tokens, `answer_ro
 ## 2026-11-26 — Piped-Read / Prompt-Attention Profile
 
 Opt-in `STRATA_PIPED_READ_LEAD_IN_MIN_TOKENS`, `STRATA_QSA_PROMPT_ATTN_SHARED_KV`, `STRATA_PF_FUSED_PER_FORMAT_OCC`, `STRATA_PF_FP8_PAD_SMALL_T=1`:
-- **`burst65` (`c=8`):** warm p50 `913.19 ms` (vs `1352.58 ms` baseline / `1230.99 ms` prior served, `-25.8%` to `-32.5%`), cold p50 `3645.04 ms`, warm p95 `1329.71 ms`, `280.31` TPM, `8/8` needles, `1724 MiB` min free VRAM.
+- **`burst65` (`c=8`):** warm p50 `913.19 ms` (vs `1352.58 ms` unflagged baseline / `1230.99 ms` pre-lever `2026-11-26` profile, `-25.8%` to `-32.5%`), cold p50 `3645.04 ms`, warm p95 `1329.71 ms`, `280.31` TPM, `8/8` needles, `1724 MiB` min free VRAM.
 - **`burst196` (`c=8`):** cold p50 `10558.74 ms`, warm p50 `1274.78 ms`, `237.48` TPM (`+6.3%` vs `223.38`), `8/8` needles. `400K` exact match `31.32 s` cold / `0.45 s` warm.
 - **Quality:** `Suite A 5/5` · `Suite B 100% / 0.9583` · `Suite C1..C4 all pass` · `Suite D 8/8` · `Challenge-20 14/20` · `7-Pillar P2 119/120, P3 100/93.8/100, P4 4/4, P6 8/8 (256/256), P7 32/32`.
 
@@ -57,7 +253,7 @@ Opt-in `STRATA_PIPED_READ_LEAD_IN_MIN_TOKENS`, `STRATA_QSA_PROMPT_ATTN_SHARED_KV
 
 ---
 
-## Quality Parity Summary (`challenge-first` Baseline)
+## Quality Parity Summary (`2026-11-18` `challenge-first` Baseline vs. Vanilla)
 
 - **Suite B (`13/13 PASS`):** `100.0%` self-determinism · `24/24` (`100.0%`) think-greedy · `98.6%` think-sampled (vs `97.2%` Vanilla) · `0` empty answers & `0` repetition loops (vs `2` & `2` Vanilla).
 - **Suite C (`8/8 PASS`):** `13/16` executed coding with `0` compile/syntax errors (vs `12/16`) · `12/12` (`100.0%`) OpenAI tool calls · `23/23` (`100.0%`) multi-turn repo adherence · `36/36` (`100.0%`) long-context accuracy.
