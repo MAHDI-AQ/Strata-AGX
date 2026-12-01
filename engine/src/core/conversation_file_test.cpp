@@ -18,7 +18,9 @@
 #include <vector>
 #ifndef _WIN32
 #include <sys/resource.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -766,6 +768,176 @@ int main() {
         check(slurp(target) == std::vector<char>(7, 't'), "the link's target is untouched");
         struct stat st {};
         check(::stat(link.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "the session file is mode 0600");
+    }
+#endif
+
+    // ---- STRSESS\x02 multi-stage round-trip, dead_fp16 materialization, chunk-hash fail-closed, flock, wait_all_pending ----
+#ifndef _WIN32
+    {
+        const fs::path v2dir = dir / "v2_tests";
+        fs::create_directories(v2dir / "tmp");
+        const std::string key_a(64, 'a');
+        const std::string key_b(64, 'b');
+
+        auto make_stage = [&](int s_idx, size_t tokens, bool with_draft) {
+            SavedConversation st;
+            for (size_t i = 0; i < st.geometry.size(); ++i) st.geometry[i] = int64_t(200 + s_idx * 10 + i);
+            st.layer_lo = s_idx * 12; st.layer_hi = (s_idx + 1) * 12;
+            st.cvec = true;
+            st.live = checkpoint(tokens, uint8_t(10 + s_idx));
+            // Populate real FP32 floats in `dead` and intentionally poison `dead_fp16` with stale garbage.
+            st.live.dead.resize(8 * sizeof(float));
+            for (size_t k = 0; k < 8; ++k) {
+                const float val = (k % 2 == 0 ? 1.5f : -0.25f) * float(k + 1 + s_idx);
+                std::memcpy(st.live.dead.data() + k * sizeof(float), &val, sizeof(float));
+            }
+            st.live.dead_fp16 = {0xDEAD, 0xBEEF, 0xCAFE, 0xBABE}; // stale garbage: MUST NOT be serialized!
+            st.live.gdn = bytes_of(s_idx == 0 ? (5u << 20) + 123 : (1u << 19) + 77, uint8_t(33 + s_idx));
+            st.checkpoints.push_back(checkpoint(tokens / 2, uint8_t(50 + s_idx)));
+            st.checkpoints[0].dead = st.live.dead;
+            st.checkpoints[0].dead_fp16 = {0x1234, 0x5678};
+
+            // Main QSA layer with idx_fp16 (pooled = pooled_rows * idx_dim * 2 bytes)
+            ConversationKv qsa;
+            qsa.format = 2; qsa.cells = 512; qsa.heads = 2; qsa.head_dim = 128;
+            qsa.page_size = 64; qsa.pooled_rows = 4; qsa.idx_dim = 64;
+            qsa.k = pattern(s_idx == 0 ? (5u << 20) + 17 : 8192, uint8_t(1 + s_idx));
+            qsa.v = pattern(8192, uint8_t(2 + s_idx));
+            qsa.k_scale = pattern(256, uint8_t(3 + s_idx));
+            qsa.v_scale = pattern(256, uint8_t(4 + s_idx));
+            qsa.pooled = pattern(4 * 64 * 2, uint8_t(5 + s_idx));
+            st.kv.push_back(std::move(qsa));
+
+            if (with_draft) {
+                ConversationKv draft_kv;
+                draft_kv.format = 2; draft_kv.cells = 512; draft_kv.heads = 1; draft_kv.head_dim = 128;
+                draft_kv.page_size = 64; draft_kv.pooled_rows = 0; draft_kv.idx_dim = 0;
+                draft_kv.k = pattern(4096, 77);
+                draft_kv.v = pattern(4096, 78);
+                draft_kv.k_scale = pattern(128, 79);
+                draft_kv.v_scale = pattern(128, 80);
+                st.kv.push_back(std::move(draft_kv));
+            }
+            return st;
+        };
+
+        SavedConversation multi = make_stage(0, 600, false);
+        multi.stage_images.push_back(make_stage(1, 600, false));
+        multi.stage_images.push_back(make_stage(2, 600, false));
+        multi.stage_images.push_back(make_stage(3, 600, true));
+
+        // Attach async DMA pending tokens across stage 0, kv, and stage_images to verify mandatory join!
+        std::atomic<int> joined_count{0};
+        auto mk_tok = [&]() {
+            return std::shared_ptr<void>(new int(1), [&](void* ptr) {
+                joined_count.fetch_add(1);
+                delete static_cast<int*>(ptr);
+            });
+        };
+        multi.pending = mk_tok();
+        multi.live_pending = mk_tok();
+        multi.kv[0].pending = mk_tok();
+        multi.stage_images[2].pending = mk_tok();
+        multi.stage_images[2].live_pending = mk_tok();
+        multi.stage_images[2].kv.back().pending = mk_tok();
+
+        const fs::path v2path = v2dir / (key_a + ".strsess");
+        SessionV2WriteOptions wo;
+        wo.session_key = key_a;
+        wo.parent_base_key = key_b;
+        wo.is_immutable_base = true;
+        wo.io_threads = 4;
+        wo.tmp_dir = (v2dir / "tmp").string();
+        wo.shard_lock_path = (v2dir / ".shard.lock").string();
+        wo.layer_split = {14, 27, 39, 64};
+
+        size_t v2_written = 0;
+        check(session_file_write_v2(v2path.string(), multi, id, v2_written, error, wo), "v2 multi-stage write");
+        check(joined_count.load() == 6, "v2 write joined all 6 async DMA pending tokens across stages");
+        check(v2_written % 4096 == 0 && v2_written > (10u << 20), "v2 file is 4096B-aligned multi-chunk");
+
+        SessionV2HeaderInfo hinfo;
+        check(session_file_probe_v2(v2path.string(), hinfo, error), "v2 probe succeeds");
+        check(hinfo.version == 2 && hinfo.stage_count == 4 && hinfo.seq_len == 600 &&
+              (hinfo.flags & kSessV2FlagImmutableBase) != 0 &&
+              (hinfo.flags & kSessV2FlagStageImages) != 0 &&
+              (hinfo.flags & kSessV2FlagMtpDraft) != 0 &&
+              (hinfo.flags & kSessV2FlagIdxFp16) != 0, "v2 header flags/counts/seq_len exact");
+
+        SavedConversation back;
+        size_t v2_read = 0;
+        SessionV2ReadOptions ro;
+        ro.io_threads = 4;
+        ro.expect_seq = 600;
+        ro.expect_token_sha256_hex = session_tokens_sha256_hex(multi.live.ids);
+        check(session_file_read_v2(v2path.string(), id, back, v2_read, error, {}, ro), "v2 multi-stage read");
+        check(v2_read == v2_written && back.stage_images.size() == 3 && back.is_immutable_base, "v2 stage count and flags match");
+        check(same_checkpoint(multi.live, back.live) && multi.live.gdn == back.live.gdn, "v2 stage 0 matches");
+        check(multi.stage_images[2].live.gdn == back.stage_images[2].live.gdn, "v2 stage 3 gdn matches");
+        check(same(multi.stage_images[2], back.stage_images[2]), "v2 stage 3 + mtp draft kv matches");
+
+        std::vector<uint16_t> expected_fp16;
+        session_materialize_dead_fp16(multi.live, expected_fp16);
+        check(back.live.dead_fp16 == expected_fp16 && back.live.dead_fp16 != multi.live.dead_fp16,
+              "v2 materialized fresh dead_fp16 instead of serializing stale dead_fp16");
+
+        // Fail-closed: corrupt 1 byte inside interior 4 MiB chunk #1 (past header + chunk 0) -> MUST fail!
+        {
+            const fs::path bad_chunk = v2dir / "bad_chunk.strsess";
+            fs::copy_file(v2path, bad_chunk, fs::copy_options::overwrite_existing);
+            {
+                std::fstream f(bad_chunk, std::ios::in | std::ios::out | std::ios::binary);
+                f.seekp(static_cast<std::streamoff>(kSessV2HeaderBytes + kSessV2ChunkBytes + 77));
+                char c = 0;
+                f.read(&c, 1);
+                f.seekp(static_cast<std::streamoff>(kSessV2HeaderBytes + kSessV2ChunkBytes + 77));
+                c ^= 0x5A;
+                f.write(&c, 1);
+            }
+            SavedConversation untouched = sample();
+            check(!session_file_read_v2(bad_chunk.string(), id, untouched, v2_read, error) &&
+                  same(untouched, sample()), "v2 chunk-hash corruption fails closed without modifying target");
+        }
+
+        // Fail-closed: corrupt STRSEND\x02 trailer, wrong config_fp, wrong expect_sha, file size > limit
+        {
+            const fs::path bad_end = v2dir / "bad_end.strsess";
+            fs::copy_file(v2path, bad_end, fs::copy_options::overwrite_existing);
+            {
+                std::fstream f(bad_end, std::ios::in | std::ios::out | std::ios::binary);
+                f.seekp(-2, std::ios::end);
+                char z = 0;
+                f.write(&z, 1);
+            }
+            SavedConversation dummy;
+            check(!session_file_read_v2(bad_end.string(), id, dummy, v2_read, error), "v2 bad STRSEND trailer refused");
+            check(!session_file_read_v2(v2path.string(), SessionFileIdentity{id.model, id.config + 1}, dummy, v2_read, error),
+                  "v2 config_fp mismatch refused");
+            SessionV2ReadOptions bad_ro;
+            bad_ro.expect_seq = 601;
+            check(!session_file_read_v2(v2path.string(), id, dummy, v2_read, error, {}, bad_ro), "v2 expect_seq mismatch refused");
+            SessionReadLimits small_lim;
+            small_lim.max_file_bytes = 1u << 20;
+            check(!session_file_read_v2(v2path.string(), id, dummy, v2_read, error, small_lim), "v2 max_file_bytes refused");
+        }
+
+        // flock LOCK_EX blocks LOCK_SH|LOCK_NB reader; releasing allows read and futimens bumps mtime
+        {
+            const int lfd = ::open(v2path.c_str(), O_RDWR);
+            check(lfd >= 0 && ::flock(lfd, LOCK_EX) == 0, "acquire exclusive flock for test");
+            SavedConversation dummy;
+            check(!session_file_read_v2(v2path.string(), id, dummy, v2_read, error),
+                  "v2 reader fails closed under active LOCK_EX");
+            ::flock(lfd, LOCK_UN);
+            ::close(lfd);
+
+            struct timespec old_ts[2] = {{1700000000, 0}, {1700000000, 0}};
+            check(::utimensat(AT_FDCWD, v2path.c_str(), old_ts, 0) == 0, "set old mtime");
+            check(session_file_read_v2(v2path.string(), id, dummy, v2_read, error), "v2 read succeeds after LOCK_UN");
+            struct stat st_after{};
+            check(::stat(v2path.c_str(), &st_after) == 0 && st_after.st_mtim.tv_sec > 1700000000,
+                  "v2 read bumps mtime via futimens under noatime");
+        }
     }
 #endif
 

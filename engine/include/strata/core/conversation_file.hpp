@@ -10,6 +10,7 @@
 #include "strata/core/conversation_cache.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -239,5 +240,106 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
 // folder (\\server\share\dir\) and gives a drive root (C:\); empty for a bare file name (the current folder).
 std::string session_free_space_dir(const std::string& path, bool windows_rules);
+
+// ---- STRSESS\x02 persistent multi-stage container & parallel O_DIRECT I/O (STRATA_NVME_PERSIST=1) ----
+
+inline constexpr uint32_t kSessV2HeaderBytes = 12288;   // 3 x 4096 B
+inline constexpr uint32_t kSessV2FooterBytes = 4096;    // 1 x 4096 B
+inline constexpr uint32_t kSessV2AlignBytes  = 4096;
+inline constexpr uint32_t kSessV2ChunkBytes  = 4u << 20; // 4 MiB default chunk
+inline constexpr uint32_t kSessV2MaxChunks   = 1248;     // up to ~4.99 GiB at 4 MiB/chunk (8 MiB above)
+inline constexpr uint32_t kSessV2MaxSections = 64;
+
+enum SessV2Flags : uint32_t {
+    kSessV2FlagStageImages   = 1u << 0,
+    kSessV2FlagMtpDraft      = 1u << 1,
+    kSessV2FlagIdxFp16       = 1u << 2,
+    kSessV2FlagImmutableBase = 1u << 3,
+    kSessV2FlagTailState     = 1u << 4,
+    kSessV2FlagGdn           = 1u << 5,
+};
+
+enum class SessV2SectionKind : uint32_t {
+    TokenIds  = 1,
+    StageMeta = 2,
+    TailState = 3,
+    GdnState  = 4,
+    IdxFp16   = 5,
+    QsaKv     = 6,
+    MtpDraft  = 7,
+};
+
+struct SessV2SectionEntry {
+    uint32_t kind = 0;       // SessV2SectionKind
+    uint32_t stage = 0;      // 0..stage_count-1
+    uint64_t offset = 0;     // payload-relative byte offset
+    uint64_t bytes = 0;      // logical byte length
+    uint64_t hash64 = 0;     // section hash64
+};
+static_assert(sizeof(SessV2SectionEntry) == 32);
+
+struct SessionV2WriteOptions {
+    uint64_t min_free_bytes = 0;
+    bool durable = true;
+    bool is_immutable_base = false;
+    bool materialize_idx_fp16 = true;
+    int io_threads = 0;                         // 0 -> STRATA_SPILL_IO_THREADS (default 8)
+    std::string session_key;                    // 64-hex (or hashed if non-64-hex)
+    std::string parent_base_key;                // optional 64-hex
+    std::array<int64_t, 4> layer_split{};       // optional split info
+    std::string tmp_dir;                        // optional v2/tmp dir for staging .tmp
+    std::string shard_lock_path;                // optional .shard.lock path
+    std::atomic<bool>* cancel = nullptr;        // checked between 4 MiB chunks
+    std::atomic<bool>* cancel2 = nullptr;       // per-image cancel token
+    std::atomic<int>* preempt_readers = nullptr;// >0 => background writer pauses between chunks
+    bool is_background = false;                 // if true, respects preempt_readers
+};
+
+struct SessionV2ReadOptions {
+    int io_threads = 0;                         // 0 -> STRATA_SPILL_IO_THREADS (default 8)
+    uint64_t max_file_bytes = 0;                // 0 -> STRATA_NVME_MAX_FILE_BYTES (default 6 GiB)
+    int64_t expect_seq = -1;                    // >= 0 => require live seq_len == expect_seq
+    std::string expect_token_sha256_hex;        // optional 64-hex SHA-256 check on token_ids
+    bool touch_mtime = true;                    // futimens(UTIME_NOW) under noatime
+    std::atomic<bool>* cancel = nullptr;
+    std::atomic<int>* active_readers = nullptr; // incremented while reading (Read-preempts-Write QoS)
+};
+
+struct SessionV2HeaderInfo {
+    uint32_t version = 0;
+    uint32_t flags = 0;
+    uint32_t stage_count = 0;
+    uint32_t chunk_bytes = 0;
+    uint32_t chunk_count = 0;
+    uint64_t model_fp = 0;
+    uint64_t config_fp = 0;
+    uint64_t seq_len = 0;
+    uint64_t payload_bytes = 0;
+    uint64_t total_file_bytes = 0;
+    uint64_t created_unix_s = 0;
+    std::array<uint8_t, 32> token_ids_sha256{};
+    std::array<uint8_t, 32> session_key{};
+    std::array<uint8_t, 32> parent_base_key{};
+};
+
+uint16_t session_float_to_fp16(float v);
+void session_materialize_dead_fp16(const ConversationCheckpoint& c, std::vector<uint16_t>& out);
+std::array<uint8_t, 32> session_tokens_sha256(const std::vector<int32_t>& ids);
+std::string session_tokens_sha256_hex(const std::vector<int32_t>& ids);
+std::array<uint8_t, 32> session_sha256_bytes(const void* data, size_t n);
+std::string session_sha256_hex(const void* data, size_t n);
+uint64_t session_nvme_max_file_bytes();
+int session_spill_io_threads();
+bool session_nvme_persist_enabled();
+
+bool session_file_write_v2(const std::string& path, const SavedConversation& image, const SessionFileIdentity& id,
+                           size_t& bytes, std::string& error, const SessionV2WriteOptions& options = {},
+                           SessionStatus* status = nullptr);
+
+bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
+                          size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
+                          const SessionV2ReadOptions& v2_options = {}, SessionStatus* status = nullptr);
+
+bool session_file_probe_v2(const std::string& path, SessionV2HeaderInfo& info, std::string& error);
 
 } // namespace strata::core

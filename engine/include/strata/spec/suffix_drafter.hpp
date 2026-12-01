@@ -40,6 +40,7 @@ public:
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
     uint64_t hash64() const { return hash64_; }
+    uint32_t epoch() const { return epoch_; }
     static uint64_t step_hash64(uint64_t h, int32_t tok);
 
 private:

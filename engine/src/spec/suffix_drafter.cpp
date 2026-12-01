@@ -42,13 +42,12 @@ void SuffixDrafter::reset() {
     hist_.clear();
     last_match_ = 0;
     hash64_ = 0;
-    if (epoch_mode_) {
-        if (++epoch_ == 0) {
-            std::fill(table_.begin(), table_.end(), Slot{});
-            epoch_ = 1;
-        }
+    if (++epoch_ == 0) {
+        std::fill(table_.begin(), table_.end(), Slot{});
+        epoch_ = 1;
         return;
     }
+    if (epoch_mode_) return;
     std::fill(table_.begin(), table_.end(), Slot{});
 }
 

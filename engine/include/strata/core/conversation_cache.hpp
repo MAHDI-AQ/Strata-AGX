@@ -6,11 +6,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -111,7 +115,7 @@ struct ConversationKv {
     // that copy and releases the slot.  This layer's own token (not shared): the layers outlive their image when they
     // are retained for the next park (ConversationCache::retain), and go in any order.  Last member: it goes before
     // any buffer.
-    std::shared_ptr<void> pending;
+    mutable std::shared_ptr<void> pending;
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();
     }
@@ -269,9 +273,68 @@ struct SavedConversation {
     std::vector<SavedConversation> stage_images;
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
-    std::shared_ptr<void> pending;
+    mutable std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
-    std::shared_ptr<void> live_pending;
+    mutable std::shared_ptr<void> live_pending;
+
+    // Persistent NVMe metadata & I/O pin coordination (zero overhead when STRATA_NVME_PERSIST=0).
+    struct IoGuard {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<int> io_refcount{0};
+        std::atomic<bool> io_cancel{false};
+        std::atomic<uint64_t> nvme_clean_seq{0};
+        std::atomic<uint64_t> admission_pin_until_ms{0};
+    };
+    std::string nvme_key;
+    std::string parent_base_key;
+    bool is_immutable_base = false;
+    bool from_nvme = false;
+    mutable std::shared_ptr<IoGuard> io_guard;
+
+    IoGuard& ensure_io_guard() const {
+        if (!io_guard) io_guard = std::make_shared<IoGuard>();
+        return *io_guard;
+    }
+    struct IoPin {
+        std::shared_ptr<IoGuard> g;
+        explicit IoPin(const SavedConversation& s) : g(s.io_guard ? s.io_guard : (s.io_guard = std::make_shared<IoGuard>())) {
+            g->io_refcount.fetch_add(1, std::memory_order_acq_rel);
+        }
+        IoPin(const IoPin&) = delete;
+        IoPin& operator=(const IoPin&) = delete;
+        IoPin(IoPin&& o) noexcept : g(std::move(o.g)) {}
+        ~IoPin() {
+            if (g) {
+                std::lock_guard<std::mutex> lk(g->mu);
+                if (g->io_refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    g->cv.notify_all();
+                }
+            }
+        }
+    };
+    void wait_io_idle(bool cancel_inflight = false) const {
+        if (!io_guard) return;
+        if (cancel_inflight) io_guard->io_cancel.store(true, std::memory_order_release);
+        std::unique_lock<std::mutex> lk(io_guard->mu);
+        io_guard->cv.wait(lk, [&] { return io_guard->io_refcount.load(std::memory_order_acquire) == 0; });
+    }
+    /// Join all async GPU->host DMA copies on this image and every stage_image before any CPU/NVMe read.
+    void wait_all_pending() const {
+        live_pending.reset();
+        pending.reset();
+        for (const auto& k : kv) k.pending.reset();
+        for (const auto& s : stage_images) s.wait_all_pending();
+    }
+    static uint64_t steady_ms_now() {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    bool admission_pinned() const {
+        if (!io_guard) return false;
+        const uint64_t until = io_guard->admission_pin_until_ms.load(std::memory_order_acquire);
+        return until != 0 && steady_ms_now() < until;
+    }
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -349,6 +412,15 @@ public:
     /// instead of being destroyed (its RAM is freed when the sink returns).  Not for the copies drop_superseded() drops (the
     /// outgoing chain holds them) or for clear() (#879: after non-finite logits nothing is kept).  Empty: as before.
     void set_evict_sink(std::function<void(SavedConversation&&)> sink) { sink_ = std::move(sink); }
+    void set_shared_evict_sink(std::function<void(std::shared_ptr<SavedConversation>)> sink) { shared_sink_ = std::move(sink); }
+    void set_ram_cap_bytes(size_t cap_bytes) {
+        if (cap_bytes > 0 && (budget_ == 0 || cap_bytes < budget_)) budget_ = cap_bytes;
+    }
+    std::vector<std::string> take_evicted_keys() {
+        std::vector<std::string> out;
+        out.swap(evicted_keys_);
+        return out;
+    }
     size_t pool_idle_bytes() const { return pool_ != nullptr ? pool_->idle_bytes() : 0; }
     /// What the cache holds in RAM: its images, the retained K/V and the pool's idle bytes
     size_t resident_bytes() const { return bytes() + pool_idle_bytes(); }
@@ -357,7 +429,7 @@ public:
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
     int64_t longest_tokens() const {
         int64_t n = 0;
-        for (const auto& e : entries_) n = std::max<int64_t>(n, (int64_t) e.live.ids.size());
+        for (const auto& ep : entries_) n = std::max<int64_t>(n, (int64_t) ep->live.ids.size());
         return n;
     }
 
@@ -405,7 +477,7 @@ public:
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
-            const auto& e = entries_[i];
+            const auto& e = *entries_[i];
             if (e.cvec != cvec) continue;
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
@@ -421,7 +493,8 @@ public:
     /// same pictures, same steering): see conversation_covers.  Read-only; no LRU effect.
     template<class Token>
     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
-        for (const auto& e : entries_) {
+        for (const auto& ep : entries_) {
+            const auto& e = *ep;
             if (e.cvec != cvec) continue;
             if (conversation_covers(e.live, ids, images)) return true;
             for (const auto& c : e.checkpoints)
@@ -431,9 +504,11 @@ public:
     }
 
     SavedConversation take(size_t index) {
-        SavedConversation out = std::move(entries_.at(index));
-        bytes_ -= out.bytes();
+        std::shared_ptr<SavedConversation> ptr = std::move(entries_.at(index));
+        bytes_ -= ptr->bytes();
         erase(index);
+        ptr->wait_io_idle(true);
+        SavedConversation out = std::move(*ptr);
         return out;
     }
 
@@ -448,7 +523,7 @@ public:
     bool borrows(const Match& m) const {
         if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
         size_t deepest = 0;
-        for (const auto& c : entries_[m.index].checkpoints) {
+        for (const auto& c : entries_[m.index]->checkpoints) {
             if (c.pinned && (int64_t) c.ids.size() <= m.tokens) return false;
             deepest = std::max(deepest, c.ids.size());
         }
@@ -463,7 +538,35 @@ public:
     }
     const SavedConversation* find(uint64_t serial) const {
         const size_t i = index_of(serial);
-        return i == SIZE_MAX ? nullptr : &entries_[i];
+        return i == SIZE_MAX ? nullptr : entries_[i].get();
+    }
+    std::shared_ptr<SavedConversation> find_shared(uint64_t serial) const {
+        const size_t i = index_of(serial);
+        return i == SIZE_MAX ? nullptr : entries_[i];
+    }
+    size_t index_of_nvme_key(const std::string& key) const {
+        if (key.empty()) return SIZE_MAX;
+        for (size_t i = entries_.size(); i-- > 0;)
+            if (entries_[i]->nvme_key == key) return i;
+        return SIZE_MAX;
+    }
+    std::shared_ptr<SavedConversation> find_by_nvme_key(const std::string& key) const {
+        const size_t i = index_of_nvme_key(key);
+        return i == SIZE_MAX ? nullptr : entries_[i];
+    }
+    void pin_admission(uint64_t serial, uint64_t duration_ms = 30000) {
+        const size_t i = index_of(serial);
+        if (i == SIZE_MAX) return;
+        entries_[i]->ensure_io_guard().admission_pin_until_ms.store(
+            duration_ms ? SavedConversation::steady_ms_now() + duration_ms : 0, std::memory_order_release);
+    }
+    void unpin_admission(const std::string& key) {
+        if (key.empty()) return;
+        for (auto& ep : entries_) {
+            if (ep->nvme_key == key && ep->io_guard) {
+                ep->io_guard->admission_pin_until_ms.store(0, std::memory_order_release);
+            }
+        }
     }
     // While a borrowed entry (the donor) is being restored, parking the outgoing conversation must not evict or drop
     // it: guard() it.  When the outgoing image fits only without it, make_room refuses before evicting anything and
@@ -479,13 +582,15 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        auto stays = [&](size_t i) {
+            return entries_[i]->pinned() || entries_[i]->admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_);
+        };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
             size_t kept = 0, kept_bytes = 0;
             for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
+                if (stays(i)) { ++kept; kept_bytes += entries_[i]->bytes(); }
             if (kept >= slots_ || kept_bytes > budget_ - held - incoming) { guard_blocked_ = true; return false; }
         }
         {
@@ -494,7 +599,7 @@ public:
             // the loop below evicted every other conversation (and the retained K/V) and then refused anyway.
             size_t kept = 0, kept_bytes = 0;
             for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
+                if (stays(i)) { ++kept; kept_bytes += entries_[i]->bytes(); }
             if (kept >= slots_ || kept_bytes > budget_ - held - incoming) return false;
         }
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
@@ -526,7 +631,8 @@ public:
     /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
     size_t oldest_evictable_bytes() const {
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
+            if (!entries_[i]->pinned() && !entries_[i]->admission_pinned() && !(guarded_ != 0 && serials_[i] == guarded_))
+                return entries_[i]->bytes();
         return 0;
     }
     /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_oldest() could give back in all - every parked entry
@@ -535,7 +641,8 @@ public:
     size_t evictable_bytes() const {
         size_t n = 0;
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+            if (!entries_[i]->pinned() && !entries_[i]->admission_pinned() && !(guarded_ != 0 && serials_[i] == guarded_))
+                n += entries_[i]->bytes();
         return n;
     }
 
@@ -543,6 +650,9 @@ public:
     // may carry the poison.  Returns how many were parked.
     size_t clear() {
         const size_t n = entries_.size();
+        for (const auto& ep : entries_) {
+            if (ep && !ep->nvme_key.empty()) record_evicted_key(ep->nvme_key);
+        }
         entries_.clear();
         serials_.clear();
         bytes_ = 0;
@@ -570,13 +680,14 @@ public:
         };
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
-            const auto& e = entries_[i];
+            const auto& e = *entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
             if (e.cvec == cvec && deepest && !deepest->ids.empty() && held(*deepest) &&
                 !(guarded_ != 0 && serials_[i] == guarded_)) {
                 bytes_ -= e.bytes();
+                if (!e.nvme_key.empty()) record_evicted_key(e.nvme_key);
                 erase(i);
                 ++dropped;
                 continue;
@@ -601,7 +712,7 @@ public:
             return false;
         };
         for (size_t i = 0; i < entries_.size(); ++i) {
-            const auto& e = entries_[i];
+            const auto& e = *entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
@@ -621,7 +732,8 @@ public:
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
         size_t longest = 0;
-        for (const auto& e : entries_) {
+        for (const auto& ep : entries_) {
+            const auto& e = *ep;
             if (e.cvec != cvec) continue;
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
@@ -637,7 +749,8 @@ public:
     size_t parked_covered_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                                  const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
         size_t longest = parked_prefix_tokens(ids, images, checkpoints, cvec);
-        for (const auto& e : entries_) {
+        for (const auto& ep : entries_) {
+            const auto& e = *ep;
             if (e.cvec != cvec || e.live.ids.empty() || e.live.ids.size() > ids.size()) continue;
             if (!std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) continue;
             if (e.live.imgs.size() > images.size()) continue;
@@ -649,14 +762,23 @@ public:
         return longest;
     }
 
-    bool put(SavedConversation&& image, size_t held = 0) {
-        const size_t n = image.bytes();
+    bool put(SavedConversation&& image, size_t held = 0, uint64_t* serial_out = nullptr) {
+        auto ptr = std::make_shared<SavedConversation>(std::move(image));
+        return put_shared(std::move(ptr), held, serial_out);
+    }
+    bool put_shared(std::shared_ptr<SavedConversation> ptr, size_t held = 0, uint64_t* serial_out = nullptr) {
+        if (!ptr) return false;
+        const size_t n = ptr->bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+        if (!ptr->is_immutable_base) {
+            drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec);
+        }
         if (!make_room(n, held)) return false;
-        entries_.push_back(std::move(image));
-        serials_.push_back(next_serial_++);
+        const uint64_t ser = next_serial_++;
+        entries_.push_back(std::move(ptr));
+        serials_.push_back(ser);
         bytes_ += n;
+        if (serial_out) *serial_out = ser;
         return true;
     }
 
@@ -672,12 +794,18 @@ private:
     bool drop_oldest() {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            bytes_ -= entries_[i].bytes();
-            SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
+            if (entries_[i]->pinned() || entries_[i]->admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            std::shared_ptr<SavedConversation> victim = std::move(entries_[i]);
+            bytes_ -= victim->bytes();
+            if (!victim->nvme_key.empty()) record_evicted_key(victim->nvme_key);
             erase(i);
             ++evictions_;
-            if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
+            if (shared_sink_) {
+                shared_sink_(std::move(victim));
+            } else if (sink_) {
+                victim->wait_io_idle(true);
+                sink_(std::move(*victim));   // (its RAM is freed when the sink is done with it)
+            }
             return true;
         }
         return false;
@@ -686,15 +814,22 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
     }
+    void record_evicted_key(const std::string& key) {
+        if (key.empty()) return;
+        if (evicted_keys_.size() >= 4096) evicted_keys_.erase(evicted_keys_.begin());
+        evicted_keys_.push_back(key);
+    }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
-    std::deque<SavedConversation> entries_; // least recently active first
+    std::deque<std::shared_ptr<SavedConversation>> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;
     bool guard_blocked_ = false;
     ConversationKvReuse reuse_;
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
-    std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
+    std::function<void(SavedConversation&&)> sink_;
+    std::function<void(std::shared_ptr<SavedConversation>)> shared_sink_;
+    std::vector<std::string> evicted_keys_;   // P2: where an evicted conversation goes (set_evict_sink)
 };
 
 } // namespace strata::core

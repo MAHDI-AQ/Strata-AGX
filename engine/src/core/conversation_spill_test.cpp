@@ -267,6 +267,98 @@ int main() {
         }
         sp.close();
     }
+    // ---- Persistent NvmePersistStore & NvmeIoManager (v2/ layout, tmp-only sweep, hydrate, base clone, cancel) ----
+#ifndef _WIN32
+    {
+        const fs::path v2root = root / "persist_v2";
+        const std::string skey(64, 'c');
+        const std::string bkey(64, 'd');
+        const SessionFileIdentity vid{777, 888};
+        {
+            NvmePersistStore store;
+            size_t swept = 0;
+            check(store.open(v2root, err, &swept), "v2 persist store opens");
+            check(fs::is_directory(v2root / "sessions") && fs::is_directory(v2root / "bases") &&
+                  fs::is_directory(v2root / "tmp"), "v2 directory layout created");
+            // Create a fake orphan .tmp file in tmp/
+            {
+                std::ofstream f(v2root / "tmp" / "1234_1_1.tmp");
+                f << "orphan";
+            }
+            size_t swept2 = 0;
+            check(store.open(v2root, err, &swept2) && swept2 == 1 && !fs::exists(v2root / "tmp" / "1234_1_1.tmp"),
+                  "v2 open sweeps tmp/*.tmp orphans");
+        }
+
+        // Write session & base via NvmeIoManager, close, reopen, verify sessions/ & bases/ survive!
+        {
+            NvmeIoManager mgr;
+            check(mgr.start(v2root, vid, {14, 27, 39, 64}, 0, err), "NvmeIoManager starts");
+
+            auto make_img = [](int tok0, size_t ntok) {
+                auto p = std::make_shared<SavedConversation>();
+                for (size_t i = 0; i < ntok; ++i) p->live.ids.push_back(tok0 + static_cast<int32_t>(i));
+                p->live.gdn.assign(65536, 0x2A);
+                p->cvec = true;
+                return p;
+            };
+
+            auto sess_img = make_img(100, 600);
+            auto base_img = make_img(500, 300);
+            check(mgr.enqueue_write(sess_img, skey, false), "enqueue session write");
+            check(mgr.enqueue_write(base_img, bkey, true), "enqueue base write");
+            mgr.wait_writes_idle();
+            check(fs::exists(mgr.store().session_path(skey)), "session file committed in v2/sessions/<2hex>/<64hex>.strsess");
+            check(fs::exists(mgr.store().base_path(bkey)), "base file committed in v2/bases/b_<64hex>.strsess");
+            mgr.shutdown();
+        }
+
+        // Reopen across simulated restart: committed files MUST survive and hydrate cleanly!
+        {
+            NvmeIoManager mgr2;
+            check(mgr2.start(v2root, vid, {14, 27, 39, 64}, 0, err), "NvmeIoManager restarts");
+            check(fs::exists(mgr2.store().session_path(skey)) && fs::exists(mgr2.store().base_path(bkey)),
+                  "sessions/ and bases/ survive shutdown/restart");
+
+            check(mgr2.start_hydrate("req-miss", std::string(64, 'e'), "", -1, "", {}, false) == "MISS",
+                  "missing key returns immediate MISS");
+            check(mgr2.start_hydrate("req-sess", skey, "", 600, "", {}, false) == "QUEUED req-sess",
+                  "existing session returns QUEUED");
+            const std::string clone_key(64, 'f');
+            check(mgr2.start_hydrate("req-clone", clone_key, bkey, 300, "", {}, true) == "QUEUED req-clone",
+                  "base clone returns QUEUED");
+
+            auto wait_poll = [&](const std::string& rid, std::shared_ptr<SavedConversation>& out) {
+                for (int it = 0; it < 200; ++it) {
+                    size_t toks = 0;
+                    std::string perr;
+                    auto st = mgr2.poll_hydrate(rid, out, toks, perr);
+                    if (st == HydratePollState::Ready) return true;
+                    if (st == HydratePollState::Failed || st == HydratePollState::NotFound) return false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                return false;
+            };
+
+            std::shared_ptr<SavedConversation> back_sess, back_clone;
+            check(wait_poll("req-sess", back_sess) && back_sess && back_sess->live.ids.size() == 600 && back_sess->from_nvme,
+                  "session hydrated via NvmeIoManager");
+            check(wait_poll("req-clone", back_clone) && back_clone && back_clone->live.ids.size() == 300 &&
+                  !back_clone->is_immutable_base && back_clone->nvme_key == clone_key && back_clone->parent_base_key == bkey,
+                  "base cloned into private mutable session");
+
+            mgr2.cancel_and_drain_writes();
+            mgr2.wait_writes_idle();
+            bool any_tmp = false;
+            for (auto& x : fs::directory_iterator(v2root / "tmp", ec)) {
+                if (x.path().extension() == ".tmp") any_tmp = true;
+            }
+            check(!any_tmp, "zero .tmp files left after cancel_and_drain_writes");
+            mgr2.shutdown();
+        }
+    }
+#endif
+
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
