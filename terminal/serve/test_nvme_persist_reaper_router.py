@@ -8,6 +8,7 @@ import io
 import json
 import os
 import queue
+import struct
 import sys
 import tempfile
 import threading
@@ -25,9 +26,16 @@ from serve import nvme_session_streamer  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.nvme_reaper import (  # noqa: E402
     NvmeReaper,
+    STRSESS_V2_FOOTER_BYTES,
+    STRSESS_V2_HEADER_BYTES,
+    STRSESS_V2_MAGIC,
+    STRSESS_V2_VERSION,
     base_path,
     normalize_nvme_key,
+    session_hash64,
     session_path,
+    tokens_hash64,
+    tokens_prefix64_hash64,
 )
 from serve.server import ByteTokenizer, Service, SessionLeaseRegistry, StrataEngine, serve  # noqa: E402
 from serve.session_router import (  # noqa: E402
@@ -264,6 +272,7 @@ class TestNvmePersistAndPreAdmit(unittest.TestCase):
             "MISS\n",
             "FAILED bad_crc\n",
             "NVME_CACHE_STATUS ram_slots=1 ram_bytes=1024 ram_cap=4096 evictions=1 evicted_keys=abc\n",
+            "NVME_FLUSH_ALL OK queued=2\n",
             "T 42\n",
             "DONE 1 10 1.0 1.0 stop\n",
         ]
@@ -282,9 +291,9 @@ class TestNvmePersistAndPreAdmit(unittest.TestCase):
             x = eng.nvme_lines.get_nowait()
             if x is not None:
                 nvme_got.append(x.strip())
-        self.assertEqual(len(nvme_got), 7)
+        self.assertEqual(len(nvme_got), 8)
 
-        # Verify 2-phase pre-admit polling + NVME_CACHE_STATUS eviction sync
+        # Verify 2-phase pre-admit polling without NVME_CACHE_STATUS on hot path
         skey = _hex_key("sess-alpha")
         eng.session_leases.acquire("sess-alpha", slot=0, session_key=skey)
         eng.session_leases.demote_to_ram("sess-alpha")
@@ -293,31 +302,215 @@ class TestNvmePersistAndPreAdmit(unittest.TestCase):
 
         def fake_send(cmd: str) -> None:
             sent_cmds.append(cmd)
-            if cmd == "NVME_CACHE_STATUS":
-                eng.nvme_lines.put(
-                    f"NVME_CACHE_STATUS ram_slots=0 ram_bytes=0 ram_cap=4096 evictions=1 evicted_keys={skey}\n"
-                )
-            elif cmd.startswith("NVME_HYDRATE_START "):
+            if cmd.startswith("NVME_HYDRATE_START "):
                 req_id = cmd.split()[1]
                 eng.nvme_lines.put(f"QUEUED {req_id}\n")
             elif cmd.startswith("NVME_HYDRATE_POLL "):
                 poll_count = sum(1 for c in sent_cmds if c.startswith("NVME_HYDRATE_POLL "))
-                eng.nvme_lines.put("PENDING\n" if poll_count == 1 else "READY 64\n")
+                eng.nvme_lines.put("PENDING\n" if poll_count == 1 else "READY 512\n")
 
         eng._send = fake_send
         cancel = threading.Event()
         setattr(cancel, "_strata_session_id", "sess-alpha")
         setattr(cancel, "_strata_nvme_key", skey)
+        prompt_600 = list(range(600))
 
         with mock.patch.dict(os.environ, {"STRATA_NVME_PERSIST": "1"}):
             # Assert ctl is NOT locked during _pre_admit_nvme
             with mock.patch.object(eng, "ctl", eng.ctl):
-                eng._pre_admit_nvme(list(range(100)), cancel)
+                eng._pre_admit_nvme(prompt_600, cancel)
                 self.assertFalse(eng.ctl.locked())
 
-        self.assertEqual(getattr(cancel, "_strata_nvme_hydrated_tokens", 0), 64)
-        self.assertEqual(eng.session_leases.get_lease("sess-alpha")["tier"], "nvme")
+        self.assertEqual(getattr(cancel, "_strata_nvme_hydrated_tokens", 0), 512)
+        self.assertFalse(any(c.startswith("NVME_CACHE_STATUS") for c in sent_cmds))
+        hydrate_cmd = next(c for c in sent_cmds if c.startswith("NVME_HYDRATE_START "))
+        self.assertIn("prompt_len=600", hydrate_cmd)
+        self.assertIn(f"expect_prefix_hash={tokens_prefix64_hash64(prompt_600)}", hydrate_cmd)
         self.assertEqual(sum(1 for c in sent_cmds if c.startswith("NVME_HYDRATE_POLL ")), 2)
+
+        # Verify nvme_cache_status(force=True) still syncs C++ RAM evictions into SessionLeaseRegistry
+        def fake_status_send(cmd: str) -> None:
+            if cmd == "NVME_CACHE_STATUS":
+                eng.nvme_lines.put(
+                    f"NVME_CACHE_STATUS ram_slots=0 ram_bytes=0 ram_cap=4096 evictions=1 evicted_keys={skey}\n"
+                )
+
+        eng._send = fake_status_send
+        with mock.patch.dict(os.environ, {"STRATA_NVME_PERSIST": "1"}):
+            st = eng.nvme_cache_status(force=True)
+        self.assertIsNotNone(st)
+        self.assertEqual(eng.session_leases.get_lease("sess-alpha")["tier"], "nvme")
+
+    @staticmethod
+    def _write_mock_strsess_v2(path: str, tokens: list[int]) -> tuple[int, int]:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        total_bytes = STRSESS_V2_HEADER_BYTES + STRSESS_V2_FOOTER_BYTES
+        hdr = bytearray(STRSESS_V2_HEADER_BYTES)
+        hdr[0:8] = STRSESS_V2_MAGIC
+        struct.pack_into("<II", hdr, 8, STRSESS_V2_VERSION, STRSESS_V2_HEADER_BYTES)
+        struct.pack_into("<Q", hdr, 40, len(tokens))
+        struct.pack_into("<Q", hdr, 64, total_bytes)
+        tok_h64 = tokens_hash64(tokens)
+        p64 = tokens_prefix64_hash64(tokens)
+        struct.pack_into("<Q", hdr, 184, tok_h64)
+        struct.pack_into("<Q", hdr, 224, p64)
+        hdr_hash = session_hash64(hdr, 0)
+        struct.pack_into("<Q", hdr, 248, hdr_hash)
+        with open(path, "wb") as f:
+            f.write(hdr)
+            f.write(b"\x00" * STRSESS_V2_FOOTER_BYTES)
+        return p64, tok_h64
+
+    def test_pre_admit_guard_short_prompt_vram_match_and_four_predicates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = StrataEngine.__new__(StrataEngine)
+            eng.batch = 2
+            eng.slot_busy = [False, False]
+            eng.slot_held = [[], []]
+            eng.ctl = threading.Lock()
+            eng.wlock = threading.Lock()
+            eng.nvme_lines = queue.Queue()
+            eng._nvme_cmd_lock = threading.Lock()
+            eng.TURN_ID = 248045
+            eng.session_leases = SessionLeaseRegistry(cache_dir=tmp)
+            eng.nvme_reaper = NvmeReaper(root_dir=tmp)
+            eng.alive = lambda: True
+
+            sent_cmds: list[str] = []
+
+            def fake_send(cmd: str) -> None:
+                sent_cmds.append(cmd)
+                if cmd.startswith(("NVME_HYDRATE_START ", "NVME_CLONE_BASE ")):
+                    eng.nvme_lines.put(f"QUEUED {cmd.split()[1]}\n")
+                elif cmd.startswith("NVME_HYDRATE_POLL "):
+                    eng.nvme_lines.put("READY 600\n")
+
+            eng._send = fake_send
+
+            skey = _hex_key("guard-sess")
+            with mock.patch.dict(os.environ, {"STRATA_NVME_PERSIST": "1"}):
+                # 1) Short prompt (< 512, e.g. bin=30) -> 0 IPC commands
+                c_short = threading.Event()
+                setattr(c_short, "_strata_session_id", "guard-sess")
+                setattr(c_short, "_strata_nvme_key", skey)
+                eng._pre_admit_nvme(list(range(30)), c_short)
+                self.assertEqual(sent_cmds, [])
+
+                # 2) VRAM match -> 0 IPC commands (no NVME_CACHE_STATUS)
+                prompt_600 = list(range(600))
+                eng.session_leases.acquire("guard-sess", slot=0, held_count=600, token_ids=prompt_600, session_key=skey)
+                eng.slot_held[0] = list(prompt_600)
+                c_vram = threading.Event()
+                setattr(c_vram, "_strata_session_id", "guard-sess")
+                setattr(c_vram, "_strata_nvme_key", skey)
+                eng._pre_admit_nvme(prompt_600 + [777], c_vram)
+                self.assertEqual(sent_cmds, [])
+
+                # Demote to RAM so slot_held no longer owns VRAM; test disk v2 header 4-predicate guard
+                eng.session_leases.demote_to_ram("guard-sess")
+                sess_file = session_path(tmp, skey)
+                stored_700 = list(range(700))
+                self._write_mock_strsess_v2(sess_file, stored_700)
+
+                # 3a) nvme_seq (700) > len(prompt) (600) -> skip hydrate (0 IPC)
+                c_too_long = threading.Event()
+                setattr(c_too_long, "_strata_session_id", "guard-sess")
+                setattr(c_too_long, "_strata_nvme_key", skey)
+                eng._pre_admit_nvme(list(range(600)), c_too_long)
+                self.assertEqual(sent_cmds, [])
+
+                # 3b) prefix64 mismatch -> skip hydrate (0 IPC)
+                c_bad_pfx = threading.Event()
+                setattr(c_bad_pfx, "_strata_session_id", "guard-sess")
+                setattr(c_bad_pfx, "_strata_nvme_key", skey)
+                eng._pre_admit_nvme([9999] + list(range(1, 750)), c_bad_pfx)
+                self.assertEqual(sent_cmds, [])
+
+                # 3c) Exact match (len 750 >= nvme_seq 700, prefix64 + token_hash64 match) -> exact IPC framing
+                stored_600 = list(range(600))
+                p64, h64 = self._write_mock_strsess_v2(sess_file, stored_600)
+                c_ok = threading.Event()
+                setattr(c_ok, "_strata_session_id", "guard-sess")
+                setattr(c_ok, "_strata_nvme_key", skey)
+                prompt_650 = list(range(650))
+                eng._pre_admit_nvme(prompt_650, c_ok)
+                self.assertTrue(any(c.startswith("NVME_HYDRATE_START ") for c in sent_cmds))
+                start_cmd = next(c for c in sent_cmds if c.startswith("NVME_HYDRATE_START "))
+                self.assertIn("prompt_len=650", start_cmd)
+                self.assertIn(f"expect_prefix_hash={p64}", start_cmd)
+                self.assertIn(f"expect_hash64={h64}", start_cmd)
+
+    def test_release_no_demote_nvme_and_close_sends_nvme_flush_all(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"STRATA_NVME_PERSIST": "1", "STRATA_NVME_DEBUG": "0"}):
+                reg = SessionLeaseRegistry(cache_dir=tmp)
+                reg.acquire("s1", slot=0, held_count=100, token_ids=[1, 2, 3])
+                out_buf = io.StringIO()
+                with mock.patch("sys.stdout", out_buf):
+                    lease = reg.release("s1")
+                self.assertIsNotNone(lease)
+                self.assertEqual(lease["tier"], "ram")
+                self.assertIsNone(lease["slot"])
+                self.assertEqual(out_buf.getvalue(), "")
+                self.assertEqual(os.listdir(tmp), [])
+
+            # StrataEngine.close() sends STOP, NVME_FLUSH_ALL, then QUIT when STRATA_NVME_PERSIST=1
+            eng = StrataEngine.__new__(StrataEngine)
+            eng.wlock = threading.Lock()
+            eng.lines = queue.Queue()
+            eng.nvme_lines = queue.Queue()
+            eng._nvme_cmd_lock = threading.Lock()
+            eng.pump = None
+            eng.ended = False
+            eng.closing = False
+            eng.last_err = None
+            eng.log = None
+            eng.progress = None
+            eng.last = {}
+            eng.progress_ms = 0
+            eng.reused = 0
+            eng.alive = lambda: True
+
+            stdin_writes: list[str] = []
+
+            class _FakeStdin:
+                def write(self, data: str) -> int:
+                    stdin_writes.append(data)
+                    return len(data)
+
+                def flush(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    pass
+
+            class _FakeProc:
+                def __init__(self) -> None:
+                    self.stdin = _FakeStdin()
+                    self.stdout = io.StringIO()
+                    self._exited = False
+
+                def poll(self):
+                    return 0 if self._exited else None
+
+                def wait(self, timeout=None):
+                    self._exited = True
+                    return 0
+
+            eng.proc = _FakeProc()
+            flushed_cmds: list[str] = []
+
+            def fake_send(cmd: str) -> None:
+                flushed_cmds.append(cmd)
+                if cmd == "NVME_FLUSH_ALL":
+                    eng.nvme_lines.put("NVME_FLUSH_ALL OK queued=1\n")
+
+            eng._send = fake_send
+            with mock.patch.dict(os.environ, {"STRATA_NVME_PERSIST": "1"}):
+                eng.close()
+
+            self.assertEqual(flushed_cmds, ["NVME_FLUSH_ALL"])
+            self.assertEqual(stdin_writes, ["STOP\n", "QUIT\n"])
 
 
 class TestUnifiedRouterHashV2AndBaseClone(unittest.TestCase):
@@ -771,9 +964,8 @@ class TestUnifiedRouterHashV2AndBaseClone(unittest.TestCase):
                         eng.nvme_lines.put(f"READY {base1.root_len}\n")
 
                 eng._send = fake_send
-                eng._nvme_status_last = time.monotonic()
 
-                # Exact owner hits VRAM slot 0 -> 0 NVMe commands sent
+                # Exact owner hits VRAM slot 0 -> 0 NVMe commands sent (no NVME_CACHE_STATUS)
                 c_owner = threading.Event()
                 setattr(c_owner, "_strata_session_id", "owner-sess")
                 setattr(c_owner, "_strata_nvme_key", skey_owner)
