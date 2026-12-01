@@ -767,6 +767,13 @@ public:
         cv_write_.wait(lk, [&] { return (write_queue_.empty() && !write_busy_) || stop_.load(); });
     }
 
+    bool wait_writes_idle_for(int timeout_ms) {
+        std::unique_lock<std::mutex> lk(mu_);
+        return cv_write_.wait_for(lk, std::chrono::milliseconds(std::max(0, timeout_ms)), [&] {
+            return (write_queue_.empty() && !write_busy_) || stop_.load();
+        });
+    }
+
     void cancel_and_drain_writes() {
         cancel_writes_.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> lk(mu_);
