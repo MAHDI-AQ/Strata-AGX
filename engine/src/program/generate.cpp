@@ -19045,8 +19045,34 @@ int main(int argc, char** argv) {
                         return false;
                     };
                     const auto* draft_ptr = use_mtp ? &mtp.kv_state() : nullptr;
-                    return strata::core::conversation_session_read_limits(
-                        limits, ss, g, draft_ptr, (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), lerr);
+                    limits.stage_limits.clear();
+                    for (size_t k = 0; k < 1 + stages.size(); ++k) {
+                        const strata::core::SessionState& st_s = (k == 0) ? ss : stages[k - 1]->ss;
+                        const strata::core::QsaState* dr_s = nullptr;
+                        if (draft_ptr != nullptr) {
+                            if (k == 0 && (stages.empty() || mtp_first)) dr_s = draft_ptr;
+                            else if (!stages.empty() && !mtp_first && k == stages.size()) dr_s = draft_ptr;
+                        }
+                        strata::core::SessionReadLimits sl;
+                        if (!strata::core::conversation_session_read_limits(
+                                sl, st_s, g, dr_s, (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), lerr)) {
+                            return false;
+                        }
+                        if (k == 0) {
+                            limits.max_tokens = sl.max_tokens;
+                            limits.max_checkpoints = sl.max_checkpoints;
+                            limits.max_kv_layers = sl.max_kv_layers;
+                            limits.geometry = sl.geometry;
+                            limits.layer_range = sl.layer_range;
+                            limits.max_state_bytes = sl.max_state_bytes;
+                            limits.max_kv_bytes = sl.max_kv_bytes;
+                        }
+                        if (!stages.empty()) {
+                            limits.stage_limits.push_back(strata::core::SessionStageReadLimits{
+                                sl.max_kv_layers, sl.geometry, sl.layer_range, sl.max_state_bytes, std::move(sl.max_kv_bytes)});
+                        }
+                    }
+                    return true;
                 };
                 const auto toks_ws = split_ws(line);
                 const std::string& cmd = toks_ws[0];
@@ -19142,6 +19168,8 @@ int main(int argc, char** argv) {
                         std::printf("FAILED not_found\n");
                     } else {
                         for (char& c : herr) if (c == '\n' || c == '\r') c = ' ';
+                        std::fprintf(stderr, "strata nvme: hydrate %s failed: %s\n",
+                                     toks_ws[1].c_str(), herr.empty() ? "hydrate_failed" : herr.c_str());
                         std::printf("FAILED %s\n", herr.empty() ? "hydrate_failed" : herr.c_str());
                     }
                     std::fflush(stdout);
@@ -19410,6 +19438,13 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (t.nvme_restored && t.nvme_conv) {
+                        if (o.kv_resident > 0 && (int64_t) t.nvme_conv->live.ids.size() > o.kv_resident) {
+                            if (!ensure_all_stages_host(b, (int64_t) t.nvme_conv->live.ids.size(), err)) {
+                                std::printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str());
+                                t.ok = false;
+                                continue;
+                            }
+                        }
                         if (!conv_ckpt_pool_env() && bs[(size_t) b].cached) park_slot(b);
                         std::vector<uint8_t> nv_ok(bslot_ss.size(), 0);
                         std::vector<std::string> nv_errs(bslot_ss.size());
@@ -20957,6 +20992,14 @@ int main(int argc, char** argv) {
             if (incoming && incoming->stage_images.size() != stages.size()) {
                 std::fprintf(stderr, "strata serve: conversation cache: discard snapshot (stage count)\n");
                 incoming.reset();
+            }
+            if (incoming && o.kv_resident > 0 && (int64_t) incoming->live.ids.size() > o.kv_resident) {
+                if (!ensure_all_stages_host(-1, (int64_t) incoming->live.ids.size(), err)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: cannot allocate host KV for %zu tokens (%s); discard snapshot\n",
+                                 incoming->live.ids.size(), err.c_str());
+                    incoming.reset();
+                    err.clear();
+                }
             }
             if (incoming) for (size_t i = 0; i < stages.size(); ++i) {
                 const strata::core::OnDevice on(stages[i]->dev);

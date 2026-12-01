@@ -206,6 +206,14 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
 // What a read checks before it allocates.  Every count is checked against the bytes left in the payload and against
 // these limits BEFORE its array is allocated; the defaults accept whatever the payload can hold.  The engine sets all
 // of them from its runtime (conversation_session_read_limits), and then the file size is bounded too.
+struct SessionStageReadLimits {
+    uint64_t max_kv_layers = UINT64_MAX;
+    std::optional<std::array<int64_t, 18>> geometry;
+    std::optional<std::pair<int64_t, int64_t>> layer_range;
+    std::array<uint64_t, 5> max_state_bytes{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+    std::vector<std::array<uint64_t, 5>> max_kv_bytes;
+};
+
 struct SessionReadLimits {
     uint64_t max_file_bytes = UINT64_MAX;
     uint64_t max_tokens = UINT64_MAX;       // token and image counts of the live state and of each checkpoint
@@ -219,6 +227,8 @@ struct SessionReadLimits {
     // per K/V layer (the QSA layers, then the draft): the most bytes of each part (k, v, k_scale, v_scale, pooled).
     // A layer past the end of the list is bounded by the payload only.
     std::vector<std::array<uint64_t, 5>> max_kv_bytes;
+    // optional per-stage limits for multi-stage STRSESS v2 containers (stage 0..n_stages-1)
+    std::vector<SessionStageReadLimits> stage_limits;
     // the RAM PREFLIGHT: asked once the header and identity match and before any payload allocation, with what the
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;

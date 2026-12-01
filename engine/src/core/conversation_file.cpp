@@ -1003,22 +1003,41 @@ uint64_t sat_mul(uint64_t a, uint64_t b) { return a && b > UINT64_MAX / a ? UINT
 
 uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
     const uint64_t open = UINT64_MAX;
-    if (l.max_tokens == open || l.max_checkpoints == open || l.max_kv_layers == open) return l.max_file_bytes;
-    for (uint64_t b : l.max_state_bytes) if (b == open) return l.max_file_bytes;
-    if (l.max_kv_bytes.size() < l.max_kv_layers) return l.max_file_bytes;
-    // one checkpoint: ids (8 + 4 per token), images (8 + 16 per image), five state arrays (8 + bytes), used (8)
-    uint64_t cp = sat_add(16, sat_mul(l.max_tokens, 4 + 16));
-    for (uint64_t b : l.max_state_bytes) cp = sat_add(cp, sat_add(8, b));
-    cp = sat_add(cp, 8);
-    uint64_t n = kHeader + kTrailer + 18 * 8 + 3 * 8;             // geometry, layer range, cvec
-    n = sat_add(n, cp);                                            // live
-    n = sat_add(n, sat_add(8, sat_mul(l.max_checkpoints, cp)));    // checkpoints
-    n = sat_add(n, 8);
-    for (uint64_t i = 0; i < l.max_kv_layers; ++i) {
-        n = sat_add(n, 7 * 8);
-        for (uint64_t b : l.max_kv_bytes[(size_t) i]) n = sat_add(n, sat_add(8, b));
+    if (l.max_tokens == open || l.max_checkpoints == open) return l.max_file_bytes;
+    auto stage_max = [&](const std::array<uint64_t, 5>& max_state_bytes, uint64_t max_kv_layers,
+                         const std::vector<std::array<uint64_t, 5>>& max_kv_bytes) -> uint64_t {
+        if (max_kv_layers == open) return open;
+        for (uint64_t b : max_state_bytes) if (b == open) return open;
+        if (max_kv_bytes.size() < max_kv_layers) return open;
+        // one checkpoint: ids (8 + 4 per token), images (8 + 16 per image), five state arrays (8 + bytes), used (8)
+        uint64_t cp = sat_add(16, sat_mul(l.max_tokens, 4 + 16));
+        for (uint64_t b : max_state_bytes) cp = sat_add(cp, sat_add(8, b));
+        cp = sat_add(cp, 8);
+        uint64_t n = 18 * 8 + 3 * 8;                                   // geometry, layer range, cvec
+        n = sat_add(n, cp);                                            // live
+        n = sat_add(n, sat_add(8, sat_mul(l.max_checkpoints, cp)));    // checkpoints
+        n = sat_add(n, 8);
+        for (uint64_t i = 0; i < max_kv_layers; ++i) {
+            n = sat_add(n, 7 * 8);
+            for (uint64_t b : max_kv_bytes[(size_t) i]) n = sat_add(n, sat_add(8, b));
+        }
+        return n;
+    };
+    if (l.stage_limits.empty()) {
+        const uint64_t st_n = stage_max(l.max_state_bytes, l.max_kv_layers, l.max_kv_bytes);
+        if (st_n == open) return l.max_file_bytes;
+        return std::min(sat_add(kHeader + kTrailer, st_n), l.max_file_bytes);
     }
-    return std::min(n, l.max_file_bytes);
+    uint64_t total = kSessV2HeaderBytes + kSessV2FooterBytes + kSessV2MaxSections * 32;
+    total = sat_add(total, sat_add(8, sat_mul(l.max_tokens, 4)));
+    total = sat_add(total, kSessV2AlignBytes);
+    for (const auto& sl : l.stage_limits) {
+        const uint64_t st_n = stage_max(sl.max_state_bytes, sl.max_kv_layers, sl.max_kv_bytes);
+        if (st_n == open) return l.max_file_bytes;
+        total = sat_add(total, sat_add(st_n, kSessV2AlignBytes * 8));
+    }
+    total = sat_add(total, kSessV2ChunkBytes);
+    return std::min(total, l.max_file_bytes);
 }
 
 uint64_t session_read_peak_bytes(uint64_t file_bytes) {
@@ -1648,42 +1667,53 @@ bool parse_stage_meta(BufReader& rd, std::vector<StageMetaDesc>& out, const Sess
     uint32_t n_stages = 0;
     if (!rd.u32(n_stages)) return false;
     if (n_stages == 0 || n_stages > 64) { error = "session file v2: invalid stage count"; return false; }
+    if (!limits.stage_limits.empty() && n_stages != limits.stage_limits.size()) {
+        error = "session file v2: stage count mismatch";
+        return false;
+    }
     out.resize(n_stages);
-    auto read_cp_meta = [&](StageMetaDesc::CpMeta& m) -> bool {
+    auto read_cp_meta = [&](StageMetaDesc::CpMeta& m, const std::array<uint64_t, 5>& max_state) -> bool {
         uint8_t pin = 0;
         if (!rd.i32s(m.ids, limits.max_tokens) || !rd.imgs(m.imgs, limits.max_tokens) ||
             !rd.u64(m.used) || !rd.u8(pin) ||
             !rd.u64(m.gdn_sz) || !rd.u64(m.ple_sz) || !rd.u64(m.tails_sz) ||
             !rd.u64(m.dead_sz) || !rd.u64(m.block_pos_sz) || !rd.u64(m.dead_fp16_elems)) return false;
         m.pinned = pin != 0;
-        if (m.gdn_sz > limits.max_state_bytes[0] || m.ple_sz > limits.max_state_bytes[1] ||
-            m.tails_sz > limits.max_state_bytes[2] || m.dead_sz > limits.max_state_bytes[3] ||
-            m.block_pos_sz > limits.max_state_bytes[4]) {
+        if (m.gdn_sz > max_state[0] || m.ple_sz > max_state[1] ||
+            m.tails_sz > max_state[2] || m.dead_sz > max_state[3] ||
+            m.block_pos_sz > max_state[4]) {
             error = "session file v2: checkpoint state exceeds limit";
             return false;
         }
-        if (m.dead_fp16_elems > limits.max_state_bytes[3]) {
+        if (m.dead_fp16_elems > max_state[3]) {
             error = "session file v2: dead_fp16 size exceeds limit";
             return false;
         }
         return true;
     };
     for (uint32_t s = 0; s < n_stages; ++s) {
+        const bool has_sl = !limits.stage_limits.empty();
+        const auto& st_geom = has_sl ? limits.stage_limits[s].geometry : limits.geometry;
+        const auto& st_range = has_sl ? limits.stage_limits[s].layer_range : limits.layer_range;
+        const auto& st_state = has_sl ? limits.stage_limits[s].max_state_bytes : limits.max_state_bytes;
+        const uint64_t st_kv_layers = has_sl ? limits.stage_limits[s].max_kv_layers : limits.max_kv_layers;
+        const auto& st_kv_bytes = has_sl ? limits.stage_limits[s].max_kv_bytes : limits.max_kv_bytes;
+        const bool check_stage = has_sl || (s == 0);
         StageMetaDesc& d = out[s];
         for (auto& g : d.geometry) if (!rd.i64(g)) return false;
-        if (s == 0 && limits.geometry && *limits.geometry != d.geometry) {
+        if (check_stage && st_geom && *st_geom != d.geometry) {
             error = "session file v2: saved with another model geometry than this runtime's";
             return false;
         }
         uint8_t cv = 0;
         if (!rd.i64(d.layer_lo) || !rd.i64(d.layer_hi) || !rd.u8(cv)) return false;
-        if (s == 0 && limits.layer_range &&
-            (limits.layer_range->first != d.layer_lo || limits.layer_range->second != d.layer_hi)) {
+        if (check_stage && st_range &&
+            (st_range->first != d.layer_lo || st_range->second != d.layer_hi)) {
             error = "session file v2: saved with another layer range than this runtime's";
             return false;
         }
         d.cvec = cv != 0;
-        if (!read_cp_meta(d.live)) return false;
+        if (!read_cp_meta(d.live, st_state)) return false;
         uint64_t n_ck = 0;
         if (!rd.u64(n_ck)) return false;
         if (n_ck > limits.max_checkpoints || n_ck > 65536) {
@@ -1691,10 +1721,10 @@ bool parse_stage_meta(BufReader& rd, std::vector<StageMetaDesc>& out, const Sess
             return false;
         }
         d.checkpoints.resize((size_t) n_ck);
-        for (size_t i = 0; i < (size_t) n_ck; ++i) if (!read_cp_meta(d.checkpoints[i])) return false;
+        for (size_t i = 0; i < (size_t) n_ck; ++i) if (!read_cp_meta(d.checkpoints[i], st_state)) return false;
         uint64_t n_kv = 0;
         if (!rd.u64(n_kv)) return false;
-        if (n_kv > limits.max_kv_layers || n_kv > 4096) {
+        if (n_kv > st_kv_layers || n_kv > 4096) {
             error = "session file v2: K/V layer count exceeds limit";
             return false;
         }
@@ -1706,7 +1736,7 @@ bool parse_stage_meta(BufReader& rd, std::vector<StageMetaDesc>& out, const Sess
             if (km.format < INT32_MIN || km.format > INT32_MAX) { error = "session file v2: invalid K/V format"; return false; }
             for (size_t part = 0; part < 5; ++part) {
                 if (!rd.u64(km.sizes[part])) return false;
-                if (s == 0 && l < limits.max_kv_bytes.size() && km.sizes[part] > limits.max_kv_bytes[l][part]) {
+                if (check_stage && l < st_kv_bytes.size() && km.sizes[part] > st_kv_bytes[l][part]) {
                     error = "session file v2: K/V buffer exceeds limit";
                     return false;
                 }
