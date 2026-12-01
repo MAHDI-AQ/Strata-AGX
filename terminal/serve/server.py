@@ -429,8 +429,11 @@ from serve import images as images_api  # noqa: E402
 from serve.nvme_reaper import (  # noqa: E402
     NvmeReaper,
     env_flag as _nvme_env_flag,
+    env_int as _nvme_env_int,
     normalize_nvme_key as _normalize_nvme_key,
     session_path as _nvme_session_path,
+    tokens_hash64 as _tokens_hash64,
+    tokens_prefix64_hash64 as _tokens_prefix64_hash64,
 )
 from serve.session_router import (  # noqa: E402
     BasePrefixSingleflight,
@@ -1016,18 +1019,33 @@ class SessionLeaseRegistry:
                 lease["slot"] = None
                 lease["expires_at"] = now + 86400.0 * (7 if _nvme_env_flag("STRATA_NVME_PERSIST", "0") else 30)
                 lease["last_accessed"] = now
-                logger.info(f"[strata 3-tier] Spilled session {session_id} to Tier 3 (NVMe Overflow): tokens={tokens}")
-                print(f"[strata 3-tier] Spilled session {session_id} from RAM to Tier 3 (NVMe Overflow): tokens={tokens}", flush=True)
+                if not _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_NVME_DEBUG", "0"):
+                    logger.info(f"[strata 3-tier] Spilled session {session_id} to Tier 3 (NVMe Overflow): tokens={tokens}")
+                    print(f"[strata 3-tier] Spilled session {session_id} from RAM to Tier 3 (NVMe Overflow): tokens={tokens}", flush=True)
                 return lease
             except Exception as e:
                 logger.error(f"[strata 3-tier] Failed to spill session {session_id} to NVMe: {e}")
                 return None
 
     def release(self, session_id: str) -> dict | None:
-        """Explicit release: gracefully transitions to NVMe rather than vanishing into void."""
+        """Release active VRAM slot lease without triggering synthetic NVMe spill when C++ owns NVMe."""
         if not session_id:
             return None
-        return self.demote_to_nvme(session_id)
+        if not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+            return self.demote_to_nvme(session_id)
+        now = time.time()
+        with self.lock:
+            lease = self.leases.get(session_id)
+            if not lease:
+                return None
+            if lease.get("tier") == "vram":
+                lease["tier"] = "ram"
+                lease["slot"] = None
+                lease["expires_at"] = now + self.ram_ttl
+            lease["last_accessed"] = now
+            if _nvme_env_flag("STRATA_NVME_DEBUG", "0"):
+                logger.info(f"[strata 3-tier] Released VRAM lease for {session_id} -> tier={lease.get('tier')}")
+            return lease
 
     def get_slot(self, session_id: str) -> int | None:
         if not session_id:
@@ -1675,7 +1693,7 @@ class StrataEngine:
                     pass
             sline = line.rstrip("\r\n")
             if nvme_lines is not None and (
-                sline.startswith(("NVME_CACHE_STATUS ", "HIT_RAM ", "QUEUED ", "READY ", "FAILED "))
+                sline.startswith(("NVME_CACHE_STATUS ", "NVME_FLUSH_ALL ", "HIT_RAM ", "QUEUED ", "READY ", "FAILED "))
                 or sline in ("MISS", "PENDING")
             ):
                 nvme_lines.put(line)
@@ -3249,6 +3267,9 @@ class StrataEngine:
         base_len: int = 0,
         expect_seq: int = -1,
         expect_sha: str = "",
+        prompt_len: int = -1,
+        expect_prefix_hash: int = 0,
+        expect_hash64: int = 0,
         cancel: threading.Event | None = None,
         is_base_clone: bool = False,
         timeout_s: float = 30.0,
@@ -3267,6 +3288,12 @@ class StrataEngine:
                 cmd += f" expect_seq={int(expect_seq)}"
             if expect_sha:
                 cmd += f" expect_sha={expect_sha}"
+        if prompt_len >= 0:
+            cmd += f" prompt_len={int(prompt_len)}"
+        if expect_prefix_hash:
+            cmd += f" expect_prefix_hash={int(expect_prefix_hash)}"
+        if expect_hash64:
+            cmd += f" expect_hash64={int(expect_hash64)}"
 
         resp = self._nvme_ipc(cmd, timeout=min(10.0, timeout_s))
         if resp.startswith("HIT_RAM "):
@@ -3292,7 +3319,7 @@ class StrataEngine:
                     toks = 0
                 return "READY", toks
             if poll == "PENDING":
-                time.sleep(0.005)
+                time.sleep(0.001)
                 continue
             return "FAILED", 0
         return "FAILED", 0
@@ -3313,12 +3340,18 @@ class StrataEngine:
             session_key = _normalize_nvme_key(f"anon-{uuid.uuid4().hex}")
             setattr(cancel, "_strata_nvme_key", session_key)
 
+        plen = len(prompt)
+        min_hydrate_tokens = max(0, _nvme_env_int("STRATA_NVME_HYDRATE_MIN_PROMPT_TOKENS", 512))
+        if plen < min_hydrate_tokens:
+            setattr(cancel, "_strata_nvme_hydrated_tokens", 0)
+            return
+
         reaper = getattr(self, "nvme_reaper", None)
-        self.nvme_cache_status()
 
         # If THIS exact session_key already owns a live VRAM slot prefix match, skip NVMe I/O (< 0.1 ms).
         # Never match or reuse another session's VRAM slot.
         leases = getattr(self, "session_leases", None)
+        lease_info = None
         if session_id and leases is not None and getattr(self, "slot_held", None):
             leased_b = leases.get_slot(session_id)
             lease_info = leases.get_lease(session_id) if hasattr(leases, "get_lease") else None
@@ -3328,10 +3361,10 @@ class StrataEngine:
             )
             if leased_b is not None and lease_key_ok and 0 <= leased_b < len(self.slot_held):
                 held = self.slot_held[leased_b]
-                vram_match = bool(held and len(held) <= len(prompt) and prompt[:len(held)] == held)
+                vram_match = bool(held and len(held) <= plen and prompt[:len(held)] == held)
                 if not vram_match and held and self.TURN_ID in held:
                     turn_k = len(held) - 1 - held[::-1].index(self.TURN_ID)
-                    if 0 < turn_k < len(prompt) and prompt[:turn_k] == held[:turn_k]:
+                    if 0 < turn_k < plen and prompt[:turn_k] == held[:turn_k]:
                         vram_match = True
                 if vram_match:
                     if reaper is not None and session_key:
@@ -3339,16 +3372,58 @@ class StrataEngine:
                     return
 
         is_turn1 = bool(getattr(cancel, "_strata_is_turn1", False))
+        is_base_clone = bool(is_turn1 and base_key)
+        p64 = _tokens_prefix64_hash64(prompt)
+        expect_hash64 = 0
+        skip_hydrate = False
+        if is_base_clone and base_len > 0 and (base_len < min_hydrate_tokens or base_len > plen):
+            skip_hydrate = True
+
+        hdr = None
+        if not skip_hydrate and reaper is not None and hasattr(reaper, "probe_key_header"):
+            if is_base_clone:
+                hdr = reaper.probe_key_header(base_key, is_base=True)
+            else:
+                if session_key:
+                    hdr = reaper.probe_key_header(session_key, is_base=False)
+                if hdr is None and base_key:
+                    hdr = reaper.probe_key_header(base_key, is_base=True)
+
+        if not skip_hydrate and hdr is not None:
+            if hdr.seq_len < min_hydrate_tokens or hdr.seq_len > plen:
+                skip_hydrate = True
+            elif hdr.prefix64_hash64 != 0 and p64 != hdr.prefix64_hash64:
+                skip_hydrate = True
+            elif hdr.token_hash64 != 0 and _tokens_hash64(prompt[:hdr.seq_len]) != hdr.token_hash64:
+                skip_hydrate = True
+            else:
+                expect_hash64 = hdr.token_hash64
+        elif not skip_hydrate:
+            if is_base_clone and 0 < base_len <= plen:
+                expect_hash64 = _tokens_hash64(prompt[:base_len])
+            else:
+                known_seq = int(getattr(cancel, "_strata_expected_seq", 0) or 0)
+                if known_seq <= 0 and lease_info:
+                    known_seq = int(lease_info.get("held_count", 0) or 0)
+                if known_seq > 0 and (known_seq < min_hydrate_tokens or known_seq > plen):
+                    skip_hydrate = True
+
         if leases is not None and hasattr(leases, "mark_hydrating") and session_key:
             leases.mark_hydrating(session_key, True)
         try:
-            status, toks = self.nvme_pre_admit_hydrate(
-                session_key,
-                base_key=base_key,
-                base_len=base_len,
-                cancel=cancel,
-                is_base_clone=(is_turn1 and bool(base_key)),
-            )
+            if skip_hydrate:
+                status, toks = "MISS", 0
+            else:
+                status, toks = self.nvme_pre_admit_hydrate(
+                    session_key,
+                    base_key=base_key,
+                    base_len=base_len,
+                    prompt_len=plen,
+                    expect_prefix_hash=p64,
+                    expect_hash64=expect_hash64,
+                    cancel=cancel,
+                    is_base_clone=is_base_clone,
+                )
             if status in ("HIT_RAM", "READY") and toks > 0:
                 setattr(cancel, "_strata_nvme_hydrated_tokens", toks)
                 if reaper is not None:
@@ -4551,7 +4626,34 @@ class StrataEngine:
                     # engine reads stdin on its own thread; QUIT behind a long answer would sit in its queue).
                     # #6055: marked first, so that request fails (EngineClosing) instead of ending as a reply
                     self.closing = True
-                    self.proc.stdin.write("STOP\nQUIT\n")
+                    pump = getattr(self, "pump", None)
+                    can_flush_nvme = (
+                        _nvme_env_flag("STRATA_NVME_PERSIST", "0")
+                        and getattr(self, "nvme_lines", None) is not None
+                        and not getattr(self, "ended", False)
+                        and ((pump is not None and pump.is_alive()) or "_send" in getattr(self, "__dict__", {}))
+                    )
+                    if can_flush_nvme:
+                        stdin_obj = getattr(self.proc, "stdin", None)
+                        if stdin_obj is not None:
+                            try:
+                                wlock = getattr(self, "wlock", None)
+                                if wlock is not None:
+                                    with wlock:
+                                        stdin_obj.write("STOP\n")
+                                        stdin_obj.flush()
+                                else:
+                                    stdin_obj.write("STOP\n")
+                                    stdin_obj.flush()
+                            except (OSError, AttributeError, ValueError):
+                                pass
+                        try:
+                            self._nvme_ipc("NVME_FLUSH_ALL", timeout=15.0)
+                        except Exception:
+                            pass
+                        self.proc.stdin.write("QUIT\n")
+                    else:
+                        self.proc.stdin.write("STOP\nQUIT\n")
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
                     self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
@@ -9234,7 +9336,9 @@ def make_handler(svc: Service):
                     sid = (req.get("session_id") or req.get("user") or "").strip()
                     if sid and hasattr(svc, "session_leases"):
                         res = svc.session_leases.demote_to_nvme(sid)
-                        self._json(200, {"status": "spilled_to_nvme" if res else "failed", "session_id": sid, "tier": "nvme", "lease": res})
+                        status_str = "spilled_to_nvme" if res else "failed"
+                        self._json(200, {"status": status_str, "session_id": sid, "tier": "nvme", "lease": res})
+                        print(f"[strata 3-tier] /v1/session/spill session={sid} status={status_str}", flush=True)
                     else:
                         self._json(400, {"error": "missing session_id or lease registry not available"})
                 except Exception as e:
