@@ -16,6 +16,9 @@
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -29,6 +32,7 @@
 #include <random>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -506,6 +510,440 @@ private:
     std::vector<Done> done_;
     bool busy_ = false, stop_ = false;
     std::thread th_;   // (last: it starts once the rest exists)
+};
+
+// ============================================================================
+// Persistent NVMe v2 Store & QoS-Scheduled Async Writer/Hydrator
+// (Enabled only when STRATA_NVME_PERSIST=1)
+// ============================================================================
+
+class NvmePersistStore {
+public:
+    static bool is_hex64(const std::string& s) {
+        if (s.size() != 64) return false;
+        for (unsigned char c : s) {
+            if (!std::isxdigit(c)) return false;
+        }
+        return true;
+    }
+
+    static std::string normalize_key(const std::string& raw) {
+        if (raw.empty()) return {};
+        if (raw.find('/') != std::string::npos || raw.find('\\') != std::string::npos ||
+            raw.find("..") != std::string::npos) {
+            return {};
+        }
+        std::string s = raw;
+        if (s.rfind("b_", 0) == 0 && s.size() == 66) s = s.substr(2);
+        else if (s.rfind("base_", 0) == 0 && s.size() == 69) s = s.substr(5);
+        if (is_hex64(s)) {
+            for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        }
+        return session_sha256_hex(raw.data(), raw.size());
+    }
+
+    bool open(const std::filesystem::path& root, std::string& error, size_t* cleaned_tmp = nullptr) {
+        if (cleaned_tmp) *cleaned_tmp = 0;
+        if (root.empty()) { error = "empty NVMe persist directory"; return false; }
+        std::error_code ec;
+        std::filesystem::create_directories(root / "sessions", ec);
+        if (ec) { error = "cannot create sessions dir: " + ec.message(); return false; }
+        std::filesystem::create_directories(root / "bases", ec);
+        if (ec) { error = "cannot create bases dir: " + ec.message(); return false; }
+        std::filesystem::create_directories(root / "tmp", ec);
+        if (ec) { error = "cannot create tmp dir: " + ec.message(); return false; }
+
+        // Sweep ONLY tmp/*.tmp orphans on startup; NEVER touch sessions/ or bases/.
+        size_t swept = 0;
+        for (std::filesystem::directory_iterator it(root / "tmp", ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->is_regular_file(ec) && it->path().extension() == ".tmp") {
+                std::error_code rec;
+                if (std::filesystem::remove(it->path(), rec)) ++swept;
+            }
+        }
+        if (cleaned_tmp) *cleaned_tmp = swept;
+        root_ = root;
+        open_ = true;
+        return true;
+    }
+
+    // Close does NOT delete sessions/ or bases/ (cross-restart persistence).
+    void close() { open_ = false; }
+    bool is_open() const { return open_; }
+    const std::filesystem::path& root() const { return root_; }
+    std::filesystem::path tmp_dir() const { return root_ / "tmp"; }
+    std::filesystem::path sessions_dir() const { return root_ / "sessions"; }
+    std::filesystem::path bases_dir() const { return root_ / "bases"; }
+
+    std::filesystem::path session_shard_dir(const std::string& norm_key) const {
+        return root_ / "sessions" / norm_key.substr(0, 2);
+    }
+    std::filesystem::path session_path(const std::string& raw_key) const {
+        const std::string k = normalize_key(raw_key);
+        if (k.empty()) return {};
+        return session_shard_dir(k) / (k + ".strsess");
+    }
+    std::filesystem::path session_shard_lock(const std::string& raw_key) const {
+        const std::string k = normalize_key(raw_key);
+        if (k.empty()) return {};
+        return session_shard_dir(k) / ".shard.lock";
+    }
+    std::filesystem::path base_path(const std::string& raw_key) const {
+        const std::string k = normalize_key(raw_key);
+        if (k.empty()) return {};
+        return bases_dir() / ("b_" + k + ".strsess");
+    }
+    std::filesystem::path base_shard_lock() const { return bases_dir() / ".shard.lock"; }
+
+    bool ensure_session_shard(const std::string& raw_key, std::string& error) const {
+        const std::string k = normalize_key(raw_key);
+        if (k.empty()) { error = "invalid session key"; return false; }
+        std::error_code ec;
+        std::filesystem::create_directories(session_shard_dir(k), ec);
+        if (ec) { error = ec.message(); return false; }
+        return true;
+    }
+
+    bool file_exists(const std::filesystem::path& p, uint64_t* size_out = nullptr) const {
+        if (p.empty()) return false;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(p, ec)) return false;
+        if (size_out) *size_out = static_cast<uint64_t>(std::filesystem::file_size(p, ec));
+        return !ec;
+    }
+
+private:
+    std::filesystem::path root_;
+    bool open_ = false;
+};
+
+enum class HydratePollState { Pending, Ready, Failed, NotFound };
+
+class NvmeIoManager {
+public:
+    NvmeIoManager() = default;
+    ~NvmeIoManager() { shutdown(); }
+    NvmeIoManager(const NvmeIoManager&) = delete;
+    NvmeIoManager& operator=(const NvmeIoManager&) = delete;
+
+    bool start(const std::filesystem::path& root, const SessionFileIdentity& id,
+               std::array<int64_t, 4> layer_split, uint64_t min_free_bytes,
+               std::string& error, size_t* cleaned_tmp = nullptr) {
+        shutdown();
+        if (!store_.open(root, error, cleaned_tmp)) return false;
+        id_ = id;
+        layer_split_ = layer_split;
+        min_free_bytes_ = min_free_bytes;
+        stop_.store(false, std::memory_order_release);
+        cancel_writes_.store(false, std::memory_order_release);
+        write_thread_ = std::thread([this] {
+            spill_detail::lower_thread_priority();
+            write_loop();
+        });
+        hydrate_thread_ = std::thread([this] { hydrate_loop(); });
+        started_ = true;
+        return true;
+    }
+
+    void update_identity(const SessionFileIdentity& id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        id_ = id;
+    }
+
+    bool active() const { return started_ && store_.is_open(); }
+    const NvmePersistStore& store() const { return store_; }
+    std::atomic<int>& active_readers() { return active_readers_; }
+
+    uint64_t committed_seq(const std::string& raw_key) const {
+        const std::string k = NvmePersistStore::normalize_key(raw_key);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = committed_seq_.find(k);
+        return it == committed_seq_.end() ? 0 : it->second;
+    }
+
+    // Queue coalesced async write-behind (session or immutable base).
+    bool enqueue_write(std::shared_ptr<SavedConversation> img, const std::string& raw_key,
+                       bool is_base = false, const std::string& parent_base_key = {}) {
+        if (!active() || !img || cancel_writes_.load(std::memory_order_acquire)) return false;
+        const std::string k = NvmePersistStore::normalize_key(raw_key);
+        if (k.empty()) return false;
+        const uint64_t seq = img->live.ids.size();
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_.load(std::memory_order_acquire)) return false;
+        if (is_base && store_.file_exists(store_.base_path(k))) {
+            return true; // write-once immutable base already persisted
+        }
+        if (!is_base) {
+            auto it = committed_seq_.find(k);
+            if (it != committed_seq_.end() && it->second >= seq) return true;
+        }
+        for (auto& q : write_queue_) {
+            if (q.key == k && q.is_base == is_base) {
+                if (q.image->live.ids.size() <= seq) {
+                    q.image = std::move(img);
+                    q.parent_base_key = parent_base_key;
+                }
+                return true;
+            }
+        }
+        write_queue_.push_back(WriteJob{std::move(img), k, parent_base_key, is_base});
+        cv_write_.notify_one();
+        return true;
+    }
+
+    // Non-blocking pre-hydrate start. Returns: "MISS" or "QUEUED <req_id>".
+    std::string start_hydrate(const std::string& req_id, const std::string& raw_key,
+                              const std::string& raw_base_key, int64_t expect_seq,
+                              const std::string& expect_sha, const SessionReadLimits& limits,
+                              bool is_base_clone) {
+        if (!active() || req_id.empty()) return "MISS";
+        const std::string k = NvmePersistStore::normalize_key(raw_key);
+        const std::string bk = NvmePersistStore::normalize_key(raw_base_key);
+        if (k.empty() && bk.empty()) return "MISS";
+
+        std::filesystem::path target;
+        uint64_t fbytes = 0;
+        bool using_base = false;
+        if (is_base_clone) {
+            if (bk.empty()) return "MISS";
+            target = store_.base_path(bk);
+            if (!store_.file_exists(target, &fbytes)) return "MISS";
+            using_base = true;
+        } else {
+            if (!k.empty()) {
+                target = store_.session_path(k);
+                if (!store_.file_exists(target, &fbytes)) target.clear();
+            }
+            if (target.empty() && !bk.empty()) {
+                target = store_.base_path(bk);
+                if (store_.file_exists(target, &fbytes)) using_base = true;
+                else target.clear();
+            }
+            if (target.empty()) return "MISS";
+        }
+
+        auto task = std::make_shared<HydrateTask>();
+        task->req_id = req_id;
+        task->session_key = k;
+        task->parent_base_key = bk;
+        task->path = target;
+        task->file_bytes = fbytes;
+        task->is_base_clone = is_base_clone || using_base;
+        task->expect_seq = expect_seq;
+        task->expect_sha = expect_sha;
+        task->limits = limits;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_.load(std::memory_order_acquire)) return "MISS";
+            tasks_[req_id] = task;
+            hydrate_queue_.push_back(task);
+            std::stable_sort(hydrate_queue_.begin(), hydrate_queue_.end(),
+                             [](const std::shared_ptr<HydrateTask>& a, const std::shared_ptr<HydrateTask>& b) {
+                                 return a->file_bytes < b->file_bytes;
+                             });
+        }
+        cv_hydrate_.notify_one();
+        return "QUEUED " + req_id;
+    }
+
+    HydratePollState poll_hydrate(const std::string& req_id, std::shared_ptr<SavedConversation>& out_conv,
+                                  size_t& out_tokens, std::string& out_err) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = tasks_.find(req_id);
+        if (it == tasks_.end()) return HydratePollState::NotFound;
+        auto task = it->second;
+        if (task->state == HydratePollState::Pending) return HydratePollState::Pending;
+        const HydratePollState st = task->state;
+        out_conv = std::move(task->result);
+        out_tokens = out_conv ? out_conv->live.ids.size() : 0;
+        out_err = task->error;
+        tasks_.erase(it);
+        return st;
+    }
+
+    void wait_writes_idle() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_write_.wait(lk, [&] { return (write_queue_.empty() && !write_busy_) || stop_.load(); });
+    }
+
+    void cancel_and_drain_writes() {
+        cancel_writes_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(mu_);
+        write_queue_.clear();
+        cv_write_.notify_all();
+    }
+
+    void shutdown() {
+        if (!started_) return;
+        cancel_writes_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_.store(true, std::memory_order_release);
+            write_queue_.clear();
+            hydrate_queue_.clear();
+        }
+        cv_write_.notify_all();
+        cv_hydrate_.notify_all();
+        if (hydrate_thread_.joinable()) hydrate_thread_.join();
+        if (write_thread_.joinable()) write_thread_.join();
+        store_.close();
+        started_ = false;
+    }
+
+private:
+    struct WriteJob {
+        std::shared_ptr<SavedConversation> image;
+        std::string key;
+        std::string parent_base_key;
+        bool is_base = false;
+    };
+
+    struct HydrateTask {
+        std::string req_id;
+        std::string session_key;
+        std::string parent_base_key;
+        std::filesystem::path path;
+        uint64_t file_bytes = 0;
+        bool is_base_clone = false;
+        int64_t expect_seq = -1;
+        std::string expect_sha;
+        SessionReadLimits limits;
+        HydratePollState state = HydratePollState::Pending;
+        std::string error;
+        std::shared_ptr<SavedConversation> result;
+    };
+
+    void write_loop() {
+        for (;;) {
+            WriteJob job;
+            SessionFileIdentity id;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_write_.wait(lk, [&] { return stop_.load() || !write_queue_.empty(); });
+                if (stop_.load()) return;
+                job = std::move(write_queue_.front());
+                write_queue_.pop_front();
+                write_busy_ = true;
+                id = id_;
+            }
+
+            if (!cancel_writes_.load(std::memory_order_acquire) && job.image) {
+                SavedConversation::IoPin pin(*job.image);
+                job.image->wait_all_pending();
+
+                std::string err;
+                const std::filesystem::path dst = job.is_base
+                    ? store_.base_path(job.key)
+                    : store_.session_path(job.key);
+                const std::filesystem::path lock_p = job.is_base
+                    ? store_.base_shard_lock()
+                    : store_.session_shard_lock(job.key);
+
+                bool ready = job.is_base ? true : store_.ensure_session_shard(job.key, err);
+                if (ready && !dst.empty()) {
+                    SessionV2WriteOptions wo;
+                    wo.min_free_bytes = min_free_bytes_;
+                    wo.durable = true;
+                    wo.is_immutable_base = job.is_base;
+                    wo.session_key = job.key;
+                    wo.parent_base_key = job.parent_base_key;
+                    wo.layer_split = layer_split_;
+                    wo.tmp_dir = store_.tmp_dir().string();
+                    wo.shard_lock_path = lock_p.string();
+                    wo.cancel = &cancel_writes_;
+                    wo.cancel2 = &job.image->ensure_io_guard().io_cancel;
+                    wo.preempt_readers = &active_readers_;
+                    wo.is_background = true;
+
+                    size_t written = 0;
+                    if (session_file_write_v2(dst.string(), *job.image, id, written, err, wo)) {
+                        const uint64_t seq = job.image->live.ids.size();
+                        job.image->ensure_io_guard().nvme_clean_seq.store(seq, std::memory_order_release);
+                        if (!job.is_base) {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            auto& prev = committed_seq_[job.key];
+                            if (seq > prev) prev = seq;
+                        }
+                    }
+                }
+            }
+            const bool last_owner = job.image && job.image.use_count() == 1;
+            job.image.reset();
+            if (last_owner) release_free_heap();
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                write_busy_ = false;
+                cv_write_.notify_all();
+            }
+        }
+    }
+
+    void hydrate_loop() {
+        for (;;) {
+            std::shared_ptr<HydrateTask> task;
+            SessionFileIdentity id;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_hydrate_.wait(lk, [&] { return stop_.load() || !hydrate_queue_.empty(); });
+                if (stop_.load()) return;
+                task = std::move(hydrate_queue_.front());
+                hydrate_queue_.pop_front();
+                id = id_;
+            }
+
+            auto conv = std::make_shared<SavedConversation>();
+            size_t read_bytes = 0;
+            std::string err;
+            SessionV2ReadOptions ro;
+            ro.expect_seq = task->expect_seq;
+            ro.expect_token_sha256_hex = task->expect_sha;
+            ro.touch_mtime = true;
+            ro.cancel = &stop_;
+            ro.active_readers = &active_readers_;
+
+            const bool ok = session_file_read_v2(task->path.string(), id, *conv, read_bytes, err, task->limits, ro);
+            if (ok) {
+                if (!task->session_key.empty()) conv->nvme_key = task->session_key;
+                if (task->is_base_clone) {
+                    conv->is_immutable_base = false;
+                    conv->parent_base_key = task->parent_base_key;
+                }
+                conv->from_nvme = true;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (ok) {
+                    task->result = std::move(conv);
+                    task->state = HydratePollState::Ready;
+                } else {
+                    task->error = err.empty() ? "hydrate failed" : err;
+                    task->state = HydratePollState::Failed;
+                }
+            }
+        }
+    }
+
+    NvmePersistStore store_;
+    SessionFileIdentity id_{};
+    std::array<int64_t, 4> layer_split_{};
+    uint64_t min_free_bytes_ = 0;
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_write_;
+    std::condition_variable cv_hydrate_;
+    std::deque<WriteJob> write_queue_;
+    std::deque<std::shared_ptr<HydrateTask>> hydrate_queue_;
+    std::unordered_map<std::string, std::shared_ptr<HydrateTask>> tasks_;
+    std::unordered_map<std::string, uint64_t> committed_seq_;
+    std::atomic<int> active_readers_{0};
+    std::atomic<bool> cancel_writes_{false};
+    std::atomic<bool> stop_{false};
+    bool write_busy_ = false;
+    bool started_ = false;
+    std::thread write_thread_;
+    std::thread hydrate_thread_;
 };
 
 }  // namespace strata::core
