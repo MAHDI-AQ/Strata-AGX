@@ -291,9 +291,10 @@ static_assert(sizeof(SessV2SectionEntry) == 32);
 struct SessionV2WriteOptions {
     uint64_t min_free_bytes = 0;
     bool durable = true;
+    bool sync_parent_dir = true;                // false coalesces fsync(dirfd) via session_fsync_dir()
     bool is_immutable_base = false;
     bool materialize_idx_fp16 = true;
-    int io_threads = 0;                         // 0 -> STRATA_SPILL_IO_THREADS (default 8)
+    int io_threads = 0;                         // 0 -> background: STRATA_NVME_WRITE_THREADS (2); else STRATA_SPILL_IO_THREADS (8)
     std::string session_key;                    // 64-hex (or hashed if non-64-hex)
     std::string parent_base_key;                // optional 64-hex
     std::array<int64_t, 4> layer_split{};       // optional split info
@@ -302,13 +303,17 @@ struct SessionV2WriteOptions {
     std::atomic<bool>* cancel = nullptr;        // checked between 4 MiB chunks
     std::atomic<bool>* cancel2 = nullptr;       // per-image cancel token
     std::atomic<int>* preempt_readers = nullptr;// >0 => background writer pauses between chunks
-    bool is_background = false;                 // if true, respects preempt_readers
+    std::atomic<bool>* bypass_preempt = nullptr;// true => ignore preempt_readers (shutdown/high-water)
+    bool is_background = false;                 // if true, lowers OS priority & respects preempt_readers
 };
 
 struct SessionV2ReadOptions {
     int io_threads = 0;                         // 0 -> STRATA_SPILL_IO_THREADS (default 8)
     uint64_t max_file_bytes = 0;                // 0 -> STRATA_NVME_MAX_FILE_BYTES (default 6 GiB)
     int64_t expect_seq = -1;                    // >= 0 => require live seq_len == expect_seq
+    int64_t prompt_len = -1;                    // >= 0 => fail-closed fast-skip if seq_len > prompt_len
+    uint64_t expect_prefix_hash64 = 0;          // != 0 => fast-skip if header prefix64 hash mismatches
+    uint64_t expect_hash64 = 0;                 // != 0 => fast-skip if header token hash64 mismatches
     std::string expect_token_sha256_hex;        // optional 64-hex SHA-256 check on token_ids
     bool touch_mtime = true;                    // futimens(UTIME_NOW) under noatime
     std::atomic<bool>* cancel = nullptr;
@@ -327,6 +332,8 @@ struct SessionV2HeaderInfo {
     uint64_t payload_bytes = 0;
     uint64_t total_file_bytes = 0;
     uint64_t created_unix_s = 0;
+    uint64_t token_hash64 = 0;
+    uint64_t prefix64_hash64 = 0;
     std::array<uint8_t, 32> token_ids_sha256{};
     std::array<uint8_t, 32> session_key{};
     std::array<uint8_t, 32> parent_base_key{};
@@ -340,7 +347,9 @@ std::array<uint8_t, 32> session_sha256_bytes(const void* data, size_t n);
 std::string session_sha256_hex(const void* data, size_t n);
 uint64_t session_nvme_max_file_bytes();
 int session_spill_io_threads();
+int session_nvme_write_threads();
 bool session_nvme_persist_enabled();
+bool session_fsync_dir(const std::string& dir_path, std::string& error);
 
 bool session_file_write_v2(const std::string& path, const SavedConversation& image, const SessionFileIdentity& id,
                            size_t& bytes, std::string& error, const SessionV2WriteOptions& options = {},

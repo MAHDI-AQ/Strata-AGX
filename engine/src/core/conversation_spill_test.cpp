@@ -305,9 +305,13 @@ int main() {
 
             auto sess_img = make_img(100, 600);
             auto base_img = make_img(500, 300);
-            check(mgr.enqueue_write(sess_img, skey, false), "enqueue session write");
+            mgr.set_gpu_busy(true);
+            check(mgr.enqueue_write(sess_img, skey, false), "enqueue session write while gpu busy");
+            check(mgr.find_in_flight(skey) == sess_img, "find_in_flight returns RAM copy while paused/queued");
+            mgr.set_gpu_busy(false);
             check(mgr.enqueue_write(base_img, bkey, true), "enqueue base write");
             check(mgr.wait_writes_idle_for(5000), "wait_writes_idle_for finishes within budget");
+            mgr.flush_dirty_dirs();
             check(fs::exists(mgr.store().session_path(skey)), "session file committed in v2/sessions/<2hex>/<64hex>.strsess");
             check(fs::exists(mgr.store().base_path(bkey)), "base file committed in v2/bases/b_<64hex>.strsess");
             mgr.shutdown();
@@ -322,7 +326,11 @@ int main() {
 
             check(mgr2.start_hydrate("req-miss", std::string(64, 'e'), "", -1, "", {}, false) == "MISS",
                   "missing key returns immediate MISS");
-            check(mgr2.start_hydrate("req-sess", skey, "", 600, "", {}, false) == "QUEUED req-sess",
+            check(mgr2.start_hydrate("req-short", skey, "", -1, "", {}, false, 30, 0) == "MISS",
+                  "seq_len > prompt_len returns immediate MISS in start_hydrate");
+            check(mgr2.start_hydrate("req-badp64", skey, "", -1, "", {}, false, 600, 123456789ULL) == "MISS",
+                  "prefix64 mismatch returns immediate MISS in start_hydrate");
+            check(mgr2.start_hydrate("req-sess", skey, "", 600, "", {}, false, 600, 0) == "QUEUED req-sess",
                   "existing session returns QUEUED");
             const std::string clone_key(64, 'f');
             check(mgr2.start_hydrate("req-clone", clone_key, bkey, 300, "", {}, true) == "QUEUED req-clone",

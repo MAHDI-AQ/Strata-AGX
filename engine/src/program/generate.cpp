@@ -534,7 +534,7 @@ inline void install(std::function<void()> on_sig, std::function<void()> on_fallb
                 bool done = false;
                 {
                     std::unique_lock<std::mutex> lk(g_mu);
-                    done = g_done_cv.wait_for(lk, std::chrono::milliseconds(6000), [] {
+                    done = g_done_cv.wait_for(lk, std::chrono::milliseconds(16000), [] {
                         return g_main_done.load(std::memory_order_acquire);
                     });
                 }
@@ -13687,7 +13687,10 @@ int main(int argc, char** argv) {
         };
         {
             const long long env_mib = park_segpool_env_mib();   // -1 unset
-            const size_t want_mib = env_mib >= 0 ? (size_t) env_mib : park_plan.segpool_mib;
+            size_t want_mib = env_mib >= 0 ? (size_t) env_mib : park_plan.segpool_mib;
+            if (env_mib < 0 && strata::core::session_nvme_persist_enabled()) {
+                want_mib = std::max<size_t>(want_mib, 4608);
+            }
             if (want_mib > 0 && conversations.enabled()) {
                 const size_t budget = (size_t) o.conversation_cache_mib * 1024 * 1024;
                 const size_t bytes = std::min(want_mib * 1024 * 1024, budget / 4);   // never more than a quarter of the cache
@@ -13972,7 +13975,9 @@ int main(int argc, char** argv) {
                 if (!victim->nvme_key.empty() && victim->live.ids.size() >= 512) {
                     const uint64_t clean = victim->ensure_io_guard().nvme_clean_seq.load(std::memory_order_acquire);
                     if (clean < victim->live.ids.size()) {
-                        nvme_mgr.enqueue_write(std::move(victim), victim->nvme_key, false, victim->parent_base_key);
+                        if (nvme_mgr.enqueue_write(std::move(victim), victim->nvme_key, false, victim->parent_base_key)) {
+                            nvme_mgr.note_evict_spill();
+                        }
                         return;
                     }
                     return; // already cleanly persisted on NVMe; drop host RAM immediately
@@ -14458,12 +14463,15 @@ int main(int argc, char** argv) {
                 image.nvme_key = src.nvme_key;
                 const size_t snapshot_bytes = image.bytes();
                 auto img_ptr = std::make_shared<strata::core::SavedConversation>(std::move(image));
-                const bool stored = conversations.put_shared(img_ptr, held);
-                if (stored && nvme_persist_on && nvme_mgr.active() &&
-                    !img_ptr->nvme_key.empty() && img_ptr->live.ids.size() >= 512) {
+                if (nvme_persist_on && nvme_mgr.active() && !img_ptr->nvme_key.empty()) {
                     const uint64_t committed = nvme_mgr.committed_seq(img_ptr->nvme_key);
-                    if (committed == 0 || img_ptr->live.ids.size() >= committed + 128) {
-                        nvme_mgr.enqueue_write(img_ptr, img_ptr->nvme_key, false, img_ptr->parent_base_key);
+                    if (committed > 0) img_ptr->ensure_io_guard().nvme_clean_seq.store(committed, std::memory_order_release);
+                }
+                const bool stored = conversations.put_shared(img_ptr, held);
+                if (!stored && nvme_persist_on && nvme_mgr.active() &&
+                    !img_ptr->nvme_key.empty() && img_ptr->live.ids.size() >= 512) {
+                    if (nvme_mgr.enqueue_write(img_ptr, img_ptr->nvme_key, false, img_ptr->parent_base_key)) {
+                        nvme_mgr.note_evict_spill();
                     }
                 }
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
@@ -16840,6 +16848,8 @@ int main(int argc, char** argv) {
             std::string nvme_key;          ///< persistent NVMe session key when STRATA_NVME_PERSIST=1
             uint64_t nvme_committed_seq = 0; ///< token count last queued/committed to NVMe for this key
             bool nvme_dirty = false;       ///< true after BDONE until persisted or overwritten
+            bool has_bdone_ts = false;     ///< true once last_bdone_ts is valid
+            Clock::time_point last_bdone_ts{};
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
@@ -17035,12 +17045,43 @@ int main(int argc, char** argv) {
         };
         auto ensure_all_stages_host = [&](int b, int64_t upto, std::string& e) -> bool {
             if (!strata::core::kv_host_lazy_enabled()) return true;
-            bool alloc = false;
+            uint64_t total_pin = 0;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& sref = b >= 0 ? *bslot_ss[k][(size_t) b] : (k == 0 ? ss : stages[k - 1]->ss);
-                uint64_t pin_bytes = 0;   // K21 4C-i: per stage, make room before the pin
-                if (strata::core::session_needs_host(sref, g, upto, &pin_bytes)) conv_floor_evict(pin_bytes);
-                if (!strata::core::session_ensure_host(sref, g, upto, alloc, e)) return false;
+                uint64_t pin_bytes = 0;
+                if (strata::core::session_needs_host(sref, g, upto, &pin_bytes)) total_pin += pin_bytes;
+            }
+            if (total_pin > 0) conv_floor_evict(total_pin);
+            bool alloc = false;
+            if (bslot_ss.size() > 1) {
+                const size_t n = bslot_ss.size();
+                std::vector<uint8_t> ok_k(n, 0), alloc_k(n, 0);
+                std::vector<std::string> err_k(n);
+                static StageThreads ensure_host_threads;
+                ensure_host_threads.run(n, [&](size_t k) {
+                    strata::core::SessionState& sref = b >= 0 ? *bslot_ss[k][(size_t) b] : (k == 0 ? ss : stages[k - 1]->ss);
+                    bool ak = false;
+                    if (strata::core::session_ensure_host(sref, g, upto, ak, err_k[k])) {
+                        ok_k[k] = 1;
+                        alloc_k[k] = ak ? 1 : 0;
+                    }
+                });
+                for (size_t k = 0; k < n; ++k) {
+                    if (alloc_k[k]) alloc = true;
+                    if (!ok_k[k]) {
+                        e = err_k[k];
+                        if (alloc) invalidate_all_graphs();
+                        return false;
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    strata::core::SessionState& sref = b >= 0 ? *bslot_ss[k][(size_t) b] : (k == 0 ? ss : stages[k - 1]->ss);
+                    if (!strata::core::session_ensure_host(sref, g, upto, alloc, e)) {
+                        if (alloc) invalidate_all_graphs();
+                        return false;
+                    }
+                }
             }
             if (alloc) invalidate_all_graphs();
             return true;
@@ -17336,33 +17377,46 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
-        auto persist_slot_nvme = [&](int b, bool force_small_delta) {
-            if (!nvme_persist_on || !nvme_mgr.active()) return;
-            if (b < 0 || b >= (int) bs.size()) return;
+        static const double nvme_engine_idle_ms = [] {
+            const char* v = std::getenv("STRATA_NVME_ENGINE_IDLE_MS");
+            const double d = (v != nullptr && v[0] != '\0') ? std::atof(v) : 2000.0;
+            return std::max(0.0, d);
+        }();
+        static const double nvme_slot_cooldown_ms = [] {
+            const char* v = std::getenv("STRATA_NVME_IDLE_FLUSH_MS");
+            const double d = (v != nullptr && v[0] != '\0') ? std::atof(v) : 5000.0;
+            return std::max(0.0, d);
+        }();
+        auto persist_slot_nvme = [&](int b, bool force_small_delta, double slot_idle_ms = 0.0) -> bool {
+            if (!nvme_persist_on || !nvme_mgr.active()) return false;
+            if (b < 0 || b >= (int) bs.size()) return false;
             BSlot& sl = bs[(size_t) b];
-            if (sl.active || !sl.cached || sl.img || sl.tainted || sl.nvme_key.empty()) return;
-            if (sl.ids.size() < 512) return;
+            if (sl.active || !sl.cached || sl.img || sl.tainted || sl.nvme_key.empty()) return false;
+            if (sl.ids.size() < 512) return false;
 #if defined(STRATA_GPU_METAL)
-            return;
+            return false;
 #endif
             const uint64_t committed = std::max(sl.nvme_committed_seq, nvme_mgr.committed_seq(sl.nvme_key));
             if (force_small_delta) {
                 if (sl.ids.size() <= committed) {
                     sl.nvme_committed_seq = std::max(sl.nvme_committed_seq, committed);
                     sl.nvme_dirty = false;
-                    return;
+                    return false;
                 }
             } else {
-                if (committed > 0 && sl.ids.size() < committed + 128) {
-                    sl.nvme_committed_seq = std::max(sl.nvme_committed_seq, committed);
-                    sl.nvme_dirty = false;
-                    return;
+                const bool long_idle = slot_idle_ms >= 30000.0 && sl.ids.size() > committed;
+                if (committed > 0 && sl.ids.size() < committed + 1024 && !long_idle) {
+                    if (sl.ids.size() <= committed) {
+                        sl.nvme_committed_seq = std::max(sl.nvme_committed_seq, committed);
+                        sl.nvme_dirty = false;
+                    }
+                    return false;
                 }
             }
-            if (use_mtp && !batch_mtp) return;
+            if (use_mtp && !batch_mtp) return false;
             if (batch_mtp && !batch_df2) {
                 std::string why;
-                if (!slot_mtp[(size_t) b]->idle(why)) return;
+                if (!slot_mtp[(size_t) b]->idle(why)) return false;
             }
             try {
                 auto snap = std::make_shared<strata::core::SavedConversation>();
@@ -17398,13 +17452,13 @@ int main(int argc, char** argv) {
                     });
                     if (!ok0) {
                         std::fprintf(stderr, "strata serve: nvme slot %d snapshot failed (%s)\n", b, err0.c_str());
-                        return;
+                        return false;
                     }
                     for (size_t k = 0; k < n_st; ++k) {
                         if (!stage_ok[k]) {
                             std::fprintf(stderr, "strata serve: nvme slot %d stage %zu snapshot failed (%s)\n",
                                          b, k + 1, stage_errs[k].c_str());
-                            return;
+                            return false;
                         }
                         snap->stage_images.push_back(std::move(parts[k]));
                     }
@@ -17414,23 +17468,77 @@ int main(int argc, char** argv) {
                     if (cudaDeviceSynchronize() != cudaSuccess ||
                         !strata::core::conversation_snapshot_save(*snap, view, *bslot_ss[0][(size_t) b], g, d0, err0)) {
                         std::fprintf(stderr, "strata serve: nvme slot %d snapshot failed (%s)\n", b, err0.c_str());
-                        return;
+                        return false;
                     }
                 }
                 snap->nvme_key = sl.nvme_key;
                 if (nvme_mgr.enqueue_write(snap, sl.nvme_key, false)) {
                     sl.nvme_committed_seq = sl.ids.size();
                     sl.nvme_dirty = false;
+                    return true;
                 }
             } catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "strata serve: nvme slot %d snapshot skipped (host allocation failed)\n", b);
             }
+            return false;
         };
-        auto persist_all_dirty_nvme = [&](bool force_small_delta) {
-            if (!nvme_persist_on || !nvme_mgr.active()) return;
+        auto any_nvme_dirty_pending = [&]() -> bool {
+            if (!nvme_persist_on || !nvme_mgr.active()) return false;
+            if (!conversations.dirty_nvme_entries(512).empty()) return true;
+            for (const BSlot& sl : bs) {
+                if (!sl.active && sl.cached && !sl.img && !sl.tainted && !sl.nvme_key.empty() &&
+                    sl.ids.size() >= 512 && sl.nvme_dirty) return true;
+            }
+            return false;
+        };
+        auto persist_one_idle_nvme = [&]() -> bool {
+            if (!nvme_persist_on || !nvme_mgr.active() || nvme_mgr.write_busy()) return false;
+            // Drain Tier 2 dirty host-RAM entries first (zero GPU sync).
+            auto ram_dirty = conversations.dirty_nvme_entries(512);
+            for (auto& ep : ram_dirty) {
+                if (nvme_mgr.committed_seq(ep->nvme_key) >= ep->live.ids.size()) {
+                    ep->ensure_io_guard().nvme_clean_seq.store(ep->live.ids.size(), std::memory_order_release);
+                    continue;
+                }
+                if (nvme_mgr.enqueue_write(ep, ep->nvme_key, false, ep->parent_base_key)) {
+                    nvme_mgr.note_idle_flush();
+                    return true;
+                }
+            }
+            const auto now = Clock::now();
+            for (size_t b = 0; b < bs.size(); ++b) {
+                const BSlot& sl = bs[b];
+                if (sl.active || !sl.cached || sl.img || sl.tainted || sl.nvme_key.empty() || !sl.nvme_dirty) continue;
+                if (sl.ids.size() < 512 || !sl.has_bdone_ts) continue;
+                const double slot_idle = std::chrono::duration<double, std::milli>(now - sl.last_bdone_ts).count();
+                if (slot_idle < nvme_slot_cooldown_ms) continue;
+                if (persist_slot_nvme((int) b, false, slot_idle)) {
+                    nvme_mgr.note_idle_flush();
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto persist_all_dirty_nvme = [&](bool force_small_delta) -> size_t {
+            if (!nvme_persist_on || !nvme_mgr.active()) return 0;
+            size_t queued = 0;
+            auto ram_dirty = conversations.dirty_nvme_entries(512);
+            for (auto& ep : ram_dirty) {
+                if (nvme_mgr.committed_seq(ep->nvme_key) >= ep->live.ids.size()) {
+                    ep->ensure_io_guard().nvme_clean_seq.store(ep->live.ids.size(), std::memory_order_release);
+                    continue;
+                }
+                if (nvme_mgr.enqueue_write(ep, ep->nvme_key, false, ep->parent_base_key)) {
+                    nvme_mgr.note_shutdown_flush();
+                    ++queued;
+                }
+            }
             for (size_t b = 0; b < bs.size(); ++b) {
                 if (force_small_delta || bs[b].nvme_dirty) {
-                    persist_slot_nvme((int) b, force_small_delta);
+                    if (persist_slot_nvme((int) b, force_small_delta)) {
+                        nvme_mgr.note_shutdown_flush();
+                        ++queued;
+                    }
                 }
             }
             if (force_small_delta && live_handed_to_slot < 0 && live_ok && live_imgs.empty() && !live_nvme_key.empty() && live.size() >= 512) {
@@ -17462,11 +17570,15 @@ int main(int argc, char** argv) {
                         }
                         if (ok) {
                             snap->nvme_key = live_nvme_key;
-                            (void) nvme_mgr.enqueue_write(snap, live_nvme_key, false);
+                            if (nvme_mgr.enqueue_write(snap, live_nvme_key, false)) {
+                                nvme_mgr.note_shutdown_flush();
+                                ++queued;
+                            }
                         }
                     } catch (const std::bad_alloc&) {}
                 }
             }
+            return queued;
         };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
@@ -17688,7 +17800,7 @@ int main(int argc, char** argv) {
                         std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                        if (sl.cached && !sl.nvme_key.empty()) sl.nvme_dirty = true;
+                        if (sl.cached && !sl.nvme_key.empty()) { sl.nvme_dirty = true; sl.last_bdone_ts = Clock::now(); sl.has_bdone_ts = true; }
                         break;
                     }
                     sl.x = y;
@@ -18285,7 +18397,7 @@ int main(int argc, char** argv) {
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                     // (pmtp_settle, before anything reads the slot's sessions)
                     sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                    if (sl.cached && !sl.nvme_key.empty()) sl.nvme_dirty = true;
+                    if (sl.cached && !sl.nvme_key.empty()) { sl.nvme_dirty = true; sl.last_bdone_ts = Clock::now(); sl.has_bdone_ts = true; }
                     blk.ended = true;
                 };
                 if (blk.rd) {
@@ -18594,7 +18706,7 @@ int main(int argc, char** argv) {
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
-                        if (sl.cached && !sl.nvme_key.empty()) sl.nvme_dirty = true;
+                        if (sl.cached && !sl.nvme_key.empty()) { sl.nvme_dirty = true; sl.last_bdone_ts = Clock::now(); sl.has_bdone_ts = true; }
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -18913,19 +19025,38 @@ int main(int argc, char** argv) {
         // whether this idle period's trim already ran.  Reset on activity; the trim fires once per idle period.
         Clock::time_point kv_trim_last_active = Clock::now();
         bool kv_trim_done = false;
+        Clock::time_point nvme_idle_since = Clock::now();
+        bool nvme_idle_armed = false;
         for (;;) {
             line_drain_ms = 0.0;
             ba_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
             // Between requests (nothing in flight): the park pools' upkeep, which the park and the prompt read leave alone
             const bool kv_idle_now = !batch_on() && !(piped && pipe_inflight()) && !strata::core::progress().busy.load();
-            if (!kv_idle_now) { kv_trim_last_active = Clock::now(); kv_trim_done = false; }   // K21: activity resets the idle trim
+            if (nvme_persist_on && nvme_mgr.active()) nvme_mgr.set_gpu_busy(!kv_idle_now);
+            if (!kv_idle_now) {
+                kv_trim_last_active = Clock::now();
+                kv_trim_done = false;
+                nvme_idle_armed = false;
+            }   // K21: activity resets the idle trim
             if (kv_idle_now) {
                 pool_topup();
                 segpool_kick();
                 if (nvme_persist_on && nvme_mgr.active()) {
-                    if (pmtp && !pmtp_settle()) return 1;
-                    persist_all_dirty_nvme(false);
+                    if (nvme_mgr.hydrates_in_flight() > 0 || in_has_lines.load(std::memory_order_acquire)) {
+                        nvme_idle_armed = false;
+                    } else {
+                        const auto now = Clock::now();
+                        if (!nvme_idle_armed) {
+                            nvme_idle_since = now;
+                            nvme_idle_armed = true;
+                        }
+                        const double idle_ms = std::chrono::duration<double, std::milli>(now - nvme_idle_since).count();
+                        if (idle_ms >= nvme_engine_idle_ms && !nvme_mgr.write_busy()) {
+                            if (pmtp && !pmtp_settle()) return 1;
+                            (void) persist_one_idle_nvme();
+                        }
+                    }
                 }
                 // K21 4C-ii: once per idle period, after STRATA_KV_HOST_TRIM_IDLE_S without a request, give back the
                 // host K/V of dead slots (!active && !cached && !partial; when idle no request references a slot as a
@@ -18949,7 +19080,6 @@ int main(int argc, char** argv) {
                         for (BSlot& sl : bs) if (sl.active) sl.stop = true;
                     }
                     if (!(piped ? pump(true) : batch_step())) return 1;
-                    if (!piped && nvme_persist_on && nvme_mgr.active()) persist_all_dirty_nvme(false);
                     if (nvme_sig_exit::g_cancel_req.load(std::memory_order_relaxed) &&
                         !batch_on() && !(piped && pipe_inflight())) break;
                     continue;
@@ -18962,7 +19092,6 @@ int main(int argc, char** argv) {
                                                       return G.inflight; }) : 0;
                     const auto td = Clock::now();
                     if (!pipe_drain()) return 1;
-                    if (nvme_persist_on && nvme_mgr.active()) persist_all_dirty_nvme(false);
                     // BADMIT's trace needs the drain cost even without STRATA_TRACE.  A new variable keeps the
                     // trace-only `line_drain_ms` (and the BGEN DONE line that reads it) byte-identical.
                     ba_drain_ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
@@ -18980,16 +19109,24 @@ int main(int argc, char** argv) {
             } else {
                 // K21 4C-ii: when the idle host-KV trim is on, wake periodically while idle so the trim runs during
                 // the idle window (not only when the next request arrives); the default blocking wait is unchanged.
-                if (kv_host_trim_idle_on) {
+                const bool nvme_wait_dirty = nvme_persist_on && nvme_mgr.active() && any_nvme_dirty_pending();
+                if (kv_host_trim_idle_on || nvme_wait_dirty) {
                     std::unique_lock<std::mutex> lk(in_mu);
-                    const double wake_s = std::min(30.0, std::max(1.0, kv_host_trim_idle_s / 4.0));
+                    double wake_s = nvme_wait_dirty ? 0.5 : 30.0;
+                    if (kv_host_trim_idle_on) {
+                        wake_s = std::min(wake_s, std::max(1.0, kv_host_trim_idle_s / 4.0));
+                    }
                     in_cv.wait_for(lk, std::chrono::duration<double>(wake_s),
                                    [&] { return !in_lines.empty() || in_eof; });
                     const bool timed_out = in_lines.empty() && !in_eof;
                     lk.unlock();
-                    if (timed_out) continue;   // re-run the idle upkeep (and the trim when due)
+                    if (timed_out) continue;   // re-run the idle upkeep (trim / quiescent NVMe flush)
                 }
                 if (!next_line(line)) break;
+            }
+            if (line.rfind("NVME_", 0) != 0) {
+                nvme_idle_armed = false;
+                if (nvme_persist_on && nvme_mgr.active()) nvme_mgr.set_gpu_busy(true);
             }
             kv_trim_last_active = Clock::now(); kv_trim_done = false;   // K21: a request line arrived — activity
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
@@ -19085,15 +19222,38 @@ int main(int argc, char** argv) {
                         ev_str += ek;
                     }
                     if (ev_str.empty()) ev_str = "none";
-                    std::printf("NVME_CACHE_STATUS ram_slots=%zu ram_bytes=%zu ram_cap=%zu evictions=%zu evicted_keys=%s\n",
+                    const auto tel = nvme_mgr.telemetry();
+                    std::printf("NVME_CACHE_STATUS ram_slots=%zu ram_bytes=%zu ram_cap=%zu evictions=%zu evicted_keys=%s "
+                                "nvme_spills=%llu nvme_idle_flushes=%llu nvme_shutdown_flushes=%llu nvme_hydrates=%llu nvme_skips=%llu\n",
                                 conversations.size(), conversations.bytes(), (size_t) o.conversation_cache_mib * 1024 * 1024,
-                                conversations.evictions(), ev_str.c_str());
+                                conversations.evictions(), ev_str.c_str(),
+                                (unsigned long long) tel.evict_spills,
+                                (unsigned long long) tel.idle_flushes,
+                                (unsigned long long) tel.shutdown_flushes,
+                                (unsigned long long) tel.hydrates_total,
+                                (unsigned long long) tel.hydrate_skips);
                     std::fflush(stdout);
                     continue;
                 }
                 if (!nvme_persist_on || !nvme_mgr.active()) {
                     if (cmd == "NVME_HYDRATE_POLL") std::printf("FAILED nvme_persist_disabled\n");
+                    else if (cmd == "NVME_FLUSH_ALL") std::printf("NVME_FLUSH_ALL OK queued=0\n");
                     else std::printf("MISS\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (cmd == "NVME_FLUSH_ALL") {
+                    if (piped && pipe_inflight()) {
+                        if (!pipe_drain()) return 1;
+                    } else if (pmtp && !pmtp_settle()) {
+                        return 1;
+                    }
+                    nvme_mgr.set_shutdown_bypass(true);
+                    const size_t queued = persist_all_dirty_nvme(true);
+                    const bool drained = nvme_mgr.wait_writes_idle_for(15000);
+                    nvme_mgr.flush_dirty_dirs();
+                    nvme_mgr.set_shutdown_bypass(false);
+                    std::printf("NVME_FLUSH_ALL %s queued=%zu\n", drained ? "OK" : "TIMEOUT", queued);
                     std::fflush(stdout);
                     continue;
                 }
@@ -19101,9 +19261,9 @@ int main(int argc, char** argv) {
                     const bool is_clone = (cmd == "NVME_CLONE_BASE");
                     const std::string& req_id = toks_ws[1];
                     const std::string key = strata::core::NvmePersistStore::normalize_key(toks_ws[2]);
-                    std::string base_key;
-                    int64_t expect_seq = -1;
-                    std::string expect_sha;
+                    std::string base_key, expect_sha;
+                    int64_t expect_seq = -1, prompt_len = -1;
+                    uint64_t expect_prefix_hash64 = 0, expect_hash64 = 0;
                     if (is_clone && toks_ws.size() >= 4) {
                         base_key = strata::core::NvmePersistStore::normalize_key(toks_ws[3]);
                     }
@@ -19113,23 +19273,44 @@ int main(int argc, char** argv) {
                         const std::string k = toks_ws[ti].substr(0, eq), v = toks_ws[ti].substr(eq + 1);
                         if (k == "base" || k == "base_key") base_key = strata::core::NvmePersistStore::normalize_key(v);
                         else if (k == "expect_seq" || k == "expect_toks" || k == "expect_len") expect_seq = std::atoll(v.c_str());
+                        else if (k == "prompt_len") prompt_len = std::atoll(v.c_str());
+                        else if (k == "expect_prefix_hash" || k == "expect_prefix_hash64") expect_prefix_hash64 = std::strtoull(v.c_str(), nullptr, 10);
+                        else if (k == "expect_hash64") expect_hash64 = std::strtoull(v.c_str(), nullptr, 10);
                         else if (k == "expect_sha") expect_sha = v;
                     }
                     // Check warm RAM cache first.
                     if (auto hit = conversations.find_by_nvme_key(key)) {
                         const size_t htoks = hit->live.ids.size();
                         const bool seq_ok = expect_seq < 0 || static_cast<int64_t>(htoks) == expect_seq;
+                        const bool plen_ok = prompt_len < 0 || static_cast<int64_t>(htoks) <= prompt_len;
                         const bool sha_ok = expect_sha.empty() || strata::core::session_tokens_sha256_hex(hit->live.ids) == expect_sha;
-                        if (seq_ok && sha_ok) {
+                        if (seq_ok && plen_ok && sha_ok) {
                             const size_t idx = conversations.index_of_nvme_key(key);
                             if (idx != SIZE_MAX) {
-                                // Pin for 30s admission window.
                                 hit->ensure_io_guard().admission_pin_until_ms.store(
                                     strata::core::SavedConversation::steady_ms_now() + 30000ULL, std::memory_order_release);
                             }
                             std::printf("HIT_RAM %zu\n", htoks);
                             std::fflush(stdout);
                             continue;
+                        }
+                    }
+                    // Check in-flight background write map before hitting NVMe (eliminates write-before-read race).
+                    if (!is_clone) {
+                        if (auto inf = nvme_mgr.find_in_flight(key)) {
+                            const size_t htoks = inf->live.ids.size();
+                            const bool seq_ok = expect_seq < 0 || static_cast<int64_t>(htoks) == expect_seq;
+                            const bool plen_ok = prompt_len < 0 || static_cast<int64_t>(htoks) <= prompt_len;
+                            const bool sha_ok = expect_sha.empty() || strata::core::session_tokens_sha256_hex(inf->live.ids) == expect_sha;
+                            if (seq_ok && plen_ok && sha_ok) {
+                                uint64_t ser = 0;
+                                if (conversations.put_shared(inf, 0, &ser)) {
+                                    conversations.pin_admission(ser, 30000);
+                                    std::printf("HIT_RAM %zu\n", htoks);
+                                    std::fflush(stdout);
+                                    continue;
+                                }
+                            }
                         }
                     }
                     strata::core::SessionReadLimits limits;
@@ -19139,7 +19320,9 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         continue;
                     }
-                    const std::string res = nvme_mgr.start_hydrate(req_id, key, base_key, expect_seq, expect_sha, limits, is_clone);
+                    const std::string res = nvme_mgr.start_hydrate(
+                        req_id, key, base_key, expect_seq, expect_sha, limits, is_clone,
+                        prompt_len, expect_prefix_hash64, expect_hash64);
                     std::printf("%s\n", res.c_str());
                     std::fflush(stdout);
                     continue;
@@ -25510,11 +25693,13 @@ int main(int argc, char** argv) {
         if (nvme_persist_on && nvme_mgr.active()) {
             if (piped && pipe_inflight()) (void) pipe_drain();
             else if (pmtp) (void) pmtp_settle();
-            persist_all_dirty_nvme(true);
-            if (!nvme_mgr.wait_writes_idle_for(5000)) {
+            nvme_mgr.set_shutdown_bypass(true);
+            (void) persist_all_dirty_nvme(true);
+            if (!nvme_mgr.wait_writes_idle_for(15000)) {
                 nvme_mgr.cancel_and_drain_writes();
                 (void) nvme_mgr.wait_writes_idle_for(1000);
             }
+            nvme_mgr.flush_dirty_dirs();
             nvme_mgr.shutdown();
         } else if (nvme_persist_on) {
             nvme_mgr.shutdown();

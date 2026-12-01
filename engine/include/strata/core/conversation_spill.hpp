@@ -33,6 +33,7 @@
 #include <string>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_WIN32)
@@ -47,6 +48,7 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/resource.h>
@@ -637,6 +639,19 @@ public:
         min_free_bytes_ = min_free_bytes;
         stop_.store(false, std::memory_order_release);
         cancel_writes_.store(false, std::memory_order_release);
+        bypass_preempt_.store(false, std::memory_order_release);
+        shutdown_bypass_.store(false, std::memory_order_release);
+        gpu_busy_.store(false, std::memory_order_release);
+        active_readers_.store(0, std::memory_order_release);
+        hydrates_in_flight_.store(0, std::memory_order_release);
+        foreground_busy_.store(0, std::memory_order_release);
+        queued_write_bytes_.store(0, std::memory_order_release);
+        if (const char* qmax = std::getenv("STRATA_NVME_WRITE_QUEUE_MAX_MIB"); qmax != nullptr && qmax[0] != '\0') {
+            const long long mb = std::atoll(qmax);
+            write_queue_max_bytes_ = mb > 0 ? (static_cast<uint64_t>(mb) << 20) : (uint64_t(4096) << 20);
+        } else {
+            write_queue_max_bytes_ = uint64_t(4096) << 20;
+        }
         write_thread_ = std::thread([this] {
             spill_detail::lower_thread_priority();
             write_loop();
@@ -654,12 +669,81 @@ public:
     bool active() const { return started_ && store_.is_open(); }
     const NvmePersistStore& store() const { return store_; }
     std::atomic<int>& active_readers() { return active_readers_; }
+    int hydrates_in_flight() const { return hydrates_in_flight_.load(std::memory_order_acquire); }
+    bool write_busy() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return write_busy_ || !write_queue_.empty();
+    }
+
+    struct Telemetry {
+        uint64_t evict_spills = 0;
+        uint64_t idle_flushes = 0;
+        uint64_t shutdown_flushes = 0;
+        uint64_t hydrates_total = 0;
+        uint64_t hydrate_skips = 0;
+        uint64_t queued_write_bytes = 0;
+    };
+    Telemetry telemetry() const {
+        return Telemetry{
+            evict_spills_.load(std::memory_order_relaxed),
+            idle_flushes_.load(std::memory_order_relaxed),
+            shutdown_flushes_.load(std::memory_order_relaxed),
+            hydrates_total_.load(std::memory_order_relaxed),
+            hydrate_skips_.load(std::memory_order_relaxed),
+            queued_write_bytes_.load(std::memory_order_relaxed),
+        };
+    }
+    void note_evict_spill() { evict_spills_.fetch_add(1, std::memory_order_relaxed); }
+    void note_idle_flush() { idle_flushes_.fetch_add(1, std::memory_order_relaxed); }
+    void note_shutdown_flush() { shutdown_flushes_.fetch_add(1, std::memory_order_relaxed); }
+
+    void set_gpu_busy(bool busy) {
+        const bool prev = gpu_busy_.exchange(busy, std::memory_order_acq_rel);
+        if (prev != busy) refresh_foreground_busy();
+    }
+    void set_shutdown_bypass(bool on) {
+        shutdown_bypass_.store(on, std::memory_order_release);
+        refresh_bypass_preempt();
+        if (on) cv_pause_.notify_all();
+    }
+    void refresh_foreground_busy() {
+        const int fg = (gpu_busy_.load(std::memory_order_acquire) ? 1 : 0) +
+                       active_readers_.load(std::memory_order_acquire);
+        const int prev = foreground_busy_.exchange(fg, std::memory_order_acq_rel);
+        if (fg == 0 && prev > 0) cv_pause_.notify_all();
+    }
+    void refresh_bypass_preempt() {
+        const bool bp = shutdown_bypass_.load(std::memory_order_acquire) ||
+                        queued_write_bytes_.load(std::memory_order_acquire) >= write_queue_max_bytes_;
+        bypass_preempt_.store(bp, std::memory_order_release);
+        if (bp) cv_pause_.notify_all();
+    }
 
     uint64_t committed_seq(const std::string& raw_key) const {
         const std::string k = NvmePersistStore::normalize_key(raw_key);
         std::lock_guard<std::mutex> lk(mu_);
         auto it = committed_seq_.find(k);
         return it == committed_seq_.end() ? 0 : it->second;
+    }
+
+    std::shared_ptr<SavedConversation> find_in_flight(const std::string& raw_key) const {
+        const std::string k = NvmePersistStore::normalize_key(raw_key);
+        if (k.empty()) return nullptr;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = in_flight_writes_.find(k);
+        return it == in_flight_writes_.end() ? nullptr : it->second;
+    }
+
+    void flush_dirty_dirs() {
+        std::vector<std::string> dirs;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (dirty_dirs_.empty()) return;
+            dirs.assign(dirty_dirs_.begin(), dirty_dirs_.end());
+            dirty_dirs_.clear();
+        }
+        std::string ferr;
+        for (const auto& d : dirs) (void) session_fsync_dir(d, ferr);
     }
 
     // Queue coalesced async write-behind (session or immutable base).
@@ -669,6 +753,7 @@ public:
         const std::string k = NvmePersistStore::normalize_key(raw_key);
         if (k.empty()) return false;
         const uint64_t seq = img->live.ids.size();
+        const uint64_t img_bytes = img->bytes();
         std::lock_guard<std::mutex> lk(mu_);
         if (stop_.load(std::memory_order_acquire)) return false;
         if (is_base && store_.file_exists(store_.base_path(k))) {
@@ -678,16 +763,29 @@ public:
             auto it = committed_seq_.find(k);
             if (it != committed_seq_.end() && it->second >= seq) return true;
         }
+        if (!is_base) {
+            auto ifit = in_flight_writes_.find(k);
+            if (ifit == in_flight_writes_.end() || !ifit->second || ifit->second->live.ids.size() <= seq) {
+                in_flight_writes_[k] = img;
+            }
+        }
         for (auto& q : write_queue_) {
             if (q.key == k && q.is_base == is_base) {
                 if (q.image->live.ids.size() <= seq) {
+                    const uint64_t cur = queued_write_bytes_.load(std::memory_order_acquire);
+                    const uint64_t base_cur = cur >= q.bytes ? cur - q.bytes : 0;
+                    queued_write_bytes_.store(base_cur + img_bytes, std::memory_order_release);
                     q.image = std::move(img);
                     q.parent_base_key = parent_base_key;
+                    q.bytes = img_bytes;
+                    refresh_bypass_preempt();
                 }
                 return true;
             }
         }
-        write_queue_.push_back(WriteJob{std::move(img), k, parent_base_key, is_base});
+        queued_write_bytes_.fetch_add(img_bytes, std::memory_order_acq_rel);
+        write_queue_.push_back(WriteJob{std::move(img), k, parent_base_key, is_base, img_bytes});
+        refresh_bypass_preempt();
         cv_write_.notify_one();
         return true;
     }
@@ -696,7 +794,8 @@ public:
     std::string start_hydrate(const std::string& req_id, const std::string& raw_key,
                               const std::string& raw_base_key, int64_t expect_seq,
                               const std::string& expect_sha, const SessionReadLimits& limits,
-                              bool is_base_clone) {
+                              bool is_base_clone, int64_t prompt_len = -1,
+                              uint64_t expect_prefix_hash64 = 0, uint64_t expect_hash64 = 0) {
         if (!active() || req_id.empty()) return "MISS";
         const std::string k = NvmePersistStore::normalize_key(raw_key);
         const std::string bk = NvmePersistStore::normalize_key(raw_base_key);
@@ -723,6 +822,34 @@ public:
             if (target.empty()) return "MISS";
         }
 
+        // Fast fail-closed 12 KiB header check before allocating SegmentPool slabs or queueing I/O.
+        if (prompt_len >= 0 || expect_seq >= 0 || expect_prefix_hash64 != 0 || expect_hash64 != 0) {
+            SessionV2HeaderInfo hinfo;
+            std::string perr;
+            if (!session_file_probe_v2(target.string(), hinfo, perr)) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+            if (prompt_len >= 0 && static_cast<int64_t>(hinfo.seq_len) > prompt_len) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+            if (expect_seq >= 0 && static_cast<int64_t>(hinfo.seq_len) != expect_seq) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+            if (expect_prefix_hash64 != 0 && hinfo.prefix64_hash64 != 0 &&
+                hinfo.prefix64_hash64 != expect_prefix_hash64) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+            if (expect_hash64 != 0 && hinfo.token_hash64 != 0 &&
+                hinfo.token_hash64 != expect_hash64) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+        }
+
         auto task = std::make_shared<HydrateTask>();
         task->req_id = req_id;
         task->session_key = k;
@@ -731,12 +858,17 @@ public:
         task->file_bytes = fbytes;
         task->is_base_clone = is_base_clone || using_base;
         task->expect_seq = expect_seq;
+        task->prompt_len = prompt_len;
+        task->expect_prefix_hash64 = expect_prefix_hash64;
+        task->expect_hash64 = expect_hash64;
         task->expect_sha = expect_sha;
         task->limits = limits;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (stop_.load(std::memory_order_acquire)) return "MISS";
             tasks_[req_id] = task;
+            hydrates_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+            hydrates_total_.fetch_add(1, std::memory_order_relaxed);
             hydrate_queue_.push_back(task);
             std::stable_sort(hydrate_queue_.begin(), hydrate_queue_.end(),
                              [](const std::shared_ptr<HydrateTask>& a, const std::shared_ptr<HydrateTask>& b) {
@@ -776,9 +908,14 @@ public:
 
     void cancel_and_drain_writes() {
         cancel_writes_.store(true, std::memory_order_release);
-        std::lock_guard<std::mutex> lk(mu_);
-        write_queue_.clear();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            write_queue_.clear();
+            in_flight_writes_.clear();
+            queued_write_bytes_.store(0, std::memory_order_release);
+        }
         cv_write_.notify_all();
+        cv_pause_.notify_all();
     }
 
     void shutdown() {
@@ -788,12 +925,16 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             stop_.store(true, std::memory_order_release);
             write_queue_.clear();
+            in_flight_writes_.clear();
             hydrate_queue_.clear();
+            queued_write_bytes_.store(0, std::memory_order_release);
         }
         cv_write_.notify_all();
         cv_hydrate_.notify_all();
+        cv_pause_.notify_all();
         if (hydrate_thread_.joinable()) hydrate_thread_.join();
         if (write_thread_.joinable()) write_thread_.join();
+        flush_dirty_dirs();
         store_.close();
         started_ = false;
     }
@@ -804,6 +945,7 @@ private:
         std::string key;
         std::string parent_base_key;
         bool is_base = false;
+        uint64_t bytes = 0;
     };
 
     struct HydrateTask {
@@ -814,6 +956,9 @@ private:
         uint64_t file_bytes = 0;
         bool is_base_clone = false;
         int64_t expect_seq = -1;
+        int64_t prompt_len = -1;
+        uint64_t expect_prefix_hash64 = 0;
+        uint64_t expect_hash64 = 0;
         std::string expect_sha;
         SessionReadLimits limits;
         HydratePollState state = HydratePollState::Pending;
@@ -831,11 +976,25 @@ private:
                 if (stop_.load()) return;
                 job = std::move(write_queue_.front());
                 write_queue_.pop_front();
+                const uint64_t cur = queued_write_bytes_.load(std::memory_order_acquire);
+                queued_write_bytes_.store(cur >= job.bytes ? cur - job.bytes : 0, std::memory_order_release);
                 write_busy_ = true;
                 id = id_;
+                refresh_bypass_preempt();
             }
 
-            if (!cancel_writes_.load(std::memory_order_acquire) && job.image) {
+            // Cooperative foreground pause gate before opening files or hashing.
+            {
+                std::unique_lock<std::mutex> plk(mu_);
+                cv_pause_.wait(plk, [&] {
+                    return stop_.load(std::memory_order_acquire) ||
+                           cancel_writes_.load(std::memory_order_acquire) ||
+                           bypass_preempt_.load(std::memory_order_acquire) ||
+                           foreground_busy_.load(std::memory_order_acquire) == 0;
+                });
+            }
+
+            if (!stop_.load(std::memory_order_acquire) && !cancel_writes_.load(std::memory_order_acquire) && job.image) {
                 SavedConversation::IoPin pin(*job.image);
                 job.image->wait_all_pending();
 
@@ -852,6 +1011,7 @@ private:
                     SessionV2WriteOptions wo;
                     wo.min_free_bytes = min_free_bytes_;
                     wo.durable = true;
+                    wo.sync_parent_dir = false;
                     wo.is_immutable_base = job.is_base;
                     wo.session_key = job.key;
                     wo.parent_base_key = job.parent_base_key;
@@ -860,30 +1020,39 @@ private:
                     wo.shard_lock_path = lock_p.string();
                     wo.cancel = &cancel_writes_;
                     wo.cancel2 = &job.image->ensure_io_guard().io_cancel;
-                    wo.preempt_readers = &active_readers_;
+                    wo.preempt_readers = &foreground_busy_;
+                    wo.bypass_preempt = &bypass_preempt_;
                     wo.is_background = true;
 
                     size_t written = 0;
                     if (session_file_write_v2(dst.string(), *job.image, id, written, err, wo)) {
                         const uint64_t seq = job.image->live.ids.size();
                         job.image->ensure_io_guard().nvme_clean_seq.store(seq, std::memory_order_release);
+                        std::lock_guard<std::mutex> lk(mu_);
+                        dirty_dirs_.insert(dst.parent_path().string());
                         if (!job.is_base) {
-                            std::lock_guard<std::mutex> lk(mu_);
                             auto& prev = committed_seq_[job.key];
                             if (seq > prev) prev = seq;
                         }
                     }
                 }
             }
-            const bool last_owner = job.image && job.image.use_count() == 1;
-            job.image.reset();
-            if (last_owner) release_free_heap();
 
+            bool queue_drained = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                if (!job.is_base) {
+                    auto ifit = in_flight_writes_.find(job.key);
+                    if (ifit != in_flight_writes_.end() && ifit->second == job.image) {
+                        in_flight_writes_.erase(ifit);
+                    }
+                }
                 write_busy_ = false;
+                queue_drained = write_queue_.empty();
                 cv_write_.notify_all();
             }
+            job.image.reset();
+            if (queue_drained) flush_dirty_dirs();
         }
     }
 
@@ -900,15 +1069,21 @@ private:
                 id = id_;
             }
 
+            active_readers_.fetch_add(1, std::memory_order_acq_rel);
+            refresh_foreground_busy();
+
             auto conv = std::make_shared<SavedConversation>();
             size_t read_bytes = 0;
             std::string err;
             SessionV2ReadOptions ro;
             ro.expect_seq = task->expect_seq;
+            ro.prompt_len = task->prompt_len;
+            ro.expect_prefix_hash64 = task->expect_prefix_hash64;
+            ro.expect_hash64 = task->expect_hash64;
             ro.expect_token_sha256_hex = task->expect_sha;
-            ro.touch_mtime = true;
+            ro.touch_mtime = false; // deferred after Ready so utimensat stays off TTFT critical path
             ro.cancel = &stop_;
-            ro.active_readers = &active_readers_;
+            ro.active_readers = nullptr; // already counted above
 
             const bool ok = session_file_read_v2(task->path.string(), id, *conv, read_bytes, err, task->limits, ro);
             if (ok) {
@@ -929,6 +1104,16 @@ private:
                     task->state = HydratePollState::Failed;
                 }
             }
+
+            if (ok) {
+#ifndef _WIN32
+                (void) ::utimensat(AT_FDCWD, task->path.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
+#endif
+            }
+
+            active_readers_.fetch_sub(1, std::memory_order_acq_rel);
+            hydrates_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+            refresh_foreground_busy();
         }
     }
 
@@ -940,13 +1125,28 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_write_;
     std::condition_variable cv_hydrate_;
+    std::condition_variable cv_pause_;
     std::deque<WriteJob> write_queue_;
     std::deque<std::shared_ptr<HydrateTask>> hydrate_queue_;
     std::unordered_map<std::string, std::shared_ptr<HydrateTask>> tasks_;
     std::unordered_map<std::string, uint64_t> committed_seq_;
+    std::unordered_map<std::string, std::shared_ptr<SavedConversation>> in_flight_writes_;
+    std::unordered_set<std::string> dirty_dirs_;
     std::atomic<int> active_readers_{0};
+    std::atomic<int> hydrates_in_flight_{0};
+    std::atomic<int> foreground_busy_{0};
     std::atomic<bool> cancel_writes_{false};
     std::atomic<bool> stop_{false};
+    std::atomic<bool> gpu_busy_{false};
+    std::atomic<bool> shutdown_bypass_{false};
+    std::atomic<bool> bypass_preempt_{false};
+    std::atomic<uint64_t> queued_write_bytes_{0};
+    std::atomic<uint64_t> evict_spills_{0};
+    std::atomic<uint64_t> idle_flushes_{0};
+    std::atomic<uint64_t> shutdown_flushes_{0};
+    std::atomic<uint64_t> hydrates_total_{0};
+    std::atomic<uint64_t> hydrate_skips_{0};
+    uint64_t write_queue_max_bytes_ = uint64_t(4096) << 20;
     bool write_busy_ = false;
     bool started_ = false;
     std::thread write_thread_;

@@ -172,8 +172,16 @@ private:
                 const char* v = std::getenv("STRATA_CONV_NOHUGEPAGE");
                 return v != nullptr && v[0] == '1' && v[1] == '\0';
             }();
-            if (p && n > 0 && conv_nohugepage) {
-                (void) ::madvise(p, n * sizeof(T), MADV_NOHUGEPAGE);
+            static const bool nvme_persist = [] {
+                const char* v = std::getenv("STRATA_NVME_PERSIST");
+                return v != nullptr && v[0] == '1' && v[1] == '\0';
+            }();
+            if (p && n > 0) {
+                if (nvme_persist && n * sizeof(T) >= (std::size_t(2) << 20)) {
+                    (void) ::madvise(p, n * sizeof(T), MADV_HUGEPAGE);
+                } else if (conv_nohugepage) {
+                    (void) ::madvise(p, n * sizeof(T), MADV_NOHUGEPAGE);
+                }
             }
             static const bool conv_no_mlock = [] {
                 const char* v = std::getenv("STRATA_CONV_NO_MLOCK");

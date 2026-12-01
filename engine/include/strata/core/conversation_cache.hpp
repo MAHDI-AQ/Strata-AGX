@@ -554,6 +554,16 @@ public:
         const size_t i = index_of_nvme_key(key);
         return i == SIZE_MAX ? nullptr : entries_[i];
     }
+    std::vector<std::shared_ptr<SavedConversation>> dirty_nvme_entries(size_t min_tokens = 512) const {
+        std::vector<std::shared_ptr<SavedConversation>> out;
+        for (const auto& ep : entries_) {
+            if (!ep || ep->is_immutable_base || ep->nvme_key.empty() || ep->live.ids.size() < min_tokens) continue;
+            const uint64_t clean = ep->io_guard
+                ? ep->io_guard->nvme_clean_seq.load(std::memory_order_acquire) : 0;
+            if (clean < ep->live.ids.size()) out.push_back(ep);
+        }
+        return out;
+    }
     void pin_admission(uint64_t serial, uint64_t duration_ms = 30000) {
         const size_t i = index_of(serial);
         if (i == SIZE_MAX) return;
@@ -792,23 +802,31 @@ private:
     }
     // evict_oldest() without handing the memory back (make_room's loop)
     bool drop_oldest() {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
+        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor;
+        // when Tier 3 NVMe persistence is wired (shared_sink_), prefer clean victims first (O(1) RAM drop).
+        size_t pick = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i]->pinned() || entries_[i]->admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            std::shared_ptr<SavedConversation> victim = std::move(entries_[i]);
-            bytes_ -= victim->bytes();
-            if (!victim->nvme_key.empty()) record_evicted_key(victim->nvme_key);
-            erase(i);
-            ++evictions_;
-            if (shared_sink_) {
-                shared_sink_(std::move(victim));
-            } else if (sink_) {
-                victim->wait_io_idle(true);
-                sink_(std::move(*victim));   // (its RAM is freed when the sink is done with it)
-            }
-            return true;
+            if (pick == SIZE_MAX) pick = i;
+            if (!shared_sink_) break;
+            const bool clean = entries_[i]->nvme_key.empty() ||
+                (entries_[i]->io_guard &&
+                 entries_[i]->io_guard->nvme_clean_seq.load(std::memory_order_acquire) >= entries_[i]->live.ids.size());
+            if (clean) { pick = i; break; }
         }
-        return false;
+        if (pick == SIZE_MAX) return false;
+        std::shared_ptr<SavedConversation> victim = std::move(entries_[pick]);
+        bytes_ -= victim->bytes();
+        if (!victim->nvme_key.empty()) record_evicted_key(victim->nvme_key);
+        erase(pick);
+        ++evictions_;
+        if (shared_sink_) {
+            shared_sink_(std::move(victim));
+        } else if (sink_) {
+            victim->wait_io_idle(true);
+            sink_(std::move(*victim));   // (its RAM is freed when the sink is done with it)
+        }
+        return true;
     }
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
