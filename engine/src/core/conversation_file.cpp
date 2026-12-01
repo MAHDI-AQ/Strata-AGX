@@ -39,6 +39,7 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #endif
@@ -1422,8 +1423,59 @@ std::array<uint8_t, 32> key_to_bytes32(const std::string& key) {
     return session_sha256_bytes(key.data(), key.size());
 }
 
+inline bool conv_nohugepage_env() {
+    static const bool v = [] {
+        const char* s = std::getenv("STRATA_CONV_NOHUGEPAGE");
+        return s != nullptr && s[0] == '1' && s[1] == '\0';
+    }();
+    return v;
+}
+
+inline bool nvme_persist_env() {
+    static const bool v = [] {
+        const char* s = std::getenv("STRATA_NVME_PERSIST");
+        return s != nullptr && s[0] == '1' && s[1] == '\0';
+    }();
+    return v;
+}
+
+inline bool conv_madv_dontneed_env() {
+    static const bool v = [] {
+        const char* s = std::getenv("STRATA_CONV_MADV_DONTNEED");
+        return s != nullptr && s[0] == '1';
+    }();
+    return v;
+}
+
+template <class T>
+void resize_with_hugepage_hint(std::vector<T>& v, size_t n) {
+    if (n == 0) {
+        v.clear();
+        return;
+    }
+    v.reserve(n);
+#if defined(__linux__)
+    const size_t bytes = n * sizeof(T);
+    if (bytes >= (size_t(2) << 20)) {
+        if (nvme_persist_env()) {
+            (void) ::madvise(v.data(), bytes, MADV_HUGEPAGE);
+        } else if (conv_nohugepage_env()) {
+            (void) ::madvise(v.data(), bytes, MADV_NOHUGEPAGE);
+        }
+    }
+#endif
+    v.resize(n);
+}
+
 struct Aligned2MFree {
+    size_t sz = 0;
     void operator()(uint8_t* p) const noexcept {
+        if (!p) return;
+#if defined(__linux__)
+        if (sz >= (size_t(2) << 20) && conv_madv_dontneed_env()) {
+            (void) ::madvise(p, sz, MADV_DONTNEED);
+        }
+#endif
 #ifdef _WIN32
         _aligned_free(p);
 #else
@@ -1433,18 +1485,27 @@ struct Aligned2MFree {
 };
 using Aligned2MBuf = std::unique_ptr<uint8_t, Aligned2MFree>;
 
-Aligned2MBuf alloc_aligned_2m(size_t n) {
+Aligned2MBuf alloc_aligned_2m(size_t n, bool zero_init = false) {
     const size_t rounded = ((n + kSessV2AlignBytes - 1) / kSessV2AlignBytes) * kSessV2AlignBytes;
     const size_t sz = std::max<size_t>(kSessV2AlignBytes, rounded);
 #ifdef _WIN32
     uint8_t* p = static_cast<uint8_t*>(_aligned_malloc(sz, size_t(2) << 20));
-    if (p) std::memset(p, 0, sz);
-    return Aligned2MBuf(p);
+    if (p && zero_init) std::memset(p, 0, sz);
+    return Aligned2MBuf(p, Aligned2MFree{sz});
 #else
     void* p = nullptr;
-    if (::posix_memalign(&p, size_t(2) << 20, sz) != 0) return nullptr;
-    std::memset(p, 0, sz);
-    return Aligned2MBuf(static_cast<uint8_t*>(p));
+    if (::posix_memalign(&p, size_t(2) << 20, sz) != 0) return Aligned2MBuf(nullptr, Aligned2MFree{0});
+#if defined(__linux__)
+    if (sz >= (size_t(2) << 20)) {
+        if (nvme_persist_env()) {
+            (void) ::madvise(p, sz, MADV_HUGEPAGE);
+        } else if (conv_nohugepage_env()) {
+            (void) ::madvise(p, sz, MADV_NOHUGEPAGE);
+        }
+    }
+#endif
+    if (zero_init) std::memset(p, 0, sz);
+    return Aligned2MBuf(static_cast<uint8_t*>(p), Aligned2MFree{sz});
 #endif
 }
 
@@ -2427,8 +2488,8 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
     const uint64_t seq_len = image.live.ids.size();
     const uint64_t created_s = static_cast<uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
 
-    Aligned2MBuf hdr_buf = alloc_aligned_2m(kSessV2HeaderBytes);
-    Aligned2MBuf ftr_buf = alloc_aligned_2m(kSessV2FooterBytes);
+    Aligned2MBuf hdr_buf = alloc_aligned_2m(kSessV2HeaderBytes, true);
+    Aligned2MBuf ftr_buf = alloc_aligned_2m(kSessV2FooterBytes, true);
     if (!hdr_buf || !ftr_buf) {
         st.error = SessionError::memory;
         error = "session file v2: out of memory for header/footer";
@@ -2542,6 +2603,12 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
     if (status) *status = st;
     return false;
 #else
+    const auto t_read_start = std::chrono::steady_clock::now();
+    uint64_t io_ns_acc = 0;
+    uint64_t scatter_ns_acc = 0;
+    uint64_t hash_ns_acc = 0;
+    double alloc_ms = 0.0;
+
     ActiveReaderGuard reader_guard(v2_options.active_readers);
 
     bool used_direct = false;
@@ -2599,10 +2666,16 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
         return false;
     }
     SessionError rkind = SessionError::io;
-    if (!pread_all_fd(fd.fd, hdr_buf.get(), kSessV2HeaderBytes, 0, error, rkind)) {
-        st.error = rkind;
-        if (status) *status = st;
-        return false;
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = pread_all_fd(fd.fd, hdr_buf.get(), kSessV2HeaderBytes, 0, error, rkind);
+        io_ns_acc += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        if (!ok) {
+            st.error = rkind;
+            if (status) *status = st;
+            return false;
+        }
     }
     const uint8_t* h = hdr_buf.get();
     if (std::memcmp(h, kMagic, 8) == 0) {
@@ -2614,10 +2687,16 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
         if (status) *status = st;
         return false;
     }
-    if (!pread_all_fd(fd.fd, ftr_buf.get(), kSessV2FooterBytes, size - kSessV2FooterBytes, error, rkind)) {
-        st.error = rkind;
-        if (status) *status = st;
-        return false;
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = pread_all_fd(fd.fd, ftr_buf.get(), kSessV2FooterBytes, size - kSessV2FooterBytes, error, rkind);
+        io_ns_acc += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        if (!ok) {
+            st.error = rkind;
+            if (status) *status = st;
+            return false;
+        }
     }
     uint64_t hh = 0;
     std::memcpy(&hh, h + 248, 8);
@@ -2780,71 +2859,106 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
         return false;
     }
     std::vector<Aligned2MBuf> meta_chunk_bufs(meta_chunks);
-    std::vector<uint8_t> meta_raw(static_cast<size_t>(header_meta_end));
+    std::unique_ptr<uint8_t[]> meta_raw(
+        header_meta_end > 0 ? new uint8_t[static_cast<size_t>(header_meta_end)] : nullptr);
     if (meta_chunks == 1) {
         Aligned2MBuf cb = alloc_aligned_2m(chunk_bytes);
         if (!cb) { st.error = SessionError::memory; error = "session file v2: OOM"; if (status) *status = st; return false; }
         const size_t valid_len = static_cast<size_t>(std::min<uint64_t>(chunk_bytes, payload_bytes));
         const size_t aligned_len = static_cast<size_t>(std::min<uint64_t>(chunk_bytes, padded_payload));
-        if (!pread_all_fd(fd.fd, cb.get(), aligned_len, kSessV2HeaderBytes, error, rkind)) {
-            st.error = rkind;
-            if (status) *status = st;
-            return false;
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = pread_all_fd(fd.fd, cb.get(), aligned_len, kSessV2HeaderBytes, error, rkind);
+            io_ns_acc += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            if (!ok) {
+                st.error = rkind;
+                if (status) *status = st;
+                return false;
+            }
         }
-        if (session_hash64(cb.get(), valid_len, 0) != chunk_hashes[0]) {
-            error = "session file v2: chunk 0 checksum mismatch";
-            if (status) *status = st;
-            return false;
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            const uint64_t h0 = session_hash64(cb.get(), valid_len, 0);
+            hash_ns_acc += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            if (h0 != chunk_hashes[0]) {
+                error = "session file v2: chunk 0 checksum mismatch";
+                if (status) *status = st;
+                return false;
+            }
         }
         const size_t copy_len = static_cast<size_t>(std::min<uint64_t>(valid_len, header_meta_end));
-        if (copy_len > 0) std::memcpy(meta_raw.data(), cb.get(), copy_len);
+        if (copy_len > 0) std::memcpy(meta_raw.get(), cb.get(), copy_len);
         meta_chunk_bufs[0] = std::move(cb);
     } else if (meta_chunks > 1) {
+        const auto t_mw0 = std::chrono::steady_clock::now();
         const int req_mt = v2_options.io_threads > 0 ? v2_options.io_threads : session_spill_io_threads();
         const int m_threads = std::max(1, std::min<int>(req_mt, static_cast<int>(meta_chunks)));
         std::atomic<uint32_t> next_mc{0};
         std::atomic<bool> mfail{false};
+        std::atomic<uint64_t> m_io_ns{0}, m_hash_ns{0};
         std::mutex m_mu;
         std::string m_err;
         SessionError m_kind = SessionError::invalid;
         auto mworker = [&]() {
+            uint64_t local_io = 0, local_hash = 0;
             for (;;) {
-                if (mfail.load(std::memory_order_acquire)) return;
+                if (mfail.load(std::memory_order_acquire)) break;
                 const uint32_t c = next_mc.fetch_add(1, std::memory_order_relaxed);
-                if (c >= meta_chunks) return;
+                if (c >= meta_chunks) break;
                 Aligned2MBuf cb = alloc_aligned_2m(chunk_bytes);
                 if (!cb) {
                     std::lock_guard<std::mutex> lk(m_mu);
                     if (!mfail.exchange(true)) { m_err = "session file v2: OOM"; m_kind = SessionError::memory; }
-                    return;
+                    break;
                 }
                 const uint64_t c_off = static_cast<uint64_t>(c) * chunk_bytes;
                 const size_t valid_len = static_cast<size_t>(std::min<uint64_t>(chunk_bytes, payload_bytes - c_off));
                 const size_t aligned_len = static_cast<size_t>(std::min<uint64_t>(chunk_bytes, padded_payload - c_off));
                 std::string rerr;
                 SessionError rk = SessionError::io;
-                if (!pread_all_fd(fd.fd, cb.get(), aligned_len, kSessV2HeaderBytes + c_off, rerr, rk)) {
+                const auto ti0 = std::chrono::steady_clock::now();
+                const bool ok = pread_all_fd(fd.fd, cb.get(), aligned_len, kSessV2HeaderBytes + c_off, rerr, rk);
+                local_io += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ti0).count());
+                if (!ok) {
                     std::lock_guard<std::mutex> lk(m_mu);
                     if (!mfail.exchange(true)) { m_err = rerr; m_kind = rk; }
-                    return;
+                    break;
                 }
-                if (session_hash64(cb.get(), valid_len, 0) != chunk_hashes[c]) {
+                const auto th0 = std::chrono::steady_clock::now();
+                const uint64_t ch = session_hash64(cb.get(), valid_len, 0);
+                local_hash += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - th0).count());
+                if (ch != chunk_hashes[c]) {
                     std::lock_guard<std::mutex> lk(m_mu);
                     if (!mfail.exchange(true)) {
                         m_err = "session file v2: chunk " + std::to_string(c) + " checksum mismatch";
                         m_kind = SessionError::invalid;
                     }
-                    return;
+                    break;
                 }
                 const size_t copy_len = static_cast<size_t>(std::min<uint64_t>(valid_len, header_meta_end - c_off));
-                if (copy_len > 0) std::memcpy(meta_raw.data() + c_off, cb.get(), copy_len);
+                if (copy_len > 0) std::memcpy(meta_raw.get() + c_off, cb.get(), copy_len);
                 meta_chunk_bufs[c] = std::move(cb);
             }
+            m_io_ns.fetch_add(local_io, std::memory_order_relaxed);
+            m_hash_ns.fetch_add(local_hash, std::memory_order_relaxed);
         };
         std::vector<std::thread> mths;
         mths.reserve(static_cast<size_t>(m_threads));
         for (int t = 0; t < m_threads; ++t) mths.emplace_back(mworker);
         for (auto& th : mths) th.join();
+        const uint64_t mw_wall = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_mw0).count());
+        const uint64_t mw_sum = m_io_ns.load(std::memory_order_relaxed) + m_hash_ns.load(std::memory_order_relaxed);
+        if (mw_sum > 0) {
+            io_ns_acc += static_cast<uint64_t>(
+                static_cast<double>(mw_wall) * static_cast<double>(m_io_ns.load(std::memory_order_relaxed)) / static_cast<double>(mw_sum));
+            hash_ns_acc += static_cast<uint64_t>(
+                static_cast<double>(mw_wall) * static_cast<double>(m_hash_ns.load(std::memory_order_relaxed)) / static_cast<double>(mw_sum));
+        }
         if (mfail.load(std::memory_order_acquire)) {
             st.error = m_kind;
             error = m_err;
@@ -2855,7 +2969,7 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
 
     std::vector<int32_t> top_ids;
     {
-        BufReader trd{meta_raw.data(), static_cast<size_t>(tok_bytes), 0, error};
+        BufReader trd{meta_raw.get(), static_cast<size_t>(tok_bytes), 0, error};
         if (!trd.i32s(top_ids, limits.max_tokens) || trd.pos != tok_bytes) {
             if (error.empty()) error = "session file v2: invalid TokenIds section";
             if (status) *status = st;
@@ -2870,7 +2984,7 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
 
     std::vector<StageMetaDesc> stage_descs;
     {
-        BufReader mrd{meta_raw.data() + meta_off, static_cast<size_t>(meta_bytes), 0, error};
+        BufReader mrd{meta_raw.get() + meta_off, static_cast<size_t>(meta_bytes), 0, error};
         if (!parse_stage_meta(mrd, stage_descs, limits, error) || mrd.pos != meta_bytes) {
             if (error.empty()) error = "session file v2: invalid StageMeta section";
             if (status) *status = st;
@@ -2878,10 +2992,12 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
         }
     }
 
+    const auto t_alloc0 = std::chrono::steady_clock::now();
     // Pre-allocate SavedConversation + stage_images and build writable MutSpan table.
     SavedConversation parsed;
     parsed.stage_images.resize(stage_descs.size() - 1);
     std::vector<MutSpan> spans;
+    spans.reserve(stage_descs.size() * 128);
     uint64_t span_off = header_meta_end;
 
     struct StageMatTarget {
@@ -2895,11 +3011,11 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
         cp.imgs = m.imgs;
         cp.used = m.used;
         cp.pinned = m.pinned;
-        cp.ple.resize(static_cast<size_t>(m.ple_sz));
-        cp.tails.resize(static_cast<size_t>(m.tails_sz));
-        cp.dead.resize(static_cast<size_t>(m.dead_sz));
-        cp.block_pos.resize(static_cast<size_t>(m.block_pos_sz));
-        cp.gdn.resize(static_cast<size_t>(m.gdn_sz));
+        resize_with_hugepage_hint(cp.ple, static_cast<size_t>(m.ple_sz));
+        resize_with_hugepage_hint(cp.tails, static_cast<size_t>(m.tails_sz));
+        resize_with_hugepage_hint(cp.dead, static_cast<size_t>(m.dead_sz));
+        resize_with_hugepage_hint(cp.block_pos, static_cast<size_t>(m.block_pos_sz));
+        resize_with_hugepage_hint(cp.gdn, static_cast<size_t>(m.gdn_sz));
     };
 
     auto alloc_stage = [&](size_t s) {
@@ -2929,10 +3045,10 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
         }
 
         auto& mat = read_dead_fp16[s];
-        mat.live.resize(static_cast<size_t>(sd.live.dead_fp16_elems));
+        resize_with_hugepage_hint(mat.live, static_cast<size_t>(sd.live.dead_fp16_elems));
         mat.cps.resize(sd.checkpoints.size());
         for (size_t ci = 0; ci < sd.checkpoints.size(); ++ci) {
-            mat.cps[ci].resize(static_cast<size_t>(sd.checkpoints[ci].dead_fp16_elems));
+            resize_with_hugepage_hint(mat.cps[ci], static_cast<size_t>(sd.checkpoints[ci].dead_fp16_elems));
         }
     };
     if (stage_descs.size() > 1 && size >= (uint64_t(16) << 20)) {
@@ -2987,6 +3103,7 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
             add_mut_buf(spans, span_off, stg.kv[l].pooled);
         }
     }
+    alloc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_alloc0).count();
 
     if (span_off != payload_bytes) {
         error = "session file v2: span byte total (" + std::to_string(span_off) +
@@ -2996,28 +3113,36 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
     }
 
     // Scatter any bulk bytes that landed inside the last metadata chunk.
-    for (uint32_t c = 0; c < meta_chunks; ++c) {
-        const uint64_t c_off = static_cast<uint64_t>(c) * chunk_bytes;
-        const size_t valid_len = static_cast<size_t>(std::min<uint64_t>(chunk_bytes, payload_bytes - c_off));
-        if (c_off + valid_len > header_meta_end) {
-            const size_t skip = c_off < header_meta_end ? static_cast<size_t>(header_meta_end - c_off) : 0;
-            scatter_range(spans, c_off + skip, valid_len - skip, meta_chunk_bufs[c].get() + skip);
+    {
+        const auto ts0 = std::chrono::steady_clock::now();
+        for (uint32_t c = 0; c < meta_chunks; ++c) {
+            const uint64_t c_off = static_cast<uint64_t>(c) * chunk_bytes;
+            const size_t valid_len = static_cast<size_t>(std::min<uint64_t>(chunk_bytes, payload_bytes - c_off));
+            if (c_off + valid_len > header_meta_end) {
+                const size_t skip = c_off < header_meta_end ? static_cast<size_t>(header_meta_end - c_off) : 0;
+                scatter_range(spans, c_off + skip, valid_len - skip, meta_chunk_bufs[c].get() + skip);
+            }
         }
+        scatter_ns_acc += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ts0).count());
     }
     meta_chunk_bufs.clear();
 
     // Read remaining bulk chunks in parallel across T O_DIRECT threads.
     if (meta_chunks < chunk_count) {
+        const auto t_bulk0 = std::chrono::steady_clock::now();
         const uint32_t rem = chunk_count - meta_chunks;
         const int req_t = v2_options.io_threads > 0 ? v2_options.io_threads : session_spill_io_threads();
         const int n_threads = std::max(1, std::min<int>(req_t, static_cast<int>(rem)));
         std::atomic<uint32_t> next_chunk{meta_chunks};
         std::atomic<bool> failed{false};
+        std::atomic<uint64_t> w_io_ns{0}, w_hash_ns{0}, w_scatter_ns{0};
         std::mutex err_mu;
         std::string io_err;
         SessionError io_kind = SessionError::invalid;
 
         auto worker = [&]() {
+            uint64_t local_io = 0, local_hash = 0, local_scatter = 0;
             Aligned2MBuf bounce = alloc_aligned_2m(chunk_bytes);
             if (!bounce) {
                 std::lock_guard<std::mutex> lk(err_mu);
@@ -3026,9 +3151,9 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
             }
             for (;;) {
                 if ((v2_options.cancel && v2_options.cancel->load(std::memory_order_acquire)) ||
-                    failed.load(std::memory_order_acquire)) return;
+                    failed.load(std::memory_order_acquire)) break;
                 const uint32_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
-                if (c >= chunk_count) return;
+                if (c >= chunk_count) break;
                 const uint64_t c_off = static_cast<uint64_t>(c) * chunk_bytes;
                 const size_t valid_len = c_off < payload_bytes
                     ? static_cast<size_t>(std::min<uint64_t>(chunk_bytes, payload_bytes - c_off)) : 0;
@@ -3036,21 +3161,37 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
 
                 std::string rerr;
                 SessionError rk = SessionError::io;
-                if (!pread_all_fd(fd.fd, bounce.get(), aligned_len, kSessV2HeaderBytes + c_off, rerr, rk)) {
+                const auto ti0 = std::chrono::steady_clock::now();
+                const bool ok = pread_all_fd(fd.fd, bounce.get(), aligned_len, kSessV2HeaderBytes + c_off, rerr, rk);
+                local_io += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ti0).count());
+                if (!ok) {
                     std::lock_guard<std::mutex> lk(err_mu);
                     if (!failed.exchange(true)) { io_err = rerr; io_kind = rk; }
-                    return;
+                    break;
                 }
-                if (session_hash64(bounce.get(), valid_len, 0) != chunk_hashes[c]) {
+                const auto th0 = std::chrono::steady_clock::now();
+                const uint64_t ch = session_hash64(bounce.get(), valid_len, 0);
+                local_hash += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - th0).count());
+                if (ch != chunk_hashes[c]) {
                     std::lock_guard<std::mutex> lk(err_mu);
                     if (!failed.exchange(true)) {
                         io_err = "chunk " + std::to_string(c) + " checksum mismatch";
                         io_kind = SessionError::invalid;
                     }
-                    return;
+                    break;
                 }
-                if (valid_len > 0) scatter_range(spans, c_off, valid_len, bounce.get());
+                if (valid_len > 0) {
+                    const auto ts0 = std::chrono::steady_clock::now();
+                    scatter_range(spans, c_off, valid_len, bounce.get());
+                    local_scatter += static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ts0).count());
+                }
             }
+            w_io_ns.fetch_add(local_io, std::memory_order_relaxed);
+            w_hash_ns.fetch_add(local_hash, std::memory_order_relaxed);
+            w_scatter_ns.fetch_add(local_scatter, std::memory_order_relaxed);
         };
         if (n_threads == 1) {
             worker();
@@ -3059,6 +3200,17 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
             threads.reserve(static_cast<size_t>(n_threads));
             for (int t = 0; t < n_threads; ++t) threads.emplace_back(worker);
             for (auto& th : threads) th.join();
+        }
+        const uint64_t bulk_wall = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_bulk0).count());
+        const uint64_t bio = w_io_ns.load(std::memory_order_relaxed);
+        const uint64_t bhash = w_hash_ns.load(std::memory_order_relaxed);
+        const uint64_t bscat = w_scatter_ns.load(std::memory_order_relaxed);
+        const uint64_t bsum = bio + bhash + bscat;
+        if (bsum > 0) {
+            io_ns_acc += static_cast<uint64_t>(static_cast<double>(bulk_wall) * static_cast<double>(bio) / static_cast<double>(bsum));
+            hash_ns_acc += static_cast<uint64_t>(static_cast<double>(bulk_wall) * static_cast<double>(bhash) / static_cast<double>(bsum));
+            scatter_ns_acc += static_cast<uint64_t>(static_cast<double>(bulk_wall) * static_cast<double>(bscat) / static_cast<double>(bsum));
         }
         if (v2_options.cancel && v2_options.cancel->load(std::memory_order_acquire)) {
             st.error = SessionError::io;
@@ -3075,22 +3227,48 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
     }
 
     // Verify dead_fp16 parity against dead (fail closed on corruption) and attach to checkpoints.
-    for (size_t s = 0; s < stage_descs.size(); ++s) {
-        SavedConversation& stg = (s == 0) ? parsed : parsed.stage_images[s - 1];
-        auto verify_dead = [&](ConversationCheckpoint& cp, std::vector<uint16_t>& df16) -> bool {
-            if (df16.empty()) return true;
-            std::vector<uint16_t> expected;
-            session_materialize_dead_fp16(cp, expected);
-            if (expected != df16) {
-                error = "session file v2: dead_fp16 parity mismatch";
-                return false;
+    {
+        std::atomic<bool> vfail{false};
+        std::mutex vmu;
+        std::string verr;
+        auto verify_stage = [&](size_t s) {
+            SavedConversation& stg = (s == 0) ? parsed : parsed.stage_images[s - 1];
+            auto verify_dead = [&](ConversationCheckpoint& cp, std::vector<uint16_t>& df16) -> bool {
+                if (df16.empty()) return true;
+                std::vector<uint16_t> expected;
+                session_materialize_dead_fp16(cp, expected);
+                if (expected != df16) {
+                    std::lock_guard<std::mutex> lk(vmu);
+                    if (!vfail.exchange(true)) verr = "session file v2: dead_fp16 parity mismatch";
+                    return false;
+                }
+                cp.dead_fp16 = std::move(df16);
+                return true;
+            };
+            if (vfail.load(std::memory_order_acquire)) return;
+            if (!verify_dead(stg.live, read_dead_fp16[s].live)) return;
+            for (size_t ci = 0; ci < stg.checkpoints.size(); ++ci) {
+                if (vfail.load(std::memory_order_acquire)) return;
+                if (!verify_dead(stg.checkpoints[ci], read_dead_fp16[s].cps[ci])) return;
             }
-            cp.dead_fp16 = std::move(df16);
-            return true;
         };
-        if (!verify_dead(stg.live, read_dead_fp16[s].live)) { if (status) *status = st; return false; }
-        for (size_t ci = 0; ci < stg.checkpoints.size(); ++ci) {
-            if (!verify_dead(stg.checkpoints[ci], read_dead_fp16[s].cps[ci])) { if (status) *status = st; return false; }
+        if (stage_descs.size() > 1 && size >= (uint64_t(16) << 20)) {
+            std::vector<std::thread> vths;
+            vths.reserve(stage_descs.size());
+            for (size_t s = 0; s < stage_descs.size(); ++s) {
+                vths.emplace_back([&, s]() { verify_stage(s); });
+            }
+            for (auto& th : vths) th.join();
+        } else {
+            for (size_t s = 0; s < stage_descs.size(); ++s) {
+                verify_stage(s);
+                if (vfail.load(std::memory_order_acquire)) break;
+            }
+        }
+        if (vfail.load(std::memory_order_acquire)) {
+            error = verr;
+            if (status) *status = st;
+            return false;
         }
     }
 
@@ -3112,6 +3290,13 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
 
     image = std::move(parsed);
     bytes = static_cast<size_t>(size);
+    const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_read_start).count();
+    const double io_ms = static_cast<double>(io_ns_acc) / 1e6;
+    const double scatter_ms = static_cast<double>(scatter_ns_acc) / 1e6;
+    const double hash_ms = static_cast<double>(hash_ns_acc) / 1e6;
+    std::fprintf(stderr,
+                 "session file v2 read: tokens=%zu bytes=%zu alloc_ms=%.1f io_ms=%.1f scatter_ms=%.1f total_ms=%.1f (hash_ms=%.1f)\n",
+                 image.live.ids.size(), bytes, alloc_ms, io_ms, scatter_ms, total_ms, hash_ms);
     st.error = SessionError::none;
     if (status) *status = st;
     return true;

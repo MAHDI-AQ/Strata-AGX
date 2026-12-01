@@ -249,9 +249,22 @@ bool conv_ckpt_pool_on() {
 void prefault_host_slab(void* p, size_t n) {
 #if defined(__linux__)
     if (p == nullptr || n < (size_t(1) << 20)) return;
-    static const bool no_huge = std::getenv("STRATA_CONV_NOHUGEPAGE") != nullptr ||
-                                std::getenv("STRATA_NO_LARGEPAGES") != nullptr;
-    if (!no_huge) (void) ::madvise(p, n, MADV_HUGEPAGE);
+    static const bool conv_nohugepage = [] {
+        const char* v = std::getenv("STRATA_CONV_NOHUGEPAGE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    static const bool nvme_persist = [] {
+        const char* v = std::getenv("STRATA_NVME_PERSIST");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    static const bool no_largepages = std::getenv("STRATA_NO_LARGEPAGES") != nullptr;
+    if (!no_largepages) {
+        if (nvme_persist && n >= (size_t(2) << 20)) {
+            (void) ::madvise(p, n, MADV_HUGEPAGE);
+        } else if (!conv_nohugepage) {
+            (void) ::madvise(p, n, MADV_HUGEPAGE);
+        }
+    }
 #ifndef MADV_POPULATE_WRITE
     constexpr int kPopulateWrite = 23;
 #else
