@@ -645,8 +645,14 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
+    const bool dst_is_host = (st.kv_mode != 0 && st.host.present() && conversation_detail::test_copy_fail_at() <= 0);
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                if (dst_is_host && i < 4 && dst[i] != nullptr && p != nullptr) {
+                    if (n) std::memcpy(static_cast<uint8_t*>(dst[i]) + at, p, n);
+                    progress_beat();
+                    return true;
+                }
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return refresh_residency(st, g, upto, error);
@@ -676,8 +682,14 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
         return refresh_residency(st, g, upto, error);
     }
+    const bool dst_is_host = (st.kv_mode != 0 && st.host.present() && conversation_detail::test_copy_fail_at() <= 0);
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                if (dst_is_host && i < 4 && dst[i] != nullptr && p != nullptr) {
+                    if (n) std::memcpy(static_cast<uint8_t*>(dst[i]) + at, p, n);
+                    progress_beat();
+                    return true;
+                }
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     return refresh_residency(st, g, upto, error);

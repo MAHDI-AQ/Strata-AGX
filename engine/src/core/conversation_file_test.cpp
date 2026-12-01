@@ -992,6 +992,20 @@ int main() {
             SessionV2ReadOptions bad_ro;
             bad_ro.expect_seq = 601;
             check(!session_file_read_v2(v2path.string(), id, dummy, v2_read, error, {}, bad_ro), "v2 expect_seq mismatch refused");
+            SessionV2ReadOptions short_ro;
+            short_ro.prompt_len = 30;
+            check(!session_file_read_v2(v2path.string(), id, dummy, v2_read, error, {}, short_ro), "v2 seq_len > prompt_len fast-rejected");
+            SessionV2ReadOptions p64_ro;
+            p64_ro.expect_prefix_hash64 = hinfo.prefix64_hash64 ^ 1ULL;
+            check(hinfo.prefix64_hash64 != 0 &&
+                  !session_file_read_v2(v2path.string(), id, dummy, v2_read, error, {}, p64_ro),
+                  "v2 expect_prefix_hash64 mismatch fast-rejected");
+            SessionV2ReadOptions ok_p64_ro;
+            ok_p64_ro.prompt_len = 600;
+            ok_p64_ro.expect_prefix_hash64 = hinfo.prefix64_hash64;
+            ok_p64_ro.io_threads = 4;
+            check(session_file_read_v2(v2path.string(), id, dummy, v2_read, error, {}, ok_p64_ro),
+                  "v2 prompt_len + expect_prefix_hash64 matching passes");
             SessionReadLimits small_lim;
             small_lim.max_file_bytes = 1u << 20;
             check(!session_file_read_v2(v2path.string(), id, dummy, v2_read, error, small_lim), "v2 max_file_bytes refused");

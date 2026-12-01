@@ -59,6 +59,7 @@ public:
         if (head) ::munmap(raw, head);
         const size_t tail = huge - head;
         if (tail) ::munmap(reinterpret_cast<void*>(a + bytes), tail);
+        (void) ::madvise(reinterpret_cast<void*>(a), bytes, MADV_HUGEPAGE);
         return reinterpret_cast<void*>(a);
     }
     void unreserve(void* base, size_t bytes) override { ::munmap(base, bytes); }
