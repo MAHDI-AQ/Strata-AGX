@@ -1,6 +1,7 @@
 """Config "env_to_user": opencode's <env> block (working directory, date) leaves the system message for the first user
 message, so the system turn is the same in every session and the prefix cache keeps it.  Off (the default), nothing moves."""
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -60,6 +61,53 @@ class EnvBlockToUser(unittest.TestCase):
     def test_off_and_no_block_change_nothing(self):
         self.assertEqual(self.convert(False)[0]["content"], SYS)
         self.assertEqual(self.convert(True, system="Plain system prompt.")[0]["content"], "Plain system prompt.")
+
+
+    def test_400k_single_line_system_prompt_under_5ms_with_and_without_env(self):
+        fe.ENV_TO_USER = True
+        big_single_line = "Static instructions " + ("x" * 400_000)
+
+        # 1. Without <env>\n: fast-path under 5 ms (previously O(N^2) multi-second backtracking)
+        t0 = time.perf_counter()
+        out_no_env = fe._env_to_user([
+            {"role": "system", "content": big_single_line},
+            {"role": "user", "content": "hello"},
+        ])
+        elapsed_no_env_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_no_env_ms, 5.0)
+        self.assertEqual(out_no_env[0]["content"], big_single_line)
+        self.assertEqual(out_no_env[1]["content"], "hello")
+
+        # 2. With <env>\n embedded in a 400K prompt: linear parse under 5 ms & exact extraction
+        with_env = (
+            big_single_line
+            + "\nHere is some useful information about the environment you are running in:\n"
+            + "<env>\n  Working directory: /workspace/demo\n</env>\nTail instructions."
+        )
+        t1 = time.perf_counter()
+        out_with_env = fe._env_to_user([
+            {"role": "system", "content": with_env},
+            {"role": "user", "content": "hello"},
+        ])
+        elapsed_with_env_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertLess(elapsed_with_env_ms, 5.0)
+        self.assertEqual(out_with_env[0]["content"], big_single_line + "\nTail instructions.")
+        self.assertTrue(out_with_env[1]["content"].startswith(
+            "Here is some useful information about the environment you are running in:\n<env>\n  Working directory: /workspace/demo\n</env>\n\nhello"
+        ))
+
+        # 3. Single-newline empty <env>\n</env> is ignored identically to regex, while <env>\n\n</env> matches
+        out_empty_single = fe._env_to_user([
+            {"role": "system", "content": "<env>\n</env>"},
+            {"role": "user", "content": "hello"},
+        ])
+        self.assertEqual(out_empty_single[0]["content"], "<env>\n</env>")
+        out_empty_double = fe._env_to_user([
+            {"role": "system", "content": "<env>\n\n</env>"},
+            {"role": "user", "content": "hello"},
+        ])
+        self.assertEqual(out_empty_double[0]["content"], "")
+        self.assertEqual(out_empty_double[1]["content"], "<env>\n\n</env>\n\nhello")
 
 
 if __name__ == "__main__":

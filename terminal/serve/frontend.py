@@ -396,22 +396,41 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
 # Moved to the front of the first user message, the system turn (and the tools the template writes into it) is the same
 # for every session and the disk prefix cache restores it.  The model still sees the same lines, one turn later.
 ENV_TO_USER = False
-_ENV_BLOCK = re.compile(r"(?:[^\n]*environment you are running in:\n)?<env>\n.*?\n</env>\n?", re.S)
+_ENV_HEADER_SUFFIX = "environment you are running in:\n"
+
+
+def _find_env_block(sys_text: str) -> tuple[int, int] | None:
+    """Linear-time O(N) equivalent of (?:[^\n]*environment you are running in:\n)?<env>\n.*?\n</env>\n?."""
+    env_idx = sys_text.find("<env>\n")
+    if env_idx < 0:
+        return None
+    end_tag_idx = sys_text.find("\n</env>", env_idx + 6)
+    if end_tag_idx < 0:
+        return None
+    start = env_idx
+    if sys_text.endswith(_ENV_HEADER_SUFFIX, 0, env_idx):
+        prev_nl = sys_text.rfind("\n", 0, env_idx - len(_ENV_HEADER_SUFFIX))
+        start = 0 if prev_nl < 0 else prev_nl + 1
+    end = end_tag_idx + len("\n</env>")
+    if end < len(sys_text) and sys_text[end] == "\n":
+        end += 1
+    return start, end
 
 
 def _env_to_user(messages: list[dict]) -> list[dict]:
     if not ENV_TO_USER or not messages or messages[0].get("role") != "system":
         return messages
     sys_text = messages[0].get("content")
-    if not isinstance(sys_text, str):
+    if not isinstance(sys_text, str) or "<env>\n" not in sys_text:
         return messages
-    m = _ENV_BLOCK.search(sys_text)
-    if m is None:
+    span = _find_env_block(sys_text)
+    if span is None:
         return messages
+    start, end = span
     for i in range(1, len(messages)):
         if messages[i].get("role") != "user":
             continue
-        block = m.group(0).rstrip("\n")
+        block = sys_text[start:end].rstrip("\n")
         c = messages[i].get("content")
         if isinstance(c, str):
             nc = block + "\n\n" + c
@@ -420,7 +439,7 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
         else:
             return messages
         out = list(messages)
-        out[0] = dict(messages[0], content=sys_text[:m.start()] + sys_text[m.end():])
+        out[0] = dict(messages[0], content=sys_text[:start] + sys_text[end:])
         out[i] = dict(messages[i], content=nc)
         return out
     return messages
