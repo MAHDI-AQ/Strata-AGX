@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/conversation_stage_guard.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include <cuda_fp16.h>
 #include "conversation_checked.hpp"
@@ -1068,7 +1069,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& ss, const ModelGeometry& g,
                                     const QsaState& draft, std::string& error) {
     // the whole-session form: a layer split's image (stage images) is restored stage by stage, never through here
-    if (!image.stage_images.empty()) return fail(error, "a layer split's image restored as a single session");
+    if (!conversation_stage_split_allowed(image, true, error)) return false;
     return conversation_snapshot_validate(image, ss, g, &draft, error);
 }
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
@@ -1084,6 +1085,8 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
     conversation_checkpoint_join(image.live.gdn.data());
     for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
     conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
+    // the whole-session form: a layer split's image (stage images) is restored stage by stage, never through here
+    if (!conversation_stage_split_allowed(image, true, error)) return ConversationRestore::invalid;
     return conversation_snapshot_restore_prefix(image, upto, ss, g, &draft, error);
 }
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
@@ -1092,12 +1095,8 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
     conversation_checkpoint_join(image.live.gdn.data());
     for (const auto& c : image.checkpoints) conversation_checkpoint_join(c.gdn.data());
     conversation_park_join_for(image);   // (STRATA_PARK_VRAM_MIB: no wait when the K/V comes from its slot)
-    // a layer split's image (stage images) is restored stage by stage, never in part
-    if (!image.stage_images.empty()) {
-        fail(error, "a layer split's image restored as a single session");
-        return ConversationRestore::invalid;
-    }
-    if (!conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
+    if (!conversation_stage_split_allowed(image, false, error) ||
+        !conversation_snapshot_validate(image, ss, g, draft, error)) return ConversationRestore::invalid;
     const int64_t captured = (int64_t) image.live.ids.size();
     if (upto < 1 || upto > captured) {
         fail(error, "the borrowed prefix is not inside the parked conversation");
