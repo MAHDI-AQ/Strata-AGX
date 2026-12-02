@@ -7224,7 +7224,8 @@ class Service:
             vision_started = True
         if self.loaded():
             return
-        if getattr(self.engine, "unloaded", False):
+        was_unloaded = bool(getattr(self.engine, "unloaded", False))
+        if was_unloaded:
             print("[strata] loading the model again (it was unloaded) ...", flush=True)
         else:
             code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
@@ -7240,6 +7241,8 @@ class Service:
             # the program could not be started at all (missing, not executable, or blocked by Windows - #735): the
             # request path answers EngineDied with a 503, but takes a bare OSError for a client that went away (#2496)
             if isinstance(e, OSError):
+                if was_unloaded and hasattr(self.engine, "unloaded"):
+                    self.engine.unloaded = True
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
         print("[strata] the engine is running again", flush=True)
