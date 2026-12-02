@@ -4,6 +4,17 @@ All runs below were measured on `4× RTX 4090` (`96 GiB` VRAM, Ada `sm_89`, `CUD
 
 ---
 
+## 2026-12-02 — Post-v144 All-Tracks Release (`v0.2.17-agx`)
+
+Verified on `4× RTX 4090` (`sm_89`, `8×512K @ 320K` resident KV `--kv-resident 327680 --kv q4_0`, `Qwen3.8-Flash-Next IQ3_S`) with pure CUDA `12.4.131` (`0` disallowed register spills across all 6 `.a` libs):
+
+- **`SD_r262144` Concurrent Decode:** Up to **`755 tok/s`** (`c=8` greedy; `745.07 tok/s` clean-binary `greedy00`, `664.21 tok/s` `std07`) and **`209.39 tok/s`** (`c=1` in `320K` fast gate, `c=4` `604.55 tok/s`, `c=8` `723.84 tok/s`, `MPD` `263.21 / 11,431.9 tok/s`, `8/8` needles, `0` leaks, `0.0 MB` expert reads, min free VRAM `>= 918 MiB` across all 4 GPUs).
+- **Interleaved `A1/B/A2` & Latency:** Arm `B` beat both `A1` and `A2` across all 6 `SD_r262144` cells (`std07`: `+8.16% / +8.60% / +2.70%`; `greedy00`: `+1.85% / +8.72% / +5.80%`), cut `burst65` `itl_p95` by `-50.8%` (`23.87 ms`) and `burst196` `itl_p95` by `-66.7%` (`6.95 ms`).
+- **`BaseClone` & `400K` NVMe-Warm:** `BaseClone` **`3×`** faster (`16K` `3.03×` / `3.15×` `warm_c1`, `65K` `2.91×` / `2.69×` `warm_c1`); `400K` NVMe-warm TTFT **`< 3.0 s`** (`2,877–2,998 ms` interleaved A/B; `384.61 ms` warm `77.69×`).
+- **Offline & 7-Pillar Quality:** `Suite A 16/16 PASS` (`KL_mean=0.00000`, `ΔPPL=+0.000%`), `QA-2 3,996/3,996` (`top1=100.00%`, `KL_mean=0.000000`, `nonfinite=0`), `Challenge-20 20/20` (`100%`), `EvalPlus 12/12` (`100%`), `Suite B` `think_greedy 24/24`, `think_sampled 72/72`, `nothink 23/24`, `Suite C 8/8`, `Suite D 8/8`, `Pillar 2 104/120`, `Pillar 3 32/32`, `Pillar 6 8/8` (`256/256` deltas), `Pillar 7 24/24`, `QA-1 4/4` (`68` turns), `QA-3 3/3`.
+
+---
+
 ## 2026-12-02 — Wave A Speed, Silent-Bug Audit & QA Level-Up
 
 Verified on `4× RTX 4090` (`sm_89`, `8×512K @ 288K` resident KV, `Qwen3.8-Flash-Next IQ3_S`) with opt-in flags `STRATA_NVME_HYDRATE_PUSH=1`, `STRATA_NVME_PREHYDRATE_OVERLAP=1`, `STRATA_NVME_HYDRATE_THREADS=2`, and `STRATA_BASE_CLONE_CACHE=1`:
