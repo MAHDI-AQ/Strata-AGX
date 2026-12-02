@@ -1,4 +1,10 @@
+#if defined(__has_include) && __has_include(<cuda_runtime.h>) && !defined(STRATA_NO_CUDA_HEADERS)
+#define STRATA_CACHE_TEST_HAS_CUDA_HDR 1
+#else
+#define STRATA_CACHE_TEST_HAS_CUDA_HDR 0
+#endif
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/conversation_spill.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -951,6 +957,166 @@ int main() {
         auto reuse2 = cache2.take_reuse_for(ids);
         check(!reuse2.kv.empty() && conversation_kv_prefix_holds(reuse2.kv[0], rl, why),
               "eviction alone does not degrade an intact retained prefix (reuse preserved)");
+    }
+
+    // BGENB sibling-theft guard, multi-GPU pinned checkpoint protection, and o.prompt_cache count cap (L373).
+    {
+        using strata::core::NvmeIoManager;
+        auto mk_ckpt = [](std::vector<int32_t> ids_in) {
+            ConversationCheckpoint c;
+            c.ids = std::move(ids_in);
+            c.gdn.resize(64, 0x5A);
+            return c;
+        };
+        auto mk_conv = [&](const std::vector<int32_t>& ids_in) {
+            SavedConversation sc;
+            sc.cvec = true;
+            sc.live = mk_ckpt(ids_in);
+            ConversationKv kv0;
+            kv0.format = 1;
+            kv0.cells = ids_in.size();
+            kv0.heads = 4;
+            kv0.head_dim = 8;
+            kv0.page_size = 16;
+            kv0.k.resize(4096, 0xAB);
+            kv0.v.resize(4096, 0xCD);
+            sc.kv.push_back(std::move(kv0));
+            return sc;
+        };
+        std::vector<int32_t> pfx16k(16384);
+        for (size_t i = 0; i < pfx16k.size(); ++i) pfx16k[i] = static_cast<int32_t>(100 + (i % 997));
+
+        ConversationCache sib_cache(64ULL << 20, 8);
+        const char* sib_keys[3] = {
+            "00000000000000000000000000000000000000000000000000000000000000a0",
+            "00000000000000000000000000000000000000000000000000000000000000a1",
+            "00000000000000000000000000000000000000000000000000000000000000a2",
+        };
+        for (int s = 0; s < 3; ++s) {
+            auto sc = std::make_shared<SavedConversation>(mk_conv(pfx16k));
+            sc->nvme_key = sib_keys[s];
+            uint64_t ser = 0;
+            check(sib_cache.put_shared(sc, 0, &ser), "sibling pre-hydrated into ConversationCache");
+            sib_cache.pin_admission(ser, 30000);
+        }
+
+        std::vector<int32_t> prompt0 = pfx16k;
+        prompt0.push_back(777);
+        const auto m_best = sib_cache.best(prompt0, {}, true);
+        check(m_best.tokens == 16384 && sib_cache.entry_at(m_best.index)->nvme_key == sib_keys[2],
+              "reverse scan best() lands on sib2 first");
+        check(sib_cache.should_protect_from_take(m_best, sib_keys[0]),
+              "foreign admission-pinned sibling entry is protected from BGENB theft");
+
+        const size_t own0 = sib_cache.index_of_nvme_key(sib_keys[0]);
+        check(own0 != SIZE_MAX, "sib0 found by its own nvme_key");
+        const ConversationCache::Match own0_match{own0, 16384, true, sib_cache.serial_at(own0)};
+        check(!sib_cache.should_protect_from_take(own0_match, sib_keys[0]),
+              "own admission-pinned entry is allowed to be taken by its owner");
+        SavedConversation taken0 = sib_cache.take(own0);
+        check(taken0.nvme_key == sib_keys[0], "took own sib0 entry");
+        check(sib_cache.find_by_nvme_key(sib_keys[1]) != nullptr &&
+              sib_cache.find_by_nvme_key(sib_keys[2]) != nullptr &&
+              sib_cache.find_by_nvme_key(sib_keys[2])->live.ids.size() == 16384,
+              "sib1 and sib2 remain intact in cache (zero sibling theft)");
+
+        const auto m_unkeyed = sib_cache.best(prompt0, {}, true);
+        check(sib_cache.should_protect_from_take(m_unkeyed, ""),
+              "unkeyed BGENB protects admission-pinned sibling from destructive take");
+        const SavedConversation* donor = sib_cache.find(m_unkeyed.serial);
+        check(donor != nullptr, "donor remains accessible");
+        const size_t orig_k_bytes = donor->kv[0].k.size();
+        auto cloned = NvmeIoManager::clone_saved_conversation_deep(*donor);
+        cloned->kv[0].k.resize(16);
+        check(donor->kv[0].k.size() == orig_k_bytes && sib_cache.find_by_nvme_key(sib_keys[2]) != nullptr,
+              "deep-cloned BGENB buffer is private (Zero-Radix) and leaves sib2 untouched");
+
+        // Multi-GPU pinned shared checkpoint & immutable base protection.
+        ConversationCache pin_cache(64ULL << 20, 4);
+        SavedConversation pinned_conv = mk_conv(pfx16k);
+        pinned_conv.checkpoints.push_back(mk_ckpt(std::vector<int32_t>(pfx16k.begin(), pfx16k.begin() + 8192)));
+        pinned_conv.checkpoints[0].pinned = true;
+        SavedConversation stage_part = mk_conv(pfx16k);
+        stage_part.checkpoints.push_back(mk_ckpt(std::vector<int32_t>(pfx16k.begin(), pfx16k.begin() + 8192)));
+        stage_part.checkpoints[0].pinned = true;
+        pinned_conv.stage_images.push_back(std::move(stage_part));
+        check(pin_cache.put(std::move(pinned_conv)), "park multi-stage pinned conversation");
+        std::vector<int32_t> q_sub(pfx16k.begin(), pfx16k.begin() + 8192);
+        q_sub.push_back(999);
+        for (int s = 0; s < 3; ++s) {
+            const auto mp = pin_cache.best(q_sub, {}, true);
+            check(mp.tokens == 8192 && pin_cache.should_protect_from_take(mp, ""),
+                  "multi-stage pinned checkpoint stays protected across repeated BGENB siblings");
+            const auto* d_ep = pin_cache.find(mp.serial);
+            auto cp_clone = NvmeIoManager::clone_saved_conversation_deep(*d_ep);
+            for (auto& c : cp_clone->checkpoints) c.pinned = false;
+            for (auto& si : cp_clone->stage_images) for (auto& c : si.checkpoints) c.pinned = false;
+            check(!cp_clone->pinned() && d_ep->pinned(), "cloned copy unpins itself while donor stays pinned");
+        }
+
+        SavedConversation imm_conv = mk_conv(pfx16k);
+        imm_conv.is_immutable_base = true;
+        ConversationCache imm_cache(64ULL << 20, 4);
+        check(imm_cache.put(std::move(imm_conv)), "park immutable base conversation");
+        const auto m_imm = imm_cache.best(prompt0, {}, true);
+        check(imm_cache.should_protect_from_take(m_imm, ""), "immutable base is protected from destructive take");
+
+        // o.prompt_cache count clamp & L373 pinned turn-checkpoint preservation.
+        bool clamped = false;
+        check(strata::core::clamp_prompt_cache_count(128, false, &clamped) == 128 && !clamped,
+              "flag=0 leaves --prompt-cache unclamped");
+        check(strata::core::clamp_prompt_cache_count(128, true, &clamped) == 64 && clamped,
+              "flag=1 clamps --prompt-cache >64 to 64");
+        check(strata::core::clamp_prompt_cache_count(12, true, &clamped) == 12 && !clamped,
+              "flag=1 preserves --prompt-cache 12");
+        check(strata::core::slot_unpinned_checkpoint_cap(12, false) == 4 &&
+              strata::core::slot_unpinned_checkpoint_cap(12, true) == 12 &&
+              strata::core::slot_unpinned_checkpoint_cap(1, true) == 4 &&
+              strata::core::slot_unpinned_checkpoint_cap(200, true) == 64,
+              "slot_unpinned_checkpoint_cap aligns with o.prompt_cache count in [4, 64]");
+
+        std::vector<ConversationCheckpoint> sl_checks;
+        uint64_t clk = 0;
+        for (int i = 1; i <= 8; ++i) {
+            auto ck = mk_ckpt(std::vector<int32_t>(static_cast<size_t>(i * 100), 1));
+            ck.pinned = true;
+            ck.used = ++clk;
+            sl_checks.push_back(std::move(ck));
+        }
+        for (int i = 1; i <= 16; ++i) {
+            auto ck = mk_ckpt(std::vector<int32_t>(static_cast<size_t>(50 + i * 200), 2));
+            ck.pinned = false;
+            ck.used = ++clk;
+            sl_checks.push_back(std::move(ck));
+        }
+        const size_t cap12 = strata::core::slot_unpinned_checkpoint_cap(12, true);
+        for (;;) {
+            size_t unpinned_cnt = 0, root_idx = SIZE_MAX;
+            for (size_t ci = 0; ci < sl_checks.size(); ++ci) {
+                if (sl_checks[ci].pinned) continue;
+                ++unpinned_cnt;
+                if (root_idx == SIZE_MAX || sl_checks[ci].ids.size() < sl_checks[root_idx].ids.size()) root_idx = ci;
+            }
+            if (unpinned_cnt <= cap12) break;
+            size_t victim_idx = SIZE_MAX;
+            for (size_t ci = 0; ci < sl_checks.size(); ++ci) {
+                if (sl_checks[ci].pinned || ci == root_idx) continue;
+                if (victim_idx == SIZE_MAX || sl_checks[ci].used < sl_checks[victim_idx].used) victim_idx = ci;
+            }
+            if (victim_idx == SIZE_MAX) break;
+            sl_checks.erase(sl_checks.begin() + static_cast<std::ptrdiff_t>(victim_idx));
+        }
+        size_t pinned_left = 0, unpinned_left = 0;
+        bool has_unpinned_root = false;
+        for (const auto& c : sl_checks) {
+            if (c.pinned) ++pinned_left;
+            else {
+                ++unpinned_left;
+                if (c.ids.size() == 250) has_unpinned_root = true;
+            }
+        }
+        check(pinned_left == 8 && unpinned_left == 12 && has_unpinned_root,
+              "L373 guard: all 8 pinned checkpoints and earliest root survive while unpinned trims to 12");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

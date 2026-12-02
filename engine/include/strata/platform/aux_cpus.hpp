@@ -148,6 +148,32 @@ inline bool parse_spec(const std::string& spec, Config& cfg, std::string& err) {
     return true;
 }
 
+inline bool host_ccd0_affinity_enabled() {
+    const char* v = std::getenv("STRATA_HOST_CCD0_AFFINITY");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+inline bool is_ccd0_logical_cpu(int c) {
+    return (c >= 0 && c <= 7) || (c >= 16 && c <= 23);
+}
+
+inline std::vector<int> derive_host_ccd0_cpus(const std::vector<int>& allowed,
+                                              const std::vector<int>& aux_plan,
+                                              const std::vector<int>& active_workers) {
+    auto is_excluded = [&](int c) {
+        return std::find(aux_plan.begin(), aux_plan.end(), c) != aux_plan.end() ||
+               std::find(active_workers.begin(), active_workers.end(), c) != active_workers.end();
+    };
+    std::vector<int> ccd0;
+    std::vector<int> non_aux;
+    for (int c : allowed) {
+        if (is_excluded(c)) continue;
+        non_aux.push_back(c);
+        if (is_ccd0_logical_cpu(c)) ccd0.push_back(c);
+    }
+    return !ccd0.empty() ? ccd0 : non_aux;
+}
+
 #if defined(__linux__)
 
 namespace detail {
@@ -157,14 +183,24 @@ struct State {
     Config cfg;
     std::atomic<bool> enabled{false};
     std::atomic<bool> have_plan{false};
+    std::atomic<bool> res_only_idle_pool{false};
+    std::atomic<bool> have_host_ccd0{false};
     std::vector<int> allowed;                     ///< the process's CPUs, snapshotted before any thread is pinned
     std::vector<int> plan;                        ///< the aux CPUs (empty: nothing to do)
+    std::vector<int> host_ccd0_plan;              ///< CCD0 mask for strata-host when STRATA_HOST_CCD0_AFFINITY=1
     std::vector<int> workers;                     ///< the pool's CPUs: their threads are never touched
     int host_cpu = -1;                            ///< the CPU the host thread is pinned to (-1: unknown)
     cpu_set_t target;
+    cpu_set_t host_ccd0_target;
+    bool has_host_original = false;
+    cpu_set_t host_original;
     std::set<int> owned;                          ///< tids of pool workers and host threads
     std::map<int, cpu_set_t> original;            ///< tid -> the mask it had before this module moved it
-    State() { CPU_ZERO(&target); }
+    State() {
+        CPU_ZERO(&target);
+        CPU_ZERO(&host_ccd0_target);
+        CPU_ZERO(&host_original);
+    }
 };
 
 inline State& state() {
@@ -229,8 +265,59 @@ inline bool configure(const std::string& spec, std::string& err) {
     if (sched_getaffinity(0, sizeof now, &now) == 0)
         for (int c = 0; c < CPU_SETSIZE; ++c)
             if (CPU_ISSET(c, &now)) s.allowed.push_back(c);
+    s.have_host_ccd0.store(false, std::memory_order_release);
+    s.host_ccd0_plan.clear();
+    CPU_ZERO(&s.host_ccd0_target);
+    s.has_host_original = false;
     s.owned.insert(detail::self_tid());
     return true;
+}
+
+inline void set_res_only_idle_pool(bool on) {
+    detail::State& s = detail::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.res_only_idle_pool.store(on, std::memory_order_release);
+    if (!on) {
+        s.have_host_ccd0.store(false, std::memory_order_release);
+        s.host_ccd0_plan.clear();
+        CPU_ZERO(&s.host_ccd0_target);
+    }
+}
+
+inline bool res_only_idle_pool_active() {
+    return detail::state().res_only_idle_pool.load(std::memory_order_acquire);
+}
+
+inline std::vector<int> host_ccd0_plan() {
+    detail::State& s = detail::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.host_ccd0_plan;
+}
+
+inline bool apply_host_ccd0_affinity() {
+    detail::State& s = detail::state();
+    if (!s.have_host_ccd0.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.host_ccd0_plan.empty()) return false;
+    if (!s.has_host_original) {
+        cpu_set_t cur;
+        CPU_ZERO(&cur);
+        if (sched_getaffinity(0, sizeof cur, &cur) == 0) {
+            s.host_original = cur;
+            s.has_host_original = true;
+        }
+    }
+    s.owned.insert(detail::self_tid());
+    return sched_setaffinity(0, sizeof s.host_ccd0_target, &s.host_ccd0_target) == 0;
+}
+
+inline void restore_host_ccd0_affinity() {
+    detail::State& s = detail::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.has_host_original) {
+        (void) sched_setaffinity(0, sizeof s.host_original, &s.host_original);
+        s.has_host_original = false;
+    }
 }
 
 /// The calling thread belongs to the pool or is the host: the sweep leaves it alone.
@@ -378,22 +465,49 @@ inline std::vector<LogicalCpu> read_topology(const std::vector<int>& cpus) {
 inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpus) {
     detail::State& s = detail::state();
     std::vector<int> plan;
+    std::vector<int> ccd0_plan;
     std::string note;
+    const bool want_ccd0 = s.res_only_idle_pool.load(std::memory_order_acquire) && host_ccd0_affinity_enabled();
     {
         std::lock_guard<std::mutex> lk(s.mu);
         const std::vector<LogicalCpu> allowed = read_topology(s.allowed);
-        plan = s.cfg.use_list ? restrict_list(s.cfg.list, allowed, host_cpu, worker_cpus)
-                              : derive(allowed, host_cpu, worker_cpus);
+        if (want_ccd0 && !s.cfg.use_list) {
+            std::vector<int> reserved = worker_cpus;
+            for (int c : s.allowed) {
+                if (is_ccd0_logical_cpu(c)) reserved.push_back(c);
+            }
+            plan = derive(allowed, host_cpu, reserved);
+            if (plan.empty()) plan = derive(allowed, host_cpu, worker_cpus);
+        } else {
+            plan = s.cfg.use_list ? restrict_list(s.cfg.list, allowed, want_ccd0 ? -1 : host_cpu, worker_cpus)
+                                  : derive(allowed, host_cpu, worker_cpus);
+        }
         s.plan = plan;
         s.workers = worker_cpus;
         s.host_cpu = host_cpu;
         CPU_ZERO(&s.target);
         for (int c : plan) CPU_SET(c, &s.target);
         s.have_plan.store(!plan.empty(), std::memory_order_release);
+        CPU_ZERO(&s.host_ccd0_target);
+        s.host_ccd0_plan.clear();
+        if (want_ccd0 && s.cfg.on && !plan.empty()) {
+            ccd0_plan = derive_host_ccd0_cpus(s.allowed, plan, worker_cpus);
+            if (!ccd0_plan.empty()) {
+                s.host_ccd0_plan = ccd0_plan;
+                for (int c : ccd0_plan) CPU_SET(c, &s.host_ccd0_target);
+                s.have_host_ccd0.store(true, std::memory_order_release);
+            }
+        }
+        if (ccd0_plan.empty()) {
+            s.have_host_ccd0.store(false, std::memory_order_release);
+        }
         for (size_t i = 0; i < plan.size(); ++i) note += (i ? "," : "") + std::to_string(plan[i]);
     }
     if (plan.empty()) note = "none spare (every CPU is the host's, a worker's or shares a core with a worker or has no known core)";
-    if (s.cfg.on && !plan.empty()) set_enabled(true);
+    if (s.cfg.on && !plan.empty()) {
+        set_enabled(true);
+        if (!ccd0_plan.empty()) (void) apply_host_ccd0_affinity();
+    }
     long moved;
     {
         std::lock_guard<std::mutex> lk(s.mu);
@@ -410,6 +524,11 @@ inline bool configure(const std::string& spec, std::string& err) {
     Config cfg;
     return parse_spec(spec, cfg, err);
 }
+inline void set_res_only_idle_pool(bool) {}
+inline bool res_only_idle_pool_active() { return false; }
+inline std::vector<int> host_ccd0_plan() { return {}; }
+inline bool apply_host_ccd0_affinity() { return false; }
+inline void restore_host_ccd0_affinity() {}
 inline void note_owned_thread() {}
 inline int sweep() { return 0; }
 inline void pin_current_thread() {}

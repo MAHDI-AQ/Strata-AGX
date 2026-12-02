@@ -538,6 +538,19 @@ public:
             if (serials_[i] == serial) return i;
         return SIZE_MAX;
     }
+    const SavedConversation* entry_at(size_t index) const {
+        return index < entries_.size() ? entries_[index].get() : nullptr;
+    }
+    uint64_t serial_at(size_t index) const {
+        return index < serials_.size() ? serials_[index] : 0;
+    }
+    bool should_protect_from_take(const Match& m, const std::string& req_nvme_key = {}) const {
+        if (m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
+        const SavedConversation& e = *entries_[m.index];
+        if (e.is_immutable_base || e.pinned()) return true;
+        if (e.admission_pinned() && (req_nvme_key.empty() || e.nvme_key != req_nvme_key)) return true;
+        return false;
+    }
     const SavedConversation* find(uint64_t serial) const {
         const size_t i = index_of(serial);
         return i == SIZE_MAX ? nullptr : entries_[i].get();
