@@ -1,6 +1,8 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/kernels/batch_meta.hpp"
+#include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -301,6 +303,145 @@ int main() {
             const double emp = (double) cnt[i] / (double) N_TRIALS;
             if (check(std::fabs(emp - p_targ[i]) < 0.008, "KL=0 F_{s-1}-measurable gate preserves p")) return 1;
         }
+    }
+
+    // 4. STRATA_BATCH_MTP_FUSED=1 tier-2 (lT0=4, lT1=3, T_cap=8) kv_append_q4_pair_ctrl (slot_mode=0) +
+    //    copy_row_to_idx 2-row gather bitwise parity against sequential lT0 + lT1 appends & per-slot gather.
+    {
+        const QsaShapes qs = qsa_real_shapes();
+        const int NKV = (int) qs.n_head_kv, HD = (int) qs.head_dim, PS = (int) qs.page_size;
+        constexpr int kTestPages = 32;
+        const size_t row_q4_b = (size_t) kv_q4_bytes_per_head(HD);
+        const size_t pool_b = (size_t) (kTestPages * NKV * PS) * row_q4_b;
+        uint8_t *k0_ref = nullptr, *v0_ref = nullptr, *k1_ref = nullptr, *v1_ref = nullptr;
+        uint8_t *k0_got = nullptr, *v0_got = nullptr, *k1_got = nullptr, *v1_got = nullptr;
+        CHECK_CUDA(cudaMalloc(&k0_ref, pool_b)); CHECK_CUDA(cudaMalloc(&v0_ref, pool_b));
+        CHECK_CUDA(cudaMalloc(&k1_ref, pool_b)); CHECK_CUDA(cudaMalloc(&v1_ref, pool_b));
+        CHECK_CUDA(cudaMalloc(&k0_got, pool_b)); CHECK_CUDA(cudaMalloc(&v0_got, pool_b));
+        CHECK_CUDA(cudaMalloc(&k1_got, pool_b)); CHECK_CUDA(cudaMalloc(&v1_got, pool_b));
+        for (uint8_t* p : {k0_ref, v0_ref, k1_ref, v1_ref, k0_got, v0_got, k1_got, v1_got})
+            CHECK_CUDA(cudaMemsetAsync(p, 0x5a, pool_b, st));
+
+        std::vector<int32_t> h_pt0(kTestPages), h_pt1(kTestPages);
+        for (int pg = 0; pg < kTestPages; ++pg) {
+            h_pt0[(size_t) pg] = (kTestPages - 1) - pg;
+            h_pt1[(size_t) pg] = (pg + 7) % kTestPages;
+        }
+        int32_t *d_pt0 = nullptr, *d_pt1 = nullptr;
+        const size_t pt_b = (size_t) kTestPages * sizeof(int32_t);
+        CHECK_CUDA(cudaMalloc(&d_pt0, pt_b)); CHECK_CUDA(cudaMalloc(&d_pt1, pt_b));
+        CHECK_CUDA(cudaMemcpyAsync(d_pt0, h_pt0.data(), pt_b, cudaMemcpyHostToDevice, st));
+        CHECK_CUDA(cudaMemcpyAsync(d_pt1, h_pt1.data(), pt_b, cudaMemcpyHostToDevice, st));
+
+        constexpr int lT0 = 4, lT1 = 3, T_cap = 8;
+        std::mt19937 rng8(20261202u);
+        std::normal_distribution<float> nd8(0.0f, 1.0f);
+        std::vector<float> h_kc(T_cap * NKV * HD), h_vc(T_cap * NKV * HD);
+        for (auto& v : h_kc) v = nd8(rng8);
+        for (auto& v : h_vc) v = nd8(rng8);
+        float *d_kc = nullptr, *d_vc = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_kc, h_kc.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_vc, h_vc.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpyAsync(d_kc, h_kc.data(), h_kc.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        CHECK_CUDA(cudaMemcpyAsync(d_vc, h_vc.data(), h_vc.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+
+        std::vector<int32_t> h_stp(T_cap * 4, 0);
+        for (int t = 0; t < lT0; ++t) qsa_step_fill(h_stp.data() + t * 4, 12 + t, qs);
+        for (int t = 0; t < lT1; ++t) qsa_step_fill(h_stp.data() + (lT0 + t) * 4, 70 + t, qs);
+        // Padding row 7 points at cell 5: slot_mode=0 MUST skip step_idx >= T_total (7) and leave cell 5 untouched!
+        qsa_step_fill(h_stp.data() + 7 * 4, 5, qs);
+        int32_t* d_stp8 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_stp8, h_stp.size() * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpyAsync(d_stp8, h_stp.data(), h_stp.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+
+        kv_append_q4_steps(k0_ref, v0_ref, d_pt0, d_stp8, 4, lT0, d_kc, d_vc, qs, st, nullptr);
+        kv_append_q4_steps(k1_ref, v1_ref, d_pt1, d_stp8 + lT0 * 4, 4, lT1,
+                           d_kc + (size_t) lT0 * NKV * HD, d_vc + (size_t) lT0 * NKV * HD, qs, st, nullptr);
+
+        PairChainCtrl h_pc{};
+        h_pc.st0_pools.k_q4 = k0_got; h_pc.st0_pools.v_q4 = v0_got; h_pc.st0_pools.page_table = d_pt0;
+        h_pc.st1_pools.k_q4 = k1_got; h_pc.st1_pools.v_q4 = v1_got; h_pc.st1_pools.page_table = d_pt1;
+        h_pc.lT0 = lT0; h_pc.lT1 = lT1; h_pc.T_total = lT0 + lT1; h_pc.kv_q4 = 1;
+        CHECK_CUDA(cudaMemcpyAsync(d_ctrl, &h_pc, sizeof(h_pc), cudaMemcpyHostToDevice, st));
+        kv_append_q4_pair_ctrl(d_ctrl, 0, d_stp8, 4, T_cap, d_kc, d_vc, qs, st);
+
+        // Also verify copy_row_to_idx 2-row gather (a0=2, lT0+a1=5) matches exact host gather
+        constexpr int HCN = 64, HC = 4, N = 16;
+        std::vector<float> h_R(T_cap * HCN), h_inj(T_cap * HC), h_mix(T_cap * N);
+        for (size_t i = 0; i < h_R.size(); ++i) h_R[i] = (float) (i + 1);
+        for (size_t i = 0; i < h_inj.size(); ++i) h_inj[i] = (float) (100 + i);
+        for (size_t i = 0; i < h_mix.size(); ++i) h_mix[i] = (float) (1000 + i);
+        float *d_R = nullptr, *d_inj = nullptr, *d_mix = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_R, h_R.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_inj, h_inj.size() * 4));
+        CHECK_CUDA(cudaMalloc(&d_mix, h_mix.size() * 4));
+        CHECK_CUDA(cudaMemcpyAsync(d_R, h_R.data(), h_R.size() * 4, cudaMemcpyHostToDevice, st));
+        CHECK_CUDA(cudaMemcpyAsync(d_inj, h_inj.data(), h_inj.size() * 4, cudaMemcpyHostToDevice, st));
+        CHECK_CUDA(cudaMemcpyAsync(d_mix, h_mix.data(), h_mix.size() * 4, cudaMemcpyHostToDevice, st));
+        const int32_t h_rows[2] = {2, lT0 + 1};
+        int32_t* d_rows = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_rows, 8));
+        CHECK_CUDA(cudaMemcpyAsync(d_rows, h_rows, 8, cudaMemcpyHostToDevice, st));
+        copy_row_to_idx(d_rows, 0, d_R, HCN, d_inj, HC, d_mix, N, st);
+        copy_row_to_idx(d_rows + 1, 1, d_R, HCN, d_inj, HC, d_mix, N, st);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        auto check_pool = [&](uint8_t* ref_p, uint8_t* got_p, const char* label) {
+            std::vector<uint8_t> a(pool_b), b(pool_b);
+            cudaMemcpy(a.data(), ref_p, pool_b, cudaMemcpyDeviceToHost);
+            cudaMemcpy(b.data(), got_p, pool_b, cudaMemcpyDeviceToHost);
+            return check(std::memcmp(a.data(), b.data(), pool_b) == 0, label);
+        };
+        if (check_pool(k0_ref, k0_got, "tier-2 k0_got bitwise == k0_ref (padding row 7 skipped)")) return 1;
+        if (check_pool(v0_ref, v0_got, "tier-2 v0_got bitwise == v0_ref")) return 1;
+        if (check_pool(k1_ref, k1_got, "tier-2 k1_got bitwise == k1_ref")) return 1;
+        if (check_pool(v1_ref, v1_got, "tier-2 v1_got bitwise == v1_ref")) return 1;
+
+        // Also test slot_mode == 3 (1+1 paired draft step j=1,2) under both lT1 = 1 and lT1 = 3:
+        // row 0 must write to st0_pools and row 1 must write to st1_pools (never dropped when lT1 == 1 and never
+        // routed to st0_pools when lT1 >= 2).
+        for (int test_lT1 : {1, 3}) {
+            const int cell_s0 = (test_lT1 == 1) ? 20 : 25;
+            const int cell_s1 = (test_lT1 == 1) ? 80 : 85;
+            int32_t h_stp2[8] = {};
+            qsa_step_fill(h_stp2 + 0, cell_s0, qs);
+            qsa_step_fill(h_stp2 + 4, cell_s1, qs);
+            CHECK_CUDA(cudaMemcpyAsync(d_stp8, h_stp2, sizeof(h_stp2), cudaMemcpyHostToDevice, st));
+
+            kv_append_q4_step(k0_ref, v0_ref, d_pt0, d_stp8, d_kc, d_vc, qs, st, nullptr);
+            kv_append_q4_step(k1_ref, v1_ref, d_pt1, d_stp8 + 4, d_kc + (size_t) NKV * HD, d_vc + (size_t) NKV * HD,
+                              qs, st, nullptr);
+
+            h_pc.lT0 = 4;
+            h_pc.lT1 = test_lT1;
+            h_pc.T_total = 4 + test_lT1;
+            CHECK_CUDA(cudaMemcpyAsync(d_ctrl, &h_pc, sizeof(h_pc), cudaMemcpyHostToDevice, st));
+            kv_append_q4_pair_ctrl(d_ctrl, 3, d_stp8, 4, 2, d_kc, d_vc, qs, st);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+
+            if (check_pool(k0_ref, k0_got, "slot_mode=3 k0_got bitwise == k0_ref")) return 1;
+            if (check_pool(v0_ref, v0_got, "slot_mode=3 v0_got bitwise == v0_ref")) return 1;
+            if (check_pool(k1_ref, k1_got, "slot_mode=3 k1_got bitwise == k1_ref")) return 1;
+            if (check_pool(v1_ref, v1_got, "slot_mode=3 v1_got bitwise == v1_ref")) return 1;
+        }
+
+        std::vector<float> got_R(2 * HCN), got_inj(2 * HC), got_mix(2 * N);
+        CHECK_CUDA(cudaMemcpy(got_R.data(), d_R, 2 * HCN * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_inj.data(), d_inj, 2 * HC * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_mix.data(), d_mix, 2 * N * 4, cudaMemcpyDeviceToHost));
+        if (check(std::memcmp(got_R.data(), h_R.data() + 2 * HCN, HCN * 4) == 0 &&
+                  std::memcmp(got_R.data() + HCN, h_R.data() + (lT0 + 1) * HCN, HCN * 4) == 0,
+                  "tier-2 copy_row_to_idx R_[0..1] exact")) return 1;
+        if (check(std::memcmp(got_inj.data(), h_inj.data() + 2 * HC, HC * 4) == 0 &&
+                  std::memcmp(got_inj.data() + HC, h_inj.data() + (lT0 + 1) * HC, HC * 4) == 0,
+                  "tier-2 copy_row_to_idx inj_[0..1] exact")) return 1;
+        if (check(std::memcmp(got_mix.data(), h_mix.data() + 2 * N, N * 4) == 0 &&
+                  std::memcmp(got_mix.data() + N, h_mix.data() + (lT0 + 1) * N, N * 4) == 0,
+                  "tier-2 copy_row_to_idx mixed_[0..1] exact")) return 1;
+
+        cudaFree(d_rows); cudaFree(d_mix); cudaFree(d_inj); cudaFree(d_R);
+        cudaFree(d_stp8); cudaFree(d_vc); cudaFree(d_kc); cudaFree(d_pt1); cudaFree(d_pt0);
+        for (uint8_t* p : {k0_ref, v0_ref, k1_ref, v1_ref, k0_got, v0_got, k1_got, v1_got}) cudaFree(p);
     }
 
     cudaFreeHost(h_mp0); cudaFreeHost(h_mp1); cudaFreeHost(h_mh0); cudaFreeHost(h_mh1);
