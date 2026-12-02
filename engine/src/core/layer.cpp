@@ -1070,9 +1070,10 @@ bool kv_host_lazy_enabled() {
     return on;
 }
 
-bool session_ensure_host(SessionState& ss, const ModelGeometry& g, int64_t upto, bool& allocated, std::string& error) {
+bool session_ensure_host(SessionState& ss, const ModelGeometry& g, int64_t upto, bool& allocated, std::string& error,
+                         int64_t backfill_upto) {
     const QsaShapes s = qsa_shapes(g);
-    const int64_t n_res_blocks = upto > 0 ? std::min<int64_t>(ss.max_cells / s.page_size, (upto + s.page_size - 1) / s.page_size) : 0;
+    const bool fast_init = strata::core::kv_host_fast_init_enabled();
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     uint64_t synced_dev_mask = 0;
     for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
@@ -1084,18 +1085,21 @@ bool session_ensure_host(SessionState& ss, const ModelGeometry& g, int64_t upto,
         const int target_dev = (st.page_table && cudaPointerGetAttributes(&pattr, st.page_table) == cudaSuccess) ? pattr.device : prev_dev;
         if (target_dev >= 0 && target_dev != prev_dev) (void) cudaSetDevice(target_dev);
         struct DevGuard { int prev; int cur; ~DevGuard() { if (cur >= 0 && cur != prev) (void) cudaSetDevice(prev); } } dev_guard{prev_dev, target_dev};
-        const int dev_bit = (target_dev >= 0 && target_dev < 64) ? target_dev : 0;
-        if ((synced_dev_mask & (1ULL << dev_bit)) == 0) {
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                error = "session_ensure_host: device sync failed";
+        const int64_t nb = strata::core::kv_host_backfill_blocks(ss.max_cells, st.n_slots, s.page_size, upto, backfill_upto, fast_init);
+        cudaStream_t cs = nullptr;
+        if (!fast_init || nb > 0) {
+            const int dev_bit = (target_dev >= 0 && target_dev < 64) ? target_dev : 0;
+            if ((synced_dev_mask & (1ULL << dev_bit)) == 0) {
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    error = "session_ensure_host: device sync failed";
+                    return false;
+                }
+                synced_dev_mask |= (1ULL << dev_bit);
+            }
+            if (cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) != cudaSuccess) {
+                error = "session_ensure_host: cannot create stream";
                 return false;
             }
-            synced_dev_mask |= (1ULL << dev_bit);
-        }
-        cudaStream_t cs = nullptr;
-        if (cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) != cudaSuccess) {
-            error = "session_ensure_host: cannot create stream";
-            return false;
         }
         const int64_t pages = st.n_pages;
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
@@ -1105,7 +1109,7 @@ bool session_ensure_host(SessionState& ss, const ModelGeometry& g, int64_t upto,
         bool reg = false;
         if ((h = kv_host_alloc(bytes, reg)) == nullptr ||
             cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
-            cudaStreamDestroy(cs);
+            if (cs != nullptr) cudaStreamDestroy(cs);
             error = "session_ensure_host: cannot pin RAM for lazy KV host copy";
             return false;
         }
@@ -1128,15 +1132,16 @@ bool session_ensure_host(SessionState& ss, const ModelGeometry& g, int64_t upto,
             st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
             st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
         }
-        const int64_t nb = std::min<int64_t>(st.n_slots, n_res_blocks);
-        if (nb > 0) {
-            strata::kernels::kv_stream_backfill_identity(qsa_attn_pools(st), st.host, qsa_kv_format(st), nb, s, cs);
-        }
-        const bool sync_ok = (cudaStreamSynchronize(cs) == cudaSuccess);
-        cudaStreamDestroy(cs);
-        if (!sync_ok) {
-            error = "session_ensure_host: backfill stream sync failed";
-            return false;
+        if (!fast_init || nb > 0) {
+            if (nb > 0) {
+                strata::kernels::kv_stream_backfill_identity(qsa_attn_pools(st), st.host, qsa_kv_format(st), nb, s, cs);
+            }
+            const bool sync_ok = (cudaStreamSynchronize(cs) == cudaSuccess);
+            cudaStreamDestroy(cs);
+            if (!sync_ok) {
+                error = "session_ensure_host: backfill stream sync failed";
+                return false;
+            }
         }
         allocated = true;
     }

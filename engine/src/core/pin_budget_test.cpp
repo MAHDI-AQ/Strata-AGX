@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 static int g_fail = 0;
 #define CHECK(c)                                                              \
@@ -69,8 +71,29 @@ int main() {
         CHECK(host_alloc_guarded(&c, 60u << 20, cudaHostAllocMapped) != cudaSuccess);   // truly out: reported, not hidden
         (void) cudaGetLastError();
         CHECK(pin_exhausted_hint().find("[pinned-memory-exhausted]") != std::string::npos);
+        pin_detail::free_locked(pin_detail::st(), a);
+        pin_detail::free_locked(pin_detail::st(), b);
         (void) pin_unregister(arena);
         std::free(arena);
+    }
+    // 4. STRATA_KV_HOST_FAST_INIT=1: unlocked parallel cudaHostAlloc when sim_budget == 0 && !soft && !hard
+    {
+        pin_detail::st().sim_budget = 0;
+        SETENV("STRATA_KV_HOST_FAST_INIT", "1");
+        std::vector<void*> ptrs(4, nullptr);
+        std::vector<cudaError_t> errs(4, cudaErrorMemoryAllocation);
+        std::vector<std::thread> threads;
+        for (size_t i = 0; i < 4; ++i) {
+            threads.emplace_back([&, i] {
+                errs[i] = host_alloc_guarded(&ptrs[i], 1u << 20, cudaHostAllocMapped | cudaHostAllocPortable);
+            });
+        }
+        for (auto& t : threads) t.join();
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK(errs[i] == cudaSuccess && ptrs[i] != nullptr);
+            if (ptrs[i] != nullptr) CHECK(cudaFreeHost(ptrs[i]) == cudaSuccess);
+        }
+        SETENV("STRATA_KV_HOST_FAST_INIT", "0");
     }
     std::printf(g_fail == 0 ? "pin_budget_test: OK\n" : "pin_budget_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;

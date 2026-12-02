@@ -22,8 +22,13 @@
 // outstanding, which is what the WDDM ceiling does on Windows.  It lets Linux reproduce the exhaustion.
 #pragma once
 
+#if !defined(STRATA_PIN_BUDGET_MOCK_CUDA)
+#if !defined(__has_include) || __has_include(<cuda_runtime.h>)
 #include <cuda_runtime.h>
+#endif
+#endif
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -188,14 +193,54 @@ inline void pin_sim_report(const char* when) {
                  (unsigned long long) (s.sim_peak >> 20), when);
 }
 
+inline bool kv_host_fast_init_enabled() {
+    const char* v = std::getenv("STRATA_KV_HOST_FAST_INIT");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+/// Effective resident KV block count to backfill into newly allocated host pools.
+/// With `fast_init == false` or `backfill_upto < 0`, uses `upto` (byte-identical default).
+/// With `fast_init == true` and `backfill_upto >= 0`, bounds backfill by `std::min(upto, backfill_upto)`.
+inline int64_t kv_host_backfill_blocks(int64_t max_cells, int64_t n_slots, int64_t page_size,
+                                       int64_t upto, int64_t backfill_upto, bool fast_init) {
+    if (page_size <= 0 || max_cells <= 0 || n_slots <= 0) return 0;
+    const int64_t eff_upto = (fast_init && backfill_upto >= 0) ? std::min(upto, backfill_upto) : upto;
+    const int64_t n_res_blocks = eff_upto > 0
+        ? std::min<int64_t>(max_cells / page_size, (eff_upto + page_size - 1) / page_size)
+        : 0;
+    return std::min<int64_t>(n_slots, n_res_blocks);
+}
+
 /// cudaHostAlloc for a buffer the engine cannot run without.  On a refusal it hands the reserves back and tries once
 /// more; the caller still reports a second refusal.
 inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
     auto& s = pin_detail::st();
     {
-        std::lock_guard<std::mutex> g(s.mu);
-        const cudaError_t e = pin_detail::alloc_locked(s, p, bytes, flags);
-        if (e == cudaSuccess) return e;
+        std::unique_lock<std::mutex> g(s.mu);
+        cudaError_t e = cudaSuccess;
+        if (kv_host_fast_init_enabled() && s.sim_budget == 0 && s.soft == nullptr && s.hard == nullptr) {
+            struct RelockGuard {
+                std::unique_lock<std::mutex>& lk;
+                ~RelockGuard() { if (!lk.owns_lock()) lk.lock(); }
+            };
+            {
+                g.unlock();
+                RelockGuard rg{g};
+                e = cudaHostAlloc(p, bytes, flags);
+            }
+            if (e == cudaSuccess) {
+                void* ptr = p != nullptr ? *p : nullptr;
+                if (!pin_detail::sim_charge(s, ptr, bytes)) {
+                    if (ptr != nullptr) (void) cudaFreeHost(ptr);
+                    if (p != nullptr) *p = nullptr;
+                    return cudaErrorMemoryAllocation;
+                }
+                return cudaSuccess;
+            }
+        } else {
+            e = pin_detail::alloc_locked(s, p, bytes, flags);
+            if (e == cudaSuccess) return e;
+        }
         (void) cudaGetLastError();
         if (s.hard == nullptr && s.soft == nullptr) return e;
         if (s.soft != nullptr) { pin_detail::free_locked(s, s.soft); s.soft = nullptr; s.soft_bytes = 0; }

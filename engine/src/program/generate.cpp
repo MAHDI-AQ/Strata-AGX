@@ -17099,7 +17099,7 @@ int main(int argc, char** argv) {
             if (alloc) invalidate_all_graphs();
             return true;
         };
-        auto ensure_all_stages_host = [&](int b, int64_t upto, std::string& e) -> bool {
+        auto ensure_all_stages_host = [&](int b, int64_t upto, std::string& e, int64_t backfill_upto = -1) -> bool {
             if (!strata::core::kv_host_lazy_enabled()) return true;
             uint64_t total_pin = 0;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -17117,7 +17117,7 @@ int main(int argc, char** argv) {
                 ensure_host_threads.run(n, [&](size_t k) {
                     strata::core::SessionState& sref = b >= 0 ? *bslot_ss[k][(size_t) b] : (k == 0 ? ss : stages[k - 1]->ss);
                     bool ak = false;
-                    if (strata::core::session_ensure_host(sref, g, upto, ak, err_k[k])) {
+                    if (strata::core::session_ensure_host(sref, g, upto, ak, err_k[k], backfill_upto)) {
                         ok_k[k] = 1;
                         alloc_k[k] = ak ? 1 : 0;
                     }
@@ -17133,7 +17133,7 @@ int main(int argc, char** argv) {
             } else {
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
                     strata::core::SessionState& sref = b >= 0 ? *bslot_ss[k][(size_t) b] : (k == 0 ? ss : stages[k - 1]->ss);
-                    if (!strata::core::session_ensure_host(sref, g, upto, alloc, e)) {
+                    if (!strata::core::session_ensure_host(sref, g, upto, alloc, e, backfill_upto)) {
                         if (alloc) invalidate_all_graphs();
                         return false;
                     }
@@ -17162,7 +17162,7 @@ int main(int argc, char** argv) {
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e, int64_t from_token = 0) -> bool {
             const int64_t upto = (int64_t) ids.size();
             if (o.kv_resident > 0 && upto > o.kv_resident) {
-                if (!ensure_all_stages_host(-1, upto, e) || !ensure_all_stages_host(b, upto, e)) return false;
+                if (!ensure_all_stages_host(-1, upto, e) || !ensure_all_stages_host(b, upto, e, from_token)) return false;
             }
 #if defined(STRATA_GPU_METAL)
             // the running state and the K/V of the Metal window, not the session's device buffers
@@ -17251,7 +17251,7 @@ int main(int argc, char** argv) {
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
             if (o.kv_resident > 0 && upto > o.kv_resident) {
-                if (!ensure_all_stages_host(-1, upto, e) || !ensure_all_stages_host(b, upto, e)) return false;
+                if (!ensure_all_stages_host(-1, upto, e, 0) || !ensure_all_stages_host(b, upto, e)) return false;
             }
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
 #if defined(STRATA_GPU_METAL)
@@ -17271,34 +17271,89 @@ int main(int argc, char** argv) {
             if (slot_copy_direct && at == nullptr) {
                 if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
             } else if (slot_copy_direct && ckpt_kv_direct && at != nullptr) {
-                auto sync_all = [&]() {
-                    bool ok = true;
-                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                if (strata::core::kv_host_fast_init_enabled()) {
+                    const size_t n_dev = bslot_ss.size();
+                    const bool queued = slot_copy_batchsync_env();
+                    const bool caller_synced = conv_ckpt_pool_env();
+                    std::vector<std::string> errs(n_dev);
+                    std::vector<uint8_t> oks(n_dev, 0);
+                    auto do_k = [&](size_t k) {
                         const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                        ok = cudaDeviceSynchronize() == cudaSuccess && ok;
-                    }
-                    return ok;
-                };
-                const bool queued = slot_copy_batchsync_env();
-                if (!sync_all()) { e = "batch slot restore: device sync failed"; return false; }
-                for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                    strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
-                    strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
-                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e)) {
-                        (void) sync_all();
-                        return false;
-                    }
-                    for (int64_t j = 0; j < from.qsa_alloc; ++j) {
-                        if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                                to.qsa_states[to.qsa_ord0 + j],
-                                                                g, upto, true, e, queued)) {
-                            (void) sync_all();
+                        if (slot_copy_stream_sync) {
+                            if (!stage_ver((int) k).sync_streams(errs[k]) ||
+                                !strata::core::conversation_sync_copy_stream(errs[k])) {
+                                if (errs[k].empty()) errs[k] = "batch slot restore: stream sync failed";
+                                return;
+                            }
+                        } else if (cudaDeviceSynchronize() != cudaSuccess) {
+                            errs[k] = "batch slot restore: device sync failed";
+                            return;
+                        }
+                        strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
+                        strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
+                        if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1],
+                                                                           to, g, errs[k], caller_synced)) {
+                            (void) cudaDeviceSynchronize();
+                            return;
+                        }
+                        for (int64_t j = 0; j < from.qsa_alloc; ++j) {
+                            if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
+                                                                    to.qsa_states[to.qsa_ord0 + j],
+                                                                    g, upto, true, errs[k], queued)) {
+                                (void) cudaDeviceSynchronize();
+                                return;
+                            }
+                        }
+                        if (slot_copy_stream_sync) {
+                            const bool has_streamed_qsa = to.qsa_alloc > 0 && to.qsa_states[to.qsa_ord0].kv_mode != 0;
+                            if (!strata::core::conversation_sync_copy_stream(errs[k]) ||
+                                (queued && has_streamed_qsa && cudaStreamSynchronize(nullptr) != cudaSuccess)) {
+                                if (errs[k].empty()) errs[k] = "batch slot restore: stream sync failed";
+                                return;
+                            }
+                        } else if (cudaDeviceSynchronize() != cudaSuccess) {
+                            errs[k] = "batch slot restore: device sync failed";
+                            return;
+                        }
+                        oks[k] = 1;
+                    };
+                    ckpt_threads.run(n_dev, do_k);
+                    for (size_t k = 0; k < n_dev; ++k) {
+                        if (!oks[k]) {
+                            e = errs[k].empty() ? "batch slot restore failed" : errs[k];
                             return false;
                         }
                     }
+                } else {
+                    auto sync_all = [&]() {
+                        bool ok = true;
+                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                            ok = cudaDeviceSynchronize() == cudaSuccess && ok;
+                        }
+                        return ok;
+                    };
+                    const bool queued = slot_copy_batchsync_env();
+                    if (!sync_all()) { e = "batch slot restore: device sync failed"; return false; }
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                        strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
+                        strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
+                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                        if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e)) {
+                            (void) sync_all();
+                            return false;
+                        }
+                        for (int64_t j = 0; j < from.qsa_alloc; ++j) {
+                            if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
+                                                                    to.qsa_states[to.qsa_ord0 + j],
+                                                                    g, upto, true, e, queued)) {
+                                (void) sync_all();
+                                return false;
+                            }
+                        }
+                    }
+                    if (!sync_all()) { e = "batch slot restore: device sync failed"; return false; }
                 }
-                if (!sync_all()) { e = "batch slot restore: device sync failed"; return false; }
             } else
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
@@ -19485,6 +19540,133 @@ int main(int argc, char** argv) {
                 serve_printf("ERR an adaptive refill failed\n");
                 return 1;
             }
+            // Opt-in STRATA_KV_HOST_FAST_INIT=1: route solo >kv_resident NVMe-hydrated BGENB admits directly
+            // through BADMIT bn=1 into bslot_ss, avoiding the 3.38 GiB main_ss double-pin and main->slot copy.
+            bool ba_solo_bgenb = false;
+            long long ba_solo_hold_n = -1, ba_solo_hold_id = -1;
+            int64_t ba_solo_pen_from = -1;
+            if (strata::core::kv_host_fast_init_enabled() && batch_admit_enabled && batch_mtp && !batch_df2 &&
+                nvme_persist_on && o.kv_resident > 0 && co_pending.empty() &&
+                line.rfind("BGENB ", 0) == 0 && (int64_t) cur_bin.size() > o.kv_resident) {
+                char* e1 = nullptr;
+                const long sb = std::strtol(line.c_str() + 6, &e1, 10);
+                char* e2 = nullptr;
+                const long long smn = e1 != nullptr ? std::strtoll(e1, &e2, 10) : 0;
+                if (!bs.empty() && sb >= 0 && sb < (long) bs.size() && !bs[(size_t) sb].active &&
+                    (size_t) sb < slot_mtp.size() && smn >= 1 && e2 != e1) {
+                    std::string snvme_key;
+                    std::string bopts;
+                    bool compat = true;
+                    const char* p = e2;
+                    while (compat && p != nullptr && *p != '\0') {
+                        while (*p == ' ') ++p;
+                        const char* ks = p;
+                        while (*p != '\0' && *p != ' ') ++p;
+                        if (p == ks) break;
+                        const std::string kv(ks, (size_t) (p - ks));
+                        const size_t eq = kv.find('=');
+                        if (eq == std::string::npos) { compat = false; break; }
+                        const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+                        if (k == "bin") break;
+                        if (k == "nvme_key") {
+                            snvme_key = strata::core::NvmePersistStore::normalize_key(v);
+                            bopts += " " + kv;
+                        } else if (k == "logit_bias") {
+                            std::vector<float> tmp_bias;
+                            std::string tmp_err;
+                            if (!strata::core::parse_logit_bias(v, (int) n_vocab, tmp_bias, tmp_err)) compat = false;
+                            else bopts += " " + kv;
+                        } else if (k == "ckpt" || k == "temperature" || k == "top_p" || k == "top_k" ||
+                                   k == "min_p" || k == "penalty_last_n" || k == "penalty_repeat" ||
+                                   k == "penalty_freq" || k == "penalty_present" || k == "seed" ||
+                                   k == "base_key" || k == "base_save_key" || k == "base_save_len") {
+                            bopts += " " + kv;
+                        } else if (k == "hold") {
+                            char* he = nullptr;
+                            const long long hn = std::strtoll(v.c_str(), &he, 10);
+                            if (he != nullptr && *he == ':' && hn > 0) {
+                                char* ie = nullptr;
+                                const long long hid = std::strtoll(he + 1, &ie, 10);
+                                if (ie != he + 1 && *ie == '\0' && hid >= 0) {
+                                    ba_solo_hold_n = hn;
+                                    ba_solo_hold_id = hid;
+                                } else {
+                                    compat = false;
+                                }
+                            } else {
+                                compat = false;
+                            }
+                        } else if (k == "pen_from") {
+                            ba_solo_pen_from = std::atoll(v.c_str());
+                        } else if (k == "slot_read" || k == "allow_nvme") {
+                            // BGENB framing hints ignored/overridden in BGBD
+                        } else {
+                            compat = false;
+                        }
+                    }
+                    if (compat && !snvme_key.empty()) {
+                        if (auto ram_conv = conversations.find_by_nvme_key(snvme_key)) {
+                            if (ram_conv->stage_images.size() == stages.size() &&
+                                ram_conv->live.imgs.empty() && ram_conv->cvec == cvec_cached) {
+                                const auto& rids = ram_conv->live.ids;
+                                const int64_t n_full = (int64_t) cur_bin.size();
+                                int64_t best_pfx = 0;
+                                if (!rids.empty() && (int64_t) rids.size() <= n_full - 1 &&
+                                    std::equal(rids.begin(), rids.end(), cur_bin.begin())) {
+                                    best_pfx = (int64_t) rids.size();
+                                } else {
+                                    for (const auto& cp : ram_conv->checkpoints) {
+                                        const int64_t clen = (int64_t) cp.ids.size();
+                                        if (clen <= best_pfx || clen > n_full - 1 || clen > (int64_t) rids.size() || !cp.imgs.empty())
+                                            continue;
+                                        bool all_stages_have_cp = true;
+                                        for (size_t k = 0; k < stages.size(); ++k) {
+                                            bool found_k = false;
+                                            for (const auto& sc : ram_conv->stage_images[k].checkpoints) {
+                                                if ((int64_t) sc.ids.size() == clen) { found_k = true; break; }
+                                            }
+                                            if (!found_k) { all_stages_have_cp = false; break; }
+                                        }
+                                        if (all_stages_have_cp &&
+                                            std::equal(rids.begin(), rids.begin() + (size_t) clen, cur_bin.begin())) {
+                                            best_pfx = clen;
+                                        }
+                                    }
+                                }
+                                const int64_t sdelta = n_full - best_pfx;
+                                bool deeper_local = false;
+                                if (best_pfx > 0 && live_ok && live_imgs.empty() && (int64_t) live.size() > best_pfx) {
+                                    const int64_t lcmp = std::min<int64_t>((int64_t) live.size(), n_full - 1);
+                                    if (lcmp > best_pfx && std::equal(live.begin(), live.begin() + (size_t) lcmp, cur_bin.begin()))
+                                        deeper_local = true;
+                                }
+                                if (best_pfx > 0 && !deeper_local && bs[(size_t) sb].cached && !bs[(size_t) sb].img) {
+                                    const auto& hids = bs[(size_t) sb].ids;
+                                    const int64_t scmp = std::min<int64_t>((int64_t) hids.size(), n_full - 1);
+                                    if (scmp > best_pfx && std::equal(hids.begin(), hids.begin() + (size_t) scmp, cur_bin.begin()))
+                                        deeper_local = true;
+                                }
+                                if (!deeper_local && best_pfx > o.kv_resident && sdelta >= 1 && sdelta <= batch_admit_max_delta) {
+                                    std::vector<int32_t> delta_bin(cur_bin.begin() + (size_t) best_pfx, cur_bin.end());
+                                    std::string bgbd = "BGBD " + std::to_string(sb) + " " + std::to_string(smn) + bopts +
+                                                       " pfx=" + std::to_string((long long) best_pfx) +
+                                                       " allow_nvme=0 bin=" + std::to_string(delta_bin.size());
+                                    {
+                                        std::lock_guard<std::mutex> lk(in_mu);
+                                        in_lines.push_front(std::move(bgbd));
+                                        in_shared->bins.push_front(std::move(delta_bin));
+                                        in_has_lines.store(true, std::memory_order_release);
+                                    }
+                                    cur_bin.clear();
+                                    stop_req.store(false);   // clear stale inter-request STOP (same as BGEN entry)
+                                    line = "BADMIT 1 " + std::to_string(sb);
+                                    ba_solo_bgenb = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // ---- STRATA_BATCH_ADMIT: one control line and n BGBD tickets, read into their slots in ONE pass.
             // pipe_drain() already ran at the top of this loop iteration (the single drain for every control line)
             // and adapt_tick(true) just above ran once: neither is repeated per ticket.
@@ -19699,7 +19881,7 @@ int main(int argc, char** argv) {
                     for (BaTicket& t : tk) {
                         if (!t.ok) continue;
                         if (o.kv_resident > 0 && (int64_t) t.all.size() > o.kv_resident) {
-                            if (!ensure_all_stages_host(t.b, (int64_t) t.all.size(), err) ||
+                            if (!ensure_all_stages_host(t.b, (int64_t) t.all.size(), err, t.nvme_restored ? 0 : t.pfx) ||
                                 !kvg_ensure((int64_t) t.all.size() + 256, [] { cudaDeviceSynchronize(); })) {
                                 serve_printf("ERR BADMIT_SLOT %d host KV alloc failed\n", t.b);
                                 t.ok = false;
@@ -19725,7 +19907,7 @@ int main(int argc, char** argv) {
                     const int b = t.b;
                     const int64_t n_i = (int64_t) t.all.size();
                     if (!conv_ckpt_pool_env() && o.kv_resident > 0 && n_i > o.kv_resident) {
-                        if (!ensure_all_stages_host(b, n_i, err)) {
+                        if (!ensure_all_stages_host(b, n_i, err, t.nvme_restored ? 0 : t.pfx)) {
                             serve_printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str()); t.ok = false; continue;
                         }
                         if (!kvg_ensure(n_i + 256, [] { cudaDeviceSynchronize(); })) {
@@ -19734,7 +19916,7 @@ int main(int argc, char** argv) {
                     }
                     if (t.nvme_restored && t.nvme_conv) {
                         if (o.kv_resident > 0 && (int64_t) t.nvme_conv->live.ids.size() > o.kv_resident) {
-                            if (!ensure_all_stages_host(b, (int64_t) t.nvme_conv->live.ids.size(), err)) {
+                            if (!ensure_all_stages_host(b, (int64_t) t.nvme_conv->live.ids.size(), err, 0)) {
                                 serve_printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str());
                                 t.ok = false;
                                 continue;
@@ -19988,6 +20170,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 // ONE layer-major pass for every readable ticket, straight into the slots' sessions.
+                bool ba_solo_need_err = false;
                 std::vector<strata::prefill::Prefill::Seg> segs;
                 std::vector<size_t> seg_owner;
                 for (size_t i = 0; i < bn; ++i) {
@@ -20014,6 +20197,7 @@ int main(int argc, char** argv) {
                         if (pos < 0 || (size_t) (pos + n_tok) >= u.all.size()) {
                             ce = "batch admit: MTP next-token range out of bounds";
                             u.ok = false;
+                            ba_solo_need_err = true;
                             return true;
                         }
                         static thread_local std::vector<int32_t> nxt;
@@ -20029,6 +20213,7 @@ int main(int argc, char** argv) {
                             if (cudaPeekAtLastError() != cudaSuccess) return false;
                             ce.clear();
                             u.ok = false;   // only this ticket falls back
+                            ba_solo_need_err = true;
                         }
                         return true;
                     };
@@ -20042,7 +20227,10 @@ int main(int argc, char** argv) {
                     if (!sp.run_batch_slots(segs, ok_out, pe))
                         std::fprintf(stderr, "strata batch: batch admit read declined: %s\n", pe.c_str());
                     for (size_t j = 0; j < seg_owner.size() && j < ok_out.size(); ++j)
-                        if (!ok_out[j]) tk[seg_owner[j]].ok = false;
+                        if (!ok_out[j] && tk[seg_owner[j]].ok) {
+                            tk[seg_owner[j]].ok = false;
+                            ba_solo_need_err = true;
+                        }
                 }
                 ba_batch_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_batch_t0).count();
                 // BSTOP lines that arrived with this cohort, applied before the first window.
@@ -20054,11 +20242,25 @@ int main(int argc, char** argv) {
                             if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                         }
                 }
+                const bool ba_solo_stopped = ba_solo_bgenb && stop_req.exchange(false);
+                if (ba_solo_stopped) bs[(size_t) tk[0].b].stop = true;
                 const double ba_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_t0).count();
                 for (BaTicket& t : tk) {
                     if (!t.ok) {
                         std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
-                        serve_printf("BADM %d 0\n", t.b);
+                        if (ba_solo_bgenb) {
+                            if (ba_solo_need_err) {
+                                if (ba_solo_stopped) {
+                                    serve_printf("DONE 0 %lld %.1f 0.0 cancel 0 0 %lld 0 0 0 0 0.0 0 0 chunk=0 experts_streamed=0\n",
+                                                 (long long) t.all.size(), ba_ms, (long long) t.pfx);
+                                    serve_printf("BADM %d 0\n", t.b);
+                                } else {
+                                    serve_printf("ERR solo NVMe batch admit failed\n");
+                                }
+                            }
+                        } else {
+                            serve_printf("BADM %d 0\n", t.b);
+                        }
                         continue;
                     }
                     BSlot& sl = bs[(size_t) t.b];
@@ -20163,6 +20365,14 @@ int main(int argc, char** argv) {
                     sl.rd_on = false;
                     sl.rd_ck = -1;   // batch admission sets the slot at the last prompt token; no read is pending
                     sl.reply0 = n_i - 1;
+                    if (ba_solo_bgenb) {
+                        sl.hold = strata::core::slot_hold_from(ba_solo_hold_n, ba_solo_hold_id, ba_solo_hold_n > 0);
+                        static const bool ba_pen_prompt =
+                            strata::kernels::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+                        sl.reply0 = (int64_t) strata::kernels::penalty_window_from((size_t) (n_i - 1), ba_pen_prompt);
+                        if (ba_solo_pen_from >= 0 && !ba_pen_prompt)
+                            sl.reply0 = std::min<int64_t>(sl.reply0, ba_solo_pen_from);
+                    }
                     sl.pen_n = t.sp.penalty_last_n > 0 &&
                                (t.sp.penalty_repeat != 1.0f || t.sp.penalty_freq != 0.0f || t.sp.penalty_present != 0.0f)
                                ? std::min(t.sp.penalty_last_n, kPenaltyWindowCap) : 0;
@@ -20479,7 +20689,7 @@ int main(int argc, char** argv) {
                     // host -> device in synchronous copies of the whole state: one bounded allowance
                     blocking("transfer", bytes);
                     if (o.kv_resident > 0 && (int64_t) image.live.ids.size() > o.kv_resident) {
-                        if (!ensure_all_stages_host(-1, (int64_t) image.live.ids.size(), err)) {
+                        if (!ensure_all_stages_host(-1, (int64_t) image.live.ids.size(), err, 0)) {
                             serve_printf("ERR %s\n", err.c_str());
                             return 1;
                         }
@@ -21370,7 +21580,7 @@ int main(int argc, char** argv) {
                 incoming.reset();
             }
             if (incoming && o.kv_resident > 0 && (int64_t) incoming->live.ids.size() > o.kv_resident) {
-                if (!ensure_all_stages_host(-1, (int64_t) incoming->live.ids.size(), err)) {
+                if (!ensure_all_stages_host(-1, (int64_t) incoming->live.ids.size(), err, 0)) {
                     std::fprintf(stderr, "strata serve: conversation cache: cannot allocate host KV for %zu tokens (%s); discard snapshot\n",
                                  incoming->live.ids.size(), err.c_str());
                     incoming.reset();
@@ -21694,7 +21904,7 @@ int main(int argc, char** argv) {
             }
             if (borrow) {
                 if (o.kv_resident > 0 && parked.tokens > o.kv_resident) {
-                    if (!ensure_all_stages_host(-1, parked.tokens, err)) {
+                    if (!ensure_all_stages_host(-1, parked.tokens, err, 0)) {
                         serve_printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -21728,7 +21938,7 @@ int main(int argc, char** argv) {
             }
             if (incoming) {
                 if (o.kv_resident > 0 && (int64_t) incoming->live.ids.size() > o.kv_resident) {
-                    if (!ensure_all_stages_host(-1, (int64_t) incoming->live.ids.size(), err)) {
+                    if (!ensure_all_stages_host(-1, (int64_t) incoming->live.ids.size(), err, 0)) {
                         serve_printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -23436,7 +23646,7 @@ int main(int argc, char** argv) {
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
                 if (o.kv_resident > 0 && read_to > o.kv_resident) {
-                    if (!ensure_all_stages_host(-1, read_to, err)) {
+                    if (!ensure_all_stages_host(-1, read_to, err, at)) {
                         serve_printf("ERR %s\n", err.c_str());
                         return 1;
                     }
