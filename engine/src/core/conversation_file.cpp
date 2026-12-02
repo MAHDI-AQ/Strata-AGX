@@ -2761,15 +2761,24 @@ bool session_file_read_v2(const std::string& path, const SessionFileIdentity& id
         if (status) *status = st;
         return false;
     }
-    if (v2_options.prompt_len >= 0 && static_cast<int64_t>(seq_len) > v2_options.prompt_len) {
-        error = "session file v2: seq_len exceeds prompt_len";
-        if (status) *status = st;
-        return false;
-    }
-    if (v2_options.expect_hash64 != 0 && hdr_tok_h != 0 && hdr_tok_h != v2_options.expect_hash64) {
-        error = "session file v2: token hash64 mismatch";
-        if (status) *status = st;
-        return false;
+    const bool strict_base = v2_options.is_base_clone || ((flags & kSessV2FlagImmutableBase) != 0);
+    if (strict_base) {
+        if (v2_options.prompt_len >= 0 && static_cast<int64_t>(seq_len) > v2_options.prompt_len) {
+            error = "session file v2: seq_len exceeds prompt_len";
+            if (status) *status = st;
+            return false;
+        }
+        if (v2_options.expect_hash64 != 0 && hdr_tok_h != 0 && hdr_tok_h != v2_options.expect_hash64) {
+            error = "session file v2: token hash64 mismatch";
+            if (status) *status = st;
+            return false;
+        }
+    } else {
+        if (v2_options.prompt_len >= 0 && v2_options.prompt_len < v2_options.min_hydrate_tokens) {
+            error = "session file v2: prompt_len below min_hydrate_tokens";
+            if (status) *status = st;
+            return false;
+        }
     }
     if (v2_options.expect_prefix_hash64 != 0 && hdr_p64_h != 0 && hdr_p64_h != v2_options.expect_prefix_hash64) {
         error = "session file v2: prefix64 hash mismatch";

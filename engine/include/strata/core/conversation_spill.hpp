@@ -21,6 +21,7 @@
 #include <cctype>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -624,10 +625,34 @@ enum class HydratePollState { Pending, Ready, Failed, NotFound };
 
 class NvmeIoManager {
 public:
+    using HydrateDoneCallback = std::function<void(const std::string& req_id, bool ok, size_t toks)>;
+
+    struct PushedHydrate {
+        std::string req_id;
+        std::shared_ptr<SavedConversation> conv;
+    };
+
     NvmeIoManager() = default;
     ~NvmeIoManager() { shutdown(); }
     NvmeIoManager(const NvmeIoManager&) = delete;
     NvmeIoManager& operator=(const NvmeIoManager&) = delete;
+
+    void set_hydrate_done_callback(HydrateDoneCallback cb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_hydrate_done_ = std::move(cb);
+    }
+
+    bool hydrate_push_enabled() const noexcept {
+        return hydrate_push_on_.load(std::memory_order_acquire);
+    }
+
+    bool base_clone_cache_enabled() const noexcept {
+        return base_clone_cache_on_.load(std::memory_order_acquire);
+    }
+
+    int hydrate_thread_count() const noexcept {
+        return hydrate_thread_count_;
+    }
 
     bool start(const std::filesystem::path& root, const SessionFileIdentity& id,
                std::array<int64_t, 4> layer_split, uint64_t min_free_bytes,
@@ -652,11 +677,33 @@ public:
         } else {
             write_queue_max_bytes_ = uint64_t(4096) << 20;
         }
+        bool push_on = false;
+        if (const char* hp = std::getenv("STRATA_NVME_HYDRATE_PUSH"); hp != nullptr && hp[0] != '\0') {
+            push_on = (hp[0] != '0');
+        }
+        hydrate_push_on_.store(push_on, std::memory_order_release);
+
+        bool bcache_on = false;
+        if (const char* bc = std::getenv("STRATA_BASE_CLONE_CACHE"); bc != nullptr && bc[0] != '\0') {
+            bcache_on = (bc[0] != '0');
+        }
+        base_clone_cache_on_.store(bcache_on, std::memory_order_release);
+
+        int n_hyd = 1;
+        if (const char* ht = std::getenv("STRATA_NVME_HYDRATE_THREADS"); ht != nullptr && ht[0] != '\0') {
+            n_hyd = std::clamp(std::atoi(ht), 1, 4);
+        }
+        hydrate_thread_count_ = n_hyd;
+
         write_thread_ = std::thread([this] {
             spill_detail::lower_thread_priority();
             write_loop();
         });
-        hydrate_thread_ = std::thread([this] { hydrate_loop(); });
+        hydrate_threads_.clear();
+        hydrate_threads_.reserve(static_cast<size_t>(hydrate_thread_count_));
+        for (int i = 0; i < hydrate_thread_count_; ++i) {
+            hydrate_threads_.emplace_back([this] { hydrate_loop(); });
+        }
         started_ = true;
         return true;
     }
@@ -734,6 +781,32 @@ public:
         return it == in_flight_writes_.end() ? nullptr : it->second;
     }
 
+    void clear_base_cache() {
+        std::lock_guard<std::mutex> lk(mu_);
+        base_cache_.clear();
+        base_cache_bytes_ = 0;
+    }
+
+    size_t base_cache_size() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return base_cache_.size();
+    }
+
+    void take_pushed_ready(std::vector<PushedHydrate>& out) {
+        out.clear();
+        std::lock_guard<std::mutex> lk(mu_);
+        if (pushed_ready_.empty()) return;
+        out.swap(pushed_ready_);
+        for (const auto& item : out) {
+            auto tit = tasks_.find(item.req_id);
+            if (tit != tasks_.end() && tit->second) {
+                tit->second->installed_in_cache = true;
+                tit->second->result.reset();
+            }
+        }
+        prune_stale_tasks_locked();
+    }
+
     void flush_dirty_dirs() {
         std::vector<std::string> dirs;
         {
@@ -746,16 +819,44 @@ public:
         for (const auto& d : dirs) (void) session_fsync_dir(d, ferr);
     }
 
+    // Deep-copy an immutable base SavedConversation into a fresh independent SavedConversation over SegmentPool
+    // (100% Zero-Radix compliant: zero shared mutable KV or checkpoint tags across sessions).
+    static std::shared_ptr<SavedConversation> clone_saved_conversation_deep(const SavedConversation& src) {
+        auto dst = std::make_shared<SavedConversation>();
+        dst->geometry = src.geometry;
+        dst->layer_lo = src.layer_lo;
+        dst->layer_hi = src.layer_hi;
+        dst->live = clone_checkpoint_deep(src.live);
+        dst->checkpoints.reserve(src.checkpoints.size());
+        for (const auto& cp : src.checkpoints) dst->checkpoints.push_back(clone_checkpoint_deep(cp));
+        dst->kv.reserve(src.kv.size());
+        for (const auto& kv : src.kv) dst->kv.push_back(clone_kv_deep(kv));
+        dst->cvec = src.cvec;
+        dst->stage_images.reserve(src.stage_images.size());
+        for (const auto& stg : src.stage_images) {
+            auto sp = clone_saved_conversation_deep(stg);
+            dst->stage_images.push_back(std::move(*sp));
+        }
+        dst->is_immutable_base = false;
+        dst->from_nvme = true;
+        return dst;
+    }
+
     // Queue coalesced async write-behind (session or immutable base).
     bool enqueue_write(std::shared_ptr<SavedConversation> img, const std::string& raw_key,
                        bool is_base = false, const std::string& parent_base_key = {}) {
         if (!active() || !img || cancel_writes_.load(std::memory_order_acquire)) return false;
         const std::string k = NvmePersistStore::normalize_key(raw_key);
         if (k.empty()) return false;
+        // Drain all async GPU->host DMA copies once BEFORE locking mu_ or publishing img to base_cache_/write_queue_.
+        img->wait_all_pending();
         const uint64_t seq = img->live.ids.size();
         const uint64_t img_bytes = img->bytes();
         std::lock_guard<std::mutex> lk(mu_);
         if (stop_.load(std::memory_order_acquire)) return false;
+        if (is_base && base_clone_cache_on_.load(std::memory_order_relaxed)) {
+            put_base_cache_locked(k, img);
+        }
         if (is_base && store_.file_exists(store_.base_path(k))) {
             return true; // write-once immutable base already persisted
         }
@@ -801,6 +902,41 @@ public:
         const std::string bk = NvmePersistStore::normalize_key(raw_base_key);
         if (k.empty() && bk.empty()) return "MISS";
 
+        const bool bcache_on = base_clone_cache_on_.load(std::memory_order_acquire);
+
+        // Fast-path 1: If this is a BaseClone (or session missing on disk falling back to bk) and bk is already
+        // in the bounded immutable base_cache_, validate in RAM (0 disk syscalls) and queue a DDR4 deep-copy task.
+        if (bcache_on && is_base_clone && !bk.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_.load(std::memory_order_acquire)) return "MISS";
+            if (const BaseCacheEntry* ce = find_base_cache_locked(bk)) {
+                if (!validate_base_meta(ce->seq_len, ce->token_hash64, ce->prefix64_hash64, ce->token_sha256_hex,
+                                        prompt_len, expect_seq, expect_prefix_hash64, expect_hash64, expect_sha)) {
+                    hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                    return "MISS";
+                }
+                auto task = std::make_shared<HydrateTask>();
+                task->req_id = req_id;
+                task->session_key = k;
+                task->parent_base_key = bk;
+                task->file_bytes = 0;
+                task->is_base_clone = true;
+                task->expect_seq = expect_seq;
+                task->prompt_len = prompt_len;
+                task->expect_prefix_hash64 = expect_prefix_hash64;
+                task->expect_hash64 = expect_hash64;
+                task->expect_sha = expect_sha;
+                task->limits = limits;
+                task->cached_base = ce->image;
+                tasks_[req_id] = task;
+                hydrates_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+                hydrates_total_.fetch_add(1, std::memory_order_relaxed);
+                hydrate_queue_.push_front(task);
+                cv_hydrate_.notify_one();
+                return "QUEUED " + req_id;
+            }
+        }
+
         std::filesystem::path target;
         uint64_t fbytes = 0;
         bool using_base = false;
@@ -815,6 +951,37 @@ public:
                 if (!store_.file_exists(target, &fbytes)) target.clear();
             }
             if (target.empty() && !bk.empty()) {
+                if (bcache_on) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (!stop_.load(std::memory_order_acquire)) {
+                        if (const BaseCacheEntry* ce = find_base_cache_locked(bk)) {
+                            if (!validate_base_meta(ce->seq_len, ce->token_hash64, ce->prefix64_hash64, ce->token_sha256_hex,
+                                                    prompt_len, expect_seq, expect_prefix_hash64, expect_hash64, expect_sha)) {
+                                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                                return "MISS";
+                            }
+                            auto task = std::make_shared<HydrateTask>();
+                            task->req_id = req_id;
+                            task->session_key = k;
+                            task->parent_base_key = bk;
+                            task->file_bytes = 0;
+                            task->is_base_clone = true;
+                            task->expect_seq = expect_seq;
+                            task->prompt_len = prompt_len;
+                            task->expect_prefix_hash64 = expect_prefix_hash64;
+                            task->expect_hash64 = expect_hash64;
+                            task->expect_sha = expect_sha;
+                            task->limits = limits;
+                            task->cached_base = ce->image;
+                            tasks_[req_id] = task;
+                            hydrates_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+                            hydrates_total_.fetch_add(1, std::memory_order_relaxed);
+                            hydrate_queue_.push_front(task);
+                            cv_hydrate_.notify_one();
+                            return "QUEUED " + req_id;
+                        }
+                    }
+                }
                 target = store_.base_path(bk);
                 if (store_.file_exists(target, &fbytes)) using_base = true;
                 else target.clear();
@@ -822,17 +989,29 @@ public:
             if (target.empty()) return "MISS";
         }
 
+        const bool strict_base = is_base_clone || using_base;
+        SessionV2HeaderInfo hinfo{};
+        bool got_hinfo = false;
+
+        // Reuse cached in-flight header when another follower is already probing/reading the same base_key.
+        if (bcache_on && strict_base && !bk.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto bit = inflight_base_reads_.find(bk);
+            if (bit != inflight_base_reads_.end() && bit->second.has_header) {
+                hinfo = bit->second.hinfo;
+                got_hinfo = true;
+            }
+        }
+
         // Fast fail-closed 12 KiB header check before allocating SegmentPool slabs or queueing I/O.
         if (prompt_len >= 0 || expect_seq >= 0 || expect_prefix_hash64 != 0 || expect_hash64 != 0) {
-            SessionV2HeaderInfo hinfo;
-            std::string perr;
-            if (!session_file_probe_v2(target.string(), hinfo, perr)) {
-                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
-                return "MISS";
-            }
-            if (prompt_len >= 0 && static_cast<int64_t>(hinfo.seq_len) > prompt_len) {
-                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
-                return "MISS";
+            if (!got_hinfo) {
+                std::string perr;
+                if (!session_file_probe_v2(target.string(), hinfo, perr)) {
+                    hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                    return "MISS";
+                }
+                got_hinfo = true;
             }
             if (expect_seq >= 0 && static_cast<int64_t>(hinfo.seq_len) != expect_seq) {
                 hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
@@ -843,10 +1022,23 @@ public:
                 hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
                 return "MISS";
             }
-            if (expect_hash64 != 0 && hinfo.token_hash64 != 0 &&
-                hinfo.token_hash64 != expect_hash64) {
-                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
-                return "MISS";
+            if (strict_base) {
+                if (prompt_len >= 0 && static_cast<int64_t>(hinfo.seq_len) > prompt_len) {
+                    hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                    return "MISS";
+                }
+                if (expect_hash64 != 0 && hinfo.token_hash64 != 0 &&
+                    hinfo.token_hash64 != expect_hash64) {
+                    hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                    return "MISS";
+                }
+            } else {
+                // H2: non-base session hydrate gates on prefix64_hash64 + minimum prompt tokens,
+                // allowing <think>-stripped Turn-2 prompts (where seq_len > prompt_len) to rewind via checkpoints.
+                if (prompt_len >= 0 && prompt_len < 64) {
+                    hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                    return "MISS";
+                }
             }
         }
 
@@ -856,40 +1048,79 @@ public:
         task->parent_base_key = bk;
         task->path = target;
         task->file_bytes = fbytes;
-        task->is_base_clone = is_base_clone || using_base;
+        task->is_base_clone = strict_base;
         task->expect_seq = expect_seq;
         task->prompt_len = prompt_len;
         task->expect_prefix_hash64 = expect_prefix_hash64;
         task->expect_hash64 = expect_hash64;
         task->expect_sha = expect_sha;
         task->limits = limits;
+
+        bool wake_one = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (stop_.load(std::memory_order_acquire)) return "MISS";
             tasks_[req_id] = task;
             hydrates_in_flight_.fetch_add(1, std::memory_order_acq_rel);
             hydrates_total_.fetch_add(1, std::memory_order_relaxed);
-            hydrate_queue_.push_back(task);
-            std::stable_sort(hydrate_queue_.begin(), hydrate_queue_.end(),
-                             [](const std::shared_ptr<HydrateTask>& a, const std::shared_ptr<HydrateTask>& b) {
-                                 return a->file_bytes < b->file_bytes;
-                             });
+
+            if (bcache_on && strict_base && !bk.empty()) {
+                if (const BaseCacheEntry* ce = find_base_cache_locked(bk)) {
+                    task->cached_base = ce->image;
+                    task->file_bytes = 0;
+                    hydrate_queue_.push_front(task);
+                    wake_one = true;
+                } else if (auto it = inflight_base_reads_.find(bk); it != inflight_base_reads_.end()) {
+                    if (got_hinfo && !it->second.has_header) {
+                        it->second.hinfo = hinfo;
+                        it->second.has_header = true;
+                    }
+                    it->second.waiters.push_back(task);
+                } else {
+                    InflightBaseRead grp;
+                    grp.has_header = got_hinfo;
+                    grp.hinfo = hinfo;
+                    inflight_base_reads_.emplace(bk, std::move(grp));
+                    task->is_base_leader = true;
+                    hydrate_queue_.push_back(task);
+                    std::stable_sort(hydrate_queue_.begin(), hydrate_queue_.end(),
+                                     [](const std::shared_ptr<HydrateTask>& a, const std::shared_ptr<HydrateTask>& b) {
+                                         return a->file_bytes < b->file_bytes;
+                                     });
+                    wake_one = true;
+                }
+            } else {
+                hydrate_queue_.push_back(task);
+                std::stable_sort(hydrate_queue_.begin(), hydrate_queue_.end(),
+                                 [](const std::shared_ptr<HydrateTask>& a, const std::shared_ptr<HydrateTask>& b) {
+                                     return a->file_bytes < b->file_bytes;
+                                 });
+                wake_one = true;
+            }
         }
-        cv_hydrate_.notify_one();
+        if (wake_one) cv_hydrate_.notify_one();
         return "QUEUED " + req_id;
     }
 
     HydratePollState poll_hydrate(const std::string& req_id, std::shared_ptr<SavedConversation>& out_conv,
-                                  size_t& out_tokens, std::string& out_err) {
+                                  size_t& out_tokens, std::string& out_err, bool* already_installed = nullptr) {
+        if (already_installed) *already_installed = false;
         std::lock_guard<std::mutex> lk(mu_);
         auto it = tasks_.find(req_id);
         if (it == tasks_.end()) return HydratePollState::NotFound;
         auto task = it->second;
         if (task->state == HydratePollState::Pending) return HydratePollState::Pending;
         const HydratePollState st = task->state;
+        if (already_installed) *already_installed = task->installed_in_cache;
         out_conv = std::move(task->result);
-        out_tokens = out_conv ? out_conv->live.ids.size() : 0;
+        out_tokens = out_conv ? out_conv->live.ids.size() : task->out_tokens;
         out_err = task->error;
+        if (!pushed_ready_.empty()) {
+            pushed_ready_.erase(
+                std::remove_if(pushed_ready_.begin(), pushed_ready_.end(),
+                               [&](const PushedHydrate& p) { return p.req_id == req_id; }),
+                pushed_ready_.end());
+        }
         tasks_.erase(it);
         return st;
     }
@@ -927,12 +1158,20 @@ public:
             write_queue_.clear();
             in_flight_writes_.clear();
             hydrate_queue_.clear();
+            inflight_base_reads_.clear();
+            pushed_ready_.clear();
+            tasks_.clear();
+            base_cache_.clear();
+            base_cache_bytes_ = 0;
             queued_write_bytes_.store(0, std::memory_order_release);
         }
         cv_write_.notify_all();
         cv_hydrate_.notify_all();
         cv_pause_.notify_all();
-        if (hydrate_thread_.joinable()) hydrate_thread_.join();
+        for (auto& th : hydrate_threads_) {
+            if (th.joinable()) th.join();
+        }
+        hydrate_threads_.clear();
         if (write_thread_.joinable()) write_thread_.join();
         flush_dirty_dirs();
         store_.close();
@@ -940,6 +1179,9 @@ public:
     }
 
 private:
+    static constexpr size_t kMaxBaseCacheEntries = 2;
+    static constexpr uint64_t kMaxBaseCacheBytes = uint64_t(2048) << 20;
+
     struct WriteJob {
         std::shared_ptr<SavedConversation> image;
         std::string key;
@@ -955,16 +1197,187 @@ private:
         std::filesystem::path path;
         uint64_t file_bytes = 0;
         bool is_base_clone = false;
+        bool is_base_leader = false;
         int64_t expect_seq = -1;
         int64_t prompt_len = -1;
         uint64_t expect_prefix_hash64 = 0;
         uint64_t expect_hash64 = 0;
         std::string expect_sha;
         SessionReadLimits limits;
+        std::shared_ptr<const SavedConversation> cached_base;
         HydratePollState state = HydratePollState::Pending;
+        bool installed_in_cache = false;
+        size_t out_tokens = 0;
+        uint64_t completed_ms = 0;
         std::string error;
         std::shared_ptr<SavedConversation> result;
     };
+
+    struct BaseCacheEntry {
+        std::string base_key;
+        std::shared_ptr<const SavedConversation> image;
+        uint64_t bytes = 0;
+        uint64_t seq_len = 0;
+        uint64_t token_hash64 = 0;
+        uint64_t prefix64_hash64 = 0;
+        std::string token_sha256_hex;
+        uint64_t lru_tick = 0;
+    };
+
+    struct InflightBaseRead {
+        bool has_header = false;
+        SessionV2HeaderInfo hinfo{};
+        std::vector<std::shared_ptr<HydrateTask>> waiters;
+    };
+
+    static void clone_buffer_over_segpool(const ConversationBuffer& src, ConversationBuffer& dst) {
+        const size_t sz = src.size();
+        dst.resize_for_overwrite(sz);
+        if (sz == 0) return;
+        (void) src.visit(0, sz, [&](const uint8_t* sp, size_t n, size_t at) {
+            return dst.visit(at, n, [&](uint8_t* dp, size_t dn, size_t dat) {
+                std::memcpy(dp, sp + (dat - at), dn);
+                return true;
+            });
+        });
+        progress_beat();
+    }
+
+    static ConversationCheckpoint clone_checkpoint_deep(const ConversationCheckpoint& c) {
+        ConversationCheckpoint o;
+        o.ids = c.ids;
+        o.imgs = c.imgs;
+        o.gdn = c.gdn;
+        o.ple = c.ple;
+        o.tails = c.tails;
+        o.dead = c.dead;
+        o.block_pos = c.block_pos;
+        o.dead_fp16 = c.dead_fp16;
+        o.used = c.used;
+        o.dev_tag = 0;
+        o.pinned = false;
+        o.plan = c.plan;
+        o.stage_parts.reserve(c.stage_parts.size());
+        for (const auto& p : c.stage_parts) o.stage_parts.push_back(clone_checkpoint_deep(p));
+        return o;
+    }
+
+    static ConversationKv clone_kv_deep(const ConversationKv& src) {
+        ConversationKv dst;
+        dst.format = src.format;
+        dst.cells = src.cells;
+        dst.heads = src.heads;
+        dst.head_dim = src.head_dim;
+        dst.page_size = src.page_size;
+        dst.pooled_rows = src.pooled_rows;
+        dst.idx_dim = src.idx_dim;
+        dst.dev_tag = 0;
+        clone_buffer_over_segpool(src.k, dst.k);
+        clone_buffer_over_segpool(src.v, dst.v);
+        clone_buffer_over_segpool(src.k_scale, dst.k_scale);
+        clone_buffer_over_segpool(src.v_scale, dst.v_scale);
+        clone_buffer_over_segpool(src.pooled, dst.pooled);
+        return dst;
+    }
+
+    static bool validate_base_meta(uint64_t seq_len, uint64_t tok_h64, uint64_t p64_h64,
+                                   const std::string& tok_sha_hex,
+                                   int64_t prompt_len, int64_t expect_seq,
+                                   uint64_t expect_prefix_hash64, uint64_t expect_hash64,
+                                   const std::string& expect_sha) {
+        if (prompt_len >= 0 && static_cast<int64_t>(seq_len) > prompt_len) return false;
+        if (expect_seq >= 0 && static_cast<int64_t>(seq_len) != expect_seq) return false;
+        if (expect_prefix_hash64 != 0 && p64_h64 != 0 && p64_h64 != expect_prefix_hash64) return false;
+        if (expect_hash64 != 0 && tok_h64 != 0 && tok_h64 != expect_hash64) return false;
+        if (!expect_sha.empty() && !tok_sha_hex.empty() && expect_sha != tok_sha_hex) return false;
+        return true;
+    }
+
+    const BaseCacheEntry* find_base_cache_locked(const std::string& bk) {
+        for (auto& e : base_cache_) {
+            if (e.base_key == bk) {
+                e.lru_tick = ++base_lru_clock_;
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    void put_base_cache_locked(const std::string& bk, std::shared_ptr<const SavedConversation> img) {
+        if (bk.empty() || !img) return;
+        const uint64_t b = img->bytes();
+        if (b > kMaxBaseCacheBytes) return;
+        for (auto& e : base_cache_) {
+            if (e.base_key == bk) {
+                e.lru_tick = ++base_lru_clock_;
+                return;
+            }
+        }
+        while (!base_cache_.empty() &&
+               (base_cache_.size() >= kMaxBaseCacheEntries || base_cache_bytes_ + b > kMaxBaseCacheBytes)) {
+            auto victim = std::min_element(base_cache_.begin(), base_cache_.end(),
+                                           [](const BaseCacheEntry& a, const BaseCacheEntry& c) {
+                                               return a.lru_tick < c.lru_tick;
+                                           });
+            base_cache_bytes_ -= std::min(base_cache_bytes_, victim->bytes);
+            base_cache_.erase(victim);
+        }
+        BaseCacheEntry entry;
+        entry.base_key = bk;
+        entry.image = std::move(img);
+        entry.bytes = b;
+        entry.seq_len = entry.image->live.ids.size();
+        entry.token_hash64 = session_hash64(entry.image->live.ids.data(), entry.seq_len * sizeof(int32_t), 0);
+        entry.prefix64_hash64 = session_hash64(
+            entry.image->live.ids.data(), std::min<size_t>(64, entry.seq_len) * sizeof(int32_t), 0);
+        entry.token_sha256_hex = session_tokens_sha256_hex(entry.image->live.ids);
+        entry.lru_tick = ++base_lru_clock_;
+        base_cache_bytes_ += b;
+        base_cache_.push_back(std::move(entry));
+    }
+
+    void prune_stale_tasks_locked() {
+        if (tasks_.size() <= 32) return;
+        const uint64_t now = SavedConversation::steady_ms_now();
+        for (auto it = tasks_.begin(); it != tasks_.end();) {
+            const auto& t = it->second;
+            if (t && t->state != HydratePollState::Pending &&
+                t->completed_ms != 0 && now > t->completed_ms + 30000ULL) {
+                it = tasks_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void finish_hydrate_task(const std::shared_ptr<HydrateTask>& task, bool ok,
+                             std::shared_ptr<SavedConversation> conv, const std::string& err) {
+        const size_t toks = (ok && conv) ? conv->live.ids.size() : 0;
+        HydrateDoneCallback cb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task->completed_ms = SavedConversation::steady_ms_now();
+            task->out_tokens = toks;
+            if (ok && conv) {
+                task->result = conv;
+                if (hydrate_push_on_.load(std::memory_order_relaxed)) {
+                    pushed_ready_.push_back(PushedHydrate{task->req_id, conv});
+                }
+                task->state = HydratePollState::Ready;
+            } else {
+                task->error = err.empty() ? "hydrate failed" : err;
+                task->state = HydratePollState::Failed;
+            }
+            prune_stale_tasks_locked();
+            if (hydrate_push_on_.load(std::memory_order_relaxed) && on_hydrate_done_) {
+                cb = on_hydrate_done_;
+            }
+        }
+        hydrates_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+        if (cb) {
+            cb(task->req_id, ok && toks > 0, toks);
+        }
+    }
 
     void write_loop() {
         for (;;) {
@@ -1069,10 +1482,36 @@ private:
                 id = id_;
             }
 
+            // Case 1: Deep-copy from immutable base_cache_ in DDR4 over SegmentPool (0 NVMe reads).
+            if (task->cached_base) {
+                std::string cerr;
+                std::shared_ptr<SavedConversation> conv;
+                bool ok = true;
+                if (task->limits.admit) {
+                    const uint64_t need = session_read_peak_bytes(task->cached_base->bytes());
+                    if (!task->limits.admit(need, cerr)) ok = false;
+                }
+                if (ok) {
+                    try {
+                        conv = clone_saved_conversation_deep(*task->cached_base);
+                        if (!task->session_key.empty()) conv->nvme_key = task->session_key;
+                        conv->is_immutable_base = false;
+                        conv->parent_base_key = task->parent_base_key;
+                        conv->from_nvme = true;
+                    } catch (const std::bad_alloc&) {
+                        ok = false;
+                        cerr = "base clone host allocation failed";
+                    }
+                }
+                task->cached_base.reset();
+                finish_hydrate_task(task, ok, std::move(conv), cerr);
+                continue;
+            }
+
             active_readers_.fetch_add(1, std::memory_order_acq_rel);
             refresh_foreground_busy();
 
-            auto conv = std::make_shared<SavedConversation>();
+            auto loaded = std::make_shared<SavedConversation>();
             size_t read_bytes = 0;
             std::string err;
             SessionV2ReadOptions ro;
@@ -1081,29 +1520,12 @@ private:
             ro.expect_prefix_hash64 = task->expect_prefix_hash64;
             ro.expect_hash64 = task->expect_hash64;
             ro.expect_token_sha256_hex = task->expect_sha;
+            ro.is_base_clone = task->is_base_clone;
             ro.touch_mtime = false; // deferred after Ready so utimensat stays off TTFT critical path
             ro.cancel = &stop_;
             ro.active_readers = nullptr; // already counted above
 
-            const bool ok = session_file_read_v2(task->path.string(), id, *conv, read_bytes, err, task->limits, ro);
-            if (ok) {
-                if (!task->session_key.empty()) conv->nvme_key = task->session_key;
-                if (task->is_base_clone) {
-                    conv->is_immutable_base = false;
-                    conv->parent_base_key = task->parent_base_key;
-                }
-                conv->from_nvme = true;
-            }
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (ok) {
-                    task->result = std::move(conv);
-                    task->state = HydratePollState::Ready;
-                } else {
-                    task->error = err.empty() ? "hydrate failed" : err;
-                    task->state = HydratePollState::Failed;
-                }
-            }
+            bool ok = session_file_read_v2(task->path.string(), id, *loaded, read_bytes, err, task->limits, ro);
 
             if (ok) {
 #ifndef _WIN32
@@ -1112,8 +1534,78 @@ private:
             }
 
             active_readers_.fetch_sub(1, std::memory_order_acq_rel);
-            hydrates_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
             refresh_foreground_busy();
+
+            // Case 2: Single-flight BaseClone leader — populate immutable base_cache_, release waiters for
+            // parallel DDR4 deep-copy, and deep-copy leader's own independent SavedConversation.
+            if (task->is_base_leader) {
+                std::vector<std::shared_ptr<HydrateTask>> waiters;
+                std::shared_ptr<const SavedConversation> const_base;
+                if (ok) {
+                    loaded->is_immutable_base = true;
+                    loaded->nvme_key = task->parent_base_key;
+                    loaded->from_nvme = true;
+                    const_base = loaded;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (ok && const_base && base_clone_cache_on_.load(std::memory_order_relaxed)) {
+                        put_base_cache_locked(task->parent_base_key, const_base);
+                    }
+                    auto bit = inflight_base_reads_.find(task->parent_base_key);
+                    if (bit != inflight_base_reads_.end()) {
+                        waiters = std::move(bit->second.waiters);
+                        inflight_base_reads_.erase(bit);
+                    }
+                    if (ok && const_base && !waiters.empty()) {
+                        for (auto it = waiters.rbegin(); it != waiters.rend(); ++it) {
+                            (*it)->cached_base = const_base;
+                            (*it)->file_bytes = 0;
+                            hydrate_queue_.push_front(*it);
+                        }
+                    }
+                }
+                if (ok && const_base) {
+                    if (!waiters.empty()) cv_hydrate_.notify_all();
+                    std::shared_ptr<SavedConversation> conv;
+                    std::string cerr;
+                    bool clone_ok = true;
+                    if (task->limits.admit) {
+                        const uint64_t need = session_read_peak_bytes(const_base->bytes());
+                        if (!task->limits.admit(need, cerr)) clone_ok = false;
+                    }
+                    if (clone_ok) {
+                        try {
+                            conv = clone_saved_conversation_deep(*const_base);
+                            if (!task->session_key.empty()) conv->nvme_key = task->session_key;
+                            conv->is_immutable_base = false;
+                            conv->parent_base_key = task->parent_base_key;
+                            conv->from_nvme = true;
+                        } catch (const std::bad_alloc&) {
+                            clone_ok = false;
+                            cerr = "base clone host allocation failed";
+                        }
+                    }
+                    finish_hydrate_task(task, clone_ok, std::move(conv), cerr);
+                } else {
+                    finish_hydrate_task(task, false, nullptr, err);
+                    for (const auto& w : waiters) {
+                        finish_hydrate_task(w, false, nullptr, err);
+                    }
+                }
+                continue;
+            }
+
+            // Case 3: Normal session hydrate (or BaseClone when STRATA_BASE_CLONE_CACHE=0).
+            if (ok) {
+                if (!task->session_key.empty()) loaded->nvme_key = task->session_key;
+                if (task->is_base_clone) {
+                    loaded->is_immutable_base = false;
+                    loaded->parent_base_key = task->parent_base_key;
+                }
+                loaded->from_nvme = true;
+            }
+            finish_hydrate_task(task, ok, ok ? std::move(loaded) : nullptr, err);
         }
     }
 
@@ -1131,6 +1623,12 @@ private:
     std::unordered_map<std::string, std::shared_ptr<HydrateTask>> tasks_;
     std::unordered_map<std::string, uint64_t> committed_seq_;
     std::unordered_map<std::string, std::shared_ptr<SavedConversation>> in_flight_writes_;
+    std::unordered_map<std::string, InflightBaseRead> inflight_base_reads_;
+    std::vector<BaseCacheEntry> base_cache_;
+    uint64_t base_cache_bytes_ = 0;
+    uint64_t base_lru_clock_ = 0;
+    std::vector<PushedHydrate> pushed_ready_;
+    HydrateDoneCallback on_hydrate_done_;
     std::unordered_set<std::string> dirty_dirs_;
     std::atomic<int> active_readers_{0};
     std::atomic<int> hydrates_in_flight_{0};
@@ -1140,6 +1638,8 @@ private:
     std::atomic<bool> gpu_busy_{false};
     std::atomic<bool> shutdown_bypass_{false};
     std::atomic<bool> bypass_preempt_{false};
+    std::atomic<bool> hydrate_push_on_{false};
+    std::atomic<bool> base_clone_cache_on_{false};
     std::atomic<uint64_t> queued_write_bytes_{0};
     std::atomic<uint64_t> evict_spills_{0};
     std::atomic<uint64_t> idle_flushes_{0};
@@ -1147,10 +1647,11 @@ private:
     std::atomic<uint64_t> hydrates_total_{0};
     std::atomic<uint64_t> hydrate_skips_{0};
     uint64_t write_queue_max_bytes_ = uint64_t(4096) << 20;
+    int hydrate_thread_count_ = 1;
     bool write_busy_ = false;
     bool started_ = false;
     std::thread write_thread_;
-    std::thread hydrate_thread_;
+    std::vector<std::thread> hydrate_threads_;
 };
 
 }  // namespace strata::core

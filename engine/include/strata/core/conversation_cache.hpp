@@ -321,9 +321,11 @@ struct SavedConversation {
     }
     /// Join all async GPU->host DMA copies on this image and every stage_image before any CPU/NVMe read.
     void wait_all_pending() const {
-        live_pending.reset();
-        pending.reset();
-        for (const auto& k : kv) k.pending.reset();
+        if (live_pending.use_count() != 0) live_pending.reset();
+        if (pending.use_count() != 0) pending.reset();
+        for (const auto& k : kv) {
+            if (k.pending.use_count() != 0) k.pending.reset();
+        }
         for (const auto& s : stage_images) s.wait_all_pending();
     }
     static uint64_t steady_ms_now() {

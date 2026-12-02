@@ -3,12 +3,13 @@
 Unified Session Lease Router, Content-Addressed Hash v2 & Zero-Radix Base-Prefix Extraction (Levers 3 & 4).
 
 Strictly opt-in via environment flags (all default 0):
-- STRATA_UNIFIED_SESSION_LEASE=1 : unified session routing across /v1/chat/completions,
+- STRATA_UNIFIED_SESSION_LEASE=1     : unified session routing across /v1/chat/completions,
   /v1/responses (with persistent response_lineage.sqlite), and /v1/messages.
-- STRATA_SESSION_HASH_V2=1       : collision-free Turn-1 UUIDv4 + post-turn token-prefix alias.
-- STRATA_BASE_PREFIX_CLONE=1     : zero-radix immutable base_<key> extraction & singleflight.
-- STRATA_BASE_MIN_TOKENS=2048    : minimum static root token count for base prefix capture/clone.
-- STRATA_CANONICAL_TOOLS=0       : deterministic alphabetical tool schema sorting pre-render.
+- STRATA_SESSION_HASH_V2=1           : collision-free Turn-1 UUIDv4 + post-turn token-prefix alias.
+- STRATA_BASE_PREFIX_CLONE=1         : zero-radix immutable base_<key> extraction & singleflight.
+- STRATA_BASE_MIN_TOKENS=2048        : minimum static root token count for base prefix capture/clone.
+- STRATA_CANONICAL_TOOLS=0           : deterministic alphabetical tool schema sorting pre-render.
+- STRATA_NVME_PREHYDRATE_OVERLAP=0   : speculative NVME_HYDRATE_START overlap before svc.prepare().
 """
 
 from __future__ import annotations
@@ -23,16 +24,24 @@ try:
 except ImportError:  # pragma: no cover
     _orjson = None
 import os
+import queue
 import re
 import sqlite3
 import sys
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from serve.nvme_reaper import env_flag, env_int, normalize_nvme_key, resolve_nvme_v2_dir
+from serve.nvme_reaper import (
+    env_flag,
+    env_int,
+    normalize_nvme_key,
+    resolve_nvme_v2_dir,
+    tokens_hash64,
+)
 
 logger = logging.getLogger("strata.session_router")
 
@@ -44,7 +53,11 @@ _PREFIX_TOKEN_CACHE: collections.OrderedDict[tuple[str, str, str], tuple[int, ..
 
 _BASE_PREFIX_CACHE_MAX = 256
 _BASE_PREFIX_CACHE_LOCK = threading.Lock()
-_BASE_PREFIX_CACHE: collections.OrderedDict[tuple[str, str, str], tuple[str, int, tuple[int, ...]]] = collections.OrderedDict()
+_BASE_PREFIX_CACHE: collections.OrderedDict[tuple[str, str, str], tuple[str, int, tuple[int, ...], int, int]] = collections.OrderedDict()
+
+_GEN_SUFFIX_CACHE_MAX = 128
+_GEN_SUFFIX_CACHE_LOCK = threading.Lock()
+_GEN_SUFFIX_CACHE: collections.OrderedDict[tuple[int, int, str], tuple[str, list[int], list[int]]] = collections.OrderedDict()
 
 
 def _fast_json_bytes(obj: Any) -> bytes:
@@ -59,6 +72,8 @@ def clear_router_caches() -> None:
         _PREFIX_TOKEN_CACHE.clear()
     with _BASE_PREFIX_CACHE_LOCK:
         _BASE_PREFIX_CACHE.clear()
+    with _GEN_SUFFIX_CACHE_LOCK:
+        _GEN_SUFFIX_CACHE.clear()
 
 _EXPLICIT_HEADERS = (
     "X-Strata-Session-Id",
@@ -79,7 +94,15 @@ _EXPLICIT_HEADERS = (
 
 def tokens_to_le_bytes(tokens: Sequence[int]) -> bytes:
     """Serialize token IDs as little-endian int32 bytes matching C++."""
-    arr = array.array("i", (int(t) for t in tokens))
+    if not tokens:
+        return b""
+    if isinstance(tokens, array.array) and tokens.typecode in ("i", "I"):
+        if sys.byteorder != "little":
+            cp = array.array(tokens.typecode, tokens)
+            cp.byteswap()
+            return cp.tobytes()
+        return tokens.tobytes()
+    arr = array.array("i", tokens)
     if sys.byteorder != "little":
         arr.byteswap()
     return arr.tobytes()
@@ -89,7 +112,7 @@ def crc32_prefix(tokens: Sequence[int]) -> int:
     """Compute unsigned 32-bit CRC32 matching C++ batch_crc32_prefix."""
     if not tokens:
         return 0
-    return int(__import__("zlib").crc32(tokens_to_le_bytes(tokens)) & 0xFFFFFFFF)
+    return int(zlib.crc32(tokens_to_le_bytes(tokens)) & 0xFFFFFFFF)
 
 
 def header_get(headers: Any, *names: str) -> str:
@@ -152,24 +175,34 @@ def canonicalize_tools(tools: list[dict] | None) -> list[dict] | None:
     if not tools or not env_flag("STRATA_CANONICAL_TOOLS", "0"):
         return tools
 
-    def _tool_sort_key(tool: dict) -> tuple[str, str]:
+    def _tool_sort_key(tool: dict) -> tuple[str, bytes]:
         if not isinstance(tool, dict):
-            return ("", str(tool))
+            return ("", str(tool).encode("utf-8", errors="ignore"))
         fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
         name = str(fn.get("name") or tool.get("name") or "")
-        return (name, json.dumps(tool, sort_keys=True, ensure_ascii=False, default=str))
+        return (name, _fast_json_bytes(tool))
 
     return sorted(list(tools), key=_tool_sort_key)
 
 
 class ResponseLineageStore:
-    """Persistent SQLite WAL store for /v1/responses lineage and hash_v2 token-prefix aliases."""
+    """Persistent SQLite WAL store with write-through RAM overlay and bounded async SQLite commit worker."""
+
+    _MEM_MAX = 1024
+    _QUEUE_MAX = 2048
 
     def __init__(self, root_dir: str | None = None, db_path: str | None = None) -> None:
         self.root_dir = root_dir or resolve_nvme_v2_dir()
         self.db_path = db_path or os.path.join(self.root_dir, "response_lineage.sqlite")
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
+        self._mem_lock = threading.Lock()
+        self._mem_responses: collections.OrderedDict[str, dict] = collections.OrderedDict()
+        self._mem_conversations: collections.OrderedDict[str, dict] = collections.OrderedDict()
+        self._mem_aliases: collections.OrderedDict[str, dict] = collections.OrderedDict()
+        self._write_q: queue.Queue = queue.Queue(maxsize=self._QUEUE_MAX)
+        self._worker: threading.Thread | None = None
+        self._closed = False
 
     def _ensure_conn(self) -> sqlite3.Connection:
         if self._conn is not None:
@@ -219,6 +252,159 @@ class ResponseLineageStore:
         self._conn = conn
         return conn
 
+    def _mem_put(self, table: collections.OrderedDict[str, dict], key: str, value: dict) -> None:
+        with self._mem_lock:
+            table[key] = value
+            table.move_to_end(key)
+            while len(table) > self._MEM_MAX:
+                table.popitem(last=False)
+
+    def _mem_get(self, table: collections.OrderedDict[str, dict], key: str) -> dict | None:
+        with self._mem_lock:
+            hit = table.get(key)
+            if hit is not None:
+                table.move_to_end(key)
+                return dict(hit)
+            return None
+
+    def _apply_sql_batch(self, batch: list[tuple]) -> None:
+        if not batch:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            conn = self._ensure_conn()
+            for item in batch:
+                op = item[0]
+                if op == "response":
+                    _, response_id, session_key, session_id, seq_len, prompt_crc32, messages, now = item
+                    msg_json = _fast_json_bytes(messages).decode("utf-8") if messages is not None else None
+                    conn.execute(
+                        """
+                        INSERT INTO response_lineage(response_id, session_key, session_id, seq_len, prompt_crc32, messages_json, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(response_id) DO UPDATE SET
+                            session_key=excluded.session_key,
+                            session_id=excluded.session_id,
+                            seq_len=excluded.seq_len,
+                            prompt_crc32=excluded.prompt_crc32,
+                            messages_json=excluded.messages_json,
+                            updated_at=excluded.updated_at
+                        """,
+                        (response_id, session_key, session_id, int(seq_len), int(prompt_crc32), msg_json, now),
+                    )
+                elif op == "conversation":
+                    _, conversation_id, session_key, session_id, last_response_id, seq_len, now = item
+                    conn.execute(
+                        """
+                        INSERT INTO conversation_lineage(conversation_id, session_key, session_id, last_response_id, seq_len, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(conversation_id) DO UPDATE SET
+                            session_key=excluded.session_key,
+                            session_id=excluded.session_id,
+                            last_response_id=excluded.last_response_id,
+                            seq_len=excluded.seq_len,
+                            updated_at=excluded.updated_at
+                        """,
+                        (conversation_id, session_key, session_id, last_response_id, int(seq_len), now),
+                    )
+                elif op == "alias":
+                    _, alias_hash, session_key, session_id, seq_len, prefix_crc32, now = item
+                    conn.execute(
+                        """
+                        INSERT INTO alias_lineage(alias_hash, session_key, session_id, seq_len, prefix_crc32, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(alias_hash) DO UPDATE SET
+                            session_key=excluded.session_key,
+                            session_id=excluded.session_id,
+                            seq_len=excluded.seq_len,
+                            prefix_crc32=excluded.prefix_crc32,
+                            updated_at=excluded.updated_at
+                        """,
+                        (alias_hash, session_key, session_id, int(seq_len), int(prefix_crc32), now),
+                    )
+            conn.commit()
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._write_q.get()
+            batch: list[tuple] = []
+            waiters: list[threading.Event] = []
+            stop = False
+            while True:
+                kind = item[0]
+                if kind == "flush":
+                    waiters.append(item[1])
+                elif kind == "stop":
+                    waiters.append(item[1])
+                    stop = True
+                elif kind == "call":
+                    try:
+                        item[1]()
+                    except Exception:
+                        logger.debug("ResponseLineageStore background call failed", exc_info=True)
+                else:
+                    batch.append(item)
+                if stop or len(batch) >= 128:
+                    break
+                try:
+                    item = self._write_q.get_nowait()
+                except queue.Empty:
+                    break
+            if batch:
+                try:
+                    self._apply_sql_batch(batch)
+                except Exception:
+                    logger.warning("ResponseLineageStore async SQLite commit failed", exc_info=True)
+            for ev in waiters:
+                ev.set()
+            if stop:
+                return
+
+    def _ensure_worker(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+        with self._mem_lock:
+            if self._closed:
+                return
+            if self._worker is None or not self._worker.is_alive():
+                t = threading.Thread(target=self._worker_loop, daemon=True, name="strata-lineage-writer")
+                t.start()
+                self._worker = t
+
+    def _enqueue(self, item: tuple) -> None:
+        if self._closed:
+            return
+        self._ensure_worker()
+        try:
+            self._write_q.put_nowait(item)
+        except queue.Full:
+            if item[0] not in ("flush", "stop", "call"):
+                try:
+                    self._apply_sql_batch([item])
+                except Exception:
+                    logger.warning("ResponseLineageStore sync fallback commit failed", exc_info=True)
+
+    def submit_background(self, fn: Any) -> None:
+        """Run a lightweight non-blocking post-turn hook (e.g. reaper mtime touch) on the lineage worker."""
+        if self._closed:
+            return
+        self._enqueue(("call", fn))
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        t = self._worker
+        if t is None or not t.is_alive():
+            return True
+        ev = threading.Event()
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        put_to = max(0.05, deadline - time.monotonic())
+        try:
+            self._write_q.put(("flush", ev), timeout=put_to)
+        except queue.Full:
+            return False
+        rem = max(0.0, deadline - time.monotonic())
+        return ev.wait(timeout=rem)
+
     def put_response(
         self,
         response_id: str,
@@ -230,30 +416,34 @@ class ResponseLineageStore:
     ) -> None:
         if not response_id or not session_key:
             return
-        msg_json = json.dumps(messages, ensure_ascii=False) if messages is not None else None
         now = time.time()
-        with self._lock:
-            conn = self._ensure_conn()
-            conn.execute(
-                """
-                INSERT INTO response_lineage(response_id, session_key, session_id, seq_len, prompt_crc32, messages_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(response_id) DO UPDATE SET
-                    session_key=excluded.session_key,
-                    session_id=excluded.session_id,
-                    seq_len=excluded.seq_len,
-                    prompt_crc32=excluded.prompt_crc32,
-                    messages_json=excluded.messages_json,
-                    updated_at=excluded.updated_at
-                """,
-                (response_id, session_key, session_id, int(seq_len), int(prompt_crc32), msg_json, now),
-            )
-            conn.commit()
+        msgs_copy = list(messages) if messages is not None else None
+        self._mem_put(
+            self._mem_responses,
+            response_id,
+            {
+                "response_id": response_id,
+                "session_key": session_key,
+                "session_id": session_id,
+                "seq_len": int(seq_len),
+                "prompt_crc32": int(prompt_crc32),
+                "messages": msgs_copy,
+                "updated_at": now,
+            },
+        )
+        self._enqueue(("response", response_id, session_key, session_id, int(seq_len), int(prompt_crc32), msgs_copy, now))
 
     def get_response(self, response_id: str) -> dict | None:
         if not response_id:
             return None
+        hit = self._mem_get(self._mem_responses, response_id)
+        if hit is not None:
+            if hit.get("messages") is not None:
+                hit["messages"] = list(hit["messages"])
+            return hit
         with self._lock:
+            if self._closed:
+                return None
             conn = self._ensure_conn()
             row = conn.execute(
                 "SELECT session_key, session_id, seq_len, prompt_crc32, messages_json, updated_at FROM response_lineage WHERE response_id=?",
@@ -267,7 +457,7 @@ class ResponseLineageStore:
                 msgs = json.loads(row[4])
             except Exception:
                 msgs = None
-        return {
+        res = {
             "response_id": response_id,
             "session_key": row[0],
             "session_id": row[1],
@@ -276,6 +466,8 @@ class ResponseLineageStore:
             "messages": msgs,
             "updated_at": float(row[5]),
         }
+        self._mem_put(self._mem_responses, response_id, res)
+        return dict(res)
 
     def put_conversation(
         self,
@@ -288,27 +480,29 @@ class ResponseLineageStore:
         if not conversation_id or not session_key:
             return
         now = time.time()
-        with self._lock:
-            conn = self._ensure_conn()
-            conn.execute(
-                """
-                INSERT INTO conversation_lineage(conversation_id, session_key, session_id, last_response_id, seq_len, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(conversation_id) DO UPDATE SET
-                    session_key=excluded.session_key,
-                    session_id=excluded.session_id,
-                    last_response_id=excluded.last_response_id,
-                    seq_len=excluded.seq_len,
-                    updated_at=excluded.updated_at
-                """,
-                (conversation_id, session_key, session_id, last_response_id, int(seq_len), now),
-            )
-            conn.commit()
+        self._mem_put(
+            self._mem_conversations,
+            conversation_id,
+            {
+                "conversation_id": conversation_id,
+                "session_key": session_key,
+                "session_id": session_id,
+                "last_response_id": last_response_id,
+                "seq_len": int(seq_len),
+                "updated_at": now,
+            },
+        )
+        self._enqueue(("conversation", conversation_id, session_key, session_id, last_response_id, int(seq_len), now))
 
     def get_conversation(self, conversation_id: str) -> dict | None:
         if not conversation_id:
             return None
+        hit = self._mem_get(self._mem_conversations, conversation_id)
+        if hit is not None:
+            return hit
         with self._lock:
+            if self._closed:
+                return None
             conn = self._ensure_conn()
             row = conn.execute(
                 "SELECT session_key, session_id, last_response_id, seq_len, updated_at FROM conversation_lineage WHERE conversation_id=?",
@@ -316,7 +510,7 @@ class ResponseLineageStore:
             ).fetchone()
         if not row:
             return None
-        return {
+        res = {
             "conversation_id": conversation_id,
             "session_key": row[0],
             "session_id": row[1],
@@ -324,6 +518,8 @@ class ResponseLineageStore:
             "seq_len": int(row[3]),
             "updated_at": float(row[4]),
         }
+        self._mem_put(self._mem_conversations, conversation_id, res)
+        return dict(res)
 
     def put_alias(
         self,
@@ -336,27 +532,29 @@ class ResponseLineageStore:
         if not alias_hash or not session_key:
             return
         now = time.time()
-        with self._lock:
-            conn = self._ensure_conn()
-            conn.execute(
-                """
-                INSERT INTO alias_lineage(alias_hash, session_key, session_id, seq_len, prefix_crc32, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(alias_hash) DO UPDATE SET
-                    session_key=excluded.session_key,
-                    session_id=excluded.session_id,
-                    seq_len=excluded.seq_len,
-                    prefix_crc32=excluded.prefix_crc32,
-                    updated_at=excluded.updated_at
-                """,
-                (alias_hash, session_key, session_id, int(seq_len), int(prefix_crc32), now),
-            )
-            conn.commit()
+        self._mem_put(
+            self._mem_aliases,
+            alias_hash,
+            {
+                "alias_hash": alias_hash,
+                "session_key": session_key,
+                "session_id": session_id,
+                "seq_len": int(seq_len),
+                "prefix_crc32": int(prefix_crc32),
+                "updated_at": now,
+            },
+        )
+        self._enqueue(("alias", alias_hash, session_key, session_id, int(seq_len), int(prefix_crc32), now))
 
     def get_alias(self, alias_hash: str) -> dict | None:
         if not alias_hash:
             return None
+        hit = self._mem_get(self._mem_aliases, alias_hash)
+        if hit is not None:
+            return hit
         with self._lock:
+            if self._closed:
+                return None
             conn = self._ensure_conn()
             row = conn.execute(
                 "SELECT session_key, session_id, seq_len, prefix_crc32, updated_at FROM alias_lineage WHERE alias_hash=?",
@@ -364,7 +562,7 @@ class ResponseLineageStore:
             ).fetchone()
         if not row:
             return None
-        return {
+        res = {
             "alias_hash": alias_hash,
             "session_key": row[0],
             "session_id": row[1],
@@ -372,8 +570,39 @@ class ResponseLineageStore:
             "prefix_crc32": int(row[3]),
             "updated_at": float(row[4]),
         }
+        self._mem_put(self._mem_aliases, alias_hash, res)
+        return dict(res)
 
-    def close(self) -> None:
+    def close(self, timeout: float = 5.0) -> None:
+        t = self._worker
+        drained = True
+        if t is not None and t.is_alive():
+            ev = threading.Event()
+            deadline = time.monotonic() + max(0.1, float(timeout))
+            try:
+                self._write_q.put(("stop", ev), timeout=max(0.05, deadline - time.monotonic()))
+                drained = ev.wait(timeout=max(0.05, deadline - time.monotonic()))
+            except queue.Full:
+                drained = False
+            t.join(timeout=max(0.05, min(1.0, deadline - time.monotonic())))
+        if not drained:
+            # Bounded fallback: commit any remaining queued SQLite items before marking closed.
+            rem_batch: list[tuple] = []
+            while True:
+                try:
+                    item = self._write_q.get_nowait()
+                except queue.Empty:
+                    break
+                if item[0] in ("response", "conversation", "alias"):
+                    rem_batch.append(item)
+                elif item[0] in ("flush", "stop"):
+                    item[1].set()
+            if rem_batch:
+                try:
+                    self._apply_sql_batch(rem_batch)
+                except Exception:
+                    logger.warning("ResponseLineageStore close fallback commit failed", exc_info=True)
+        self._closed = True
         with self._lock:
             if self._conn is not None:
                 try:
@@ -426,6 +655,160 @@ class BasePrefixInfo:
     base_key: str
     root_len: int
     root_ids: list[int]
+    root_hash64: int = 0
+    root_crc32: int = 0
+
+
+def _msg_has_media(msg: Any) -> bool:
+    if not isinstance(msg, dict):
+        return False
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return False
+    for item in content:
+        if isinstance(item, dict) and (
+            "image" in item or "image_url" in item or "video" in item or item.get("type") in ("image", "video")
+        ):
+            return True
+    return False
+
+
+def _encode_short_piece(svc: Any, text: str, plain: tuple = ()) -> list[int]:
+    """Encode a short O(completion_tokens) string directly via svc.tok without 400K PromptEncoder scans."""
+    tok = getattr(svc, "tok", None)
+    if tok is None:
+        return []
+    if plain:
+        return list(tok.encode(text, parse_special=True, plain=plain))
+    return list(tok.encode(text, parse_special=True))
+
+
+def _strip_gen_prompt_tokens(
+    svc: Any,
+    messages: list[dict],
+    kwargs: dict | None,
+    prompt_tokens: Sequence[int],
+) -> tuple[str, list[int], Sequence[int]] | None:
+    """
+    Strip the rendered generation-prompt suffix from `prompt_tokens` in O(1) so post-turn HashV2
+    lineage never re-renders or re-tokenizes the 400K conversation prefix.
+    Returns (dummy_hist_str, dummy_hist_ids, hist_tokens_slice) or None when fallback is required.
+    """
+    tpl = getattr(svc, "template", None)
+    tok = getattr(svc, "tok", None)
+    if tpl is None or tok is None or not messages or not prompt_tokens:
+        return None
+    last_msg = messages[-1]
+    if not isinstance(last_msg, dict) or last_msg.get("role") not in ("user", "tool"):
+        return None
+    kw = dict(kwargs or {})
+    if getattr(svc, "effort_end", False):
+        effort = kw.get("reasoning_effort")
+        off = kw.get("enable_thinking") is False
+        if off or effort not in (None, "", "xhigh", "high"):
+            return None
+    if kw.get("preserve_thinking") is False:
+        has_query = False
+        for m in messages:
+            if isinstance(m, dict) and m.get("role") == "user":
+                c = m.get("content")
+                if isinstance(c, str) and not (c.strip().startswith("<tool_response>") and c.strip().endswith("</tool_response>")):
+                    has_query = True
+                    break
+        if not has_query:
+            return None
+    if any(_msg_has_media(m) for m in messages):
+        return None
+
+    tfp = template_fingerprint(svc, kw)
+    gkey = (id(tpl), id(tok), tfp)
+    with _GEN_SUFFIX_CACHE_LOCK:
+        cached = _GEN_SUFFIX_CACHE.get(gkey)
+        if cached is not None:
+            _GEN_SUFFIX_CACHE.move_to_end(gkey)
+    if cached is None:
+        dummy = [{"role": "user", "content": "x"}]
+        kw_no_gen = dict(kw)
+        kw_no_gen["add_generation_prompt"] = False
+        kw_gen = dict(kw)
+        kw_gen["add_generation_prompt"] = True
+        try:
+            d_hist = tpl.render(dummy, tools=None, **kw_no_gen)
+            d_full = tpl.render(dummy, tools=None, **kw_gen)
+        except Exception:
+            return None
+        if not d_full.startswith(d_hist):
+            return None
+        gen_str = d_full[len(d_hist):]
+        d_hist_ids = _encode_short_piece(svc, d_hist)
+        d_full_ids = _encode_short_piece(svc, d_full)
+        gen_ids = _encode_short_piece(svc, gen_str) if gen_str else []
+        if d_hist_ids + gen_ids != d_full_ids:
+            return None
+        cached = (d_hist, d_hist_ids, gen_ids)
+        with _GEN_SUFFIX_CACHE_LOCK:
+            _GEN_SUFFIX_CACHE[gkey] = cached
+            _GEN_SUFFIX_CACHE.move_to_end(gkey)
+            while len(_GEN_SUFFIX_CACHE) > _GEN_SUFFIX_CACHE_MAX:
+                _GEN_SUFFIX_CACHE.popitem(last=False)
+
+    d_hist, d_hist_ids, gen_ids = cached
+    glen = len(gen_ids)
+    if glen == 0:
+        return d_hist, d_hist_ids, prompt_tokens
+    if len(prompt_tokens) <= glen:
+        return None
+    if list(prompt_tokens[-glen:]) != gen_ids:
+        return None
+    return d_hist, d_hist_ids, prompt_tokens[:-glen]
+
+
+def _encode_assistant_variant_tail(
+    svc: Any,
+    d_hist: str,
+    d_hist_ids: list[int],
+    kwargs: dict | None,
+    variant: dict,
+) -> list[int] | None:
+    """Encode a single assistant message variant in O(completion_tokens) with boundary merge verification."""
+    if _msg_has_media(variant):
+        return None
+    tpl = getattr(svc, "template", None)
+    if tpl is None:
+        return None
+    kw_no_gen = dict(kwargs or {})
+    kw_no_gen["add_generation_prompt"] = False
+    dummy_msg = {"role": "user", "content": "x"}
+    literals = getattr(svc, "literals", None) or ()
+    try:
+        if literals:
+            from serve.frontend import mark_think_literals, unmark_think_literals
+            marked_var, _, changed = mark_think_literals([variant], None, literals)
+            d_both = tpl.render([dummy_msg] + marked_var, tools=None, **kw_no_gen)
+            if not d_both.startswith(d_hist):
+                return None
+            var_str = d_both[len(d_hist):]
+            plain = ()
+            if changed:
+                var_str, plain_list = unmark_think_literals(var_str, literals)
+                plain = tuple(plain_list)
+            var_ids = _encode_short_piece(svc, var_str, plain=plain)
+        else:
+            d_both = tpl.render([dummy_msg, variant], tools=None, **kw_no_gen)
+            if not d_both.startswith(d_hist):
+                return None
+            var_str = d_both[len(d_hist):]
+            var_ids = _encode_short_piece(svc, var_str)
+    except Exception:
+        return None
+
+    if not var_ids:
+        return None
+    # Verify zero BPE merge across the message boundary on a tiny prefix (< 16 chars).
+    probe_head = var_str[:32]
+    if _encode_short_piece(svc, d_hist + probe_head) != d_hist_ids + _encode_short_piece(svc, probe_head):
+        return None
+    return var_ids
 
 
 def _encode_with_svc_cache(svc: Any, rendered: str, plain: tuple = ()) -> list[int]:
@@ -460,17 +843,21 @@ def _encode_messages_no_gen_prompt(svc: Any, messages: list[dict], tools: list[d
             return list(cached)
 
     literals = getattr(svc, "literals", None) or ()
-    if literals:
-        from serve.frontend import mark_think_literals, unmark_think_literals
-        marked, marked_tools, changed = mark_think_literals(messages, tools, literals)
-        rendered = tpl.render(marked, tools=marked_tools, **kw)
-        plain = ()
-        if changed:
-            rendered, plain = unmark_think_literals(rendered, literals)
-        ids = _encode_with_svc_cache(svc, rendered, plain=plain)
-    else:
-        rendered = tpl.render(messages, tools=tools, **kw)
-        ids = _encode_with_svc_cache(svc, rendered)
+    try:
+        if literals:
+            from serve.frontend import mark_think_literals, unmark_think_literals
+            marked, marked_tools, changed = mark_think_literals(messages, tools, literals)
+            rendered = tpl.render(marked, tools=marked_tools, **kw)
+            plain = ()
+            if changed:
+                rendered, plain = unmark_think_literals(rendered, literals)
+            ids = _encode_with_svc_cache(svc, rendered, plain=plain)
+        else:
+            rendered = tpl.render(messages, tools=tools, **kw)
+            ids = _encode_with_svc_cache(svc, rendered)
+    except Exception:
+        logger.warning("_encode_messages_no_gen_prompt failed", exc_info=True)
+        return []
 
     if ids:
         with _PREFIX_TOKEN_CACHE_LOCK:
@@ -587,6 +974,11 @@ def resolve_and_acquire_session(
     unified_on = env_flag("STRATA_UNIFIED_SESSION_LEASE", "0")
     hash_v2_on = env_flag("STRATA_SESSION_HASH_V2", "0")
     req_dict = req if isinstance(req, dict) else {}
+    msgs = messages or []
+    last_asst_idx = max(
+        (i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "assistant"),
+        default=-1,
+    )
 
     # Priority 1a: /v1/responses previous_response_id lineage chain.
     prev_resp_id = str(req_dict.get("previous_response_id") or "").strip() if endpoint == "responses" else ""
@@ -630,14 +1022,13 @@ def resolve_and_acquire_session(
             session_id=raw_sid,
             session_key=skey,
             source=src,
+            is_turn1=(last_asst_idx < 0),
             conversation_id=conv_id,
             previous_response_id=prev_resp_id,
         )
 
     # Priority 2: STRATA_SESSION_HASH_V2 (collision-proof Turn-1 UUIDv4 + post-turn token prefix alias).
     if hash_v2_on and allow_hash_v2:
-        msgs = messages or []
-        last_asst_idx = max((i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "assistant"), default=-1)
         if last_asst_idx < 0:
             skey = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
             return SessionResolution(
@@ -681,6 +1072,7 @@ def resolve_and_acquire_session(
             session_id=legacy,
             session_key=normalize_nvme_key(legacy),
             source="hash_v1",
+            is_turn1=(last_asst_idx < 0),
             conversation_id=conv_id,
             previous_response_id=prev_resp_id,
         )
@@ -705,6 +1097,20 @@ def resolve_and_acquire_session(
     return SessionResolution(session_id="", session_key="", source="none")
 
 
+def _compute_prefix_alias_bytes(tenant_fp: str, model_fp: str, prefix_bytes: bytes, suffix_bytes: bytes = b"") -> str:
+    h = hashlib.sha256()
+    h.update(b"strata-alias-v2\x00")
+    h.update(tenant_fp.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(model_fp.encode("utf-8"))
+    h.update(b"\x00")
+    if prefix_bytes:
+        h.update(prefix_bytes)
+    if suffix_bytes:
+        h.update(suffix_bytes)
+    return h.hexdigest()
+
+
 def record_turn_lineage(
     svc: Any,
     headers: Any,
@@ -720,72 +1126,154 @@ def record_turn_lineage(
     lineage_store: ResponseLineageStore | None = None,
     reaper: Any = None,
 ) -> None:
-    """Register post-turn response_id, conversation_id, and hash_v2 aliases + throttled mtime touch."""
+    """Register post-turn response_id, conversation_id, and O(completion_tokens) hash_v2 aliases."""
     if not resolution.session_key:
         return
-    full_tokens = list(prompt_tokens) + list(generated_tokens)
-    full_crc = crc32_prefix(full_tokens)
+    plen = len(prompt_tokens)
+    glen = len(generated_tokens)
+    full_len = plen + glen
+    hash_v2_on = env_flag("STRATA_SESSION_HASH_V2", "0")
+
+    prompt_bytes = b""
+    gen_bytes = b""
+    full_crc = 0
+    if lineage_store is not None and (response_id or hash_v2_on):
+        prompt_bytes = tokens_to_le_bytes(prompt_tokens)
+        gen_bytes = tokens_to_le_bytes(generated_tokens)
+        if prompt_bytes or gen_bytes:
+            c = zlib.crc32(prompt_bytes)
+            if gen_bytes:
+                c = zlib.crc32(gen_bytes, c)
+            full_crc = int(c & 0xFFFFFFFF)
 
     if lineage_store is not None:
-        if response_id:
-            updated_msgs = list(messages or [])
-            if assistant_message is not None:
-                updated_msgs.append(assistant_message)
-            lineage_store.put_response(
-                response_id,
-                resolution.session_key,
-                resolution.session_id,
-                len(full_tokens),
-                prompt_crc32=full_crc,
-                messages=updated_msgs,
+        try:
+            norm_asst = (
+                _normalize_assistant_message(assistant_message, tools)
+                if isinstance(assistant_message, dict)
+                else assistant_message
             )
-        if resolution.conversation_id:
-            lineage_store.put_conversation(
-                resolution.conversation_id,
-                resolution.session_key,
-                resolution.session_id,
-                last_response_id=response_id,
-                seq_len=len(full_tokens),
-            )
-        if env_flag("STRATA_SESSION_HASH_V2", "0"):
-            tfp = tenant_fingerprint(headers)
-            mfp = model_fingerprint(svc)
-            # Register alias for the rendered history including the assistant turn (matches Turn k+1 lookup).
-            if messages is not None and assistant_message is not None:
-                for variant in _assistant_variants(assistant_message):
-                    rendered_tokens = _encode_messages_no_gen_prompt(svc, list(messages) + [variant], tools, kwargs)
-                    if rendered_tokens:
-                        ah = compute_prefix_alias(tfp, mfp, rendered_tokens)
-                        lineage_store.put_alias(
-                            ah,
-                            resolution.session_key,
-                            resolution.session_id,
-                            len(full_tokens),
-                            prefix_crc32=crc32_prefix(rendered_tokens),
-                        )
-            # Also register exact token-level alias for raw token-stream continuations.
-            if full_tokens:
-                ah_tok = compute_prefix_alias(tfp, mfp, full_tokens)
-                lineage_store.put_alias(
-                    ah_tok,
+            if response_id:
+                updated_msgs = list(messages or [])
+                if norm_asst is not None:
+                    updated_msgs.append(norm_asst)
+                lineage_store.put_response(
+                    response_id,
                     resolution.session_key,
                     resolution.session_id,
-                    len(full_tokens),
-                    prefix_crc32=full_crc,
+                    full_len,
+                    prompt_crc32=full_crc,
+                    messages=updated_msgs,
                 )
+            if resolution.conversation_id:
+                lineage_store.put_conversation(
+                    resolution.conversation_id,
+                    resolution.session_key,
+                    resolution.session_id,
+                    last_response_id=response_id,
+                    seq_len=full_len,
+                )
+            if hash_v2_on:
+                tfp = tenant_fingerprint(headers)
+                mfp = model_fingerprint(svc)
+                # Register alias for the rendered history including the assistant turn in O(completion_tokens).
+                if messages is not None and isinstance(norm_asst, dict):
+                    stripped_ctx = _strip_gen_prompt_tokens(svc, messages, kwargs, prompt_tokens)
+                    hist_bytes = b""
+                    hist_crc = 0
+                    if stripped_ctx is not None:
+                        d_hist, d_hist_ids, hist_toks = stripped_ctx
+                        hist_len_bytes = len(hist_toks) * 4
+                        hist_bytes = prompt_bytes[:hist_len_bytes] if len(prompt_bytes) >= hist_len_bytes else tokens_to_le_bytes(hist_toks)
+                        hist_crc = zlib.crc32(hist_bytes) if hist_bytes else 0
+                    for variant in _assistant_variants(norm_asst, tools, _already_normalized=True):
+                        var_ids = (
+                            _encode_assistant_variant_tail(svc, stripped_ctx[0], stripped_ctx[1], kwargs, variant)
+                            if stripped_ctx is not None
+                            else None
+                        )
+                        if var_ids is not None:
+                            var_bytes = tokens_to_le_bytes(var_ids)
+                            ah = _compute_prefix_alias_bytes(tfp, mfp, hist_bytes, var_bytes)
+                            rcrc = int(zlib.crc32(var_bytes, hist_crc) & 0xFFFFFFFF)
+                            lineage_store.put_alias(
+                                ah,
+                                resolution.session_key,
+                                resolution.session_id,
+                                full_len,
+                                prefix_crc32=rcrc,
+                            )
+                        else:
+                            rendered_tokens = _encode_messages_no_gen_prompt(svc, list(messages) + [variant], tools, kwargs)
+                            if rendered_tokens:
+                                rbytes = tokens_to_le_bytes(rendered_tokens)
+                                ah = _compute_prefix_alias_bytes(tfp, mfp, rbytes)
+                                lineage_store.put_alias(
+                                    ah,
+                                    resolution.session_key,
+                                    resolution.session_id,
+                                    full_len,
+                                    prefix_crc32=int(zlib.crc32(rbytes) & 0xFFFFFFFF),
+                                )
+                # Also register exact token-level alias for raw token-stream continuations.
+                if full_len > 0:
+                    ah_tok = _compute_prefix_alias_bytes(tfp, mfp, prompt_bytes, gen_bytes)
+                    lineage_store.put_alias(
+                        ah_tok,
+                        resolution.session_key,
+                        resolution.session_id,
+                        full_len,
+                        prefix_crc32=full_crc,
+                    )
+        except Exception:
+            logger.warning("record_turn_lineage post-turn registration failed", exc_info=True)
 
     if reaper is not None:
-        try:
-            reaper.touch_key(resolution.session_key, is_base=False)
-        except Exception:
-            pass
+        skey = resolution.session_key
+        if lineage_store is not None and hasattr(lineage_store, "submit_background"):
+            lineage_store.submit_background(lambda _r=reaper, _k=skey: _r.touch_key(_k, is_base=False))
+        else:
+            try:
+                reaper.touch_key(skey, is_base=False)
+            except Exception:
+                logger.debug("reaper.touch_key failed", exc_info=True)
 
 
-def _assistant_variants(msg: dict) -> list[dict]:
-    """Return both full assistant message and reasoning-stripped copy (for OpenAI clients)."""
-    out = [msg]
-    if msg.get("reasoning_content"):
-        stripped = {k: v for k, v in msg.items() if k != "reasoning_content"}
+def _normalize_assistant_message(msg: dict, tools: list[dict] | None = None) -> dict:
+    """Normalize wire-format assistant messages (e.g. OpenAI JSON-string tool_calls[].function.arguments,
+    content=None) into template-ready dict mappings matching serve.frontend.openai_to_messages without
+    mutating the caller's response object."""
+    norm = dict(msg)
+    if norm.get("content") is None:
+        norm["content"] = ""
+    raw_calls = norm.get("tool_calls")
+    if isinstance(raw_calls, list) and raw_calls:
+        from serve.frontend import declared_parameters, tool_arguments
+        norm_calls: list[dict] = []
+        for c in raw_calls:
+            if not isinstance(c, dict):
+                continue
+            fn = c.get("function", c)
+            if not isinstance(fn, dict):
+                continue
+            fn_name = fn.get("name")
+            fn_args = fn.get("arguments")
+            parsed_args = (
+                fn_args
+                if isinstance(fn_args, dict)
+                else tool_arguments(fn_args, declared_parameters(tools, fn_name))
+            )
+            norm_calls.append({"function": {"name": fn_name, "arguments": parsed_args}})
+        norm["tool_calls"] = norm_calls
+    return norm
+
+
+def _assistant_variants(msg: dict, tools: list[dict] | None = None, *, _already_normalized: bool = False) -> list[dict]:
+    """Return normalized full assistant message and reasoning-stripped copy (for OpenAI clients)."""
+    norm = msg if _already_normalized else _normalize_assistant_message(msg, tools)
+    out = [norm]
+    if norm.get("reasoning_content"):
+        stripped = {k: v for k, v in norm.items() if k != "reasoning_content"}
         out.append(stripped)
     return out
 
@@ -861,12 +1349,18 @@ def extract_base_prefix(
             _BASE_PREFIX_CACHE.move_to_end(b_cache_key)
 
     if cached_base is not None:
-        base_key, root_len, root_ids_tup = cached_base
+        base_key, root_len, root_ids_tup, root_hash64, root_crc32 = cached_base
         if root_len < min_tokens or len(full_ids) <= root_len:
             return None
         if tuple(full_ids[:root_len]) != root_ids_tup:
             return None
-        return BasePrefixInfo(base_key=base_key, root_len=root_len, root_ids=list(root_ids_tup))
+        return BasePrefixInfo(
+            base_key=base_key,
+            root_len=root_len,
+            root_ids=list(root_ids_tup),
+            root_hash64=root_hash64,
+            root_crc32=root_crc32,
+        )
 
     literals = getattr(svc, "literals", None) or ()
     try:
@@ -891,21 +1385,25 @@ def extract_base_prefix(
         else:
             return None
     except Exception:
+        logger.debug("extract_base_prefix failed", exc_info=True)
         return None
 
     root_len = len(root_ids)
     root_ids_tup = tuple(root_ids)
+    root_bytes = tokens_to_le_bytes(root_ids_tup)
+    root_hash64 = tokens_hash64(root_ids_tup)
+    root_crc32 = int(zlib.crc32(root_bytes) & 0xFFFFFFFF) if root_bytes else 0
     h = hashlib.sha256()
     h.update(b"strata-base-v2\x00")
     h.update(mfp.encode("utf-8"))
     h.update(b"\x00")
     h.update(tfp.encode("utf-8"))
     h.update(b"\x00")
-    h.update(tokens_to_le_bytes(root_ids_tup))
+    h.update(root_bytes)
     base_key = h.hexdigest()
 
     with _BASE_PREFIX_CACHE_LOCK:
-        _BASE_PREFIX_CACHE[b_cache_key] = (base_key, root_len, root_ids_tup)
+        _BASE_PREFIX_CACHE[b_cache_key] = (base_key, root_len, root_ids_tup, root_hash64, root_crc32)
         _BASE_PREFIX_CACHE.move_to_end(b_cache_key)
         while len(_BASE_PREFIX_CACHE) > _BASE_PREFIX_CACHE_MAX:
             _BASE_PREFIX_CACHE.popitem(last=False)
@@ -915,4 +1413,10 @@ def extract_base_prefix(
     if tuple(full_ids[:root_len]) != root_ids_tup:
         # BPE cross-boundary merge detected: fail closed (do not capture/clone stale base).
         return None
-    return BasePrefixInfo(base_key=base_key, root_len=root_len, root_ids=list(root_ids_tup))
+    return BasePrefixInfo(
+        base_key=base_key,
+        root_len=root_len,
+        root_ids=list(root_ids_tup),
+        root_hash64=root_hash64,
+        root_crc32=root_crc32,
+    )

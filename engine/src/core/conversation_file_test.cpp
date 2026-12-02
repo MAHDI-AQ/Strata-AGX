@@ -1,6 +1,7 @@
 // CPU-only tests for the on-disk session format (include/strata/core/conversation_file.hpp).
 // Built with -DSTRATA_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/conversation_spill.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 
 #include <array>
@@ -1027,6 +1028,323 @@ int main() {
             struct stat st_after{};
             check(::stat(v2path.c_str(), &st_after) == 0 && st_after.st_mtim.tv_sec > 1700000000,
                   "v2 read bumps mtime via futimens under noatime");
+        }
+
+        // H2: PP=4 per-stage checkpoint split/merge + <think>-stripped Turn-2 session hydrate gate vs strict BaseClone
+        {
+            const std::array<size_t, 4> stage_gdn_bytes = {14 * 64, 13 * 64, 12 * 64, 9 * 64};
+            auto make_pp4_stage = [&](size_t s_idx, size_t seq_n) {
+                SavedConversation st;
+                st.geometry = {48, 2048, 16, 4, 128, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                st.layer_lo = static_cast<int64_t>(s_idx * 12);
+                st.layer_hi = static_cast<int64_t>((s_idx + 1) * 12);
+                st.cvec = true;
+                st.live.ids.resize(seq_n);
+                for (size_t i = 0; i < seq_n; ++i) st.live.ids[i] = static_cast<int32_t>(1000 + i);
+                st.live.gdn = bytes_of(stage_gdn_bytes[s_idx], static_cast<uint8_t>(10 + s_idx));
+                st.live.ple = bytes_of(64, static_cast<uint8_t>(20 + s_idx));
+                st.live.tails = bytes_of(64, static_cast<uint8_t>(30 + s_idx));
+                st.live.dead = bytes_of(64 * 4, static_cast<uint8_t>(40 + s_idx));
+                st.live.block_pos = bytes_of(32, static_cast<uint8_t>(50 + s_idx));
+                ConversationKv qsa;
+                qsa.format = 2; qsa.cells = 704; qsa.heads = 4; qsa.head_dim = 128;
+                qsa.page_size = 64; qsa.pooled_rows = 4; qsa.idx_dim = 64;
+                qsa.k = pattern(256 * 1024, static_cast<uint8_t>(60 + s_idx));
+                qsa.v = pattern(256 * 1024, static_cast<uint8_t>(70 + s_idx));
+                qsa.pooled = pattern(4 * 64 * 2, static_cast<uint8_t>(80 + s_idx));
+                st.kv.push_back(std::move(qsa));
+                return st;
+            };
+
+            // Build combined slot checkpoint at turn_at = 520 across 4 stages, then split via conversation_checkpoints_split.
+            ConversationCheckpoint turn_ck;
+            turn_ck.ids.resize(520);
+            for (size_t i = 0; i < 520; ++i) turn_ck.ids[i] = static_cast<int32_t>(1000 + i);
+            turn_ck.gdn = bytes_of(stage_gdn_bytes[0], 0xA0);
+            turn_ck.ple = bytes_of(64, 0xB0);
+            turn_ck.tails = bytes_of(64, 0xC0);
+            turn_ck.dead = bytes_of(64 * 4, 0xD0);
+            turn_ck.block_pos = bytes_of(32, 0xE0);
+            for (size_t k = 1; k < 4; ++k) {
+                ConversationCheckpoint sp;
+                sp.ids = turn_ck.ids;
+                sp.gdn = bytes_of(stage_gdn_bytes[k], static_cast<uint8_t>(0xA0 + k));
+                sp.ple = bytes_of(64, static_cast<uint8_t>(0xB0 + k));
+                sp.tails = bytes_of(64, static_cast<uint8_t>(0xC0 + k));
+                sp.dead = bytes_of(64 * 4, static_cast<uint8_t>(0xD0 + k));
+                sp.block_pos = bytes_of(32, static_cast<uint8_t>(0xE0 + k));
+                turn_ck.stage_parts.push_back(std::move(sp));
+            }
+            std::vector<ConversationCheckpoint> slot_cks = {turn_ck};
+            ConversationCheckpointSplit split_cs = conversation_checkpoints_split(std::move(slot_cks), 3);
+
+            SavedConversation think_sess = make_pp4_stage(0, 650);
+            think_sess.checkpoints = split_cs.stage0;
+            for (size_t k = 1; k < 4; ++k) {
+                SavedConversation st_k = make_pp4_stage(k, 650);
+                st_k.checkpoints = split_cs.parts[k - 1];
+                think_sess.stage_images.push_back(std::move(st_k));
+            }
+            check(conversation_checkpoints_merge(std::move(split_cs), slot_cks) && slot_cks.size() == 1 &&
+                  slot_cks[0].stage_parts.size() == 3, "MergeBack restores intact PP=4 slot checkpoints");
+
+            const fs::path think_path = v2dir / "think_turn1_pp4.strsess";
+            SessionV2WriteOptions two = wo;
+            two.is_immutable_base = false;
+            two.session_key = std::string(64, 'c');
+            size_t tw_bytes = 0;
+            check(session_file_write_v2(think_path.string(), think_sess, id, tw_bytes, error, two),
+                  "H2 write PP=4 <think> session with stage-specific checkpoints");
+
+            SessionV2HeaderInfo th_hdr{};
+            check(session_file_probe_v2(think_path.string(), th_hdr, error) && th_hdr.seq_len == 650,
+                  "H2 probe PP=4 <think> session header");
+
+            // Turn 2 strips <think>: prompt_len = 540 < seq_len = 650, token_hash64 differs, prefix64_hash64 matches!
+            SessionV2ReadOptions turn2_ro;
+            turn2_ro.is_base_clone = false;
+            turn2_ro.prompt_len = 540;
+            turn2_ro.expect_prefix_hash64 = th_hdr.prefix64_hash64;
+            turn2_ro.expect_hash64 = th_hdr.token_hash64 ^ 0x12345678ULL;
+            SavedConversation hydrated_t2;
+            size_t t2_read = 0;
+            check(session_file_read_v2(think_path.string(), id, hydrated_t2, t2_read, error, {}, turn2_ro),
+                  "H2 <think>-stripped Turn-2 session hydrate succeeds when seq_len > prompt_len");
+            check(hydrated_t2.checkpoints.size() == 1 && hydrated_t2.checkpoints[0].ids.size() == 520 &&
+                  hydrated_t2.checkpoints[0].gdn == bytes_of(stage_gdn_bytes[0], 0xA0),
+                  "H2 stage-0 turn_at GDN checkpoint restored");
+            check(hydrated_t2.stage_images.size() == 3, "H2 all 3 later stages restored");
+            for (size_t k = 1; k < 4; ++k) {
+                check(hydrated_t2.stage_images[k - 1].checkpoints.size() == 1 &&
+                      hydrated_t2.stage_images[k - 1].checkpoints[0].gdn ==
+                          bytes_of(stage_gdn_bytes[k], static_cast<uint8_t>(0xA0 + k)),
+                      "H2 heterogeneous per-stage GDN checkpoint bytes round-trip");
+            }
+
+            // BaseClone MUST still enforce strict seq_len <= prompt_len and full token_hash64!
+            SessionV2ReadOptions strict_clone_short = turn2_ro;
+            strict_clone_short.is_base_clone = true;
+            SavedConversation dummy;
+            check(!session_file_read_v2(think_path.string(), id, dummy, t2_read, error, {}, strict_clone_short),
+                  "H2 strict BaseClone rejects seq_len > prompt_len");
+
+            SessionV2ReadOptions strict_clone_bad_hash;
+            strict_clone_bad_hash.is_base_clone = true;
+            strict_clone_bad_hash.prompt_len = 700;
+            strict_clone_bad_hash.expect_prefix_hash64 = th_hdr.prefix64_hash64;
+            strict_clone_bad_hash.expect_hash64 = th_hdr.token_hash64 ^ 1ULL;
+            check(!session_file_read_v2(think_path.string(), id, dummy, t2_read, error, {}, strict_clone_bad_hash),
+                  "H2 strict BaseClone rejects full token_hash64 mismatch");
+
+            // Session hydrate with wrong prefix64_hash64 or prompt_len < 64 MUST fail closed!
+            SessionV2ReadOptions bad_p64_sess = turn2_ro;
+            bad_p64_sess.expect_prefix_hash64 = th_hdr.prefix64_hash64 ^ 1ULL;
+            check(!session_file_read_v2(think_path.string(), id, dummy, t2_read, error, {}, bad_p64_sess),
+                  "H2 session hydrate rejects prefix64_hash64 mismatch");
+        }
+
+        // H3 + H4: NvmeIoManager async push (NVME_HYDRATE_DONE), per-base_key single-flight coalescing,
+        // bounded immutable base_cache_, 2 hydrate workers, and Zero-Radix deep-copy isolation.
+        {
+            const fs::path mgr_root = v2dir / "mgr_h3_h4";
+            set_env("STRATA_NVME_HYDRATE_PUSH", "1");
+            set_env("STRATA_BASE_CLONE_CACHE", "1");
+            set_env("STRATA_NVME_HYDRATE_THREADS", "2");
+
+            auto make_base_conv = [&](int32_t tok_base, uint8_t kv_seed) {
+                auto bc = std::make_shared<SavedConversation>();
+                bc->geometry = {48, 2048, 16, 4, 128, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                bc->layer_lo = 0; bc->layer_hi = 24;
+                bc->cvec = true;
+                bc->live.ids.resize(600);
+                for (size_t i = 0; i < 600; ++i) bc->live.ids[i] = tok_base + static_cast<int32_t>(i);
+                bc->live.gdn = bytes_of(512, kv_seed);
+                bc->live.ple = bytes_of(64, kv_seed + 1);
+                bc->live.tails = bytes_of(64, kv_seed + 2);
+                bc->live.dead = bytes_of(256, kv_seed + 3);
+                bc->live.block_pos = bytes_of(32, kv_seed + 4);
+                ConversationKv kv0;
+                kv0.format = 2; kv0.cells = 640; kv0.heads = 4; kv0.head_dim = 128;
+                kv0.page_size = 64; kv0.pooled_rows = 4; kv0.idx_dim = 64;
+                kv0.k = pattern(512 * 1024, kv_seed + 5);
+                kv0.v = pattern(512 * 1024, kv_seed + 6);
+                kv0.pooled = pattern(512, kv_seed + 7);
+                bc->kv.push_back(std::move(kv0));
+
+                SavedConversation stg1 = *bc;
+                stg1.layer_lo = 24; stg1.layer_hi = 48;
+                stg1.kv[0].k = pattern(512 * 1024, kv_seed + 15);
+                stg1.kv[0].v = pattern(512 * 1024, kv_seed + 16);
+                bc->stage_images.push_back(std::move(stg1));
+                bc->is_immutable_base = true;
+                return bc;
+            };
+
+            const std::string base_k1(64, '1');
+            const std::string base_k2(64, '2');
+            const std::string base_k3(64, '3');
+            auto base1 = make_base_conv(5000, 0x11);
+            const uint64_t b1_h64 = session_hash64(base1->live.ids.data(), base1->live.ids.size() * sizeof(int32_t), 0);
+            const uint64_t b1_p64 = session_hash64(base1->live.ids.data(), 64 * sizeof(int32_t), 0);
+
+            // Phase A: Immediate in-RAM base_cache_ hit right on enqueue_write(is_base=true) + push notifications
+            {
+                NvmeIoManager mgr;
+                std::mutex push_mu;
+                std::condition_variable push_cv;
+                std::unordered_map<std::string, std::pair<bool, size_t>> pushed;
+                mgr.set_hydrate_done_callback([&](const std::string& req_id, bool ok, size_t toks) {
+                    std::lock_guard<std::mutex> lk(push_mu);
+                    pushed[req_id] = {ok, toks};
+                    push_cv.notify_all();
+                });
+                check(mgr.start(mgr_root, id, {24, 0, 0, 0}, 0, error), "H3/H4 start NvmeIoManager Phase A");
+                check(mgr.hydrate_push_enabled() && mgr.base_clone_cache_enabled() && mgr.hydrate_thread_count() == 2,
+                      "H3/H4 flags enabled on NvmeIoManager");
+                check(mgr.enqueue_write(base1, base_k1, true), "H4 enqueue immutable base1");
+                check(mgr.base_cache_size() == 1, "H4 base_cache_ populated immediately on enqueue_write");
+
+                // Enqueue 2 more bases to verify bounded LRU cap (kMaxBaseCacheEntries == 2)
+                check(mgr.enqueue_write(make_base_conv(6000, 0x22), base_k2, true), "H4 enqueue base2");
+                check(mgr.enqueue_write(make_base_conv(7000, 0x33), base_k3, true), "H4 enqueue base3");
+                check(mgr.base_cache_size() == 2, "H4 base_cache_ strictly bounded to 2 entries");
+
+                // Re-populate base1 and test 8 immediate clones before/during disk flush
+                check(mgr.enqueue_write(base1, base_k1, true), "H4 re-warm base1 in base_cache_");
+                for (int i = 0; i < 8; ++i) {
+                    std::string sk(64, static_cast<char>('a' + i));
+                    std::string req = "warm_" + std::to_string(i);
+                    const std::string r = mgr.start_hydrate(req, sk, base_k1, -1, "", {}, true, 650, b1_p64, b1_h64);
+                    check(r == "QUEUED " + req, "H4 warm base_cache_ queues clone without disk wait");
+                }
+                {
+                    std::unique_lock<std::mutex> lk(push_mu);
+                    check(push_cv.wait_for(lk, std::chrono::seconds(5), [&] { return pushed.size() == 8; }),
+                          "H3 all 8 warm clones pushed NVME_HYDRATE_DONE");
+                    for (int i = 0; i < 8; ++i) {
+                        const auto& pr = pushed["warm_" + std::to_string(i)];
+                        check(pr.first && pr.second == 600, "H3 warm push reports READY 600");
+                    }
+                }
+                std::vector<NvmeIoManager::PushedHydrate> ready_vec;
+                mgr.take_pushed_ready(ready_vec);
+                check(ready_vec.size() == 8, "H3 take_pushed_ready drains all 8 clones");
+                mgr.wait_writes_idle();
+                mgr.shutdown();
+            }
+
+            // Phase B: Cold post-restart 8-way concurrent NVMe BaseClone single-flight + Zero-Radix deep-copy audit
+            {
+                NvmeIoManager mgr;
+                std::mutex push_mu;
+                std::condition_variable push_cv;
+                std::unordered_map<std::string, std::pair<bool, size_t>> pushed;
+                mgr.set_hydrate_done_callback([&](const std::string& req_id, bool ok, size_t toks) {
+                    std::lock_guard<std::mutex> lk(push_mu);
+                    pushed[req_id] = {ok, toks};
+                    push_cv.notify_all();
+                });
+                check(mgr.start(mgr_root, id, {24, 0, 0, 0}, 0, error), "H4 start cold post-restart NvmeIoManager");
+                check(mgr.base_cache_size() == 0, "H4 cold start begins with empty base_cache_");
+
+                std::vector<std::thread> callers;
+                std::atomic<int> queued_ok{0};
+                for (int i = 0; i < 8; ++i) {
+                    callers.emplace_back([&, i] {
+                        std::string sk(64, static_cast<char>('j' + i));
+                        std::string req = "cold_" + std::to_string(i);
+                        if (mgr.start_hydrate(req, sk, base_k1, -1, "", {}, true, 650, b1_p64, b1_h64) == "QUEUED " + req) {
+                            queued_ok.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    });
+                }
+                for (auto& th : callers) th.join();
+                check(queued_ok.load() == 8, "H4 all 8 concurrent cold BaseClone callers queued");
+                {
+                    std::unique_lock<std::mutex> lk(push_mu);
+                    check(push_cv.wait_for(lk, std::chrono::seconds(10), [&] { return pushed.size() == 8; }),
+                          "H4 single-flight + 2 workers complete all 8 cold clones");
+                }
+                check(mgr.base_cache_size() == 1, "H4 first cold NVMe read populated base_cache_");
+
+                std::vector<NvmeIoManager::PushedHydrate> clones;
+                mgr.take_pushed_ready(clones);
+                check(clones.size() == 8, "H4 drained 8 independent SavedConversation clones");
+
+                // Mutate clone[0] aggressively (live GDN, stage-0 KV k, stage-1 KV v) and verify ZERO leak into clones[1..7] or 9th clone!
+                clones[0].conv->live.gdn[0] ^= 0xFF;
+                clones[0].conv->kv[0].k.visit(0, 64, [](uint8_t* ptr, size_t n, size_t) {
+                    std::memset(ptr, 0xEE, n);
+                    return true;
+                });
+                clones[0].conv->stage_images[0].kv[0].v.visit(0, 64, [](uint8_t* ptr, size_t n, size_t) {
+                    std::memset(ptr, 0xDD, n);
+                    return true;
+                });
+
+                for (size_t idx = 1; idx < clones.size(); ++idx) {
+                    check(clones[idx].conv.get() != clones[0].conv.get(), "H4 distinct SavedConversation pointer");
+                    check(!clones[idx].conv->is_immutable_base && clones[idx].conv->parent_base_key == base_k1,
+                          "H4 clone metadata marks mutable session derived from base_k1");
+                    check(clones[idx].conv->live.gdn == base1->live.gdn,
+                          "H4 Zero-Radix: mutating clone[0] GDN never leaks to sibling clones");
+                    check(clones[idx].conv->kv[0].k == base1->kv[0].k,
+                          "H4 Zero-Radix: mutating clone[0] stage-0 KV never leaks to sibling clones");
+                    check(clones[idx].conv->stage_images[0].kv[0].v == base1->stage_images[0].kv[0].v,
+                          "H4 Zero-Radix: mutating clone[0] stage-1 KV never leaks to sibling clones");
+                }
+
+                // 9th clone from base_cache_ MUST also be uncorrupted by clone[0]'s mutations!
+                const std::string sk9(64, 'z');
+                check(mgr.start_hydrate("clone_9", sk9, base_k1, -1, "", {}, true, 650, b1_p64, b1_h64) == "QUEUED clone_9",
+                      "H4 9th clone queued from base_cache_");
+                {
+                    std::unique_lock<std::mutex> lk(push_mu);
+                    check(push_cv.wait_for(lk, std::chrono::seconds(5), [&] { return pushed.count("clone_9") > 0; }),
+                          "H4 9th clone completed");
+                }
+                std::vector<NvmeIoManager::PushedHydrate> c9;
+                mgr.take_pushed_ready(c9);
+                check(c9.size() == 1 && c9[0].conv->kv[0].k == base1->kv[0].k &&
+                      c9[0].conv->stage_images[0].kv[0].v == base1->stage_images[0].kv[0].v,
+                      "H4 Zero-Radix: immutable base_cache_ completely unaffected by session mutations");
+
+                // F2 check 1: Case-2 cold leader respects limits.admit fail-closed rejection
+                mgr.clear_base_cache();
+                SessionReadLimits deny_lim;
+                deny_lim.admit = [](uint64_t, std::string& why) {
+                    why = "simulated_ram_floor";
+                    return false;
+                };
+                const std::string sk_deny(64, 'x');
+                check(mgr.start_hydrate("cold_deny", sk_deny, base_k1, -1, "", deny_lim, true, 650, b1_p64, b1_h64) ==
+                      "QUEUED cold_deny", "F2 Case-2 leader admit-test queued");
+                {
+                    std::unique_lock<std::mutex> lk(push_mu);
+                    check(push_cv.wait_for(lk, std::chrono::seconds(5), [&] { return pushed.count("cold_deny") > 0; }),
+                          "F2 Case-2 leader admit-test completed");
+                    check(!pushed["cold_deny"].first && pushed["cold_deny"].second == 0,
+                          "F2 Case-2 leader fails closed when limits.admit rejects");
+                }
+
+                // F2 check 2: enqueue_write drains pending shared_ptr handles BEFORE publishing to base_cache_/write_queue_
+                auto base_pending = make_base_conv(8000, 0x44);
+                std::atomic<int> dma_drained{0};
+                base_pending->live_pending = std::shared_ptr<void>(nullptr, [&](void*) { dma_drained.fetch_add(1); });
+                base_pending->pending = std::shared_ptr<void>(nullptr, [&](void*) { dma_drained.fetch_add(1); });
+                base_pending->kv[0].pending = std::shared_ptr<void>(nullptr, [&](void*) { dma_drained.fetch_add(1); });
+                const std::string base_kp(64, '9');
+                check(mgr.enqueue_write(base_pending, base_kp, true), "F2 enqueue base_pending");
+                check(dma_drained.load() == 3 && !base_pending->live_pending && !base_pending->pending &&
+                      !base_pending->kv[0].pending,
+                      "F2 enqueue_write drained all pending shared_ptr handles prior to publishing");
+
+                mgr.shutdown();
+            }
+
+            set_env("STRATA_NVME_HYDRATE_PUSH", nullptr);
+            set_env("STRATA_BASE_CLONE_CACHE", nullptr);
+            set_env("STRATA_NVME_HYDRATE_THREADS", nullptr);
         }
     }
 #endif

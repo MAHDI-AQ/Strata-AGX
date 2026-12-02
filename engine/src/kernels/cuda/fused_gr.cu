@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <type_traits>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +31,37 @@
 
 namespace strata::kernels {
 namespace {
+
+[[maybe_unused]] bool per_dev_cuda_props_gr(int dev, const cudaDeviceProp*& out) {
+    constexpr int kMaxDevs = 64;
+    static std::atomic<int> state[kMaxDevs]{};   // 0 = uninit, 1 = initing, 2 = ready
+    static cudaDeviceProp props[kMaxDevs];
+    if (dev < 0 || dev >= kMaxDevs) return false;
+    int st = state[dev].load(std::memory_order_acquire);
+    if (st == 2) {
+        out = &props[dev];
+        return true;
+    }
+    int expected = 0;
+    if (state[dev].compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        cudaDeviceProp tmp{};
+        if (cudaGetDeviceProperties(&tmp, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            state[dev].store(0, std::memory_order_release);
+            return false;
+        }
+        props[dev] = tmp;
+        state[dev].store(2, std::memory_order_release);
+        out = &props[dev];
+        return true;
+    }
+    while ((st = state[dev].load(std::memory_order_acquire)) == 1) {
+        std::this_thread::yield();
+    }
+    if (st != 2) return false;
+    out = &props[dev];
+    return true;
+}
 
 constexpr int N = strata::core::kCompiledGeometry.n_embd;         // 2560 in Flash-Next
 constexpr int HC = strata::core::kCompiledGeometry.hc;           // streams
@@ -2706,15 +2738,16 @@ static bool gr_v3_default_on(int dev) {
     (void) dev;
     return false;
 #else
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    static std::atomic<int> per_dev[64]{};   // 0 unknown, 1 no, 2 yes
     if (dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        cudaDeviceProp p;
-        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        per_dev[dev] = ok && strata::gr_v3_default(false, p.major, p.minor, p.integrated != 0, (double) p.totalGlobalMem, strata::qwen_defaults_026()) ? 2 : 1;
+    int v = per_dev[dev].load(std::memory_order_acquire);
+    if (!v) {
+        const cudaDeviceProp* p = nullptr;
+        const bool ok = per_dev_cuda_props_gr(dev, p);
+        v = ok && strata::gr_v3_default(false, p->major, p->minor, p->integrated != 0, (double) p->totalGlobalMem, strata::qwen_defaults_026()) ? 2 : 1;
+        per_dev[dev].store(v, std::memory_order_release);
     }
-    return per_dev[dev] == 2;
+    return v == 2;
 #endif
 }
 
@@ -3689,12 +3722,16 @@ bool env_on() {
 void fused_gr_persist_init() {
     if (!hcp::env_on()) return;
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
     if (dev < 0 || dev >= 64 || hcp::g_dev[dev].tried) return;
     hcp::DevState& st = hcp::g_dev[dev];
     st.tried = true;
-    cudaDeviceProp prop{};
-    cudaGetDeviceProperties(&prop, dev);
+    const cudaDeviceProp* dev_prop = nullptr;
+    if (!per_dev_cuda_props_gr(dev, dev_prop)) return;
+    const cudaDeviceProp& prop = *dev_prop;
     if (prop.warpSize != 32) {
         std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: the kernel is written for 32-lane waves "
                              "(this card runs %d)\n", dev, prop.warpSize);
