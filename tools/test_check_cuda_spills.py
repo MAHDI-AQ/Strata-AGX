@@ -245,19 +245,44 @@ class BaselineFile(unittest.TestCase):
         base = CS.load_baseline(CS.BASELINE_FILE)
         self.assertIn("sm_120", base)
         self.assertIn("sm_86", base)
+        self.assertIn("sm_89", base)
+        self.assertEqual(len(base["sm_89"]), 467)
+        self.assertTrue(all(loc == 0 for _, loc, _ in base["sm_89"].values()))
         self.assertNotIn("sm_60", base)                       # about 400 violations, nothing measured per instance: no baseline
         for sm, per in base.items():
+            strict = ("sm_89",) if sm == "sm_89" else ()
             for name, (stack, local, reason) in per.items():
                 self.assertTrue(reason.strip(), (sm, name))
                 mangled = "_Z%d" % len(name)                  # one stand-in kernel per entry, at its own bytes
                 names = {mangled: "void %s()" % name}
-                gated, held, viols = CS.find_violations([("o.cu.o", sm, mangled, {"STACK": stack, "LOCAL": local})], names)
+                gated, held, viols = CS.find_violations(
+                    [("o.cu.o", sm, mangled, {"STACK": stack, "LOCAL": local})], names, strict_archs=strict
+                )
                 self.assertEqual(len(viols), 1, "%s %s is not a violation at its own bytes: a dead entry" % (sm, name))
-                rc, out = quiet(CS.check, "x.a", [("o.cu.o", sm, mangled, {"STACK": stack, "LOCAL": local})], names, base)
+                rc, out = quiet(
+                    CS.check, "x.a", [("o.cu.o", sm, mangled, {"STACK": stack, "LOCAL": local})], names, base, None, False, strict
+                )
                 self.assertEqual(rc, 0, out)
                 for grown in ((stack + 8, local), (stack, local + 8)):
-                    rc, out = quiet(CS.check, "x.a", [("o.cu.o", sm, mangled, {"STACK": grown[0], "LOCAL": grown[1]})], names, base)
+                    rc, out = quiet(
+                        CS.check, "x.a", [("o.cu.o", sm, mangled, {"STACK": grown[0], "LOCAL": grown[1]})], names, base, None, False, strict
+                    )
                     self.assertEqual(rc, 1, (sm, name, grown))
+
+    def test_strict_per_template_sm89_catches_intra_allowed_growth_and_unlisted_templates(self):
+        # native_down_multi_kernel has ALLOWED['...']['sm_89'] = (48, 0), so legacy mode would ignore stack=16 -> 24 or a new <T> at stack=8
+        t_listed = "strata::kernels::{anonymous}::native_down_multi_kernel<1>"
+        t_unlisted = "strata::kernels::{anonymous}::native_down_multi_kernel<2>"
+        base = {"sm_89": {t_listed: (16, 0, CS.KNOWN_REASON)}}
+        names = {"_Z1": "void %s()" % t_listed, "_Z2": "void %s()" % t_unlisted}
+        rc, out = quiet(CS.check, "x.a", [("o.cu.o", "sm_89", "_Z1", {"STACK": 16, "LOCAL": 0})], names, base, None, False, ("sm_89",))
+        self.assertEqual(rc, 0, out)
+        rc, out = quiet(CS.check, "x.a", [("o.cu.o", "sm_89", "_Z1", {"STACK": 24, "LOCAL": 0})], names, base, None, False, ("sm_89",))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("over its sm_89 per-template cap STACK 16 LOCAL 0", out)
+        rc, out = quiet(CS.check, "x.a", [("o.cu.o", "sm_89", "_Z2", {"STACK": 8, "LOCAL": 0})], names, base, None, False, ("sm_89",))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not in sm_89 per-template baseline", out)
 
 
 @unittest.skipIf(os.name == "nt", "the stand-in demangler is a #!/bin/sh script; Windows cannot run it as a program (needs a POSIX shell and exec of a shebang file)")

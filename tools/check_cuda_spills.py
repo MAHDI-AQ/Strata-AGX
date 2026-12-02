@@ -390,7 +390,7 @@ def kernel_key(demangled):
     s = "".join(out).strip()
     return s.split()[-1] if s else demangled        # a template kernel is printed with its return type: "void ns::k"
 
-# Wave K12 (CUDA 12.4 sm_86 / sm_89): measured allowances for pre-existing ALLOWED kernels only
+# Measured CUDA 12.4 sm_86 / sm_89 allowances for pre-existing ALLOWED kernels (legacy non-strict mode)
 ALLOWED['strata::kernels::native_gu_lds_kernel']['sm_89'] = (8, 0)
 ALLOWED['strata::kernels::{anonymous}::block_topk_reg_kernel']['sm_86'] = (200, 0)
 ALLOWED['strata::kernels::{anonymous}::block_topk_reg_kernel']['sm_89'] = (200, 0)
@@ -430,12 +430,79 @@ def find_tools(cuobjdump_hint):
     return cuobjdump, None
 
 
-def resource_usage(cuobjdump, path):
+REQUIRED_CUDA_ARCHIVES = (
+    "libstrata_core.a",
+    "libstrata_engine.a",
+    "libstrata_kernels.a",
+    "libstrata_pf_own.a",
+    "libstrata_prefill.a",
+    "libstrata_qwen35.a",
+)
+
+OPTIONAL_HOST_ARCHIVES = (
+    "libstrata_kernels_cpu.a",
+    "libstrata_quant.a",
+    "libstrata_spec.a",
+)
+
+# Stale pre-zero-GGML Nov 9 MMQ archives/test binaries ignored if lingering in an old build tree
+RETIRED_MMQ_ARTIFACTS = frozenset({
+    "libstrata_mmq.a",
+    "libstrata_mmq_w4a4.a",
+    "mmq_nvfp4_parity",
+    "prefill_iq4_w4a8_test",
+    "prefill_mmq_kquant_test",
+    "prefill_mmq_scatter_test",
+    "prefill_mmq_v31_test",
+})
+
+
+def discover_build_targets(build_dir, include_tests=True):
+    """Return [(path, optional_no_sass)] for all 6 live zero-GGML CUDA static archives, optional host
+    `libstrata_*.a` archives, plus built test binaries under `build_dir`."""
+    targets = [(os.path.join(build_dir, name), False) for name in REQUIRED_CUDA_ARCHIVES]
+    seen = {os.path.abspath(p) for p, _ in targets}
+    if os.path.isdir(build_dir):
+        for name in OPTIONAL_HOST_ARCHIVES:
+            cand = os.path.join(build_dir, name)
+            ab = os.path.abspath(cand)
+            if os.path.isfile(cand) and ab not in seen:
+                seen.add(ab)
+                targets.append((cand, True))
+        for fn in sorted(os.listdir(build_dir)):
+            if fn.startswith("libstrata_") and fn.endswith(".a") and fn not in RETIRED_MMQ_ARTIFACTS:
+                cand = os.path.join(build_dir, fn)
+                ab = os.path.abspath(cand)
+                if os.path.isfile(cand) and ab not in seen:
+                    seen.add(ab)
+                    targets.append((cand, True))
+    if include_tests and os.path.isdir(build_dir):
+        found_tests = []
+        for root, dirs, files in os.walk(build_dir):
+            dirs[:] = sorted(d for d in dirs if d not in ("CMakeFiles", ".git", "__pycache__"))
+            for fn in sorted(files):
+                if "." in fn or fn in RETIRED_MMQ_ARTIFACTS:  # skip extensions, backups, and retired MMQ leftovers
+                    continue
+                if not (fn.endswith(("_test", "_parity")) or fn.startswith("test_")):
+                    continue
+                full = os.path.join(root, fn)
+                ab = os.path.abspath(full)
+                if ab not in seen and os.path.isfile(full) and os.access(full, os.X_OK):
+                    seen.add(ab)
+                    found_tests.append((full, True))
+        targets.extend(found_tests)
+    return targets
+
+
+def resource_usage(cuobjdump, path, allow_no_sass=False):
     """[(object, sm, mangled, {REG: n, STACK: n, SHARED: n, LOCAL: n, ...})] for every entry function of every SASS
     image in an archive, an object, a shared library or an executable."""
     run = subprocess.run([cuobjdump, "--dump-resource-usage", path], capture_output=True, text=True)
     if run.returncode != 0:
-        print("check_cuda_spills: cuobjdump failed on %s:\n%s" % (path, (run.stderr or run.stdout).strip()[:2000]))
+        msg = (run.stderr or run.stdout).strip()
+        if allow_no_sass and "does not contain device code" in msg:
+            return []
+        print("check_cuda_spills: cuobjdump failed on %s:\n%s" % (path, msg[:2000]))
         return None
     rows, obj, sm, elf, func = [], os.path.basename(path), None, False, None
     for line in run.stdout.splitlines():
@@ -565,9 +632,20 @@ def default_baseline():
     return load_baseline(BASELINE_FILE)
 
 
-def find_violations(rows, names):
+def _normalize_strict_archs(strict_archs):
+    out = set()
+    for item in (strict_archs or ()):
+        for part in str(item).split(","):
+            part = part.strip()
+            if part:
+                out.add(part)
+    return out
+
+
+def find_violations(rows, names, strict_archs=()):
     """(gated entries, entries that use stack or local memory, [violation]) for the rows of one library: a violation is an entry over
-    ALLOWED (or not in it), as (demangled name, instance key, sm, stack, local, why, object)."""
+    ALLOWED (or not in it), or any stack/local user on `sm in strict_archs` (judged strictly per template instance against baseline)."""
+    strict_set = _normalize_strict_archs(strict_archs)
     gated = [(obj, sm, func, cols) for obj, sm, func, cols in rows if not vendored(kernel_key(names[func]))]
     held, viols = 0, []
     for obj, sm, func, cols in gated:
@@ -575,24 +653,28 @@ def find_violations(rows, names):
         if stack == 0 and local == 0:
             continue
         held += 1
-        allow = ALLOWED.get(kernel_key(names[func]), {}).get(sm)
-        if allow is None:
-            why = "not in ALLOWED"
-        elif stack > allow[0] or local > allow[1]:
-            why = "over its allowance STACK %d LOCAL %d" % allow
+        if sm in strict_set:
+            why = "not in %s per-template baseline (strict cap STACK 0 LOCAL 0)" % sm
         else:
-            continue
+            allow = ALLOWED.get(kernel_key(names[func]), {}).get(sm)
+            if allow is None:
+                why = "not in ALLOWED"
+            elif stack > allow[0] or local > allow[1]:
+                why = "over its allowance STACK %d LOCAL %d" % allow
+            else:
+                continue
         viols.append((names[func], instance_key(names[func]), sm, stack, local, why, obj))
     return gated, held, viols
 
 
-def check(path, rows, names, baseline=None, seen=None, verbose=False):
+def check(path, rows, names, baseline=None, seen=None, verbose=False, strict_archs=()):
     """Judge one library.  `baseline` is load_baseline's result (default: the file beside this script); `seen`, when given, collects
     {sm: {instance names}} of the known instances found, for the caller's count over several libraries."""
     if baseline is None:
         baseline = default_baseline()
+    strict_set = _normalize_strict_archs(strict_archs)
     archs = sorted({sm for _, sm, _, _ in rows})
-    gated, held, viols = find_violations(rows, names)
+    gated, held, viols = find_violations(rows, names, strict_archs=strict_set)
     known, bad, no_base = [], [], {}
     for name, inst, sm, stack, local, why, obj in viols:
         base = baseline.get(sm)
@@ -605,7 +687,10 @@ def check(path, rows, names, baseline=None, seen=None, verbose=False):
                 if seen is not None:
                     seen.setdefault(sm, set()).add(inst)
                 continue
-            why = "known instance grew: over its baseline STACK %d LOCAL %d" % (b_stack, b_local)
+            if sm in strict_set:
+                why = "over its %s per-template cap STACK %d LOCAL %d" % (sm, b_stack, b_local)
+            else:
+                why = "known instance grew: over its baseline STACK %d LOCAL %d" % (b_stack, b_local)
         bad.append((name, sm, stack, local, why, obj))
     print("check_cuda_spills: %s: %d kernels on %s (%d entries; %d vendored ggml entries skipped), %d use stack / "
           "local memory, %d of them known from the baseline, %d not allowed" % (
@@ -634,8 +719,15 @@ def toolkit_line(cuobjdump):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("library", nargs="*", help="a static library, object, shared library or executable with SASS (default: Wave K12 8 hot .cu.o files)")
-    ap.add_argument("--build-dir", default="build-opt", help="build directory for default 8 .cu.o check")
+    ap.add_argument("library", nargs="*",
+                    help="static library, object, shared library or executable with SASS (default: all 8 CUDA archives + test binaries in --build-dir)")
+    ap.add_argument("--build-dir", default="build", help="build directory for default 8-archive + test binary scan")
+    ap.add_argument("--include-test-binaries", action="store_true",
+                    help="also append discovered CUDA test binaries from --build-dir when explicit libraries are given")
+    ap.add_argument("--allow-no-sass", action="store_true",
+                    help="skip binaries/archives without CUDA SASS device code instead of exiting 77 (as long as >=1 target has SASS)")
+    ap.add_argument("--strict-per-template", action="append", default=[], metavar="SM",
+                    help="bypass coarse ALLOWED for SM (e.g. sm_89) and enforce exact per-template (stack, local) baseline caps")
     ap.add_argument("--list", action="store_true", help="print every kernel on every sm_ as CSV, judge nothing")
     ap.add_argument("--cuobjdump", help="the toolkit's cuobjdump (default: on PATH)")
     ap.add_argument("--baseline", help="the known-violations file (default: cuda_spill_baseline.json beside this script)")
@@ -643,52 +735,56 @@ def main():
                     help="print the baseline entries (JSON) for the violations found, judge nothing: how the baseline was made")
     ap.add_argument("-v", "--verbose", action="store_true", help="also print every known violation")
     a = ap.parse_args()
-    if not a.library:
-        a.library = [
-            os.path.join(a.build_dir, "CMakeFiles/strata_kernels.dir/src/kernels/cuda/sampler.cu.o"),
-            os.path.join(a.build_dir, "CMakeFiles/strata_kernels.dir/src/kernels/cuda/native_mmvq.cu.o"),
-            os.path.join(a.build_dir, "CMakeFiles/strata_kernels.dir/src/kernels/cuda/qsa_select.cu.o"),
-            os.path.join(a.build_dir, "CMakeFiles/strata_prefill.dir/src/prefill/gdn_chunk.cu.o"),
-            os.path.join(a.build_dir, "CMakeFiles/strata_kernels.dir/src/kernels/cuda/iq_kernels.cu.o"),
-            os.path.join(a.build_dir, "CMakeFiles/strata_prefill.dir/src/prefill/gemm.cu.o"),
-            os.path.join(a.build_dir, "CMakeFiles/strata_kernels.dir/src/kernels/cuda/kv_stream.cu.o"),
-            os.path.join(a.build_dir, "CMakeFiles/strata_kernels.dir/src/kernels/cuda/verify_kernels.cu.o"),
-        ]
+
+    strict_set = _normalize_strict_archs(a.strict_per_template)
+    if a.library:
+        targets = [(lib, bool(a.allow_no_sass)) for lib in a.library]
+        if a.include_test_binaries:
+            existing = {os.path.abspath(p) for p, _ in targets}
+            for p, opt in discover_build_targets(a.build_dir, include_tests=True):
+                if opt and os.path.abspath(p) not in existing:
+                    targets.append((p, True))
+    else:
+        targets = discover_build_targets(a.build_dir, include_tests=True)
+        if not strict_set:
+            strict_set.add("sm_89")
+
     cuobjdump, demangler = find_tools(a.cuobjdump)
     if cuobjdump is None:
         print("check_cuda_spills: cuobjdump not found (put the CUDA toolkit's terminal/bin/ on PATH, or pass --cuobjdump)")
         return 77
     if demangler is None:
-        # without a demangler every Strata kernel would read as a no-namespace (vendored) one and be skipped: the
-        # check cannot run, and a pass with nothing counted is not a pass
         print("check_cuda_spills: no demangler found (cu++filt beside %s, or cu++filt / c++filt on PATH)" % cuobjdump)
         return 77
-    for lib in a.library:
+    for lib, _ in targets:
         if not os.path.exists(lib):
             print("check_cuda_spills: %s does not exist" % lib)
             return 77
-    baseline = {}
+    baseline = None
     if not a.list and not a.print_baseline:
         try:
             baseline = load_baseline(a.baseline) if a.baseline else default_baseline()
-        except ValueError as e:        # a baseline that cannot be read is never an empty one: that would pass nothing known and hide it
+        except ValueError as e:
             print("check_cuda_spills: %s" % e)
             return 2
     out = csv.writer(sys.stdout, lineterminator="\n") if a.list else None
     if out:
         out.writerow(["library", "object", "sm", "reg", "stack", "local", "shared", "kernel", "mangled", "gated"])
-    rc = 0
-    seen, archs_seen, found = {}, set(), {}
-    for lib in a.library:
-        rows = resource_usage(cuobjdump, lib)
+    rc, found, seen, archs_seen = 0, {}, {}, set()
+    checked_sass_targets = 0
+    skipped_no_sass = 0
+    for lib, opt_no_sass in targets:
+        rows = resource_usage(cuobjdump, lib) if not opt_no_sass else resource_usage(cuobjdump, lib, allow_no_sass=True)
         if rows is None:
             return 77
         if not rows:
-            # a library without one SASS entry function is not one of the kernel libraries, or cuobjdump's output
-            # changed shape: either way this check did not run, and a pass with nothing counted is not a pass
+            if opt_no_sass:
+                skipped_no_sass += 1
+                continue
             print("check_cuda_spills: %s: no SASS entry function found (not a CUDA library, or cuobjdump's format "
                   "changed)" % lib)
             return 77
+        checked_sass_targets += 1
         names = demangle(demangler, sorted({f for _, _, f, _ in rows}))
         if names is None:
             return 77
@@ -698,19 +794,24 @@ def main():
                               cols.get("LOCAL", 0), cols.get("SHARED", 0), names[func], func,
                               0 if vendored(kernel_key(names[func])) else 1])
         elif a.print_baseline:
-            for _, inst, sm, stack, local, _, _ in find_violations(rows, names)[2]:
+            for _, inst, sm, stack, local, _, _ in find_violations(rows, names, strict_archs=strict_set)[2]:
                 old = found.setdefault(sm, {}).get(inst, (0, 0))
                 found[sm][inst] = (max(stack, old[0]), max(local, old[1]))
         else:
             archs_seen.update(sm for _, sm, _, _ in rows)
-            rc = max(rc, check(lib, rows, names, baseline, seen, a.verbose))
+            rc = max(rc, check(lib, rows, names, baseline, seen, a.verbose, strict_archs=strict_set))
+    if checked_sass_targets == 0:
+        print("check_cuda_spills: no SASS entry function found across %d target(s)" % len(targets))
+        return 77
     if a.print_baseline:
         print(json.dumps({sm: {"measured_with": toolkit_line(cuobjdump),
                                "instances": [{"name": n, "stack": s, "local": l, "reason": KNOWN_REASON}
                                              for n, (s, l) in sorted(per.items())]}
                           for sm, per in sorted(found.items())}, indent=2))
     elif not a.list:
-        for sm in sorted(archs_seen & set(baseline)):     # the known count over all the libraries given
+        if skipped_no_sass:
+            print("check_cuda_spills: skipped %d host-only test binary(ies) without CUDA SASS" % skipped_no_sass)
+        for sm in sorted(archs_seen & set(baseline)):
             print("check_cuda_spills: baseline %s: %d known violations seen, %d listed" % (sm, len(seen.get(sm, ())), len(baseline[sm])))
     return rc
 

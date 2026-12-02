@@ -13,7 +13,7 @@ from serve.server import ByteTokenizer, MockEngine, Service, serve
 try:
     import jsonschema  # noqa: F401
     HAVE_JSONSCHEMA = True
-except ImportError:                  # optional: json_schema answers are then only checked to be one object
+except ImportError:
     HAVE_JSONSCHEMA = False
 
 
@@ -73,6 +73,7 @@ class Structured(unittest.TestCase):
                "response_format": FORMAT, "reasoning_effort": "none", **kwargs}
         return self.request("/v1/chat/completions", req)
 
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
     def test_h3_schema_success_and_stream_with_reasoning(self):
         code, reply = self.chat()
         self.assertEqual(code, 200)
@@ -110,12 +111,14 @@ class Structured(unittest.TestCase):
         # #762: the JSON object is taken out of a code fence or the prose around it (the object itself stays strict)
         for script in ('```json\n{}\n```', 'Here it is: {"answer":4} - done'):
             self.assertEqual(self.chat(script, response_format=fmt)[0], 200, script)
-        self.assertEqual(self.chat('{"answer":4}', response_format=fmt, max_tokens=5)[0], 502)
+        code, reply = self.chat('{"answer":4}', response_format=fmt, max_tokens=5)
+        self.assertEqual(code, 502)
+        self.assertIn("finish_reason=length", reply["error"]["message"])
         # Plain text callers retain normal streaming, without a JSON validation gate.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)
 
     def test_latex_escape_repair_is_opt_in_and_only_after_a_strict_failure(self):
-        # #2893: \alpha is not a JSON escape. Off by default: still a 502. On: one retry after the strict parse failed.
+        # #2893: \alpha is not a JSON escape. Off by default: still a 502. On: repaired cleanly inside strings.
         bad = r'{"answer":"the angle \alpha and \gamma_0"}'
         self.assertEqual(self.chat(bad, response_format={"type": "json_object"})[0], 502)
         self.assertEqual(self.chat(bad, response_format={"type": "json_object", "repair_latex_escapes": False})[0], 502)
@@ -126,6 +129,12 @@ class Structured(unittest.TestCase):
         # streaming asks for the same check before any content leaves
         _, raw = self.chat(bad, stream=True, response_format={"type": "json_object", "repair_latex_escapes": True})
         self.assertIn(r"\\alpha", raw)
+        # \beta and \frac inside strings are repaired as LaTeX macros rather than backspace/formfeed
+        macro = r'{"answer":"\beta + \frac{1}{2} + \forall x"}'
+        code, reply = self.chat(macro, response_format={"type": "json_object", "repair_latex_escapes": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]),
+                         {"answer": "\\beta + \\frac{1}{2} + \\forall x"})
         # the repair does not hide what is wrong with the answer itself
         fmt = {"type": "json_object", "repair_latex_escapes": True}
         for script in ('[]', r'{"x":NaN}', r'{"a":"\alpha","a":2}', 'no json at all', r'{"x":"\alpha'):
@@ -135,13 +144,29 @@ class Structured(unittest.TestCase):
     def test_latex_escape_repair_helper(self):
         fix = structured.repair_latex_escapes
         self.assertEqual(fix(r'{"a":"\alpha \gamma_0"}'), r'{"a":"\\alpha \\gamma_0"}')
-        for same in (r'{"a":"x\ny\t\"q\" \\ \/ \u00e9"}', '{"a": 1}', ''):
+        for same in (r'{"a":"x\ny\t\"q\" \\ \/ \b \f \u00e9"}', '{"a": 1}', ''):
             self.assertEqual(fix(same), same)
         self.assertEqual(fix(r'{"a":"\u12"}'), r'{"a":"\\u12"}')        # \u without four hex digits
         self.assertEqual(fix(r'{"a":"\\alpha"}'), r'{"a":"\\alpha"}')    # an escaped backslash is skipped as a pair
-        self.assertEqual(fix("\\"), "\\\\")                              # a lone trailing backslash
-        # \b is a valid escape: untouched, so it parses (as a backspace), as it does without the option
-        self.assertEqual(json.loads(fix(r'{"a":"\beta \alpha"}'))["a"], "\beta \\alpha")
+        self.assertEqual(fix('{"a":"\\'), '{"a":"\\\\')                  # a lone trailing backslash inside a string
+        self.assertEqual(fix('\\ {"a":"\\alpha"}'), '\\ {"a":"\\\\alpha"}')  # outside-string bytes stay untouched
+        # \b and \f followed by ASCII letters (\beta, \begin, \frac, \forall) are doubled as LaTeX macros
+        self.assertEqual(json.loads(fix(r'{"a":"\beta \frac{1}{2} \alpha"}'))["a"], r"\beta \frac{1}{2} \alpha")
+
+    def test_thinking_strip_and_unclosed_think_rejection(self):
+        self.assertEqual(
+            structured.extract_json('<think>Draft {"wrong": 1}</think>\n{"right": 2}'),
+            '{"right": 2}',
+        )
+        self.assertEqual(
+            structured.extract_json('Reasoning {"wrong": 1}</think>\n{"right": 2}'),
+            '{"right": 2}',
+        )
+        self.assertEqual(structured.extract_json('<think>Unclosed {"wrong": 1}'), '')
+        self.assertEqual(
+            structured.extract_json('{"literal_open": "<think>", "literal_close": "</think>"}'),
+            '{"literal_open": "<think>", "literal_close": "</think>"}',
+        )
 
     def test_the_repair_option_reaches_the_responses_format(self):
         from serve.responses import text_format
@@ -149,6 +174,7 @@ class Structured(unittest.TestCase):
                          {"type": "json_object", "repair_latex_escapes": True})
         self.assertEqual(text_format({"text": {"format": {"type": "json_object"}}}), {"type": "json_object"})
 
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
     def test_rejected_schema_does_not_load_the_engine_or_retry(self):
         with mock.patch.object(self.svc, "load") as load:
             code, _ = self.chat(response_format={"type": "json_schema"})
@@ -178,10 +204,13 @@ class Structured(unittest.TestCase):
             for fmt in formats:
                 with self.subTest(fmt=fmt):
                     self.assertEqual(self.chat(response_format=fmt)[0], 400)
-            self.assertEqual(self.chat(strata_mcp=True)[0], 400)
+            self.assertEqual(self.chat(response_format={"type": "json_object"}, strata_mcp=True)[0], 400)
+            if HAVE_JSONSCHEMA:
+                self.assertEqual(self.chat(strata_mcp=True)[0], 400)
             self.assertEqual(self.request("/v1/chat/completions", [])[0], 400)
             load.assert_not_called()
 
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
     def test_a_tool_call_passes_through_with_a_format(self):
         call = ("Let me look.\n</think>\n\nChecking.\n\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\n"
                 "cat a.txt\n</parameter>\n</function>\n</tool_call>")
@@ -200,6 +229,7 @@ class Structured(unittest.TestCase):
                     self.assertEqual(json.loads(message["tool_calls"][0]["function"]["arguments"]), {"cmd": "cat a.txt"})
         self.assertIn("applies only to your final answer", self.tok.decode(self.engine.last_prompt))
 
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
     def test_the_final_answer_with_tools_is_the_schema_object(self):
         code, reply = self.chat(tools=EXEC)
         self.assertEqual(code, 200, reply)
@@ -213,17 +243,21 @@ class Structured(unittest.TestCase):
         code, reply = self.chat('{"title":"Only a title"}', tools=EXEC)
         self.assertEqual((code, reply["error"]["code"]), (502, "structured_output_failed"))
 
-    def test_without_jsonschema_an_object_is_still_required(self):
-        # jsonschema is optional: without it json_schema answers are checked to be one JSON object, json_object
-        # never needs it, and nothing is imported at server start
+    def test_without_jsonschema_json_schema_fails_loud_while_json_object_works(self):
+        # Without jsonschema installed, json_schema fails loud before loading the engine; json_object stays stdlib-only.
+        with mock.patch.object(structured, "_jsonschema", False), mock.patch.object(self.svc, "load") as load:
+            code, reply = self.chat()
+            self.assertEqual((code, reply["error"]["code"]), (502, "structured_output_failed"))
+            self.assertIn("jsonschema", reply["error"]["message"])
+            load.assert_not_called()
         with mock.patch.object(structured, "_jsonschema", False):
-            self.assertEqual(self.chat()[0], 200)
+            self.assertEqual(self.chat('{"answer":4}', response_format={"type": "json_object"})[0], 200)
             for script in ("## Film Plan - Photobooth", "[1, 2]"):
-                code, reply = self.chat(script)
+                code, reply = self.chat(script, response_format={"type": "json_object"})
                 self.assertEqual(code, 502, script)
                 self.assertEqual(reply["error"]["code"], "structured_output_failed")
-            self.assertEqual(self.chat('{"answer":4}', response_format={"type": "json_object"})[0], 200)
 
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
     def test_root_unions_of_object_shapes_are_accepted(self):
         # A root anyOf of object shapes (sent by apps written against llama.cpp's grammar path) still means
         # "one JSON object", so it is accepted; a non-object answer is still refused.

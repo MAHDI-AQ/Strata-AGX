@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""Offline Hypothesis RuleBasedStateMachine (200x40, <45s) for Strata 3-Tier Session Lease,
+in-place monotonic delta append, NVMe v2 STRSESS persistence/reaper, and Zero-Radix symbol ban.
+
+Run via pytest or directly:
+    python3 terminal/tests/serving_gates/test_kv_nvme_state_machine.py --mode offline
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import logging
+import os
+import re
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from hypothesis import HealthCheck, settings, strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
+
+TERMINAL_DIR = Path(__file__).resolve().parents[2]
+REPO_ROOT = TERMINAL_DIR.parent
+if str(TERMINAL_DIR) not in sys.path:
+    sys.path.insert(0, str(TERMINAL_DIR))
+
+from serve.nvme_reaper import (  # noqa: E402
+    NvmeReaper,
+    STRSESS_V2_ALIGN_BYTES,
+    STRSESS_V2_FOOTER_BYTES,
+    STRSESS_V2_HEADER_BYTES,
+    STRSESS_V2_MAGIC,
+    STRSESS_V2_VERSION,
+    base_path,
+    normalize_nvme_key,
+    probe_strsess_v2_header,
+    session_hash64,
+    session_path,
+    tokens_hash64,
+    tokens_prefix64_hash64,
+)
+from serve.server import SessionLeaseRegistry  # noqa: E402
+from serve.session_router import (  # noqa: E402
+    BasePrefixSingleflight,
+    ResponseLineageStore,
+     clear_router_caches,
+    crc32_prefix,
+)
+
+
+SHARED_SYSTEM_PREFIX: tuple[int, ...] = tuple(1000 + i for i in range(64))
+NUM_AGENTS = 12
+NUM_VRAM_SLOTS = 8
+LIVE_PID = 12345
+DEAD_PID = 999999
+
+BANNED_RADIX_PAGED_PATTERN = re.compile(
+    r"\b("
+    r"RadixTree|RadixCache|RadixNode|"
+    r"PagedKV|PagedKVCache|PagedAttention|BlockTables|"
+    r"HiCache|PrefixTree"
+    r")\b"
+)
+
+
+def _agent_sid(agent_idx: int) -> str:
+    return f"sess_agent_{agent_idx:02d}"
+
+
+def _agent_key(agent_idx: int) -> str:
+    return hashlib.sha256(f"strata-agent-session-{agent_idx:02d}".encode("utf-8")).hexdigest()
+
+
+def _base_key(base_idx: int) -> str:
+    return hashlib.sha256(f"strata-immutable-base-{base_idx:02d}".encode("utf-8")).hexdigest()
+
+
+def _private_fact_token(agent_idx: int) -> int:
+    return 900_000 + agent_idx
+
+
+def _write_strsess_v2_atomic(root_dir: str, dst_path: str, tokens: list[int], mtime: float) -> int:
+    """Write a 4 KiB-aligned STRSESS v2 image via tmp/*.tmp + os.replace with verified header hash."""
+    tok_bytes = struct.pack(f"<{len(tokens)}I", *tokens)
+    raw_payload = struct.pack("<I", len(tokens)) + tok_bytes
+    pad_len = (-len(raw_payload)) % STRSESS_V2_ALIGN_BYTES
+    if len(raw_payload) + pad_len == 0:
+        pad_len = STRSESS_V2_ALIGN_BYTES
+    payload = raw_payload + (b"\x00" * pad_len)
+    total_bytes = STRSESS_V2_HEADER_BYTES + len(payload) + STRSESS_V2_FOOTER_BYTES
+    assert total_bytes % STRSESS_V2_ALIGN_BYTES == 0
+
+    hdr = bytearray(STRSESS_V2_HEADER_BYTES)
+    hdr[0:8] = STRSESS_V2_MAGIC
+    struct.pack_into("<II", hdr, 8, STRSESS_V2_VERSION, STRSESS_V2_HEADER_BYTES)
+    struct.pack_into("<Q", hdr, 40, len(tokens))
+    struct.pack_into("<Q", hdr, 64, total_bytes)
+    struct.pack_into("<Q", hdr, 184, tokens_hash64(tokens))
+    struct.pack_into("<Q", hdr, 224, tokens_prefix64_hash64(tokens))
+    hdr_checksum = session_hash64(hdr, 0)
+    struct.pack_into("<Q", hdr, 248, hdr_checksum)
+
+    footer = bytearray(STRSESS_V2_FOOTER_BYTES)
+    struct.pack_into("<Q", footer, 0, hdr_checksum)
+
+    tmp_dir = os.path.join(root_dir, "tmp")
+    os.makedirs(tmp_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+    tmp_path = os.path.join(tmp_dir, f"{LIVE_PID}_write_{os.path.basename(dst_path)}.tmp")
+    with open(tmp_path, "wb") as f:
+        f.write(hdr)
+        f.write(payload)
+        f.write(footer)
+    os.replace(tmp_path, dst_path)
+    os.utime(dst_path, (mtime, mtime))
+    return total_bytes
+
+
+def _read_strsess_v2_tokens(path: str) -> list[int]:
+    info = probe_strsess_v2_header(path, verify_checksum=True)
+    if info is None:
+        raise RuntimeError(f"Corrupt or unaligned STRSESS v2 header at {path}")
+    with open(path, "rb") as f:
+        f.seek(STRSESS_V2_HEADER_BYTES)
+        (n_tok,) = struct.unpack("<I", f.read(4))
+        if n_tok != info.seq_len:
+            raise RuntimeError(f"Token count mismatch: payload={n_tok} vs header={info.seq_len}")
+        toks = list(struct.unpack(f"<{n_tok}I", f.read(4 * n_tok)))
+    if tokens_hash64(toks) != info.token_hash64:
+        raise RuntimeError("Token hash mismatch after NVMe v2 restore")
+    if tokens_prefix64_hash64(toks) != info.prefix64_hash64:
+        raise RuntimeError("Prefix64 hash mismatch after NVMe v2 restore")
+    return toks
+
+
+def scan_source_for_banned_symbols(text: str, *, is_python: bool = False) -> list[str]:
+    """Detect banned Radix/PagedKV/HiCache architecture identifiers in code."""
+    hits: list[str] = []
+    if is_python:
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.append(node.name)
+            elif isinstance(node, ast.Name):
+                names.append(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.append(node.attr)
+            for nm in names:
+                if BANNED_RADIX_PAGED_PATTERN.search(nm):
+                    hits.append(nm)
+        return sorted(set(hits))
+
+    # Strip C/C++ comments before scanning identifiers so doc notes explaining the ban never mask/confuse code tokens
+    stripped = re.sub(r"//[^\n]*", "", text)
+    stripped = re.sub(r"/\*[\s\S]*?\*/", "", stripped)
+    return sorted({m.group(0) for m in BANNED_RADIX_PAGED_PATTERN.finditer(stripped)})
+
+
+class KvNvmeLeaseStateMachine(RuleBasedStateMachine):
+    """Stateful model-based verification of Strata's 3-Tier Session Lease + NVMe v2 persistence."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._serve_logger = logging.getLogger("strata.serve")
+        self._prev_log_level = self._serve_logger.level
+        self._serve_logger.setLevel(logging.WARNING)
+        self.tmpdir = tempfile.mkdtemp(prefix="strata_kv_nvme_sm_")
+        self.nvme_dir = os.path.join(self.tmpdir, "nvme_v2")
+        self.clock = 1_700_000_000.0
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "STRATA_NVME_PERSIST": "1",
+                "STRATA_NVME_V2_DIR": self.nvme_dir,
+            },
+            clear=False,
+        )
+        self._time_patch = mock.patch("serve.server.time.time", side_effect=lambda: self.clock)
+        self._env_patch.start()
+        self._time_patch.start()
+
+        clear_router_caches()
+        self.registry = SessionLeaseRegistry(default_ttl=600.0, cache_dir=self.nvme_dir)
+        self.reaper = NvmeReaper(
+            root_dir=self.nvme_dir,
+            ttl_sec=604800.0,
+            high_bytes=320_000,
+            low_bytes=192_000,
+            min_free_bytes=64 * 1024 * 1024,
+            touch_min_interval_sec=60.0,
+            pid_alive_fn=lambda pid: pid == LIVE_PID,
+            active_keys_fn=self.registry.active_nvme_keys,
+        )
+        self.reaper.ensure_dirs()
+        self.singleflight = BasePrefixSingleflight()
+        self.lineage = ResponseLineageStore(db_path=os.path.join(self.tmpdir, "lineage.sqlite"))
+
+        # Shadow oracle model
+        self.expected_tokens: dict[str, list[int]] = {}
+        self.expected_tier: dict[str, str] = {}
+        self.expected_slot: dict[str, int | None] = {}
+        self.expected_ram_exp: dict[str, float] = {}
+        self.nvme_on_disk: set[str] = set()
+        self.bases_on_disk: set[str] = set()
+        self.expected_responses: dict[str, tuple[str, int]] = {}
+        self.resp_seq = 0
+
+    def teardown(self) -> None:
+        try:
+            self.lineage.close(timeout=2.0)
+        finally:
+            self._time_patch.stop()
+            self._env_patch.stop()
+            self._serve_logger.setLevel(self._prev_log_level)
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    @initialize()
+    def init_cluster(self) -> None:
+        self.clock = 1_700_000_000.0
+
+    @rule(
+        agent_idx=st.integers(min_value=0, max_value=NUM_AGENTS - 1),
+        slot=st.integers(min_value=0, max_value=NUM_VRAM_SLOTS - 1),
+        delta=st.lists(st.integers(min_value=10, max_value=50000), min_size=4, max_size=16),
+    )
+    def acquire_or_append_monotonic_delta(self, agent_idx: int, slot: int, delta: list[int]) -> None:
+        sid = _agent_sid(agent_idx)
+        sk = _agent_key(agent_idx)
+        secret = _private_fact_token(agent_idx)
+
+        if sid not in self.expected_tokens:
+            new_tokens = list(SHARED_SYSTEM_PREFIX) + [secret] + list(delta)
+        else:
+            # In-place monotonic delta append: previous tokens stay immutable prefix
+            prev = self.expected_tokens[sid]
+            new_tokens = prev + list(delta)
+            assert new_tokens[: len(prev)] == prev
+
+        # Any other agent currently occupying `slot` in VRAM must demote to Tier-2 RAM (never to void)
+        for other_sid, other_slot in list(self.expected_slot.items()):
+            if other_sid != sid and other_slot == slot and self.expected_tier.get(other_sid) == "vram":
+                self.expected_tier[other_sid] = "ram"
+                self.expected_slot[other_sid] = None
+                self.expected_ram_exp[other_sid] = self.clock + self.registry.ram_ttl
+
+        lease = self.registry.acquire(
+            session_id=sid,
+            slot=slot,
+            held_count=len(new_tokens),
+            token_ids=new_tokens,
+            session_key=sk,
+        )
+        assert lease["tier"] == "vram"
+        assert lease["slot"] == slot
+
+        self.expected_tokens[sid] = new_tokens
+        self.expected_tier[sid] = "vram"
+        self.expected_slot[sid] = slot
+
+        self.resp_seq += 1
+        resp_id = f"resp_{self.resp_seq:06d}"
+        self.lineage.put_response(
+            response_id=resp_id,
+            session_key=sk,
+            session_id=sid,
+            seq_len=len(new_tokens),
+            prompt_crc32=crc32_prefix(new_tokens),
+        )
+        self.expected_responses[resp_id] = (sk, len(new_tokens))
+
+    @rule(base_idx=st.integers(min_value=0, max_value=1))
+    def publish_immutable_base_prefix(self, base_idx: int) -> None:
+        bkey = _base_key(base_idx)
+        assert self.singleflight.try_acquire(bkey) is True
+        # Second concurrent caller must observe singleflight lock
+        assert self.singleflight.try_acquire(bkey) is False
+        try:
+            bpath = base_path(self.nvme_dir, bkey)
+            base_tokens = list(SHARED_SYSTEM_PREFIX) + [700_000 + base_idx] * 16
+            _write_strsess_v2_atomic(self.nvme_dir, bpath, base_tokens, self.clock)
+            hdr = self.reaper.probe_key_header(bkey, is_base=True)
+            assert hdr is not None and hdr.seq_len == len(base_tokens)
+            self.bases_on_disk.add(normalize_nvme_key(bkey))
+        finally:
+            self.singleflight.release(bkey)
+        assert self.singleflight.try_acquire(bkey) is True
+        self.singleflight.release(bkey)
+
+    @rule(agent_idx=st.integers(min_value=0, max_value=NUM_AGENTS - 1))
+    def release_vram_lease_to_ram(self, agent_idx: int) -> None:
+        sid = _agent_sid(agent_idx)
+        if self.expected_tier.get(sid) != "vram":
+            return
+        self.registry.release(sid)
+        self.expected_tier[sid] = "ram"
+        self.expected_slot[sid] = None
+        self.expected_ram_exp[sid] = self.clock + self.registry.ram_ttl
+
+    @rule(agent_idx=st.integers(min_value=0, max_value=NUM_AGENTS - 1))
+    def park_ram_session_to_nvme(self, agent_idx: int) -> None:
+        sid = _agent_sid(agent_idx)
+        sk = _agent_key(agent_idx)
+        if self.expected_tier.get(sid) != "ram":
+            return
+        spath = session_path(self.nvme_dir, sk)
+        _write_strsess_v2_atomic(self.nvme_dir, spath, self.expected_tokens[sid], self.clock)
+        updated = self.registry.sync_cpp_evictions([sk])
+        assert updated == 1
+        self.expected_tier[sid] = "nvme"
+        self.expected_slot[sid] = None
+        self.nvme_on_disk.add(normalize_nvme_key(sk))
+
+    @rule(
+        agent_idx=st.integers(min_value=0, max_value=NUM_AGENTS - 1),
+        slot=st.integers(min_value=0, max_value=NUM_VRAM_SLOTS - 1),
+    )
+    def hydrate_nvme_session_with_active_pin_guard(self, agent_idx: int, slot: int) -> None:
+        sid = _agent_sid(agent_idx)
+        sk = _agent_key(agent_idx)
+        norm_sk = normalize_nvme_key(sk)
+        spath = session_path(self.nvme_dir, sk)
+        if norm_sk not in self.nvme_on_disk or not os.path.exists(spath):
+            return
+
+        # Pin hydration and run an adversarial reaper pass past 7-day TTL to verify active-hydration protection
+        self.registry.mark_hydrating(sk, True)
+        try:
+            assert norm_sk in self.registry.active_nvme_keys()
+            fake_statvfs = lambda _p: SimpleNamespace(f_bavail=2048, f_frsize=65536)
+            self.reaper.run_reap_pass(now=self.clock + 9 * 86400.0, statvfs_fn=fake_statvfs)
+            assert os.path.exists(spath), "Active hydrating STRSESS v2 file was illegally unlinked by reaper"
+
+            restored = _read_strsess_v2_tokens(spath)
+            assert restored == self.expected_tokens[sid]
+            assert restored[len(SHARED_SYSTEM_PREFIX)] == _private_fact_token(agent_idx)
+            for other in range(NUM_AGENTS):
+                if other != agent_idx:
+                    assert _private_fact_token(other) not in restored, "Cross-agent private fact leak!"
+        finally:
+            self.registry.mark_hydrating(sk, False)
+
+        for other_sid, other_slot in list(self.expected_slot.items()):
+            if other_sid != sid and other_slot == slot and self.expected_tier.get(other_sid) == "vram":
+                self.expected_tier[other_sid] = "ram"
+                self.expected_slot[other_sid] = None
+                self.expected_ram_exp[other_sid] = self.clock + self.registry.ram_ttl
+
+        self.registry.acquire(
+            session_id=sid,
+            slot=slot,
+            held_count=len(restored),
+            token_ids=restored,
+            session_key=sk,
+        )
+        self.reaper.touch_key(sk, is_base=False, now=self.clock)
+        self.expected_tier[sid] = "vram"
+        self.expected_slot[sid] = slot
+
+    @rule(
+        dt=st.sampled_from([30.0, 400.0, 2000.0, 86400.0 * 8]),
+        low_free_space=st.booleans(),
+    )
+    def advance_clock_and_reap(self, dt: float, low_free_space: bool) -> None:
+        # Plant one dead-PID tmp orphan (must be swept) and one live-PID tmp file (must survive if fresh)
+        tmp_dir = os.path.join(self.nvme_dir, "tmp")
+        dead_tmp = os.path.join(tmp_dir, f"{DEAD_PID}_orphan.tmp")
+        live_tmp = os.path.join(tmp_dir, f"{LIVE_PID}_inflight.tmp")
+        Path(dead_tmp).write_bytes(b"x" * 64)
+        Path(live_tmp).write_bytes(b"y" * 64)
+        os.utime(dead_tmp, (self.clock - 120.0, self.clock - 120.0))
+        os.utime(live_tmp, (self.clock + dt, self.clock + dt))
+
+        self.clock += dt
+        protected_before = set(self.registry.active_nvme_keys())
+        free_bytes = (16 * 1024 * 1024) if low_free_space else (512 * 1024 * 1024)
+        fake_statvfs = lambda _p: SimpleNamespace(f_bavail=free_bytes // 4096, f_frsize=4096)
+
+        self.reaper.run_reap_pass(now=self.clock, statvfs_fn=fake_statvfs)
+
+        assert not os.path.exists(dead_tmp), "Dead-PID orphan .tmp was not swept"
+        assert os.path.exists(live_tmp), "Live-PID .tmp was prematurely unlinked"
+        os.unlink(live_tmp)
+
+        # Every protected active key that was on disk before reap MUST still exist on disk
+        for pk in list(self.nvme_on_disk):
+            spath = session_path(self.nvme_dir, pk)
+            if pk in protected_before:
+                assert os.path.exists(spath), f"Protected active key {pk} was unlinked by reaper"
+            elif not os.path.exists(spath):
+                self.nvme_on_disk.discard(pk)
+
+        for bk in list(self.bases_on_disk):
+            if not os.path.exists(base_path(self.nvme_dir, bk)):
+                self.bases_on_disk.discard(bk)
+
+    @invariant()
+    def check_3tier_lease_and_nvme_invariants(self) -> None:
+        seen_slots: dict[int, str] = {}
+        for sid, tier in self.expected_tier.items():
+            actual = self.registry.leases.get(sid)
+            assert actual is not None, f"Session {sid} vanished to the void"
+            assert actual["tier"] == tier, f"Tier mismatch for {sid}: actual={actual['tier']} expected={tier}"
+            assert actual["slot"] == self.expected_slot[sid]
+            if tier == "vram":
+                slot = actual["slot"]
+                assert slot is not None and 0 <= slot < NUM_VRAM_SLOTS
+                assert slot not in seen_slots, f"VRAM slot {slot} double-leased to {seen_slots[slot]} and {sid}"
+                seen_slots[slot] = sid
+                assert actual["held_count"] == len(self.expected_tokens[sid])
+
+        # Every on-disk STRSESS v2 image must remain 4 KiB-aligned with valid checksum
+        for sk in self.nvme_on_disk:
+            p = session_path(self.nvme_dir, sk)
+            st_info = os.stat(p)
+            assert st_info.st_size % STRSESS_V2_ALIGN_BYTES == 0
+            assert probe_strsess_v2_header(p, verify_checksum=True) is not None
+
+        for resp_id, (exp_sk, exp_cnt) in self.expected_responses.items():
+            row = self.lineage.get_response(resp_id)
+            assert row is not None
+            assert row["session_key"] == exp_sk
+            assert row["seq_len"] == exp_cnt
+
+
+TestKvNvmeStateful = KvNvmeLeaseStateMachine.TestCase
+TestKvNvmeStateful.settings = settings(
+    max_examples=200,
+    stateful_step_count=40,
+    deadline=None,
+    derandomize=True,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+
+
+class TestZeroRadixAndPagedKvSymbolBan(unittest.TestCase):
+    """Enforces permanent architectural ban on RadixTree, PagedKV, and HiCache across Strata."""
+
+    def test_scanner_catches_synthetic_radix_and_paged_kv_symbols(self) -> None:
+        self.assertEqual(
+            scan_source_for_banned_symbols("class RadixTree:\n    pass\n", is_python=True),
+            ["RadixTree"],
+        )
+        self.assertEqual(
+            scan_source_for_banned_symbols("// Zero-Radix note\nstruct PagedKVCache { int x; };", is_python=False),
+            ["PagedKVCache"],
+        )
+        self.assertEqual(
+            scan_source_for_banned_symbols("# Zero-Radix Base-Prefix Extraction\nx = 1\n", is_python=True),
+            [],
+        )
+
+    def test_zero_radix_and_paged_kv_symbols_across_engine_and_serve(self) -> None:
+        roots = [
+            REPO_ROOT / "engine" / "include",
+            REPO_ROOT / "engine" / "src",
+            REPO_ROOT / "terminal" / "serve",
+        ]
+        code_exts = {".h", ".hpp", ".cuh", ".cpp", ".cu", ".py"}
+        scanned = 0
+        violations: list[tuple[str, list[str]]] = []
+
+        for root in roots:
+            if not root.exists():
+                continue
+            for path in sorted(root.rglob("*")):
+                if not path.is_file() or path.suffix not in code_exts:
+                    continue
+                if "__pycache__" in path.parts or path.name.startswith("test_"):
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                hits = scan_source_for_banned_symbols(text, is_python=(path.suffix == ".py"))
+                scanned += 1
+                if hits:
+                    violations.append((str(path.relative_to(REPO_ROOT)), hits))
+
+        self.assertGreaterEqual(scanned, 50, f"Expected >=50 source files scanned, got {scanned}")
+        self.assertEqual(violations, [], f"Banned Radix/PagedKV/HiCache symbols detected: {violations}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Strata KV/NVMe Hypothesis state-machine & Zero-Radix gate")
+    parser.add_argument("--mode", choices=("offline",), default="offline", help="Execution mode (offline model-based)")
+    parser.add_argument("--max-examples", type=int, default=200)
+    parser.add_argument("--stateful-step-count", type=int, default=40)
+    args, remaining = parser.parse_known_args(argv)
+
+    TestKvNvmeStateful.settings = settings(
+        max_examples=args.max_examples,
+        stateful_step_count=args.stateful_step_count,
+        deadline=None,
+        derandomize=True,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    suite = unittest.TestSuite(
+        [
+            unittest.defaultTestLoader.loadTestsFromTestCase(TestZeroRadixAndPagedKvSymbolBan),
+            unittest.defaultTestLoader.loadTestsFromTestCase(TestKvNvmeStateful),
+        ]
+    )
+    runner = unittest.TextTestRunner(verbosity=2)
+    result = runner.run(suite)
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
