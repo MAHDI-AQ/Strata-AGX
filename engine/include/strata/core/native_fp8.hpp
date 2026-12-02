@@ -42,7 +42,9 @@ struct NativeEmbedFp8State {
 
 bool init_native_head_fp8(NativeHeadFp8State& state, const void* src_weights, int type, int K, int V, int device, std::string& err);
 void free_native_head_fp8(NativeHeadFp8State& state);
-bool run_native_head_fp8(const NativeHeadFp8State& state, const float* mixed, float* logits, int32_t* out_tokens, int T, void* stream, std::string& err, float temperature = 0.0f, bool spec_gumbel = false, uint64_t seed = 0, uint64_t counter = 0);
+bool run_native_head_fp8(const NativeHeadFp8State& state, const float* mixed, float* logits, int32_t* out_tokens, int T, void* stream, std::string& err, float temperature = 0.0f, bool spec_gumbel = false, uint64_t seed = 0, uint64_t counter = 0, bool requires_dram_logits = false);
+uint64_t native_head_fp8_dram_guard_hits() noexcept;
+void reset_native_head_fp8_dram_guard_hits() noexcept;
 
 bool init_native_embed_fp8(NativeEmbedFp8State& state, const void* src_weights, int type, int K, int V, const void* gamma_weights, int device, std::string& err);
 void free_native_embed_fp8(NativeEmbedFp8State& state);

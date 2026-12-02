@@ -28,7 +28,7 @@ public:
     bool on_host() const { return host_ != nullptr; }
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     bool is_fp8() const { return fp8_.enabled; }
-    bool run_fp8(const float* mixed, float* logits, int32_t* out_tokens, int T, void* stream, std::string& err, float temperature = 0.0f, bool spec_gumbel = false, uint64_t seed = 0, uint64_t counter = 0) const;
+    bool run_fp8(const float* mixed, float* logits, int32_t* out_tokens, int T, void* stream, std::string& err, float temperature = 0.0f, bool spec_gumbel = false, uint64_t seed = 0, uint64_t counter = 0, bool requires_dram_logits = false) const;
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_ != nullptr || fp8_.enabled; }
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.

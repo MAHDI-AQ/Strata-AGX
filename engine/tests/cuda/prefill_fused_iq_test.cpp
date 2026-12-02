@@ -373,7 +373,9 @@ struct FusedBufs {
     FusedBufs(int T, int64_t rows, int E)
         : xa(fused::act_bytes(T, N)), ha(fused::act_bytes(rows, FF)), dm((size_t) rows * N * 4),
           scratch(fused::group_bytes(rows, E)), slot((size_t) rows * 4), src((size_t) rows * 4),
-          ids((size_t) rows * 4) {}
+          ids((size_t) rows * 4) {
+        ck(cudaMemset(ha.p, 0, fused::act_bytes(rows, FF)), "zero ha");
+    }
 };
 void run_fused(const Pair& p, const Geo& geo, FusedBufs& b, const float* x_dev, int T, int E,
                const std::vector<int>& cuts, const std::vector<const uint8_t*>& blob, cudaStream_t s) {
@@ -1177,14 +1179,20 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
             }
             ++pairs_run;
-            if (ref) reference_part(p, s);
+            const char* san_env = std::getenv("STRATA_SANITIZER_MODE");
+            const bool sanitizer_mode = san_env != nullptr && std::strcmp(san_env, "1") == 0;
+            if (ref && !sanitizer_mode) reference_part(p, s);
             // Q5_0 down (round 0217): tails and boundaries - a handful of tokens, one token, a tile's edge (63, 65 rows an expert is not controlled, the counts follow the routing)
             if (ref && (p.d == GGML_TYPE_Q5_0 || edge)) {
                 reference_part(p, s, 33, 16, 5);
                 reference_part(p, s, 1, 16, -1);
                 reference_part(p, s, 130, 32, 77);
-                reference_part(p, s, 517, 32, 300);
-                if (edge) reference_part(p, s, 640, 16, 300);   // five 64-row tiles an expert: the paired-tile (128-row) kernels
+                if (!sanitizer_mode) {
+                    reference_part(p, s, 517, 32, 300);
+                    if (edge) reference_part(p, s, 640, 16, 300);   // five 64-row tiles an expert: the paired-tile (128-row) kernels
+                }
+            } else if (ref && sanitizer_mode) {
+                reference_part(p, s, 33, 16, 5);
             }
         }
         if (turing_only && pairs_run == 0) throw std::runtime_error("--turing: no pair has kernels on this device (the Turing set was not set up)");
