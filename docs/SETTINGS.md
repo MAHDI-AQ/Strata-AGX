@@ -529,3 +529,26 @@ version made it the default.
 | `STRATA_UMA_PIN_CAP` | on / off | AMD | - | [BATCHING.md](BATCHING.md) |
 | `STRATA_UMA_RESERVE_GIB` | on / off | NVIDIA and AMD | - | [release-notes-0.2.2.md](release-notes-0.2.2.md), [STRIX_HALO.md](STRIX_HALO.md) |
 | `STRATA_XN_F16` | on / off | NVIDIA and AMD | - | [DETAILS.md](DETAILS.md) |
+
+## Serve-side image reader switches (Terminal)
+
+These two are read by the Terminal's serve loop (`terminal/serve/server.py`), not the C++ engine, so they are not in the
+engine settings register above. They are off unless set; with them unset the image reader behaves exactly as before.
+
+| Setting | Value | Default | Effect |
+|---|---|---|---|
+| `STRATA_VISION_LAZY` | on / off | off | `1` makes the image reader elastic: it starts with the first picture and stops after an idle window, instead of staying resident. |
+| `STRATA_VISION_IDLE_S` | number | `300` | With `STRATA_VISION_LAZY=1`, the idle seconds before the elastic image reader stops. A tool-image turn refreshes the idle clock just as a user-image turn does, so a tool picture no longer unloads the reader on the next idle poll. |
+
+## Serve-side admission & session switches (Terminal)
+
+These switches are read by the Python serving router and batch-admission coordinator (`terminal/serve/server.py` and
+`terminal/serve/session_router.py`), not the C++ engine, so they are not listed in `terminal/data/settings-register.json`.
+All four default to off (`0`), keeping the unflagged serving path byte-identical.
+
+| Setting | Value | Default | Effect |
+|---|---|---|---|
+| `STRATA_BADMIT_STEAL_IDLE_LEASE` | on / off | off | `1` adds a second pass to `BADMIT` cohort slot selection under `STRATA_STRICT_SESSION_LEASE=1`: after strict lease-affinity placement, remaining cohort members may steal the oldest idle (`!slot_busy`) leased slot and demote that lease cleanly to Tier-2 host RAM. |
+| `STRATA_BATCH_ADMIT_PREP_WINDOW_MS` | number | `0` | Millisecond bound (for example `80`) keeping arriving requests visible in `_pre_admit` across prompt preparation, session resolution, base-prefix extraction, and pre-admit NVMe hydration via `AdmissionPrepGuard`. Extends cohort formation only while `_pre_admit > 0`, so lone `c=1` turns incur `0 ms` wait. |
+| `STRATA_HASH_V2_PREHYDRATE` | on / off | off | `1` resolves headerless `STRATA_SESSION_HASH_V2=1` lineage aliases before `Service.prepare()` so `STRATA_NVME_PREHYDRATE_OVERLAP=1` overlaps NVMe hydration with prompt preparation, pre-warming the prefix token cache on turn completion and reusing `prompt_tokens` without double-tokenization. |
+| `STRATA_SLOT_HELD_FAST_META` | on / off | off | `1` caches `(len, prefix64_hash64, crc32, last_turn_idx)` metadata per batch slot in `_set_slot_held` so `_estimate_uncached_len` and VRAM lease checks run in `O(1)` without copying or reversing long token histories. |
