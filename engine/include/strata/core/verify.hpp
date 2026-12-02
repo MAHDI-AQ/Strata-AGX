@@ -303,6 +303,26 @@ public:
     /// of milliseconds that are not the round's cost: the pipelined slot groups' draft policy leaves such times out.
     static uint64_t graphs_made() { return graphs_made_counter().load(std::memory_order_relaxed); }
 
+    struct UploadErrorStats {
+        uint64_t oom_recoveries = 0;
+        uint64_t fatal_propagations = 0;
+        int64_t live_execs = 0;
+    };
+    using TestGraphUploadHook = void (*)(int call_index, const char* site, cudaError_t& upload_err, cudaError_t& sync_err);
+    static UploadErrorStats upload_error_stats() noexcept;
+    static void reset_upload_error_stats() noexcept;
+    static void set_test_graph_upload_hook(TestGraphUploadHook hook) noexcept;
+    bool test_init_minimal(int device, int max_t, std::string& err);
+    bool test_capture_window_graph(int T, cudaGraph_t graph, std::string& err);
+    bool test_capture_commit_graph(cudaGraph_t graph, std::string& err);
+    bool test_capture_batch_graph(int slot_id, uint64_t use_stamp, cudaGraph_t graph, std::string& err);
+    cudaGraphExec_t test_window_exec(int T) const noexcept {
+        return (T >= 0 && T <= strata::kernels::kVerifyLongT) ? exec_[0][T] : nullptr;
+    }
+    cudaGraphExec_t test_commit_exec() const noexcept { return commit_exec_; }
+    cudaGraphExec_t test_batch_exec(int slot_id) const noexcept;
+    bool last_capture_oom() const noexcept { return capture_oom_; }
+
     // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
     // [base, base + S) is launched on ONE stage with its commit right behind it on the stage's stream (a batch window
     // keeps every row, so the commit needs no host decision), and the host serves the rings of every stage that has
@@ -661,6 +681,9 @@ private:
     }
     /// Free the graph of the largest window size other than `keep_t` (and the prelaunched one); `evicted`: there was one.
     bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
+    bool upload_window_or_commit(cudaGraphExec_t& ex, int keep_t, const char* what, std::string& err,
+                                 bool log_window_ms = false,
+                                 std::chrono::steady_clock::time_point cap_t0 = {});
     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another
     // STRATA_GRAPH_PRIO (record_window / capture): the captured tails of the priority streams at their joins and the
     // main stream's tails at their forks, so that a capture that dropped the stream priorities can be repaired per

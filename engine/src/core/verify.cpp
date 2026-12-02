@@ -760,35 +760,83 @@ void Verifier::diag(std::FILE* f) const {
 }
 
 
+namespace {
+std::atomic<uint64_t> g_upload_oom_recoveries{0};
+std::atomic<uint64_t> g_upload_fatal_propagations{0};
+std::atomic<int64_t> g_live_graph_execs{0};
+std::atomic<int> g_upload_hook_calls{0};
+std::atomic<Verifier::TestGraphUploadHook> g_test_upload_hook{nullptr};
+
+inline void destroy_graph_exec_tracked(cudaGraphExec_t& e) noexcept {
+    if (e != nullptr) {
+        (void) cudaGraphExecDestroy(e);
+        e = nullptr;
+        g_live_graph_execs.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+
+inline void destroy_graph_exec_ptr_tracked(cudaGraphExec_t e) noexcept {
+    if (e != nullptr) {
+        (void) cudaGraphExecDestroy(e);
+        g_live_graph_execs.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+
+inline cudaError_t classify_upload_sync_error(cudaError_t ue, cudaError_t us) noexcept {
+    // Non-OOM fatal errors take strict precedence over OOM so a fatal sync/upload fault is never masked as OOM.
+    if (ue != cudaSuccess && ue != cudaErrorMemoryAllocation) return ue;
+    if (us != cudaSuccess && us != cudaErrorMemoryAllocation) return us;
+    return ue != cudaSuccess ? ue : us;
+}
+
+inline void run_graph_upload_and_sync(cudaGraphExec_t ex, cudaStream_t cs, const char* site,
+                                      cudaError_t& ue, cudaError_t& us) noexcept {
+    auto hook = g_test_upload_hook.load(std::memory_order_acquire);
+    if (hook == nullptr) {
+        ue = cudaGraphUpload(ex, cs);
+        us = (ue == cudaSuccess) ? cudaStreamSynchronize(cs) : cudaSuccess;
+        return;
+    }
+    const int idx = g_upload_hook_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    ue = cudaSuccess;
+    us = cudaSuccess;
+    hook(idx, site, ue, us);
+    if (ue == cudaSuccess && us == cudaSuccess) {
+        ue = cudaGraphUpload(ex, cs);
+        us = (ue == cudaSuccess) ? cudaStreamSynchronize(cs) : cudaSuccess;
+    }
+}
+}  // namespace
+
 void Verifier::invalidate_graphs() {
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     for (auto& row : exec_)
         for (auto& e : row)
-            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+            destroy_graph_exec_tracked(e);
     for (auto& row : exec_nr_)
         for (auto& e : row)
-            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+            destroy_graph_exec_tracked(e);
     for (auto& row : exec_no_head_)
         for (auto& e : row)
-            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-    if (commit_exec_) { cudaGraphExecDestroy(commit_exec_); commit_exec_ = nullptr; }
+            destroy_graph_exec_tracked(e);
+    destroy_graph_exec_tracked(commit_exec_);
     for (auto& kv : exec_bm_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
+        destroy_graph_exec_ptr_tracked(kv.second);
     exec_bm_.clear();
     for (auto& kv : exec_bm_long_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
+        destroy_graph_exec_ptr_tracked(kv.second);
     exec_bm_long_.clear();
     for (auto& kv : commit_bm_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
+        destroy_graph_exec_ptr_tracked(kv.second);
     commit_bm_.clear();
     for (auto* m : {&save_bm_, &dcommit_bm_}) {
         for (auto& kv : *m)
-            if (kv.second) cudaGraphExecDestroy(kv.second);
+            destroy_graph_exec_ptr_tracked(kv.second);
         m->clear();
     }
     for (auto& rg : retired_graphs_) {
-        for (auto* e : rg.exec) if (e) cudaGraphExecDestroy(e);
+        for (auto*& e : rg.exec) destroy_graph_exec_tracked(e);
         if (rg.done) cudaEventDestroy(rg.done);
     }
     retired_graphs_.clear();
@@ -816,27 +864,27 @@ Verifier::~Verifier() {
     if (ev_sample_) { cudaEventDestroy(ev_sample_); ev_sample_ = nullptr; }
     for (auto& row : exec_)
         for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
+            destroy_graph_exec_tracked(e);
     for (auto& row : exec_nr_)
         for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
+            destroy_graph_exec_tracked(e);
     for (auto& row : exec_no_head_)
         for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
-    if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+            destroy_graph_exec_tracked(e);
+    destroy_graph_exec_tracked(commit_exec_);
     for (auto& kv : exec_bm_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
+        destroy_graph_exec_ptr_tracked(kv.second);
     for (auto& kv : exec_bm_long_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
+        destroy_graph_exec_ptr_tracked(kv.second);
     for (auto& kv : commit_bm_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
+        destroy_graph_exec_ptr_tracked(kv.second);
     if (arena_b_) cudaFree(arena_b_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     for (auto* m : {&save_bm_, &dcommit_bm_})
         for (auto& kv : *m)
-            if (kv.second) cudaGraphExecDestroy(kv.second);
+            destroy_graph_exec_ptr_tracked(kv.second);
     for (auto& rg : retired_graphs_) {
-        for (auto* e : rg.exec) if (e) cudaGraphExecDestroy(e);
+        for (auto*& e : rg.exec) destroy_graph_exec_tracked(e);
         if (rg.done) cudaEventDestroy(rg.done);
     }
     for (auto* ev : retire_event_pool_) if (ev) cudaEventDestroy(ev);
@@ -3408,18 +3456,7 @@ bool Verifier::capture(int T, std::string& err) {
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
-    const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
-    const cudaError_t us = cudaStreamSynchronize(cs_);
-    std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", T,
-                 cudaGetErrorString(ue), cudaGetErrorString(us),
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count());
-    // The upload only warms the graph; the first launch does it otherwise. A failed one (out of memory on a full card)
-    // must not stay pending: the next kernel wrapper's cudaGetLastError would read it and end the engine (#3702).
-    if (ue != cudaSuccess || us != cudaSuccess) {
-        (void) cudaGetLastError();
-        std::fprintf(stderr, "strata verify: the %d-token window's upload was skipped (the first launch does it)\n", T);
-    }
-    return true;
+    return upload_window_or_commit(exec_t, T, "verify: window upload: ", err, true, cap_t0);
 }
 
 bool Verifier::capture_commit(std::string& err) {
@@ -3557,7 +3594,8 @@ bool Verifier::capture_commit(std::string& err) {
     // it reports is the instantiate's own)
     const bool made = instantiate_evicting(commit_exec_, graph, {}, "verify: commit instantiate: ", err, 0);
     cudaGraphDestroy(graph);
-    return made;
+    if (!made) return false;
+    return upload_window_or_commit(commit_exec_, 0, "verify: commit upload: ", err, false, {});
 }
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
@@ -5385,8 +5423,8 @@ bool Verifier::drain_retired_graphs(bool wait_one, std::string& err) {
             err = std::string("verify: retired graph event failed: ") + cudaGetErrorString(qe);
             return false;
         }
-        for (auto* e : rg.exec) {
-            if (e) cudaGraphExecDestroy(e);
+        for (auto*& e : rg.exec) {
+            destroy_graph_exec_tracked(e);
         }
         retire_event_pool_.push_back(rg.done);
         retired_graphs_.pop_front();
@@ -5451,19 +5489,19 @@ bool Verifier::evict_batch_graph(const BatchKey& keep, bool& evicted, std::strin
     for (auto* em : {&exec_bm_, &exec_bm_long_}) {
         auto eit = em->find(old_key);
         if (eit != em->end()) {
-            if (eit->second) cudaGraphExecDestroy(eit->second);
+            destroy_graph_exec_ptr_tracked(eit->second);
             em->erase(eit);
         }
     }
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
-        if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
+        destroy_graph_exec_ptr_tracked(commit_old->second);
         commit_bm_.erase(commit_old);
     }
     for (auto* dm : {&save_bm_, &dcommit_bm_}) {
         auto dit = dm->find(old_key);
         if (dit != dm->end()) {
-            if (dit->second) cudaGraphExecDestroy(dit->second);
+            destroy_graph_exec_ptr_tracked(dit->second);
             dm->erase(dit);
         }
     }
@@ -5485,8 +5523,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
                 if (*e != nullptr) {
-                    (void) cudaGraphExecDestroy(*e);
-                    *e = nullptr;
+                    destroy_graph_exec_tracked(*e);
                     ++dropped;
                 }
             launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
@@ -5507,8 +5544,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
         return false;
     }
     cudaGraphExec_t& e = use_no_head_graph() ? exec_no_head_[sel_long_][victim] : (ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim]);
-    cudaGraphExecDestroy(e);
-    e = nullptr;
+    destroy_graph_exec_tracked(e);
     (use_no_head_graph() ? launched_no_head_ : (ar_off_ ? launched_nr_ : launched_))[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
     evicted = true;
     return true;
@@ -5665,48 +5701,201 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
         err = std::string(what) + cudaGetErrorString(ie);
         return false;
     }
+    g_live_graph_execs.fetch_add(1, std::memory_order_relaxed);
     ex = got;
     return true;
 }
 
-bool Verifier::upload_evicting(cudaGraphExec_t& ex, const BatchKey& key, const char* what, std::string& err) {
+bool Verifier::upload_window_or_commit(cudaGraphExec_t& ex, int keep_t, const char* what, std::string& err,
+                                       bool log_window_ms, std::chrono::steady_clock::time_point cap_t0) {
     if (ex == nullptr) { err = std::string(what) + "no graph was instantiated"; return false; }
-    const bool async_upload = graph_key_collapse_on();
-    cudaError_t ue = cudaGraphUpload(ex, cs_);
-    cudaError_t us = async_upload ? cudaSuccess : cudaStreamSynchronize(cs_);
-    if ((ue == cudaErrorMemoryAllocation || us == cudaErrorMemoryAllocation) && async_upload) {
+    cudaError_t ue = cudaSuccess, us = cudaSuccess;
+    run_graph_upload_and_sync(ex, cs_, what, ue, us);
+    if (log_window_ms) {
+        std::fprintf(stderr, "strata verify: captured the %d-token window (upload %s, sync %s) in %.1f ms\n", keep_t,
+                     cudaGetErrorString(ue), cudaGetErrorString(us),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count());
+    }
+    cudaError_t fe = classify_upload_sync_error(ue, us);
+    if (fe == cudaSuccess) return true;
+    if (fe == cudaErrorMemoryAllocation) {
         (void) cudaGetLastError();
-        if (!drain_retired_graphs(true, err)) {
-            cudaGraphExecDestroy(ex);
-            ex = nullptr;
+        g_upload_oom_recoveries.fetch_add(1, std::memory_order_relaxed);
+        bool freed_any = false;
+        if (graph_key_collapse_on() && !retired_graphs_.empty()) {
+            if (!drain_retired_graphs(true, err)) {
+                destroy_graph_exec_tracked(ex);
+                return false;
+            }
+            freed_any = true;
+        }
+        bool evicted_b = false;
+        if (!evict_batch_graph({}, evicted_b, err)) {
+            destroy_graph_exec_tracked(ex);
             return false;
         }
-        ue = cudaGraphUpload(ex, cs_);
+        if (evicted_b && graph_key_collapse_on() && !retired_graphs_.empty() && !drain_retired_graphs(true, err)) {
+            destroy_graph_exec_tracked(ex);
+            return false;
+        }
+        freed_any = freed_any || evicted_b;
+        if (keep_t > 0) {
+            bool evicted_w = false;
+            if (!evict_window_graph(keep_t, evicted_w, err)) {
+                destroy_graph_exec_tracked(ex);
+                return false;
+            }
+            freed_any = freed_any || evicted_w;
+        }
+        if (freed_any) {
+            run_graph_upload_and_sync(ex, cs_, what, ue, us);
+            fe = classify_upload_sync_error(ue, us);
+            if (fe == cudaSuccess) return true;
+        }
+        if (fe == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            if (log_window_ms) {
+                std::fprintf(stderr, "strata verify: the %d-token window's upload was skipped (the first launch does it)\n",
+                             keep_t);
+            }
+            return true;
+        }
     }
-    if (ue == cudaErrorMemoryAllocation || us == cudaErrorMemoryAllocation) {
+    // Fatal non-OOM CUDA upload/sync error: never swallow, destroy exec handle, propagate failure.
+    g_upload_fatal_propagations.fetch_add(1, std::memory_order_relaxed);
+    err = std::string(what) + cudaGetErrorString(fe);
+    destroy_graph_exec_tracked(ex);
+    return false;
+}
+
+bool Verifier::upload_evicting(cudaGraphExec_t& ex, const BatchKey& key, const char* what, std::string& err) {
+    if (ex == nullptr) { err = std::string(what) + "no graph was instantiated"; return false; }
+    capture_oom_ = false;
+    cudaError_t ue = cudaSuccess, us = cudaSuccess;
+    run_graph_upload_and_sync(ex, cs_, what, ue, us);
+    cudaError_t fe = classify_upload_sync_error(ue, us);
+    if (fe == cudaErrorMemoryAllocation && graph_key_collapse_on() && !retired_graphs_.empty()) {
         (void) cudaGetLastError();
+        g_upload_oom_recoveries.fetch_add(1, std::memory_order_relaxed);
+        if (!drain_retired_graphs(true, err)) {
+            destroy_graph_exec_tracked(ex);
+            return false;
+        }
+        run_graph_upload_and_sync(ex, cs_, what, ue, us);
+        fe = classify_upload_sync_error(ue, us);
+    }
+    if (fe == cudaErrorMemoryAllocation) {
+        (void) cudaGetLastError();
+        g_upload_oom_recoveries.fetch_add(1, std::memory_order_relaxed);
         bool evicted = false;
         if (!evict_batch_graph(key, evicted, err)) {
-            cudaGraphExecDestroy(ex);
-            ex = nullptr;
+            destroy_graph_exec_tracked(ex);
             return false;
         }
         if (evicted) {
+            if (graph_key_collapse_on() && !retired_graphs_.empty() && !drain_retired_graphs(true, err)) {
+                destroy_graph_exec_tracked(ex);
+                return false;
+            }
             std::fprintf(stderr, "strata verify: %s out of memory; freed an older batch layout and retried\n", what);
-            ue = cudaGraphUpload(ex, cs_);
-            us = async_upload ? cudaSuccess : cudaStreamSynchronize(cs_);
+            run_graph_upload_and_sync(ex, cs_, what, ue, us);
+            fe = classify_upload_sync_error(ue, us);
         }
     }
-    if (ue != cudaSuccess || us != cudaSuccess) {
+    if (fe != cudaSuccess) {
         std::fprintf(stderr, "strata verify: %s upload %s, sync %s (the graph will be recaptured)\n", what,
                      cudaGetErrorString(ue), cudaGetErrorString(us));
-        err = std::string(what) + cudaGetErrorString(ue != cudaSuccess ? ue : us);
-        (void) cudaGetLastError();
-        cudaGraphExecDestroy(ex);
-        ex = nullptr;
+        capture_oom_ = (fe == cudaErrorMemoryAllocation);
+        if (capture_oom_) {
+            (void) cudaGetLastError();
+        } else {
+            g_upload_fatal_propagations.fetch_add(1, std::memory_order_relaxed);
+        }
+        err = std::string(what) + cudaGetErrorString(fe);
+        destroy_graph_exec_tracked(ex);
         return false;
     }
     return true;
+}
+
+Verifier::UploadErrorStats Verifier::upload_error_stats() noexcept {
+    return UploadErrorStats{
+        g_upload_oom_recoveries.load(std::memory_order_relaxed),
+        g_upload_fatal_propagations.load(std::memory_order_relaxed),
+        g_live_graph_execs.load(std::memory_order_relaxed),
+    };
+}
+
+void Verifier::reset_upload_error_stats() noexcept {
+    g_upload_oom_recoveries.store(0, std::memory_order_relaxed);
+    g_upload_fatal_propagations.store(0, std::memory_order_relaxed);
+    g_upload_hook_calls.store(0, std::memory_order_relaxed);
+}
+
+void Verifier::set_test_graph_upload_hook(TestGraphUploadHook hook) noexcept {
+    g_upload_hook_calls.store(0, std::memory_order_relaxed);
+    g_test_upload_hook.store(hook, std::memory_order_release);
+}
+
+bool Verifier::test_init_minimal(int device, int max_t, std::string& err) {
+    device_ = device;
+    max_t_ = std::max(1, std::min<int>(max_t, strata::kernels::kWindowMaxT));
+    const OnDevice on_device(device_);
+    if (cs_ == nullptr) {
+        const cudaError_t se = cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking);
+        if (se != cudaSuccess) {
+            err = std::string("verify: test stream create: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Verifier::test_capture_window_graph(int T, cudaGraph_t graph, std::string& err) {
+    if (T < 1 || T > max_t_) { err = "verify: invalid test window T"; return false; }
+    const OnDevice on_device(device_);
+    cudaGraphExec_t& exec_t = exec_[0][T];
+    destroy_graph_exec_tracked(exec_t);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, 0)) return false;
+    return upload_window_or_commit(exec_t, T, "verify: window upload: ", err, false, t0);
+}
+
+bool Verifier::test_capture_commit_graph(cudaGraph_t graph, std::string& err) {
+    const OnDevice on_device(device_);
+    destroy_graph_exec_tracked(commit_exec_);
+    if (!instantiate_evicting(commit_exec_, graph, {}, "verify: commit instantiate: ", err, 0, 0)) return false;
+    return upload_window_or_commit(commit_exec_, 0, "verify: commit upload: ", err, false, {});
+}
+
+bool Verifier::test_capture_batch_graph(int slot_id, uint64_t use_stamp, cudaGraph_t graph, std::string& err) {
+    const OnDevice on_device(device_);
+    BatchKey key{};
+    key.data[0] = 0;
+    key.data[1] = slot_id;
+    key.data[2] = 0;
+    key.len = 3;
+    auto old = exec_bm_.find(key);
+    if (old != exec_bm_.end()) {
+        destroy_graph_exec_ptr_tracked(old->second);
+        exec_bm_.erase(old);
+    }
+    cudaGraphExec_t tmp = nullptr;
+    if (!instantiate_evicting(tmp, graph, key, "verify: batch instantiate: ", err, -1, 0)) return false;
+    if (!upload_evicting(tmp, key, "verify: batch upload: ", err)) return false;
+    exec_bm_[key] = tmp;
+    bm_used_[key] = use_stamp;
+    return true;
+}
+
+cudaGraphExec_t Verifier::test_batch_exec(int slot_id) const noexcept {
+    BatchKey key{};
+    key.data[0] = 0;
+    key.data[1] = slot_id;
+    key.data[2] = 0;
+    key.len = 3;
+    const auto it = exec_bm_.find(key);
+    return it != exec_bm_.end() ? it->second : nullptr;
 }
 
 bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
