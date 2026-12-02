@@ -606,6 +606,85 @@ int test_condition6_greedy_guard() {
 }
 
 // ============================================================================
+// Test 7: P0-2 DRAM Logit Materialization Guard (Filter/Bias/Penalty/Logprobs)
+// ============================================================================
+int test_condition7_dram_materialization_guard() {
+    std::cout << ">>> Running Condition 7: P0-2 DRAM Logit Materialization & Unseeded Gumbel Guard..." << std::endl;
+    using namespace strata::kernels;
+
+    TEST_ASSERT(!sampler_constraints_require_dram_logits(false, nullptr, 0, 1.0f, 0.0f, 0.0f, 0, 256, 1.0f, 0.0f, false),
+                "Unconstrained request falsely required DRAM logits");
+    TEST_ASSERT(sampler_constraints_require_dram_logits(true, nullptr, 0, 1.0f, 0.0f, 0.0f, 0, 256, 1.0f, 0.0f, false),
+                "Grammar/token filter must require DRAM logits");
+    const float dummy_bias = 1.0f;
+    TEST_ASSERT(sampler_constraints_require_dram_logits(false, &dummy_bias, 0, 1.0f, 0.0f, 0.0f, 0, 256, 1.0f, 0.0f, false),
+                "logit_bias must require DRAM logits");
+    TEST_ASSERT(sampler_constraints_require_dram_logits(false, nullptr, 64, 1.1f, 0.0f, 0.0f, 0, 256, 1.0f, 0.0f, false),
+                "Active repeat penalty must require DRAM logits");
+    TEST_ASSERT(sampler_constraints_require_dram_logits(false, nullptr, 0, 1.0f, 0.0f, 0.0f, 40, 256, 1.0f, 0.0f, false),
+                "top_k < V must require DRAM logits");
+    TEST_ASSERT(sampler_constraints_require_dram_logits(false, nullptr, 0, 1.0f, 0.0f, 0.0f, 0, 256, 0.95f, 0.0f, false),
+                "top_p < 1 must require DRAM logits");
+    TEST_ASSERT(sampler_constraints_require_dram_logits(false, nullptr, 0, 1.0f, 0.0f, 0.0f, 0, 256, 1.0f, 0.05f, false),
+                "min_p > 0 must require DRAM logits");
+    TEST_ASSERT(sampler_constraints_require_dram_logits(false, nullptr, 0, 1.0f, 0.0f, 0.0f, 0, 256, 1.0f, 0.0f, true),
+                "logprobs must require DRAM logits");
+
+    const int32_t T = 2, V = 256, K = 128;
+    uint8_t *d_W = nullptr, *d_X = nullptr;
+    float* d_logits = nullptr;
+    int32_t* d_tok = nullptr;
+    SoftmaxArgmaxTuple* d_scratch = nullptr;
+    cudaMalloc(&d_W, (size_t) V * K);
+    cudaMalloc(&d_X, (size_t) T * K);
+    cudaMalloc(&d_logits, (size_t) T * V * sizeof(float));
+    cudaMalloc(&d_tok, T * sizeof(int32_t));
+    cudaMalloc(&d_scratch, T * ((V + 127) / 128) * sizeof(SoftmaxArgmaxTuple));
+    cudaMemset(d_W, 0x3C, (size_t) V * K);
+    cudaMemset(d_X, 0x3C, (size_t) T * K);
+    cudaMemset(d_logits, 0xA5, (size_t) T * V * sizeof(float));
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+
+    const uint64_t guard_before = lm_head_dram_guard_hits().load(std::memory_order_relaxed);
+    cudaError_t e_null = launch_fused_lm_head_gemv_softmax(
+        d_W, d_X, d_scratch, d_tok, nullptr, nullptr, T, V, K, 0.8f, 1.0f, 1.0f,
+        nullptr, nullptr, true, 0x1234ull, 7ull, stream, /*requires_dram_logits=*/true);
+    TEST_ASSERT(e_null == cudaErrorInvalidValue, "Constrained call with out_logits==nullptr must fail with cudaErrorInvalidValue");
+
+    cudaError_t e_fast_null = launch_fused_lm_head_gemv_fast_argmax(
+        d_W, d_X, d_scratch, d_tok, nullptr, nullptr, T, V, K, 0.0f, 1.0f, 1.0f,
+        nullptr, nullptr, stream, /*requires_dram_logits=*/true);
+    TEST_ASSERT(e_fast_null == cudaErrorInvalidValue, "Constrained fast_argmax with out_logits==nullptr must fail");
+
+    cudaError_t e_ok = launch_fused_lm_head_gemv_softmax(
+        d_W, d_X, d_scratch, d_tok, nullptr, d_logits, T, V, K, 0.8f, 1.0f, 1.0f,
+        nullptr, nullptr, true, 0x1234ull, 7ull, stream, /*requires_dram_logits=*/true);
+    TEST_ASSERT(e_ok == cudaSuccess, "Constrained call with valid out_logits failed");
+    cudaStreamSynchronize(stream);
+
+    const uint64_t guard_after = lm_head_dram_guard_hits().load(std::memory_order_relaxed);
+    TEST_ASSERT(guard_after >= guard_before + 3, "Guard reachability counter did not increment");
+
+    // Verify unseeded 15-arg overload blocks silent (seed=0, counter=0) Gumbel promotion under STRATA_ZERO_DRAM_SAMPLER=1
+    const uint64_t unseeded_before = lm_head_unseeded_gumbel_block_hits().load(std::memory_order_relaxed);
+    cudaError_t e_unseeded = launch_fused_lm_head_gemv_softmax(
+        d_W, d_X, d_scratch, d_tok, nullptr, nullptr, T, V, K, 0.8f, 1.0f, 1.0f,
+        nullptr, nullptr, stream);
+    TEST_ASSERT(e_unseeded == cudaSuccess, "Unseeded 15-arg overload returned unexpected error");
+    cudaStreamSynchronize(stream);
+    const uint64_t unseeded_after = lm_head_unseeded_gumbel_block_hits().load(std::memory_order_relaxed);
+    TEST_ASSERT(unseeded_after > unseeded_before, "Unseeded Gumbel block counter did not increment");
+
+    cudaFree(d_W); cudaFree(d_X); cudaFree(d_logits); cudaFree(d_tok); cudaFree(d_scratch);
+    cudaStreamDestroy(stream);
+    std::cout << ">>> Condition 7 PASSED: DRAM logit materialization guard & unseeded Gumbel block verified (hits="
+              << (guard_after - guard_before) << ")." << std::endl;
+    return 0;
+}
+
+// ============================================================================
 // Main Execution
 // ============================================================================
 int main(int argc, char** argv) {
@@ -613,9 +692,17 @@ int main(int argc, char** argv) {
     std::cout << " Strata Zero-DRAM Gumbel Sampler Adversarial Inquisitor Suite" << std::endl;
     std::cout << "=================================================================" << std::endl;
 
-    int device_id = 1;
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::cout << "SKIPPED: no CUDA device available" << std::endl;
+        return 77;
+    }
+    int device_id = 0;
     if (argc > 1) {
         device_id = std::atoi(argv[1]);
+    }
+    if (device_id < 0 || device_id >= dev_count) {
+        device_id = 0;
     }
 
     cudaSetDevice(device_id);
@@ -631,9 +718,10 @@ int main(int argc, char** argv) {
     if (test_condition4_zero_dram_leakage() != 0) return 1;
     if (test_condition5_mtp_distributed_concurrency() != 0) return 1;
     if (test_condition6_greedy_guard() != 0) return 1;
+    if (test_condition7_dram_materialization_guard() != 0) return 1;
 
     std::cout << "=================================================================" << std::endl;
-    std::cout << " ALL 5 ADVERSARIAL AUDIT CONDITIONS EXERCISED & VERIFIED!" << std::endl;
+    std::cout << " ALL 7 ADVERSARIAL AUDIT CONDITIONS EXERCISED & VERIFIED!" << std::endl;
     std::cout << " Total Assertions Checked: " << num_assertions << std::endl;
     std::cout << "=================================================================" << std::endl;
     return 0;

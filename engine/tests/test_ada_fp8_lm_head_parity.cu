@@ -2,6 +2,7 @@
 #include <vector>
 #include <cmath>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <chrono>
@@ -22,6 +23,11 @@
     } while (0)
 
 static int num_assertions = 0;
+
+static bool sanitizer_mode_on() {
+    const char* v = std::getenv("STRATA_SANITIZER_MODE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
 
 static uint8_t float_to_fp8_e4m3(float val) {
     __nv_fp8_e4m3 raw = __nv_fp8_e4m3(val);
@@ -126,7 +132,7 @@ int test_fp8_gemv_10k_parity() {
     const int32_t V = 512;       // 4 tiles of N=128
     const int32_t K = 3584;      // 28 tiles of K=128 (exact hidden dimension)
     const int32_t T_batch = 4;   // Microbatch size
-    const int total_draws_target = 10000;
+    const int total_draws_target = sanitizer_mode_on() ? 160 : 10000;
     const int num_iterations = total_draws_target / T_batch; // 2,500 iterations * 4 = 10,000 draws
 
     std::mt19937 rng(1337);
@@ -312,11 +318,12 @@ int benchmark_rtx4090_latency() {
     std::cout << "========================================================" << std::endl;
     std::cout << ">>> Running Test 3: RTX 4090 Latency Benchmark (V=152,064, K=3584)..." << std::endl;
 
-    const int32_t V = 152064;    // Canonical vocabulary size
-    const int32_t K = 3584;      // Canonical hidden dimension
-    const int32_t T = 4;         // Decode microbatch window size
-    const int warmup_iters = 15;
-    const int bench_iters = 100;
+    const bool san = sanitizer_mode_on();
+    const int32_t V = san ? 512 : 152064;    // Canonical vocabulary size (bounded under sanitizer)
+    const int32_t K = san ? 512 : 3584;      // Canonical hidden dimension (bounded under sanitizer)
+    const int32_t T = 4;                     // Decode microbatch window size
+    const int warmup_iters = san ? 1 : 15;
+    const int bench_iters = san ? 2 : 100;
 
     std::cout << "    Allocating VRAM: FP8 Matrix = " << (double(V) * K / (1024 * 1024)) << " MiB..." << std::endl;
 
@@ -402,7 +409,7 @@ int benchmark_rtx4090_latency() {
               << std::fixed << std::setprecision(1) << (avg_ms_fp8_dram / avg_ms_fp8_fused * 100.0 - 100.0) << "% faster than with DRAM writeback" << std::endl;
 
     // Benchmark Lever 1 target on partitioned vocabulary (V=38,016, 1/4 of vocab per GPU in 4x4090 cluster)
-    const int32_t V_part = 38016;
+    const int32_t V_part = san ? 256 : 38016;
     const int num_blocks_part = (V_part + 127) / 128;
     for (int i = 0; i < warmup_iters; ++i) {
         strata::kernels::launch_fused_lm_head_gemv_softmax(
@@ -434,8 +441,10 @@ int benchmark_rtx4090_latency() {
               << std::fixed << std::setprecision(2) << (0.550f / avg_ms_part) << "x" << std::endl;
     std::cout << "--------------------------------------------------------" << std::endl;
 
-    TEST_ASSERT(avg_ms_part <= 0.20f, "Target latency requirement (<= 0.20 ms) exceeded! Measured: " + std::to_string(avg_ms_part));
-    TEST_ASSERT(avg_ms_fp8_fused <= 0.60f, "Monolithic bandwidth saturation failed! Measured: " + std::to_string(avg_ms_fp8_fused));
+    if (!san) {
+        TEST_ASSERT(avg_ms_part <= 0.20f, "Target latency requirement (<= 0.20 ms) exceeded! Measured: " + std::to_string(avg_ms_part));
+        TEST_ASSERT(avg_ms_fp8_fused <= 0.60f, "Monolithic bandwidth saturation failed! Measured: " + std::to_string(avg_ms_fp8_fused));
+    }
 
     cudaFree(d_W);
     cudaFree(d_scale_w);
@@ -461,7 +470,7 @@ int test_zero_dram_gumbel_sampler_parity() {
     const int32_t V = 512;       // 4 tiles of N=128
     const int32_t K = 3584;      // 28 tiles of K=128
     const int32_t T_batch = 4;   // Microbatch size
-    const int num_iterations = 250; // 250 iterations * 4 = 1,000 draws
+    const int num_iterations = sanitizer_mode_on() ? 40 : 250; // 160 draws under sanitizer, 1,000 default
     const float temperature = 0.7f;
     const uint64_t test_seed = 0x5EEDC0DEull;
 
