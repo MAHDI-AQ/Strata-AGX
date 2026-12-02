@@ -116,6 +116,11 @@ size_t conversation_park_vram_release_all();
 /// conversation_park_join, unless every K/V layer of `image` has its slot (the restore then reads no host buffer
 /// the background copy could still be filling; a layer that falls back to the host joins for itself).
 void conversation_park_join_for(const SavedConversation& image);
+/// White-box / diagnostic counter: incremented whenever parallel stage/slot park binds a mismatched worker CUDA
+/// device, rejects a non-device / cross-device / out-of-extent source pointer, or falls back from stage/slot DMA
+/// to deterministic host-staged copying.
+uint64_t conversation_snapshot_stage_guard_hits() noexcept;
+void conversation_snapshot_reset_stage_guard_hits() noexcept;
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
                                      const ModelGeometry& g, std::string& error,
                                      bool caller_synced = false);
