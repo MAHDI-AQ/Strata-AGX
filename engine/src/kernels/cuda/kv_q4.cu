@@ -144,15 +144,15 @@ __global__ void kv_append_q4_meta_kernel(const BatchStepMeta* __restrict__ meta,
         q4_store(hdst, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
 }
 
-// slot_mode: 0 = combined pair using ctrl->T_total & ctrl->lT0, 1 = slot 0 (lT0), 2 = slot 1 (lT1)
+// slot_mode: 0 = combined pair using ctrl->T_total & ctrl->lT0, 1 = slot 0 (lT0), 2 = slot 1 (lT1), 3 = 1+1 draft step
 __global__ void kv_append_q4_pair_ctrl_kernel(const PairChainCtrl* __restrict__ ctrl, int slot_mode,
                                               const int32_t* __restrict__ step, int step_stride, int planes,
                                               const float* __restrict__ kcur, const float* __restrict__ vcur,
                                               int kv_heads, int head_dim, int page_size) {
     const int step_idx = (int) (blockIdx.z / (unsigned) planes);
-    const int lim = slot_mode == 0 ? ctrl->T_total : (slot_mode == 1 ? ctrl->lT0 : ctrl->lT1);
+    const int lim = slot_mode == 3 ? 2 : (slot_mode == 0 ? ctrl->T_total : (slot_mode == 1 ? ctrl->lT0 : ctrl->lT1));
     if (step_idx >= lim) return;
-    const bool use_s1 = (slot_mode == 2) || (slot_mode == 0 && step_idx >= ctrl->lT0);
+    const bool use_s1 = (slot_mode == 2) || (slot_mode == 3 && step_idx >= 1) || (slot_mode == 0 && step_idx >= ctrl->lT0);
     const QsaAttnPools& p = use_s1 ? ctrl->st1_pools : ctrl->st0_pools;
     const KvHostPools& host = use_s1 ? ctrl->host1 : ctrl->host0;
     const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;

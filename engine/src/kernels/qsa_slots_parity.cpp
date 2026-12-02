@@ -9,6 +9,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #include "strata/kernels/qsa_select.hpp"
 
 #include <cuda_runtime.h>
@@ -218,7 +219,134 @@ int main() {
             ++(res == kSkip ? skipped : cases);
         }
     if (cases == 0) return 77;
-    std::printf("PASS: %d cases (4 KV formats x 1/2/4/8 rows of different slots%s, %d declined): scores, ids and "
+
+    // STRATA_QSA_SCORES_META_RUN_SHARE=1: verify qsa_block_scores_meta bitwise parity against per-run qsa_block_scores
+    // across cap_S=2 (MAX_NQ=2) and cap_S=8 (MAX_NQ=4, including ntok=1,2,3,4,6), FP32 and FP16 pooled keys, partial
+    // tail blocks (ctx % 4 != 0), and CUDA Graph capture + multi-window replay.
+    {
+        #if defined(_WIN32)
+        _putenv_s("STRATA_QSA_SCORES_META_RUN_SHARE", "1");
+        #else
+        setenv("STRATA_QSA_SCORES_META_RUN_SHARE", "1", 1);
+        #endif
+        const k::QsaShapes s = k::qsa_real_shapes();
+        const int64_t max_blocks = kMaxCells / s.idx_block + 2;
+        const int64_t QI = s.idx_n_head * s.idx_dim;
+        std::mt19937 r(20261202u);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        constexpr int kSlots = 4;
+        constexpr int kRows = 8;
+        float *d_pooled[kSlots] = {}, *d_pooled16[kSlots] = {}, *d_dead[kSlots] = {};
+        for (int sl = 0; sl < kSlots; ++sl) {
+            std::vector<float> hp((size_t) (max_blocks * s.idx_dim)), hd((size_t) s.idx_dim);
+            std::vector<uint16_t> hp16((size_t) (max_blocks * s.idx_dim));
+            for (size_t i = 0; i < hp.size(); ++i) {
+                hp16[i] = rnd_half(r);
+                hp[i] = nd(r);
+            }
+            for (auto& v : hd) v = nd(r);
+            d_pooled[sl] = up(hp);
+            d_pooled16[sl] = reinterpret_cast<float*>(up(hp16));
+            d_dead[sl] = up(hd);
+        }
+        k::SlotQsaPtrs* d_sq = nullptr;
+        ck(cudaMalloc(&d_sq, kSlots * sizeof(k::SlotQsaPtrs)));
+        std::vector<float> h_qidx((size_t) (kRows * QI));
+        for (auto& v : h_qidx) v = nd(r);
+        float* d_qidx = up(h_qidx);
+        float *d_sc_ref = nullptr, *d_sc_got = nullptr;
+        ck(cudaMalloc(&d_sc_ref, (size_t) (kRows * max_blocks) * sizeof(float)));
+        ck(cudaMalloc(&d_sc_got, (size_t) (kRows * max_blocks) * sizeof(float)));
+        k::BatchStepMeta* d_meta = nullptr;
+        ck(cudaMalloc(&d_meta, sizeof(k::BatchStepMeta)));
+        int32_t* d_steps = nullptr;
+        ck(cudaMalloc(&d_steps, (size_t) (kRows * k::kStepCount) * sizeof(int32_t)));
+
+        struct RunCfg { int cap_S; int cap_runs; int n_runs; int slot[4]; int ntok[4]; int64_t base_ctx[4]; };
+        const RunCfg cfgs[] = {
+            {2, 2, 1, {0, 0, 0, 0}, {2, 0, 0, 0}, {4097, 0, 0, 0}},          // cap_S=2 -> MAX_NQ=2, partial tail
+            {2, 2, 2, {1, 2, 0, 0}, {1, 1, 0, 0}, {1500, 20003, 0, 0}},      // cap_S=2, 2 single-token runs
+            {8, 4, 2, {0, 3, 0, 0}, {4, 4, 0, 0}, {16385, 8192, 0, 0}},      // cap_S=8 -> MAX_NQ=4, c=8 2x4-row runs
+            {8, 4, 3, {2, 0, 1, 0}, {3, 2, 1, 0}, {37, 19999, 2048, 0}},     // heterogeneous ntok=3,2,1
+            {8, 2, 2, {1, 3, 0, 0}, {6, 2, 0, 0}, {9001, 513, 0, 0}},        // ntok=6 > MAX_NQ=4 multi-slice + ntok=2
+        };
+
+        cudaStream_t gs = nullptr;
+        ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        for (bool fp16 : {false, true}) {
+            std::vector<k::SlotQsaPtrs> h_sq(kSlots);
+            for (int sl = 0; sl < kSlots; ++sl) {
+                h_sq[sl] = k::SlotQsaPtrs{};
+                h_sq[sl].idx_pooled = fp16 ? d_pooled16[sl] : d_pooled[sl];
+                h_sq[sl].idx_dead = d_dead[sl];
+            }
+            ck(cudaMemcpyAsync(d_sq, h_sq.data(), kSlots * sizeof(k::SlotQsaPtrs), cudaMemcpyHostToDevice, gs));
+            cudaGraphExec_t gexec8 = nullptr;
+            for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ++ci) {
+                const RunCfg& c = cfgs[ci];
+                k::BatchStepMeta hm{};
+                hm.n_runs = c.n_runs;
+                hm.cap_S = c.cap_S;
+                std::vector<int32_t> h_steps((size_t) (kRows * k::kStepCount), 0);
+                int cur = 0;
+                for (int ri = 0; ri < c.n_runs; ++ri) {
+                    hm.run_slot[ri] = c.slot[ri];
+                    hm.run_first[ri] = cur;
+                    hm.run_ntok[ri] = c.ntok[ri];
+                    hm.row_is_run_head[cur] = 1;
+                    for (int j = 0; j < c.ntok[ri]; ++j) {
+                        hm.row_slot[cur + j] = c.slot[ri];
+                        k::qsa_step_fill(h_steps.data() + (cur + j) * k::kStepCount, c.base_ctx[ri] + j, s);
+                    }
+                    cur += c.ntok[ri];
+                }
+                hm.active_S = cur;
+                ck(cudaMemcpyAsync(d_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice, gs));
+                ck(cudaMemcpyAsync(d_steps, h_steps.data(), h_steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice, gs));
+                ck(cudaMemsetAsync(d_sc_ref, 0, (size_t) (kRows * max_blocks) * sizeof(float), gs));
+                ck(cudaMemsetAsync(d_sc_got, 0, (size_t) (kRows * max_blocks) * sizeof(float), gs));
+
+                for (int ri = 0; ri < c.n_runs; ++ri) {
+                    const int f = hm.run_first[ri], m = hm.run_ntok[ri], sl = c.slot[ri];
+                    k::qsa_block_scores(fp16 ? d_pooled16[sl] : d_pooled[sl], d_dead[sl], d_qidx + f * QI, d_steps + f * k::kStepCount, m,
+                                        max_blocks, s, d_sc_ref + f * max_blocks, gs, -1, fp16);
+                }
+                if (c.cap_S == 8 && c.cap_runs == 4) {
+                    if (gexec8 == nullptr) {
+                        cudaGraph_t gr = nullptr;
+                        ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+                        k::qsa_block_scores_meta(d_meta, d_sq, d_qidx, d_steps, 8, 4, max_blocks, s, d_sc_got, gs, fp16);
+                        ck(cudaStreamEndCapture(gs, &gr));
+                        ck(cudaGraphInstantiate(&gexec8, gr, 0));
+                        ck(cudaGraphDestroy(gr));
+                    }
+                    ck(cudaGraphLaunch(gexec8, gs));
+                } else {
+                    k::qsa_block_scores_meta(d_meta, d_sq, d_qidx, d_steps, c.cap_S, c.cap_runs, max_blocks, s, d_sc_got,
+                                             gs, fp16);
+                }
+                ck(cudaStreamSynchronize(gs));
+                const auto ref_v = down(d_sc_ref, (size_t) (cur * max_blocks));
+                const auto got_v = down(d_sc_got, (size_t) (cur * max_blocks));
+                for (int t = 0; t < cur; ++t) {
+                    const int64_t nb = h_steps[(size_t) (t * k::kStepCount + k::kStepNBid)] + 1;
+                    if (std::memcmp(&ref_v[(size_t) (t * max_blocks)], &got_v[(size_t) (t * max_blocks)],
+                                    (size_t) nb * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "FAIL qsa_block_scores_meta run_share cfg=%zu fp16=%d row=%d\n",
+                                     ci, (int) fp16, t);
+                        return 1;
+                    }
+                }
+            }
+            if (gexec8 != nullptr) ck(cudaGraphExecDestroy(gexec8));
+        }
+        ck(cudaStreamDestroy(gs));
+        ck(cudaFree(d_steps)); ck(cudaFree(d_meta)); ck(cudaFree(d_sc_got)); ck(cudaFree(d_sc_ref));
+        ck(cudaFree(d_qidx)); ck(cudaFree(d_sq));
+        for (int sl = 0; sl < kSlots; ++sl) { ck(cudaFree(d_pooled[sl])); ck(cudaFree(d_pooled16[sl])); ck(cudaFree(d_dead[sl])); }
+    }
+
+    std::printf("PASS: %d cases (4 KV formats x 1/2/4/8 rows of different slots + scores_meta run_share%s, %d declined): scores, ids and "
                 "attention bitwise identical to one call per row\n", cases,
                 std::getenv("STRATA_ATTN_LANECELL") ? ", lane-cell" : "", skipped);
     return 0;

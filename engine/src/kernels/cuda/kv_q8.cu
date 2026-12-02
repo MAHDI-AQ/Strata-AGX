@@ -125,9 +125,9 @@ __global__ void kv_append_q8_pair_ctrl_kernel(const PairChainCtrl* __restrict__ 
                                               const float* __restrict__ vcur, int kv_heads, int head_dim, int page_size,
                                               int step_stride, int cur_stride) {
     const int j = (int) blockIdx.z >> 1;
-    const int lim = slot_mode == 0 ? ctrl->T_total : (slot_mode == 1 ? ctrl->lT0 : ctrl->lT1);
+    const int lim = slot_mode == 3 ? 2 : (slot_mode == 0 ? ctrl->T_total : (slot_mode == 1 ? ctrl->lT0 : ctrl->lT1));
     if (j >= lim) return;
-    const bool use_s1 = (slot_mode == 2) || (slot_mode == 0 && j >= ctrl->lT0);
+    const bool use_s1 = (slot_mode == 2) || (slot_mode == 3 && j >= 1) || (slot_mode == 0 && j >= ctrl->lT0);
     const QsaAttnPools& p = use_s1 ? ctrl->st1_pools : ctrl->st0_pools;
     const KvHostPools& host = use_s1 ? ctrl->host1 : ctrl->host0;
     step += (size_t) j * step_stride;

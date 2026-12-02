@@ -373,6 +373,13 @@ bool batch_handoff_on() {
     static const bool on = env_exactly_1("STRATA_BATCH_HANDOFF");
     return on;
 }
+int batch_side_mixer_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_BATCH_SIDE_MIXER");
+        return v != nullptr && v[0] != '\0' ? std::max(0, std::min(2, std::atoi(v))) : 0;
+    }();
+    return mode;
+}
 bool async_stage_wait_on() {
     static const bool on = env_exactly_1("STRATA_ASYNC_STAGE_WAIT");
     return on;
@@ -1430,7 +1437,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         } else
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
     }
-    if (g_side_mixer() > 0 &&
+    if ((g_side_mixer() > 0 || batch_side_mixer_mode() > 0) &&
         ((gprio ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
         cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&mjoin_, cudaEventDisableTiming) != cudaSuccess ||
@@ -1522,16 +1529,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     };
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
     const int side_mixer_mode = g_side_mixer();
+    const int bside_mode = (batch_rec_ && batch_meta_collapsed_) ? batch_side_mixer_mode() : 0;
     const bool side_mixer = side_mixer_mode >= 1;
-    const bool side_proj = side_mixer_mode >= 2 && !batch_rec_;   // fork b063c13: the GDN gate projection, the QSA queries
+    const bool side_proj = ((!batch_rec_ && side_mixer_mode >= 2) || bside_mode >= 2) &&
+                           side2_ != nullptr && pfork_ != nullptr && pjoin_ != nullptr;   // fork b063c13: the GDN gate projection, the QSA queries
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
         if (cudaEventRecord(e, from) == cudaSuccess && cudaStreamWaitEvent(to, e, 0) == cudaSuccess) return true;
         err = std::string("verify: the mixer branch could not ") + what;
         return false;
     };
-    // a batch window's rows each read their own slot's indexer: in line there
-    const bool sidem = side_mixer && !batch_rec_;
+    // STRATA_BATCH_SIDE_MIXER=1/2 enables the mixer/proj side stream branches on collapsed batch windows too
+    const bool sidem = ((!batch_rec_ && side_mixer) || bside_mode >= 1) &&
+                       side_ != nullptr && mfork_ != nullptr && mjoin_ != nullptr;
     auto stamp = [&](int64_t l, int i, int grp) {
         if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
         if (trace_m_ != nullptr) gpu_stamp(trace_m_, (int) ((l * kProfPer + i) * 2 + grp), cs);   // #649
@@ -2183,6 +2193,38 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                 };
                 auto idx_select = [&](cudaStream_t ns) {
+                    if (batch_meta_collapsed_) {
+                        const int n_rows = te - tb;
+                        const int cap_runs = std::min<int>(n_rows, strata::kernels::kBatchMaxRuns);
+                        qsa_block_scores_meta(d_batch_step_meta_, qsa_slot_row, qidx_ + tb * IQ * ID,
+                                              step_ + tb * kStepCount, n_rows, cap_runs, max_blocks_, s,
+                                              scores_ + (size_t) tb * max_blocks_, ns, st.idx_pooled_fp16);
+                        if (graph_s_tiers_on()) {
+                            if (sel_long_)
+                                qsa_block_topk_long_meta(d_batch_step_meta_, scores_ + (size_t) tb * max_blocks_,
+                                                         step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s,
+                                                         sel_ + (size_t) tb * cap_, ns, topk_scratch_);
+                            else
+                                qsa_block_topk_meta(d_batch_step_meta_, scores_ + (size_t) tb * max_blocks_,
+                                                    step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s,
+                                                    sel_ + (size_t) tb * cap_, ns);
+                        } else {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                            if (sel_long_ && qsa_select_long_meta_on())
+                                qsa_block_topk_long_meta(d_batch_step_meta_, scores_ + (size_t) tb * max_blocks_,
+                                                         step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s,
+                                                         sel_ + (size_t) tb * cap_, ns, topk_scratch_);
+                            else
+#endif
+                            if (sel_long_)
+                                qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
+                                                    max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
+                            else
+                                qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
+                                               max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
+                        }
+                        return;
+                    }
                     if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
                         qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1,
@@ -2371,37 +2413,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int n_rows = te - tb;
                     const int cap_runs = std::min<int>(n_rows, strata::kernels::kBatchMaxRuns);
                     const int kv_mode = st.kv_q4 ? 2 : (st.kv_hybrid ? 3 : (st.kv_int8 ? 1 : 0));
-                    qsa_block_scores_meta(d_batch_step_meta_, qsa_slot_row, qidx_ + tb * IQ * ID,
-                                          step_ + tb * kStepCount, n_rows, cap_runs, max_blocks_, s,
-                                          scores_ + (size_t) tb * max_blocks_, cs, st.idx_pooled_fp16);
-                    if (graph_s_tiers_on()) {
-                        if (sel_long_)
-                            qsa_block_topk_long_meta(d_batch_step_meta_, scores_ + (size_t) tb * max_blocks_,
-                                                     step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s,
-                                                     sel_ + (size_t) tb * cap_, cs, topk_scratch_);
-                        else
-                            qsa_block_topk_meta(d_batch_step_meta_, scores_ + (size_t) tb * max_blocks_,
-                                                step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s,
-                                                sel_ + (size_t) tb * cap_, cs);
-                    } else {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                        if (sel_long_ && qsa_select_long_meta_on())
-                            qsa_block_topk_long_meta(d_batch_step_meta_, scores_ + (size_t) tb * max_blocks_,
-                                                     step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s,
-                                                     sel_ + (size_t) tb * cap_, cs, topk_scratch_);
-                        else
-#endif
-                        if (sel_long_)
-                            qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
-                                                max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, cs, -1, topk_scratch_);
-                        else
-                            qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
-                                           max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, cs);
+                    if (!sidem) idx_select(cs);
+                    else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                        err = "verify: the indexer's branch could not join";
+                        return false;
                     }
+                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        err = "verify: the queries' branch could not join";
+                        return false;
+                    }
+                    stamp(l, 11, grp);
                     if (st.kv_mode == 1) {
                         kv_stream_resolve_meta(d_batch_step_meta_, qsa_slot_row, sel_ + (size_t) tb * cap_,
                                                step_ + tb * kStepCount, cap_runs, kv_mode, cap_, s, cs);
                     }
+                    stamp(l, 12, grp);
+                    if (qbr) join(0);
                     qsa_decode_attn_batch_meta(qcur_ + tb * NH * HD, d_batch_step_meta_, qsa_slot_row,
                                                sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_, kv_mode, s,
                                                attn_scratch_ + (size_t) tb * attn_scratch_floats_,

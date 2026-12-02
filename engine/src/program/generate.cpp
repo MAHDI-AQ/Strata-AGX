@@ -17977,11 +17977,15 @@ int main(int argc, char** argv) {
                                                                std::max<int64_t>(sl.reply0, (int64_t) sl.ids.size() - sl.pen_n));
                         slot_mtp[(size_t) b]->set_draft_history(sl.ids.data() + from, (int64_t) sl.ids.size() - from, sl.x);
                     }
+                    static const bool batch_mtp_fused = [] {
+                        const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
+                        return v != nullptr && std::atoi(v) != 0;
+                    }();
                     static const bool pair_t2 = [] {
                         const char* v = std::getenv("STRATA_MTP_PAIR_T2");
                         return v != nullptr && std::atoi(v) != 0;
                     }();
-                    if (!pair_t2) {
+                    if (!pair_t2 && !batch_mtp_fused) {
                         const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                         const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                         if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
@@ -17998,11 +18002,47 @@ int main(int argc, char** argv) {
                 }
             }
             if (batch_mtp && !batch_df2) {
+                static const bool batch_mtp_fused = [] {
+                    const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
                 static const bool pair_t2 = [] {
                     const char* v = std::getenv("STRATA_MTP_PAIR_T2");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
-                if (pair_t2) {
+                bool fused_done = false;
+                if (batch_mtp_fused) {
+                    const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                    std::vector<strata::core::MtpDrafter::BatchSlotDraft> items;
+                    items.reserve((size_t) A);
+                    for (int t = 0; t < A; ++t) {
+                        const int b = active[t];
+                        BSlot& sl = bs[(size_t) b];
+                        if (!sl.active) continue;
+                        strata::core::MtpDrafter::BatchSlotDraft it;
+                        it.slot = slot_mtp[(size_t) b].get();
+                        it.R_rows = ver.final_R_all() + (size_t) first[t] * stride;
+                        it.tokens = outb + first[t];
+                        it.pos0 = pos[first[t]];
+                        it.keep = keep[b];
+                        it.out_drafts = sl.draft.data();
+                        items.push_back(it);
+                    }
+                    if (items.size() >= 2 && items[0].slot->can_draft_slots(items.data(), (int) items.size())) {
+                        if (!items[0].slot->draft_slots(items.data(), (int) items.size(), err)) {
+                            serve_printf("ERR batch MTP fused: %s\n", err.c_str());
+                            return false;
+                        }
+                        for (const auto& it : items) {
+                            for (int t = 0; t < A; ++t) {
+                                const int b = active[t];
+                                if (slot_mtp[(size_t) b].get() == it.slot) bs[(size_t) b].draft_ready = true;
+                            }
+                        }
+                        fused_done = true;
+                    }
+                }
+                if (!fused_done && (pair_t2 || batch_mtp_fused)) {
                     std::vector<int> mtp_ts;
                     mtp_ts.reserve((size_t) A);
                     for (int t = 0; t < A; ++t) {
@@ -18589,7 +18629,8 @@ int main(int argc, char** argv) {
             };
             static const bool pair_t2 = [] {
                 const char* v = std::getenv("STRATA_MTP_PAIR_T2");
-                return v != nullptr && std::atoi(v) != 0;
+                const char* f = std::getenv("STRATA_BATCH_MTP_FUSED");
+                return (v != nullptr && std::atoi(v) != 0) || (f != nullptr && std::atoi(f) != 0);
             }();
             if (strata::core::mtp_pair_t2_coupled_on())
                 for (const Blk& blk : blks) {

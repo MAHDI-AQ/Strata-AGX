@@ -70,6 +70,84 @@ int main() {
     check(!coupled_dinv_compatible(nullptr, &dinv_b), "null and non-null dinv pointers are incompatible");
     check(coupled_dinv_compatible(nullptr, nullptr), "both-null dinv pointers are pair-compatible");
 
+    // STRATA_BATCH_MTP_FUSED=1 tier-2 (5 <= lT0 + lT1 <= 8) 8-row front gather invariants:
+    // copy_row_to_idx(row_[0], 0, ...) writes slot 0's kept row into index 0 BEFORE copy_row_to_idx(row_[1], 1, ...)
+    // reads slot 1's kept row at lT0 + a1. Verify lT0 + a1 >= 1 > 0 for every valid (T0, a0, T1, a1) so step 1 never
+    // clobbers slot 1's source row, and all staged indices stay strictly within [0, 8).
+    for (int T0 = 1; T0 <= 4; ++T0) {
+        for (int a0 = 0; a0 < T0; ++a0) {
+            const int lT0 = a0 + 1;
+            for (int T1 = 1; T1 <= 4; ++T1) {
+                for (int a1 = 0; a1 < T1; ++a1) {
+                    const int lT1 = a1 + 1;
+                    if (lT0 + lT1 <= 4) continue;
+                    const int r0 = a0;
+                    const int r1 = lT0 + a1;
+                    check(lT0 + lT1 >= 5 && lT0 + lT1 <= 8, "tier-2 total rows within [5, 8]", lT0 + lT1, 8);
+                    check(r0 >= 0 && r0 < lT0, "slot 0 kept row in [0, lT0)", r0, lT0);
+                    check(r1 >= lT0 && r1 < lT0 + lT1, "slot 1 kept row in [lT0, lT0+lT1)", r1, lT0 + lT1);
+                    check(r1 >= 1 && r1 != 0, "slot 1 kept row never aliases dst index 0", r1, 0);
+                }
+            }
+        }
+    }
+
+    // Canonical slot-pointer ordering for BatchSlotDraft graph reuse: any permutation of the same k slots
+    // produces the exact same (n_cu, chunk, states_cu..., states_acc...) graph key.
+    {
+        int fake_slots[4] = {0, 1, 2, 3};
+        const int keeps[4] = {2, 1, 2, 1};
+        const int perms[3][4] = {{0, 1, 2, 3}, {3, 1, 0, 2}, {2, 3, 1, 0}};
+        uintptr_t ref_key[10] = {};
+        size_t ref_len = 0;
+        for (int p = 0; p < 3; ++p) {
+            int order[4] = {0, 1, 2, 3};
+            const int* perm = perms[p];
+            // Insertion sort by canonical slot address (&fake_slots[perm[i]])
+            for (int i = 1; i < 4; ++i) {
+                int cur = order[i], j = i - 1;
+                while (j >= 0 && &fake_slots[perm[order[j]]] > &fake_slots[perm[cur]]) {
+                    order[j + 1] = order[j];
+                    --j;
+                }
+                order[j + 1] = cur;
+            }
+            uintptr_t key[10] = {};
+            size_t klen = 0;
+            uintptr_t cu[4] = {}, acc[4] = {};
+            int n_cu = 0;
+            for (int i = 0; i < 4; ++i) {
+                const int sidx = perm[order[i]];
+                acc[i] = (uintptr_t) &fake_slots[sidx];
+                if (keeps[sidx] == 2) cu[n_cu++] = acc[i];
+            }
+            key[klen++] = (uintptr_t) n_cu;
+            key[klen++] = 4u;
+            for (int c = 0; c < n_cu; ++c) key[klen++] = cu[c];
+            for (int i = 0; i < 4; ++i) key[klen++] = acc[i];
+            if (p == 0) {
+                ref_len = klen;
+                std::memcpy(ref_key, key, klen * sizeof(uintptr_t));
+            } else {
+                check(klen == ref_len && std::memcmp(ref_key, key, klen * sizeof(uintptr_t)) == 0,
+                      "canonical slot sort yields identical batch MTP graph key across permutations", p, 0);
+            }
+        }
+    }
+
+    // Regression guard: when max_t_ >= 5 (e.g. max_t_ = 6), fused p8 (6 < lT0+lT1 <= 8) must map to f_tier=2
+    // while split fallback (lT0+lT1 > 8) maps to f_tier=3 so use_ctrl pair_chain_exec_ keys never collide.
+    {
+        auto tier_of = [](int total, int max_t, bool fused_on) {
+            const bool p8 = fused_on && (total > max_t) && (total <= 8);
+            return (total <= 2) ? 0 : (total <= max_t ? 1 : (p8 ? 2 : 3));
+        };
+        check(tier_of(7, 6, true) == 2 && tier_of(8, 6, true) == 2, "max_t=6 total=7..8 maps to f_tier=2");
+        check(tier_of(9, 6, true) == 3 && tier_of(12, 6, true) == 3, "max_t=6 total>8 maps to f_tier=3");
+        check(tier_of(7, 6, true) != tier_of(9, 6, true), "fused and split tier-2 keys are disjoint");
+        check(tier_of(7, 4, false) == 3, "unflagged tier-2 maps to f_tier=3");
+    }
+
     std::printf("mtp_pair_t2_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
