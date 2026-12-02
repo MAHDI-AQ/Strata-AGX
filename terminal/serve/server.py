@@ -1995,7 +1995,7 @@ class StrataEngine:
         return d
 
     def _parse_done(self, line):
-        self.last = self._parse_done_dict(line)
+        self.last = StrataEngine._parse_done_dict(line)
 
     @contextlib.contextmanager
     def _exclusive_control(self):
