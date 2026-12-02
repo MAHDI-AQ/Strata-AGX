@@ -23645,6 +23645,41 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_MTP_ATTN_CHUNK256",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+          "line": 2238,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [
+        "docs/SETTINGS.md"
+      ],
+      "first_commit": "8e030f1d1f",
+      "first_date": "2026-12-02",
+      "since": null,
+      "last_commit": "8e030f1d1f",
+      "last_date": "2026-12-02",
+      "status": "opt-in",
+      "owner": "kernels/cuda",
+      "note": "opt-in 256-cell chunking for MTP window decode attention (cap >= 4096)",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_MTP_BATCH",
       "backends": [
         "cuda-hip",

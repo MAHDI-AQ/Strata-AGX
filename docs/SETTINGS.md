@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (420)
+## Switches you can turn on (422)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -213,6 +213,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MMVQ_IL_PF` | number | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_MMVQ_IL_ROWS` | on / off | NVIDIA and AMD | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
 | `STRATA_MMVQ_WIDE_32` | number | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_MTP_ATTN_CHUNK256` | number | NVIDIA and AMD | - |
 | `STRATA_MTP_FUSED_CHAIN` | number | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
 | `STRATA_MTP_FUSED_CHAIN_COUPLED` | number | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
 | `STRATA_MTP_KEEP` | on / off | NVIDIA and AMD | [MULTI_GPU.md](MULTI_GPU.md) |

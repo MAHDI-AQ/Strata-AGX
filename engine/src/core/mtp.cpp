@@ -1335,7 +1335,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
                 window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
             else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
             if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
-                qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+                qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs, nullptr, nullptr, false, false, mtp_attn_chunk256_on(cap_));
         } else if (pair_ctrl_rec_ && pair_ctrl_dev_ != nullptr && T == 2) {
             if (floor_on_) {
                 if (m_floor_ != nullptr)
@@ -1347,7 +1347,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
                 window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
             }
             const int kv_mode = st_.kv_q4 ? 2 : (st_.kv_hybrid ? 3 : (st_.kv_int8 ? 1 : 0));
-            qsa_decode_attn_pair_ctrl(qcur_, pair_ctrl_dev_, ident_, step, cap_, kv_mode, s, attn_scratch_, attn_, cs);
+            qsa_decode_attn_pair_ctrl(qcur_, pair_ctrl_dev_, ident_, step, cap_, kv_mode, s, attn_scratch_, attn_, cs, mtp_attn_chunk256_on(cap_));
         } else {
             const int64_t row_scratch = (int64_t) qsa_decode_attn_scratch_floats(cap_, s);
             const bool same_fmt = st_.kv_q4 == st1->kv_q4 && st_.kv_int8 == st1->kv_int8 && st_.kv_hybrid == st1->kv_hybrid;
@@ -1371,7 +1371,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
                 QsaAttnPoolsRows rows{};
                 rows.n = T;
                 for (int t = 0; t < T; ++t) rows.p[t] = qsa_attn_pools((t == 0) ? st_ : *st1);
-                qsa_decode_attn_batch_rows(qcur_, rows, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+                qsa_decode_attn_batch_rows(qcur_, rows, ident_, step, cap_, s, attn_scratch_, attn_, T, cs, mtp_attn_chunk256_on(cap_));
             } else {
                 for (int t = 0; t < T; ++t) {
                     const QsaState& st_t = (t == 0) ? st_ : *st1;
@@ -1384,7 +1384,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
                     float* qt = qcur_ + (size_t) t * NH * HD;
                     float* at = attn_ + (size_t) t * NH * HD;
                     if (!(split_attn && qsa_decode_attn_split(qt, pools, ident_, stp_t, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, at, 1, cs)))
-                        qsa_decode_attn_batch(qt, pools, ident_, stp_t, cap_, s, attn_scratch_, at, 1, cs);
+                        qsa_decode_attn_batch(qt, pools, ident_, stp_t, cap_, s, attn_scratch_, at, 1, cs, nullptr, nullptr, false, false, mtp_attn_chunk256_on(cap_));
                 }
             }
         }
