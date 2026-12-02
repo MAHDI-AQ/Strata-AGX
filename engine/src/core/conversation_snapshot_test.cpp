@@ -339,6 +339,10 @@ void full_session(int fmt, int mode, int experts) {
         split_image.stage_images.push_back(stage);
         check(!conversation_snapshot_validate(split_image,ss,g,draft.state,err),
               "a layer split's image is refused by the whole-session form");
+        check(conversation_snapshot_restore_prefix(split_image,20,ss,g,draft.state,err)==ConversationRestore::invalid,
+              "a layer split's image is refused by whole-session restore_prefix");
+        check(conversation_snapshot_restore_prefix(split_image,20,ss,g,nullptr,err)==ConversationRestore::restored,
+              "stage 0 split image restores prefix cleanly via pointer-draft overload");
         ConversationKvReuse wrong{a.kv,65,65,{}};
         check(!conversation_snapshot_capture_bytes(wrong,view,ss,g,nullptr,peak,err),"a draft image's K/V is not a stage's reuse");
     }

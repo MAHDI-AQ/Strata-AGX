@@ -342,7 +342,8 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
 bool kv_host_lazy_enabled();
 struct SessionState;
-bool session_ensure_host(SessionState& ss, const ModelGeometry& g, int64_t upto, bool& allocated, std::string& error);
+bool session_ensure_host(SessionState& ss, const ModelGeometry& g, int64_t upto, bool& allocated, std::string& error,
+                         int64_t backfill_upto = -1);
 /// K21 4C-i: whether any owned streamed (kv_mode 1) layer still lacks its host copy at `upto` (> 0), and the
 /// pinned bytes session_ensure_host would charge for them (pages * kv_block_bytes + 1 KiB per state).  Pure
 /// sizing: no allocation, no CUDA.  pin_bytes_out may be null.  Used to evict parked conversations down to the
