@@ -1017,6 +1017,8 @@ class SessionLeaseRegistry:
                     )
                 lease["tier"] = "nvme"
                 lease["slot"] = None
+                if _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+                    lease["token_ids"] = []
                 lease["expires_at"] = now + 86400.0 * (7 if _nvme_env_flag("STRATA_NVME_PERSIST", "0") else 30)
                 lease["last_accessed"] = now
                 if not _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_NVME_DEBUG", "0"):
@@ -1086,12 +1088,15 @@ class SessionLeaseRegistry:
                         print(f"[strata 3-tier] VRAM lease expired for {sid} -> demoted to Tier 2 (RAM).", flush=True)
                     elif tier == "ram":
                         # RAM expired -> mark nvme; when STRATA_NVME_PERSIST=1 C++ owns O_DIRECT spill (no 0x5A stub write)
-                        token_ids = list(info.get("token_ids", []))
-                        tokens = info.get("held_count", len(token_ids))
+                        persist_v2 = _nvme_env_flag("STRATA_NVME_PERSIST", "0")
+                        token_ids = [] if persist_v2 else list(info.get("token_ids", []))
+                        tokens = info.get("held_count", len(info.get("token_ids", [])))
                         info["tier"] = "nvme"
-                        info["expires_at"] = now + 86400.0 * (7 if _nvme_env_flag("STRATA_NVME_PERSIST", "0") else 30)
+                        if persist_v2:
+                            info["token_ids"] = []
+                        info["expires_at"] = now + 86400.0 * (7 if persist_v2 else 30)
                         cleaned += 1
-                        if not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+                        if not persist_v2:
                             def _spill_nvme(_sid=sid, _tokens=tokens, _tids=token_ids):
                                 try:
                                     from serve import nvme_session_streamer
@@ -1105,6 +1110,12 @@ class SessionLeaseRegistry:
                                 except Exception as e:
                                     logger.error(f"[strata 3-tier] Background spill to NVMe failed for {_sid}: {e}")
                             threading.Thread(target=_spill_nvme, daemon=True).start()
+                    elif tier == "nvme":
+                        self.leases.pop(sid, None)
+                        sk = info.get("session_key") or _normalize_nvme_key(sid)
+                        if sk and self._key_to_sid.get(sk) == sid:
+                            self._key_to_sid.pop(sk, None)
+                        cleaned += 1
         return cleaned
 
     def get_leased_slots(self) -> dict[int, str]:
@@ -1134,7 +1145,7 @@ class SessionLeaseRegistry:
                     return "vram", lease
                 elif tier == "ram" or (tier == "vram" and lease.get("expires_at", 0) <= now):
                     return "ram", lease
-                elif tier == "nvme":
+                elif tier == "nvme" and lease.get("expires_at", 0) > now:
                     return "nvme", lease
 
         # Check direct NVMe disk storage
@@ -1692,6 +1703,9 @@ class StrataEngine:
                 except (IndexError, ValueError):
                     pass
             sline = line.rstrip("\r\n")
+            if sline.startswith("NVME_HYDRATE_DONE "):
+                self._dispatch_nvme_hydrate_done(sline)
+                continue
             if nvme_lines is not None and (
                 sline.startswith(("NVME_CACHE_STATUS ", "NVME_FLUSH_ALL ", "HIT_RAM ", "QUEUED ", "READY ", "FAILED "))
                 or sline in ("MISS", "PENDING")
@@ -1706,6 +1720,7 @@ class StrataEngine:
         lines.put(None)
         if nvme_lines is not None:
             nvme_lines.put(None)
+        self._fail_all_nvme_hydrate_waiters()
         for q in slot_q:
             q.put(None)
 
@@ -2596,7 +2611,8 @@ class StrataEngine:
                 pending[t.slot] = t
             if keep:
                 self._send_batch_admit([(t.slot,
-                    f"BGBD {t.slot} {t.max_new}{t.opts} pfx=0 pfx_hash=00000000", t.prompt) for t in keep])
+                    f"BGBD {t.slot} {t.max_new}{t.opts}{self._nvme_ipc_opts(t.cancel, is_badmit=True, include_base_save=True)} pfx=0 pfx_hash=00000000",
+                    t.prompt) for t in keep])
 
         try:
             while pending or retry_tickets:
@@ -2649,10 +2665,12 @@ class StrataEngine:
                     if t is None:
                         continue
                     if t.cancel.is_set() or slot in cancelled_slots:
+                        self._release_base_singleflight(self, t.cancel)
                         if status != "1":
                             self._free_admit_slot(t)
                         self._set_admit_outcome(t, "cancel")
                     elif status == "1":
+                        self._release_base_singleflight(self, t.cancel)
                         self._set_admit_outcome(t, "cohort")
                     elif slot in want_retry and slot not in retried:
                         retry_tickets.append(t)         # keep the slot claimed for the retry
@@ -2662,8 +2680,13 @@ class StrataEngine:
                 elif line.startswith("ERR BGEND_MISMATCH"):
                     slot = next((int(x) for x in f[1:] if x.isdigit()), None)
                     t = pending.get(slot)
-                    if t is not None and slot not in cancelled_slots and slot not in retried \
-                            and len(t.prompt) <= BATCH_ADMIT_MAX_DELTA:
+                    if (
+                        t is not None
+                        and slot not in cancelled_slots
+                        and slot not in retried
+                        and len(t.prompt) <= BATCH_ADMIT_MAX_DELTA
+                        and not getattr(t.cancel, "_strata_nvme_hydrated_tokens", 0)
+                    ):
                         want_retry.add(slot)            # no pop/free/outcome: BADM 0 follows
                 elif line.startswith("ERR BADMIT_SLOT"):
                     continue                            # its BADM 0 is still coming
@@ -2724,8 +2747,12 @@ class StrataEngine:
         chosen: list = []
         chosen_slots: set[int] = set()
         with self.slot_cv:
+            nvme_persist_on = self._engine_nvme_flag("STRATA_NVME_PERSIST", "0")
             for t in cand[:BATCH_ADMIT_MAX]:
                 eff = self._estimate_uncached_len(t.prompt, session_id=t.session_id)
+                hyd = int(getattr(t.cancel, "_strata_nvme_hydrated_tokens", 0) or 0) if nvme_persist_on else 0
+                if 0 < hyd < len(t.prompt):
+                    eff = min(eff, max(1, len(t.prompt) - hyd))
                 if eff > BATCH_ADMIT_MAX_DELTA and len(t.prompt) > BATCH_ADMIT_MAX_DELTA:
                     continue
                 try:
@@ -2738,17 +2765,25 @@ class StrataEngine:
                     continue
                 held = list(self.slot_held[slot]) if self.slot_held[slot] else []
                 pfx = len(held) if held and t.prompt[:len(held)] == held else 0
-                if pfx == 0 and _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
-                    hyd = int(getattr(t.cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
-                    if 0 < hyd < len(t.prompt):
+                pfx_crc = self._get_slot_held_crc(slot, held) if pfx else 0
+                if pfx == 0 and hyd > 0:
+                    if hyd < len(t.prompt):
                         exp_seq = int(getattr(t.cancel, "_strata_expected_seq", 0) or 0)
                         exp_crc = int(getattr(t.cancel, "_strata_expected_crc32", 0) or 0)
-                        if exp_seq > 0 and hyd == exp_seq and exp_crc:
+                        base_len_t = int(getattr(t.cancel, "_strata_base_len", 0) or 0)
+                        base_crc_t = int(getattr(t.cancel, "_strata_base_crc32", 0) or 0)
+                        if base_len_t > 0 and hyd == base_len_t and base_crc_t:
+                            pfx = hyd
+                            pfx_crc = base_crc_t
+                        elif exp_seq > 0 and hyd == exp_seq and exp_crc:
                             actual_crc = zlib.crc32(array.array("i", t.prompt[:hyd]).tobytes()) & 0xFFFFFFFF
                             if actual_crc == exp_crc:
                                 pfx = hyd
-                        else:
-                            pfx = hyd
+                                pfx_crc = actual_crc
+                    if pfx == 0:
+                        # Hydrated session without proven full-prefix CRC match (e.g. explicit-ID Turn 2 or
+                        # <think>-stripped Turn 2 needing checkpoint rewind): route cleanly to BGENB.
+                        continue
                 if len(t.prompt) - pfx > BATCH_ADMIT_MAX_DELTA:
                     continue                            # no claim: leave t for the serial BGENB fallback
                 chosen_slots.add(slot)
@@ -2759,7 +2794,7 @@ class StrataEngine:
                     setattr(t.cancel, "_strata_session_id", t.session_id)
                 t.slot = slot
                 t.pfx = pfx
-                t.held_crc = self._get_slot_held_crc(slot, held) if pfx else 0
+                t.held_crc = pfx_crc
                 t.delta_prev_len = pfx
                 t.delta_prev_crc = t.held_crc if pfx else None
                 t.state = "claimed"
@@ -3226,17 +3261,57 @@ class StrataEngine:
                 return "FAILED engine_died"
             return line.strip()
 
+    def _engine_nvme_flag(self, name: str, default: str = "0") -> bool:
+        raw = os.environ.get(name)
+        if raw is None:
+            raw = (getattr(self, "env", None) or {}).get(name)
+        if raw is None:
+            return default.strip() == "1"
+        return str(raw).strip() == "1"
+
+    def _dispatch_nvme_hydrate_done(self, sline: str) -> None:
+        """Handle async push `NVME_HYDRATE_DONE <req_id> <status> <toks>` from C++ hydrate_loop()."""
+        parts = sline.split()
+        if len(parts) < 3:
+            return
+        req_id = parts[1]
+        st = parts[2]
+        try:
+            toks = int(parts[3]) if len(parts) >= 4 else 0
+        except ValueError:
+            toks = 0
+        lock = self.__dict__.get("_nvme_hydrate_lock")
+        waiters = self.__dict__.get("_nvme_hydrate_waiters")
+        if lock is not None and waiters is not None:
+            with lock:
+                entry = waiters.get(req_id)
+                if entry is not None:
+                    entry[1][:] = [(st, toks)]
+                    entry[0].set()
+
+    def _fail_all_nvme_hydrate_waiters(self) -> None:
+        lock = self.__dict__.get("_nvme_hydrate_lock")
+        waiters = self.__dict__.get("_nvme_hydrate_waiters")
+        if lock is not None and waiters is not None:
+            with lock:
+                for ev, slot_res in waiters.values():
+                    if not slot_res:
+                        slot_res[:] = [("FAILED", 0)]
+                    ev.set()
+
     def nvme_cache_status(self, force: bool = False, min_interval: float = 2.0) -> dict | None:
         """Query C++ NVME_CACHE_STATUS and sync RAM evictions into SessionLeaseRegistry."""
-        if not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+        if not self._engine_nvme_flag("STRATA_NVME_PERSIST", "0"):
             return None
         if getattr(self, "nvme_lines", None) is None or not self.alive():
             return None
-        now = time.monotonic()
-        last = float(self.__dict__.get("_nvme_status_last", 0.0) or 0.0)
-        if not force and (now - last) < min_interval:
-            return None
-        self._nvme_status_last = now
+        status_lock = self.__dict__.setdefault("_nvme_status_lock", threading.Lock())
+        with status_lock:
+            now = time.monotonic()
+            last = float(self.__dict__.get("_nvme_status_last", 0.0) or 0.0)
+            if not force and (now - last) < min_interval:
+                return None
+            self._nvme_status_last = now
         reply = self._nvme_ipc("NVME_CACHE_STATUS", timeout=5.0)
         if not reply.startswith("NVME_CACHE_STATUS "):
             return None
@@ -3259,6 +3334,74 @@ class StrataEngine:
             leases.sync_cpp_evictions(evicted)
         return out
 
+    def _register_nvme_hydrate_waiter(self, req_id: str) -> tuple[threading.Event, list]:
+        ev = threading.Event()
+        slot_res: list = []
+        lock = self.__dict__.setdefault("_nvme_hydrate_lock", threading.Lock())
+        waiters = self.__dict__.setdefault("_nvme_hydrate_waiters", {})
+        with lock:
+            waiters[req_id] = (ev, slot_res)
+        return ev, slot_res
+
+    def _pop_nvme_hydrate_waiter(self, req_id: str) -> None:
+        lock = self.__dict__.get("_nvme_hydrate_lock")
+        waiters = self.__dict__.get("_nvme_hydrate_waiters")
+        if lock is not None and waiters is not None:
+            with lock:
+                waiters.pop(req_id, None)
+
+    def _await_nvme_hydrate(
+        self,
+        req_id: str,
+        *,
+        ev: threading.Event,
+        slot_res: list,
+        cancel: threading.Event | None = None,
+        timeout_s: float = 30.0,
+    ) -> tuple[str, int]:
+        push_on = self._engine_nvme_flag("STRATA_NVME_HYDRATE_PUSH", "0")
+        deadline = time.monotonic() + max(0.5, timeout_s)
+        try:
+            if push_on:
+                while True:
+                    if ev.is_set() and slot_res:
+                        st, toks = slot_res[0]
+                        return ("READY", int(toks)) if st == "READY" else ("FAILED", 0)
+                    if cancel is not None and cancel.is_set():
+                        return "FAILED", 0
+                    if not self.alive():
+                        return "FAILED", 0
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        logger.debug("nvme_pre_admit_hydrate push timeout req_id=%s", req_id)
+                        return "FAILED", 0
+                    ev.wait(timeout=min(0.05, rem))
+            else:
+                while time.monotonic() < deadline:
+                    if ev.is_set() and slot_res:
+                        st, toks = slot_res[0]
+                        return ("READY", int(toks)) if st == "READY" else ("FAILED", 0)
+                    if cancel is not None and cancel.is_set():
+                        return "FAILED", 0
+                    if not self.alive():
+                        return "FAILED", 0
+                    poll = self._nvme_ipc(f"NVME_HYDRATE_POLL {req_id}", timeout=5.0)
+                    if poll.startswith("READY "):
+                        try:
+                            toks = int(poll.split()[1])
+                        except (IndexError, ValueError):
+                            toks = 0
+                        return "READY", toks
+                    if poll == "PENDING":
+                        time.sleep(0.001)
+                        continue
+                    logger.debug("nvme_pre_admit_hydrate poll failed req_id=%s reply=%s", req_id, poll)
+                    return "FAILED", 0
+                logger.debug("nvme_pre_admit_hydrate poll timeout req_id=%s", req_id)
+                return "FAILED", 0
+        finally:
+            self._pop_nvme_hydrate_waiter(req_id)
+
     def nvme_pre_admit_hydrate(
         self,
         session_key: str,
@@ -3274,7 +3417,7 @@ class StrataEngine:
         is_base_clone: bool = False,
         timeout_s: float = 30.0,
     ) -> tuple[str, int]:
-        """2-phase non-blocking NVME_HYDRATE_START/NVME_CLONE_BASE + NVME_HYDRATE_POLL."""
+        """2-phase non-blocking NVME_HYDRATE_START/NVME_CLONE_BASE + push Event (or NVME_HYDRATE_POLL fallback)."""
         req_id = uuid.uuid4().hex[:12]
         if is_base_clone and base_key:
             cmd = f"NVME_CLONE_BASE {req_id} {session_key} {base_key}"
@@ -3295,45 +3438,166 @@ class StrataEngine:
         if expect_hash64:
             cmd += f" expect_hash64={int(expect_hash64)}"
 
+        ev, slot_res = self._register_nvme_hydrate_waiter(req_id)
         resp = self._nvme_ipc(cmd, timeout=min(10.0, timeout_s))
         if resp.startswith("HIT_RAM "):
+            self._pop_nvme_hydrate_waiter(req_id)
             try:
                 toks = int(resp.split()[1])
             except (IndexError, ValueError):
                 toks = 0
             return "HIT_RAM", toks
         if resp == "MISS" or not resp.startswith("QUEUED "):
+            self._pop_nvme_hydrate_waiter(req_id)
+            if resp != "MISS":
+                logger.debug("nvme_pre_admit_hydrate start failed cmd=%s resp=%s", cmd, resp)
             return ("MISS", 0) if resp == "MISS" else ("FAILED", 0)
 
-        deadline = time.monotonic() + max(0.5, timeout_s)
-        while time.monotonic() < deadline:
-            if cancel is not None and cancel.is_set():
-                return "FAILED", 0
-            if not self.alive():
-                return "FAILED", 0
-            poll = self._nvme_ipc(f"NVME_HYDRATE_POLL {req_id}", timeout=5.0)
-            if poll.startswith("READY "):
-                try:
-                    toks = int(poll.split()[1])
-                except (IndexError, ValueError):
-                    toks = 0
-                return "READY", toks
-            if poll == "PENDING":
-                time.sleep(0.001)
-                continue
-            return "FAILED", 0
-        return "FAILED", 0
+        return self._await_nvme_hydrate(req_id, ev=ev, slot_res=slot_res, cancel=cancel, timeout_s=timeout_s)
+
+    def nvme_maybe_speculative_hydrate(
+        self,
+        cancel: threading.Event | None,
+        session_id: str,
+        session_key: str,
+        reaper: object | None = None,
+    ) -> None:
+        """Opt-in STRATA_NVME_PREHYDRATE_OVERLAP=1: start NVME_HYDRATE_START before svc.prepare()."""
+        if cancel is None or not session_key:
+            return
+        if not self._engine_nvme_flag("STRATA_NVME_PREHYDRATE_OVERLAP", "0"):
+            return
+        if not self._engine_nvme_flag("STRATA_NVME_PERSIST", "0"):
+            return
+        if getattr(self, "nvme_lines", None) is None or not self.alive():
+            return
+        leases = getattr(self, "session_leases", None)
+        if session_id and leases is not None and leases.get_slot(session_id) is not None:
+            return
+        eff_reaper = reaper if reaper is not None else getattr(self, "nvme_reaper", None)
+        if eff_reaper is None or not hasattr(eff_reaper, "probe_key_header"):
+            return
+        hdr = eff_reaper.probe_key_header(session_key, is_base=False)
+        if hdr is None:
+            return
+        min_hydrate_tokens = max(0, _nvme_env_int("STRATA_NVME_HYDRATE_MIN_PROMPT_TOKENS", 512))
+        if hdr.seq_len < min_hydrate_tokens:
+            return
+
+        req_id = uuid.uuid4().hex[:12]
+        ev, slot_res = self._register_nvme_hydrate_waiter(req_id)
+        if leases is not None and hasattr(leases, "mark_hydrating"):
+            leases.mark_hydrating(session_key, True)
+        resp = self._nvme_ipc(f"NVME_HYDRATE_START {req_id} {session_key}", timeout=10.0)
+        if resp.startswith("HIT_RAM "):
+            self._pop_nvme_hydrate_waiter(req_id)
+            if leases is not None and hasattr(leases, "mark_hydrating"):
+                leases.mark_hydrating(session_key, False)
+            try:
+                toks = int(resp.split()[1])
+            except (IndexError, ValueError):
+                toks = 0
+            setattr(
+                cancel,
+                "_strata_spec_hydrate",
+                {"status": "HIT_RAM", "toks": toks, "hdr": hdr, "session_key": session_key},
+            )
+            return
+        if resp.startswith("QUEUED "):
+            setattr(
+                cancel,
+                "_strata_spec_hydrate",
+                {
+                    "status": "QUEUED",
+                    "req_id": req_id,
+                    "ev": ev,
+                    "slot_res": slot_res,
+                    "hdr": hdr,
+                    "session_key": session_key,
+                },
+            )
+            return
+        self._pop_nvme_hydrate_waiter(req_id)
+        if leases is not None and hasattr(leases, "mark_hydrating"):
+            leases.mark_hydrating(session_key, False)
+
+    def nvme_cleanup_speculative_hydrate(self, cancel: threading.Event | None) -> None:
+        if cancel is None:
+            return
+        spec = getattr(cancel, "_strata_spec_hydrate", None)
+        if not isinstance(spec, dict):
+            return
+        setattr(cancel, "_strata_spec_hydrate", None)
+        req_id = spec.get("req_id")
+        if req_id:
+            self._pop_nvme_hydrate_waiter(req_id)
+        skey = spec.get("session_key")
+        leases = getattr(self, "session_leases", None)
+        if skey and leases is not None and hasattr(leases, "mark_hydrating"):
+            leases.mark_hydrating(skey, False)
 
     def _pre_admit_nvme(self, prompt: list[int], cancel: threading.Event | None) -> None:
         """Pre-hydrate session/base from NVMe into C++ RAM outside ctl/BADMIT lock."""
-        if cancel is None or not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
+        if cancel is None or not self._engine_nvme_flag("STRATA_NVME_PERSIST", "0"):
             return
         if getattr(self, "nvme_lines", None) is None:
             return
+
+        spec = getattr(cancel, "_strata_spec_hydrate", None)
+        if isinstance(spec, dict):
+            setattr(cancel, "_strata_spec_hydrate", None)
+        else:
+            spec = None
+
         session_id = getattr(cancel, "_strata_session_id", "") or ""
         session_key = getattr(cancel, "_strata_nvme_key", "") or (_normalize_nvme_key(session_id) if session_id else "")
         base_key = getattr(cancel, "_strata_base_key", "") or ""
         base_len = int(getattr(cancel, "_strata_base_len", 0) or 0)
+        base_hash64 = int(getattr(cancel, "_strata_base_hash64", 0) or 0)
+        reaper = getattr(self, "nvme_reaper", None)
+        leases = getattr(self, "session_leases", None)
+
+        if spec is not None:
+            spec_key = spec.get("session_key") or session_key
+            spec_hdr = spec.get("hdr")
+            try:
+                plen = len(prompt)
+                min_hydrate_tokens = max(0, _nvme_env_int("STRATA_NVME_HYDRATE_MIN_PROMPT_TOKENS", 512))
+                p64 = _tokens_prefix64_hash64(prompt) if plen > 0 else 0
+                valid = bool(
+                    plen >= min_hydrate_tokens
+                    and spec_key == session_key
+                    and spec_hdr is not None
+                    and (spec_hdr.prefix64_hash64 == 0 or p64 == spec_hdr.prefix64_hash64)
+                )
+                if not valid:
+                    if spec.get("req_id"):
+                        self._pop_nvme_hydrate_waiter(spec["req_id"])
+                    setattr(cancel, "_strata_nvme_hydrated_tokens", 0)
+                    if spec_hdr is not None and spec_hdr.prefix64_hash64 != 0 and p64 != spec_hdr.prefix64_hash64:
+                        # Speculative key had a mismatched prefix64: do not reuse it; fall through only if BaseClone applies.
+                        if not base_key:
+                            return
+                else:
+                    if spec.get("status") == "QUEUED":
+                        st, toks = self._await_nvme_hydrate(
+                            spec["req_id"],
+                            ev=spec["ev"],
+                            slot_res=spec["slot_res"],
+                            cancel=cancel,
+                            timeout_s=30.0,
+                        )
+                    else:
+                        st, toks = str(spec.get("status") or "MISS"), int(spec.get("toks") or 0)
+                    if st in ("HIT_RAM", "READY") and toks > 0:
+                        setattr(cancel, "_strata_nvme_hydrated_tokens", toks)
+                        if reaper is not None and session_key:
+                            reaper.touch_key(session_key, is_base=False)
+                        return
+            finally:
+                if spec_key and leases is not None and hasattr(leases, "mark_hydrating"):
+                    leases.mark_hydrating(spec_key, False)
+
         if not session_key and not base_key:
             return
         if not session_key and base_key:
@@ -3346,11 +3610,8 @@ class StrataEngine:
             setattr(cancel, "_strata_nvme_hydrated_tokens", 0)
             return
 
-        reaper = getattr(self, "nvme_reaper", None)
-
         # If THIS exact session_key already owns a live VRAM slot prefix match, skip NVMe I/O (< 0.1 ms).
         # Never match or reuse another session's VRAM slot.
-        leases = getattr(self, "session_leases", None)
         lease_info = None
         if session_id and leases is not None and getattr(self, "slot_held", None):
             leased_b = leases.get_slot(session_id)
@@ -3371,8 +3632,12 @@ class StrataEngine:
                         reaper.touch_key(session_key, is_base=False)
                     return
 
+        hdr_sess = None
+        if session_key and reaper is not None and hasattr(reaper, "probe_key_header"):
+            hdr_sess = reaper.probe_key_header(session_key, is_base=False)
+
         is_turn1 = bool(getattr(cancel, "_strata_is_turn1", False))
-        is_base_clone = bool(is_turn1 and base_key)
+        is_base_clone = bool(is_turn1 and base_key and (hdr_sess is None or hdr_sess.seq_len <= base_len))
         p64 = _tokens_prefix64_hash64(prompt)
         expect_hash64 = 0
         skip_hydrate = False
@@ -3380,32 +3645,50 @@ class StrataEngine:
             skip_hydrate = True
 
         hdr = None
+        hdr_is_base = False
         if not skip_hydrate and reaper is not None and hasattr(reaper, "probe_key_header"):
             if is_base_clone:
                 hdr = reaper.probe_key_header(base_key, is_base=True)
+                hdr_is_base = True
             else:
-                if session_key:
-                    hdr = reaper.probe_key_header(session_key, is_base=False)
+                hdr = hdr_sess
                 if hdr is None and base_key:
                     hdr = reaper.probe_key_header(base_key, is_base=True)
+                    hdr_is_base = hdr is not None
 
         if not skip_hydrate and hdr is not None:
-            if hdr.seq_len < min_hydrate_tokens or hdr.seq_len > plen:
-                skip_hydrate = True
-            elif hdr.prefix64_hash64 != 0 and p64 != hdr.prefix64_hash64:
-                skip_hydrate = True
-            elif hdr.token_hash64 != 0 and _tokens_hash64(prompt[:hdr.seq_len]) != hdr.token_hash64:
-                skip_hydrate = True
+            if is_base_clone:
+                if hdr.seq_len < min_hydrate_tokens or hdr.seq_len > plen:
+                    skip_hydrate = True
+                elif hdr.prefix64_hash64 != 0 and p64 != hdr.prefix64_hash64:
+                    skip_hydrate = True
+                else:
+                    cand_h64 = base_hash64 if (base_hash64 and hdr.seq_len == base_len) else _tokens_hash64(prompt[:hdr.seq_len])
+                    if hdr.token_hash64 != 0 and cand_h64 != hdr.token_hash64:
+                        skip_hydrate = True
+                    else:
+                        expect_hash64 = hdr.token_hash64
+            elif hdr_is_base:
+                # Session file absent on disk; fallback base header probed (session may still hit C++ RAM).
+                if hdr.prefix64_hash64 != 0 and p64 != hdr.prefix64_hash64:
+                    skip_hydrate = True
+                elif not session_key and (hdr.seq_len < min_hydrate_tokens or hdr.seq_len > plen):
+                    skip_hydrate = True
             else:
-                expect_hash64 = hdr.token_hash64
+                # H2 session hydrate: gate strictly on min_hydrate_tokens + <0.05ms prefix64_hash64
+                # so <think>-stripped Turn-2 prompts (where hdr.seq_len > plen) hydrate & rewind to turn_at!
+                if hdr.seq_len < min_hydrate_tokens:
+                    skip_hydrate = True
+                elif hdr.prefix64_hash64 != 0 and p64 != hdr.prefix64_hash64:
+                    skip_hydrate = True
         elif not skip_hydrate:
             if is_base_clone and 0 < base_len <= plen:
-                expect_hash64 = _tokens_hash64(prompt[:base_len])
+                expect_hash64 = base_hash64 if base_hash64 else _tokens_hash64(prompt[:base_len])
             else:
                 known_seq = int(getattr(cancel, "_strata_expected_seq", 0) or 0)
                 if known_seq <= 0 and lease_info:
                     known_seq = int(lease_info.get("held_count", 0) or 0)
-                if known_seq > 0 and (known_seq < min_hydrate_tokens or known_seq > plen):
+                if 0 < known_seq < min_hydrate_tokens:
                     skip_hydrate = True
 
         if leases is not None and hasattr(leases, "mark_hydrating") and session_key:
@@ -3434,7 +3717,7 @@ class StrataEngine:
                 return
 
             setattr(cancel, "_strata_nvme_hydrated_tokens", 0)
-            if base_key and base_len > 0 and len(prompt) > base_len and _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
+            if base_key and base_len > 0 and len(prompt) > base_len and self._engine_nvme_flag("STRATA_BASE_PREFIX_CLONE", "0"):
                 sf = getattr(self, "base_singleflight", None)
                 if sf is None:
                     sf = self.__dict__.setdefault("_base_singleflight", BasePrefixSingleflight())
@@ -3514,6 +3797,9 @@ class StrataEngine:
         if session_id:
             setattr(cancel, "_strata_session_id", session_id)
         eff_plen = self._estimate_uncached_len(prompt, session_id=session_id)
+        hyd_init = int(getattr(cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
+        if 0 < hyd_init < len(prompt):
+            eff_plen = min(eff_plen, max(1, len(prompt) - hyd_init))
         admit_opts = ""
         if BATCH_ADMIT and not embeddings and not want_lp:
             admit_opts = (f"{leg_keys()}{self.pen_from_key(orig_len, len(prompt))}"
@@ -3548,6 +3834,9 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 eff_plen = self._estimate_uncached_len(prompt, session_id=session_id)
+                hyd_loop = int(getattr(cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
+                if 0 < hyd_loop < len(prompt):
+                    eff_plen = min(eff_plen, max(1, len(prompt) - hyd_loop))
                 if not holding and not skip_take:
                     ok = yield from self._take_control(cancel, eff_plen)
                     if not ok:
@@ -3598,6 +3887,7 @@ class StrataEngine:
                     for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way,
                                            want_lp=want_lp, **({"lines_q": lines_q} if lines_q is not None else {})):
                         while pending:
+                            self._release_base_singleflight(self, cancel)
                             t = pending.pop(0)
                             out.append(t)
                             yield t
@@ -3605,6 +3895,7 @@ class StrataEngine:
                             give_way()
                             yield None
                     phase = "none"                          # its DONE is read
+                    self._release_base_singleflight(self, cancel)
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -3832,6 +4123,7 @@ class StrataEngine:
                         if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                             yielded_legs.append(self.last)
                             continue                            # gave way: again once the shorter request is in
+                        self._release_base_singleflight(self, cancel)
                         break
                     else:
                         # The leader wrote this member's BGBD and drained its BADM.  Enter directly at
@@ -4346,6 +4638,7 @@ class StrataEngine:
                 if stall_state:
                     stall_state.clear()
                 if line.startswith("T "):
+                    self._release_base_singleflight(self, cancel)
                     allow = silence
                     if cancel.is_set():
                         return
@@ -4380,6 +4673,7 @@ class StrataEngine:
                     except (IndexError, ValueError):
                         pass
                 elif line.startswith("DONE"):
+                    self._release_base_singleflight(self, cancel)
                     self._parse_done(line)
                     done = True
                     if self.last.get("finish") == "nonfinite":   # #879
@@ -7122,7 +7416,11 @@ class Service:
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
-        if tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0"):
+        if (
+            tools
+            and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0")
+            and getattr(cancel, "_strata_canonical_tools_id", None) != id(tools)
+        ):
             tools = _canonicalize_tools(tools)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
@@ -9866,6 +10164,8 @@ def make_handler(svc: Service):
             req["_prio"] = prio
             req["_session_id"] = sid
             cancel = threading.Event()
+            if eff_tools is not None:
+                setattr(cancel, "_strata_canonical_tools_id", id(eff_tools))
             setattr(cancel, "_strata_session_id", sid)
             if sres is not None:
                 setattr(cancel, "_strata_nvme_key", sres.session_key)
@@ -9877,8 +10177,21 @@ def make_handler(svc: Service):
                     svc.session_leases.release(sid)
                 setattr(cancel, "_strata_session_release", True)
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            with svc.admit_preparing():
-                ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
+            eng_spec = getattr(svc, "engine", None)
+            if (
+                sres is not None
+                and sres.session_key
+                and not getattr(cancel, "_strata_session_release", False)
+                and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
+            ):
+                eng_spec.nvme_maybe_speculative_hydrate(cancel, sid, sres.session_key, getattr(svc, "nvme_reaper", None))
+            try:
+                with svc.admit_preparing():
+                    ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
+            except BaseException:
+                if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
+                    eng_spec.nvme_cleanup_speculative_hydrate(cancel)
+                raise
             if use_router and sres is not None and not sres.session_id:
                 sres = _resolve_and_acquire_session(
                     svc, self.headers, req, "openai",
@@ -9898,6 +10211,8 @@ def make_handler(svc: Service):
                 if binfo is not None:
                     setattr(cancel, "_strata_base_key", binfo.base_key)
                     setattr(cancel, "_strata_base_len", binfo.root_len)
+                    setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
+                    setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
@@ -9911,15 +10226,18 @@ def make_handler(svc: Service):
                 has_tools = bool(res["choices"][0]["message"].get("tool_calls"))
                 maybe_acquire_session_lease(svc, sid, cancel, fr, has_tools)
                 if sres is not None and sres.session_key:
-                    _record_turn_lineage(
-                        svc, self.headers, sres,
-                        messages=messages, tools=eff_tools, kwargs=kw,
-                        prompt_tokens=ids,
-                        generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
-                        assistant_message=res["choices"][0]["message"],
-                        lineage_store=getattr(svc, "lineage_store", None),
-                        reaper=getattr(svc, "nvme_reaper", None),
-                    )
+                    try:
+                        _record_turn_lineage(
+                            svc, self.headers, sres,
+                            messages=messages, tools=eff_tools, kwargs=kw,
+                            prompt_tokens=ids,
+                            generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                            assistant_message=res["choices"][0]["message"],
+                            lineage_store=getattr(svc, "lineage_store", None),
+                            reaper=getattr(svc, "nvme_reaper", None),
+                        )
+                    except Exception:
+                        logger.warning("_openai non-stream _record_turn_lineage failed", exc_info=True)
                 return self._json(200, res)
             last_fr = None
             has_tools = False
@@ -9971,6 +10289,7 @@ def make_handler(svc: Service):
                     if c is None or not getattr(cancel, "_strata_burst_pending", False):
                         self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -9997,15 +10316,18 @@ def make_handler(svc: Service):
                         asst_msg["reasoning_content"] = "".join(stream_reasoning)
                     if stream_calls:
                         asst_msg["tool_calls"] = [stream_calls[k] for k in sorted(stream_calls)]
-                    _record_turn_lineage(
-                        svc, self.headers, sres,
-                        messages=messages, tools=eff_tools, kwargs=kw,
-                        prompt_tokens=ids,
-                        generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
-                        assistant_message=asst_msg,
-                        lineage_store=getattr(svc, "lineage_store", None),
-                        reaper=getattr(svc, "nvme_reaper", None),
-                    )
+                    try:
+                        _record_turn_lineage(
+                            svc, self.headers, sres,
+                            messages=messages, tools=eff_tools, kwargs=kw,
+                            prompt_tokens=ids,
+                            generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                            assistant_message=asst_msg,
+                            lineage_store=getattr(svc, "lineage_store", None),
+                            reaper=getattr(svc, "nvme_reaper", None),
+                        )
+                    except Exception:
+                        logger.warning("_openai stream _record_turn_lineage failed", exc_info=True)
 
         def _stream_crashed(self):
             """An unexpected error in a started stream: the traceback for the log, a plain sentence for the client."""
@@ -10119,16 +10441,19 @@ def make_handler(svc: Service):
                         asst_msg["reasoning_content"] = "".join(asst_rsn)
                     if asst_calls:
                         asst_msg["tool_calls"] = asst_calls
-                    _record_turn_lineage(
-                        svc, self.headers, r_sres,
-                        messages=r_msgs, tools=r_tools, kwargs=r_kw,
-                        prompt_tokens=ids,
-                        generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
-                        assistant_message=asst_msg,
-                        response_id=str(resp_obj.get("id") or ""),
-                        lineage_store=getattr(svc, "lineage_store", None),
-                        reaper=getattr(svc, "nvme_reaper", None),
-                    )
+                    try:
+                        _record_turn_lineage(
+                            svc, self.headers, r_sres,
+                            messages=r_msgs, tools=r_tools, kwargs=r_kw,
+                            prompt_tokens=ids,
+                            generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                            assistant_message=asst_msg,
+                            response_id=str(resp_obj.get("id") or ""),
+                            lineage_store=getattr(svc, "lineage_store", None),
+                            reaper=getattr(svc, "nvme_reaper", None),
+                        )
+                    except Exception:
+                        logger.warning("_responses _record_turn_lineage failed", exc_info=True)
 
             if not req.get("stream"):
                 try:
@@ -10216,6 +10541,8 @@ def make_handler(svc: Service):
                           or _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"))
             if tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0"):
                 tools = _canonicalize_tools(tools)
+                if cancel is not None and tools is not None:
+                    setattr(cancel, "_strata_canonical_tools_id", id(tools))
             sres = None
             if use_router:
                 sres = _resolve_and_acquire_session(
@@ -10270,6 +10597,16 @@ def make_handler(svc: Service):
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
+            eng_spec = getattr(svc, "engine", None)
+            if (
+                cancel is not None
+                and sres is not None
+                and sres.session_key
+                and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
+            ):
+                eng_spec.nvme_maybe_speculative_hydrate(
+                    cancel, sres.session_id, sres.session_key, getattr(svc, "nvme_reaper", None)
+                )
             with svc.admit_preparing():
                 try:
                     try:
@@ -10281,11 +10618,15 @@ def make_handler(svc: Service):
                         shown = tools                            # too long with the kept tools: the request as sent
                         ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
                                                               req=req, cancel=cancel)
-                except ResponsesError:
+                except BaseException as e:
+                    if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
+                        eng_spec.nvme_cleanup_speculative_hydrate(cancel)
+                    if isinstance(e, ResponsesError):
+                        raise
+                    if isinstance(e, ValueError):                # too long for the context, an image without vision
+                        raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
+                            from None
                     raise
-                except ValueError as e:                          # too long for the context, an image without vision
-                    raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
-                        from None
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
@@ -10316,6 +10657,8 @@ def make_handler(svc: Service):
                 if binfo is not None:
                     setattr(cancel, "_strata_base_key", binfo.base_key)
                     setattr(cancel, "_strata_base_len", binfo.root_len)
+                    setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
+                    setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                           "reasoning.encrypted_content" in include, validator is not None)
             if cancel is not None and sres is not None:
@@ -10357,6 +10700,8 @@ def make_handler(svc: Service):
                     allow_hash_v2=False,
                 )
             cancel = threading.Event()
+            if eff_tools is not None:
+                setattr(cancel, "_strata_canonical_tools_id", id(eff_tools))
             if sres is not None and sres.session_id:
                 setattr(cancel, "_strata_session_id", sres.session_id)
                 setattr(cancel, "_strata_nvme_key", sres.session_key)
@@ -10364,11 +10709,26 @@ def make_handler(svc: Service):
                 setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
                 setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            eng_spec = getattr(svc, "engine", None)
+            if (
+                sres is not None
+                and sres.session_key
+                and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
+            ):
+                eng_spec.nvme_maybe_speculative_hydrate(
+                    cancel, sres.session_id, sres.session_key, getattr(svc, "nvme_reaper", None)
+                )
             try:
                 with svc.admit_preparing():
                     ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
             except ContextOverflow as e:
+                if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
+                    eng_spec.nvme_cleanup_speculative_hydrate(cancel)
                 raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, Strata's sentence after it
+            except BaseException:
+                if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
+                    eng_spec.nvme_cleanup_speculative_hydrate(cancel)
+                raise
             if use_router and sres is not None and not sres.session_id:
                 sres = _resolve_and_acquire_session(
                     svc, self.headers, req, "anthropic",
@@ -10387,6 +10747,8 @@ def make_handler(svc: Service):
                 if binfo is not None:
                     setattr(cancel, "_strata_base_key", binfo.base_key)
                     setattr(cancel, "_strata_base_len", binfo.root_len)
+                    setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
+                    setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
             _debug_req("anthropic", req, messages, eff_tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
                                       deferred=deferred)
@@ -10413,15 +10775,18 @@ def make_handler(svc: Service):
                         asst_msg["reasoning_content"] = "".join(asst_rsn)
                     if asst_calls:
                         asst_msg["tool_calls"] = asst_calls
-                    _record_turn_lineage(
-                        svc, self.headers, sres,
-                        messages=messages, tools=eff_tools, kwargs=kw,
-                        prompt_tokens=ids,
-                        generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
-                        assistant_message=asst_msg,
-                        lineage_store=getattr(svc, "lineage_store", None),
-                        reaper=getattr(svc, "nvme_reaper", None),
-                    )
+                    try:
+                        _record_turn_lineage(
+                            svc, self.headers, sres,
+                            messages=messages, tools=eff_tools, kwargs=kw,
+                            prompt_tokens=ids,
+                            generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                            assistant_message=asst_msg,
+                            lineage_store=getattr(svc, "lineage_store", None),
+                            reaper=getattr(svc, "nvme_reaper", None),
+                        )
+                    except Exception:
+                        logger.warning("_anthropic non-stream _record_turn_lineage failed", exc_info=True)
                 return self._json(200, res)
             self._sse()
             anth_stop = None
@@ -10495,15 +10860,18 @@ def make_handler(svc: Service):
                         asst_msg["reasoning_content"] = "".join(anth_rsn)
                     if asst_calls:
                         asst_msg["tool_calls"] = asst_calls
-                    _record_turn_lineage(
-                        svc, self.headers, sres,
-                        messages=messages, tools=eff_tools, kwargs=kw,
-                        prompt_tokens=ids,
-                        generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
-                        assistant_message=asst_msg,
-                        lineage_store=getattr(svc, "lineage_store", None),
-                        reaper=getattr(svc, "nvme_reaper", None),
-                    )
+                    try:
+                        _record_turn_lineage(
+                            svc, self.headers, sres,
+                            messages=messages, tools=eff_tools, kwargs=kw,
+                            prompt_tokens=ids,
+                            generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                            assistant_message=asst_msg,
+                            lineage_store=getattr(svc, "lineage_store", None),
+                            reaper=getattr(svc, "nvme_reaper", None),
+                        )
+                    except Exception:
+                        logger.warning("_anthropic stream _record_turn_lineage failed", exc_info=True)
 
         def _anthropic_failed(self, message, kind):
             err = {"type": "error", "error": {"type": kind, "message": message}}
@@ -11445,8 +11813,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                   hub.close if hub is not None else None]
+        closers = [
+            httpd.shutdown,
+            getattr(getattr(svc, "nvme_reaper", None), "stop", None),
+            getattr(getattr(svc, "lineage_store", None), "close", None),
+            getattr(engine, "close", None),
+            vision.shutdown if vision else None,
+            hub.close if hub is not None else None,
+        ]
         try:
             for close in filter(None, closers):
                 try:

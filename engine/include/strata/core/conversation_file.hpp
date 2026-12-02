@@ -311,10 +311,12 @@ struct SessionV2ReadOptions {
     int io_threads = 0;                         // 0 -> STRATA_SPILL_IO_THREADS (default 8)
     uint64_t max_file_bytes = 0;                // 0 -> STRATA_NVME_MAX_FILE_BYTES (default 6 GiB)
     int64_t expect_seq = -1;                    // >= 0 => require live seq_len == expect_seq
-    int64_t prompt_len = -1;                    // >= 0 => fail-closed fast-skip if seq_len > prompt_len
+    int64_t prompt_len = -1;                    // >= 0 => base: seq_len <= prompt_len; session: prompt_len >= min_hydrate_tokens
+    int64_t min_hydrate_tokens = 64;            // minimum prompt_len for prefix64-gated session hydrate
     uint64_t expect_prefix_hash64 = 0;          // != 0 => fast-skip if header prefix64 hash mismatches
-    uint64_t expect_hash64 = 0;                 // != 0 => fast-skip if header token hash64 mismatches
+    uint64_t expect_hash64 = 0;                 // != 0 => fast-skip if header token hash64 mismatches (strict on base_clone)
     std::string expect_token_sha256_hex;        // optional 64-hex SHA-256 check on token_ids
+    bool is_base_clone = false;                 // true => strict seq_len <= prompt_len + full token_hash64
     bool touch_mtime = true;                    // futimens(UTIME_NOW) under noatime
     std::atomic<bool>* cancel = nullptr;
     std::atomic<int>* active_readers = nullptr; // incremented while reading (Read-preempts-Write QoS)

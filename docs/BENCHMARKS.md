@@ -4,6 +4,22 @@ All runs below were measured on `4× RTX 4090` (`96 GiB` VRAM, Ada `sm_89`, `CUD
 
 ---
 
+## 2026-12-02 — Wave A Speed, Silent-Bug Audit & QA Level-Up
+
+Verified on `4× RTX 4090` (`sm_89`, `8×512K @ 288K` resident KV, `Qwen3.8-Flash-Next IQ3_S`) with opt-in flags `STRATA_NVME_HYDRATE_PUSH=1`, `STRATA_NVME_PREHYDRATE_OVERLAP=1`, `STRATA_NVME_HYDRATE_THREADS=2`, and `STRATA_BASE_CLONE_CACHE=1`:
+
+- **`Suite A` (Wave A flags ON):** `16/16 PASS` vs. both `Strata-AGX` baseline and upstream Vanilla (`a1_run` `4,995` pos: `top1 = 100.00%`, `KL_mean = 0.00000`, `PPL = 4.069 +0.00%`).
+- **`400K` NVMe-Warm TTFT (empty RAM post-restart):** `3,153.34 ms` (`-10.46%` / `1.12×` faster than `3,521.65 ms` baseline), `needle_ok = true`.
+- **`<think>`-Stripped Turn-2 NVMe Survival (`STRSESS\x02` multi-stage `sl.checks`):** `65K` `3,929 → 1,001.6 ms` (`3.92×`), `196K` `11,959 → 638.7 ms` (`18.72×`), `400K` `30,264 → 2,778.1 ms` (`10.89×`), `3/3` needles, `0` leaks.
+- **`SD_r262144` (`c=1/4/8`):** `c=1` `156.17 tok/s`, `c=4` `511.59 tok/s` (`+3.15%`), `c=8` `672.84 tok/s` (`+2.07%`, `wall = 3.58 s`, `ttft_p50 = 842.29 ms`, `0` cold `262K` re-prefills).
+- **`burst196`:** `338.55 turns/min` (`+5.6%` vs. `320.56`), `32/32`, `8/8` needles.
+- **QA Level-Up (`QA-1` / `QA-2` / `QA-3`):**
+  - `QA-1` (long-horizon tool-calling, `--max-tokens 2048`): `4/4` hidden tests PASS, `63/63` (`100.0%`) valid finishes, `0` HTTP/markup errors.
+  - `QA-2` (multilingual `zh/ja/es/fr`): `3,996/3,996` offline `top1 = 100.00%`, `KL_mean = 0.000000`; `4/4` online PASS (`0` mojibake/loops).
+  - `QA-3` (isolated NVMe crash recovery): `3/3` PASS (`<think>`-Turn-2 recall `797/797`, `SIGKILL` orphan sweep, corrupt-file cold fallback).
+
+---
+
 ## 2026-12-01 — Upstream Vanilla (`58ee32277`) vs. `Strata-AGX` (`d18a4209d`) Full Showdown
 
 ### Tested Tuples & Build Configuration

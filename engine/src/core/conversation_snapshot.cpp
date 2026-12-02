@@ -266,6 +266,7 @@ bool on_device(const void* p) {
 // STRATA_PARK_TRACE: where conversation_kv_save's time goes since the park's begin (ms): the pointer-attribute
 // queries, the host buffer resizes and the copies (into the stage, or the synchronous ones).  Read by the park trace.
 struct KvSaveTrace { double attrs = 0, resize = 0, copy = 0; long resize_faults = 0; };
+std::mutex& kv_save_trace_mu() { static std::mutex m; return m; }
 KvSaveTrace& kv_save_trace() { static KvSaveTrace t; return t; }
 bool park_trace_on() {
     static const bool on = std::getenv("STRATA_PARK_TRACE") != nullptr;
@@ -407,7 +408,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (staged || ringed) dst[i]->resize_for_overwrite(sizes[i]);
         else dst[i]->resize(sizes[i]);
         const auto t2 = tick();
-        if (trace) kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
+        if (trace) {
+            const long df = conversation_trace::thread_minflt() - rf0;
+            std::lock_guard<std::mutex> lk(kv_save_trace_mu());
+            kv_save_trace().resize_faults += df;
+        }
         const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 const uint8_t* s = src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr;
                 if (staged) {
@@ -426,8 +431,10 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         if (trace) {
             auto ms = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) {
                 return std::chrono::duration<double, std::milli>(y - x).count(); };
+            const auto t3 = tick();
+            std::lock_guard<std::mutex> lk(kv_save_trace_mu());
             KvSaveTrace& t = kv_save_trace();
-            t.attrs += ms(t0, t1); t.resize += ms(t1, t2); t.copy += ms(t2, tick());
+            t.attrs += ms(t0, t1); t.resize += ms(t1, t2); t.copy += ms(t2, t3);
         }
         if (!copied) return false;
         if (reused_bytes) *reused_bytes += keep;
@@ -777,14 +784,21 @@ void conversation_park_join() {
 }
 
 void conversation_kv_save_trace(double& attrs_ms, double& resize_ms, double& copy_ms) {
+    std::lock_guard<std::mutex> lk(kv_save_trace_mu());
     const KvSaveTrace& t = kv_save_trace();
     attrs_ms = t.attrs; resize_ms = t.resize; copy_ms = t.copy;
 }
 
-long conversation_kv_save_trace_faults() { return kv_save_trace().resize_faults; }
+long conversation_kv_save_trace_faults() {
+    std::lock_guard<std::mutex> lk(kv_save_trace_mu());
+    return kv_save_trace().resize_faults;
+}
 
 bool conversation_park_async_begin(size_t need) {
-    if (park_trace_on()) kv_save_trace() = {};   // (the sums cover this park's saves)
+    if (park_trace_on()) {
+        std::lock_guard<std::mutex> lk(kv_save_trace_mu());
+        kv_save_trace() = {};   // (the sums cover this park's saves)
+    }
     conversation_park_join();   // (the stage is reused)
     ParkAsync& a = park_async();
     a.active = false;

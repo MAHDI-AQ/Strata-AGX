@@ -73,9 +73,10 @@
 
 Speedups are only accepted if they pass every offline and live correctness gate:
 
-- **Logit & Perplexity Equivalence (`Suite A`):** Default unflagged path matches unmodified upstream `58ee32277` (`16/16 PASS`, `100.00%` top-1 token agreement, `KL_mean = 0.00000`, `ΔPPL = +0.000%`, `0` non-finite values); `lm_kernels_parity 5/5` (`max_abs = 0.00e+00`) and `K28` `KL=0` policy guard enforced (`STRATA_HANDOFF_FP8=0`, `STRATA_LM_HEAD_FP8=0`, `STRATA_QSA_TAU_PRUNE=0`).
+- **Logit & Perplexity Equivalence (`Suite A` & `QA-2`):** Default unflagged path matches unmodified upstream `58ee32277` (`16/16 PASS`, `100.00%` top-1 token agreement, `KL_mean = 0.00000`, `ΔPPL = +0.000%`, `0` non-finite values); `lm_kernels_parity 5/5` (`max_abs = 0.00e+00`) and `K28` `KL=0` policy guard enforced (`STRATA_HANDOFF_FP8=0`, `STRATA_LM_HEAD_FP8=0`, `STRATA_QSA_TAU_PRUNE=0`).
 - **Coding & Tool-Calling Accuracy (`Challenge-20` & `EvalPlus`):** `20/20` (`100.0%`, `cur12 = 12/12`, `new8 = 8/8`, `0` truncations, `0` compile/syntax errors) on `d18a4209d` (vs. `19/20` on Vanilla `58ee32277`), plus `12/12` `EvalPlus` (`HumanEval+`/`MBPP+`), `4/4` multi-turn repo repair trajectories, and `0` strict OpenAI tool-schema errors.
 - **Multi-Tenant Context Isolation (`8/8` concurrent retrieval):** Every concurrent `65K`, `196K`, and `262K` benchmark plus post-`400K` smoke (`100%` accuracy / `0%` contamination / `100%` reasoning) verifies unique per-session secret tokens ("needles") with `0` cross-session leaks.
+- **Long-Horizon Tool-Calling & Crash Recovery (`QA-1` & `QA-3`):** `QA-1` multi-turn tool-calling (`63/63` valid finishes, `0` HTTP/markup errors at `max_tokens=2048` with canonical tool normalization) and `QA-3` isolated NVMe crash-recovery (`3/3`: `<think>`-stripped Turn-2 recall, `SIGKILL` orphan sweep, corrupt-file cold fallback).
 - **CUDA Memory & Hardware Safety:** `0` disallowed register spills (`tools/check_cuda_spills.py`), `0` memory errors under `compute-sanitizer --tool memcheck`, `>= 1,418 MiB` free VRAM floor across all `4` GPUs (`>= 1,560 MiB` overall across `8×512K` burst/gate telemetry, `>= 1,630 MiB` across `fg262` cells, `2,590 MiB` at boot), `VmSwap = 0` at boot, and `0` NVIDIA `Xid` GPU faults (`BAR0 <= 58°C`).
 
 ---
@@ -119,6 +120,10 @@ export STRATA_MTP_T2_BATCH_KERNELS=1    # Fused T>=2 MTP draft kernels
 export STRATA_VERIFY_HETERO_BATCH=1     # Batched heterogeneous verify sampling
 export STRATA_GRAPH_PRIO=1              # Mixed-priority-gated CUDA graph priorities
 export STRATA_HTTP_KEEPALIVE=1          # HTTP/1.1 persistent keep-alive connections
+export STRATA_NVME_HYDRATE_PUSH=1       # Push-based NVMe hydrate completion (0 polling)
+export STRATA_NVME_PREHYDRATE_OVERLAP=1 # Overlap NVMe hydrate with CPU tokenize/prepare
+export STRATA_NVME_HYDRATE_THREADS=2    # Parallel NVMe hydrate reader threads
+export STRATA_BASE_CLONE_CACHE=1        # In-memory base-prefix clone cache
 ```
 
 *(See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete `187`-variable production env and CLI flag list used in the `2026-12-01` showdown.)*

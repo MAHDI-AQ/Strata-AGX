@@ -13,7 +13,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cfloat>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1658,30 +1660,39 @@ __global__ void __launch_bounds__(HD, 4) attn_merge_v2_split2_kernel(
 }
 
 #if defined(STRATA_HIP_GFX906)
-// The compat backend can target other architectures. Check the calling thread's current device,
-// caching only its last ordinal so a layer split or another thread cannot reuse the wrong answer.
+// The compat backend can target other architectures. Cache per device ordinal lock-free so
+// layer-split stage switches on a host thread never re-query hipGetDeviceProperties.
 bool query_swizzle_gfx906_device() {
-    static thread_local int cached_device = -1;
-    static thread_local bool cached_supported = false;
+    constexpr int kMaxDevs = 64;
+    static std::atomic<int> state[kMaxDevs]{};   // 0 = uninit, 1 = initing, 2 = ready
+    static hipDeviceProp_t props[kMaxDevs];
+    static bool supported[kMaxDevs]{};
     int device = -1;
-    if (hipGetDevice(&device) != hipSuccess || device < 0) {
-        cached_device = -1;
-        cached_supported = false;
+    if (hipGetDevice(&device) != hipSuccess || device < 0 || device >= kMaxDevs) {
         (void) hipGetLastError();
         return false;
     }
-    if (device != cached_device) {
-        cached_device = -1;
-        cached_supported = false;
-        hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
-            (void) hipGetLastError();
-            return false;
+    int st = state[device].load(std::memory_order_acquire);
+    if (st != 2) {
+        int expected = 0;
+        if (state[device].compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
+                (void) hipGetLastError();
+                state[device].store(0, std::memory_order_release);
+                return false;
+            }
+            props[device] = prop;
+            supported[device] = gfx_arch_is(prop.gcnArchName, "gfx906") && prop.warpSize == 64;
+            state[device].store(2, std::memory_order_release);
+        } else {
+            while ((st = state[device].load(std::memory_order_acquire)) == 1) {
+                std::this_thread::yield();
+            }
+            if (st != 2) return false;
         }
-        cached_supported = gfx_arch_is(prop.gcnArchName, "gfx906") && prop.warpSize == 64;
-        cached_device = device;
     }
-    return cached_supported;
+    return supported[device];
 }
 #endif
 
