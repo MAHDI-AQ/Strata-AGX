@@ -133,6 +133,7 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 void qsa_block_scores_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,
                            const int32_t* steps, int64_t cap_S, int cap_runs, int64_t max_blocks, const QsaShapes& s,
                            float* scores, void* stream, bool pooled_fp16);
+bool qsa_select_long_meta_on();     ///< STRATA_SELECT_LONG_META=1 (CUDA opt-in; HIP: false)
 void qsa_block_topk_meta(const BatchStepMeta* meta, const float* scores, const int32_t* steps, int64_t cap_S,
                          int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids, void* stream);
 void qsa_block_topk_long_meta(const BatchStepMeta* meta, const float* scores, const int32_t* steps, int64_t cap_S,

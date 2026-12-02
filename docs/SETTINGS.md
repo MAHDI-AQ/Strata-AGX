@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (415)
+## Switches you can turn on (417)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -288,6 +288,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PF_SWITCH_MIN_T` | number | NVIDIA and AMD, Intel Arc | [STRIX_HALO.md](STRIX_HALO.md), [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md) |
 | `STRATA_PF_W8_CACHE` | text | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
 | `STRATA_PF_W8_CACHE_MIB` | text | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [AGENTS.md](../AGENTS.md) |
+| `STRATA_PF_W8_FREEZE_ON_SERVE` | on / off | NVIDIA and AMD | - |
 | `STRATA_PF_W8_MIN_WEIGHT_MIB` | number | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
 | `STRATA_PF_W8_PER_ROW` | text | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
 | `STRATA_PF_W8_SIZE_PRIORITY` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
@@ -375,6 +376,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SCORES_THREAD_TRACE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-11-gfx1100-qsa-scores/README.md) |
 | `STRATA_SELECT_LONG` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_SELECT_LONG_AT` | number | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md) |
+| `STRATA_SELECT_LONG_META` | on / off | NVIDIA and AMD | - |
 | `STRATA_SELECT_SIMT` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md), [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_SELECT_TWO_PASS_CHECK` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_SELECT_TWO_PASS_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
