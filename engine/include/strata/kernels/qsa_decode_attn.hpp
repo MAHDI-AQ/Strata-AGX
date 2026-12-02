@@ -52,10 +52,12 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 
 /// Plan v0.3 P5: `n_q` queries at once, each with its own selection: q [n_q, n_head, 256], ids [n_q, cap], steps
 /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
+bool mtp_attn_chunk256_on(int64_t cap);
+
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                            const float* q_full = nullptr, float* attn_gated = nullptr,
-                           bool rot_q = false, bool rot_out = false);
+                           bool rot_q = false, bool rot_out = false, bool chunk256 = false);
 
 /// Up to this many queries of different slots in one qsa_decode_attn_slots call.
 constexpr int kQsaAttnMaxSlots = 8;
@@ -85,13 +87,15 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
 /// qsa_decode_attn_batch for up to kAttnRowsMax queries of DIFFERENT sequences (batch slots), query z attending
 /// over rows.p[z] - one launch instead of one per query, the same per-query arithmetic (bit-identical outputs).
 void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps,
-                                int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+                                int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                                bool chunk256 = false);
 
 void qsa_decode_attn_batch_meta(const float* q, const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa,
                                 const int32_t* ids, const int32_t* steps, int64_t cap, int kv_mode, const QsaShapes& s,
                                 float* scratch, float* attn, int64_t cap_S, void* stream);
 
 void qsa_decode_attn_pair_ctrl(const float* q, const PairChainCtrl* ctrl, const int32_t* ids, const int32_t* steps,
-                               int64_t cap, int kv_mode, const QsaShapes& s, float* scratch, float* attn, void* stream);
+                               int64_t cap, int kv_mode, const QsaShapes& s, float* scratch, float* attn, void* stream,
+                               bool chunk256 = false);
 
 }  // namespace strata::kernels
