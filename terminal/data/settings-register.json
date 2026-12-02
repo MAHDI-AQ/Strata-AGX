@@ -31707,6 +31707,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_PF_W8_FREEZE_ON_SERVE",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/gemm.cu",
+          "line": 2954,
+          "backend": "cuda-hip",
+          "fn": "env_is_1"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "829e545a87",
+      "first_date": "2026-12-02",
+      "since": null,
+      "last_commit": "829e545a87",
+      "last_date": "2026-12-02",
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "opt-in W8 cache freeze on serve: cap w8_budget_ = w8_used_ on free-VRAM-floor skip or allocation failure instead of mid-serve cudaFree eviction (Xid 31 hardening)",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_PF_W8_MIN_WEIGHT_MIB",
       "backends": [
         "cuda-hip"
@@ -41870,6 +41903,58 @@
       "status": "opt-in",
       "owner": "core",
       "note": "[auto] documented for users (docs/OLDER_GPUS.md:184)",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_SELECT_LONG_META",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/kernels/qsa_topk_parity.cpp",
+          "line": 242,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/kernels/cuda/qsa_select.cu",
+          "line": 4661,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [
+        {
+          "file": "engine/src/kernels/qsa_topk_parity.cpp",
+          "line": 113
+        },
+        {
+          "file": "engine/src/kernels/qsa_topk_parity.cpp",
+          "line": 115
+        },
+        {
+          "file": "engine/src/kernels/qsa_topk_parity.cpp",
+          "line": 116
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "829e545a87",
+      "first_date": "2026-12-02",
+      "since": null,
+      "last_commit": "829e545a87",
+      "last_date": "2026-12-02",
+      "status": "opt-in",
+      "owner": "kernels/cuda",
+      "note": "opt-in BatchStepMeta-gated 2-kernel multi-CTA QSA decode top-k (part + merge) over topk_scratch_ under STRATA_SELECT_LONG=1",
       "retire_after": "",
       "retired_in": ""
     },
