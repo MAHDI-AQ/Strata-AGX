@@ -31532,6 +31532,34 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_PF_SYNC_DEBUG",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/moe_fused_iq.cu",
+          "line": 73,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Synchronize after each native fused MoE expert kernel launch during prompt prefill to identify the exact launch and batch geometry that faults (#7115; opt-in, default 0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_PF_TILE_DEBUG",
       "backends": [
         "cuda-hip"
