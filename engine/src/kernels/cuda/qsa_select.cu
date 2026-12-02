@@ -15,6 +15,7 @@
 #include <cuda_fp16.h>
 
 #include <atomic>
+#include <thread>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,37 @@
 
 namespace strata::kernels {
 namespace {
+
+[[maybe_unused]] bool per_dev_cuda_props_sel(int dev, const cudaDeviceProp*& out) {
+    constexpr int kMaxDevs = 64;
+    static std::atomic<int> state[kMaxDevs]{};   // 0 = uninit, 1 = initing, 2 = ready
+    static cudaDeviceProp props[kMaxDevs];
+    if (dev < 0 || dev >= kMaxDevs) return false;
+    int st = state[dev].load(std::memory_order_acquire);
+    if (st == 2) {
+        out = &props[dev];
+        return true;
+    }
+    int expected = 0;
+    if (state[dev].compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        cudaDeviceProp tmp{};
+        if (cudaGetDeviceProperties(&tmp, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            state[dev].store(0, std::memory_order_release);
+            return false;
+        }
+        props[dev] = tmp;
+        state[dev].store(2, std::memory_order_release);
+        out = &props[dev];
+        return true;
+    }
+    while ((st = state[dev].load(std::memory_order_acquire)) == 1) {
+        std::this_thread::yield();
+    }
+    if (st != 2) return false;
+    out = &props[dev];
+    return true;
+}
 
 constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;
 static_assert(IDX_DIM == strata::core::kCompiledGeometry.idx_key_dim && IDX_HEADS == strata::core::kCompiledGeometry.idx_q_heads && R == strata::core::kCompiledGeometry.idx_block,
@@ -1439,17 +1471,9 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
 int scores_thread_arch() {
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) { cudaGetLastError(); return 0; }
-    static thread_local int cached_device = -1;
-    static thread_local int arch = 0;
-    if (device != cached_device) {
-        cudaDeviceProp properties{};
-        arch = 0;
-        if (cudaGetDeviceProperties(&properties, device) == cudaSuccess)
-            arch = gfx_arch_is_gfx12(properties.gcnArchName) ? 2 : gfx_arch_is(properties.gcnArchName, "gfx1100") ? 1 : 0;
-        cached_device = device;
-        cudaGetLastError();
-    }
-    return arch;
+    const cudaDeviceProp* properties = nullptr;
+    if (!per_dev_cuda_props_sel(device, properties)) return 0;
+    return gfx_arch_is_gfx12(properties->gcnArchName) ? 2 : gfx_arch_is(properties->gcnArchName, "gfx1100") ? 1 : 0;
 }
 #endif
 
@@ -2640,29 +2664,17 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 static bool topk_active_turing_device() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    static thread_local int cached_device = -1;
-    static thread_local bool turing = false;
-    if (dev != cached_device) {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-        turing = prop.major == 7 && prop.minor == 5;
-        cached_device = dev;
-    }
-    return turing;
+    const cudaDeviceProp* prop = nullptr;
+    if (!per_dev_cuda_props_sel(dev, prop)) return false;
+    return prop->major == 7 && prop->minor == 5;
 }
 
 static bool topk_active_sm89_device() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
-    static thread_local int cached_device = -1;
-    static thread_local bool sm89 = false;
-    if (dev != cached_device) {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-        sm89 = prop.major == 8 && prop.minor == 9;
-        cached_device = dev;
-    }
-    return sm89;
+    const cudaDeviceProp* prop = nullptr;
+    if (!per_dev_cuda_props_sel(dev, prop)) return false;
+    return prop->major == 8 && prop->minor == 9;
 }
 #endif
 
@@ -3299,17 +3311,10 @@ static bool scores_dx_device(int& sms) {
     if (env == 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
-    static thread_local int cached_device = -1, cached_sms = 0;
-    static thread_local bool pascal = false;
-    if (dev != cached_device) {
-        int major = 0;
-        pascal = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                 strata::cc_major_of(major) == 6;
-        if (cudaDeviceGetAttribute(&cached_sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) cached_sms = 0;
-        cudaGetLastError();
-        cached_device = dev;
-    }
-    sms = cached_sms;
+    const cudaDeviceProp* prop = nullptr;
+    if (!per_dev_cuda_props_sel(dev, prop)) { sms = 0; return false; }
+    const bool pascal = strata::cc_major_of(prop->major) == 6;
+    sms = prop->multiProcessorCount;
     return sms > 0 && (env > 0 || pascal);
 }
 
@@ -3369,16 +3374,9 @@ static int topk_multi_mode() {
     if (env >= 0) return env != 0 ? 1 : 0;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return 0; }
-    static thread_local int cached_device = -1;
-    static thread_local int mode = 0;
-    if (dev != cached_device) {
-        int major = 0;
-        mode = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                       strata::cc_major_of(major) == 6 ? 2 : 0;
-        cudaGetLastError();
-        cached_device = dev;
-    }
-    return mode;
+    const cudaDeviceProp* prop = nullptr;
+    if (!per_dev_cuda_props_sel(dev, prop)) return 0;
+    return strata::cc_major_of(prop->major) == 6 ? 2 : 0;
 }
 
 static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

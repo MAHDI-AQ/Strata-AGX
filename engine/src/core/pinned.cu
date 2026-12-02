@@ -605,6 +605,37 @@ int arena_pin_cap_gib() {
 }
 
 namespace {
+[[maybe_unused]] bool per_dev_cuda_props_pinned(int dev, const cudaDeviceProp*& out) {
+    constexpr int kMaxDevs = 64;
+    static std::atomic<int> state[kMaxDevs]{};   // 0 = uninit, 1 = initing, 2 = ready
+    static cudaDeviceProp props[kMaxDevs];
+    if (dev < 0 || dev >= kMaxDevs) return false;
+    int st = state[dev].load(std::memory_order_acquire);
+    if (st == 2) {
+        out = &props[dev];
+        return true;
+    }
+    int expected = 0;
+    if (state[dev].compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        cudaDeviceProp tmp{};
+        if (cudaGetDeviceProperties(&tmp, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            state[dev].store(0, std::memory_order_release);
+            return false;
+        }
+        props[dev] = tmp;
+        state[dev].store(2, std::memory_order_release);
+        out = &props[dev];
+        return true;
+    }
+    while ((st = state[dev].load(std::memory_order_acquire)) == 1) {
+        std::this_thread::yield();
+    }
+    if (st != 2) return false;
+    out = &props[dev];
+    return true;
+}
+
 #ifdef _WIN32
 // #243: how much of the arena the sliced registration may pin on Windows when the whole arena was refused.
 // Page-locked memory the GPU maps is charged to its shared (non-local) WDDM segment; pinned slice by slice until
@@ -615,11 +646,11 @@ bool sliced_pin_limit(uint64_t& limit, std::string& why) {
     constexpr uint64_t GiB = 1ull << 30;
     char buf[256];
     int dev = 0;
-    cudaDeviceProp p{};
+    const cudaDeviceProp* p = nullptr;
     uint64_t budget = 0, usage = 0;
     std::string err = "no CUDA device properties";
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-        strata::platform::gpu_shared_memory_budget(p.luid, budget, usage, err)) {
+    if (cudaGetDevice(&dev) == cudaSuccess && per_dev_cuda_props_pinned(dev, p) &&
+        strata::platform::gpu_shared_memory_budget(p->luid, budget, usage, err)) {
         limit = budget > usage + 4 * GiB ? budget - usage - 4 * GiB : 0;
         std::snprintf(buf, sizeof buf, "the GPU's shared-memory budget %.1f GiB - %.1f GiB in use - 4 GiB",
                       (double) budget / GiB, (double) usage / GiB);

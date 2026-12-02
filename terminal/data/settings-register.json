@@ -2187,6 +2187,43 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_BASE_CLONE_CACHE",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/conversation_spill.hpp",
+          "line": 687,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [
+        {
+          "file": "engine/src/core/conversation_file_test.cpp",
+          "line": 1151
+        },
+        {
+          "file": "engine/src/core/conversation_file_test.cpp",
+          "line": 1346
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "core",
+      "note": "Enable per-base_key single-flight NVMe read coalescing and a bounded 2-entry immutable base cache with independent per-session DDR4 deep copies over SegmentPool (Zero-Radix compliant; default 0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_BATCH_ADMIT",
       "backends": [
         "cuda-hip"
@@ -26132,6 +26169,80 @@
       "status": "opt-in",
       "owner": "core",
       "note": "Quiescent global idle window (ms) before background NVMe flush starts (default 2000).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_NVME_HYDRATE_PUSH",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/conversation_spill.hpp",
+          "line": 681,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [
+        {
+          "file": "engine/src/core/conversation_file_test.cpp",
+          "line": 1150
+        },
+        {
+          "file": "engine/src/core/conversation_file_test.cpp",
+          "line": 1345
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "core",
+      "note": "Emit mutex-serialized async NVME_HYDRATE_DONE lines from NvmeIoManager::hydrate_loop() and auto-install hydrated sessions on the main serve thread without NVME_HYDRATE_POLL spinning (default 0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_NVME_HYDRATE_THREADS",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/conversation_spill.hpp",
+          "line": 693,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [
+        {
+          "file": "engine/src/core/conversation_file_test.cpp",
+          "line": 1152
+        },
+        {
+          "file": "engine/src/core/conversation_file_test.cpp",
+          "line": 1347
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "core",
+      "note": "Number of background NvmeIoManager hydrate/base-clone worker threads (clamped to 1..4, default 1).",
       "retire_after": "",
       "retired_in": ""
     },

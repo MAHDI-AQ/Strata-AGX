@@ -257,13 +257,51 @@ static void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t f
 // Format matches the SYCL port's LP line so one server-side reader serves both.
 // Called only when the request asked (`req_logprobs >= 0`): a request without logprobs never reaches it, so the
 // default path does no work for this and prints exactly what it printed before.
-static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token, int k,
-                         const std::vector<int32_t>& allowed) {
+#include <cstdarg>
+
+static std::recursive_mutex g_serve_stdout_mu;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static void serve_printf(const char* fmt, ...) {
+    char stack_buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    va_list ap2;
+    va_copy(ap2, ap);
+    const int n = std::vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        va_end(ap2);
+        return;
+    }
+    if ((size_t) n < sizeof(stack_buf)) {
+        va_end(ap2);
+        std::lock_guard<std::recursive_mutex> lk(g_serve_stdout_mu);
+        (void) std::fwrite(stack_buf, 1, (size_t) n, stdout);
+        return;
+    }
+    std::string heap_buf((size_t) n + 1, '\0');
+    (void) std::vsnprintf(heap_buf.data(), heap_buf.size(), fmt, ap2);
+    va_end(ap2);
+    std::lock_guard<std::recursive_mutex> lk(g_serve_stdout_mu);
+    (void) std::fwrite(heap_buf.data(), 1, (size_t) n, stdout);
+}
+
+static inline void serve_fflush_stdout() {
+    std::lock_guard<std::recursive_mutex> lk(g_serve_stdout_mu);
+    std::fflush(stdout);
+}
+
+static void format_lp_line(const strata::core::Verifier& ver, int t, int32_t token, int k,
+                           const std::vector<int32_t>& allowed, std::string& out) {
+    out.clear();
     if (k < 0) return;
     static std::vector<float> row;
     row.resize((size_t) ver.vocab());
     if (!ver.copy_logits(t, row.data()) || token < 0 || (size_t) token >= row.size()) {
-        std::printf("LP nan\n");
+        out = "LP nan\n";
         return;
     }
     float mx = -INFINITY;
@@ -271,17 +309,17 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
     double se = 0.0;
     for (const float v : row) se += std::exp((double) v - (double) mx);
     const double lse = (double) mx + std::log(se);
-    std::printf("LP %.6f", (double) row[(size_t) token] - lse);
+    char num_buf[64];
+    out.reserve(allowed.empty() ? (size_t(std::max(k, 1)) * 24 + 32) : (allowed.size() * 24 + 32));
+    int n = std::snprintf(num_buf, sizeof(num_buf), "LP %.6f", (double) row[(size_t) token] - lse);
+    if (n > 0) out.append(num_buf, (size_t) n);
     if (!allowed.empty()) {
-        // Only the ids the caller named; the server renormalises over them, which is what allowed_token_ids means.
-        // The server refuses an id past the vocabulary with a 400 only when it can read the vocabulary size from the
-        // tokenizer.  The engine's own vocab() is the authority: an id past it is left off the line, so the logits
-        // are never read out of bounds.
         for (const int32_t id : allowed) {
             if (id == token || id < 0 || (int64_t) id >= ver.vocab()) continue;
-            std::printf(" %d:%.6f", (int) id, (double) row[(size_t) id] - lse);
+            n = std::snprintf(num_buf, sizeof(num_buf), " %d:%.6f", (int) id, (double) row[(size_t) id] - lse);
+            if (n > 0) out.append(num_buf, (size_t) n);
         }
-        std::printf("\n");
+        out.push_back('\n');
         return;
     }
     if (k > 0) {
@@ -291,10 +329,13 @@ static void emit_lp_line(const strata::core::Verifier& ver, int t, int32_t token
         const int kk = std::min<int>(k, (int) row.size());
         std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(),
                           [&](int32_t a, int32_t b) { return row[(size_t) a] > row[(size_t) b]; });
-        for (int j = 0; j < kk; ++j)
-            std::printf(" %d:%.6f", ord[(size_t) j], (double) row[(size_t) ord[(size_t) j]] - lse);
+        for (int j = 0; j < kk; ++j) {
+            n = std::snprintf(num_buf, sizeof(num_buf), " %d:%.6f",
+                              ord[(size_t) j], (double) row[(size_t) ord[(size_t) j]] - lse);
+            if (n > 0) out.append(num_buf, (size_t) n);
+        }
     }
-    std::printf("\n");
+    out.push_back('\n');
 }
 
 namespace {
@@ -3735,8 +3776,13 @@ static bool prepare_gated_window(strata::core::gated::Packet& packet,
 [[noreturn]] static void exit_gpu_fatal(const std::string& what) {
     std::fprintf(stderr, "strata serve: fatal GPU error (%s): the engine ends so that the server can start it again\n", what.c_str());
     std::fflush(stderr);
-    std::printf("ERR fatal GPU error: %s\n", what.c_str());
-    std::fflush(stdout);
+    {
+        const bool locked = g_serve_stdout_mu.try_lock();
+        std::string msg = "ERR fatal GPU error: " + what + "\n";
+        (void) std::fwrite(msg.data(), 1, msg.size(), stdout);
+        std::fflush(stdout);
+        if (locked) g_serve_stdout_mu.unlock();
+    }
     std::_Exit(3);
 }
 static void exit_if_gpu_fatal(const std::string& err) {
@@ -8839,10 +8885,10 @@ int main(int argc, char** argv) {
                                  "file, like --mmap-experts (slower; the answers are the same). To get the arena back, free that RAM "
                                  "and start again\n", err.c_str());
             if (o.serve) {
-                std::printf("strata generate: not enough RAM for the expert arena (%s): this run reads the experts from the "
-                            "file, like --mmap-experts (slower; the answers are the same). To get the arena back, free that RAM "
-                            "and start again\n", err.c_str());
-                std::fflush(stdout);
+                serve_printf("strata generate: not enough RAM for the expert arena (%s): this run reads the experts from the "
+                             "file, like --mmap-experts (slower; the answers are the same). To get the arena back, free that RAM "
+                             "and start again\n", err.c_str());
+                serve_fflush_stdout();
             }
             o.mmap_experts = true;
             ram_fallback_taken = true;
@@ -13814,6 +13860,16 @@ int main(int argc, char** argv) {
         }
         strata::core::ConversationSpill spill;
         strata::core::NvmeIoManager nvme_mgr;
+        nvme_mgr.set_hydrate_done_callback([](const std::string& req_id, bool ok, size_t toks) {
+            char line_buf[256];
+            const int n = std::snprintf(line_buf, sizeof(line_buf), "NVME_HYDRATE_DONE %s %s %zu\n",
+                                        req_id.c_str(), ok ? "READY" : "FAILED", ok ? toks : size_t(0));
+            if (n > 0) {
+                std::lock_guard<std::recursive_mutex> lk(g_serve_stdout_mu);
+                (void) std::fwrite(line_buf, 1, std::min<size_t>((size_t) n, sizeof(line_buf) - 1), stdout);
+                serve_fflush_stdout();
+            }
+        });
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
         if (nvme_persist_on && conversations.enabled()) {
@@ -14816,11 +14872,11 @@ int main(int argc, char** argv) {
             const int64_t done = p0 + T;
             pp_reached = done;
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-            std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
+            serve_printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) pp_total, ms,
                         ms > 0.0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
             strata::core::progress_at("reading the prompt (batched), done up to token", done);
             strata::core::progress_beat();
-            std::fflush(stdout);
+            serve_fflush_stdout();
             // layer-major prefill: a sub-chunk before its super-chunk's end has the super-chunk's state - the
             // checkpoint is taken at that end instead
             const bool periodic_checkpoint = o.prompt_cache_every > 0 && done >= pp_next_check && !sp.layer_major_mid();
@@ -16219,7 +16275,7 @@ int main(int argc, char** argv) {
                     mib_all += (int64_t) (remote_experts[(size_t) r].gib() * 1024.0);
                 }
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
-            std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
+            serve_printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
@@ -16521,8 +16577,8 @@ int main(int argc, char** argv) {
                          dropped_fds, (double) file_bytes / 1073741824.0, (double) mmap_dropped_bytes / 1073741824.0);
         }
 #endif
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
-        std::fflush(stdout);
+        serve_printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        serve_fflush_stdout();
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
@@ -16784,7 +16840,7 @@ int main(int argc, char** argv) {
                          (double) xcache.mapped_bytes() / 1073741824.0, (double) xcache.full_bytes() / 1073741824.0,
                          (long long) (free_b >> 20), (long long) o.prefill_chunk,
                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), note.c_str());
-            std::printf("VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld "
+            serve_printf("VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld "
                         "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld\n", reserve,
                         (long long) xcache.slots(), (long long) xcache.full_slots(),
                         (long long) (xcache.mapped_bytes() >> 20), (long long) (xcache.full_bytes() >> 20),
@@ -16929,10 +16985,10 @@ int main(int argc, char** argv) {
             if (!batch_telemetry_enabled) return;
             const auto sample = batch_telemetry.complete(processed_rows, active_rows, idle, started, Clock::now());
             if (!sample) return;
-            std::printf("BSTAT %lld %lld %lld %lld\n", (long long) sample->windows,
+            serve_printf("BSTAT %lld %lld %lld %lld\n", (long long) sample->windows,
                         (long long) sample->processed_rows, (long long) sample->active_rows,
                         (long long) sample->elapsed_ms);
-            std::fflush(stdout);
+            serve_fflush_stdout();
         };
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         long long admit_max_new = 0;
@@ -17421,9 +17477,18 @@ int main(int argc, char** argv) {
             try {
                 auto snap = std::make_shared<strata::core::SavedConversation>();
                 const std::vector<ImgKey> no_imgs;
-                std::vector<ConvCheckpoint> no_cks;
-                const strata::core::ConversationView view{sl.ids, no_imgs, no_cks, sl.cvec};
                 const size_t n_st = stages.size();
+                strata::core::ConversationCheckpointSplit cs;
+                if (n_st > 0) cs = strata::core::conversation_checkpoints_split(std::move(sl.checks), n_st);
+                struct MergeBackSlotChecks {
+                    strata::core::ConversationCheckpointSplit& cs;
+                    std::vector<ConvCheckpoint>& checks;
+                    bool on;
+                    ~MergeBackSlotChecks() {
+                        if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
+                    }
+                } merge_back{cs, sl.checks, n_st > 0};
+                const strata::core::ConversationView view0{sl.ids, no_imgs, n_st > 0 ? cs.stage0 : sl.checks, sl.cvec};
                 const strata::core::QsaState* d0 = (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2
                     ? nullptr : &slot_mtp[(size_t) b]->kv_state();
                 if (n_st > 0) {
@@ -17438,16 +17503,17 @@ int main(int argc, char** argv) {
                             const strata::core::OnDevice on0(0);
                             if (cudaDeviceSynchronize() != cudaSuccess) { err0 = "stage 0 sync failed"; return; }
                             ok0 = strata::core::conversation_snapshot_save(
-                                *snap, view, *bslot_ss[0][(size_t) b], g, d0, err0);
+                                *snap, view0, *bslot_ss[0][(size_t) b], g, d0, err0);
                         } else {
                             const size_t k = idx - 1;
                             const strata::core::OnDevice onk(stages[k]->dev);
                             if (cudaDeviceSynchronize() != cudaSuccess) { stage_errs[k] = "stage sync failed"; return; }
+                            const strata::core::ConversationView view_k{sl.ids, no_imgs, cs.parts[k], sl.cvec};
                             const strata::core::QsaState* dk =
                                 (!mtp_first && batch_mtp && !batch_df2 && k + 1 == n_st)
                                 ? &slot_mtp[(size_t) b]->kv_state() : nullptr;
                             stage_ok[k] = strata::core::conversation_snapshot_save(
-                                parts[k], view, *bslot_ss[k + 1][(size_t) b], g, dk, stage_errs[k]) ? 1 : 0;
+                                parts[k], view_k, *bslot_ss[k + 1][(size_t) b], g, dk, stage_errs[k]) ? 1 : 0;
                         }
                     });
                     if (!ok0) {
@@ -17466,7 +17532,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on0(0);
                     std::string err0;
                     if (cudaDeviceSynchronize() != cudaSuccess ||
-                        !strata::core::conversation_snapshot_save(*snap, view, *bslot_ss[0][(size_t) b], g, d0, err0)) {
+                        !strata::core::conversation_snapshot_save(*snap, view0, *bslot_ss[0][(size_t) b], g, d0, err0)) {
                         std::fprintf(stderr, "strata serve: nvme slot %d snapshot failed (%s)\n", b, err0.c_str());
                         return false;
                     }
@@ -17684,7 +17750,7 @@ int main(int argc, char** argv) {
             if (ajob && !in_prompt_read) {
                 const Clock::time_point ta = Clock::now();
                 if (!adapt_tick(false)) {
-                    std::printf("ERR an adaptive refill failed\n");
+                    serve_printf("ERR an adaptive refill failed\n");
                     return false;
                 }
                 bt_adapt_wait += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
@@ -17715,7 +17781,7 @@ int main(int argc, char** argv) {
                         const int sb = rows[t];
                         if (t > 0 && rows[t - 1] == sb) continue;
                         if (!ensure_all_stages_host(sb, pos[t] + 1, err)) {
-                            std::printf("ERR %s\n", err.c_str());
+                            serve_printf("ERR %s\n", err.c_str());
                             return false;
                         }
                     }
@@ -17723,7 +17789,7 @@ int main(int argc, char** argv) {
             }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
-                std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                serve_printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }
             const Clock::time_point w1 = Clock::now();
@@ -17755,7 +17821,7 @@ int main(int argc, char** argv) {
                 keep[b] = kp;
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
-                std::printf("ERR %s\n", err.c_str());
+                serve_printf("ERR %s\n", err.c_str());
                 return false;
             }
             const Clock::time_point w2 = Clock::now();
@@ -17778,7 +17844,7 @@ int main(int argc, char** argv) {
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
                                  (long long) pos[first[t]]);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
+                    serve_printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
@@ -17788,7 +17854,7 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.push_id(tok[first[t] + j]);
-                    std::printf("BT %d %d\n", b, (int) y);
+                    serve_printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
@@ -17797,7 +17863,7 @@ int main(int argc, char** argv) {
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
+                        serve_printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                         if (sl.cached && !sl.nvme_key.empty()) { sl.nvme_dirty = true; sl.last_bdone_ts = Clock::now(); sl.has_bdone_ts = true; }
@@ -17818,13 +17884,13 @@ int main(int argc, char** argv) {
                     if (nrow[t] > 1 || !batch_df2_defer) {
                         // this window carried drafts for the slot: its drafter takes the committed rows' taps and drafts again
                         if (d.has_deferred() && !d.catch_up(pos[first[t]], err)) {
-                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                            serve_printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                             return false;
                         }
                         d.clear_deferred();
                         if (!ver.gather_taps(d.landing(), d.device(), first[t], kp, 0, d.stream(), err) ||
                             !d.draft_launch(d.landing(), kp, pos[first[t]], outb[first[t] + kp - 1], err)) {
-                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                            serve_printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                             return false;
                         }
                         df2_launched.push_back(b);   // finished after the loop: the slots' graphs run at the same time
@@ -17833,7 +17899,7 @@ int main(int argc, char** argv) {
                         // no spare row for the slot: no draft, no drafter work; the rows' taps wait on the host until spare rows return
                         float* dst = d.defer_rows(pos[first[t]], kp, err);
                         if (dst == nullptr || !ver.gather_taps_host(dst, first[t], kp, err)) {
-                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                            serve_printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                             return false;
                         }
                         sl.draft_ready = false;
@@ -17859,7 +17925,7 @@ int main(int argc, char** argv) {
                                             slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
                             !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
                                                         sl.draft.data(), err)) {
-                            std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                            serve_printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                             return false;
                         }
                         sl.draft_ready = true;
@@ -17901,7 +17967,7 @@ int main(int argc, char** argv) {
                                                    keep[b1] - 1,
                                                    ver.final_R_all() + (size_t) first[t1] * stride,
                                                    sl1.draft.data(), err)) {
-                                    std::printf("ERR batch MTP pair (%d,%d): %s\n", b0, b1, err.c_str());
+                                    serve_printf("ERR batch MTP pair (%d,%d): %s\n", b0, b1, err.c_str());
                                     return false;
                                 }
                                 sl0.draft_ready = true;
@@ -17916,7 +17982,7 @@ int main(int argc, char** argv) {
                                             2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                             d0.stream()) != cudaSuccess ||
                             !d0.draft(2, outb + first[t0], pos[first[t0]], keep[b0] - 1, sl0.draft.data(), err)) {
-                            std::printf("ERR batch MTP slot %d: %s\n", b0, err.c_str());
+                            serve_printf("ERR batch MTP slot %d: %s\n", b0, err.c_str());
                             return false;
                         }
                         sl0.draft_ready = true;
@@ -17930,20 +17996,20 @@ int main(int argc, char** argv) {
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 BSlot& sl = bs[(size_t) b];
                 if (!slot_df2[(size_t) b]->draft_finish(dd, pp, err)) {
-                    std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                    serve_printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                     return false;
                 }
                 for (int j = 0; j < strata::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
                 sl.draft_ready = true;
             }
 #endif
-            std::fflush(stdout);
+            serve_fflush_stdout();
             bt_emit += msd(w2, Clock::now());
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
                 adapt_run.th.join();
                 if (!adapt_run.ok) {
-                    std::printf("ERR an adaptive refill failed\n");
+                    serve_printf("ERR an adaptive refill failed\n");
                     return false;
                 }
                 ++bt_adapt_rounds;
@@ -18097,21 +18163,7 @@ int main(int argc, char** argv) {
         std::vector<char> pm_drafting(bs.size(), 0);
         std::vector<cudaEvent_t> pm_copied(pmtp ? bs.size() : 0, nullptr);
         const bool mtp_kept_round_on = env_flag("STRATA_MTP_KEPT_ROUND");
-        const bool mtp_p2p_stream_on = env_flag("STRATA_MTP_P2P_STREAM");
-        cudaStream_t pm_p2p_stream = nullptr;
-        std::vector<cudaEvent_t> pm_vk_done(pmtp && mtp_p2p_stream_on ? bs.size() : 0, nullptr);
-        struct PmP2pGuard {
-            int dev = -1;
-            cudaStream_t* stream = nullptr;
-            std::vector<cudaEvent_t>* events = nullptr;
-            ~PmP2pGuard() {
-                if (dev >= 0) {
-                    const strata::core::OnDevice on_dev(dev);
-                    if (stream && *stream) cudaStreamDestroy(*stream);
-                    if (events) for (cudaEvent_t& e : *events) if (e) cudaEventDestroy(e);
-                }
-            }
-        } pm_p2p_guard;
+        (void) env_flag("STRATA_MTP_P2P_STREAM");   // retained no-op parse for config compatibility
         if (pmtp) {
             const int last_dev = stage_verifier(n_pipe - 1).device();
             const strata::core::OnDevice on_last(last_dev);
@@ -18120,18 +18172,6 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: STRATA_PIPED_MTP: event creation failed\n");
                     return 1;
                 }
-            if (mtp_p2p_stream_on) {
-                pm_p2p_guard = {last_dev, &pm_p2p_stream, &pm_vk_done};
-                if (cudaStreamCreateWithFlags(&pm_p2p_stream, cudaStreamNonBlocking) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: STRATA_MTP_P2P_STREAM: stream creation failed\n");
-                    return 1;
-                }
-                for (cudaEvent_t& e : pm_vk_done)
-                    if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-                        std::fprintf(stderr, "strata serve: STRATA_MTP_P2P_STREAM: event creation failed\n");
-                        return 1;
-                    }
-            }
         }
         static const bool adaptive_nout_on = [] {
             const char* v = std::getenv("STRATA_MTP_PAIR_ADAPTIVE_NOUT");
@@ -18148,7 +18188,7 @@ int main(int argc, char** argv) {
             if (!pm_drafting[(size_t) b]) return 1;
             for (;;) {
                 const int r = slot_mtp[(size_t) b]->chain_poll(err);
-                if (r < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
+                if (r < 0) { serve_printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
                 if (r == 1) break;
                 if (!wait) return 0;
             }
@@ -18360,16 +18400,18 @@ int main(int argc, char** argv) {
                 if (cudaMemcpyAsync(slot_mtp_rows[(size_t) blk.b].get(), src, (size_t) blk.n * stride * sizeof(float),
                                     cudaMemcpyDeviceToDevice, vk.stream()) != cudaSuccess ||
                     cudaEventRecord(pm_copied[(size_t) blk.b], vk.stream()) != cudaSuccess) {
-                    std::printf("ERR batch MTP slot %d: the copy of its rows did not start\n", blk.b);
+                    serve_printf("ERR batch MTP slot %d: the copy of its rows did not start\n", blk.b);
                     return false;
                 }
             }
             for (int k = 0; k < n_pipe; ++k)
                 if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
-                    std::printf("ERR %s\n", err.c_str());
+                    serve_printf("ERR %s\n", err.c_str());
                     return false;
                 }
             // #879: a row with non-finite logits: the slot that owns it ends, nothing of it is emitted
+            {
+            std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
             for (int t = 0; t < G.S; ++t)
                 if (vk.nonfinite_in(t)) {
                     const int b = G.rows[t];
@@ -18377,7 +18419,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends (BDONE "
                                          "nonfinite) and the next request reads its prompt from token 0\n", b, (long long) sl.p);
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
+                    serve_printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                     sl.active = false;
                     sl.cached = false;
                     sl.draft_ready = false;
@@ -18391,7 +18433,7 @@ int main(int argc, char** argv) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     char rd_txt[40] = "";   // (STRATA_SLOT_READ: what the slot's own read of the turn took)
                     if (sl.rd_ms > 0.0) std::snprintf(rd_txt, sizeof rd_txt, " read=%.1f", sl.rd_ms);
-                    std::printf("BDONE %d %lld %s %.1f%s\n", blk.b, (long long) sl.produced, fin, ms, rd_txt);
+                    serve_printf("BDONE %d %lld %s %.1f%s\n", blk.b, (long long) sl.produced, fin, ms, rd_txt);
                     sl.active = false;
                     sl.draft_ready = false;
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
@@ -18434,7 +18476,7 @@ int main(int argc, char** argv) {
                     sl.t0 = now;   // (BDONE's time is the reply's, as after an admission)
                     sl.t_round = now;
                     sl.caps = strata::core::Verifier::graphs_made();
-                    std::printf("BT %d %d\n", blk.b, (int) y);
+                    serve_printf("BT %d %d\n", blk.b, (int) y);
                     ++sl.produced;
                     ++bt_rows;
                     ++pipe_rows;
@@ -18450,7 +18492,7 @@ int main(int argc, char** argv) {
                 }
                 for (int j = 0; j < blk.keep; ++j) {
                     const int32_t y = outb[blk.f + j];
-                    std::printf("BT %d %d\n", blk.b, (int) y);
+                    serve_printf("BT %d %d\n", blk.b, (int) y);
                     ++sl.produced;
                     ++bt_rows;
                     ++pipe_rows;
@@ -18469,6 +18511,7 @@ int main(int argc, char** argv) {
                     sl.p += 1;
                     if (plk) slot_sfx[(size_t) blk.b].append(y);   // the lookup's history: the slot's tokens and its next one
                 }
+            }
             }
             // the next proposal: each slot's drafter catches up on ITS OWN rows of this window and drafts from the last
             // kept one, as a chain on its own stream (pmtp_poll_draft collects it before the group's next window, unless
@@ -18536,7 +18579,7 @@ int main(int argc, char** argv) {
                         cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk1.b], 0) != cudaSuccess ||
                         !d0.chain_pair_launch(d1, blk0.n, toks0, G.pos[blk0.f], blk0.keep - 1,
                                               blk1.n, toks1, G.pos[blk1.f], blk1.keep - 1, pair_n_out, err)) {
-                        std::printf("ERR batch MTP slots %d+%d: %s\n", blk0.b, blk1.b,
+                        serve_printf("ERR batch MTP slots %d+%d: %s\n", blk0.b, blk1.b,
                                     err.empty() ? "the paired proposal chain did not start" : err.c_str());
                         return false;
                     }
@@ -18563,7 +18606,7 @@ int main(int argc, char** argv) {
                 if (cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(), pm_copied[(size_t) blk.b], 0) != cudaSuccess ||
                     !slot_mtp[(size_t) blk.b]->chain_launch(blk.n, toks, G.pos[blk.f], blk.keep - 1, nullptr, 0,
                                                             n_out, 0, err)) {
-                    std::printf("ERR batch MTP slot %d: %s\n", blk.b,
+                    serve_printf("ERR batch MTP slot %d: %s\n", blk.b,
                                 err.empty() ? "the proposal's chain did not start" : err.c_str());
                     return false;
                 }
@@ -18581,7 +18624,7 @@ int main(int argc, char** argv) {
                 strata::core::Verifier& vk = stage_verifier(k);
                 const strata::core::OnDevice on_k(vk.device());
                 if (cudaStreamSynchronize(vk.stream()) != cudaSuccess) {
-                    std::printf("ERR a pipelined commit failed on stage %d\n", k + 1);
+                    serve_printf("ERR a pipelined commit failed on stage %d\n", k + 1);
                     return false;
                 }
             }
@@ -18653,7 +18696,7 @@ int main(int argc, char** argv) {
                 const auto p4_p0 = p4.now();
                 const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
                 p4.polled(p4_p0);
-                if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
+                if (r < 0) { serve_printf("ERR %s\n", err.c_str()); return false; }
                 if (r == 0) continue;
                 p4.done(k, gi);
                 if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
@@ -18675,12 +18718,13 @@ int main(int argc, char** argv) {
                 for (int t = 0; t < G.S && !pmtp; ++t) {
                     BSlot& sl = bs[(size_t) (gi * GS + t)];
                     if (!sl.active) continue;
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
                     if (vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
                         std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it "
                                              "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
                                      gi * GS + t, (long long) sl.p);
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
+                        serve_printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
                         sl.active = false;
                         sl.cached = false;
                         sl.checks.clear();
@@ -18688,7 +18732,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     const int32_t y = outb[t];
-                    std::printf("BT %d %d\n", gi * GS + t, (int) y);
+                    serve_printf("BT %d %d\n", gi * GS + t, (int) y);
                     ++sl.produced;
                     ++bt_rows;
                     ++pipe_rows;
@@ -18700,7 +18744,7 @@ int main(int argc, char** argv) {
                     sl.push_id(sl.x);
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
+                        serve_printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
                         sl.active = false;
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
@@ -18712,7 +18756,10 @@ int main(int argc, char** argv) {
                         sl.p += 1;
                     }
                 }
-                std::fflush(stdout);
+                {
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                    serve_fflush_stdout();
+                }
                 if (rows_wait != nullptr) {
                     std::fprintf(stderr, "strata trace: first rows %.1f ms after %s\n",
                                  std::chrono::duration<double, std::milli>(Clock::now() - rows_wait_t).count(), rows_wait);
@@ -18866,7 +18913,7 @@ int main(int argc, char** argv) {
                                 if (!pmtp && !bs[(size_t) sb].active) continue;
                                 if (pmtp && t > 0 && G.rows[t - 1] == sb) continue;
                                 if (!ensure_all_stages_host(sb, G.pos[t] + 1, err)) {
-                                    std::printf("ERR %s\n", err.c_str());
+                                    serve_printf("ERR %s\n", err.c_str());
                                     return false;
                                 }
                             }
@@ -18878,7 +18925,7 @@ int main(int argc, char** argv) {
                     // (with the doorbells on their own thread, a failure it set for a window that left this stage is
                     // not cleared unseen)
                     if (conc_serving && drive.d.failed) {
-                        std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed");
+                        serve_printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed");
                         return false;
                     }
                     drive.d.failed = false;
@@ -18902,7 +18949,7 @@ int main(int argc, char** argv) {
                 const auto p4_l0 = p4.now();
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
-                    std::printf("ERR %s\n", err.c_str());
+                    serve_printf("ERR %s\n", err.c_str());
                     return false;
                 }
                 p4.launched(k, pick, p4_l0);
@@ -18922,7 +18969,7 @@ int main(int argc, char** argv) {
                         const auto p4_ln = p4.now();
                         if (!(pmtp ? stage_verifier(nk).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                                    : stage_verifier(nk).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
-                            std::printf("ERR %s\n", err.c_str());
+                            serve_printf("ERR %s\n", err.c_str());
                             return false;
                         }
                         p4.launched(nk, pick, p4_ln);
@@ -18937,7 +18984,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (drive.d.failed) { std::printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
+            if (drive.d.failed) { serve_printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
             // STRATA_SLOT_READ: the turn checkpoints the slots' own reads have reached, with nothing in flight - the
             // save waits for each device, and a window in flight there may be waiting for this thread to serve its
             // CPU experts.  The slots' sessions are at their checkpoints: no window of theirs started since.
@@ -18957,7 +19004,7 @@ int main(int argc, char** argv) {
                 const Clock::time_point ta = Clock::now();
                 pa_last = pa_windows;
                 if (!adapt()) {
-                    std::printf("ERR an adaptive refill failed\n");
+                    serve_printf("ERR an adaptive refill failed\n");
                     return false;
                 }
                 ++pa_rounds;
@@ -18971,10 +19018,11 @@ int main(int argc, char** argv) {
             if (batch_telemetry_enabled) {
                 const auto sample = stage_in_flight.sample(Clock::now(), !pipe_inflight() && !batch_on());
                 if (sample) {
-                    std::printf("PSTAT %zu %lld", sample->in_flight_us.size(), (long long) sample->elapsed_us);
-                    for (const int64_t busy : sample->in_flight_us) std::printf(" %lld", (long long) busy);
-                    std::printf("\n");
-                    std::fflush(stdout);
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                    serve_printf("PSTAT %zu %lld", sample->in_flight_us.size(), (long long) sample->elapsed_us);
+                    for (const int64_t busy : sample->in_flight_us) serve_printf(" %lld", (long long) busy);
+                    serve_printf("\n");
+                    serve_fflush_stdout();
                 }
             }
             // every slot done: the last commits have run before anything reads a slot (between windows nothing does)
@@ -19124,6 +19172,31 @@ int main(int argc, char** argv) {
                 }
                 if (!next_line(line)) break;
             }
+            if (nvme_persist_on && nvme_mgr.active() && nvme_mgr.hydrate_push_enabled()) {
+                std::vector<strata::core::NvmeIoManager::PushedHydrate> pushed_ready;
+                nvme_mgr.take_pushed_ready(pushed_ready);
+                for (auto& item : pushed_ready) {
+                    if (!item.conv) continue;
+                    if (!item.conv->nvme_key.empty() &&
+                        conversations.index_of_nvme_key(item.conv->nvme_key) != SIZE_MAX) {
+                        if (auto ex = conversations.find_by_nvme_key(item.conv->nvme_key)) {
+                            ex->ensure_io_guard().admission_pin_until_ms.store(
+                                strata::core::SavedConversation::steady_ms_now() + 30000ULL, std::memory_order_release);
+                        }
+                        continue;
+                    }
+                    uint64_t ser = 0;
+                    bool inserted = conversations.put_shared(item.conv, 0, &ser);
+                    if (!inserted) {
+                        nvme_mgr.clear_base_cache();
+                        pools_budget.shrink((size_t) -1);
+                        inserted = conversations.put_shared(item.conv, 0, &ser);
+                    }
+                    if (inserted) {
+                        conversations.pin_admission(ser, 30000);
+                    }
+                }
+            }
             if (line.rfind("NVME_", 0) != 0) {
                 nvme_idle_armed = false;
                 if (nvme_persist_on && nvme_mgr.active()) nvme_mgr.set_gpu_busy(true);
@@ -19223,7 +19296,8 @@ int main(int argc, char** argv) {
                     }
                     if (ev_str.empty()) ev_str = "none";
                     const auto tel = nvme_mgr.telemetry();
-                    std::printf("NVME_CACHE_STATUS ram_slots=%zu ram_bytes=%zu ram_cap=%zu evictions=%zu evicted_keys=%s "
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                    serve_printf("NVME_CACHE_STATUS ram_slots=%zu ram_bytes=%zu ram_cap=%zu evictions=%zu evicted_keys=%s "
                                 "nvme_spills=%llu nvme_idle_flushes=%llu nvme_shutdown_flushes=%llu nvme_hydrates=%llu nvme_skips=%llu\n",
                                 conversations.size(), conversations.bytes(), (size_t) o.conversation_cache_mib * 1024 * 1024,
                                 conversations.evictions(), ev_str.c_str(),
@@ -19232,14 +19306,15 @@ int main(int argc, char** argv) {
                                 (unsigned long long) tel.shutdown_flushes,
                                 (unsigned long long) tel.hydrates_total,
                                 (unsigned long long) tel.hydrate_skips);
-                    std::fflush(stdout);
+                    serve_fflush_stdout();
                     continue;
                 }
                 if (!nvme_persist_on || !nvme_mgr.active()) {
-                    if (cmd == "NVME_HYDRATE_POLL") std::printf("FAILED nvme_persist_disabled\n");
-                    else if (cmd == "NVME_FLUSH_ALL") std::printf("NVME_FLUSH_ALL OK queued=0\n");
-                    else std::printf("MISS\n");
-                    std::fflush(stdout);
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                    if (cmd == "NVME_HYDRATE_POLL") serve_printf("FAILED nvme_persist_disabled\n");
+                    else if (cmd == "NVME_FLUSH_ALL") serve_printf("NVME_FLUSH_ALL OK queued=0\n");
+                    else serve_printf("MISS\n");
+                    serve_fflush_stdout();
                     continue;
                 }
                 if (cmd == "NVME_FLUSH_ALL") {
@@ -19253,8 +19328,9 @@ int main(int argc, char** argv) {
                     const bool drained = nvme_mgr.wait_writes_idle_for(15000);
                     nvme_mgr.flush_dirty_dirs();
                     nvme_mgr.set_shutdown_bypass(false);
-                    std::printf("NVME_FLUSH_ALL %s queued=%zu\n", drained ? "OK" : "TIMEOUT", queued);
-                    std::fflush(stdout);
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                    serve_printf("NVME_FLUSH_ALL %s queued=%zu\n", drained ? "OK" : "TIMEOUT", queued);
+                    serve_fflush_stdout();
                     continue;
                 }
                 if ((cmd == "NVME_HYDRATE_START" || cmd == "NVME_CLONE_BASE") && toks_ws.size() >= 3) {
@@ -19278,36 +19354,59 @@ int main(int argc, char** argv) {
                         else if (k == "expect_hash64") expect_hash64 = std::strtoull(v.c_str(), nullptr, 10);
                         else if (k == "expect_sha") expect_sha = v;
                     }
+                    auto conv_matches_hydrate = [&](const strata::core::SavedConversation& sc) -> bool {
+                        const size_t htoks = sc.live.ids.size();
+                        if (expect_seq >= 0 && static_cast<int64_t>(htoks) != expect_seq) return false;
+                        if (expect_prefix_hash64 != 0 && htoks > 0) {
+                            const uint64_t p64 = strata::core::session_hash64(
+                                sc.live.ids.data(), std::min<size_t>(64, htoks) * sizeof(int32_t), 0);
+                            if (p64 != expect_prefix_hash64) return false;
+                        }
+                        if (!expect_sha.empty() && strata::core::session_tokens_sha256_hex(sc.live.ids) != expect_sha) {
+                            return false;
+                        }
+                        if (is_clone) {
+                            if (prompt_len >= 0 && static_cast<int64_t>(htoks) > prompt_len) return false;
+                            if (expect_hash64 != 0 && htoks > 0) {
+                                const uint64_t th = strata::core::session_hash64(
+                                    sc.live.ids.data(), htoks * sizeof(int32_t), 0);
+                                if (th != expect_hash64) return false;
+                            }
+                            return true;
+                        }
+                        if (prompt_len < 0 || static_cast<int64_t>(htoks) <= prompt_len) return true;
+                        if (prompt_len < 64) return false;
+                        for (const auto& cp : sc.checkpoints) {
+                            if (static_cast<int64_t>(cp.ids.size()) <= prompt_len) return true;
+                        }
+                        return false;
+                    };
                     // Check warm RAM cache first.
                     if (auto hit = conversations.find_by_nvme_key(key)) {
-                        const size_t htoks = hit->live.ids.size();
-                        const bool seq_ok = expect_seq < 0 || static_cast<int64_t>(htoks) == expect_seq;
-                        const bool plen_ok = prompt_len < 0 || static_cast<int64_t>(htoks) <= prompt_len;
-                        const bool sha_ok = expect_sha.empty() || strata::core::session_tokens_sha256_hex(hit->live.ids) == expect_sha;
-                        if (seq_ok && plen_ok && sha_ok) {
+                        if (conv_matches_hydrate(*hit)) {
+                            const size_t htoks = hit->live.ids.size();
                             const size_t idx = conversations.index_of_nvme_key(key);
                             if (idx != SIZE_MAX) {
                                 hit->ensure_io_guard().admission_pin_until_ms.store(
                                     strata::core::SavedConversation::steady_ms_now() + 30000ULL, std::memory_order_release);
                             }
-                            std::printf("HIT_RAM %zu\n", htoks);
-                            std::fflush(stdout);
+                            std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                            serve_printf("HIT_RAM %zu\n", htoks);
+                            serve_fflush_stdout();
                             continue;
                         }
                     }
                     // Check in-flight background write map before hitting NVMe (eliminates write-before-read race).
                     if (!is_clone) {
                         if (auto inf = nvme_mgr.find_in_flight(key)) {
-                            const size_t htoks = inf->live.ids.size();
-                            const bool seq_ok = expect_seq < 0 || static_cast<int64_t>(htoks) == expect_seq;
-                            const bool plen_ok = prompt_len < 0 || static_cast<int64_t>(htoks) <= prompt_len;
-                            const bool sha_ok = expect_sha.empty() || strata::core::session_tokens_sha256_hex(inf->live.ids) == expect_sha;
-                            if (seq_ok && plen_ok && sha_ok) {
+                            if (conv_matches_hydrate(*inf)) {
+                                const size_t htoks = inf->live.ids.size();
                                 uint64_t ser = 0;
                                 if (conversations.put_shared(inf, 0, &ser)) {
                                     conversations.pin_admission(ser, 30000);
-                                    std::printf("HIT_RAM %zu\n", htoks);
-                                    std::fflush(stdout);
+                                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                                    serve_printf("HIT_RAM %zu\n", htoks);
+                                    serve_fflush_stdout();
                                     continue;
                                 }
                             }
@@ -19316,64 +19415,74 @@ int main(int argc, char** argv) {
                     strata::core::SessionReadLimits limits;
                     std::string lerr;
                     if (!make_nvme_limits(limits, lerr)) {
-                        std::printf("MISS\n");
-                        std::fflush(stdout);
+                        std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                        serve_printf("MISS\n");
+                        serve_fflush_stdout();
                         continue;
                     }
                     const std::string res = nvme_mgr.start_hydrate(
                         req_id, key, base_key, expect_seq, expect_sha, limits, is_clone,
                         prompt_len, expect_prefix_hash64, expect_hash64);
-                    std::printf("%s\n", res.c_str());
-                    std::fflush(stdout);
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                    serve_printf("%s\n", res.c_str());
+                    serve_fflush_stdout();
                     continue;
                 }
                 if (cmd == "NVME_HYDRATE_POLL" && toks_ws.size() >= 2) {
                     std::shared_ptr<strata::core::SavedConversation> conv;
                     size_t toks = 0;
                     std::string herr;
-                    const auto st = nvme_mgr.poll_hydrate(toks_ws[1], conv, toks, herr);
+                    bool already_installed = false;
+                    const auto st = nvme_mgr.poll_hydrate(toks_ws[1], conv, toks, herr, &already_installed);
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
                     if (st == strata::core::HydratePollState::Pending) {
-                        std::printf("PENDING\n");
+                        serve_printf("PENDING\n");
+                    } else if (st == strata::core::HydratePollState::Ready && already_installed) {
+                        serve_printf("READY %zu\n", toks);
                     } else if (st == strata::core::HydratePollState::Ready && conv) {
                         uint64_t ser = 0;
                         bool inserted = conversations.put_shared(conv, 0, &ser);
                         if (!inserted) {
+                            nvme_mgr.clear_base_cache();
                             pools_budget.shrink((size_t) -1);
                             inserted = conversations.put_shared(conv, 0, &ser);
                         }
                         if (inserted) {
                             conversations.pin_admission(ser, 30000);
-                            std::printf("READY %zu\n", toks);
+                            serve_printf("READY %zu\n", toks);
                         } else {
-                            std::printf("FAILED ram_cache_full\n");
+                            serve_printf("FAILED ram_cache_full\n");
                         }
                     } else if (st == strata::core::HydratePollState::NotFound) {
-                        std::printf("FAILED not_found\n");
+                        serve_printf("FAILED not_found\n");
                     } else {
                         for (char& c : herr) if (c == '\n' || c == '\r') c = ' ';
                         std::fprintf(stderr, "strata nvme: hydrate %s failed: %s\n",
                                      toks_ws[1].c_str(), herr.empty() ? "hydrate_failed" : herr.c_str());
-                        std::printf("FAILED %s\n", herr.empty() ? "hydrate_failed" : herr.c_str());
+                        serve_printf("FAILED %s\n", herr.empty() ? "hydrate_failed" : herr.c_str());
                     }
-                    std::fflush(stdout);
+                    serve_fflush_stdout();
                     continue;
                 }
-                std::printf("ERR unknown NVME command\n");
-                std::fflush(stdout);
+                {
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                    serve_printf("ERR unknown NVME command\n");
+                    serve_fflush_stdout();
+                }
                 continue;
             }
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
                 std::string verr;
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
                 else vram_command(line, verr);
-                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
-                std::fflush(stdout);
+                if (!verr.empty()) serve_printf("ERR %s\n", verr.c_str());
+                serve_fflush_stdout();
                 continue;
             }
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
             if (!adapt_tick(true)) {
-                std::printf("ERR an adaptive refill failed\n");
+                serve_printf("ERR an adaptive refill failed\n");
                 return 1;
             }
             // ---- STRATA_BATCH_ADMIT: one control line and n BGBD tickets, read into their slots in ONE pass.
@@ -19383,13 +19492,16 @@ int main(int argc, char** argv) {
                 const auto ba_t0 = Clock::now();
                 double ba_settle_ms = 0.0, ba_setup_ms = 0.0, ba_batch_ms = 0.0, ba_mtp_ms = 0.0;
                 int64_t ba_tok = 0;
-                auto badmit_err = [](const char* why) { std::printf("ERR BADMIT %s\n", why); };
-                if (!batch_admit_enabled) { badmit_err("disabled (set STRATA_BATCH_ADMIT=1)"); std::fflush(stdout); continue; }
+                auto badmit_err = [](const char* why) {
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                    serve_printf("ERR BADMIT %s\n", why);
+                };
+                if (!batch_admit_enabled) { badmit_err("disabled (set STRATA_BATCH_ADMIT=1)"); serve_fflush_stdout(); continue; }
                 const char* bp = line.c_str() + 7;
                 char* be = nullptr;
                 const long bcnt = std::strtol(bp, &be, 10);
                 if (be == bp || bcnt < 1 || bcnt > (long) batch_admit_max) {
-                    badmit_err("bad cohort size"); std::fflush(stdout); continue;
+                    badmit_err("bad cohort size"); serve_fflush_stdout(); continue;
                 }
                 const size_t bn = (size_t) bcnt;
                 struct BaTicket {
@@ -19421,11 +19533,11 @@ int main(int argc, char** argv) {
                     if (b < 0 || b >= (long) bs.size() || bs[(size_t) b].active) slots_bad = true;
                     tk[i].b = (int) b;
                 }
-                if (slots_bad) { badmit_err("a slot is missing or busy"); std::fflush(stdout); continue; }
+                if (slots_bad) { badmit_err("a slot is missing or busy"); serve_fflush_stdout(); continue; }
                 for (size_t i = 0; i < bn && !slots_bad; ++i)
                     for (size_t j = i + 1; j < bn; ++j)
                         if (tk[i].b == tk[j].b) { slots_bad = true; break; }
-                if (slots_bad) { badmit_err("duplicate slot"); std::fflush(stdout); continue; }
+                if (slots_bad) { badmit_err("duplicate slot"); serve_fflush_stdout(); continue; }
                 // Take the n BGBD lines and their binaries together, under the reader's lock: a cohort is atomic.
                 std::vector<std::string> blines(bn);
                 std::vector<std::vector<int32_t>> bins(bn);
@@ -19440,7 +19552,7 @@ int main(int argc, char** argv) {
                         return have == bn;
                     };
                     in_cv.wait_for(lk, std::chrono::seconds(5), [&] { return ready() || in_eof; });
-                    if (!ready()) { badmit_err("missing BGBD lines"); std::fflush(stdout); continue; }
+                    if (!ready()) { badmit_err("missing BGBD lines"); serve_fflush_stdout(); continue; }
                     for (size_t i = 0; i < bn; ++i) {
                         blines[i] = std::move(in_lines.front()); in_lines.pop_front();
                         bins[i] = std::move(in_shared->bins.front()); in_shared->bins.pop_front();
@@ -19493,7 +19605,7 @@ int main(int argc, char** argv) {
                         else if (k == "bin") break;
                     }
                     const std::vector<int32_t>& bin = bins[i];
-                    if (bad) { std::printf("ERR BADMIT_SLOT %d bad max_new\n", t.b); continue; }
+                    if (bad) { serve_printf("ERR BADMIT_SLOT %d bad max_new\n", t.b); continue; }
                     if (t.pfx > 0) {
                         const std::vector<int32_t>& have = bs[(size_t) t.b].ids;
                         bool slot_match = t.has_hash && (uint64_t) t.pfx <= have.size() &&
@@ -19519,7 +19631,7 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (!slot_match) {
-                            std::printf("ERR BGEND_MISMATCH %d\n", t.b);   // discard only this ticket's bin
+                            serve_printf("ERR BGEND_MISMATCH %d\n", t.b);   // discard only this ticket's bin
                             continue;
                         }
                         if (!t.nvme_restored) {
@@ -19528,7 +19640,7 @@ int main(int argc, char** argv) {
                         }
                     } else {
                         if (bin.empty() || (int64_t) bin.size() > batch_admit_max_delta) {
-                            std::printf("ERR BADMIT_SLOT %d bad cold prompt size\n", t.b); continue;
+                            serve_printf("ERR BADMIT_SLOT %d bad cold prompt size\n", t.b); continue;
                         }
                         t.all.assign(bin.begin(), bin.end());
                     }
@@ -19537,16 +19649,16 @@ int main(int argc, char** argv) {
                     // A cold single-token prompt is valid (that token is the slot's first window); a warm ticket must
                     // carry at least one new token.  Both fail cleanly with a per-slot ERR instead of crashing.
                     if (n_i < 1 || (t.pfx > 0 && t.delta < 1)) {
-                        std::printf("ERR BADMIT_SLOT %d empty prompt\n", t.b); continue;
+                        serve_printf("ERR BADMIT_SLOT %d empty prompt\n", t.b); continue;
                     }
                     // `ckpt` is a boolean from the server (default on).  A warm prefix shorter than the slot's
                     // live history needs a checkpoint; at the live boundary the sessions already hold the prefix.
                     if (t.pfx > 0 && !t.nvme_restored && t.pfx < (int64_t) bs[(size_t) t.b].ids.size() && !t.ckpt) {
-                        std::printf("ERR BADMIT_SLOT %d checkpoint disabled\n", t.b); continue;
+                        serve_printf("ERR BADMIT_SLOT %d checkpoint disabled\n", t.b); continue;
                     }
                     if (!bias_text.empty() &&
                         !strata::core::parse_logit_bias(bias_text, (int) n_vocab, t.bias, err)) {
-                        std::printf("ERR BADMIT_SLOT %d %s\n", t.b, err.c_str()); continue;
+                        serve_printf("ERR BADMIT_SLOT %d %s\n", t.b, err.c_str()); continue;
                     }
                     t.sp.greedy = temp <= 0.0f;
                     t.sp.temperature = temp; t.sp.top_p = top_p; t.sp.top_k = top_k;
@@ -19560,7 +19672,7 @@ int main(int argc, char** argv) {
                 // `ba_parse_end` marks the end of header parsing: elapsed from ba_t0 is the parse phase; the
                 // settlement loop is timed on its own so a slow pmtp_settle is not hidden inside parse.
                 const auto ba_parse_end = Clock::now();
-                if (pmtp && !pmtp_settle()) { badmit_err("draft settlement failed"); std::fflush(stdout); continue; }
+                if (pmtp && !pmtp_settle()) { badmit_err("draft settlement failed"); serve_fflush_stdout(); continue; }
                 ba_settle_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_parse_end).count();
                 const auto ba_setup_t0 = Clock::now();
                 // Per-ticket session / drafter setup.  A failure here marks only that ticket as failed.
@@ -19580,7 +19692,7 @@ int main(int argc, char** argv) {
                     });
                     bool all_sync_ok = true;
                     for (size_t k = 0; k < bslot_ss.size(); ++k) if (!sync_ok[k]) { all_sync_ok = false; break; }
-                    if (!all_sync_ok) { badmit_err("stage sync failed"); std::fflush(stdout); continue; }
+                    if (!all_sync_ok) { badmit_err("stage sync failed"); serve_fflush_stdout(); continue; }
                     static std::vector<cudaStream_t> zero_streams;
                     if (zero_streams.size() < bslot_ss.size()) zero_streams.resize(bslot_ss.size(), nullptr);
                     std::vector<int> cold_slots;
@@ -19589,7 +19701,7 @@ int main(int argc, char** argv) {
                         if (o.kv_resident > 0 && (int64_t) t.all.size() > o.kv_resident) {
                             if (!ensure_all_stages_host(t.b, (int64_t) t.all.size(), err) ||
                                 !kvg_ensure((int64_t) t.all.size() + 256, [] { cudaDeviceSynchronize(); })) {
-                                std::printf("ERR BADMIT_SLOT %d host KV alloc failed\n", t.b);
+                                serve_printf("ERR BADMIT_SLOT %d host KV alloc failed\n", t.b);
                                 t.ok = false;
                                 continue;
                             }
@@ -19614,16 +19726,16 @@ int main(int argc, char** argv) {
                     const int64_t n_i = (int64_t) t.all.size();
                     if (!conv_ckpt_pool_env() && o.kv_resident > 0 && n_i > o.kv_resident) {
                         if (!ensure_all_stages_host(b, n_i, err)) {
-                            std::printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str()); t.ok = false; continue;
+                            serve_printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str()); t.ok = false; continue;
                         }
                         if (!kvg_ensure(n_i + 256, [] { cudaDeviceSynchronize(); })) {
-                            std::printf("ERR BADMIT_SLOT %d the K/V cannot grow\n", b); t.ok = false; continue;
+                            serve_printf("ERR BADMIT_SLOT %d the K/V cannot grow\n", b); t.ok = false; continue;
                         }
                     }
                     if (t.nvme_restored && t.nvme_conv) {
                         if (o.kv_resident > 0 && (int64_t) t.nvme_conv->live.ids.size() > o.kv_resident) {
                             if (!ensure_all_stages_host(b, (int64_t) t.nvme_conv->live.ids.size(), err)) {
-                                std::printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str());
+                                serve_printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str());
                                 t.ok = false;
                                 continue;
                             }
@@ -19662,7 +19774,7 @@ int main(int argc, char** argv) {
                         });
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             if (!nv_ok[k]) {
-                                std::printf("ERR BADMIT_SLOT %d nvme restore failed (%s)\n", b, nv_errs[k].c_str());
+                                serve_printf("ERR BADMIT_SLOT %d nvme restore failed (%s)\n", b, nv_errs[k].c_str());
                                 t.ok = false; break;
                             }
                         }
@@ -19705,7 +19817,7 @@ int main(int argc, char** argv) {
                                 cp = &c; break;
                             }
                         if (cp == nullptr) {
-                            std::printf("ERR BADMIT_SLOT %d no such checkpoint\n", b); t.ok = false; continue;
+                            serve_printf("ERR BADMIT_SLOT %d no such checkpoint\n", b); t.ok = false; continue;
                         }
                         if ((conv_ckpt_pool_env() || parallel_stage_park_on()) && bslot_ss.size() > 1) {
                             std::vector<uint8_t> ck_ok(bslot_ss.size(), 0);
@@ -19719,7 +19831,7 @@ int main(int argc, char** argv) {
                             });
                             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                                 if (!ck_ok[k]) {
-                                    std::printf("ERR BADMIT_SLOT %d checkpoint restore failed\n", b);
+                                    serve_printf("ERR BADMIT_SLOT %d checkpoint restore failed\n", b);
                                     t.ok = false;
                                     break;
                                 }
@@ -19730,7 +19842,7 @@ int main(int argc, char** argv) {
                                 if (cudaDeviceSynchronize() != cudaSuccess ||
                                     !checkpoint_restore(k == 0 ? *cp : cp->stage_parts[k - 1],
                                                         *bslot_ss[k][(size_t) b], g)) {
-                                    std::printf("ERR BADMIT_SLOT %d checkpoint restore failed\n", b); t.ok = false; break;
+                                    serve_printf("ERR BADMIT_SLOT %d checkpoint restore failed\n", b); t.ok = false; break;
                                 }
                             }
                         }
@@ -19738,7 +19850,7 @@ int main(int argc, char** argv) {
                     }
                     const strata::core::OnDevice on_mtp(slot_mtp[(size_t) b]->device());
                     if (!slot_mtp[(size_t) b]->idle(err)) {
-                        std::printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str()); t.ok = false; continue;
+                        serve_printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str()); t.ok = false; continue;
                     }
                     if (!t.nvme_restored) slot_mtp[(size_t) b]->kv_restore(t.pfx);
                     slot_mtp[(size_t) b]->set_prompt_len(n_i);
@@ -19746,7 +19858,7 @@ int main(int argc, char** argv) {
                     if (batch_mtp && strata::core::mtp_pair_t2_coupled_on())
                         slot_mtp[(size_t) b]->set_draft_sampling(t.sp);
                     if (!ver.set_slot_logit_bias(b, t.bias, err)) {
-                        std::printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str()); t.ok = false; continue;
+                        serve_printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str()); t.ok = false; continue;
                     }
                     if (plk) {
                         strata::spec::SuffixDrafter& sx = slot_sfx[(size_t) b];
@@ -19944,7 +20056,11 @@ int main(int argc, char** argv) {
                 }
                 const double ba_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_t0).count();
                 for (BaTicket& t : tk) {
-                    if (!t.ok) { std::printf("BADM %d 0\n", t.b); continue; }
+                    if (!t.ok) {
+                        std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                        serve_printf("BADM %d 0\n", t.b);
+                        continue;
+                    }
                     BSlot& sl = bs[(size_t) t.b];
                     std::vector<ConvCheckpoint> kept;
                     for (ConvCheckpoint& c : sl.checks) {
@@ -19962,6 +20078,77 @@ int main(int argc, char** argv) {
                     sl.ids.assign(t.all.begin(), t.all.begin() + (size_t) (n_i - 1));
                     sl.recompute_ids_hash64();
                     sl.checks = std::move(kept);
+                    // H2: capture the turn-boundary checkpoint (n_i - 1) across all stages so <think>-stripped
+                    // Turn-2 rewinds work identically for BADMIT-admitted turns as for BGEN/slot_read turns,
+                    // while retaining <= t.pfx checkpoints under a bounded unpinned cap (protecting earliest root).
+                    if (t.ckpt && o.prompt_cache > 0 && !was_img && n_i > 1) {
+                        bool already_have_same_len = false;
+                        for (size_t ci = 0; ci < sl.checks.size();) {
+                            ConvCheckpoint& old_c = sl.checks[ci];
+                            if (old_c.ids.size() == sl.ids.size()) {
+                                if (!already_have_same_len && old_c.stage_parts.size() == stages.size()) {
+                                    old_c.used = ++check_clock;
+                                    already_have_same_len = true;
+                                    ++ci;
+                                } else {
+                                    if (ckpt_pool.on()) ckpt_pool.give(std::move(old_c));
+                                    sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) ci);
+                                }
+                            } else {
+                                ++ci;
+                            }
+                        }
+                        if (!already_have_same_len) {
+                            ConvCheckpoint c = ckpt_pool.take();
+                            pool_topup();
+                            c.ids = sl.ids;
+                            c.imgs.clear();
+                            c.pinned = false;
+                            c.plan = {};
+                            c.stage_parts.resize(stages.size());
+                            for (ConvCheckpoint& part : c.stage_parts) part.ids = c.ids;
+                            std::vector<uint8_t> ck_ok(bslot_ss.size(), 0);
+                            badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
+                                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                if (cudaDeviceSynchronize() == cudaSuccess &&
+                                    checkpoint_save(k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) t.b], g)) {
+                                    ck_ok[k] = 1;
+                                }
+                            });
+                            bool all_ck_ok = true;
+                            for (uint8_t ok_k : ck_ok) if (!ok_k) { all_ck_ok = false; break; }
+                            if (all_ck_ok) {
+                                c.used = ++check_clock;
+                                sl.checks.push_back(std::move(c));
+                                constexpr size_t kMaxSlotUnpinnedChecks = 4;
+                                for (;;) {
+                                    size_t unpinned_cnt = 0;
+                                    size_t root_idx = SIZE_MAX;
+                                    for (size_t ci = 0; ci < sl.checks.size(); ++ci) {
+                                        if (sl.checks[ci].pinned) continue;
+                                        ++unpinned_cnt;
+                                        if (root_idx == SIZE_MAX || sl.checks[ci].ids.size() < sl.checks[root_idx].ids.size()) {
+                                            root_idx = ci;
+                                        }
+                                    }
+                                    if (unpinned_cnt <= kMaxSlotUnpinnedChecks) break;
+                                    size_t victim_idx = SIZE_MAX;
+                                    for (size_t ci = 0; ci < sl.checks.size(); ++ci) {
+                                        if (sl.checks[ci].pinned || ci == root_idx) continue;
+                                        if (victim_idx == SIZE_MAX || sl.checks[ci].used < sl.checks[victim_idx].used) {
+                                            victim_idx = ci;
+                                        }
+                                    }
+                                    if (victim_idx == SIZE_MAX) break;
+                                    if (ckpt_pool.on()) ckpt_pool.give(std::move(sl.checks[victim_idx]));
+                                    sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) victim_idx);
+                                }
+                            } else {
+                                (void) cudaGetLastError();
+                                if (ckpt_pool.on()) ckpt_pool.give(std::move(c));
+                            }
+                        }
+                    }
                     sl.cvec = was_cvec;
                     sl.img = was_img;
                     sl.nvme_key = t.nvme_key;
@@ -19980,9 +20167,12 @@ int main(int argc, char** argv) {
                                (t.sp.penalty_repeat != 1.0f || t.sp.penalty_freq != 0.0f || t.sp.penalty_present != 0.0f)
                                ? std::min(t.sp.penalty_last_n, kPenaltyWindowCap) : 0;
                     // draft_ready stays false: the slot's first window produces its first proposal (as in slot_read).
-                    std::printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %lld 0 chunk=0 experts_streamed=0\n",
-                                (long long) n_i, ba_ms, (long long) t.pfx, (long long) t.delta);
-                    std::printf("BADM %d 1\n", t.b);
+                    {
+                        std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                        serve_printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %lld 0 chunk=0 experts_streamed=0\n",
+                                    (long long) n_i, ba_ms, (long long) t.pfx, (long long) t.delta);
+                        serve_printf("BADM %d 1\n", t.b);
+                    }
                 }
                 // One initialization pass for all newly admitted slots, then one advance.
                 for (BaTicket& t : tk)
@@ -19996,7 +20186,7 @@ int main(int argc, char** argv) {
                              bn, segs.size(), (long long) ba_tok, ba_drain_ms, ba_settle_ms, ba_setup_ms,
                              ba_batch_ms, ba_mtp_ms, ba_pump_ms, ba_total_ms);
                 std::fflush(stderr);
-                std::fflush(stdout);
+                serve_fflush_stdout();
                 admit_slot = -1;
                 continue;
             }
@@ -20014,8 +20204,8 @@ int main(int argc, char** argv) {
                 char* e2 = nullptr;
                 const long long mn = std::strtoll(e1, &e2, 10);
                 if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
-                    std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
-                    std::fflush(stdout);
+                    serve_printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
+                    serve_fflush_stdout();
                     continue;
                 }
                 admit_slot = (int) b;
@@ -20101,24 +20291,24 @@ int main(int argc, char** argv) {
                                  why.c_str());
                     std::string one = why;   // one protocol line
                     for (char& c : one) if (c == '\n' || c == '\r') c = ' ';
-                    std::printf("SERR %s %d %s\n", strata::core::session_error_name(kind), published ? 1 : 0, one.c_str());
-                    std::fflush(stdout);
+                    serve_printf("SERR %s %d %s\n", strata::core::session_error_name(kind), published ? 1 : 0, one.c_str());
+                    serve_fflush_stdout();
                     err.clear();
                 };
                 auto moving = [&](uint64_t done, uint64_t total) {
                     strata::core::progress_at(save ? "writing a session file, MiB" : "reading a session file, MiB",
                                               (int64_t) (done >> 20));
                     strata::core::progress_allow(0);   // a block moved: the ordinary watchdog limit again, and a beat
-                    std::printf("SESSION %llu %llu\n", (unsigned long long) done, (unsigned long long) total);
-                    std::fflush(stdout);
+                    serve_printf("SESSION %llu %llu\n", (unsigned long long) done, (unsigned long long) total);
+                    serve_fflush_stdout();
                 };
                 // a step that blocks in one call: its explicit allowance, on both sides, announced before it starts
                 auto blocking = [&](const char* phase, uint64_t bytes) {
                     const int64_t s = strata::core::session_phase_limit_s(bytes);
                     strata::core::progress_at(phase);
                     strata::core::progress_allow(s);
-                    std::printf("SWAIT %s %lld\n", phase, (long long) s);
-                    std::fflush(stdout);
+                    serve_printf("SWAIT %s %lld\n", phase, (long long) s);
+                    serve_fflush_stdout();
                 };
                 strata::core::progress_at(save ? "saving a session" : "restoring a session");
                 // the background copy of the last turn checkpoint (STRATA_CKPT_ASYNC) lands before anything below copies, frees
@@ -20132,7 +20322,7 @@ int main(int argc, char** argv) {
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
                 const auto* session_draft = use_mtp ? &mtp.kv_state() : nullptr;
                 if (!ver.wait_commit(err)) {
-                    std::printf("ERR %s\n", err.c_str());
+                    serve_printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 strata::core::SessionFileIdentity id;
@@ -20236,7 +20426,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
                                  "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
                                  path.c_str(), ms(), capture_ms);
-                    std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
+                    serve_printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
                 } else {
                     strata::core::SavedConversation image;
                     size_t bytes = 0;
@@ -20290,7 +20480,7 @@ int main(int argc, char** argv) {
                     blocking("transfer", bytes);
                     if (o.kv_resident > 0 && (int64_t) image.live.ids.size() > o.kv_resident) {
                         if (!ensure_all_stages_host(-1, (int64_t) image.live.ids.size(), err)) {
-                            std::printf("ERR %s\n", err.c_str());
+                            serve_printf("ERR %s\n", err.c_str());
                             return 1;
                         }
                     }
@@ -20300,9 +20490,9 @@ int main(int argc, char** argv) {
                         // decode from a partial state; the server starts the engine again
                         std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(),
                                      err.c_str());
-                        std::printf("FATAL restoring the session file failed after the device state was changed: %s\n",
+                        serve_printf("FATAL restoring the session file failed after the device state was changed: %s\n",
                                     err.c_str());
-                        std::fflush(stdout);
+                        serve_fflush_stdout();
                         return 1;
                     }
                     live = std::move(image.live.ids);
@@ -20321,9 +20511,9 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
                                  "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
                                  ms(), read_ms);
-                    std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
+                    serve_printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
                 }
-                std::fflush(stdout);
+                serve_fflush_stdout();
                 continue;
             }
             const bool geni = line.rfind("GENI ", 0) == 0;
@@ -20337,12 +20527,12 @@ int main(int argc, char** argv) {
                 }
             }
             if (!geni && !genb && line.rfind("GEN ", 0) != 0) {
-                std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
+                serve_printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
             }
             if (slim_serve && o.batch > 0 && admit_slot < 0) {
-                std::printf("ERR --no-solo-buffers is active: solo GEN is disabled (use BGEN)\n");
-                std::fflush(stdout);
+                serve_printf("ERR --no-solo-buffers is active: solo GEN is disabled (use BGEN)\n");
+                serve_fflush_stdout();
                 continue;
             }
             refresh_file_tier();
@@ -20481,7 +20671,7 @@ int main(int argc, char** argv) {
             std::vector<float> req_bias;
             std::string bias_error;
             if (req_bias_present && !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error)) {
-                std::printf("ERR logit_bias: %s\n", bias_error.c_str());
+                serve_printf("ERR logit_bias: %s\n", bias_error.c_str());
                 continue;
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
@@ -20515,8 +20705,8 @@ int main(int argc, char** argv) {
                 const uint32_t h = batch_crc32_prefix(sids, bdelta_pfx);
                 if (!bdelta_has_hash || bdelta_pfx == 0 || bdelta_pfx > sids.size() || (uint64_t) h != bdelta_hash) {
                     cur_bin.clear();
-                    std::printf("ERR BGEND_MISMATCH\n");
-                    std::fflush(stdout);
+                    serve_printf("ERR BGEND_MISMATCH\n");
+                    serve_fflush_stdout();
                     continue;
                 }
                 ids.reserve(bdelta_pfx + cur_bin.size());
@@ -20535,7 +20725,7 @@ int main(int argc, char** argv) {
             }
             if ((max_new < 1 && !(max_new == 0 && req_prefill_only)) || (req_prefill_only && max_new != 0) || endp == nullptr ||
                 (geni && emb_path.empty()) || !ids_ok) {
-                std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
+                serve_printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
@@ -20565,11 +20755,11 @@ int main(int argc, char** argv) {
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
-                std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
+                serve_printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
             }
             req_imgs.clear();
-            if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
+            if (geni && !o.vision) { serve_printf("ERR this engine was started without --vision\n"); continue; }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -20656,21 +20846,21 @@ int main(int argc, char** argv) {
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                     upload_mrope();
                     mrope_identity = true;
-                    std::printf("ERR %s\n", ve.c_str());
-                    std::fflush(stdout);
+                    serve_printf("ERR %s\n", ve.c_str());
+                    serve_fflush_stdout();
                     continue;
                 }
                 mrope_identity = !geni;
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
             if (n + max_new + 8 > o.max_context) {
-                std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
+                serve_printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
                             (long long) max_new, (long long) o.max_context);
                 continue;
             }
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
-            if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
+            if (bad) { serve_printf("ERR a token id is outside the vocabulary\n"); continue; }
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
             std::array<uint64_t, 3> compact_before{}, full_before{};
@@ -20706,7 +20896,7 @@ int main(int argc, char** argv) {
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
             // last request waited already; this covers a request that ended on an error path)
             if (!ver.wait_commit(err)) {
-                std::printf("ERR %s\n", err.c_str());
+                serve_printf("ERR %s\n", err.c_str());
                 return 1;
             }
             // STRATA_MTP_ROOM_MIN: this request points the prompt path's ring at the drafter's experts, if it reads
@@ -20731,7 +20921,7 @@ int main(int argc, char** argv) {
                 const bool head_ok = native_head.load(o.native_head_shards, g.n_embd, n_vocab, err);
                 if (move_spacer != nullptr) (void) cudaFree(move_spacer);
                 if (!head_ok) {
-                    std::printf("ERR restoring the native output head failed: %s\n", err.c_str());
+                    serve_printf("ERR restoring the native output head failed: %s\n", err.c_str());
                     return 1;
                 }
                 // the verify windows' captured graphs read the head (and its scratch) at the address of their capture.
@@ -20744,7 +20934,7 @@ int main(int argc, char** argv) {
                 if (native_head.weights() != prefill_head_alias_at || native_head.scratch() != prefill_head_alias_scratch) {
                     int dropped = 0;
                     if (!ver.drop_window_graphs(dropped, err)) {
-                        std::printf("ERR --prefill-head-alias: the output head came back at another address and the "
+                        serve_printf("ERR --prefill-head-alias: the output head came back at another address and the "
                                     "captured verify graphs could not be dropped: %s\n", err.c_str());
                         return 1;
                     }
@@ -20762,10 +20952,10 @@ int main(int argc, char** argv) {
                 if (room_path != nullptr) {
                     // the ring goes back to the rule's count FIRST: nothing after this can stage into the lender's
                     // bytes, and the streams are idle before they are written over (a prompt pass reads them)
-                    if (!room_path->idle(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (!room_path->idle(err)) { serve_printf("ERR %s\n", err.c_str()); return 1; }
                     room_path->set_ring_room_active(false);
                 }
-                if (!mtp.experts_reclaim(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                if (!mtp.experts_reclaim(err)) { serve_printf("ERR %s\n", err.c_str()); return 1; }
                 mtp_room_open = false;
                 std::fprintf(stderr, "strata serve: prompt room (%s): the drafter's experts are the decode's again in "
                                      "%.1f ms\n", why,
@@ -20778,7 +20968,7 @@ int main(int argc, char** argv) {
                 native_head.unload();
                 sp.reset();
                 if (init_prompt_paths() != 0) {
-                    std::printf("ERR rebuilding the head-alias prompt path failed: %s\n", err.c_str());
+                    serve_printf("ERR rebuilding the head-alias prompt path failed: %s\n", err.c_str());
                     return 1;
                 }
                 arm_prompt_helpers();   // the rebuild above dropped them (they live inside the layout)
@@ -20789,8 +20979,8 @@ int main(int argc, char** argv) {
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
                 if (!kvg_ensure(n + 256, kv_quiesce)) {
-                    std::printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
-                    std::fflush(stdout);
+                    serve_printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
+                    serve_fflush_stdout();
                     return 1;
                 }
             }
@@ -20971,7 +21161,7 @@ int main(int argc, char** argv) {
                     if (!pmtp_settle()) return 1;   // (what the slots' last windows queued - commits, chains - has run)
                     if (o.kv_resident > 0 && n > o.kv_resident) {
                         if (!ensure_all_stages_host(b, n, err)) {
-                            std::printf("ERR %s\n", err.c_str());
+                            serve_printf("ERR %s\n", err.c_str());
                             return 1;
                         }
                     }
@@ -20980,14 +21170,14 @@ int main(int argc, char** argv) {
                             const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
                             if (cudaDeviceSynchronize() != cudaSuccess ||
                                 !checkpoint_restore(k == 0 ? *rd_ck : rd_ck->stage_parts[k - 1], *bslot_ss[k][(size_t) b], g)) {
-                                std::printf("ERR restoring a conversation checkpoint failed\n");
+                                serve_printf("ERR restoring a conversation checkpoint failed\n");
                                 return 1;
                             }
                         }
                     {   // the slot's drafter: its ring may hold cells past the checkpoint, from the reply it drafted for
                         const strata::core::OnDevice on_mtp(slot_mtp[(size_t) b]->device());
                         if (!slot_mtp[(size_t) b]->idle(err)) {
-                            std::printf("ERR %s\n", err.c_str());
+                            serve_printf("ERR %s\n", err.c_str());
                             return 1;
                         }
                         if (from_ck) slot_mtp[(size_t) b]->kv_restore(rd_from);
@@ -20997,7 +21187,7 @@ int main(int argc, char** argv) {
                     ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
                     if (batch_mtp && strata::core::mtp_pair_t2_coupled_on()) slot_mtp[(size_t) b]->set_draft_sampling(rd_sp);
                     if (!ver.set_slot_logit_bias(b, req_bias, err)) {   // and its own logit bias
-                        std::printf("ERR %s\n", err.c_str());
+                        serve_printf("ERR %s\n", err.c_str());
                         return 1;
                     }
                     // its checkpoints up to there stay (prefixes of what it holds, so of this prompt); a longer one was
@@ -21068,10 +21258,13 @@ int main(int argc, char** argv) {
                                  (long long) rd_from, from_ck ? "its turn checkpoint" : "all it holds", set_ms);
                     // DONE <generated 0> <prompt> <prompt ms> <decode ms> length <drafts> <reused> ... <read>: the admission's
                     // answer without a token; the reply's first one is the slot's first BT, its BDONE says what the read took
-                    std::printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %lld 0 chunk=0 experts_streamed=0\n",
-                                (long long) n, set_ms, (long long) rd_from, (long long) (n - rd_from));
-                    std::printf("BADM %d 1\n", b);
-                    std::fflush(stdout);
+                    {
+                        std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                        serve_printf("DONE 0 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %lld 0 chunk=0 experts_streamed=0\n",
+                                     (long long) n, set_ms, (long long) rd_from, (long long) (n - rd_from));
+                        serve_printf("BADM %d 1\n", b);
+                        serve_fflush_stdout();
+                    }
                     adm_drain_ms = 0.0;
                     admit_slot = -1;
                     continue;
@@ -21375,7 +21568,7 @@ int main(int argc, char** argv) {
                 const bool blocked = conversations.guard_blocked();
                 conversations.unguard();
                 if (!parked_ok) {
-                    std::printf("ERR %s\n", err.c_str());
+                    serve_printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (blocked) {
@@ -21387,14 +21580,14 @@ int main(int argc, char** argv) {
                     if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
                         incoming.emplace(conversations.take(at));
                     if (!park_current(incoming ? incoming->bytes() : 0)) {
-                        std::printf("ERR %s\n", err.c_str());
+                        serve_printf("ERR %s\n", err.c_str());
                         return 1;
                     }
                 }
             } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
                        !skip_redundant_park && !skip_slot_park &&
                        !park_current(incoming ? incoming->bytes() : 0)) {
-                std::printf("ERR %s\n", err.c_str());
+                serve_printf("ERR %s\n", err.c_str());
                 return 1;
             }
             live_handed_to_slot = -1;
@@ -21496,13 +21689,13 @@ int main(int argc, char** argv) {
             if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce) &&
                 (strata::core::conversation_park_vram_release_all() == 0 ||
                  !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce))) {
-                std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
+                serve_printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                 return 1;
             }
             if (borrow) {
                 if (o.kv_resident > 0 && parked.tokens > o.kv_resident) {
                     if (!ensure_all_stages_host(-1, parked.tokens, err)) {
-                        std::printf("ERR %s\n", err.c_str());
+                        serve_printf("ERR %s\n", err.c_str());
                         return 1;
                     }
                 }
@@ -21513,7 +21706,7 @@ int main(int argc, char** argv) {
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
-                    std::printf("ERR restoring a borrowed conversation prefix: %s\n",
+                    serve_printf("ERR restoring a borrowed conversation prefix: %s\n",
                                 err.empty() ? "gone" : err.c_str());
                     return 1;
                 }
@@ -21536,7 +21729,7 @@ int main(int argc, char** argv) {
             if (incoming) {
                 if (o.kv_resident > 0 && (int64_t) incoming->live.ids.size() > o.kv_resident) {
                     if (!ensure_all_stages_host(-1, (int64_t) incoming->live.ids.size(), err)) {
-                        std::printf("ERR %s\n", err.c_str());
+                        serve_printf("ERR %s\n", err.c_str());
                         return 1;
                     }
                 }
@@ -21571,12 +21764,12 @@ int main(int argc, char** argv) {
                         }
                     });
                     if (!restore_ok[0]) {
-                        std::printf("ERR restoring parked conversation: %s\n", restore_errs[0].c_str());
+                        serve_printf("ERR restoring parked conversation: %s\n", restore_errs[0].c_str());
                         return 1;
                     }
                     for (size_t i = 0; i < stages.size(); ++i) {
                         if (!restore_ok[i + 1]) {
-                            std::printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
+                            serve_printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
                                         restore_errs[i + 1].c_str());
                             return 1;
                         }
@@ -21587,7 +21780,7 @@ int main(int argc, char** argv) {
                         strata::core::ConversationRestore::restored) {
                         // Already prevalidated above: a failure here is fatal, never
                         // permission to decode from a partially restored session.
-                        std::printf("ERR restoring parked conversation: %s\n", err.c_str());
+                        serve_printf("ERR restoring parked conversation: %s\n", err.c_str());
                         return 1;
                     }
                     for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
@@ -21595,11 +21788,11 @@ int main(int argc, char** argv) {
                         if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], stages[i]->ss, g,
                                 use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
                             strata::core::ConversationRestore::restored) {
-                            std::printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
+                            serve_printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
                                         err.c_str());
                             return 1;
                         }
-                        if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
+                        if (cudaDeviceSynchronize() != cudaSuccess) { serve_printf("ERR stage sync\n"); return 1; }
                     }
                 }
                 if (use_mtp && std::getenv("STRATA_SNAPSHOT_VERIFY") != nullptr) {
@@ -21608,7 +21801,7 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on_d(stages.empty() || mtp_first ? 0 : stages.back()->dev);
                     if (!strata::core::conversation_kv_verify(draft_kv, mtp.kv_state(), g,
                             int64_t(incoming->live.ids.size()), false, draft_hash, err)) {
-                        std::printf("ERR verifying restored draft KV: %s\n", err.c_str());
+                        serve_printf("ERR verifying restored draft KV: %s\n", err.c_str());
                         return 1;
                     }
                     std::fprintf(stderr, "strata serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s resident=%lld\n",
@@ -21675,8 +21868,8 @@ int main(int argc, char** argv) {
                 // STRATA_KV_GROW_HOLD=1 (opt-in): keep the K/V as long as the longest parked conversation; default: trim to this request alone, as 0.1.40
                 static const bool hold_on = [] { const char* v = std::getenv("STRATA_KV_GROW_HOLD"); return v != nullptr && std::atoi(v) != 0; }();
                 if (!kvg_trim(n + 256, hold_on ? conversations.longest_tokens() + 256 : 0)) {
-                    std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
-                    std::fflush(stdout);
+                    serve_printf("ERR the K/V could not give its VRAM back to the expert cache\n");
+                    serve_fflush_stdout();
                     return 1;
                 }
             }
@@ -21724,7 +21917,7 @@ int main(int argc, char** argv) {
                                }
                                return false;
                            }()) {
-                    std::printf("ERR restoring a conversation checkpoint failed\n");
+                    serve_printf("ERR restoring a conversation checkpoint failed\n");
                     return 1;
                 }
                 if (lent && lent_slot == admit_slot) {
@@ -21824,9 +22017,9 @@ int main(int argc, char** argv) {
                 part_at.clear();
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
-            std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
+            serve_printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
             strata::core::progress_at("reading the prompt, from token", read_from);
-            std::fflush(stdout);
+            serve_fflush_stdout();
             // A SHORT PART OF THE PROMPT - the new message of a chat that continues from a checkpoint, the assistant
             // header - goes through the verify windows, S tokens at a time, as decode reads them.  The batched path
             // costs ~300 ms per run however few tokens it has (it streams every expert the chunk routes to that is
@@ -22017,10 +22210,10 @@ int main(int argc, char** argv) {
                 pl_drain();   // nothing in flight: both stages' commits and the drafter's rows have landed
                 pl_mtp_live[0] = pl_mtp_live[1] = false;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-                std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
+                serve_printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
                 strata::core::progress_beat();
-                std::fflush(stdout);
+                serve_fflush_stdout();
                 return true;
             };
             static const bool read_win_max_t = [] {
@@ -22097,10 +22290,10 @@ int main(int argc, char** argv) {
                 // the batched prompt path (other streams), checkpoints and snapshots may follow: the last commit first
                 if (!ver.wait_commit(e)) return false;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-                std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
+                serve_printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) pp_total, ms,
                             ms > 0.0 ? 1000.0 * (double) (b - pp_from) / ms : 0.0);
                 strata::core::progress_beat();
-                std::fflush(stdout);
+                serve_fflush_stdout();
                 return true;
             };
             // the batched path's slots are lent just before its first run and given back (refilled) before a window
@@ -22475,9 +22668,9 @@ int main(int argc, char** argv) {
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                         sl.cached = true;
                         sl.cvec = want_cvec;
-                        std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
+                        serve_printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                     }
-                    std::fflush(stdout);
+                    serve_fflush_stdout();
                     std::fprintf(stderr, "strata batch: co-read: %zu more prompt(s) read in the same pass as this request's %lld tokens "
                                          "(%.0f ms)\n", used.size(), (long long) lead.n,
                                  std::chrono::duration<double, std::milli>(Clock::now() - tco).count());
@@ -23078,13 +23271,13 @@ int main(int argc, char** argv) {
             // 149: how long the request waited for the adaptive round still in flight (in the prompt's time)
             serve_adapt_drain_ms = std::chrono::duration<double, std::milli>(Clock::now() - drain_t0).count();
             if (!drained_ok) {   // --adapt-async: the round in flight lands before the prompt lends any slot
-                std::printf("ERR an adaptive refill failed\n");
+                serve_printf("ERR an adaptive refill failed\n");
                 return 1;
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
             if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
-                std::printf("ERR %s\n", err.c_str());
+                serve_printf("ERR %s\n", err.c_str());
                 return 1;
             }
             ver.set_sampling(req_sp);
@@ -23227,7 +23420,7 @@ int main(int argc, char** argv) {
                 err.clear();
                 const bool win = windows_ok(at, to);
                 if (win && !refill(err)) {
-                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    serve_printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
                 }
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
@@ -23235,7 +23428,7 @@ int main(int argc, char** argv) {
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
                 if (!win && !lend(to - at, err, plan_lend)) {
-                    std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                    serve_printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;
                 }
                 if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
@@ -23244,7 +23437,7 @@ int main(int argc, char** argv) {
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
                 if (o.kv_resident > 0 && read_to > o.kv_resident) {
                     if (!ensure_all_stages_host(-1, read_to, err)) {
-                        std::printf("ERR %s\n", err.c_str());
+                        serve_printf("ERR %s\n", err.c_str());
                         return 1;
                     }
                 }
@@ -23266,18 +23459,18 @@ int main(int argc, char** argv) {
                 }
                 if (sp_ok && merge_at >= 0) {   // the server's progress reaches the prompt's end, as after its last window
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-                    std::printf("PP %lld %lld %.0f %.1f\n", (long long) to, (long long) pp_total, ms,
+                    serve_printf("PP %lld %lld %.0f %.1f\n", (long long) to, (long long) pp_total, ms,
                                 ms > 0.0 ? 1000.0 * (double) (to - pp_from) / ms : 0.0);
-                    std::fflush(stdout);
+                    serve_fflush_stdout();
                 }
                 if (!sp_ok) {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
                         std::fprintf(stderr, "strata serve: %s\n", err.c_str());
-                        std::printf("ERR %s\n", err.c_str());
+                        serve_printf("ERR %s\n", err.c_str());
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
                         // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
                         if (cudaPeekAtLastError() != cudaSuccess) {
-                            std::fflush(stdout);
+                            serve_fflush_stdout();
                             std::fflush(stderr);
                             std::_Exit(1);
                         }
@@ -23290,7 +23483,7 @@ int main(int argc, char** argv) {
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
-                        std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
+                        serve_printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
                     }
                     std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
@@ -23331,7 +23524,7 @@ int main(int argc, char** argv) {
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
             if (!refill(err)) {
-                std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                serve_printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
@@ -23350,8 +23543,8 @@ int main(int argc, char** argv) {
             }
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             const double read_pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_t0).count();
-            std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
-            std::fflush(stdout);
+            serve_printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
+            serve_fflush_stdout();
             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
             // tokens from merge_at on, the last one's output its first token)
             const int merge_T = merge_at >= 0 && !cancelled ? (int) (n - merge_at) : 0;
@@ -23529,7 +23722,7 @@ int main(int argc, char** argv) {
             if (pl_want && pl_serial == nullptr && !cancelled && produced_n < cap_now()) {
                 pl_ran = true;
                 if (!pl_prepare(err)) {
-                    std::printf("ERR %s\n", err.c_str());
+                    serve_printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 struct PW {
@@ -23631,8 +23824,8 @@ int main(int argc, char** argv) {
                         ajob->wait();
                         a_pl_idle = nullptr;
                     }
-                    std::printf("ERR %s\n", m.c_str());
-                    std::fflush(stdout);
+                    serve_printf("ERR %s\n", m.c_str());
+                    serve_fflush_stdout();
                     return 1;
                 };
                 // STRATA_PIPELINE_TRACE=<file>: every event of the loop with its time (appended per request)
@@ -24120,16 +24313,21 @@ int main(int argc, char** argv) {
                     const bool nf = nonfinite_hit(V1(A), "decode");   // #879: none of its tokens goes out
                     bool eos = false;
                     for (int i = 0; !nf && i <= a && produced_n < cap_now() && !eos; ++i) {
-                        std::printf("T %d\n", (int) outp[(size_t) i]);
+                        std::string lp_line;
+                        if (req_logprobs >= 0) format_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed, lp_line);
+                        {
+                            std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                            serve_printf("T %d\n", (int) outp[(size_t) i]);
+                            if (!lp_line.empty()) (void) std::fwrite(lp_line.data(), 1, lp_line.size(), stdout);
+                        }
                         if (hold_on && (int64_t) outp[(size_t) i] == req_hold_id) hold_on = false;
                         if (dump_on) dump_ids.push_back(outp[(size_t) i]);
-                        if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed);
                         strata::core::progress_beat();
                         ++produced_n;
                         if (o.suffix_draft > 0) sfx.append(outp[(size_t) i]);
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
-                    std::fflush(stdout);
+                    serve_fflush_stdout();
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
@@ -24281,7 +24479,7 @@ int main(int argc, char** argv) {
                 // the odd windows' counters and GPU profiles into the verifiers that report them
                 for (int st = 0; st < n_stages; ++st) stage_ver_p(st, 0).absorb_stats(stage_ver_p(st, 1));
                 if (!pl_adapt_ok) {
-                    std::printf("ERR an adaptive refill failed\n");
+                    serve_printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
                 while (mtp.chain_live() && mtp.chain_poll(err) == 0) {}
@@ -24386,11 +24584,11 @@ int main(int argc, char** argv) {
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { serve_printf("ERR %s\n", err.c_str()); return 1; }
                     } else {
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { serve_printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
                 }
@@ -24401,7 +24599,7 @@ int main(int argc, char** argv) {
                     if (!prepare_gated_window(proposal, generation, sfx, source_policy, o.suffix_draft > 0,
                                                first_window, room, S_mtp, (int) ver.vocab(), (float) req_spec_min_p,
                                                mtp.spec_q(), drafts.data(), dprob.data(), sbuf.data(), sfx_match, err)) {
-                        std::printf("ERR %s\n", err.c_str()); return 1;
+                        serve_printf("ERR %s\n", err.c_str()); return 1;
                     }
                     T = proposal.T; from_sfx = proposal.from_sfx;
                     if (first_window && merge_T > 0) T = merge_T;   // STRATA_ADMIT_MERGE_FIRST: the prompt's last tokens ride in this window
@@ -24443,7 +24641,7 @@ int main(int argc, char** argv) {
                             }
                             if (pk.lookup && !trace_nopick && o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
                                 const int t = graph_fits(T);
-                                if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                if (t < 0) { serve_printf("ERR %s\n", err.c_str()); return 1; }
                                 T = t;
                             }
                         } else if (k == 0 && dc_learning && draft_on && !probabilistic && !trace_nopick) {
@@ -24455,7 +24653,7 @@ int main(int argc, char** argv) {
                                 for (int i = 0; i < s - 1; ++i) sbuf[(size_t) i] = drafts[0];
                                 if (o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
                                     const int t = graph_fits(T);
-                                    if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                    if (t < 0) { serve_printf("ERR %s\n", err.c_str()); return 1; }
                                     T = t;
                                 }
                             }
@@ -24467,7 +24665,7 @@ int main(int argc, char** argv) {
                     T = dfr_T; from_sfx = true; sfx_match = dfr_match;
                     if (o.lookup_max_t > 0) {
                         const int t = graph_fits(T);
-                        if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (t < 0) { serve_printf("ERR %s\n", err.c_str()); return 1; }
                         T = t;
                     }
                 }
@@ -24489,7 +24687,7 @@ int main(int argc, char** argv) {
                     }
                     if (chain_n > 0 && o.lookup_max_t > 0) {
                         const int t = graph_fits(T + chain_n);
-                        if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (t < 0) { serve_printf("ERR %s\n", err.c_str()); return 1; }
                         chain_n = std::max(0, t - T);
                     }
                 }
@@ -24512,7 +24710,7 @@ int main(int argc, char** argv) {
                                          : from_sfx ? sbuf[(size_t) i - 1]
                                                     : drafts[(size_t) i - 1];
                 for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
-                if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                if (!keep_sync()) { serve_printf("ERR %s\n", err.c_str()); return 1; }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
@@ -24663,7 +24861,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
-                    std::printf("ERR an adaptive refill failed\n");
+                    serve_printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
                 asw_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - taw0).count();
@@ -24682,7 +24880,7 @@ int main(int argc, char** argv) {
                 // the elastic K/V: the window's cells and the drafter's beyond them
                 if (kvg.on && p + T + 64 > kvg.cells &&
                     !kvg_ensure(p + T + 64, adapt_quiesce)) {
-                    std::printf("ERR the K/V cannot grow: no VRAM is left\n");
+                    serve_printf("ERR the K/V cannot grow: no VRAM is left\n");
                     return 1;
                 }
                 tr("window", p, T);
@@ -24696,13 +24894,13 @@ int main(int argc, char** argv) {
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (o.kv_resident > 0 && p + T > o.kv_resident) {
                     if (!ensure_all_stages_host(-1, p + T, err)) {
-                        std::printf("ERR %s\n", err.c_str());
+                        serve_printf("ERR %s\n", err.c_str());
                         return 1;
                     }
                 }
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
-                    std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                    serve_printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
                 }
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
@@ -24777,13 +24975,13 @@ int main(int argc, char** argv) {
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
                     if (adapt_thr.joinable()) adapt_thr.join();
-                    std::printf("ERR %s\n", err.c_str());
+                    serve_printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
                     if (adapt_thr.joinable()) adapt_thr.join();
                     if (!adapt_ok) {
-                        std::printf("ERR an adaptive refill failed\n");
+                        serve_printf("ERR an adaptive refill failed\n");
                         return 1;
                     }
                     finish = "nonfinite";
@@ -24792,7 +24990,7 @@ int main(int argc, char** argv) {
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
                     if (adapt_thr.joinable()) adapt_thr.join();
-                    std::printf("ERR %s\n", err.c_str());
+                    serve_printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
@@ -24804,10 +25002,10 @@ int main(int argc, char** argv) {
                     const Clock::time_point tk0 = Clock::now();
                     // queued on the idle drafter's own stream, overlapped with the other's draft; keep_sync() below waits before the next window rewrites the taps / rows
                     if (!req_df2) {
-                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); serve_printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     } else if (use_mtp) {
-                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); serve_printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     }
                     keep_ms += std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
@@ -24821,17 +25019,22 @@ int main(int argc, char** argv) {
                 first_window = false;
                 bool eos = false;
                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
-                    std::printf("T %d\n", (int) outv[(size_t) i]);
+                    std::string lp_line;
+                    if (req_logprobs >= 0) format_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed, lp_line);
+                    {
+                        std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                        serve_printf("T %d\n", (int) outv[(size_t) i]);
+                        if (!lp_line.empty()) (void) std::fwrite(lp_line.data(), 1, lp_line.size(), stdout);
+                    }
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
-                    if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
-                std::fflush(stdout);
+                serve_fflush_stdout();
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
@@ -24851,7 +25054,7 @@ int main(int argc, char** argv) {
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
-                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); serve_printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
@@ -24873,7 +25076,7 @@ int main(int argc, char** argv) {
                     asw_wait_ms += asw_join;
                 }
                 if (!adapt_ok) {
-                    std::printf("ERR an adaptive refill failed\n");
+                    serve_printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
                 // the session's choice of the adaptive tier (adapt_async_default.hpp): ~64 windows on the blocking tier, then
@@ -24899,7 +25102,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!drafted) {
-                    std::printf("ERR %s\n", err.c_str());
+                    serve_printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (gated_proposal && !eos && !initial_round)
@@ -24939,7 +25142,7 @@ int main(int argc, char** argv) {
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
-            if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+            if (!keep_sync()) { serve_printf("ERR %s\n", err.c_str()); return 1; }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
             if (use_df2 && o.draft_auto && bandit_key != 0 && produced_n >= 48 && decode_ms > 0.0) {
@@ -25062,7 +25265,7 @@ int main(int argc, char** argv) {
             // the last commit (set_commit_async): the session is complete before anything reads or copies it
             if (!ver.wait_commit(err)) {
                 exit_if_gpu_fatal(err);
-                std::printf("ERR %s\n", err.c_str());
+                serve_printf("ERR %s\n", err.c_str());
                 return 1;
             }
             if (dec_timing && dec_windows > 0) {
@@ -25150,7 +25353,7 @@ int main(int argc, char** argv) {
                 // DEBUG: a fingerprint of every part of the session over the positions it holds ([0, L)), and
                 // separately of what lies past them in the last KV page (stale cells, fine unless something reads them)
                 if (cudaDeviceSynchronize() != cudaSuccess) {
-                    std::printf("ERR synchronizing state fingerprint\n");
+                    serve_printf("ERR synchronizing state fingerprint\n");
                     return 1;
                 }
                 const int64_t L = (int64_t) live.size();
@@ -25244,7 +25447,7 @@ int main(int argc, char** argv) {
                         if (pool != nullptr) h_mtp = hash_cells(pool, w, 0, mL, h_mtp);
                 }
                 if (!hash_ok) {
-                    std::printf("ERR reading state fingerprint\n");
+                    serve_printf("ERR reading state fingerprint\n");
                     return 1;
                 }
                 std::fprintf(stderr, "strata serve: STATE_HASH L=%lld gdn=%016llx ple=%016llx tail=%016llx pooled=%016llx "
@@ -25289,17 +25492,20 @@ int main(int argc, char** argv) {
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
-            if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
-                        "experts_streamed=%lld\n",
-                        (long long) produced_n,
-                        (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
-                        (long long) resume, (long long) req_hits, (long long) req_look,
-                        (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
-                        (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
-                        (long long) req_offload, chain_txt, (long long) req_chunk,
-                        (long long) (sp.chain_experts_streamed() - streamed0));
-            std::fflush(stdout);
+            {
+                std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                if (yielded_at >= 0) serve_printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+                serve_printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
+                            "experts_streamed=%lld\n",
+                            (long long) produced_n,
+                            (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
+                            (long long) resume, (long long) req_hits, (long long) req_look,
+                            (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
+                            (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
+                            (long long) req_offload, chain_txt, (long long) req_chunk,
+                            (long long) (sp.chain_experts_streamed() - streamed0));
+                serve_fflush_stdout();
+            }
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
@@ -25318,7 +25524,7 @@ int main(int argc, char** argv) {
                     if (batch_mtp && strata::core::mtp_pair_t2_coupled_on())
                         slot_mtp[(size_t) admit_slot]->set_draft_sampling(req_sp);
                     if (!ver.set_slot_logit_bias(admit_slot, req_bias, err)) {   // and its own logit bias
-                        std::printf("ERR %s\n", err.c_str());
+                        serve_printf("ERR %s\n", err.c_str());
                         return 1;
                     }
                     BSlot& sl = bs[(size_t) admit_slot];
@@ -25476,13 +25682,16 @@ int main(int argc, char** argv) {
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
                     }
                 }
-                std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
                     rows_wait_t = Clock::now();
                 }
                 adm_drain_ms = 0.0;
-                std::fflush(stdout);
+                {
+                    std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
+                    serve_printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
+                    serve_fflush_stdout();
+                }
                 admit_slot = -1;
             }
             if (drive.routing != nullptr) std::fflush(drive.routing);   // the routing trace survives a crash and is watchable mid-session
@@ -25709,7 +25918,7 @@ int main(int argc, char** argv) {
             nvme_sig_exit::uninstall();
             nvme_sig_exit::mark_main_done();
             if (nvme_sig_exit::g_cancel_req.load(std::memory_order_acquire)) {
-                std::fflush(stdout);
+                serve_fflush_stdout();
                 std::fflush(stderr);
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
@@ -25720,7 +25929,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
-        std::fflush(stdout);
+        serve_fflush_stdout();
         std::fflush(stderr);
         std::_Exit(0);
 #endif

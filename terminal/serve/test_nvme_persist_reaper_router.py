@@ -410,14 +410,23 @@ class TestNvmePersistAndPreAdmit(unittest.TestCase):
                 eng.session_leases.demote_to_ram("guard-sess")
                 sess_file = session_path(tmp, skey)
                 stored_700 = list(range(700))
-                self._write_mock_strsess_v2(sess_file, stored_700)
+                p64_700, _ = self._write_mock_strsess_v2(sess_file, stored_700)
 
-                # 3a) nvme_seq (700) > len(prompt) (600) -> skip hydrate (0 IPC)
-                c_too_long = threading.Event()
-                setattr(c_too_long, "_strata_session_id", "guard-sess")
-                setattr(c_too_long, "_strata_nvme_key", skey)
-                eng._pre_admit_nvme(list(range(600)), c_too_long)
-                self.assertEqual(sent_cmds, [])
+                # 3a) H2 <think>-stripped Turn 2: nvme_seq (700) > len(prompt) (600) with matching prefix64 MUST hydrate
+                # (C++ rewinds to turn_at checkpoint; full token_hash64 is NOT enforced on session hydrates).
+                c_think_stripped = threading.Event()
+                setattr(c_think_stripped, "_strata_session_id", "guard-sess")
+                setattr(c_think_stripped, "_strata_nvme_key", skey)
+                with mock.patch("serve.server._tokens_hash64", side_effect=AssertionError("must not full-hash session")) as m_h64:
+                    eng._pre_admit_nvme(list(range(550)) + [8888] * 50, c_think_stripped)
+                    self.assertEqual(m_h64.call_count, 0)
+                self.assertTrue(any(c.startswith("NVME_HYDRATE_START ") for c in sent_cmds))
+                start_think = next(c for c in sent_cmds if c.startswith("NVME_HYDRATE_START "))
+                self.assertIn("prompt_len=600", start_think)
+                self.assertIn(f"expect_prefix_hash={p64_700}", start_think)
+                self.assertNotIn("expect_hash64=", start_think)
+                self.assertEqual(getattr(c_think_stripped, "_strata_nvme_hydrated_tokens", 0), 600)
+                sent_cmds.clear()
 
                 # 3b) prefix64 mismatch -> skip hydrate (0 IPC)
                 c_bad_pfx = threading.Event()
@@ -426,19 +435,54 @@ class TestNvmePersistAndPreAdmit(unittest.TestCase):
                 eng._pre_admit_nvme([9999] + list(range(1, 750)), c_bad_pfx)
                 self.assertEqual(sent_cmds, [])
 
-                # 3c) Exact match (len 750 >= nvme_seq 700, prefix64 + token_hash64 match) -> exact IPC framing
+                # 3c) hdr.seq_len < min_hydrate_tokens (512) -> skip hydrate (0 IPC)
+                self._write_mock_strsess_v2(sess_file, list(range(300)))
+                c_hdr_short = threading.Event()
+                setattr(c_hdr_short, "_strata_session_id", "guard-sess")
+                setattr(c_hdr_short, "_strata_nvme_key", skey)
+                eng._pre_admit_nvme(list(range(650)), c_hdr_short)
+                self.assertEqual(sent_cmds, [])
+
+                # 3d) BaseClone (is_base_clone=True): strict seq_len <= plen + full token_hash64 enforced!
+                bkey = _hex_key("guard-base")
+                bfile = base_path(tmp, bkey)
+                self._write_mock_strsess_v2(bfile, stored_700)
+                c_base_too_long = threading.Event()
+                setattr(c_base_too_long, "_strata_session_id", "fresh-turn1")
+                setattr(c_base_too_long, "_strata_nvme_key", _hex_key("fresh-turn1"))
+                setattr(c_base_too_long, "_strata_base_key", bkey)
+                setattr(c_base_too_long, "_strata_base_len", 700)
+                setattr(c_base_too_long, "_strata_is_turn1", True)
+                eng._pre_admit_nvme(list(range(600)), c_base_too_long)
+                self.assertEqual(sent_cmds, [])
+
                 stored_600 = list(range(600))
-                p64, h64 = self._write_mock_strsess_v2(sess_file, stored_600)
-                c_ok = threading.Event()
-                setattr(c_ok, "_strata_session_id", "guard-sess")
-                setattr(c_ok, "_strata_nvme_key", skey)
-                prompt_650 = list(range(650))
-                eng._pre_admit_nvme(prompt_650, c_ok)
-                self.assertTrue(any(c.startswith("NVME_HYDRATE_START ") for c in sent_cmds))
-                start_cmd = next(c for c in sent_cmds if c.startswith("NVME_HYDRATE_START "))
-                self.assertIn("prompt_len=650", start_cmd)
-                self.assertIn(f"expect_prefix_hash={p64}", start_cmd)
-                self.assertIn(f"expect_hash64={h64}", start_cmd)
+                p64, h64 = self._write_mock_strsess_v2(bfile, stored_600)
+                # Mismatch at token 200 (after prefix64) must skip BaseClone
+                c_base_bad_h64 = threading.Event()
+                setattr(c_base_bad_h64, "_strata_session_id", "fresh-turn1-bad")
+                setattr(c_base_bad_h64, "_strata_nvme_key", _hex_key("fresh-turn1-bad"))
+                setattr(c_base_bad_h64, "_strata_base_key", bkey)
+                setattr(c_base_bad_h64, "_strata_base_len", 600)
+                setattr(c_base_bad_h64, "_strata_is_turn1", True)
+                mut_650 = list(range(650))
+                mut_650[200] = 999999
+                eng._pre_admit_nvme(mut_650, c_base_bad_h64)
+                self.assertEqual(sent_cmds, [])
+
+                # Exact BaseClone match sends NVME_CLONE_BASE with exact expect_prefix_hash & expect_hash64
+                c_base_ok = threading.Event()
+                setattr(c_base_ok, "_strata_session_id", "fresh-turn1-ok")
+                setattr(c_base_ok, "_strata_nvme_key", _hex_key("fresh-turn1-ok"))
+                setattr(c_base_ok, "_strata_base_key", bkey)
+                setattr(c_base_ok, "_strata_base_len", 600)
+                setattr(c_base_ok, "_strata_is_turn1", True)
+                eng._pre_admit_nvme(list(range(650)), c_base_ok)
+                self.assertTrue(any(c.startswith("NVME_CLONE_BASE ") for c in sent_cmds))
+                clone_cmd = next(c for c in sent_cmds if c.startswith("NVME_CLONE_BASE "))
+                self.assertIn("prompt_len=650", clone_cmd)
+                self.assertIn(f"expect_prefix_hash={p64}", clone_cmd)
+                self.assertIn(f"expect_hash64={h64}", clone_cmd)
 
     def test_release_no_demote_nvme_and_close_sends_nvme_flush_all(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -985,6 +1029,776 @@ class TestUnifiedRouterHashV2AndBaseClone(unittest.TestCase):
                 self.assertTrue(any(c.startswith(f"NVME_CLONE_BASE ") and f"{skey_other} {base1.base_key}" in c for c in nvme_cmds))
                 self.assertEqual(getattr(c_other, "_strata_nvme_hydrated_tokens", 0), base1.root_len)
             svc.lineage_store.close()
+
+
+    def test_h2_fast_hash64_parity_and_400k_prefix64_under_1ms(self) -> None:
+        def ref_hash64(data: bytes, seed: int = 0) -> int:
+            p1 = 0x9E3779B185EBCA87
+            p2 = 0xC2B2AE3D27D4EB4F
+            p3 = 0x165667B19E3779F9
+            p4 = 0x85EBCA77C2B2AE63
+            p5 = 0x27D4EB2F165667C5
+            u64 = 0xFFFFFFFFFFFFFFFF
+
+            def rotl(x: int, r: int) -> int:
+                return ((x << r) | (x >> (64 - r))) & u64
+
+            def rnd(acc: int, w: int) -> int:
+                return (rotl((acc + w * p2) & u64, 31) * p1) & u64
+
+            n = len(data)
+            l0 = (seed + p1 + p2) & u64
+            l1 = (seed + p2) & u64
+            l2 = seed & u64
+            l3 = (seed - p1) & u64
+            off = 0
+            while off + 32 <= n:
+                w0, w1, w2, w3 = struct.unpack_from("<4Q", data, off)
+                l0, l1, l2, l3 = rnd(l0, w0), rnd(l1, w1), rnd(l2, w2), rnd(l3, w3)
+                off += 32
+            h = (rotl(l0, 1) + rotl(l1, 7) + rotl(l2, 12) + rotl(l3, 18)) & u64
+            for lane in (l0, l1, l2, l3):
+                h ^= rnd(0, lane)
+                h = (h * p1 + p4) & u64
+            h = (h + n) & u64
+            while off + 8 <= n:
+                (w,) = struct.unpack_from("<Q", data, off)
+                h ^= rnd(0, w)
+                h = (rotl(h, 27) * p1 + p4) & u64
+                off += 8
+            while off < n:
+                h ^= (data[off] * p5) & u64
+                h = (rotl(h, 11) * p1) & u64
+                off += 1
+            h ^= h >> 33
+            h = (h * p2) & u64
+            h ^= h >> 29
+            h = (h * p3) & u64
+            h ^= h >> 32
+            return h
+
+        for sz in (0, 1, 3, 4, 7, 8, 15, 31, 32, 33, 63, 64, 127, 256, 513):
+            payload = bytes((i * 131 + 17) & 0xFF for i in range(sz))
+            for seed in (0, 1, 0x434F4E4649473031):
+                self.assertEqual(session_hash64(payload, seed), ref_hash64(payload, seed))
+
+        arr_toks = array.array("i", range(513))
+        list_toks = list(arr_toks)
+        self.assertEqual(tokens_hash64(arr_toks), tokens_hash64(list_toks))
+        self.assertEqual(tokens_hash64(list_toks), ref_hash64(arr_toks.tobytes(), 0))
+        self.assertEqual(tokens_prefix64_hash64(list_toks), ref_hash64(arr_toks[:64].tobytes(), 0))
+
+        prompt_400k = list(range(400_000))
+        t0 = time.perf_counter()
+        p64 = tokens_prefix64_hash64(prompt_400k)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(p64, tokens_prefix64_hash64(prompt_400k[:64]))
+        self.assertLess(elapsed_ms, 1.0)
+
+    def test_h3_hash_v2_lineage_o_completion_tokens_and_async_sqlite(self) -> None:
+        clear_router_caches()
+        with tempfile.TemporaryDirectory() as tmp:
+            svc, _eng = self._make_svc(tmp)
+            tok = svc.tok
+            # Construct a 200K-token prompt without running slow Jinja over 200K chars in test setup:
+            big_user = "U" * 200_000
+            msgs_t1 = [
+                {"role": "system", "content": "You are a precise coding assistant."},
+                {"role": "user", "content": big_user},
+            ]
+            tools = [{"name": "read_file", "description": "Read file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]
+            prompt_t1 = svc.encode_prompt(msgs_t1, tools, {})
+            self.assertGreater(len(prompt_t1), 200_000)
+
+            asst_msg = {
+                "role": "assistant",
+                "reasoning_content": "Let me inspect main.py carefully.",
+                "content": "I will read main.py now.",
+                "tool_calls": [{"function": {"name": "read_file", "arguments": {"path": "main.py"}}}],
+            }
+
+            with mock.patch.dict(os.environ, {"STRATA_SESSION_HASH_V2": "1", "STRATA_UNIFIED_SESSION_LEASE": "1"}):
+                res1 = resolve_and_acquire_session(
+                    svc, {}, {}, "openai",
+                    messages=msgs_t1, tools=tools, kwargs={},
+                    lineage_store=svc.lineage_store,
+                )
+                self.assertTrue(res1.is_turn1)
+
+                # Warm dummy gen-prompt suffix cache once, then assert O(completion_tokens) encode sizes
+                encode_lengths: list[int] = []
+                orig_encode = tok.encode
+
+                def spy_encode(text, *args, **kwargs):
+                    encode_lengths.append(len(text))
+                    return orig_encode(text, *args, **kwargs)
+
+                tok.encode = spy_encode
+                t0 = time.perf_counter()
+                record_turn_lineage(
+                    svc, {}, res1,
+                    messages=msgs_t1, tools=tools, kwargs={},
+                    prompt_tokens=prompt_t1,
+                    generated_tokens=[42, 43, 44],
+                    assistant_message=asst_msg,
+                    response_id="resp_fast_1",
+                    lineage_store=svc.lineage_store,
+                    reaper=svc.nvme_reaper,
+                )
+                lineage_ms = (time.perf_counter() - t0) * 1000.0
+                tok.encode = orig_encode
+
+                # Zero 200K re-encodes: every encoded string in record_turn_lineage is O(completion_tokens) (< 1024 chars)
+                self.assertTrue(all(n < 1024 for n in encode_lengths), f"unexpected full re-encode: {encode_lengths}")
+                self.assertLess(lineage_ms, 50.0)
+
+                # Immediate write-through hit BEFORE SQLite background flush completes
+                self.assertIsNotNone(svc.lineage_store.get_response("resp_fast_1"))
+
+                # Both full assistant message AND <think>-stripped assistant message MUST hit hash_v2_alias
+                msgs_t2_full = msgs_t1 + [asst_msg, {"role": "user", "content": "Next step"}]
+                stripped_asst = {k: v for k, v in asst_msg.items() if k != "reasoning_content"}
+                msgs_t2_stripped = msgs_t1 + [stripped_asst, {"role": "user", "content": "Next step"}]
+
+                r2_full = resolve_and_acquire_session(
+                    svc, {}, {}, "openai",
+                    messages=msgs_t2_full, tools=tools, kwargs={},
+                    lineage_store=svc.lineage_store,
+                )
+                r2_stripped = resolve_and_acquire_session(
+                    svc, {}, {}, "openai",
+                    messages=msgs_t2_stripped, tools=tools, kwargs={},
+                    lineage_store=svc.lineage_store,
+                )
+                self.assertEqual(r2_full.source, "hash_v2_alias")
+                self.assertEqual(r2_stripped.source, "hash_v2_alias")
+                self.assertEqual(r2_full.session_key, res1.session_key)
+                self.assertEqual(r2_stripped.session_key, res1.session_key)
+
+                # Drain background SQLite worker via close() and verify disk persistence on fresh store
+                svc.lineage_store.close()
+                fresh_store = ResponseLineageStore(root_dir=tmp)
+                try:
+                    self.assertIsNotNone(fresh_store.get_response("resp_fast_1"))
+                    r2_disk = resolve_and_acquire_session(
+                        svc, {}, {}, "openai",
+                        messages=msgs_t2_stripped, tools=tools, kwargs={},
+                        lineage_store=fresh_store,
+                    )
+                    self.assertEqual(r2_disk.source, "hash_v2_alias")
+                    self.assertEqual(r2_disk.session_key, res1.session_key)
+                finally:
+                    fresh_store.close()
+
+    def test_h3_push_nvme_hydrate_done_and_prehydrate_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tok = ByteTokenizer()
+            eng = StrataEngine.__new__(StrataEngine)
+            eng.batch = 2
+            eng.slot_order = [0, 1]
+            eng.slot_group = [0, 0]
+            eng.slot_groups = 1
+            eng.slot_gs = 0
+            eng.slot_q = [queue.Queue(), queue.Queue()]
+            eng.slot_busy = [False, False]
+            eng.slot_claims = set()
+            eng.slot_releasing = set()
+            eng._orphan_seen = {}
+            eng.slot_held = [[], []]
+            eng.slot_held_crc = [None, None]
+            eng.slot_used = [0.0, 0.0]
+            eng.slot_live = [None, None]
+            eng.slot_cv = threading.Condition()
+            eng.ctl = threading.Lock()
+            eng.wlock = threading.Lock()
+            eng.ctl_epoch = 0
+            eng.waiting = 0
+            eng.admitting = 0
+            eng.wait_lens = []
+            eng.arrivals = []
+            eng.lines = queue.Queue()
+            eng.nvme_lines = queue.Queue()
+            eng._nvme_cmd_lock = threading.Lock()
+            eng.TURN_ID = 248045
+            eng.gen = 1
+            eng.ended = False
+            eng.last = {}
+            eng.progress = None
+            eng.progress_ms = 0
+            eng.reused = 0
+            eng.log = None
+            eng.PARALLEL_STICKY_S = 0
+            eng.YIELDS_MAX = 0
+            eng._ctl_erred = False
+            eng._ctl_mode = None
+            eng._ctl_result = None
+            eng._yielded = None
+            eng.session_leases = SessionLeaseRegistry(cache_dir=tmp)
+            eng.max_context = 32768
+            eng.vision = None
+            eng.nvme_reaper = NvmeReaper(root_dir=tmp)
+            eng.alive = lambda: not eng.ended
+            eng.load = lambda: None
+            eng.sampling_keys = lambda _s: ""
+            eng.pen_from_key = lambda _o, _l: ""
+
+            # 1) Verify _pump dispatches NVME_HYDRATE_DONE directly to waiter Event without touching nvme_lines
+            ev, slot_res = eng._register_nvme_hydrate_waiter("reqpush1")
+            eng.proc = SimpleNamespace(
+                stdout=iter(["NVME_HYDRATE_DONE reqpush1 READY 4096\n", "T 7\n"]),
+                poll=lambda: None,
+                stdin=io.StringIO(),
+            )
+            eng._pump()
+            eng.ended = False
+            self.assertTrue(ev.is_set())
+            self.assertEqual(slot_res, [("READY", 4096)])
+            # Drain EOF None from queues; assert NVME_HYDRATE_DONE never entered nvme_lines
+            nvme_items = []
+            while not eng.nvme_lines.empty():
+                x = eng.nvme_lines.get_nowait()
+                if x is not None:
+                    nvme_items.append(x)
+            self.assertEqual(nvme_items, [])
+            while not eng.lines.empty():
+                eng.lines.get_nowait()
+            eng._pop_nvme_hydrate_waiter("reqpush1")
+
+            # 2) Verify STRATA_NVME_PREHYDRATE_OVERLAP=1 + STRATA_NVME_HYDRATE_PUSH=1 launches NVME_HYDRATE_START
+            # BEFORE svc.prepare() and sends ZERO NVME_HYDRATE_POLL commands!
+            tpl = ChatTemplate(Path(__file__).parent / "chat_template.jinja")
+            svc = Service(eng, tok, tpl, model_name="qwen-test")
+            svc.nvme_reaper.root_dir = tmp
+            svc.lineage_store = ResponseLineageStore(root_dir=tmp)
+
+            msgs = [
+                {"role": "system", "content": "Sys " + ("a" * 600)},
+                {"role": "user", "content": "User " + ("b" * 600)},
+                {"role": "assistant", "content": "Asst"},
+                {"role": "user", "content": "Turn 2 question"},
+            ]
+            expected_ids = svc.encode_prompt(msgs, None, {})
+            sid = "overlap-explicit-sid"
+            skey = normalize_nvme_key(sid)
+            TestNvmePersistAndPreAdmit._write_mock_strsess_v2(session_path(tmp, skey), expected_ids[:800])
+
+            events_order: list[str] = []
+            nvme_sent: list[str] = []
+
+            def fake_send(cmd: str) -> None:
+                nvme_sent.append(cmd)
+                if cmd.startswith("NVME_HYDRATE_START "):
+                    events_order.append("hydrate_start")
+                    rid = cmd.split()[1]
+                    eng.nvme_lines.put(f"QUEUED {rid}\n")
+                    threading.Timer(0.005, lambda: eng._dispatch_nvme_hydrate_done(f"NVME_HYDRATE_DONE {rid} READY 800")).start()
+                elif cmd.startswith("NVME_HYDRATE_POLL "):
+                    events_order.append("hydrate_poll")
+                    eng.nvme_lines.put("READY 800\n")
+
+            eng._send = fake_send
+            orig_prepare = svc.prepare
+
+            def spy_prepare(*args, **kwargs):
+                events_order.append("svc_prepare")
+                return orig_prepare(*args, **kwargs)
+
+            svc.prepare = spy_prepare
+
+            def fake_gen_batched(ids_in, max_new, sampling, cancel, embeddings=None):
+                eng._pre_admit_nvme(list(ids_in), cancel)
+                events_order.append(f"hydrated={getattr(cancel, '_strata_nvme_hydrated_tokens', 0)}")
+                eng.last = {"prompt": len(ids_in), "tokens": 1, "prefill_ms": 1.0, "decode_ms": 1.0, "finish": "stop", "reused": 800}
+                yield tok.encode("!")[0]
+
+            eng.generate_batched = fake_gen_batched
+            eng.batch = 2
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "STRATA_NVME_PERSIST": "1",
+                    "STRATA_UNIFIED_SESSION_LEASE": "1",
+                    "STRATA_NVME_PREHYDRATE_OVERLAP": "1",
+                    "STRATA_NVME_HYDRATE_PUSH": "1",
+                },
+            ):
+                httpd = serve(svc, port=0)
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                try:
+                    req = urllib.request.Request(
+                        base + "/v1/chat/completions",
+                        data=json.dumps({"model": "qwen-test", "messages": msgs, "max_tokens": 4}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Strata-Session-Id": sid},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                    self.assertIn("choices", body)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+            self.assertEqual(events_order[:3], ["hydrate_start", "svc_prepare", "hydrated=800"])
+            self.assertFalse(any(c.startswith("NVME_HYDRATE_POLL ") for c in nvme_sent))
+            svc.lineage_store.close()
+
+    def test_h3_sse_done_flush_canonical_tools_dedup_and_nvme_lease_eviction(self) -> None:
+        # 1) SessionLeaseRegistry.cleanup_expired() evicts expired "nvme" entries from leases & _key_to_sid
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"STRATA_NVME_PERSIST": "1"}):
+                reg = SessionLeaseRegistry(cache_dir=tmp)
+                skey = _hex_key("evict-me")
+                reg.acquire("evict-me", slot=0, held_count=1024, token_ids=[1, 2, 3], session_key=skey)
+                reg.demote_to_nvme("evict-me")
+                self.assertIn("evict-me", reg.leases)
+                self.assertEqual(reg.leases["evict-me"]["token_ids"], [])
+                reg.leases["evict-me"]["expires_at"] = time.time() - 1.0
+                cleaned = reg.cleanup_expired()
+                self.assertEqual(cleaned, 1)
+                self.assertNotIn("evict-me", reg.leases)
+                self.assertNotIn(skey, reg._key_to_sid)
+
+            # 2) SSE [DONE] flushes wfile BEFORE _record_turn_lineage, and _canonicalize_tools runs ONCE
+            from serve.server import MockEngine
+            tok = ByteTokenizer()
+            eng = MockEngine(tok, ["</think>\nok"])
+            tpl = ChatTemplate(Path(__file__).parent / "chat_template.jinja")
+            svc = Service(eng, tok, tpl, model_name="qwen-test")
+            svc.nvme_reaper.root_dir = tmp
+            svc.lineage_store = ResponseLineageStore(root_dir=tmp)
+
+            order: list[str] = []
+            canon_calls = {"n": 0}
+            orig_canon = canonicalize_tools
+
+            def spy_canon(tools):
+                canon_calls["n"] += 1
+                return orig_canon(tools)
+
+            orig_lineage = record_turn_lineage
+            lineage_entered = threading.Event()
+            lineage_release = threading.Event()
+
+            def spy_lineage(*args, **kwargs):
+                lineage_entered.set()
+                lineage_release.wait(timeout=3.0)
+                order.append("record_turn_lineage_done")
+                return orig_lineage(*args, **kwargs)
+
+            with (
+                mock.patch("serve.server._canonicalize_tools", side_effect=spy_canon),
+                mock.patch("serve.server._record_turn_lineage", side_effect=spy_lineage),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "STRATA_UNIFIED_SESSION_LEASE": "1",
+                        "STRATA_CANONICAL_TOOLS": "1",
+                    },
+                ),
+            ):
+                httpd = serve(svc, port=0)
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                try:
+                    req = urllib.request.Request(
+                        base + "/v1/chat/completions",
+                        data=json.dumps(
+                            {
+                                "model": "qwen-test",
+                                "stream": True,
+                                "messages": [{"role": "user", "content": "hi"}],
+                                "tools": [{"type": "function", "function": {"name": "t1", "parameters": {"type": "object"}}}],
+                                "max_tokens": 4,
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Strata-Session-Id": "sse-flush-sid"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        for raw_ln in resp:
+                            if raw_ln.strip() == b"data: [DONE]":
+                                # Client received flushed [DONE] BEFORE _record_turn_lineage was allowed to finish!
+                                order.append("client_saw_done")
+                                lineage_release.set()
+                                break
+                    lineage_release.set()
+                    for _ in range(50):
+                        if "record_turn_lineage_done" in order:
+                            break
+                        time.sleep(0.005)
+                finally:
+                    lineage_release.set()
+                    httpd.shutdown()
+                    httpd.server_close()
+
+            self.assertEqual(canon_calls["n"], 1)
+            self.assertEqual(order, ["client_saw_done", "record_turn_lineage_done"])
+            svc.lineage_store.close()
+
+    def test_h4_explicit_session_id_is_turn1_and_early_singleflight_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc, tok = self._make_svc(tmp)
+            with mock.patch.dict(os.environ, {"STRATA_UNIFIED_SESSION_LEASE": "1", "STRATA_BASE_PREFIX_CLONE": "1"}):
+                # Explicit header on Turn 1 (no assistant message) MUST set is_turn1=True
+                r_t1 = resolve_and_acquire_session(
+                    svc,
+                    {"X-Strata-Session-Id": "explicit-c1"},
+                    {},
+                    "openai",
+                    messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "u1"}],
+                    tools=None,
+                    kwargs={},
+                    lineage_store=svc.lineage_store,
+                )
+                self.assertTrue(r_t1.is_turn1)
+                self.assertEqual(r_t1.session_id, "explicit-c1")
+
+                # Explicit header on Turn 2 (assistant message present) sets is_turn1=False
+                r_t2 = resolve_and_acquire_session(
+                    svc,
+                    {"X-Strata-Session-Id": "explicit-c1"},
+                    {},
+                    "openai",
+                    messages=[
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "u1"},
+                        {"role": "assistant", "content": "a1"},
+                        {"role": "user", "content": "u2"},
+                    ],
+                    tools=None,
+                    kwargs={},
+                    lineage_store=svc.lineage_store,
+                )
+                self.assertFalse(r_t2.is_turn1)
+
+            # Verify BasePrefixSingleflight is released right at first token / BADM BEFORE decode completes!
+            eng = StrataEngine.__new__(StrataEngine)
+            eng.wlock = threading.Lock()
+            eng.lines = queue.Queue()
+            eng.nvme_lines = queue.Queue()
+            eng._nvme_cmd_lock = threading.Lock()
+            eng.TURN_ID = 248045
+            eng.silence_s = 0.0
+            eng.can_stop = False
+            eng.closing = False
+            eng.ended = False
+            eng.last = {}
+            eng.progress = None
+            eng.progress_ms = 0
+            eng.reused = 0
+            eng.prefill_tok_s_mean = None
+            eng.session_leases = SessionLeaseRegistry(cache_dir=tmp)
+            eng.nvme_reaper = NvmeReaper(root_dir=tmp)
+            eng.base_singleflight = BasePrefixSingleflight()
+            eng.alive = lambda: True
+            eng.sampling_keys = lambda _s: ""
+            eng._raise_if_closed_under = lambda _f, _c: None
+            eng._send = lambda cmd: eng.nvme_lines.put("MISS\n")
+            eng.proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(), poll=lambda: None)
+
+            bkey = _hex_key("early-release-base")
+            cancel = threading.Event()
+            setattr(cancel, "_strata_session_id", "pioneer-1")
+            setattr(cancel, "_strata_nvme_key", _hex_key("pioneer-1"))
+            setattr(cancel, "_strata_base_key", bkey)
+            setattr(cancel, "_strata_base_len", 600)
+            setattr(cancel, "_strata_is_turn1", True)
+
+            eng.lines.put("T 101\n")
+            with mock.patch.dict(os.environ, {"STRATA_NVME_PERSIST": "1", "STRATA_BASE_PREFIX_CLONE": "1"}):
+                gen = eng.generate(list(range(700)), 4, {}, cancel)
+                first_tok = next(gen)
+                self.assertEqual(first_tok, 101)
+                # Singleflight MUST already be released while decode is still in progress (before DONE)!
+                self.assertFalse(getattr(cancel, "_strata_base_singleflight_owned", False))
+                self.assertTrue(eng.base_singleflight.try_acquire(bkey))
+                eng.base_singleflight.release(bkey)
+                eng.lines.put("DONE 700 1 1.0 1.0 stop\n")
+                list(gen)
+            svc.lineage_store.close()
+
+
+    def test_f1_explicit_think_stripped_routes_to_bgenb_and_hydrated_never_cold_retries(self) -> None:
+        from serve.server import AdmitTicket
+
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.batch = 4
+        eng.slot_busy = [False, False, False, False]
+        eng.slot_held = [[], [], [], []]
+        eng.slot_held_crc = [None, None, None, None]
+        eng.slot_used = [0.0, 0.0, 0.0, 0.0]
+        eng.slot_group = [0, 0, 1, 1]
+        eng.slot_groups = 2
+        eng.slot_gs = 0
+        eng.slot_order = [0, 1, 2, 3]
+        eng.slot_q = [queue.Queue() for _ in range(4)]
+        eng.slot_live = [None] * 4
+        eng.slot_claims = set()
+        eng.slot_releasing = set()
+        eng.slot_cv = threading.Condition()
+        eng.ctl = threading.Lock()
+        eng.wlock = threading.Lock()
+        eng.ctl_epoch = 0
+        eng.waiting = 0
+        eng.admitting = 0
+        eng.arrivals = []
+        eng.wait_lens = []
+        eng._admit_tickets = []
+        eng.gen = 1
+        eng.ended = False
+        eng.last = {}
+        eng.log = None
+        eng.lines = queue.Queue()
+        eng.nvme_lines = queue.Queue()
+        eng._nvme_cmd_lock = threading.Lock()
+        eng.session_leases = SessionLeaseRegistry()
+        eng.alive = lambda: True
+
+        # Part A: _admit_cohort with 2 BaseClone tickets (base_crc proven) + 1 explicit-ID <think>-stripped Turn-2 ticket
+        # (exp_seq=0, exp_crc=0, hyd=1200 < len(prompt)=1500 <= BATCH_ADMIT_MAX_DELTA):
+        # BaseClone tickets MUST batch-admit with pfx=1000 & exact base_crc; explicit <think>-stripped ticket MUST NOT
+        # set pfx=1200 and MUST fall back cleanly to "serial" (BGENB checkpoint rewind)!
+        base_ids = list(range(1000))
+        base_crc = zlib.crc32(array.array("i", base_ids).tobytes()) & 0xFFFFFFFF
+
+        def make_ticket(sid: str, prompt: list[int], hyd: int, base_len: int = 0, bcrc: int = 0) -> AdmitTicket:
+            c = threading.Event()
+            setattr(c, "_strata_session_id", sid)
+            setattr(c, "_strata_nvme_key", _hex_key(sid))
+            setattr(c, "_strata_nvme_hydrated_tokens", hyd)
+            if base_len:
+                setattr(c, "_strata_base_key", _hex_key("shared-base"))
+                setattr(c, "_strata_base_len", base_len)
+                setattr(c, "_strata_base_crc32", bcrc)
+            entry = [len(prompt), 0]
+            return AdmitTicket(entry, c, prompt, len(prompt), "", sid, 16, 1)
+
+        t_base1 = make_ticket("bc-1", base_ids + [1, 2, 3], hyd=1000, base_len=1000, bcrc=base_crc)
+        t_base2 = make_ticket("bc-2", base_ids + [4, 5, 6], hyd=1000, base_len=1000, bcrc=base_crc)
+        t_think_explicit = make_ticket("explicit-t2", list(range(1500)), hyd=1200)  # exp_seq=0, base_len=0
+
+        eng._admit_tickets = [t_base1, t_base2, t_think_explicit]
+        sent_batches: list[list[tuple[int, str, list[int]]]] = []
+
+        def fake_send_batch(records):
+            sent_batches.append(records)
+            for slot, _head, _ids in records:
+                eng.lines.put("DONE 3 0 1.0 0.0 stop\n")
+                eng.lines.put(f"BADM {slot} 1\n")
+
+        eng._send_batch_admit = fake_send_batch
+        with mock.patch.dict(os.environ, {"STRATA_NVME_PERSIST": "1"}):
+            gen = eng._admit_cohort(t_base1, 1, eng.lines)
+            try:
+                while True:
+                    next(gen)
+            except StopIteration as stop:
+                admitted = stop.value
+
+        self.assertTrue(admitted)
+        self.assertEqual(t_base1.outcome, "cohort")
+        self.assertEqual(t_base2.outcome, "cohort")
+        self.assertEqual(t_think_explicit.outcome, "serial")
+        self.assertEqual(len(sent_batches), 1)
+        self.assertEqual(len(sent_batches[0]), 2)
+        for _slot, head, delta_ids in sent_batches[0]:
+            self.assertIn(f"pfx=1000 pfx_hash={base_crc:08x}", head)
+            self.assertEqual(len(delta_ids), 3)
+
+        # Part B: _drain_admit_outcomes on ERR BGEND_MISMATCH for a hydrated ticket MUST fall back to "serial" (BGENB),
+        # NEVER retry cold BGBD pfx=0!
+        t_hyd_err = make_ticket("hyd-mismatch", list(range(1200)), hyd=1000, base_len=1000, bcrc=base_crc)
+        t_hyd_err.slot = 0
+        eng.slot_busy[0] = True
+        eng.slot_claims.add(0)
+        sent_batches.clear()
+        eng.lines.put("ERR BGEND_MISMATCH 0\n")
+        eng.lines.put("BADM 0 0\n")
+        drain_gen = eng._drain_admit_outcomes([t_hyd_err], 1, eng.lines)
+        for _ in drain_gen:
+            pass
+        self.assertEqual(t_hyd_err.outcome, "serial")
+        self.assertEqual(sent_batches, [])  # 0 cold BGBD pfx=0 retries!
+        self.assertFalse(eng.slot_busy[0])
+
+        # Part C: Mismatched speculative prehydrate skips _await_nvme_hydrate immediately without blocking
+        with tempfile.TemporaryDirectory() as tmp:
+            eng.nvme_reaper = NvmeReaper(root_dir=tmp)
+            skey_bad = _hex_key("spec-mismatch")
+            sfile = session_path(tmp, skey_bad)
+            TestNvmePersistAndPreAdmit._write_mock_strsess_v2(sfile, list(range(600)))
+            hdr_bad = eng.nvme_reaper.probe_key_header(skey_bad, is_base=False)
+            c_spec = threading.Event()
+            setattr(c_spec, "_strata_session_id", "spec-mismatch")
+            setattr(c_spec, "_strata_nvme_key", skey_bad)
+            ev_never, sr_never = eng._register_nvme_hydrate_waiter("req_never")
+            setattr(
+                c_spec,
+                "_strata_spec_hydrate",
+                {"status": "QUEUED", "req_id": "req_never", "ev": ev_never, "slot_res": sr_never, "hdr": hdr_bad, "session_key": skey_bad},
+            )
+            t0 = time.perf_counter()
+            with mock.patch.dict(os.environ, {"STRATA_NVME_PERSIST": "1", "STRATA_NVME_HYDRATE_PUSH": "1"}):
+                eng._pre_admit_nvme([999999] + list(range(1, 700)), c_spec)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(dt_ms, 20.0)
+            self.assertEqual(getattr(c_spec, "_strata_nvme_hydrated_tokens", 0), 0)
+            self.assertNotIn("req_never", eng._nvme_hydrate_waiters)
+
+    def test_f4_lineage_store_bounded_put_and_server_shutdown_closers(self) -> None:
+        # 1) Verify server._main registers svc.nvme_reaper.stop and svc.lineage_store.close in shutdown closers
+        server_src = (Path(__file__).parent / "server.py").read_text(encoding="utf-8")
+        self.assertIn('getattr(getattr(svc, "nvme_reaper", None), "stop", None)', server_src)
+        self.assertIn('getattr(getattr(svc, "lineage_store", None), "close", None)', server_src)
+
+        # 2) Verify ResponseLineageStore.flush() and close() never block forever on a full queue and commit residual items
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ResponseLineageStore(root_dir=tmp)
+            skey = _hex_key("f4-sess")
+            store.put_response("resp-f4", skey, "sid-f4", 512, prompt_crc32=1234, messages=[{"role": "user", "content": "hi"}])
+            self.assertTrue(store.flush(timeout=2.0))
+            store.close(timeout=2.0)
+
+            # Re-open from disk and verify SQLite WAL persisted cleanly across shutdown
+            store2 = ResponseLineageStore(root_dir=tmp)
+            try:
+                row = store2.get_response("resp-f4")
+                self.assertIsNotNone(row)
+                self.assertEqual(row["session_key"], skey)
+                self.assertEqual(row["seq_len"], 512)
+            finally:
+                store2.close(timeout=2.0)
+
+
+    def test_qa1_openai_wire_string_tool_arguments_lineage_and_http_200(self) -> None:
+        from serve.frontend import openai_to_messages
+        from serve.server import MockEngine
+
+        clear_router_caches()
+        with tempfile.TemporaryDirectory() as tmp:
+            svc, _eng = self._make_svc(tmp)
+            tools_openai = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "list_files",
+                        "description": "List files in directory",
+                        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                    },
+                }
+            ]
+            req_t1 = {
+                "messages": [{"role": "user", "content": "Inspect workspace files."}],
+                "tools": tools_openai,
+            }
+            msgs_t1, tpl_tools, kw_t1 = openai_to_messages(req_t1)
+            prompt_t1 = svc.encode_prompt(msgs_t1, tpl_tools, kw_t1)
+
+            wire_asst = {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "Let me call list_files first.",
+                "tool_calls": [
+                    {
+                        "id": "call_abc123",
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": '{"path": "."}'},
+                    }
+                ],
+            }
+
+            with mock.patch.dict(os.environ, {"STRATA_SESSION_HASH_V2": "1", "STRATA_UNIFIED_SESSION_LEASE": "1"}):
+                res1 = resolve_and_acquire_session(
+                    svc, {}, req_t1, "openai",
+                    messages=msgs_t1, tools=tpl_tools, kwargs=kw_t1,
+                    lineage_store=svc.lineage_store,
+                )
+                with mock.patch("serve.session_router._encode_messages_no_gen_prompt", side_effect=AssertionError("must not fall back")) as m_fb:
+                    record_turn_lineage(
+                        svc, {}, res1,
+                        messages=msgs_t1, tools=tpl_tools, kwargs=kw_t1,
+                        prompt_tokens=prompt_t1,
+                        generated_tokens=[1, 2, 3],
+                        assistant_message=wire_asst,
+                        lineage_store=svc.lineage_store,
+                    )
+                    self.assertEqual(m_fb.call_count, 0)
+
+                # Caller's wire object must NOT be mutated in-place (HTTP 200 JSON needs string arguments)
+                self.assertIsNone(wire_asst["content"])
+                self.assertIsInstance(wire_asst["tool_calls"][0]["function"]["arguments"], str)
+
+                # Turn 2 (<think>-stripped OpenAI wire history + tool result) must hit hash_v2_alias!
+                wire_asst_stripped = {k: v for k, v in wire_asst.items() if k != "reasoning_content"}
+                req_t2 = {
+                    "messages": [
+                        {"role": "user", "content": "Inspect workspace files."},
+                        wire_asst_stripped,
+                        {"role": "tool", "tool_call_id": "call_abc123", "content": "main.py\nutils.py"},
+                    ],
+                    "tools": tools_openai,
+                }
+                msgs_t2, tpl_tools2, kw_t2 = openai_to_messages(req_t2)
+                res2 = resolve_and_acquire_session(
+                    svc, {}, req_t2, "openai",
+                    messages=msgs_t2, tools=tpl_tools2, kwargs=kw_t2,
+                    lineage_store=svc.lineage_store,
+                )
+                self.assertEqual(res2.source, "hash_v2_alias")
+                self.assertEqual(res2.session_key, res1.session_key)
+            svc.lineage_store.close()
+
+            # End-to-end HTTP /v1/chat/completions non-streaming tool call under HashV2 returns HTTP 200 (never 400!)
+            tok_http = ByteTokenizer()
+            tool_reply = "Let me check.</think>\n<tool_call>\n<function=list_files>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>"
+            eng_http = MockEngine(tok_http, [tool_reply, tool_reply])
+            tpl_http = ChatTemplate(Path(__file__).parent / "chat_template.jinja")
+            svc_http = Service(eng_http, tok_http, tpl_http, model_name="qwen-test")
+            svc_http.nvme_reaper.root_dir = tmp
+            svc_http.lineage_store = ResponseLineageStore(root_dir=tmp)
+
+            with mock.patch.dict(
+                os.environ,
+                {"STRATA_SESSION_HASH_V2": "1", "STRATA_UNIFIED_SESSION_LEASE": "1"},
+            ):
+                httpd = serve(svc_http, port=0)
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                try:
+                    payload = {
+                        "model": "qwen-test",
+                        "stream": False,
+                        "messages": [{"role": "user", "content": "List files."}],
+                        "tools": tools_openai,
+                        "max_tokens": 128,
+                    }
+                    req = urllib.request.Request(
+                        base + "/v1/chat/completions",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        self.assertEqual(resp.status, 200)
+                        out_json = json.loads(resp.read().decode("utf-8"))
+                    tc_out = out_json["choices"][0]["message"]["tool_calls"]
+                    self.assertEqual(tc_out[0]["function"]["name"], "list_files")
+                    self.assertIsInstance(tc_out[0]["function"]["arguments"], str)
+                    self.assertEqual(json.loads(tc_out[0]["function"]["arguments"]), {"path": "."})
+
+                    # Also verify fault-injected ValueError in _record_turn_lineage still returns HTTP 200
+                    with mock.patch("serve.server._record_turn_lineage", side_effect=ValueError("injected template error")):
+                        req2 = urllib.request.Request(
+                            base + "/v1/chat/completions",
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req2, timeout=10) as resp2:
+                            self.assertEqual(resp2.status, 200)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    svc_http.lineage_store.close()
 
 
 if __name__ == "__main__":
