@@ -253,14 +253,152 @@ bool park_async_on() {
     return on;
 #endif
 }
-bool on_device(const void* p) {
+std::atomic<uint64_t>& stage_guard_hits_counter() noexcept {
+    static std::atomic<uint64_t> c{0};
+    return c;
+}
+void note_stage_guard_hit() noexcept {
+    stage_guard_hits_counter().fetch_add(1, std::memory_order_relaxed);
+}
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+bool query_ptr_attrs(const void* p, int& out_dev, cudaMemoryType& out_type) noexcept {
+    if (p == nullptr) return false;
+    cudaPointerAttributes at{};
+    if (cudaPointerGetAttributes(&at, p) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    out_dev = at.device;
+    out_type = at.type;
+    return true;
+}
+
+int infer_state_device(const QsaState& st, int fallback_dev, const void*& validated_anchor) noexcept {
+    validated_anchor = nullptr;
+    const void* const primary = st.page_table != nullptr ? static_cast<const void*>(st.page_table)
+                                                         : static_cast<const void*>(st.idx_pooled);
+    int dev = -1;
+    cudaMemoryType ty = cudaMemoryTypeUnregistered;
+    if (primary != nullptr && query_ptr_attrs(primary, dev, ty) && ty == cudaMemoryTypeDevice && dev >= 0) {
+        validated_anchor = primary;
+        return dev;
+    }
+    const void* const fallbacks[] = {st.k_q4, st.v_q4, st.k_q, st.k_pool, st.step, st.pos_dev};
+    for (const void* p : fallbacks) {
+        if (query_ptr_attrs(p, dev, ty) && ty == cudaMemoryTypeDevice && dev >= 0) {
+            validated_anchor = p;
+            return dev;
+        }
+    }
+    return fallback_dev;
+}
+
+struct ScopedCudaDevice {
+    int prev = -1;
+    bool switched = false;
+    explicit ScopedCudaDevice(int target_dev, bool count_mismatch = true) noexcept {
+        if (target_dev < 0) return;
+        int cur = -1;
+        if (cudaGetDevice(&cur) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        prev = cur;
+        if (cur != target_dev) {
+            if (cudaSetDevice(target_dev) == cudaSuccess) {
+                switched = true;
+                if (count_mismatch) note_stage_guard_hit();
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    ~ScopedCudaDevice() {
+        if (switched && prev >= 0) {
+            if (cudaSetDevice(prev) != cudaSuccess) (void) cudaGetLastError();
+        }
+    }
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+};
+#endif
+
+size_t slot_part_capacity_bytes(const QsaState& st, const ModelGeometry& g, const Layout& l, size_t part) noexcept {
+    if (st.n_slots <= 0 || l.page_size <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0) return 0;
+    const uint64_t slot_cells = (uint64_t) st.n_slots * (uint64_t) l.page_size;
+    const bool int8_keys = st.kv_int8 || st.kv_hybrid;
+    const uint64_t per = st.kv_q4 ? (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                                  : (uint64_t) g.head_dim * (int8_keys ? 1u : 2u);
+    size_t out = 0;
+    if (part == 0) {
+        return conversation_detail::product(out, {slot_cells, (uint64_t) g.n_head_kv, per}) ? out : 0;
+    }
+    if (part == 1) {
+        const uint64_t v_per = st.kv_hybrid ? (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim) : per;
+        return conversation_detail::product(out, {slot_cells, (uint64_t) g.n_head_kv, v_per}) ? out : 0;
+    }
+    if (part == 2) {
+        if (!int8_keys || st.kv_q4) return 0;
+        return conversation_detail::product(out, {slot_cells, (uint64_t) g.n_head_kv, (uint64_t) (g.head_dim / 64) * 2u}) ? out : 0;
+    }
+    if (part == 3) {
+        if (!int8_keys || st.kv_q4 || st.kv_hybrid) return 0;
+        return conversation_detail::product(out, {slot_cells, (uint64_t) g.n_head_kv, (uint64_t) (g.head_dim / 64) * 2u}) ? out : 0;
+    }
+    if (part == 4) {
+        if (st.idx_pooled_rows <= 0 || g.idx_key_dim <= 0) return 0;
+        const uint64_t elem = st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float);
+        return conversation_detail::product(out, {(uint64_t) st.idx_pooled_rows, (uint64_t) g.idx_key_dim, elem}) ? out : 0;
+    }
+    return 0;
+}
+
+const uint8_t* host_pool_origin(const QsaState& st) noexcept {
+    if (st.kv_hybrid) return reinterpret_cast<const uint8_t*>(st.host.k_q);
+    if (st.kv_q4) return reinterpret_cast<const uint8_t*>(st.host.k_q4);
+    if (st.kv_int8) return reinterpret_cast<const uint8_t*>(st.host.k_q);
+    return reinterpret_cast<const uint8_t*>(st.host.k_pool);
+}
+
+bool valid_device_source(const QsaState& st, const ModelGeometry& g, const Layout& l,
+                         size_t part, const void* p, size_t need_bytes,
+                         int caller_dev, int expected_dev, const void* validated_anchor) noexcept {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    (void) p;   // (no pointer-attribute query in the shims: the slot takes no part, as when the query fails)
+    (void) st; (void) g; (void) l; (void) part; (void) p; (void) need_bytes;
+    (void) caller_dev; (void) expected_dev; (void) validated_anchor;
     return false;
 #else
-    cudaPointerAttributes at{};
-    if (cudaPointerGetAttributes(&at, p) != cudaSuccess) { cudaGetLastError(); return false; }
-    return at.type == cudaMemoryTypeDevice;
+    if (p == nullptr || need_bytes == 0) return false;
+    // 1. Pure-CPU checks first (zero CUDA runtime lock traffic):
+    if (part < 4 && st.kv_mode != 0 && st.host.present()) {
+        note_stage_guard_hit();
+        return false;
+    }
+    const size_t logical_cap = slot_part_capacity_bytes(st, g, l, part);
+    if (need_bytes > logical_cap) {
+        note_stage_guard_hit();
+        return false;
+    }
+    // 2. Warm kv_mode == 0 fast path: when caller_dev == expected_dev, !st.host.present(), and `p` sits
+    //    within the same device VA region (<= 4 GiB) as `validated_anchor` from infer_state_device, skip
+    //    redundant per-part cudaPointerGetAttributes calls; copy_nonblocking != cudaSuccess catches any
+    //    truncated allocation deterministically.
+    const uint8_t* bytes_ptr = static_cast<const uint8_t*>(p);
+    if (st.kv_mode == 0 && !st.host.present() && caller_dev == expected_dev && validated_anchor != nullptr) {
+        const uintptr_t up = reinterpret_cast<uintptr_t>(bytes_ptr);
+        const uintptr_t ua = reinterpret_cast<uintptr_t>(validated_anchor);
+        const uintptr_t dist = up >= ua ? (up - ua) : (ua - up);
+        if (dist <= (4ull << 30)) return true;
+    }
+    // 3. Single pointer-attribute query for streamed/ring/foreign pointers:
+    int dev0 = -1;
+    cudaMemoryType ty0 = cudaMemoryTypeUnregistered;
+    if (!query_ptr_attrs(bytes_ptr, dev0, ty0) || ty0 != cudaMemoryTypeDevice || dev0 != expected_dev) {
+        note_stage_guard_hit();
+        return false;
+    }
+    return true;
 #endif
 }
 // STRATA_PARK_TRACE: where conversation_kv_save's time goes since the park's begin (ms): the pointer-attribute
@@ -281,6 +419,80 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (e == cudaSuccess) return true;
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
+}
+
+bool host_staged_fallback_copy(uint8_t* dst, const QsaState& st, size_t part, const void* part_base,
+                               size_t at, size_t n, int expected_dev, std::string& error) {
+    if (n == 0) return true;
+    if (dst == nullptr || part_base == nullptr) {
+        error = "conversation snapshot: missing state buffer";
+        return false;
+    }
+    const uint8_t* src = static_cast<const uint8_t*>(part_base) + at;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (conversation_detail::test_copy_fail_at() <= 0) {
+        // 1. Pinned host pool (kv_mode != 0 && st.host.present()): copy directly from st.host_base on CPU.
+        if (part < 4 && st.kv_mode != 0 && st.host.present() && st.host_base != nullptr) {
+            const uint8_t* origin = host_pool_origin(st);
+            if (origin != nullptr && static_cast<const uint8_t*>(part_base) >= origin) {
+                const size_t pool_off = (size_t) (static_cast<const uint8_t*>(part_base) - origin);
+                if (pool_off <= st.host_bytes && at <= st.host_bytes - pool_off &&
+                    n <= st.host_bytes - pool_off - at) {
+                    const uint8_t* hsrc = st.host_base + pool_off + at;
+                    constexpr size_t kSlice = (size_t) 1 << 20;
+                    for (size_t off = 0; off < n; off += kSlice) {
+                        const size_t chunk = std::min(kSlice, n - off);
+                        std::memcpy(dst + off, hsrc + off, chunk);
+                        progress_beat();
+                    }
+                    return true;
+                }
+            }
+        }
+        // 2. Inspect actual pointer residency: handles cross-device VRAM (non-P2P) and UVA/unregistered host buffers.
+        int src_dev = -1;
+        cudaMemoryType src_ty = cudaMemoryTypeUnregistered;
+        if (query_ptr_attrs(src, src_dev, src_ty)) {
+            if (src_ty == cudaMemoryTypeHost || src_ty == cudaMemoryTypeUnregistered) {
+                constexpr size_t kSlice = (size_t) 1 << 20;
+                for (size_t off = 0; off < n; off += kSlice) {
+                    const size_t chunk = std::min(kSlice, n - off);
+                    std::memcpy(dst + off, src + off, chunk);
+                    progress_beat();
+                }
+                return true;
+            }
+            if (src_ty == cudaMemoryTypeDevice && src_dev >= 0) {
+                ScopedCudaDevice on_src(src_dev, src_dev != expected_dev);
+                cudaStream_t cs = nullptr;
+                cudaError_t se = conversation_detail::private_stream(cs);
+                if (se != cudaSuccess) {
+                    error = std::string("conversation snapshot fallback stream: ") + cudaGetErrorString(se);
+                    return false;
+                }
+                constexpr size_t kStageChunk = (size_t) 4 << 20;
+                thread_local std::vector<uint8_t> bounce;
+                const size_t want_bounce = std::min(kStageChunk, n);
+                if (bounce.size() < want_bounce) bounce.resize(want_bounce);
+                for (size_t off = 0; off < n; off += kStageChunk) {
+                    const size_t chunk = std::min(kStageChunk, n - off);
+                    cudaError_t ce = cudaMemcpyAsync(bounce.data(), src + off, chunk, cudaMemcpyDeviceToHost, cs);
+                    if (ce == cudaSuccess) ce = cudaStreamSynchronize(cs);
+                    if (ce != cudaSuccess) {
+                        error = std::string("conversation snapshot fallback D2H: ") + cudaGetErrorString(ce);
+                        return false;
+                    }
+                    std::memcpy(dst + off, bounce.data(), chunk);
+                    progress_beat();
+                }
+                return true;
+            }
+        }
+    }
+#else
+    (void) st; (void) part; (void) expected_dev;
+#endif
+    return transfer(dst, src, n, error);
 }
 } // namespace
 
@@ -352,11 +564,22 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const bool use_kv_ring = conversation_detail::kv_park_ring_on();
+    const bool stage_or_ring_enabled = park_async_on() || park_vram_budget() != 0 || use_kv_ring;
+    int expected_dev = 0;
+    int caller_dev = 0;
+    const void* validated_anchor = nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (stage_or_ring_enabled) {
+        if (cudaGetDevice(&caller_dev) != cudaSuccess) { (void) cudaGetLastError(); caller_dev = 0; }
+        expected_dev = infer_state_device(st, caller_dev, validated_anchor);
+    }
+    ScopedCudaDevice stage_dev_guard(stage_or_ring_enabled ? expected_dev : -1, true);
+#endif
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
-    const bool use_kv_ring = conversation_detail::kv_park_ring_on();
-    int ring_dev = 0;
-    if (use_kv_ring) (void) cudaGetDevice(&ring_dev);
+    int ring_dev = expected_dev;
+    if (use_kv_ring && !stage_or_ring_enabled) (void) cudaGetDevice(&ring_dev);
     conversation_detail::DmaRingBatch ring_batch(ring_dev);
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
@@ -371,22 +594,40 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             ParkAsync& a = park_async();
             if (a.slot != nullptr) {
                 VramKvSlot& s = *a.slot;
-                const bool fits = src[i] != nullptr && sizes[i] > 0 && s.used + sizes[i] <= s.cap &&
-                                  (st.kv_mode == 0 || on_device(src[i]));   // (kv_mode 0: the pools are device memory)
+                if (s.dev != expected_dev) note_stage_guard_hit();
+                const bool slot_dev_src = sizes[i] > 0 &&
+                                          valid_device_source(st, g, l, i, src[i], sizes[i], caller_dev, expected_dev, validated_anchor);
+                const bool fits = s.dev == expected_dev && slot_dev_src && s.used + sizes[i] <= s.cap;
+                bool slot_queued = false;
+                bool slot_copy_failed = false;
                 if (fits) {
                     const size_t at0 = s.used;
                     const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
-                    if (e != cudaSuccess) { error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e); return false; }
-                    s.parts.push_back({image.dev_tag, i, at0, sizes[i]});
-                    s.used += sizes[i];
-                    dst[i]->resize_for_overwrite(sizes[i]);
-                    if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                            a.items.push_back({p, n, at0 + at});
-                            return true;
-                        })) return false;
-                } else {
+                    if (e == cudaSuccess) {
+                        s.parts.push_back({image.dev_tag, i, at0, sizes[i]});
+                        s.used += sizes[i];
+                        dst[i]->resize_for_overwrite(sizes[i]);
+                        if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                                a.items.push_back({p, n, at0 + at});
+                                return true;
+                            })) return false;
+                        slot_queued = true;
+                    } else if (conversation_detail::test_copy_fail_at() > 0) {
+                        error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e);
+                        return false;
+                    } else {
+                        (void) cudaGetLastError();
+                        note_stage_guard_hit();
+                        slot_copy_failed = true;
+                    }
+                }
+                if (!slot_queued) {
                     dst[i]->resize(sizes[i]);
+                    const bool use_slot_fallback = !slot_dev_src || slot_copy_failed;
                     if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                            if (use_slot_fallback) {
+                                return host_staged_fallback_copy(p, st, i, src[i], at, n, expected_dev, error);
+                            }
                             return transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
                         })) return false;
                 }
@@ -399,10 +640,13 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const bool trace = park_trace_on();
         auto tick = [trace] { return trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}; };
         const auto t0 = tick();
-        // (kv_mode 0: the pools are device memory by construction, so no pointer-attribute query)
-        const bool dev_src = src[i] != nullptr && sizes[i] > keep && (st.kv_mode == 0 || on_device(src[i]));
-        const bool staged = a.active && dev_src && a.used + (sizes[i] - keep) <= a.cap;
-        const bool ringed = !staged && use_kv_ring && dev_src && !ring_batch.fallback_needed();
+        if (stage_or_ring_enabled && a.active && a.dev != expected_dev && sizes[i] > keep) {
+            note_stage_guard_hit();
+        }
+        const bool dev_src = stage_or_ring_enabled && sizes[i] > keep &&
+                             valid_device_source(st, g, l, i, src[i], sizes[i], caller_dev, expected_dev, validated_anchor);
+        const bool staged = a.active && a.dev == expected_dev && dev_src && a.used + (sizes[i] - keep) <= a.cap;
+        const bool ringed = !staged && use_kv_ring && ring_dev == expected_dev && dev_src && !ring_batch.fallback_needed();
         const auto t1 = tick();
         const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
         if (staged || ringed) dst[i]->resize_for_overwrite(sizes[i]);
@@ -413,11 +657,24 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             std::lock_guard<std::mutex> lk(kv_save_trace_mu());
             kv_save_trace().resize_faults += df;
         }
-        const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+        const size_t items_mark = a.items.size();
+        const size_t used_mark = a.used;
+        bool need_stage_fallback = false;
+        const bool use_non_dev_fallback = stage_or_ring_enabled && sizes[i] > keep && !dev_src;
+        bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 const uint8_t* s = src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr;
                 if (staged) {
                     const cudaError_t e = conversation_detail::copy_nonblocking(a.stage + a.used, s, n, true);
-                    if (e != cudaSuccess) { error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e); return false; }
+                    if (e != cudaSuccess) {
+                        if (conversation_detail::test_copy_fail_at() > 0) {
+                            error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e);
+                            return false;
+                        }
+                        (void) cudaGetLastError();
+                        note_stage_guard_hit();
+                        need_stage_fallback = true;
+                        return false;
+                    }
                     a.items.push_back({p, n, a.used});
                     a.used += n;
                     return true;
@@ -426,8 +683,20 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                     if (ring_batch.enqueue_d2h(p, s, n, error)) return true;
                     if (!ring_batch.fallback_needed()) return false;
                 }
+                if (use_non_dev_fallback) {
+                    return host_staged_fallback_copy(p, st, i, src[i], at, n, expected_dev, error);
+                }
                 return transfer(p, s, n, error);
             });
+        if (!copied && need_stage_fallback) {
+            (void) conversation_detail::sync_private_stream();
+            (void) cudaGetLastError();
+            a.items.resize(items_mark);
+            a.used = used_mark;
+            copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
+                    return host_staged_fallback_copy(p, st, i, src[i], at, n, expected_dev, error);
+                });
+        }
         if (trace) {
             auto ms = [](std::chrono::steady_clock::time_point x, std::chrono::steady_clock::time_point y) {
                 return std::chrono::duration<double, std::milli>(y - x).count(); };
@@ -962,6 +1231,14 @@ size_t conversation_park_vram_release_all() {
         a.stage = nullptr; a.cap = 0;
     }
     return freed;
+}
+
+uint64_t conversation_snapshot_stage_guard_hits() noexcept {
+    return stage_guard_hits_counter().load(std::memory_order_relaxed);
+}
+
+void conversation_snapshot_reset_stage_guard_hits() noexcept {
+    stage_guard_hits_counter().store(0, std::memory_order_relaxed);
 }
 
 void conversation_park_join_for(const SavedConversation& image) {

@@ -1044,7 +1044,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(gdn_chunk_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(gdn_chunk_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
     add_test(NAME gdn_chunk_parity COMMAND gdn_chunk_parity --selftest)
-    set_tests_properties(gdn_chunk_parity PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(gdn_chunk_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90 LABELS "tier0;sanitizer")
+    add_test(NAME gdn_chunk_parity_stock_q3s COMMAND gdn_chunk_parity --selftest)
+    set_tests_properties(gdn_chunk_parity_stock_q3s PROPERTIES
+      SKIP_RETURN_CODE 77
+      TIMEOUT 90
+      LABELS "tier0;sanitizer"
+      ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID;STRATA_GDN_CHUNK=1;STRATA_GDN_TC=1;STRATA_GDN_TC_FUSE=0;STRATA_QFUSE=1;STRATA_LFUSE=1")
 
     # v100/gdn-chunk: the micro benchmark (CUDA events, real GDN shapes): chunked vs recurrent prompt path.
     add_executable(gdn_chunk_bench bench/gdn_chunk_bench.cpp)
