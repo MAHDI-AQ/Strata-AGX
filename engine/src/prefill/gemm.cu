@@ -2263,7 +2263,7 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
     }();
 
     if (per_token) {
-        if (inv_scale_tok_cap_ < (size_t) T) {
+        if (inv_scale_tok_cap_ < (size_t) T_pad) {
             if (stream_capturing(stream_)) return false;
             if (d_inv_scale_tok_) {
                 (void) cudaStreamSynchronize((cudaStream_t) stream_);
@@ -2275,7 +2275,7 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
             x8_key_valid_ = false;
             ++x8_gen_;
             static constexpr size_t kScaleTailGuardBytes = 4096u;
-            const size_t alloc_elems = std::max<size_t>((size_t) T, 4096u);
+            const size_t alloc_elems = std::max<size_t>((size_t) T_pad, 4096u);
             const size_t usable_bytes = alloc_elems * sizeof(float);
             if (cudaMalloc((void**) &d_inv_scale_tok_, usable_bytes + kScaleTailGuardBytes) != cudaSuccess) {
                 cudaGetLastError();
@@ -2286,21 +2286,36 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
                                    kScaleTailGuardBytes, (cudaStream_t) stream_);
             inv_scale_tok_cap_ = alloc_elems;
         }
-    } else if (!d_scale_x_) {
-        if (cudaMalloc((void**) &d_scale_x_, sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &d_inv_scale_x_, sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &d_max_x_, sizeof(float)) != cudaSuccess) {
+    } else if (!d_scale_x_ || !d_inv_scale_x_ || !d_max_x_) {
+        if (stream_capturing(stream_)) return false;
+        if (d_scale_x_ || d_inv_scale_x_ || d_max_x_) {
+            (void) cudaStreamSynchronize((cudaStream_t) stream_);
+            if (d_scale_x_) { cudaFree(d_scale_x_); d_scale_x_ = nullptr; }
+            if (d_inv_scale_x_) { cudaFree(d_inv_scale_x_); d_inv_scale_x_ = nullptr; }
+            if (d_max_x_) { cudaFree(d_max_x_); d_max_x_ = nullptr; }
+        }
+        static constexpr size_t kScalarScaleGuardBytes = 4096u;
+        const size_t scalar_alloc_bytes = sizeof(float) + kScalarScaleGuardBytes;
+        if (cudaMalloc((void**) &d_scale_x_, scalar_alloc_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &d_inv_scale_x_, scalar_alloc_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &d_max_x_, scalar_alloc_bytes) != cudaSuccess) {
             cudaGetLastError();
+            if (d_scale_x_) { cudaFree(d_scale_x_); d_scale_x_ = nullptr; }
+            if (d_inv_scale_x_) { cudaFree(d_inv_scale_x_); d_inv_scale_x_ = nullptr; }
+            if (d_max_x_) { cudaFree(d_max_x_); d_max_x_ = nullptr; }
             return false;
         }
+        (void) cudaMemsetAsync(d_scale_x_, 0, scalar_alloc_bytes, (cudaStream_t) stream_);
+        (void) cudaMemsetAsync(d_inv_scale_x_, 0, scalar_alloc_bytes, (cudaStream_t) stream_);
+        (void) cudaMemsetAsync(d_max_x_, 0, scalar_alloc_bytes, (cudaStream_t) stream_);
     }
 
     // 2. Dynamic scaling of activations X (FP16) -> x8_ (FP8 E4M3) on stream_
     // STRATA_PF_FP8_PER_TOKEN=1: 1-pass per-row amax + quantize; else 2-pass per-tensor (with optional PF-1a fused amax).
     // STRATA_GDN_QKVZ: reuse_x8 skips quantization only when mode, buffers, and shape all match.
     const bool bufs_ok = x8_ != nullptr && x8_bytes_ >= want_bytes &&
-                         (per_token ? (d_inv_scale_tok_ != nullptr && inv_scale_tok_cap_ >= (size_t) T)
-                                    : (d_inv_scale_x_ != nullptr));
+                         (per_token ? (d_inv_scale_tok_ != nullptr && inv_scale_tok_cap_ >= (size_t) T_pad)
+                                    : (d_scale_x_ != nullptr && d_inv_scale_x_ != nullptr && d_max_x_ != nullptr));
     static const bool allow_pad_reuse = [] {
         const char* v = std::getenv("STRATA_PF_FP8_SMALL_T_REUSE");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
@@ -2344,6 +2359,9 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
     }
     if (((!gdn_reuse && !ticket_reuse) || !allow_pad_reuse || !x8_padded_) && pad_t && T_pad > T) {
         cudaMemsetAsync(x8_ + T * K, 0, (size_t) (T_pad - T) * (size_t) K, (cudaStream_t) stream_);
+        if (per_token && d_inv_scale_tok_ != nullptr) {
+            (void) cudaMemsetAsync(d_inv_scale_tok_ + T, 0, (size_t) (T_pad - T) * sizeof(float), (cudaStream_t) stream_);
+        }
         x8_padded_ = true;
     }
     if (gdn_qkvz_on() && (allow_pad_reuse || !pad_small_t)) {
@@ -2931,6 +2949,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     // STRATA_PF_W8_SIZE_PRIORITY=1 (CUDA, opt-in): on a free-VRAM-floor skip or an allocation failure, evict the
     // smallest cached weight (when it is at most half the incoming weight) and retry before freezing the budget.
     static const bool w8_size_priority = env_is_1("STRATA_PF_W8_SIZE_PRIORITY");
+    // STRATA_PF_W8_FREEZE_ON_SERVE=1 (CUDA, opt-in): freeze w8_budget_ = w8_used_ on floor skip / allocation failure
+    // instead of calling cudaFree on cached W8 weights mid-serve (Xid 31 hardening).
+    static const bool w8_freeze_on_serve = env_is_1("STRATA_PF_W8_FREEZE_ON_SERVE");
     if (w8_budget_ < 0) {
         const char* v = std::getenv("STRATA_PF_W8_CACHE_MIB");
         const char* on = std::getenv("STRATA_PF_W8_CACHE");
@@ -3039,7 +3060,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     // The original path did not freeze the budget for an amax scratch allocation failure.
                     if (amax_alloc_failed) break;
                     bool retried = false;
-                    if (w8_size_priority && !w8_.empty()) {
+                    if (w8_size_priority && !w8_freeze_on_serve && !w8_.empty()) {
                         size_t smallest = 0;
                         int64_t smallest_bytes = 0;
                         for (size_t i = 0; i < w8_.size(); ++i) {

@@ -2384,6 +2384,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                 step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s,
                                                 sel_ + (size_t) tb * cap_, cs);
                     } else {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (sel_long_ && qsa_select_long_meta_on())
+                            qsa_block_topk_long_meta(d_batch_step_meta_, scores_ + (size_t) tb * max_blocks_,
+                                                     step_ + tb * kStepCount, n_rows, max_blocks_, cap_, s,
+                                                     sel_ + (size_t) tb * cap_, cs, topk_scratch_);
+                        else
+#endif
                         if (sel_long_)
                             qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
                                                 max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, cs, -1, topk_scratch_);

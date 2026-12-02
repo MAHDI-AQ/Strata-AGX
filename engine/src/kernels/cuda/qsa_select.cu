@@ -4236,20 +4236,454 @@ void qsa_block_topk_meta(const BatchStepMeta* meta, const float* scores, const i
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk_meta: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
+namespace {
+// STRATA_SELECT_LONG_META=1 (CUDA, opt-in): BatchStepMeta-gated 2-kernel multi-CTA top-k (part + merge)
+// over the caller's multi_scratch (qsa_topk_multi_scratch_ints).
+//
+// Partition p in 0..MP_P-1 scans blocks [lo_p, hi_p) of query qi (skipping qi >= meta->active_S and n_kv <= width)
+// and emits the candidate blocks (order_key, block_id) that contribute >= 1 cell to slice p's local weighted top
+// `width` in strictly ascending block_id order (at most ceil((width - 1) / R) + 2 <= 514 <= MP_CAP_PER_PART blocks).
+// Every block contributing >= 1 cell to the global weighted top `width` must also contribute >= 1 cell to its own
+// slice's local weighted top `width`, and concatenating slices 0..MP_P-1 yields <= MP_P * MP_CAP_PER_PART candidates
+// in globally ascending block_id order with exact original weights (R, or wtail on n_bid).  block_topk_multi_merge_kernel
+// then runs the exact 4-pass weighted radix threshold + lowest-block tie-break + ascending cell emit in one CTA per
+// query, bitwise identical to block_topk_wide_kernel<false> and qsa_block_topk_ref.
+constexpr int MP_P = 8;
+constexpr int MP_PART_T = 512;
+constexpr int MP_PART_W = MP_PART_T / 32;
+constexpr int MP_PART_U = 4;
+constexpr int MP_CAP_PER_PART = 520;
+constexpr int MP_SCRATCH_HDR = 16;
+constexpr int MP_SCRATCH_KEYS = MP_SCRATCH_HDR;
+constexpr int MP_SCRATCH_BIDS = MP_SCRATCH_KEYS + MP_P * MP_CAP_PER_PART;
+constexpr int MP_SCRATCH_END = MP_SCRATCH_BIDS + MP_P * MP_CAP_PER_PART;
+static_assert(MP_SCRATCH_END <= MT_Q_INTS, "part+merge candidates fit inside MT_Q_INTS per query");
+
+constexpr int MP_MERGE_T = 512;
+constexpr int MP_MERGE_W = MP_MERGE_T / 32;
+constexpr int MP_MERGE_PER = 9;
+static_assert(MP_MERGE_W * MP_MERGE_PER * 32 >= MP_P * MP_CAP_PER_PART, "merge registers cover all part candidates");
+
+__device__ __forceinline__ void mp_choose_digit(const int* s_tot, int64_t width, int shift,
+                                                uint32_t& prefix, int& above,
+                                                int* s_scan_w, int& s_digit, int& s_above) {
+    const int t = (int) threadIdx.x;
+    const int lane = t & 31, warp = t >> 5;
+    int v = 0, x = 0;
+    if (t < 256) {
+        v = s_tot[255 - t];
+        x = v;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, x, o);
+            if (lane >= o) x += y;
+        }
+        if (lane == 31) s_scan_w[warp] = x;
+    }
+    __syncthreads();
+    if (t < 256) {
+        int inc = x;
+        for (int w2 = 0; w2 < warp; ++w2) inc += s_scan_w[w2];
+        const int before = above + inc - v;
+        if (before < width && (above + inc >= width || t == 255)) {
+            s_digit = 255 - t;
+            s_above = before;
+        }
+    }
+    __syncthreads();
+    prefix |= (uint32_t) s_digit << shift;
+    above = s_above;
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(MP_PART_T) block_topk_multi_part_kernel(
+    const BatchStepMeta* __restrict__ meta,
+    const float* __restrict__ scores,
+    const int32_t* __restrict__ steps,
+    int64_t max_blocks,
+    int32_t* __restrict__ multi_scratch) {
+    const int p = (int) blockIdx.x;
+    const int qi = (int) blockIdx.y;
+    if (meta != nullptr && qi >= meta->active_S) return;
+
+    const int32_t* st = steps + (int64_t) qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv];
+    const int64_t n_bid = st[kStepNBid];
+    const int64_t width = st[kStepWidth];
+    if (n_kv <= width) return;
+
+    const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int wtail = (int) (n_kv - n_bid * R);
+    const int64_t nbe = n_bid + (wtail > 0 ? 1 : 0);
+    const int64_t per_cta = (nbe + MP_P - 1) / MP_P;
+    const int64_t lo = (int64_t) p * per_cta < nbe ? (int64_t) p * per_cta : nbe;
+    const int64_t hi = lo + per_cta < nbe ? lo + per_cta : nbe;
+    const int64_t slice_nb = hi - lo;
+
+    int32_t* qs = multi_scratch + (int64_t) qi * MT_Q_INTS;
+    uint32_t* dst_keys = reinterpret_cast<uint32_t*>(qs + MP_SCRATCH_KEYS + p * MP_CAP_PER_PART);
+    int32_t* dst_bids = qs + MP_SCRATCH_BIDS + p * MP_CAP_PER_PART;
+
+    if (slice_nb <= 0) {
+        if (t == 0) qs[p] = 0;
+        return;
+    }
+
+    const float* sc = scores + (int64_t) qi * max_blocks;
+    const int64_t slice_cells = slice_nb * R - ((wtail > 0 && hi == nbe) ? (R - wtail) : 0);
+    if (slice_cells <= width) {
+        for (int64_t i = t; i < slice_nb; i += MP_PART_T) {
+            const int64_t b = lo + i;
+            dst_keys[i] = order_key(__ldg(sc + b));
+            dst_bids[i] = (int32_t) b;
+        }
+        if (t == 0) qs[p] = (int32_t) slice_nb;
+        return;
+    }
+
+    __shared__ int hist[MP_PART_W][256];
+    __shared__ int s_hist_tot[256];
+    __shared__ int s_scan_w[8];
+    __shared__ int s_eq[MP_PART_W];
+    __shared__ int s_blk_off[MP_PART_W];
+    __shared__ int s_digit, s_above;
+
+    const int64_t n_rows32 = (slice_nb + 31) / 32;
+    const int rpw = (int) ((n_rows32 + MP_PART_W - 1) / MP_PART_W);
+    const int64_t w_lo_raw = lo + (int64_t) warp * rpw * 32;
+    const int64_t w_lo = w_lo_raw < hi ? w_lo_raw : hi;
+    const int64_t w_hi = w_lo + (int64_t) rpw * 32 < hi ? w_lo + (int64_t) rpw * 32 : hi;
+
+    auto load_u = [&](int j0, uint32_t (&key)[MP_PART_U]) {
+#pragma unroll
+        for (int u = 0; u < MP_PART_U; ++u) {
+            const int64_t b = w_lo + (int64_t) (j0 + u) * 32 + lane;
+            key[u] = (j0 + u < rpw && b < w_hi) ? order_key(__ldg(sc + b)) : 0u;
+        }
+    };
+
+    uint32_t prefix = 0;
+    int above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        __syncwarp();
+        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        uint32_t key[MP_PART_U];
+        if (rpw > 0) load_u(0, key);
+#pragma unroll 1
+        for (int j0 = 0; j0 < rpw; j0 += MP_PART_U) {
+            if (j0 > 0) load_u(j0, key);
+#pragma unroll
+            for (int u = 0; u < MP_PART_U; ++u) {
+                if (j0 + u >= rpw) break;
+                const int64_t b = w_lo + (int64_t) (j0 + u) * 32 + lane;
+                const int bin = (b < w_hi && (key[u] & hi_mask) == prefix) ? (int) ((key[u] >> shift) & 255) : -1;
+                const unsigned pend = __ballot_sync(0xffffffffu, bin >= 0);
+                if (pend) {
+                    const int leader = __ffs(pend) - 1;
+                    const int lb = __shfl_sync(0xffffffffu, bin, leader);
+                    const unsigned same = __ballot_sync(0xffffffffu, bin == lb);
+                    if (lane == leader) atomicAdd(&hist[warp][lb], __popc(same) * R);
+                    else if (bin >= 0 && bin != lb) atomicAdd(&hist[warp][bin], R);
+                }
+                if (bin >= 0 && b == n_bid) atomicAdd(&hist[warp][bin], wtail - R);
+            }
+        }
+        __syncthreads();
+        if (t < 256) {
+            int sum = 0;
+#pragma unroll
+            for (int w2 = 0; w2 < MP_PART_W; ++w2) sum += hist[w2][t];
+            s_hist_tot[t] = sum;
+        }
+        __syncthreads();
+        mp_choose_digit(s_hist_tot, width, shift, prefix, above, s_scan_w, s_digit, s_above);
+    }
+
+    const uint32_t thr = prefix;
+    const int eq_budget = (int) (width - above);
+
+    int eq_cells = 0;
+    {
+        uint32_t key[MP_PART_U];
+        if (rpw > 0) load_u(0, key);
+#pragma unroll 1
+        for (int j0 = 0; j0 < rpw; j0 += MP_PART_U) {
+            if (j0 > 0) load_u(j0, key);
+#pragma unroll
+            for (int u = 0; u < MP_PART_U; ++u) {
+                if (j0 + u >= rpw) break;
+                const int64_t b = w_lo + (int64_t) (j0 + u) * 32 + lane;
+                if (b < w_hi && key[u] == thr) eq_cells += (b == n_bid ? wtail : R);
+            }
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) eq_cells += __shfl_xor_sync(0xffffffffu, eq_cells, o);
+    if (lane == 0) s_eq[warp] = eq_cells;
+    __syncthreads();
+    if (t == 0) {
+        int eb = 0;
+        for (int w2 = 0; w2 < MP_PART_W; ++w2) {
+            const int e2 = s_eq[w2];
+            s_eq[w2] = eb;
+            eb += e2;
+        }
+    }
+    __syncthreads();
+
+    auto scan_or_emit = [&](bool do_emit, int out_base) -> int {
+        int run_eq = s_eq[warp];
+        int blk_cnt = 0;
+        uint32_t key[MP_PART_U];
+        if (rpw > 0) load_u(0, key);
+#pragma unroll 1
+        for (int j0 = 0; j0 < rpw; j0 += MP_PART_U) {
+            if (j0 > 0) load_u(j0, key);
+#pragma unroll
+            for (int u = 0; u < MP_PART_U; ++u) {
+                if (j0 + u >= rpw) break;
+                const int64_t b = w_lo + (int64_t) (j0 + u) * 32 + lane;
+                const int w = b < w_hi ? (b == n_bid ? wtail : R) : 0;
+                const uint32_t k = key[u];
+                const int my_gt = (w && k > thr) ? w : 0;
+                const int my_eq = (w && k == thr) ? w : 0;
+                if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;
+                int pe = my_eq;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int y = __shfl_up_sync(0xffffffffu, pe, o);
+                    if (lane >= o) pe += y;
+                }
+                const int left = eq_budget - (run_eq + pe - my_eq);
+                const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+                const bool sel_blk = (my_gt + take) > 0;
+                const unsigned mask = __ballot_sync(0xffffffffu, sel_blk);
+                const int n_sel = __popc(mask);
+                if (do_emit && n_sel > 0) {
+                    const int off = __popc(mask & ((1u << lane) - 1u));
+                    if (sel_blk) {
+                        dst_keys[out_base + blk_cnt + off] = k;
+                        dst_bids[out_base + blk_cnt + off] = (int32_t) b;
+                    }
+                }
+                blk_cnt += n_sel;
+                run_eq += __shfl_sync(0xffffffffu, pe, 31);
+            }
+        }
+        return blk_cnt;
+    };
+
+    const int my_blks = scan_or_emit(false, 0);
+    if (lane == 0) s_blk_off[warp] = my_blks;
+    __syncthreads();
+    if (t == 0) {
+        int bo = 0;
+        for (int w2 = 0; w2 < MP_PART_W; ++w2) {
+            const int c2 = s_blk_off[w2];
+            s_blk_off[w2] = bo;
+            bo += c2;
+        }
+        qs[p] = bo;
+    }
+    __syncthreads();
+    (void) scan_or_emit(true, s_blk_off[warp]);
+}
+
+__global__ void __launch_bounds__(MP_MERGE_T) block_topk_multi_merge_kernel(
+    const BatchStepMeta* __restrict__ meta,
+    const int32_t* __restrict__ steps,
+    int64_t cap,
+    int32_t* __restrict__ ids,
+    const int32_t* __restrict__ multi_scratch) {
+    const int qi = (int) blockIdx.x;
+    if (meta != nullptr && qi >= meta->active_S) return;
+
+    const int32_t* st = steps + (int64_t) qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv];
+    const int64_t n_bid = st[kStepNBid];
+    const int64_t width = st[kStepWidth];
+    int32_t* out = ids + (int64_t) qi * cap;
+    const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
+
+    if (n_kv <= width) {
+        for (int64_t j = t; j < n_kv; j += MP_MERGE_T) out[j] = (int32_t) j;
+        return;
+    }
+
+    __shared__ int hist[MP_MERGE_W][256];
+    __shared__ int s_hist_tot[256];
+    __shared__ int s_scan_w[8];
+    __shared__ int s_gt[MP_MERGE_W], s_eq[MP_MERGE_W];
+    __shared__ int s_part_off[MP_P + 1];
+    __shared__ int s_digit, s_above, s_total_sel;
+
+    const int32_t* qs = multi_scratch + (int64_t) qi * MT_Q_INTS;
+    const uint32_t* src_keys = reinterpret_cast<const uint32_t*>(qs + MP_SCRATCH_KEYS);
+    const int32_t* src_bids = qs + MP_SCRATCH_BIDS;
+
+    if (t == 0) {
+        int off = 0;
+        s_part_off[0] = 0;
+#pragma unroll
+        for (int p = 0; p < MP_P; ++p) {
+            off += qs[p];
+            s_part_off[p + 1] = off;
+        }
+    }
+    __syncthreads();
+
+    const int M = s_part_off[MP_P];
+    const int m_rows = (M + 31) >> 5;
+    const int m_rpw = (m_rows + MP_MERGE_W - 1) / MP_MERGE_W;
+    const int w_m0 = warp * m_rpw * 32 < M ? warp * m_rpw * 32 : M;
+    const int w_m1 = w_m0 + m_rpw * 32 < M ? w_m0 + m_rpw * 32 : M;
+    const int wtail = (int) (n_kv - n_bid * R);
+
+    uint32_t mk[MP_MERGE_PER];
+    int32_t mb[MP_MERGE_PER];
+#pragma unroll
+    for (int u = 0; u < MP_MERGE_PER; ++u) {
+        const int m = w_m0 + u * 32 + lane;
+        if (u < m_rpw && m < w_m1) {
+            int p = 0;
+#pragma unroll
+            for (int q = 1; q < MP_P; ++q) {
+                if (m >= s_part_off[q]) p = q;
+            }
+            const int idx = p * MP_CAP_PER_PART + (m - s_part_off[p]);
+            mk[u] = src_keys[idx];
+            mb[u] = src_bids[idx];
+        } else {
+            mk[u] = 0u;
+            mb[u] = -1;
+        }
+    }
+
+    uint32_t prefix = 0;
+    int above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        __syncwarp();
+        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+#pragma unroll
+        for (int u = 0; u < MP_MERGE_PER; ++u) {
+            const int32_t b = mb[u];
+            if (b >= 0 && (mk[u] & hi_mask) == prefix) {
+                const int w = ((int64_t) b == n_bid) ? wtail : R;
+                atomicAdd(&hist[warp][(mk[u] >> shift) & 255], w);
+            }
+        }
+        __syncthreads();
+        if (t < 256) {
+            int sum = 0;
+#pragma unroll
+            for (int w2 = 0; w2 < MP_MERGE_W; ++w2) sum += hist[w2][t];
+            s_hist_tot[t] = sum;
+        }
+        __syncthreads();
+        mp_choose_digit(s_hist_tot, width, shift, prefix, above, s_scan_w, s_digit, s_above);
+    }
+
+    const uint32_t thr = prefix;
+    const int eq_budget = (int) (width - above);
+    int gt = 0, eq = 0;
+#pragma unroll
+    for (int u = 0; u < MP_MERGE_PER; ++u) {
+        const int32_t b = mb[u];
+        if (b >= 0) {
+            const int w = ((int64_t) b == n_bid) ? wtail : R;
+            if (mk[u] > thr) gt += w;
+            else if (mk[u] == thr) eq += w;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
+    __syncthreads();
+    if (t == 0) {
+        int eb = 0, sb = 0;
+        for (int w2 = 0; w2 < MP_MERGE_W; ++w2) {
+            const int g2 = s_gt[w2], e2 = s_eq[w2];
+            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+            s_gt[w2] = sb;
+            s_eq[w2] = eb;
+            sb += g2 + take;
+            eb += e2;
+        }
+        s_total_sel = sb;
+    }
+    __syncthreads();
+
+    int run_sel = s_gt[warp], run_eq = s_eq[warp];
+#pragma unroll
+    for (int u = 0; u < MP_MERGE_PER; ++u) {
+        if (u < m_rpw) {
+            const int32_t b = mb[u];
+            const int w = b >= 0 ? (((int64_t) b == n_bid) ? wtail : R) : 0;
+            const uint32_t k = mk[u];
+            const int my_gt = (w && k > thr) ? w : 0;
+            const int my_eq = (w && k == thr) ? w : 0;
+            if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) != 0u) {
+                int pe = my_eq;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int y = __shfl_up_sync(0xffffffffu, pe, o);
+                    if (lane >= o) pe += y;
+                }
+                const int left = eq_budget - (run_eq + pe - my_eq);
+                const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+                const int my_sel = my_gt + take;
+                int ps = my_sel;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int y = __shfl_up_sync(0xffffffffu, ps, o);
+                    if (lane >= o) ps += y;
+                }
+                int32_t* dst = out + run_sel + ps - my_sel;
+                for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) ((int64_t) b * R + c);
+                run_eq += __shfl_sync(0xffffffffu, pe, 31);
+                run_sel += __shfl_sync(0xffffffffu, ps, 31);
+            }
+        }
+    }
+    const int actual_sel = s_total_sel;
+    if (actual_sel < width) {
+        for (int64_t j = actual_sel + t; j < width; j += MP_MERGE_T) out[j] = -1;
+    }
+}
+}  // namespace
+
+bool qsa_select_long_meta_on() {
+    const char* v = std::getenv("STRATA_SELECT_LONG_META");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
 void qsa_block_topk_long_meta(const BatchStepMeta* meta, const float* scores, const int32_t* steps, int64_t cap_S,
                               int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
                               int32_t* multi_scratch) {
-    (void) multi_scratch;
     if (cap_S <= 0 || !meta) return;
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
         std::fprintf(stderr, "qsa_block_topk_long_meta: unsupported geometry or cap\n");
         std::exit(1);
     }
     const float tau_prune = qsa_tau_prune();
-    if (max_blocks > (int64_t) TK_T * TK_PER_MAX)
-        block_topk_wide_kernel<false><<<(unsigned) cap_S, TK_T, 0, (cudaStream_t) stream>>>(
-            scores, steps, max_blocks, cap, ids, tau_prune, meta);
-    else if (max_blocks <= (int64_t) TK_T * TK_PER)
+    if (max_blocks > (int64_t) TK_T * TK_PER_MAX) {
+        if (qsa_select_long_meta_on() && multi_scratch != nullptr && tau_prune <= 0.0f &&
+            cap_S <= MT_MAXQ && s.idx_top_k <= 2048) {
+            const cudaStream_t st = (cudaStream_t) stream;
+            block_topk_multi_part_kernel<<<dim3((unsigned) MP_P, (unsigned) cap_S), MP_PART_T, 0, st>>>(
+                meta, scores, steps, max_blocks, multi_scratch);
+            block_topk_multi_merge_kernel<<<(unsigned) cap_S, MP_MERGE_T, 0, st>>>(
+                meta, steps, cap, ids, multi_scratch);
+        } else {
+            block_topk_wide_kernel<false><<<(unsigned) cap_S, TK_T, 0, (cudaStream_t) stream>>>(
+                scores, steps, max_blocks, cap, ids, tau_prune, meta);
+        }
+    } else if (max_blocks <= (int64_t) TK_T * TK_PER)
         block_topk_reg_kernel<TK_PER><<<(unsigned) cap_S, TK_T, 0, (cudaStream_t) stream>>>(
             scores, steps, max_blocks, cap, ids, tau_prune, meta);
     else
@@ -4272,6 +4706,7 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
     return true;
 }
 #else   // HIP: the two-pass scorer is CUDA-only (the gfx12 WMMA scorer has another arithmetic); nothing runs
+bool qsa_select_long_meta_on() { return false; }
 bool qsa_two_pass_on() {   // false; a set switch says once that it is not used here
     static two_pass::RequestStatus status(std::getenv("STRATA_SELECT_TWO_PASS"));
     return status.on("HIP");
