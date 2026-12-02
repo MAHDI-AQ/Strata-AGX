@@ -915,7 +915,11 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
         threads_.emplace_back([this, i, core] {
             strata::platform::name_this_thread("strata-pool", i);
-            strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
+            if (strata::aux_cpus::res_only_idle_pool_active()) {
+                strata::aux_cpus::pin_current_thread();
+            } else {
+                strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
+            }
             // a failed pin only costs locality under the split: the worker keeps the slice it was given
             if (!pin_this_thread(core, i) && core >= 0 && numa_n_ > 0)
                 std::fprintf(stderr, "strata cpu pool: NUMA split: worker %d not pinned to CPU %d, its slice's rows may "

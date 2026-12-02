@@ -1342,6 +1342,75 @@ int main() {
                 mgr.shutdown();
             }
 
+            // STRATA_BASE_CLONE_DIRECT=1: zero-copy find_base_cache, warm HIT_RAM, and 0-deep-copy cold single-flight.
+            {
+                const fs::path direct_root = v2dir / "mgr_base_direct";
+                set_env("STRATA_BASE_CLONE_DIRECT", "1");
+                NvmeIoManager dmgr;
+                std::mutex dmu;
+                std::condition_variable dcv;
+                std::unordered_map<std::string, std::pair<bool, size_t>> dpushed;
+                dmgr.set_hydrate_done_callback([&](const std::string& req_id, bool ok, size_t toks) {
+                    std::lock_guard<std::mutex> lk(dmu);
+                    dpushed[req_id] = {ok, toks};
+                    dcv.notify_all();
+                });
+                check(dmgr.start(direct_root, id, {24, 0, 0, 0}, 0, error), "start NvmeIoManager with STRATA_BASE_CLONE_DIRECT=1");
+                check(dmgr.base_clone_direct_active() && dmgr.base_clone_cache_enabled(),
+                      "STRATA_BASE_CLONE_DIRECT activates direct mode and base_cache");
+                check(dmgr.enqueue_write(base1, base_k1, true), "enqueue immutable base1 under direct mode");
+
+                auto bhit = dmgr.find_base_cache(base_k1, 650, -1, b1_p64, b1_h64);
+                check(bhit != nullptr && bhit.get() == base1.get() && bhit->is_immutable_base,
+                      "find_base_cache returns exact zero-copy immutable shared_ptr");
+                check(dmgr.find_base_cache(base_k1, 650, 999, b1_p64, b1_h64) == nullptr,
+                      "find_base_cache rejects mismatched expect_seq");
+
+                const std::string sk_w(64, 'c');
+                const std::string wr = dmgr.start_hydrate("dwarm_0", sk_w, base_k1, -1, "", {}, true, 650, b1_p64, b1_h64);
+                check(wr == "HIT_RAM 600" && dmgr.hydrates_in_flight() == 0,
+                      "STRATA_BASE_CLONE_DIRECT warm base_cache returns HIT_RAM synchronously with 0 queued tasks");
+
+                // Session missing on disk with fallback base_key also returns HIT_RAM synchronously.
+                const std::string sk_miss(64, 'd');
+                const std::string wr2 = dmgr.start_hydrate("dwarm_fb", sk_miss, base_k1, -1, "", {}, false, 650, b1_p64, b1_h64);
+                check(wr2 == "HIT_RAM 600", "non-clone missing session with warm base_key returns HIT_RAM");
+
+                // Flush base1 to disk, clear RAM base_cache_, then fire 4 concurrent cold BaseClones:
+                // single-flight NVMe read populates base_cache_ with 0 deep-copies (already_installed=true, out_conv=nullptr).
+                check(dmgr.wait_writes_idle_for(5000), "base1 persisted to disk");
+                dmgr.clear_base_cache();
+                check(dmgr.find_base_cache(base_k1) == nullptr, "base_cache cleared before cold single-flight test");
+                for (int i = 0; i < 4; ++i) {
+                    const std::string sk_c(64, static_cast<char>('e' + i));
+                    const std::string req_c = "dcold_" + std::to_string(i);
+                    check(dmgr.start_hydrate(req_c, sk_c, base_k1, -1, "", {}, true, 650, b1_p64, b1_h64) == "QUEUED " + req_c,
+                          "cold direct clone queued");
+                }
+                {
+                    std::unique_lock<std::mutex> lk(dmu);
+                    check(dcv.wait_for(lk, std::chrono::seconds(5), [&] { return dpushed.size() == 4; }),
+                          "all 4 cold direct clones notified");
+                }
+                std::vector<NvmeIoManager::PushedHydrate> dp_vec;
+                dmgr.take_pushed_ready(dp_vec);
+                check(dp_vec.empty(), "direct mode does not duplicate clones into pushed_ready_");
+                for (int i = 0; i < 4; ++i) {
+                    std::shared_ptr<SavedConversation> out_c;
+                    size_t out_toks = 0;
+                    std::string out_err;
+                    bool already_inst = false;
+                    const auto st = dmgr.poll_hydrate("dcold_" + std::to_string(i), out_c, out_toks, out_err, &already_inst);
+                    check(st == HydratePollState::Ready && already_inst && out_c == nullptr && out_toks == 600,
+                          "cold direct clone marks already_installed=true with 0 DDR4 deep copies");
+                }
+                auto bhit_after = dmgr.find_base_cache(base_k1);
+                check(bhit_after != nullptr && bhit_after->live.ids.size() == 600,
+                      "cold single-flight populated base_cache_ for BADMIT BGBD base_key lookup");
+                dmgr.shutdown();
+                set_env("STRATA_BASE_CLONE_DIRECT", nullptr);
+            }
+
             set_env("STRATA_NVME_HYDRATE_PUSH", nullptr);
             set_env("STRATA_BASE_CLONE_CACHE", nullptr);
             set_env("STRATA_NVME_HYDRATE_THREADS", nullptr);

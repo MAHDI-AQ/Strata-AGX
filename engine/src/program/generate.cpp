@@ -4221,7 +4221,16 @@ int main(int argc, char** argv) {
         else if (a == "--serve") { o.serve = true; strata::core::set_serve_error_line(true); }   // #6054: a check that fails ends at once, with an ERR line
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
-        else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--prompt-cache") {
+            const int raw_pc = std::max(0, std::atoi(next("--prompt-cache")));
+            bool clamped_pc = false;
+            o.prompt_cache = strata::core::clamp_prompt_cache_count(
+                raw_pc, strata::core::base_clone_direct_enabled(), &clamped_pc);
+            if (clamped_pc) {
+                std::fprintf(stderr, "strata generate: warning: --prompt-cache %d exceeds max checkpoint count 64 "
+                                     "(--prompt-cache is checkpoint count, not MiB); clamping to 64\n", raw_pc);
+            }
+        }
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens" ||
                  a == "--conversation-cache-park-gain" || a == "--conversation-spill-mib" ||
@@ -9004,6 +9013,7 @@ int main(int argc, char** argv) {
     if (o.pool_measure)
         o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
     const bool res_only_idle_pool = strata::prefill::Prefill::resident_experts_only() && o.pool_workers <= 0 && o.pool_cores.empty();
+    strata::aux_cpus::set_res_only_idle_pool(res_only_idle_pool && strata::aux_cpus::host_ccd0_affinity_enabled());
     strata::kernels::cpu::ExpertPool pool(res_only_idle_pool ? 1 : o.pool_workers, /*pin=*/!res_only_idle_pool,
                                         /*host_works=*/res_only_idle_pool ? false : !o.no_host_worker,
                                         o.pool_affinity, o.pool_tasks);
@@ -19699,10 +19709,11 @@ int main(int argc, char** argv) {
                     size_t delta = 0;          // number of ids read in this pass
                     size_t chunks = 0;         // how many chunks the single pass emitted for this ticket
                     std::string nvme_key;
+                    std::string base_key;
                     std::string base_save_key;
                     int64_t base_save_len = 0;
                     bool nvme_restored = false;
-                    std::shared_ptr<strata::core::SavedConversation> nvme_conv;
+                    std::shared_ptr<const strata::core::SavedConversation> nvme_conv;
                 };
                 std::vector<BaTicket> tk(bn);
                 bool slots_bad = false;
@@ -19781,6 +19792,7 @@ int main(int argc, char** argv) {
                         else if (k == "seed") seed = std::strtoull(v.c_str(), nullptr, 10);
                         else if (k == "logit_bias") bias_text = v;
                         else if (k == "nvme_key") t.nvme_key = strata::core::NvmePersistStore::normalize_key(v);
+                        else if (k == "base_key") t.base_key = strata::core::NvmePersistStore::normalize_key(v);
                         else if (k == "base_save_key") t.base_save_key = strata::core::NvmePersistStore::normalize_key(v);
                         else if (k == "base_save_len") t.base_save_len = std::max<int64_t>(0, std::atoll(v.c_str()));
                         else if (k == "allow_nvme") {}   // always 0 inside BADMIT (pre-hydrated via NVME_HYDRATE_START/POLL)
@@ -19790,7 +19802,19 @@ int main(int argc, char** argv) {
                     if (bad) { serve_printf("ERR BADMIT_SLOT %d bad max_new\n", t.b); continue; }
                     if (t.pfx > 0) {
                         const std::vector<int32_t>& have = bs[(size_t) t.b].ids;
-                        bool slot_match = t.has_hash && (uint64_t) t.pfx <= have.size() &&
+                        bool slot_can_resume = true;
+                        if (strata::core::base_clone_direct_enabled()) {
+                            slot_can_resume = !bs[(size_t) t.b].tainted && ((size_t) t.pfx == have.size());
+                            if (!slot_can_resume && !bs[(size_t) t.b].tainted && (size_t) t.pfx < have.size()) {
+                                for (const ConvCheckpoint& c : bs[(size_t) t.b].checks) {
+                                    if (c.ids.size() == (size_t) t.pfx && c.stage_parts.size() == stages.size()) {
+                                        slot_can_resume = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        bool slot_match = slot_can_resume && t.has_hash && (uint64_t) t.pfx <= have.size() &&
                                           batch_crc32_prefix(have, (size_t) t.pfx) == t.hash;
                         if (!slot_match && nvme_persist_on && !t.nvme_key.empty()) {
                             if (auto ram_conv = conversations.find_by_nvme_key(t.nvme_key)) {
@@ -19806,6 +19830,26 @@ int main(int argc, char** argv) {
                                     t.nvme_conv = ram_conv;
                                     t.nvme_restored = true;
                                     conversations.unpin_admission(t.nvme_key);
+                                    t.all.assign(rids.begin(), rids.begin() + (size_t) t.pfx);
+                                    t.all.insert(t.all.end(), bin.begin(), bin.end());
+                                    slot_match = true;
+                                }
+                            }
+                        }
+                        if (!slot_match && nvme_persist_on && strata::core::base_clone_direct_enabled() &&
+                            nvme_mgr.active() && !t.base_key.empty()) {
+                            if (auto base_conv = nvme_mgr.find_base_cache(t.base_key)) {
+                                const auto& rids = base_conv->live.ids;
+                                bool has_cp = ((int64_t) rids.size() == t.pfx);
+                                if (!has_cp && (int64_t) rids.size() > t.pfx) {
+                                    for (const auto& cp : base_conv->checkpoints) {
+                                        if ((int64_t) cp.ids.size() == t.pfx) { has_cp = true; break; }
+                                    }
+                                }
+                                if (has_cp && base_conv->stage_images.size() == stages.size() &&
+                                    (!t.has_hash || batch_crc32_prefix(rids, (size_t) t.pfx) == t.hash)) {
+                                    t.nvme_conv = std::move(base_conv);
+                                    t.nvme_restored = true;
                                     t.all.assign(rids.begin(), rids.begin() + (size_t) t.pfx);
                                     t.all.insert(t.all.end(), bin.begin(), bin.end());
                                     slot_match = true;
@@ -19926,34 +19970,134 @@ int main(int argc, char** argv) {
                         std::vector<uint8_t> nv_ok(bslot_ss.size(), 0);
                         std::vector<std::string> nv_errs(bslot_ss.size());
                         const bool exact_live = (t.pfx == (int64_t) t.nvme_conv->live.ids.size());
-                        badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
-                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                            if (cudaDeviceSynchronize() != cudaSuccess) { nv_errs[k] = "device sync failed"; return; }
-                            const auto& simg = (k == 0) ? *t.nvme_conv : t.nvme_conv->stage_images[k - 1];
-                            const strata::core::QsaState* dr = nullptr;
-                            if (batch_mtp && !batch_df2 && ((k == 0 && (stages.empty() || mtp_first)) ||
-                                (k > 0 && !mtp_first && k == stages.size()))) {
-                                dr = &slot_mtp[(size_t) b]->kv_state();
+                        int donor_b = -1;
+                        if (exact_live && strata::core::base_clone_direct_enabled()) {
+                            const size_t ti_idx = (size_t) (&t - tk.data());
+                            for (size_t j = 0; j < ti_idx; ++j) {
+                                if (!tk[j].ok || !tk[j].nvme_restored ||
+                                    tk[j].nvme_conv.get() != t.nvme_conv.get() || tk[j].pfx != t.pfx) {
+                                    continue;
+                                }
+                                const int cand_b = tk[j].b;
+                                bool all_vram_match = true;
+                                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                                    const auto& fs = *bslot_ss[k][(size_t) cand_b];
+                                    const auto& ts = *bslot_ss[k][(size_t) b];
+                                    if (fs.qsa_alloc != ts.qsa_alloc ||
+                                        (fs.qsa_alloc > 0 &&
+                                         (fs.qsa_states[fs.qsa_ord0].host.present() ||
+                                          ts.qsa_states[ts.qsa_ord0].host.present()))) {
+                                        all_vram_match = false;
+                                        break;
+                                    }
+                                }
+                                if (all_vram_match) {
+                                    donor_b = cand_b;
+                                    break;
+                                }
                             }
-                            if (exact_live) {
-                                if (strata::core::conversation_snapshot_restore(simg, *bslot_ss[k][(size_t) b], g, dr, nv_errs[k]) ==
-                                    strata::core::ConversationRestore::restored && cudaDeviceSynchronize() == cudaSuccess) {
-                                    nv_ok[k] = 1;
+                        }
+                        if (donor_b >= 0) {
+                            badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
+                                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                if (cudaDeviceSynchronize() != cudaSuccess) { nv_errs[k] = "device sync failed"; return; }
+                                strata::core::SessionState& from_ss = *bslot_ss[k][(size_t) donor_b];
+                                strata::core::SessionState& to_ss = *bslot_ss[k][(size_t) b];
+                                if (!strata::core::conversation_checkpoint_copy(
+                                        from_ss, to_ss, bs[(size_t) donor_b].ids, g, nv_errs[k], true)) {
+                                    (void) cudaDeviceSynchronize();
+                                    return;
                                 }
-                            } else {
-                                const ConvCheckpoint* cp_k = nullptr;
-                                for (const auto& c : simg.checkpoints) {
-                                    if ((int64_t) c.ids.size() == t.pfx) { cp_k = &c; break; }
+                                for (int64_t qj = 0; qj < from_ss.qsa_alloc; ++qj) {
+                                    if (!strata::core::conversation_kv_copy(
+                                            from_ss.qsa_states[from_ss.qsa_ord0 + qj],
+                                            to_ss.qsa_states[to_ss.qsa_ord0 + qj],
+                                            g, t.pfx, true, nv_errs[k], true, 0)) {
+                                        (void) cudaDeviceSynchronize();
+                                        return;
+                                    }
                                 }
-                                if (cp_k &&
-                                    strata::core::conversation_snapshot_restore_prefix(simg, t.pfx, *bslot_ss[k][(size_t) b], g, dr, nv_errs[k]) ==
-                                        strata::core::ConversationRestore::restored &&
-                                    checkpoint_restore(*cp_k, *bslot_ss[k][(size_t) b], g, conv_ckpt_pool_env()) &&
-                                    cudaDeviceSynchronize() == cudaSuccess) {
-                                    nv_ok[k] = 1;
+                                if (!strata::core::conversation_sync_copy_stream(nv_errs[k]) ||
+                                    cudaDeviceSynchronize() != cudaSuccess) {
+                                    if (nv_errs[k].empty()) nv_errs[k] = "device sync failed";
+                                    return;
+                                }
+                                nv_ok[k] = 1;
+                            });
+                            bool stages_d2d_ok = true;
+                            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                                if (!nv_ok[k]) { stages_d2d_ok = false; break; }
+                            }
+                            if (stages_d2d_ok && batch_mtp && !batch_df2) {
+                                const int dev_b = slot_mtp[(size_t) b]->device();
+                                const strata::core::OnDevice on_dr(dev_b);
+                                int mtp_donor_b = -1;
+                                const size_t ti_idx = (size_t) (&t - tk.data());
+                                if (slot_mtp[(size_t) b]->kv_state().kv_mode == 0 &&
+                                    !slot_mtp[(size_t) b]->kv_state().host.present()) {
+                                    for (size_t j = 0; j < ti_idx; ++j) {
+                                        if (tk[j].ok && tk[j].nvme_restored &&
+                                            tk[j].nvme_conv.get() == t.nvme_conv.get() && tk[j].pfx == t.pfx &&
+                                            slot_mtp[(size_t) tk[j].b]->device() == dev_b &&
+                                            slot_mtp[(size_t) tk[j].b]->kv_state().kv_mode == 0 &&
+                                            !slot_mtp[(size_t) tk[j].b]->kv_state().host.present()) {
+                                            mtp_donor_b = tk[j].b;
+                                            break;
+                                        }
+                                    }
+                                }
+                                std::string mtp_err;
+                                bool mtp_ok = false;
+                                if (mtp_donor_b >= 0) {
+                                    mtp_ok = strata::core::conversation_kv_copy(
+                                                 slot_mtp[(size_t) mtp_donor_b]->kv_state(),
+                                                 slot_mtp[(size_t) b]->kv_state(),
+                                                 draft_geometry, t.pfx, false, mtp_err, false, 0) &&
+                                             cudaDeviceSynchronize() == cudaSuccess;
+                                } else {
+                                    const auto& mtp_simg = (stages.empty() || mtp_first)
+                                        ? *t.nvme_conv : t.nvme_conv->stage_images.back();
+                                    mtp_ok = !mtp_simg.kv.empty() &&
+                                             strata::core::conversation_kv_restore(
+                                                 mtp_simg.kv.back(), slot_mtp[(size_t) b]->kv_state(),
+                                                 g, t.pfx, false, mtp_err) &&
+                                             cudaDeviceSynchronize() == cudaSuccess;
+                                }
+                                if (!mtp_ok) {
+                                    nv_ok[0] = 0;
+                                    nv_errs[0] = mtp_err.empty() ? "mtp draft kv restore failed" : mtp_err;
                                 }
                             }
-                        });
+                        } else {
+                            badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
+                                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                if (cudaDeviceSynchronize() != cudaSuccess) { nv_errs[k] = "device sync failed"; return; }
+                                const auto& simg = (k == 0) ? *t.nvme_conv : t.nvme_conv->stage_images[k - 1];
+                                const strata::core::QsaState* dr = nullptr;
+                                if (batch_mtp && !batch_df2 && ((k == 0 && (stages.empty() || mtp_first)) ||
+                                    (k > 0 && !mtp_first && k == stages.size()))) {
+                                    dr = &slot_mtp[(size_t) b]->kv_state();
+                                }
+                                if (exact_live) {
+                                    if (strata::core::conversation_snapshot_restore(simg, *bslot_ss[k][(size_t) b], g, dr, nv_errs[k]) ==
+                                        strata::core::ConversationRestore::restored && cudaDeviceSynchronize() == cudaSuccess) {
+                                        nv_ok[k] = 1;
+                                    }
+                                } else {
+                                    const ConvCheckpoint* cp_k = nullptr;
+                                    for (const auto& c : simg.checkpoints) {
+                                        if ((int64_t) c.ids.size() == t.pfx) { cp_k = &c; break; }
+                                    }
+                                    if (cp_k &&
+                                        strata::core::conversation_snapshot_restore_prefix(simg, t.pfx, *bslot_ss[k][(size_t) b], g, dr, nv_errs[k]) ==
+                                            strata::core::ConversationRestore::restored &&
+                                        checkpoint_restore(*cp_k, *bslot_ss[k][(size_t) b], g, conv_ckpt_pool_env()) &&
+                                        cudaDeviceSynchronize() == cudaSuccess) {
+                                        nv_ok[k] = 1;
+                                    }
+                                }
+                            });
+                        }
                         for (size_t k = 0; k < bslot_ss.size(); ++k) {
                             if (!nv_ok[k]) {
                                 serve_printf("ERR BADMIT_SLOT %d nvme restore failed (%s)\n", b, nv_errs[k].c_str());
@@ -20322,7 +20466,9 @@ int main(int argc, char** argv) {
                             if (all_ck_ok) {
                                 c.used = ++check_clock;
                                 sl.checks.push_back(std::move(c));
-                                constexpr size_t kMaxSlotUnpinnedChecks = 4;
+                                const size_t max_slot_unpinned_checks =
+                                    strata::core::slot_unpinned_checkpoint_cap(
+                                        o.prompt_cache, strata::core::base_clone_direct_enabled());
                                 for (;;) {
                                     size_t unpinned_cnt = 0;
                                     size_t root_idx = SIZE_MAX;
@@ -20333,7 +20479,7 @@ int main(int argc, char** argv) {
                                             root_idx = ci;
                                         }
                                     }
-                                    if (unpinned_cnt <= kMaxSlotUnpinnedChecks) break;
+                                    if (unpinned_cnt <= max_slot_unpinned_checks) break;
                                     size_t victim_idx = SIZE_MAX;
                                     for (size_t ci = 0; ci < sl.checks.size(); ++ci) {
                                         if (sl.checks[ci].pinned || ci == root_idx) continue;
@@ -20757,7 +20903,7 @@ int main(int argc, char** argv) {
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
             int req_penalty_last_n = 0;
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
-            std::string req_bias_text;
+            std::string req_bias_text, req_base_key;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
@@ -20859,6 +21005,7 @@ int main(int argc, char** argv) {
                     else if (key == "pfx") bdelta_pfx = (size_t) std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
                     else if (key == "pfx_hash") { bdelta_hash = std::strtoull(tok.c_str() + eq + 1, nullptr, 16); bdelta_has_hash = true; }
                     else if (key == "nvme_key") req_nvme_key = strata::core::NvmePersistStore::normalize_key(tok.substr(eq + 1));
+                    else if (key == "base_key") req_base_key = strata::core::NvmePersistStore::normalize_key(tok.substr(eq + 1));
                     else if (key == "base_save_key") req_base_save_key = strata::core::NvmePersistStore::normalize_key(tok.substr(eq + 1));
                     else if (key == "base_save_len") req_base_save_len = std::max<int64_t>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "img_keys") {
@@ -21570,7 +21717,62 @@ int main(int argc, char** argv) {
             }
             bool borrow = !from_ssd && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
-            if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
+            if (strata::core::base_clone_direct_enabled()) {
+                if (!from_ssd && !borrow && !req_nvme_key.empty()) {
+                    const size_t own_idx = conversations.index_of_nvme_key(req_nvme_key);
+                    if (own_idx != SIZE_MAX) {
+                        const auto* own_ep = conversations.entry_at(own_idx);
+                        if (own_ep != nullptr && !own_ep->is_immutable_base && !own_ep->pinned()) {
+                            const auto om = strata::core::conversation_image_prefix(*own_ep, ids, req_imgs, want_cvec);
+                            if (om.first >= parked.tokens && om.first > std::max(resume, slot_tokens)) {
+                                taken = strata::core::ConversationCache::Match{
+                                    own_idx, om.first, om.second, conversations.serial_at(own_idx)};
+                                incoming.emplace(conversations.take(own_idx));
+                            }
+                        }
+                    }
+                }
+                if (!from_ssd && !borrow && !incoming && nvme_persist_on && nvme_mgr.active() && !req_base_key.empty()) {
+                    if (auto base_hit = nvme_mgr.find_base_cache(req_base_key)) {
+                        const auto bm = strata::core::conversation_image_prefix(*base_hit, ids, req_imgs, want_cvec);
+                        if (bm.first > std::max(resume, slot_tokens) && bm.first >= parked.tokens) {
+                            try {
+                                base_hit->wait_all_pending();
+                                auto cloned = strata::core::NvmeIoManager::clone_saved_conversation_deep(*base_hit);
+                                cloned->nvme_key = req_nvme_key;
+                                cloned->parent_base_key = req_base_key;
+                                for (auto& c : cloned->checkpoints) c.pinned = false;
+                                for (auto& si : cloned->stage_images) for (auto& c : si.checkpoints) c.pinned = false;
+                                incoming.emplace(std::move(*cloned));
+                                taken = strata::core::ConversationCache::Match{SIZE_MAX, bm.first, bm.second, 0};
+                            } catch (const std::bad_alloc&) {}
+                        }
+                    }
+                }
+                if (!from_ssd && !borrow && !incoming && parked.tokens > std::max(resume, slot_tokens)) {
+                    if (conversations.should_protect_from_take(parked, req_nvme_key)) {
+                        if (const auto* donor_ep = conversations.find(parked.serial)) {
+                            try {
+                                donor_ep->wait_all_pending();
+                                strata::core::conversation_checkpoint_join(donor_ep->live.gdn.data());
+                                for (const auto& c : donor_ep->checkpoints)
+                                    strata::core::conversation_checkpoint_join(c.gdn.data());
+                                strata::core::conversation_park_join_for(*donor_ep);
+                                auto cloned = strata::core::NvmeIoManager::clone_saved_conversation_deep(*donor_ep);
+                                cloned->from_nvme = donor_ep->from_nvme;
+                                cloned->nvme_key = req_nvme_key;
+                                cloned->parent_base_key = donor_ep->is_immutable_base
+                                    ? donor_ep->nvme_key : donor_ep->parent_base_key;
+                                for (auto& c : cloned->checkpoints) c.pinned = false;
+                                for (auto& si : cloned->stage_images) for (auto& c : si.checkpoints) c.pinned = false;
+                                incoming.emplace(std::move(*cloned));
+                            } catch (const std::bad_alloc&) {}
+                        }
+                    } else {
+                        incoming.emplace(conversations.take(parked.index));
+                    }
+                }
+            } else if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing

@@ -2224,6 +2224,43 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_BASE_CLONE_DIRECT",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/conversation_spill.hpp",
+          "line": 627,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [
+        {
+          "file": "engine/src/core/conversation_file_test.cpp",
+          "line": 1348
+        },
+        {
+          "file": "engine/src/core/conversation_file_test.cpp",
+          "line": 1411
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "core",
+      "note": "Enable zero-copy immutable base cache lookup and intra-cohort 1x H2D + (K-1)x D2D restore into independent private slot K/V buffers, with sibling admission-pin protection and prompt-cache count alignment (opt-in; default 0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_BATCH_ADMIT",
       "backends": [
         "cuda-hip"
@@ -14547,6 +14584,43 @@
       "status": "opt-in",
       "owner": "kernels/cuda",
       "note": "[auto] documented for users (docs/AMD_HIP.md:302)",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_HOST_CCD0_AFFINITY",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/platform/aux_cpus.hpp",
+          "line": 152,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [
+        {
+          "file": "engine/src/core/home_cpus_test.cpp",
+          "line": 108
+        },
+        {
+          "file": "engine/src/core/home_cpus_test.cpp",
+          "line": 128
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "platform",
+      "note": "Under --resident-experts-only and --aux-cpus, widen the host loop thread affinity across CCD0 non-aux CPUs while placing the idle CPU pool worker onto --aux-cpus (opt-in; default 0).",
       "retire_after": "",
       "retired_in": ""
     },

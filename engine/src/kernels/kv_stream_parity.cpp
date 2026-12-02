@@ -10,6 +10,8 @@
 //   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool.
 // INT8, FP16, Q4_0 (PR #21) and hybrid K8V4 pools; K8V4's appends are the engine's folded calls (layer.cpp), its host
 // copy written through kv_hybrid_k_half / kv_hybrid_v_half.
+#if defined(__has_include) && __has_include(<cuda_runtime.h>) && !defined(STRATA_NO_CUDA_HEADERS)
+#define STRATA_KV_PARITY_HAS_CUDA 1
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -17,6 +19,9 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 
 #include <cuda_runtime.h>
+#else
+#define STRATA_KV_PARITY_HAS_CUDA 0
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -25,6 +30,13 @@
 #include <random>
 #include <set>
 #include <vector>
+
+#if !STRATA_KV_PARITY_HAS_CUDA
+int main() {
+    std::printf("kv_stream_parity: skipped (no CUDA headers)\n");
+    return 0;
+}
+#else
 
 namespace k = strata::kernels;
 
@@ -233,6 +245,66 @@ bool run(int fmt) {
         std::printf("  %s ring restore: %s\n", name, ok ? "identical" : "DIFFERS");
         if (!ok) ++bad;
     }
+
+    // 5. BaseClone 1x H2D + 3x D2D private-slot broadcast isolation (Zero-Radix):
+    //    slot 0 receives 1x H2D from host, slots 1..3 receive D2D into independent private VRAM pools;
+    //    mutating slot 1 must leave slots 0, 2, 3 bitwise identical to ref.
+    {
+        const int64_t sub_blocks = 64;
+        const int64_t sub_N = sub_blocks * s.page_size;
+        Pools slots[4];
+        for (int sl = 0; sl < 4; ++sl) slots[sl].alloc(sub_blocks, s, fmt, false);
+        int32_t* sub_ident = dalloc<int32_t>(sub_blocks);
+        std::vector<int32_t> h_ident((size_t) sub_blocks);
+        for (int64_t bi = 0; bi < sub_blocks; ++bi) h_ident[(size_t) bi] = (int32_t) bi;
+        ck(cudaMemcpy(sub_ident, h_ident.data(), h_ident.size() * 4, cudaMemcpyHostToDevice), "sub_ident");
+
+        // 1x H2D into slot 0 from host copy
+        k::kv_ring_restore(slots[0].attn(sub_ident), host.p, fmt, 0, sub_blocks, sub_blocks, s, nullptr);
+        const size_t sub_rows = (size_t) sub_blocks * s.n_head_kv * s.page_size;
+        const size_t q4_b = sub_rows * k::kv_q4_bytes_per_head((int) s.head_dim);
+        // 3x D2D into private independent slots 1..3
+        for (int sl = 1; sl < 4; ++sl) {
+            if (slots[0].p.k_pool) ck(cudaMemcpy(slots[sl].p.k_pool, slots[0].p.k_pool, sub_rows * s.head_dim * 2, cudaMemcpyDeviceToDevice), "d2d k_pool");
+            if (slots[0].p.v_pool) ck(cudaMemcpy(slots[sl].p.v_pool, slots[0].p.v_pool, sub_rows * s.head_dim * 2, cudaMemcpyDeviceToDevice), "d2d v_pool");
+            if (slots[0].p.k_q) ck(cudaMemcpy(slots[sl].p.k_q, slots[0].p.k_q, sub_rows * s.head_dim, cudaMemcpyDeviceToDevice), "d2d k_q");
+            if (slots[0].p.v_q) ck(cudaMemcpy(slots[sl].p.v_q, slots[0].p.v_q, sub_rows * s.head_dim, cudaMemcpyDeviceToDevice), "d2d v_q");
+            if (slots[0].p.k_scale) ck(cudaMemcpy(slots[sl].p.k_scale, slots[0].p.k_scale, sub_rows * 8, cudaMemcpyDeviceToDevice), "d2d k_scale");
+            if (slots[0].p.v_scale) ck(cudaMemcpy(slots[sl].p.v_scale, slots[0].p.v_scale, sub_rows * 8, cudaMemcpyDeviceToDevice), "d2d v_scale");
+            if (slots[0].p.k_q4) ck(cudaMemcpy(slots[sl].p.k_q4, slots[0].p.k_q4, q4_b, cudaMemcpyDeviceToDevice), "d2d k_q4");
+            if (slots[0].p.v_q4) ck(cudaMemcpy(slots[sl].p.v_q4, slots[0].p.v_q4, q4_b, cudaMemcpyDeviceToDevice), "d2d v_q4");
+        }
+        const int64_t wsub = std::min<int64_t>(cap, sub_N);
+        std::vector<int32_t> hids((size_t) cap), hst = {(int32_t) (sub_N - 1), (int32_t) sub_N, (int32_t) (sub_N / 4), (int32_t) wsub};
+        for (int64_t i = 0; i < wsub; ++i) hids[(size_t) i] = (int32_t) (sub_N - wsub + i);
+        ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "sub_ids");
+        ck(cudaMemcpy(steps, hst.data(), 16, cudaMemcpyHostToDevice), "sub_steps");
+
+        k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, 1, nullptr);
+        ck(cudaDeviceSynchronize(), "sub_ref");
+        ck(cudaMemcpy(a.data(), out_ref, (size_t) NH * D * 4, cudaMemcpyDeviceToHost), "sub_a");
+
+        // Corrupt/overwrite slot 1's private pool to prove slots 0, 2, 3 share zero pointers with slot 1
+        if (slots[1].p.k_pool) ck(cudaMemset(slots[1].p.k_pool, 0, sub_rows * s.head_dim * 2), "corrupt_slot1");
+        if (slots[1].p.k_q) ck(cudaMemset(slots[1].p.k_q, 0, sub_rows * s.head_dim), "corrupt_slot1");
+        if (slots[1].p.k_q4) ck(cudaMemset(slots[1].p.k_q4, 0, q4_b), "corrupt_slot1");
+        auto active_ptr = [&](const Pools& pl) -> const void* {
+            if (pl.p.k_pool) return pl.p.k_pool;
+            if (pl.p.k_q) return pl.p.k_q;
+            return pl.p.k_q4;
+        };
+        bool d2d_ok = (active_ptr(slots[0]) != active_ptr(slots[1]) &&
+                       active_ptr(slots[0]) != active_ptr(slots[2]) &&
+                       active_ptr(slots[2]) != active_ptr(slots[3]));
+        for (int sl : {0, 2, 3}) {
+            k::qsa_decode_attn_batch(q, slots[sl].attn(sub_ident), ids, steps, cap, s, scratch, out_str, 1, nullptr);
+            ck(cudaDeviceSynchronize(), "sub_sl");
+            ck(cudaMemcpy(b2.data(), out_str, (size_t) NH * D * 4, cudaMemcpyDeviceToHost), "sub_b");
+            if (std::memcmp(a.data(), b2.data(), (size_t) NH * D * 4) != 0) d2d_ok = false;
+        }
+        std::printf("  %s 1xH2D+3xD2D private-slot isolation: %s\n", name, d2d_ok ? "identical" : "DIFFERS");
+        if (!d2d_ok) ++bad;
+    }
     return bad == 0;
 }
 }  // namespace
@@ -244,3 +316,4 @@ int main() {
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
+#endif

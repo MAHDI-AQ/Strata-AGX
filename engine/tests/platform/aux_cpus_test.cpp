@@ -204,9 +204,22 @@ void test_live() { std::printf("aux_cpus_test: live placement is Linux only\n");
 
 }  // namespace
 
+void test_host_ccd0() {
+    std::vector<int> ryzen32(32);
+    for (int i = 0; i < 32; ++i) ryzen32[(size_t) i] = i;
+    std::vector<int> aux_ccd1;
+    CHECK(parse_cpu_list("8-15,24-31", aux_ccd1));
+    std::vector<int> expect_ccd0;
+    CHECK(parse_cpu_list("0-7,16-23", expect_ccd0));
+    CHECK(derive_host_ccd0_cpus(ryzen32, aux_ccd1, {}) == expect_ccd0);
+    CHECK(derive_host_ccd0_cpus({0, 1, 2, 3}, {2, 3}, {}) == (std::vector<int>{0, 1}));
+    CHECK(derive_host_ccd0_cpus({8, 9, 10, 11}, {10, 11}, {}) == (std::vector<int>{8, 9}));
+}
+
 int main() {
     test_parse();
     test_derive();
+    test_host_ccd0();
     test_live();
     if (failures) {
         std::fprintf(stderr, "aux_cpus_test: %d check(s) failed\n", failures);

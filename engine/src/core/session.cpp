@@ -581,15 +581,17 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
     // for a property that wants to hold for the whole session.
     // The host's core is the pool's reserved one: the first physical core, or the last with --host-core last (F12),
     // or the first core's SMT sibling with --host-core sibling.
-    const int host_core = strata::kernels::cpu::planned_host_core();
-    if (host_core >= 0) {
-        pinned_core = strata::kernels::cpu::pin_current_thread(host_core);
-        pinned = pinned_core.valid;
-    } else {
-        const std::vector<int> cores = strata::kernels::cpu::physical_cores(false);
-        if (!cores.empty()) {
-            pinned_core = strata::kernels::cpu::pin_current_thread(cores[0]);
+    if (!strata::aux_cpus::apply_host_ccd0_affinity()) {
+        const int host_core = strata::kernels::cpu::planned_host_core();
+        if (host_core >= 0) {
+            pinned_core = strata::kernels::cpu::pin_current_thread(host_core);
             pinned = pinned_core.valid;
+        } else {
+            const std::vector<int> cores = strata::kernels::cpu::physical_cores(false);
+            if (!cores.empty()) {
+                pinned_core = strata::kernels::cpu::pin_current_thread(cores[0]);
+                pinned = pinned_core.valid;
+            }
         }
     }
     strata::platform::name_this_thread("strata-host");
@@ -600,6 +602,7 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
 void SessionLoopScratch::free() {
     // Restores the caller's affinity on every path, including teardown: a library that silently leaves its
     // caller's thread nailed to one core is worse than one that never pinned at all.
+    strata::aux_cpus::restore_host_ccd0_affinity();
     if (pinned) {
         strata::kernels::cpu::restore_thread_affinity(pinned_core);
         pinned = false;
