@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (422)
+## Switches you can turn on (425)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -46,7 +46,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_BATCH_GROUPS` | number | NVIDIA and AMD | - |
 | `STRATA_BATCH_HANDOFF` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
 | `STRATA_BATCH_MTP` | on / off | NVIDIA and AMD, Intel Arc | [BATCHING.md](BATCHING.md), [BENCHMARKS.md](BENCHMARKS.md) |
+| `STRATA_BATCH_MTP_FUSED` | on / off | NVIDIA and AMD | - |
 | `STRATA_BATCH_MTP_MODE` | text | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
+| `STRATA_BATCH_SIDE_MIXER` | number | NVIDIA and AMD | - |
 | `STRATA_BATCH_YIELD_CHUNKS` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_BOOT_WEIGHT_CRC` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
 | `STRATA_BYIELD_SUBCHUNK` | number | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
@@ -357,6 +359,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_MERGE_SPLIT_MIN` | number | NVIDIA and AMD | - |
 | `STRATA_QSA_PROMPT_ATTN_SHARED_KV` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
 | `STRATA_QSA_ROWS_RUNS` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [AGENTS.md](../AGENTS.md) |
+| `STRATA_QSA_SCORES_META_RUN_SHARE` | number | NVIDIA and AMD | - |
 | `STRATA_QSA_SLOT_RESOLVE` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
 | `STRATA_QSA_SPLIT_ATTN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_QSA_TAU_PRUNE` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [README.md](../README.md) |

@@ -1319,11 +1319,11 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_slots_kernel(Sc
 // same level (float add commutes), the dot expression is the same text in the same file, the relu-and-add runs over the
 // heads in the same order: the same score bits.  The tail block and the +1e9 are as in the multi kernel.
 template <int NQ, bool FP16 = false>
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(const float* __restrict__ pooled,
-                                                                             const float* __restrict__ dead,
-                                                                             const float* __restrict__ q_idx,
-                                                                             const int32_t* __restrict__ steps, int nq,
-                                                                             int64_t max_blocks, float* __restrict__ out) {
+__device__ __forceinline__ void block_scores_rows_body(const float* __restrict__ pooled,
+                                                       const float* __restrict__ dead,
+                                                       const float* __restrict__ q_idx,
+                                                       const int32_t* __restrict__ steps, int nq,
+                                                       int64_t max_blocks, float* __restrict__ out) {
     __shared__ int64_t s_nkv[NQ], s_nbid[NQ];
     if (threadIdx.x < nq) {
         s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
@@ -1381,6 +1381,39 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(con
                 out[qi * max_blocks + b] = score;
             }
         }
+    }
+}
+
+template <int NQ, bool FP16 = false>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(const float* __restrict__ pooled,
+                                                                             const float* __restrict__ dead,
+                                                                             const float* __restrict__ q_idx,
+                                                                             const int32_t* __restrict__ steps, int nq,
+                                                                             int64_t max_blocks, float* __restrict__ out) {
+    block_scores_rows_body<NQ, FP16>(pooled, dead, q_idx, steps, nq, max_blocks, out);
+}
+
+// STRATA_QSA_SCORES_META_RUN_SHARE=1: intra-run idx_pooled sharing inside qsa_block_scores_meta.
+// Each run r reads sq.idx_pooled once in registers across up to MAX_NQ queries using the QSAROWS reduce-scatter
+// arithmetic (9 shuffles vs 20 + 0 query LDS vs 4x LDS.128 per block/query, bitwise-identical score bits).
+template <int MAX_NQ, bool FP16 = false>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_runs_meta_rows_kernel(
+    const BatchStepMeta* __restrict__ meta, const SlotQsaPtrs* __restrict__ slot_qsa,
+    const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
+    float* __restrict__ out) {
+    const int r = blockIdx.y;
+    if (r >= meta->n_runs) return;
+    const int first = meta->run_first[r];
+    const int ntok = meta->run_ntok[r];
+    if (ntok <= 0) return;
+    const SlotQsaPtrs& sq = slot_qsa[meta->row_slot[first]];
+    for (int off = 0; off < ntok; off += MAX_NQ) {
+        const int m = ntok - off < MAX_NQ ? (ntok - off) : MAX_NQ;
+        block_scores_rows_body<MAX_NQ, FP16>(sq.idx_pooled, sq.idx_dead,
+                                             q_idx + (size_t) (first + off) * IDX_HEADS * IDX_DIM,
+                                             steps + (size_t) (first + off) * kStepCount, m, max_blocks,
+                                             out + (size_t) (first + off) * max_blocks);
+        if (off + MAX_NQ < ntok) __syncthreads();
     }
 }
 
@@ -4205,20 +4238,43 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 void qsa_block_scores_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,
                            const int32_t* steps, int64_t cap_S, int cap_runs, int64_t max_blocks, const QsaShapes& s,
                            float* scores, void* stream, bool pooled_fp16) {
-    (void) cap_S;
     if (cap_runs <= 0 || !meta || !slot_qsa) return;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
         std::fprintf(stderr, "qsa_block_scores_meta: unsupported geometry\n");
         std::exit(1);
     }
-    const bool early = scores_early_exit();
+    static const int run_share = [] {
+        const char* v = std::getenv("STRATA_QSA_SCORES_META_RUN_SHARE");
+        return v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
+    }();
     const dim3 grid(256u, (unsigned) cap_runs);
-    if (pooled_fp16)
-        block_scores_runs_meta_kernel<true><<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
-            meta, slot_qsa, q_idx, steps, max_blocks, scores, early);
-    else
-        block_scores_runs_meta_kernel<false><<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
-            meta, slot_qsa, q_idx, steps, max_blocks, scores, early);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (run_share > 0) {
+        const bool nq2 = (cap_S <= 2 || run_share == 2);
+        if (pooled_fp16) {
+            if (nq2)
+                block_scores_runs_meta_rows_kernel<2, true><<<grid, SCORE_WARPS * 32, 0, st>>>(
+                    meta, slot_qsa, q_idx, steps, max_blocks, scores);
+            else
+                block_scores_runs_meta_rows_kernel<4, true><<<grid, SCORE_WARPS * 32, 0, st>>>(
+                    meta, slot_qsa, q_idx, steps, max_blocks, scores);
+        } else {
+            if (nq2)
+                block_scores_runs_meta_rows_kernel<2, false><<<grid, SCORE_WARPS * 32, 0, st>>>(
+                    meta, slot_qsa, q_idx, steps, max_blocks, scores);
+            else
+                block_scores_runs_meta_rows_kernel<4, false><<<grid, SCORE_WARPS * 32, 0, st>>>(
+                    meta, slot_qsa, q_idx, steps, max_blocks, scores);
+        }
+    } else {
+        const bool early = scores_early_exit();
+        if (pooled_fp16)
+            block_scores_runs_meta_kernel<true><<<grid, SCORE_WARPS * 32, 0, st>>>(
+                meta, slot_qsa, q_idx, steps, max_blocks, scores, early);
+        else
+            block_scores_runs_meta_kernel<false><<<grid, SCORE_WARPS * 32, 0, st>>>(
+                meta, slot_qsa, q_idx, steps, max_blocks, scores, early);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_meta: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
