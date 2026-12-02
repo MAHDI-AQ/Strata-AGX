@@ -43,6 +43,13 @@
 
 **Test setup (`2026-12-01`):** `4× NVIDIA RTX 4090` (`sm_89`, PCIe Gen4, `96 GiB` total VRAM) · `Qwen3.8-Flash-Next IQ3_S` · `512K` max context (`8×512K @ 288K` resident KV) · `8` concurrent agent slots · Best-configured upstream Vanilla [`Niko1221/Strata` `58ee32277`](https://github.com/Niko1221/Strata/commit/58ee3227720629ff2e41d640165ebe89c880dfef) (`64` upstream env vars, `48` config CLI flags) vs. `Strata-AGX` `d18a4209d` (`187` env vars, `56` config CLI flags).
 
+## Post-v144 (`v0.2.17-agx`) Highlights
+
+- **262K Concurrent Decode (`SD_r262144`):** Up to **`755 tok/s`** (`c=8` greedy; `745.07 tok/s` clean-binary `greedy00`, `723.84 tok/s` at `320K` resident) and **`209.39 tok/s`** (`c=1`).
+- **320K Resident KV (`--kv-resident 327680 --kv q4_0`):** Cumulative `320K` fast gate passes with `>= 918 MiB` free VRAM floor across all 4 GPUs, `0` leaks, and `0.0 MB` expert reads.
+- **Session & Cold-Start Speedups:** `BaseClone` **`3×`** faster (`16K` `3.03×` / `3.15×` `warm_c1`, `65K` `2.91×` / `2.69×` `warm_c1`); `400K` NVMe-warm TTFT **`< 3.0 s`** (`2.88–2.99 s` interleaved A/B; `384.61 ms` warm `77.69×`).
+- **Full Quality & Parity:** `Suite A 16/16 KL=0` (`top1=100.00%`, `ΔPPL=+0.000%`), `QA-2 3996/3996` (`zh/ja/es/fr`, `KL_mean=0.000000`), `Challenge-20 20/20` (`100%`), and `EvalPlus 12/12` (`100%`).
+
 | Workload / Metric | Best Vanilla (`58ee32277`) | Best `Strata-AGX` (`d18a4209d`) | Delta / Speedup |
 | --- | --- | --- | --- |
 | **Boot Footprint (`VmRSS` / `MemAvail` / `min_vram`)** | `52.57 GiB` / `38.16 GiB` / `1,340 MiB` | **`12.53 GiB`** / **`71.79 GiB`** / **`2,590 MiB`** | **`-40.04 GiB`** RSS (`-76.2%`), **`+1,250 MiB`** VRAM |
