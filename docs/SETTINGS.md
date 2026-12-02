@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (418)
+## Switches you can turn on (420)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -35,6 +35,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_AUX_CPUS` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_AUX_STAGER` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md) |
 | `STRATA_BASE_CLONE_CACHE` | on / off | NVIDIA and AMD | - |
+| `STRATA_BASE_CLONE_DIRECT` | on / off | NVIDIA and AMD | - |
 | `STRATA_BATCH_ADMIT` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [BENCHMARKS.md](BENCHMARKS.md), [2026-11-27-badmit-stage2.md](bench-results/2026-11-27-badmit-stage2.md) |
 | `STRATA_BATCH_ADMIT_MAX` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [2026-11-27-badmit-stage2.md](bench-results/2026-11-27-badmit-stage2.md) |
 | `STRATA_BATCH_ADMIT_MAX_DELTA` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
@@ -129,6 +130,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HIP_ADAPT_KERNEL_COPY` | on / off | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-07-rdna2-qsa-select-simt/README.md) |
 | `STRATA_HIP_ROUTER_OLD` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_HIP_WMMA_MIN_Q` | number | AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_HOST_CCD0_AFFINITY` | on / off | NVIDIA and AMD | - |
 | `STRATA_HOST_CORE` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_I8_DBG` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
 | `STRATA_I8_GRF` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |

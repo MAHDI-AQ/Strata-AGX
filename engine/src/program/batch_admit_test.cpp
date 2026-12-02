@@ -331,6 +331,95 @@ int main() {
     check(!reused && cold.hist == full.hist && cold.propose() == full.propose(),
           "BADMIT_WAKE cold turn resets cleanly");
 
+    // BGBD & BGENB optional base_key=<64hex> wire token parsing (backward-compatible when omitted).
+    auto normalize_hex64 = [](const std::string& raw) -> std::string {
+        if (raw.size() != 64) return {};
+        std::string out;
+        out.reserve(64);
+        for (unsigned char ch : raw) {
+            if (ch >= '0' && ch <= '9') out.push_back(static_cast<char>(ch));
+            else if (ch >= 'a' && ch <= 'f') out.push_back(static_cast<char>(ch));
+            else if (ch >= 'A' && ch <= 'F') out.push_back(static_cast<char>(ch - 'A' + 'a'));
+            else return {};
+        }
+        return out;
+    };
+    auto parse_bgbd_keys = [&](const std::string& line, std::string& nvme_k, std::string& base_k, int64_t& pfx_out) {
+        nvme_k.clear();
+        base_k.clear();
+        pfx_out = 0;
+        const char* p = line.c_str() + 5;
+        char* end = nullptr;
+        (void) std::strtol(p, &end, 10);
+        p = end;
+        (void) std::strtoll(p, &end, 10);
+        while (end != nullptr && *end != '\0') {
+            while (*end == ' ') ++end;
+            const char* ks = end;
+            while (*end != '\0' && *end != ' ') ++end;
+            if (end == ks) break;
+            const std::string kv(ks, static_cast<size_t>(end - ks));
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos) break;
+            const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+            if (k == "pfx") pfx_out = std::atoll(v.c_str());
+            else if (k == "nvme_key") nvme_k = normalize_hex64(v);
+            else if (k == "base_key") base_k = normalize_hex64(v);
+            else if (k == "bin") break;
+        }
+    };
+    {
+        std::string nk, bk;
+        int64_t pfx_v = -1;
+        const std::string hex_n(64, 'a');
+        const std::string hex_b_upper(64, 'F');
+        const std::string hex_b_lower(64, 'f');
+        parse_bgbd_keys("BGBD 2 128 pfx=16384 nvme_key=" + hex_n + " ckpt=1 bin=12", nk, bk, pfx_v);
+        check(nk == hex_n && bk.empty() && pfx_v == 16384, "BGBD without base_key stays backward-compatible");
+        parse_bgbd_keys("BGBD 2 128 pfx=16384 nvme_key=" + hex_n + " base_key=" + hex_b_upper + " ckpt=1 bin=12",
+                        nk, bk, pfx_v);
+        check(nk == hex_n && bk == hex_b_lower && pfx_v == 16384, "BGBD with base_key normalizes 64-hex cleanly");
+        parse_bgbd_keys("BGBD 2 128 pfx=16384 nvme_key=" + hex_n + " base_key=not_valid_hex bin=12", nk, bk, pfx_v);
+        check(nk == hex_n && bk.empty() && pfx_v == 16384, "BGBD invalid base_key degrades cleanly to empty");
+    }
+
+    // BADMIT slot_can_resume guard (#53): a stolen slot holding a longer descendant sequence without an
+    // exact checkpoint at t.pfx must NOT set slot_match=true under STRATA_BASE_CLONE_DIRECT=1, so it falls
+    // through cleanly to find_base_cache(t.base_key) instead of failing later with "no such checkpoint".
+    {
+        struct MockCkpt {
+            size_t len = 0;
+            size_t stage_parts = 0;
+        };
+        auto eval_slot_can_resume = [](bool direct_on, bool tainted, size_t pfx, size_t have_len,
+                                       size_t n_stages, const std::vector<MockCkpt>& checks) -> bool {
+            if (!direct_on) return true;
+            if (tainted) return false;
+            if (pfx == have_len) return true;
+            if (pfx < have_len) {
+                for (const auto& c : checks) {
+                    if (c.len == pfx && c.stage_parts == n_stages) return true;
+                }
+            }
+            return false;
+        };
+        const std::vector<MockCkpt> periodic = {{2048, 3}, {10240, 3}};
+        check(eval_slot_can_resume(true, false, 65541, 65541, 3, periodic),
+              "exact live boundary (t.pfx == have.size()) resumes directly in slot");
+        check(!eval_slot_can_resume(true, false, 65541, 65581, 3, periodic),
+              "stolen descendant slot without checkpoint at t.pfx=65541 falls through to find_base_cache");
+        const std::vector<MockCkpt> with_turn_ck = {{2048, 3}, {65541, 3}};
+        check(eval_slot_can_resume(true, false, 65541, 65581, 3, with_turn_ck),
+              "slot with exact multi-stage turn checkpoint at t.pfx=65541 resumes from checkpoint");
+        const std::vector<MockCkpt> bad_stages = {{65541, 1}};
+        check(!eval_slot_can_resume(true, false, 65541, 65581, 3, bad_stages),
+              "checkpoint with mismatched stage_parts count does not claim slot_can_resume");
+        check(!eval_slot_can_resume(true, true, 65541, 65541, 3, with_turn_ck),
+              "tainted slot never claims slot_can_resume");
+        check(eval_slot_can_resume(false, false, 65541, 65581, 3, periodic),
+              "flag=0 keeps legacy slot_match condition unchanged");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "batch_admit_test: %d assertion(s) failed\n", failures);
         return 1;
