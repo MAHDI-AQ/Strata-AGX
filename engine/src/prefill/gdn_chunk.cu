@@ -145,8 +145,9 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
         const float* Pp = P + ((size_t) ch * HV + hh) * CH * CH;
         // stage the two 64x64 tiles and the per-token decay factors (exp(c_t), exp(sigma - c_t))
         for (int i = threadIdx.x; i < CH * CH; i += blockDim.x) {
-            As[i / CH][i % CH] = Ap[i];
-            Ps[i / CH][i % CH] = Pp[i];
+            const int ti = i / CH, si = i % CH;
+            As[ti][si] = (si < ti) ? Ap[i] : 0.0f;
+            Ps[ti][si] = (si <= ti) ? Pp[i] : 0.0f;
         }
         if (threadIdx.x < CH) {
             const float gc = gcum[(base + threadIdx.x) * HV + hh];
@@ -204,6 +205,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
 #pragma unroll
             for (int r = 0; r < NS; ++r) W[r] = fmaf(kt[r], ds, W[r]);
         }
+        __syncthreads();
     }
 #pragma unroll
     for (int r = 0; r < NS; ++r) state[((size_t) (w * NS + r) * HV + hh) * S + col] = W[r];
@@ -429,6 +431,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_wmma_kernel(float* __restrict__
                 }
             } }
         }
+        __syncthreads();
     }
     // the state slice out through smem as well
 #pragma unroll
@@ -474,6 +477,9 @@ struct Ws {
                          cudaGetErrorString(cudaGetLastError()));
             std::exit(1);
         }
+        cudaMemset(A, 0, mat * sizeof(float));
+        cudaMemset(P, 0, mat * sizeof(float));
+        cudaMemset(gcum, 0, (size_t) chunks * CH * HV * sizeof(float));
     }
     ~Ws() {
         // A prompt's stage threads are created per request (std::async in the layer split): without this, each
