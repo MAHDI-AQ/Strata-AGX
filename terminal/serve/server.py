@@ -539,6 +539,15 @@ except ValueError:
 ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
 ADMIT_FIFO = os.environ.get("STRATA_ADMIT_FIFO", "0").strip() == "1"
 
+def _parse_prep_window_ms_env() -> int:
+    raw = (os.environ.get("STRATA_BATCH_ADMIT_PREP_WINDOW_MS") or "").strip().lower()
+    if not raw or raw in ("0", "off", "false", "no"):
+        return 0
+    if raw in ("on", "true", "yes"):
+        return 80
+    return max(0, min(5000, int(raw)))
+
+
 # STRATA_BATCH_ADMIT (strictly opt-in, default OFF): protocol-level cohort admission.  When off,
 # none of the values below are read by a request and the wire path is byte-identical to baseline.
 try:
@@ -547,18 +556,54 @@ try:
     BATCH_ADMIT_MAX = max(2, min(64, int(os.environ.get("STRATA_BATCH_ADMIT_MAX") or 8)))
     BATCH_ADMIT_MAX_DELTA = max(256, int(os.environ.get("STRATA_BATCH_ADMIT_MAX_DELTA") or 2048))
     BATCH_ADMIT_WAKE = os.environ.get("STRATA_BATCH_ADMIT_WAKE", "0").strip() == "1"
+    BADMIT_STEAL_IDLE_LEASE = os.environ.get("STRATA_BADMIT_STEAL_IDLE_LEASE", "0").strip() == "1"
+    BATCH_ADMIT_PREP_WINDOW_MS = _parse_prep_window_ms_env()
+    SLOT_HELD_FAST_META = os.environ.get("STRATA_SLOT_HELD_FAST_META", "0").strip() == "1"
+    HASH_V2_PREHYDRATE = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
 except ValueError:
     BATCH_ADMIT = False
     BATCH_ADMIT_WINDOW_MS = 12
     BATCH_ADMIT_MAX = 8
     BATCH_ADMIT_MAX_DELTA = 2048
     BATCH_ADMIT_WAKE = False
+    BADMIT_STEAL_IDLE_LEASE = False
+    BATCH_ADMIT_PREP_WINDOW_MS = 0
+    SLOT_HELD_FAST_META = False
+    HASH_V2_PREHYDRATE = False
+
+
+def _badmit_steal_idle_lease_on() -> bool:
+    if "STRATA_BADMIT_STEAL_IDLE_LEASE" in os.environ:
+        return os.environ["STRATA_BADMIT_STEAL_IDLE_LEASE"].strip() == "1"
+    return bool(BADMIT_STEAL_IDLE_LEASE)
+
+
+def _batch_admit_prep_window_ms() -> int:
+    if "STRATA_BATCH_ADMIT_PREP_WINDOW_MS" in os.environ:
+        try:
+            return _parse_prep_window_ms_env()
+        except ValueError:
+            return 0
+    return max(0, int(BATCH_ADMIT_PREP_WINDOW_MS or 0))
+
+
+def _slot_held_fast_meta_on() -> bool:
+    if "STRATA_SLOT_HELD_FAST_META" in os.environ:
+        return os.environ["STRATA_SLOT_HELD_FAST_META"].strip() == "1"
+    return bool(SLOT_HELD_FAST_META)
+
+
+def _hash_v2_prehydrate_on() -> bool:
+    if "STRATA_HASH_V2_PREHYDRATE" in os.environ:
+        return os.environ["STRATA_HASH_V2_PREHYDRATE"].strip() == "1"
+    return bool(HASH_V2_PREHYDRATE)
 
 
 def _refresh_env_settings() -> None:
     """Re-read module-level STRATA_* globals after _main() injects cfg['env'] into os.environ."""
     global ADMIT_SHORT_FIRST, ADMIT_MAX_WAIT_S, ADMIT_FIFO
     global BATCH_ADMIT, BATCH_ADMIT_WINDOW_MS, BATCH_ADMIT_MAX, BATCH_ADMIT_MAX_DELTA, BATCH_ADMIT_WAKE
+    global BADMIT_STEAL_IDLE_LEASE, BATCH_ADMIT_PREP_WINDOW_MS, SLOT_HELD_FAST_META, HASH_V2_PREHYDRATE
     global STREAM_WRITE_TIMEOUT_S, ENGINE_STALL_S, VISION_READY_S, VISION_ENCODE_S, ENGINE_READY_S, PEER_STALL_S, START_RETRIES
     global COALESCE_PREFILL, COALESCE_TOKENS, COALESCE_WAIT_MS, COALESCE_MIN_REQS, COALESCE_BURST_MS
     try:
@@ -573,12 +618,20 @@ def _refresh_env_settings() -> None:
         BATCH_ADMIT_MAX = max(2, min(64, int(os.environ.get("STRATA_BATCH_ADMIT_MAX") or 8)))
         BATCH_ADMIT_MAX_DELTA = max(256, int(os.environ.get("STRATA_BATCH_ADMIT_MAX_DELTA") or 2048))
         BATCH_ADMIT_WAKE = os.environ.get("STRATA_BATCH_ADMIT_WAKE", "0").strip() == "1"
+        BADMIT_STEAL_IDLE_LEASE = os.environ.get("STRATA_BADMIT_STEAL_IDLE_LEASE", "0").strip() == "1"
+        BATCH_ADMIT_PREP_WINDOW_MS = _parse_prep_window_ms_env()
+        SLOT_HELD_FAST_META = os.environ.get("STRATA_SLOT_HELD_FAST_META", "0").strip() == "1"
+        HASH_V2_PREHYDRATE = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
     except ValueError:
         BATCH_ADMIT = False
         BATCH_ADMIT_WINDOW_MS = 12
         BATCH_ADMIT_MAX = 8
         BATCH_ADMIT_MAX_DELTA = 2048
         BATCH_ADMIT_WAKE = False
+        BADMIT_STEAL_IDLE_LEASE = False
+        BATCH_ADMIT_PREP_WINDOW_MS = 0
+        SLOT_HELD_FAST_META = False
+        HASH_V2_PREHYDRATE = False
     STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
     ENGINE_STALL_S = _timeout_env("STRATA_ENGINE_STALL_S", 90.0)
     VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
@@ -1132,6 +1185,23 @@ class SessionLeaseRegistry:
                         info["expires_at"] = now + self.ram_ttl
             return active
 
+    def get_leased_slots_last_accessed(self) -> dict[int, float]:
+        """Thread-safe snapshot of `{slot: last_accessed}` for active Tier-1 VRAM leases."""
+        now = time.time()
+        with self.lock:
+            out: dict[int, float] = {}
+            for _sid, info in list(self.leases.items()):
+                if info.get("tier") == "vram" and info.get("slot") is not None:
+                    if info.get("expires_at", 0) > now:
+                        la = info.get("last_accessed")
+                        if la is not None:
+                            out[int(info["slot"])] = float(la)
+                    else:
+                        info["tier"] = "ram"
+                        info["slot"] = None
+                        info["expires_at"] = now + self.ram_ttl
+            return out
+
     def get_session_tier(self, session_id: str) -> tuple[str, dict | None]:
         """Queries whether a session lives in Tier 1 (VRAM), Tier 2 (RAM), or Tier 3 (NVMe)."""
         if not session_id:
@@ -1328,7 +1398,7 @@ class AdmitTicket:
     never touches `ctl` or the shared control queues itself."""
     __slots__ = ("entry", "cancel", "prompt", "plen", "opts", "session_id", "max_new", "slot",
                  "held_crc", "pfx", "delta_prev_len", "delta_prev_crc", "born", "state",
-                 "ready_ev", "outcome")
+                 "ready_ev", "outcome", "admit_done")
 
     def __init__(self, entry, cancel, prompt, plen, opts, session_id, max_new, born):
         self.entry = entry
@@ -1347,6 +1417,63 @@ class AdmitTicket:
         self.state = "waiting"
         self.ready_ev = threading.Event()
         self.outcome = None
+        self.admit_done = None
+
+
+class AdmissionPrepGuard:
+    """Idempotent guard keeping an arriving request visible in `engine._pre_admit` across
+    `prepare -> session resolve -> extract_base_prefix -> _pre_admit_nvme` until atomic handoff
+    inside `_take_control` (or `try/finally` cleanup on early error, cancel, or non-batch path)."""
+    __slots__ = ("engine", "_active", "_lock")
+
+    def __init__(self, engine) -> None:
+        self.engine = engine
+        self._active = False
+        self._lock = threading.Lock()
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def enter(self) -> "AdmissionPrepGuard":
+        eng = self.engine
+        if (BATCH_ADMIT and BATCH_ADMIT_WAKE and isinstance(eng, StrataEngine)
+                and getattr(eng, "batch", 0) > 0):
+            with self._lock:
+                if not self._active:
+                    self._active = True
+                    eng.begin_prepare()
+        return self
+
+    def release(self, *, under_slot_cv: bool = False) -> bool:
+        with self._lock:
+            if not self._active:
+                return False
+            self._active = False
+        eng = self.engine
+        if eng is not None:
+            if under_slot_cv:
+                eng._pre_admit = max(0, getattr(eng, "_pre_admit", 0) - 1)
+                eng.slot_cv.notify_all()
+            else:
+                eng.end_prepare()
+        return True
+
+    def __enter__(self) -> "AdmissionPrepGuard":
+        return self.enter()
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.release(under_slot_cv=False)
+        return False
+
+
+def _release_prep_guard(cancel, *, under_slot_cv: bool = False) -> bool:
+    if cancel is None:
+        return False
+    guard = getattr(cancel, "_strata_prep_guard", None)
+    if isinstance(guard, AdmissionPrepGuard):
+        return guard.release(under_slot_cv=under_slot_cv)
+    return False
 
 
 class StrataEngine:
@@ -1628,6 +1755,7 @@ class StrataEngine:
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_held_crc: list[tuple[int, int] | None] = [None] * self.batch
+        self.slot_held_meta: list[tuple[int, int, int, int] | None] = [None] * self.batch
         self.session_leases = SessionLeaseRegistry(default_ttl=180.0)
         if env:
             for k, v in env.items():
@@ -1842,27 +1970,32 @@ class StrataEngine:
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
         self.info = {**info, **self.info}
 
-    def _parse_done(self, line):
+    @staticmethod
+    def _parse_done_dict(line: str) -> dict:
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
+        d: dict = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+                   "decode_ms": float(f[4]), "finish": f[5]}
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+            d.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
+            d.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
+            d.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
         if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
+            d.update(prompt_read=int(f[14]))
         if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
+            d.update(offloaded=int(f[15]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
             if eq and key in ("chunk", "experts_streamed"):
                 try:
-                    self.last[key] = int(value)
+                    d[key] = int(value)
                 except ValueError:
                     pass
+        return d
+
+    def _parse_done(self, line):
+        self.last = self._parse_done_dict(line)
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -2364,19 +2497,84 @@ class StrataEngine:
             crc_list.extend([None] * (slot + 1 - len(crc_list)))
         return crc_list
 
+    def _ensure_slot_held_meta(self, slot: int) -> list[tuple[int, int, int, int] | None]:
+        meta_list = getattr(self, "slot_held_meta", None)
+        if meta_list is None:
+            meta_list = [None] * max(len(getattr(self, "slot_held", ())), slot + 1)
+            self.slot_held_meta = meta_list
+        elif slot >= len(meta_list):
+            meta_list.extend([None] * (slot + 1 - len(meta_list)))
+        return meta_list
+
+    @staticmethod
+    def _scan_last_turn_idx(tokens: list[int], turn_id: int, start_floor: int = 0, fallback: int = 0) -> int:
+        for idx in range(len(tokens) - 1, start_floor - 1, -1):
+            if tokens[idx] == turn_id:
+                return idx
+        return fallback
+
     def _set_slot_held(self, slot: int, tokens: list[int],
                        prev_len: int = 0, prev_crc: int | None = None) -> None:
         self.slot_held[slot] = tokens
         crc_list = self._ensure_slot_held_crc(slot)
+        fast_meta_on = _slot_held_fast_meta_on()
+        meta_list = self._ensure_slot_held_meta(slot) if (fast_meta_on or getattr(self, "slot_held_meta", None) is not None) else None
         if not tokens or array.array("i").itemsize != 4:
             crc_list[slot] = None
+            if meta_list is not None:
+                meta_list[slot] = None
             return
+        prev_meta = meta_list[slot] if (fast_meta_on and meta_list is not None) else None
         if prev_crc is not None and 0 < prev_len <= len(tokens):
             delta = tokens[prev_len:]
             crc = (zlib.crc32(array.array("i", delta).tobytes(), prev_crc) & 0xFFFFFFFF) if delta else prev_crc
             crc_list[slot] = (len(tokens), crc)
+            if fast_meta_on and meta_list is not None:
+                tlen = len(tokens)
+                turn_id = getattr(self, "TURN_ID", -1)
+                if prev_meta is not None and prev_meta[0] == prev_len:
+                    p64 = prev_meta[1] if prev_len >= 64 else _tokens_prefix64_hash64(tokens)
+                    last_t = self._scan_last_turn_idx(tokens, turn_id, start_floor=prev_len, fallback=prev_meta[3]) if turn_id >= 0 else 0
+                else:
+                    p64 = _tokens_prefix64_hash64(tokens)
+                    last_t = self._scan_last_turn_idx(tokens, turn_id) if turn_id >= 0 else 0
+                meta_list[slot] = (tlen, p64, crc, last_t)
+            elif meta_list is not None:
+                meta_list[slot] = None
             return
-        crc_list[slot] = (len(tokens), zlib.crc32(array.array("i", tokens).tobytes()) & 0xFFFFFFFF)
+        crc = zlib.crc32(array.array("i", tokens).tobytes()) & 0xFFFFFFFF
+        crc_list[slot] = (len(tokens), crc)
+        if fast_meta_on and meta_list is not None:
+            turn_id = getattr(self, "TURN_ID", -1)
+            meta_list[slot] = (
+                len(tokens),
+                _tokens_prefix64_hash64(tokens),
+                crc,
+                self._scan_last_turn_idx(tokens, turn_id) if turn_id >= 0 else 0,
+            )
+        elif meta_list is not None:
+            meta_list[slot] = None
+
+    def _get_slot_held_meta(self, slot: int, held_snap: list[int]) -> tuple[int, int, int, int]:
+        meta_list = self._ensure_slot_held_meta(slot)
+        cached = meta_list[slot]
+        hlen = len(held_snap)
+        if (
+            cached is not None
+            and cached[0] == hlen
+            and (hlen == 0 or _tokens_prefix64_hash64(held_snap) == cached[1])
+        ):
+            return cached
+        crc = self._get_slot_held_crc(slot, held_snap)
+        turn_id = getattr(self, "TURN_ID", -1)
+        meta = (
+            hlen,
+            _tokens_prefix64_hash64(held_snap),
+            crc,
+            self._scan_last_turn_idx(held_snap, turn_id) if turn_id >= 0 else 0,
+        )
+        meta_list[slot] = meta
+        return meta
 
     def _get_slot_held_crc(self, slot: int, held_snap: list[int]) -> int:
         crc_list = self._ensure_slot_held_crc(slot)
@@ -2588,11 +2786,14 @@ class StrataEngine:
         retried: set[int] = set()
         want_retry: set[int] = set()
         retry_tickets: list = []
+        pending_done = None
         last_rx = beat = time.monotonic()
         limit = max(10.0, float(ENGINE_STALL_S or 30.0))
 
         def finish_retries():
             """Send queued cold retries, now that every earlier BADM has been consumed."""
+            nonlocal pending_done
+            pending_done = None
             keep = []
             for t in retry_tickets:
                 if t.cancel.is_set() or t.slot in cancelled_slots:
@@ -2608,10 +2809,11 @@ class StrataEngine:
                 t.held_crc = 0
                 t.delta_prev_len = 0
                 t.delta_prev_crc = None
+                t.admit_done = None
                 pending[t.slot] = t
             if keep:
                 self._send_batch_admit([(t.slot,
-                    f"BGBD {t.slot} {t.max_new}{t.opts}{self._nvme_ipc_opts(t.cancel, is_badmit=True, include_base_save=True)} pfx=0 pfx_hash=00000000",
+                    f"BGBD {t.slot} {t.max_new}{t.opts}{self._nvme_ipc_opts(t.cancel, is_badmit=True, include_base_save=True, include_base_clone=False)} pfx=0 pfx_hash=00000000",
                     t.prompt) for t in keep])
 
         try:
@@ -2656,6 +2858,7 @@ class StrataEngine:
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
                 f = line.split()
                 if line.startswith("BADM "):
+                    done_for_slot, pending_done = pending_done, None
                     try:
                         slot = int(f[1])
                     except (IndexError, ValueError):
@@ -2670,6 +2873,7 @@ class StrataEngine:
                             self._free_admit_slot(t)
                         self._set_admit_outcome(t, "cancel")
                     elif status == "1":
+                        t.admit_done = done_for_slot
                         self._release_base_singleflight(self, t.cancel)
                         self._set_admit_outcome(t, "cohort")
                     elif slot in want_retry and slot not in retried:
@@ -2691,6 +2895,7 @@ class StrataEngine:
                 elif line.startswith("ERR BADMIT_SLOT"):
                     continue                            # its BADM 0 is still coming
                 elif line.startswith("ERR"):
+                    pending_done = None
                     self._raise_if_fatal_gpu(line)
                     for t in retry_tickets:
                         self._free_admit_slot(t)
@@ -2704,11 +2909,12 @@ class StrataEngine:
                         self._set_admit_outcome(t, "serial")
                     return
                 elif line.startswith("DONE"):
-                    # One partial DONE immediately precedes each cohort member's BADM.
+                    # One partial DONE immediately precedes each cohort member's BADM; capture
+                    # per-ticket without mutating thread-local self.last on the leader.
                     try:
-                        self._parse_done(line)
+                        pending_done = self._parse_done_dict(line)
                     except (ValueError, IndexError):
-                        pass
+                        pending_done = None
                     self._last_done = line
                     continue
         except GeneratorExit:
@@ -2726,8 +2932,10 @@ class StrataEngine:
         write BADMIT+BGBD atomically, then drain all outcomes.  Caller holds ctl and releases it
         exactly once after this returns.  Returns True when the leader's own slot was admitted."""
         window = BATCH_ADMIT_WINDOW_MS / 1000.0
+        prep_ms = _batch_admit_prep_window_ms() if BATCH_ADMIT_WAKE else 0
         started = time.monotonic()
         deadline = started + window
+        prep_deadline = started + max(window, prep_ms / 1000.0) if prep_ms > 0 else deadline
         while True:
             with self.slot_cv:
                 cand = [t for t in self._admit_tickets
@@ -2736,36 +2944,69 @@ class StrataEngine:
                 recent = sum(1 for ts in self.arrivals if now - ts <= window)
                 enough = len(cand) >= min(BATCH_ADMIT_MAX, max(1, self.batch))
                 pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
-                if enough or now >= deadline or (len(cand) < 2 and self.waiting == 0
-                                                 and pre_admit == 0 and recent < 2):
+                eff_deadline = prep_deadline if (prep_ms > 0 and pre_admit > 0) else deadline
+                if (enough or now >= eff_deadline
+                        or (lead is not None and lead.cancel.is_set())
+                        or (len(cand) < 2 and self.waiting == 0
+                            and pre_admit == 0 and recent < 2)):
                     break
-                self.slot_cv.wait(timeout=min(0.05, max(0.001, deadline - now)))
+                self.slot_cv.wait(timeout=min(0.05, max(0.001, eff_deadline - now)))
         if ADMIT_SHORT_FIRST > 0:
             cand.sort(key=lambda t: (0 if t.plen <= ADMIT_SHORT_FIRST else 1, t.born))
         window_ms = (time.monotonic() - started) * 1000.0
         claimed_at = time.monotonic()
         chosen: list = []
         chosen_slots: set[int] = set()
+        stolen_idle_leases: list[tuple[int, str]] = []
         with self.slot_cv:
             nvme_persist_on = self._engine_nvme_flag("STRATA_NVME_PERSIST", "0")
-            for t in cand[:BATCH_ADMIT_MAX]:
-                eff = self._estimate_uncached_len(t.prompt, session_id=t.session_id)
-                hyd = int(getattr(t.cancel, "_strata_nvme_hydrated_tokens", 0) or 0) if nvme_persist_on else 0
-                if 0 < hyd < len(t.prompt):
-                    eff = min(eff, max(1, len(t.prompt) - hyd))
-                if eff > BATCH_ADMIT_MAX_DELTA and len(t.prompt) > BATCH_ADMIT_MAX_DELTA:
-                    continue
-                try:
-                    allow_steal = os.environ.get("STRATA_STRICT_SESSION_LEASE") != "1"
-                except Exception:
-                    allow_steal = True
-                slot = self.pick_slot(t.prompt, session_id=t.session_id, allow_lease_steal=allow_steal,
-                                      allow_nvme_promote=False)
+            steal_idle_on = _badmit_steal_idle_lease_on()
+            fast_meta_on = _slot_held_fast_meta_on()
+            try:
+                allow_steal_pass1 = os.environ.get("STRATA_STRICT_SESSION_LEASE") != "1"
+            except Exception:
+                allow_steal_pass1 = True
+
+            def _try_claim_ticket(t, hyd: int, *, allow_steal_flag: bool, is_steal_pass: bool) -> bool:
+                active_before = (
+                    self.session_leases.get_leased_slots()
+                    if (is_steal_pass and hasattr(self, "session_leases") and self.session_leases is not None)
+                    else None
+                )
+                slot = self.pick_slot(
+                    t.prompt,
+                    session_id=t.session_id,
+                    allow_lease_steal=allow_steal_flag,
+                    allow_nvme_promote=False,
+                )
                 if slot is None or slot in chosen_slots:
-                    continue
-                held = list(self.slot_held[slot]) if self.slot_held[slot] else []
-                pfx = len(held) if held and t.prompt[:len(held)] == held else 0
-                pfx_crc = self._get_slot_held_crc(slot, held) if pfx else 0
+                    return False
+                displaced_sid = ""
+                if active_before is not None:
+                    owner_sid = active_before.get(slot, "")
+                    if owner_sid and owner_sid != (t.session_id or ""):
+                        displaced_sid = owner_sid
+                pfx = 0
+                pfx_crc = 0
+                if not displaced_sid:
+                    h_ref = self.slot_held[slot]
+                    if h_ref:
+                        if fast_meta_on:
+                            meta_s = self._get_slot_held_meta(slot, h_ref)
+                            hlen = meta_s[0]
+                            if (
+                                0 < hlen <= len(t.prompt)
+                                and (hlen < 64 or _tokens_prefix64_hash64(t.prompt) == meta_s[1])
+                                and t.prompt[hlen - 1] == h_ref[hlen - 1]
+                                and t.prompt[:hlen] == h_ref
+                            ):
+                                pfx = hlen
+                                pfx_crc = meta_s[2]
+                        else:
+                            held = list(h_ref)
+                            if t.prompt[:len(held)] == held:
+                                pfx = len(held)
+                                pfx_crc = self._get_slot_held_crc(slot, held)
                 if pfx == 0 and hyd > 0:
                     if hyd < len(t.prompt):
                         exp_seq = int(getattr(t.cancel, "_strata_expected_seq", 0) or 0)
@@ -2783,9 +3024,9 @@ class StrataEngine:
                     if pfx == 0:
                         # Hydrated session without proven full-prefix CRC match (e.g. explicit-ID Turn 2 or
                         # <think>-stripped Turn 2 needing checkpoint rewind): route cleanly to BGENB.
-                        continue
+                        return True
                 if len(t.prompt) - pfx > BATCH_ADMIT_MAX_DELTA:
-                    continue                            # no claim: leave t for the serial BGENB fallback
+                    return True                         # no claim: leave t for the serial BGENB fallback
                 chosen_slots.add(slot)
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
@@ -2799,6 +3040,28 @@ class StrataEngine:
                 t.delta_prev_crc = t.held_crc if pfx else None
                 t.state = "claimed"
                 chosen.append(t)
+                if displaced_sid:
+                    stolen_idle_leases.append((slot, displaced_sid))
+                return True
+
+            pass2_deferred: list[tuple[object, int]] = []
+            for t in cand[:BATCH_ADMIT_MAX]:
+                eff = self._estimate_uncached_len(t.prompt, session_id=t.session_id)
+                hyd = int(getattr(t.cancel, "_strata_nvme_hydrated_tokens", 0) or 0) if nvme_persist_on else 0
+                if 0 < hyd < len(t.prompt):
+                    eff = min(eff, max(1, len(t.prompt) - hyd))
+                if eff > BATCH_ADMIT_MAX_DELTA and len(t.prompt) > BATCH_ADMIT_MAX_DELTA:
+                    continue
+                placed_or_terminal = _try_claim_ticket(
+                    t, hyd, allow_steal_flag=allow_steal_pass1, is_steal_pass=False
+                )
+                if not placed_or_terminal and steal_idle_on and not allow_steal_pass1:
+                    pass2_deferred.append((t, hyd))
+
+            if pass2_deferred and steal_idle_on:
+                for t, hyd in pass2_deferred:
+                    _try_claim_ticket(t, hyd, allow_steal_flag=True, is_steal_pass=True)
+
             if len(chosen) < 2:
                 for t in chosen:
                     self.slot_busy[t.slot] = False
@@ -2814,6 +3077,9 @@ class StrataEngine:
                         t.cancel._strata_admit_ticket = None
                 self.slot_cv.notify_all()
                 return False
+            if stolen_idle_leases and hasattr(self, "session_leases") and self.session_leases is not None:
+                for _st_slot, displaced_sid in stolen_idle_leases:
+                    self.session_leases.demote_to_ram(displaced_sid)
             records = []
             for t in chosen:
                 nvme_opts = self._nvme_ipc_opts(t.cancel, is_badmit=True, include_base_save=(t.pfx == 0))
@@ -2876,27 +3142,49 @@ class StrataEngine:
         cohort_claimed = False
         ticket = None
         lines_q = getattr(self, "lines", None)
+        prep_guard = getattr(cancel, "_strata_prep_guard", None) if cancel is not None else None
+        has_active_guard = isinstance(prep_guard, AdmissionPrepGuard) and prep_guard.active
         # STRATA_BATCH_ADMIT c=1 fast path: no other recent arrival and nobody waiting.  No cohort,
         # no AdmitTicket, no BADMIT, no slot_cv wait - the solo/serial wire path is unchanged.
         if (BATCH_ADMIT and not ADMIT_FIFO and new
                 and prompt is not None and lines_q is not None):
             now = time.monotonic()
-            with self.slot_cv:
-                recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
-                waiting = self.waiting
-                pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
-            if waiting == 0 and pre_admit == 0 and recent < 2 and self.ctl.acquire(blocking=False):
-                if cancel.is_set():
-                    self.ctl.release()
-                    return False
-                if not self.alive() and not getattr(self, "starting", False):
-                    self.ctl.release()
-                    raise EngineDied("the engine stopped while this request waited; it was not sent")
+            if has_active_guard:
                 with self.slot_cv:
-                    self.arrivals.append(time.monotonic())
-                    self.ctl_epoch += 1
-                    self.slot_cv.notify_all()
-                return True
+                    recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
+                    waiting = self.waiting
+                    raw_pre = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
+                    own_pre = 1 if (BATCH_ADMIT_WAKE and prep_guard.active) else 0
+                    other_pre_admit = max(0, raw_pre - own_pre)
+                    if waiting == 0 and other_pre_admit == 0 and recent < 2 and self.ctl.acquire(blocking=False):
+                        prep_guard.release(under_slot_cv=True)
+                        if cancel.is_set():
+                            self.ctl.release()
+                            return False
+                        if not self.alive() and not getattr(self, "starting", False):
+                            self.ctl.release()
+                            raise EngineDied("the engine stopped while this request waited; it was not sent")
+                        self.arrivals.append(time.monotonic())
+                        self.ctl_epoch += 1
+                        self.slot_cv.notify_all()
+                        return True
+            else:
+                with self.slot_cv:
+                    recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
+                    waiting = self.waiting
+                    pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
+                if waiting == 0 and pre_admit == 0 and recent < 2 and self.ctl.acquire(blocking=False):
+                    if cancel.is_set():
+                        self.ctl.release()
+                        return False
+                    if not self.alive() and not getattr(self, "starting", False):
+                        self.ctl.release()
+                        raise EngineDied("the engine stopped while this request waited; it was not sent")
+                    with self.slot_cv:
+                        self.arrivals.append(time.monotonic())
+                        self.ctl_epoch += 1
+                        self.slot_cv.notify_all()
+                    return True
         entry = [plen, time.monotonic(), new, prompt, cancel, after_epoch]  # (length, arrival, ordered, prompt, cancel, after_epoch)
         use_fifo = ADMIT_FIFO
         with self.slot_cv:
@@ -2909,6 +3197,9 @@ class StrataEngine:
                                      getattr(cancel, "_strata_session_id", None), max_new, born)
                 self._admit_tickets.append(ticket)
                 setattr(cancel, "_strata_admit_ticket", ticket)
+            if has_active_guard:
+                prep_guard.release(under_slot_cv=True)
+            elif ticket is not None:
                 self.slot_cv.notify_all()
 
             if use_fifo:
@@ -3205,10 +3496,33 @@ class StrataEngine:
         plen = len(prompt)
         if plen <= 1:
             return plen
+        fast_meta_on = _slot_held_fast_meta_on()
+        prompt_p64 = _tokens_prefix64_hash64(prompt) if fast_meta_on else 0
+
+        def _fast_prefix_eq(h: list[int], k: int, h_p64: int) -> bool:
+            if k <= 0 or k >= plen:
+                return False
+            if k < 64:
+                return prompt[:k] == h[:k]
+            if prompt_p64 != h_p64:
+                return False
+            return (
+                prompt[k - 1] == h[k - 1]
+                and prompt[k - 2] == h[k - 2]
+                and prompt[k >> 1] == h[k >> 1]
+                and prompt[(k * 3) >> 2] == h[(k * 3) >> 2]
+            )
 
         def held_prefix(b: int) -> int:
             h = self.slot_held[b]
             if not h:
+                return 0
+            if fast_meta_on:
+                len_h, h_p64, _crc, last_turn_idx = self._get_slot_held_meta(b, h)
+                if _fast_prefix_eq(h, len_h, h_p64):
+                    return len_h
+                if _fast_prefix_eq(h, last_turn_idx, h_p64):
+                    return last_turn_idx
                 return 0
             if len(h) < plen and prompt[:len(h)] == h:
                 return len(h)
@@ -3622,11 +3936,29 @@ class StrataEngine:
             )
             if leased_b is not None and lease_key_ok and 0 <= leased_b < len(self.slot_held):
                 held = self.slot_held[leased_b]
-                vram_match = bool(held and len(held) <= plen and prompt[:len(held)] == held)
-                if not vram_match and held and self.TURN_ID in held:
-                    turn_k = len(held) - 1 - held[::-1].index(self.TURN_ID)
-                    if 0 < turn_k < plen and prompt[:turn_k] == held[:turn_k]:
+                if held and _slot_held_fast_meta_on():
+                    len_h, h_p64, _crc, turn_k = self._get_slot_held_meta(leased_b, held)
+                    p64_cur = _tokens_prefix64_hash64(prompt)
+                    vram_match = bool(
+                        len_h <= plen
+                        and (len_h < 64 or p64_cur == h_p64)
+                        and prompt[len_h - 1] == held[len_h - 1]
+                        and prompt[:len_h] == held
+                    )
+                    if (
+                        not vram_match
+                        and 0 < turn_k < plen
+                        and (turn_k < 64 or p64_cur == h_p64)
+                        and prompt[turn_k - 1] == held[turn_k - 1]
+                        and prompt[:turn_k] == held[:turn_k]
+                    ):
                         vram_match = True
+                else:
+                    vram_match = bool(held and len(held) <= plen and prompt[:len(held)] == held)
+                    if not vram_match and held and self.TURN_ID in held:
+                        turn_k = len(held) - 1 - held[::-1].index(self.TURN_ID)
+                        if 0 < turn_k < plen and prompt[:turn_k] == held[:turn_k]:
+                            vram_match = True
                 if vram_match:
                     if reaper is not None and session_key:
                         reaper.touch_key(session_key, is_base=False)
@@ -3730,7 +4062,13 @@ class StrataEngine:
                 leases.mark_hydrating(session_key, False)
 
     @staticmethod
-    def _nvme_ipc_opts(cancel: threading.Event | None, *, is_badmit: bool = False, include_base_save: bool = True) -> str:
+    def _nvme_ipc_opts(
+        cancel: threading.Event | None,
+        *,
+        is_badmit: bool = False,
+        include_base_save: bool = True,
+        include_base_clone: bool = True,
+    ) -> str:
         if cancel is None or not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
             return ""
         parts = []
@@ -3739,6 +4077,12 @@ class StrataEngine:
             parts.append(f"nvme_key={nkey}")
         if is_badmit:
             parts.append("allow_nvme=0")
+        if include_base_clone and _nvme_env_flag("STRATA_BASE_CLONE_DIRECT", "0"):
+            bkey_direct = _normalize_nvme_key(getattr(cancel, "_strata_base_key", "") or "")
+            blen_direct = int(getattr(cancel, "_strata_base_len", 0) or 0)
+            hyd_direct = int(getattr(cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
+            if bkey_direct and blen_direct > 0 and hyd_direct == blen_direct:
+                parts.append(f"base_key={bkey_direct}")
         if include_base_save:
             bkey = getattr(cancel, "_strata_base_save_key", "") or ""
             blen = int(getattr(cancel, "_strata_base_save_len", 0) or 0)
@@ -3766,8 +4110,13 @@ class StrataEngine:
         A consumer that stops early leaves the engine in step: the solo request is STOPped and read to its DONE, an
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
+            _release_prep_guard(cancel)
             raise EngineDied("the engine is unavailable; this request was not sent")
-        self._pre_admit_nvme(list(ids), cancel)
+        try:
+            self._pre_admit_nvme(list(ids), cancel)
+        except BaseException:
+            _release_prep_guard(cancel)
+            raise
         session_id = getattr(cancel, "_strata_session_id", None)
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
@@ -3804,10 +4153,13 @@ class StrataEngine:
         if BATCH_ADMIT and not embeddings and not want_lp:
             admit_opts = (f"{leg_keys()}{self.pen_from_key(orig_len, len(prompt))}"
                           f"{' slot_read=1' if self.slot_read else ''}")
-        ok = yield from self._take_control(
-            cancel, eff_plen, new=True,
-            prompt=prompt if ((COALESCE_PREFILL > 1 or BATCH_ADMIT) and not embeddings and not want_lp) else None,
-            max_new=left, admit_opts=admit_opts)
+        try:
+            ok = yield from self._take_control(
+                cancel, eff_plen, new=True,
+                prompt=prompt if ((COALESCE_PREFILL > 1 or BATCH_ADMIT) and not embeddings and not want_lp) else None,
+                max_new=left, admit_opts=admit_opts)
+        finally:
+            _release_prep_guard(cancel)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -4031,7 +4383,7 @@ class StrataEngine:
                             h = self._get_slot_held_crc(slot, held_snap)
                             delta_prev_len = len(held_snap)
                             delta_prev_crc = h
-                            nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=False)
+                            nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=False, include_base_clone=False)
                             dhead = head.replace("BGEN ", "BGEND ", 1) + nvme_opts + f" pfx={len(held_snap)} pfx_hash={h:08x}"
                             self._send_bin(dhead, prompt[len(held_snap):])
                         elif not embeddings and os.environ.get("STRATA_BINARY_IPC", "0") == "1" and array.array("i").itemsize == 4:
@@ -4142,6 +4494,8 @@ class StrataEngine:
                                 "max_tokens": int(max_new) if max_new else None}
                         self.slot_live[slot] = live
                         admission_before = self.last
+                        if getattr(admit_ticket, "admit_done", None) is not None:
+                            self.last = dict(admit_ticket.admit_done)
                         deadline = getattr(cancel, "_strata_queue_deadline", None)
                         if deadline is not None:
                             cancel._strata_queue_deadline = None
@@ -4482,6 +4836,22 @@ class StrataEngine:
         unleased_free = [b for b in free if b not in active_leases or (session_id and active_leases[b] == session_id)]
         if not unleased_free and not allow_lease_steal:
             return None
+        if not unleased_free and allow_lease_steal and _badmit_steal_idle_lease_on():
+            reg = getattr(self, "session_leases", None)
+            slot_last_acc = (
+                reg.get_leased_slots_last_accessed()
+                if reg is not None and hasattr(reg, "get_leased_slots_last_accessed")
+                else {}
+            )
+            def _idle_lease_steal_key(b: int):
+                last_acc = slot_last_acc.get(b, float(self.slot_used[b]))
+                return (
+                    last_acc,
+                    busy_in.get(slot_group[b], 0) if self.slot_groups > 1 else 0,
+                    float(self.slot_used[b]),
+                    (self.slot_order.index(b) if hasattr(self, "slot_order") and b in self.slot_order else b),
+                )
+            return min(free, key=_idle_lease_steal_key)
         pool = unleased_free if unleased_free else free
 
         group_spread = (os.environ.get("STRATA_PICK_SLOT_GROUP_SPREAD") == "1")
@@ -6173,12 +6543,27 @@ class Service:
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
 
+    def begin_admission_prep(self, cancel: threading.Event | None) -> AdmissionPrepGuard:
+        """Start an AdmissionPrepGuard spanning prepare -> resolve -> base_prefix -> _pre_admit_nvme
+        when STRATA_BATCH_ADMIT_PREP_WINDOW_MS > 0; no-op when disabled."""
+        eng = getattr(self, "engine", None)
+        guard = AdmissionPrepGuard(eng)
+        if cancel is not None and _batch_admit_prep_window_ms() > 0:
+            guard.enter()
+            if guard.active:
+                setattr(cancel, "_strata_prep_guard", guard)
+        return guard
+
     @contextlib.contextmanager
-    def admit_preparing(self):
+    def admit_preparing(self, cancel: threading.Event | None = None):
         """WAKE: keep a peer that is inside svc.prepare() visible to cohort admission.
 
         With the flag off (the default) this is a no-op and the wire path is unchanged.
         """
+        guard = getattr(cancel, "_strata_prep_guard", None) if cancel is not None else None
+        if isinstance(guard, AdmissionPrepGuard) and guard.active:
+            yield
+            return
         eng = getattr(self, "engine", None)
         active = BATCH_ADMIT and BATCH_ADMIT_WAKE and isinstance(eng, StrataEngine)
         if active:
@@ -8511,7 +8896,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 "Explain any gaps in the available evidence. Do not request or emit further tool calls."})
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
         try:
-            with svc.admit_preparing():
+            with svc.admit_preparing(cancel):
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
@@ -10149,185 +10534,201 @@ def make_handler(svc: Service):
             use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
                           or _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"))
             eff_tools = _canonicalize_tools(tools) if (tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0")) else tools
-            if use_router:
-                sres = _resolve_and_acquire_session(
-                    svc, self.headers, req, "openai",
-                    messages=messages, tools=eff_tools, kwargs=kw,
-                    lineage_store=getattr(svc, "lineage_store", None),
-                    allow_hash_v2=False,
-                )
-                sid = sres.session_id
-            else:
-                sres = None
-                sid = extract_session_id(self.headers, req, messages)
-            prio = self.headers.get("X-Priority", "interactive").lower()
-            req["_prio"] = prio
-            req["_session_id"] = sid
             cancel = threading.Event()
-            if eff_tools is not None:
-                setattr(cancel, "_strata_canonical_tools_id", id(eff_tools))
-            setattr(cancel, "_strata_session_id", sid)
-            if sres is not None:
-                setattr(cancel, "_strata_nvme_key", sres.session_key)
-                setattr(cancel, "_strata_expected_seq", sres.expected_seq)
-                setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
-                setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
-            if self.headers.get("X-Session-Release") == "true" or req.get("session_action") == "release":
-                if hasattr(svc, "session_leases") and sid:
-                    svc.session_leases.release(sid)
-                setattr(cancel, "_strata_session_release", True)
-            self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            eng_spec = getattr(svc, "engine", None)
-            if (
-                sres is not None
-                and sres.session_key
-                and not getattr(cancel, "_strata_session_release", False)
-                and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
-            ):
-                eng_spec.nvme_maybe_speculative_hydrate(cancel, sid, sres.session_key, getattr(svc, "nvme_reaper", None))
+            prep_guard = svc.begin_admission_prep(cancel)
             try:
-                with svc.admit_preparing():
-                    ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
-            except BaseException:
-                if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
-                    eng_spec.nvme_cleanup_speculative_hydrate(cancel)
-                raise
-            if use_router and sres is not None and not sres.session_id:
-                sres = _resolve_and_acquire_session(
-                    svc, self.headers, req, "openai",
-                    messages=messages, tools=eff_tools, kwargs=kw,
-                    lineage_store=getattr(svc, "lineage_store", None),
-                    allow_hash_v2=True,
-                )
-                sid = sres.session_id
+                if use_router:
+                    sres = _resolve_and_acquire_session(
+                        svc, self.headers, req, "openai",
+                        messages=messages, tools=eff_tools, kwargs=kw,
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        allow_hash_v2=_hash_v2_prehydrate_on(),
+                    )
+                    sid = sres.session_id
+                else:
+                    sres = None
+                    sid = extract_session_id(self.headers, req, messages)
+                prio = self.headers.get("X-Priority", "interactive").lower()
+                req["_prio"] = prio
                 req["_session_id"] = sid
+                if eff_tools is not None:
+                    setattr(cancel, "_strata_canonical_tools_id", id(eff_tools))
                 setattr(cancel, "_strata_session_id", sid)
-                setattr(cancel, "_strata_nvme_key", sres.session_key)
-                setattr(cancel, "_strata_expected_seq", sres.expected_seq)
-                setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
-                setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
-            if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
-                binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "openai")
-                if binfo is not None:
-                    setattr(cancel, "_strata_base_key", binfo.base_key)
-                    setattr(cancel, "_strata_base_len", binfo.root_len)
-                    setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
-                    setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
-            _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-            run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
-            if validator is not None:
-                chunks = structured_chunks(chunks, validator)
-            chunks = self._capture(chunks, "openai")
-            if not req.get("stream"):
-                res = openai_collect(chunks)
-                fr = res["choices"][0].get("finish_reason")
-                has_tools = bool(res["choices"][0]["message"].get("tool_calls"))
-                maybe_acquire_session_lease(svc, sid, cancel, fr, has_tools)
-                if sres is not None and sres.session_key:
+                if sres is not None:
+                    setattr(cancel, "_strata_nvme_key", sres.session_key)
+                    setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                    setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                    setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
+                if self.headers.get("X-Session-Release") == "true" or req.get("session_action") == "release":
+                    if hasattr(svc, "session_leases") and sid:
+                        svc.session_leases.release(sid)
+                    setattr(cancel, "_strata_session_release", True)
+                self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+                eng_spec = getattr(svc, "engine", None)
+                if (
+                    sres is not None
+                    and sres.session_key
+                    and not getattr(cancel, "_strata_session_release", False)
+                    and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
+                ):
+                    eng_spec.nvme_maybe_speculative_hydrate(cancel, sid, sres.session_key, getattr(svc, "nvme_reaper", None))
+                try:
+                    with svc.admit_preparing(cancel):
+                        ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
+                except BaseException:
+                    if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
+                        eng_spec.nvme_cleanup_speculative_hydrate(cancel)
+                    raise
+                if use_router and sres is not None and not sres.session_id:
+                    sres = _resolve_and_acquire_session(
+                        svc, self.headers, req, "openai",
+                        messages=messages, tools=eff_tools, kwargs=kw,
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        allow_hash_v2=True,
+                        prompt_tokens=ids,
+                    )
+                    sid = sres.session_id
+                    req["_session_id"] = sid
+                    setattr(cancel, "_strata_session_id", sid)
+                    setattr(cancel, "_strata_nvme_key", sres.session_key)
+                    setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                    setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                    setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
+                if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
+                    binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "openai")
+                    if binfo is not None:
+                        setattr(cancel, "_strata_base_key", binfo.base_key)
+                        setattr(cancel, "_strata_base_len", binfo.root_len)
+                        setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
+                        setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
+                _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+                run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                                   {t["name"] for t in extra}) if use_mcp else None
+                chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+                if validator is not None:
+                    chunks = structured_chunks(chunks, validator)
+                chunks = self._capture(chunks, "openai")
+                if not req.get("stream"):
                     try:
-                        _record_turn_lineage(
-                            svc, self.headers, sres,
-                            messages=messages, tools=eff_tools, kwargs=kw,
-                            prompt_tokens=ids,
-                            generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
-                            assistant_message=res["choices"][0]["message"],
-                            lineage_store=getattr(svc, "lineage_store", None),
-                            reaper=getattr(svc, "nvme_reaper", None),
-                        )
+                        res = openai_collect(chunks)
+                    finally:
+                        prep_guard.release()
+                    fr = res["choices"][0].get("finish_reason")
+                    has_tools = bool(res["choices"][0]["message"].get("tool_calls"))
+                    try:
+                        maybe_acquire_session_lease(svc, sid, cancel, fr, has_tools)
                     except Exception:
-                        logger.warning("_openai non-stream _record_turn_lineage failed", exc_info=True)
-                return self._json(200, res)
-            last_fr = None
-            has_tools = False
-            stream_content: list[str] = []
-            stream_reasoning: list[str] = []
-            stream_calls: dict[int, dict] = {}
-            self._sse()
-            # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
-            # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
-            # finish_reason chunk and recounts the tokens itself, too low). Without the option the chunk is unchanged.
-            # A value that is not an object is ignored (the spec allows an object or null): an exception here, after the
-            # headers are out, would end the stream with an empty 200.
-            stream_options = req.get("stream_options")
-            split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
-            try:
-                for c in chunks:
-                    if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
-                    elif split_usage and c.get("usage") is not None:
-                        head = {k: v for k, v in c.items() if k != "usage"}
-                        tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
-                                "choices": [], "usage": c["usage"]}
-                        for part in (head, tail):
-                            self.wfile.write(b"data: " + _json_dumps_bytes(part) + b"\n\n")
-                    else:
-                        choices = c.get("choices") or []
-                        if choices:
-                            fr = choices[0].get("finish_reason")
-                            if fr:
-                                last_fr = fr
-                            delta = choices[0].get("delta") or {}
-                            if delta.get("content"):
-                                stream_content.append(delta["content"])
-                            if delta.get("reasoning_content"):
-                                stream_reasoning.append(delta["reasoning_content"])
-                            if delta.get("tool_calls"):
-                                has_tools = True
-                                for tc in delta["tool_calls"]:
-                                    idx = tc.get("index", 0)
-                                    slot_tc = stream_calls.setdefault(idx, {"id": tc.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}})
-                                    if tc.get("id"):
-                                        slot_tc["id"] = tc["id"]
-                                    fn = tc.get("function") or {}
-                                    if fn.get("name"):
-                                        slot_tc["function"]["name"] += fn["name"]
-                                    if fn.get("arguments"):
-                                        slot_tc["function"]["arguments"] += fn["arguments"]
-                        self.wfile.write(b"data: " + _json_dumps_bytes(c) + b"\n\n")
-                    if c is None or not getattr(cancel, "_strata_burst_pending", False):
-                        self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            except OSError:
-                self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)           # client went away: stop the engine
-                chunks.close()
-            except EngineDied as e:                          # mid-stream: say so, then end the stream properly
-                self._chat_failed(died_note(e))
-            except QueueWaitExpired as e:
-                self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
-            except StructuredOutputError as e:
-                self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
-            except ValueError as e:                          # the engine's ERR after the stream started: the
-                self._chat_failed(str(e))   # headers are sent, so no 400 now
-            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
-                self._chat_failed(str(e))   # _post's handler would write HTTP into the stream's body
-            except ClientGone:
-                raise
-            except Exception:                                # no silent end: the client would take it for a whole answer
-                self._chat_failed(self._stream_crashed())
+                        logger.warning("_openai non-stream maybe_acquire_session_lease failed", exc_info=True)
+                    if sres is not None and sres.session_key:
+                        try:
+                            _record_turn_lineage(
+                                svc, self.headers, sres,
+                                messages=messages, tools=eff_tools, kwargs=kw,
+                                prompt_tokens=ids,
+                                generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                                assistant_message=res["choices"][0]["message"],
+                                lineage_store=getattr(svc, "lineage_store", None),
+                                reaper=getattr(svc, "nvme_reaper", None),
+                            )
+                        except Exception:
+                            logger.warning("_openai non-stream _record_turn_lineage failed", exc_info=True)
+                    return self._json(200, res)
+                last_fr = None
+                has_tools = False
+                stream_content: list[str] = []
+                stream_reasoning: list[str] = []
+                stream_calls: dict[int, dict] = {}
+                self._sse()
+                # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
+                # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
+                # finish_reason chunk and recounts the tokens itself, too low). Without the option the chunk is unchanged.
+                # A value that is not an object is ignored (the spec allows an object or null): an exception here, after the
+                # headers are out, would end the stream with an empty 200.
+                stream_options = req.get("stream_options")
+                split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
+                try:
+                    for c in chunks:
+                        if c is None:
+                            self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        else:
+                            choices = c.get("choices") or []
+                            if choices:
+                                fr = choices[0].get("finish_reason")
+                                if fr:
+                                    last_fr = fr
+                                delta = choices[0].get("delta") or {}
+                                if delta.get("content"):
+                                    stream_content.append(delta["content"])
+                                if delta.get("reasoning_content"):
+                                    stream_reasoning.append(delta["reasoning_content"])
+                                if delta.get("tool_calls"):
+                                    has_tools = True
+                                    for tc in delta["tool_calls"]:
+                                        idx = tc.get("index", 0)
+                                        slot_tc = stream_calls.setdefault(idx, {"id": tc.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}})
+                                        if tc.get("id"):
+                                            slot_tc["id"] = tc["id"]
+                                        fn = tc.get("function") or {}
+                                        if fn.get("name"):
+                                            slot_tc["function"]["name"] += fn["name"]
+                                        if fn.get("arguments"):
+                                            slot_tc["function"]["arguments"] += fn["arguments"]
+                            if split_usage and c.get("usage") is not None:
+                                head = {k: v for k, v in c.items() if k != "usage"}
+                                tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
+                                        "choices": [], "usage": c["usage"]}
+                                for part in (head, tail):
+                                    self.wfile.write(b"data: " + _json_dumps_bytes(part) + b"\n\n")
+                            else:
+                                self.wfile.write(b"data: " + _json_dumps_bytes(c) + b"\n\n")
+                        if c is None or not getattr(cancel, "_strata_burst_pending", False):
+                            self.wfile.flush()
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    self._note(outcome="disconnected")
+                    svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                    chunks.close()
+                except EngineDied as e:                          # mid-stream: say so, then end the stream properly
+                    self._chat_failed(died_note(e))
+                except QueueWaitExpired as e:
+                    self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
+                except StructuredOutputError as e:
+                    self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
+                except ValueError as e:                          # the engine's ERR after the stream started: the
+                    self._chat_failed(str(e))   # headers are sent, so no 400 now
+                except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
+                    self._chat_failed(str(e))   # _post's handler would write HTTP into the stream's body
+                except ClientGone:
+                    raise
+                except Exception:                                # no silent end: the client would take it for a whole answer
+                    self._chat_failed(self._stream_crashed())
+                finally:
+                    prep_guard.release()
+                    try:
+                        maybe_acquire_session_lease(svc, sid, cancel, last_fr, has_tools)
+                    except Exception:
+                        logger.warning("_openai stream maybe_acquire_session_lease failed", exc_info=True)
+                    if sres is not None and sres.session_key and last_fr is not None:
+                        asst_msg = {"role": "assistant", "content": "".join(stream_content)}
+                        if stream_reasoning:
+                            asst_msg["reasoning_content"] = "".join(stream_reasoning)
+                        if stream_calls:
+                            asst_msg["tool_calls"] = [stream_calls[k] for k in sorted(stream_calls)]
+                        try:
+                            _record_turn_lineage(
+                                svc, self.headers, sres,
+                                messages=messages, tools=eff_tools, kwargs=kw,
+                                prompt_tokens=ids,
+                                generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                                assistant_message=asst_msg,
+                                lineage_store=getattr(svc, "lineage_store", None),
+                                reaper=getattr(svc, "nvme_reaper", None),
+                            )
+                        except Exception:
+                            logger.warning("_openai stream _record_turn_lineage failed", exc_info=True)
             finally:
-                maybe_acquire_session_lease(svc, sid, cancel, last_fr, has_tools)
-                if sres is not None and sres.session_key and last_fr is not None:
-                    asst_msg = {"role": "assistant", "content": "".join(stream_content)}
-                    if stream_reasoning:
-                        asst_msg["reasoning_content"] = "".join(stream_reasoning)
-                    if stream_calls:
-                        asst_msg["tool_calls"] = [stream_calls[k] for k in sorted(stream_calls)]
-                    try:
-                        _record_turn_lineage(
-                            svc, self.headers, sres,
-                            messages=messages, tools=eff_tools, kwargs=kw,
-                            prompt_tokens=ids,
-                            generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
-                            assistant_message=asst_msg,
-                            lineage_store=getattr(svc, "lineage_store", None),
-                            reaper=getattr(svc, "nvme_reaper", None),
-                        )
-                    except Exception:
-                        logger.warning("_openai stream _record_turn_lineage failed", exc_info=True)
+                prep_guard.release()
 
         def _stream_crashed(self):
             """An unexpected error in a started stream: the traceback for the log, a plain sentence for the client."""
@@ -10371,158 +10772,168 @@ def make_handler(svc: Service):
             if title is not None:
                 return self._responses_ready(req, title)
             cancel = threading.Event()
-            self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
-                ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
-            except ClientGone:
-                self._note(outcome="disconnected")
-                return
-            except ResponsesError as e:
-                return self._json(e.status, e.body())
-            except ModelBusy as e:
-                return self._json(409, responses_error_body(str(e), "server_error", code="model_busy"))
-            except (GpuBusy, EngineStarting, EngineStuck, EngineDied) as e:
-                ra = getattr(e, "retry_after", None)         # #1997: as chat and messages (only GpuBusy carries one)
-                return self._json(503, responses_error_body(str(e), "server_error", code="server_error"),
-                                  headers={"Retry-After": int(ra)} if ra else None)
-
-            def check(text, finish):
-                return validated_json(text, validator, finish)
-
-            def events():
-                yield from asm.start()
-                done = None
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
-                    if kind == "ping":
-                        yield None
-                    elif kind == "event":
-                        yield from asm.feed(x)
-                    elif kind == "done":
-                        done = x
-                if done is not None and done["finish"] != "cancel" and not cancel.is_set():
-                    yield from asm.finish(done, check)
-                elif cancel.is_set() or (done or {}).get("finish") == "cancel":
-                    # no final event exists: collect() must not read the last delta as the answer, a stream must not
-                    # end without response.failed.  Cancelled by cancel_owned_requests, or by a client that left
-                    if svc.draining:
-                        raise ServerStopping("this instance is draining; retry against the next instance")
-                    raise ClientGone()
-            items = self._capture(events(), "responses")
-            def _finish_resp_lease(resp_obj: dict | None):
-                rctx = getattr(cancel, "_strata_resp_ctx", None)
-                if rctx is None:
-                    return
-                r_sres, r_msgs, r_tools, r_kw = rctx
-                has_t = bool(asm.called)
-                fr = "tool_calls" if has_t else "stop"
-                if r_sres.session_id:
-                    maybe_acquire_session_lease(svc, r_sres.session_id, cancel, fr, has_t)
-                if r_sres.session_key and isinstance(resp_obj, dict) and resp_obj.get("status") in ("completed", "incomplete"):
-                    asst_txt = []
-                    asst_rsn = []
-                    asst_calls = []
-                    for item in resp_obj.get("output") or []:
-                        if item.get("type") == "message":
-                            for part in item.get("content") or []:
-                                if part.get("type") == "output_text" and part.get("text"):
-                                    asst_txt.append(part["text"])
-                        elif item.get("type") == "reasoning":
-                            for part in item.get("content") or []:
-                                if part.get("text"):
-                                    asst_rsn.append(part["text"])
-                        elif item.get("type") == "function_call":
-                            try:
-                                args_obj = json.loads(item.get("arguments") or "{}")
-                            except Exception:
-                                args_obj = {}
-                            asst_calls.append({"function": {"name": item.get("name"), "arguments": args_obj}})
-                    asst_msg = {"role": "assistant", "content": "".join(asst_txt)}
-                    if asst_rsn:
-                        asst_msg["reasoning_content"] = "".join(asst_rsn)
-                    if asst_calls:
-                        asst_msg["tool_calls"] = asst_calls
-                    try:
-                        _record_turn_lineage(
-                            svc, self.headers, r_sres,
-                            messages=r_msgs, tools=r_tools, kwargs=r_kw,
-                            prompt_tokens=ids,
-                            generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
-                            assistant_message=asst_msg,
-                            response_id=str(resp_obj.get("id") or ""),
-                            lineage_store=getattr(svc, "lineage_store", None),
-                            reaper=getattr(svc, "nvme_reaper", None),
-                        )
-                    except Exception:
-                        logger.warning("_responses _record_turn_lineage failed", exc_info=True)
-
-            if not req.get("stream"):
+                self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
                 try:
-                    result = responses_api.collect(items)
-                except StructuredOutputError as e:
-                    return self._json(502, responses_error_body(str(e), "server_error",
-                                                                code="structured_output_failed"))
-                except QueueWaitExpired as e:
-                    return self._json(429, responses_error_body(str(e), "server_error",
-                                                                code="queue_wait_timeout"), retry_after=1)
-                except ServerStopping as e:                  # as a request refused while draining
-                    return self._json(503, responses_error_body(str(e), "server_error", code="server_draining"),
-                                      retry_after=1)
-                except EngineDied as e:
-                    return self._json(503, responses_error_body(died_note(e), "server_error",
-                                                                code="server_error"))
-                except EngineNonFinite as e:                 # #879, twice: not the request's fault
-                    return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
-                except ValueError as e:                      # the engine's ERR line
-                    return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
-                _finish_resp_lease(result)
-                return self._json(200, result)
-            self._sse()
-            last = time.monotonic()
+                    ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
+                except ClientGone:
+                    self._note(outcome="disconnected")
+                    return
+                except ResponsesError as e:
+                    return self._json(e.status, e.body())
+                except ModelBusy as e:
+                    return self._json(409, responses_error_body(str(e), "server_error", code="model_busy"))
+                except (GpuBusy, EngineStarting, EngineStuck, EngineDied) as e:
+                    ra = getattr(e, "retry_after", None)         # #1997: as chat and messages (only GpuBusy carries one)
+                    return self._json(503, responses_error_body(str(e), "server_error", code="server_error"),
+                                      headers={"Retry-After": int(ra)} if ra else None)
 
-            def send(e):
-                self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                def check(text, finish):
+                    return validated_json(text, validator, finish)
 
-            final_resp_obj = None
-            try:
-                for e in items:
-                    if e is None:
-                        # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
-                        # prompt is read, a response.in_progress every 15 s tells it the server is still working
-                        if time.monotonic() - last >= 15:
-                            send(asm.in_progress())
-                            last = time.monotonic()
+                def events():
+                    yield from asm.start()
+                    done = None
+                    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
+                        if kind == "ping":
+                            yield None
+                        elif kind == "event":
+                            yield from asm.feed(x)
+                        elif kind == "done":
+                            done = x
+                    if done is not None and done["finish"] != "cancel" and not cancel.is_set():
+                        yield from asm.finish(done, check)
+                    elif cancel.is_set() or (done or {}).get("finish") == "cancel":
+                        # no final event exists: collect() must not read the last delta as the answer, a stream must not
+                        # end without response.failed.  Cancelled by cancel_owned_requests, or by a client that left
+                        if svc.draining:
+                            raise ServerStopping("this instance is draining; retry against the next instance")
+                        raise ClientGone()
+                items = self._capture(events(), "responses")
+                def _finish_resp_lease(resp_obj: dict | None):
+                    rctx = getattr(cancel, "_strata_resp_ctx", None)
+                    if rctx is None:
+                        return
+                    r_sres, r_msgs, r_tools, r_kw = rctx
+                    has_t = bool(asm.called)
+                    fr = "tool_calls" if has_t else "stop"
+                    if r_sres.session_id:
+                        try:
+                            maybe_acquire_session_lease(svc, r_sres.session_id, cancel, fr, has_t)
+                        except Exception:
+                            logger.warning("_responses maybe_acquire_session_lease failed", exc_info=True)
+                    if r_sres.session_key and isinstance(resp_obj, dict) and resp_obj.get("status") in ("completed", "incomplete"):
+                        asst_txt = []
+                        asst_rsn = []
+                        asst_calls = []
+                        for item in resp_obj.get("output") or []:
+                            if item.get("type") == "message":
+                                for part in item.get("content") or []:
+                                    if part.get("type") == "output_text" and part.get("text"):
+                                        asst_txt.append(part["text"])
+                            elif item.get("type") == "reasoning":
+                                for part in item.get("content") or []:
+                                    if part.get("text"):
+                                        asst_rsn.append(part["text"])
+                            elif item.get("type") == "function_call":
+                                try:
+                                    args_obj = json.loads(item.get("arguments") or "{}")
+                                except Exception:
+                                    args_obj = {}
+                                asst_calls.append({"function": {"name": item.get("name"), "arguments": args_obj}})
+                        asst_msg = {"role": "assistant", "content": "".join(asst_txt)}
+                        if asst_rsn:
+                            asst_msg["reasoning_content"] = "".join(asst_rsn)
+                        if asst_calls:
+                            asst_msg["tool_calls"] = asst_calls
+                        try:
+                            _record_turn_lineage(
+                                svc, self.headers, r_sres,
+                                messages=r_msgs, tools=r_tools, kwargs=r_kw,
+                                prompt_tokens=ids,
+                                generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                                assistant_message=asst_msg,
+                                response_id=str(resp_obj.get("id") or ""),
+                                lineage_store=getattr(svc, "lineage_store", None),
+                                reaper=getattr(svc, "nvme_reaper", None),
+                            )
+                        except Exception:
+                            logger.warning("_responses _record_turn_lineage failed", exc_info=True)
+
+                if not req.get("stream"):
+                    try:
+                        try:
+                            result = responses_api.collect(items)
+                        finally:
+                            _release_prep_guard(cancel)
+                    except StructuredOutputError as e:
+                        return self._json(502, responses_error_body(str(e), "server_error",
+                                                                    code="structured_output_failed"))
+                    except QueueWaitExpired as e:
+                        return self._json(429, responses_error_body(str(e), "server_error",
+                                                                    code="queue_wait_timeout"), retry_after=1)
+                    except ServerStopping as e:                  # as a request refused while draining
+                        return self._json(503, responses_error_body(str(e), "server_error", code="server_draining"),
+                                          retry_after=1)
+                    except EngineDied as e:
+                        return self._json(503, responses_error_body(died_note(e), "server_error",
+                                                                    code="server_error"))
+                    except EngineNonFinite as e:                 # #879, twice: not the request's fault
+                        return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
+                    except ValueError as e:                      # the engine's ERR line
+                        return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
+                    _finish_resp_lease(result)
+                    return self._json(200, result)
+                self._sse()
+                last = time.monotonic()
+
+                def send(e):
+                    self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
+                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+
+                final_resp_obj = None
+                try:
+                    for e in items:
+                        if e is None:
+                            # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
+                            # prompt is read, a response.in_progress every 15 s tells it the server is still working
+                            if time.monotonic() - last >= 15:
+                                send(asm.in_progress())
+                                last = time.monotonic()
+                            else:
+                                self.wfile.write(b": keep-alive\n\n")
                         else:
-                            self.wfile.write(b": keep-alive\n\n")
-                    else:
-                        if e.get("type") in ("response.completed", "response.incomplete"):
-                            final_resp_obj = e.get("response")
-                        send(e)
-                        last = time.monotonic()
-                    self.wfile.flush()
-            except OSError:
-                self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)           # client went away: stop the engine
-                items.close()
-            except EngineDied as e:                          # mid-stream: response.failed, then the stream ends
-                self._responses_failed(asm, died_note(e), "server_error", send)
-            except ServerStopping as e:                      # server_error: ResponseErrorCode is a closed list
-                self._responses_failed(asm, str(e), "server_error", send)
-            except QueueWaitExpired as e:
-                self._responses_failed(asm, str(e), "queue_wait_timeout", send)
-            except StructuredOutputError as e:
-                self._responses_failed(asm, str(e), "structured_output_failed", send)
-            except ValueError as e:                          # the engine's ERR after the stream started
-                self._responses_failed(asm, str(e), "server_error", send)
-            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
-                self._responses_failed(asm, str(e), "server_error", send)
-            except ClientGone:
-                raise
-            except Exception:                                # no silent end: the client would take it for a whole answer
-                self._responses_failed(asm, self._stream_crashed(), "server_error", send)
+                            if e.get("type") in ("response.completed", "response.incomplete"):
+                                final_resp_obj = e.get("response")
+                            send(e)
+                            last = time.monotonic()
+                        self.wfile.flush()
+                except OSError:
+                    self._note(outcome="disconnected")
+                    svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                    items.close()
+                except EngineDied as e:                          # mid-stream: response.failed, then the stream ends
+                    self._responses_failed(asm, died_note(e), "server_error", send)
+                except ServerStopping as e:                      # server_error: ResponseErrorCode is a closed list
+                    self._responses_failed(asm, str(e), "server_error", send)
+                except QueueWaitExpired as e:
+                    self._responses_failed(asm, str(e), "queue_wait_timeout", send)
+                except StructuredOutputError as e:
+                    self._responses_failed(asm, str(e), "structured_output_failed", send)
+                except ValueError as e:                          # the engine's ERR after the stream started
+                    self._responses_failed(asm, str(e), "server_error", send)
+                except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
+                    self._responses_failed(asm, str(e), "server_error", send)
+                except ClientGone:
+                    raise
+                except Exception:                                # no silent end: the client would take it for a whole answer
+                    self._responses_failed(asm, self._stream_crashed(), "server_error", send)
+                finally:
+                    _release_prep_guard(cancel)
+                    if final_resp_obj is not None:
+                        _finish_resp_lease(final_resp_obj)
             finally:
-                if final_resp_obj is not None:
-                    _finish_resp_lease(final_resp_obj)
+                _release_prep_guard(cancel)
 
         def _responses_failed(self, asm, message, code, send):
             e = asm.failed(message, code)
@@ -10597,72 +11008,91 @@ def make_handler(svc: Service):
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
-            eng_spec = getattr(svc, "engine", None)
-            if (
-                cancel is not None
-                and sres is not None
-                and sres.session_key
-                and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
-            ):
-                eng_spec.nvme_maybe_speculative_hydrate(
-                    cancel, sres.session_id, sres.session_key, getattr(svc, "nvme_reaper", None)
-                )
-            with svc.admit_preparing():
-                try:
+            resp_guard = svc.begin_admission_prep(cancel)
+            try:
+                if use_router and sres is not None and not sres.session_id and _hash_v2_prehydrate_on():
+                    sres = _resolve_and_acquire_session(
+                        svc, self.headers, req, "responses",
+                        messages=messages, tools=shown, kwargs=kw,
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        allow_hash_v2=True,
+                    )
+                    if cancel is not None and sres.session_id:
+                        setattr(cancel, "_strata_session_id", sres.session_id)
+                        setattr(cancel, "_strata_nvme_key", sres.session_key)
+                        setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                        setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                        setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
+                eng_spec = getattr(svc, "engine", None)
+                if (
+                    cancel is not None
+                    and sres is not None
+                    and sres.session_key
+                    and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
+                ):
+                    eng_spec.nvme_maybe_speculative_hydrate(
+                        cancel, sres.session_id, sres.session_key, getattr(svc, "nvme_reaper", None)
+                    )
+                with svc.admit_preparing(cancel):
                     try:
-                        ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                              req=req, cancel=cancel)
-                    except ValueError:
-                        if shown is tools:
+                        try:
+                            ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+                                                                  req=req, cancel=cancel)
+                        except ValueError:
+                            if shown is tools:
+                                raise
+                            shown = tools                            # too long with the kept tools: the request as sent
+                            ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
+                                                                  req=req, cancel=cancel)
+                    except BaseException as e:
+                        if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
+                            eng_spec.nvme_cleanup_speculative_hydrate(cancel)
+                        if isinstance(e, ResponsesError):
                             raise
-                        shown = tools                            # too long with the kept tools: the request as sent
-                        ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                              req=req, cancel=cancel)
-                except BaseException as e:
-                    if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
-                        eng_spec.nvme_cleanup_speculative_hydrate(cancel)
-                    if isinstance(e, ResponsesError):
+                        if isinstance(e, ValueError):                # too long for the context, an image without vision
+                            raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
+                                from None
                         raise
-                    if isinstance(e, ValueError):                # too long for the context, an image without vision
-                        raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
-                            from None
-                    raise
-            if svc.codex_compaction_cache:
-                responses_api.prompt_made(req, shown)
-            _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
-            # #4621 / #1917: what the client's own tool_search returned in THIS request's input is declared in the
-            # conversation where the search answered; after the prompt is made (so its start, and the conversation
-            # cache, stay as they were) the parser and the response accept exactly those names as declared - never a
-            # guessed one.  tool_choice "none" (tools None) hides the found tools too.
-            found, found_names = responses_api.client_found_tools(req)
-            if tools is not None and found:
-                tools = tools + [t for t in found if t["name"] not in names]
-                names = {**found_names, **names}
-            include = req.get("include") if isinstance(req.get("include"), list) else []
-            if use_router and sres is not None and not sres.session_id:
-                sres = _resolve_and_acquire_session(
-                    svc, self.headers, req, "responses",
-                    messages=messages, tools=shown, kwargs=kw,
-                    lineage_store=getattr(svc, "lineage_store", None),
-                    allow_hash_v2=True,
-                )
-                if cancel is not None and sres.session_id:
-                    setattr(cancel, "_strata_session_id", sres.session_id)
-                    setattr(cancel, "_strata_nvme_key", sres.session_key)
-                    setattr(cancel, "_strata_expected_seq", sres.expected_seq)
-                    setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
-                    setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
-            if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") and cancel is not None:
-                binfo = _extract_base_prefix(svc, req, messages, shown, kw, ids, "responses")
-                if binfo is not None:
-                    setattr(cancel, "_strata_base_key", binfo.base_key)
-                    setattr(cancel, "_strata_base_len", binfo.root_len)
-                    setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
-                    setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
-            asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
-                                          "reasoning.encrypted_content" in include, validator is not None)
-            if cancel is not None and sres is not None:
-                setattr(cancel, "_strata_resp_ctx", (sres, messages, shown, kw))
+                if svc.codex_compaction_cache:
+                    responses_api.prompt_made(req, shown)
+                _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
+                # #4621 / #1917: what the client's own tool_search returned in THIS request's input is declared in the
+                # conversation where the search answered; after the prompt is made (so its start, and the conversation
+                # cache, stay as they were) the parser and the response accept exactly those names as declared - never a
+                # guessed one.  tool_choice "none" (tools None) hides the found tools too.
+                found, found_names = responses_api.client_found_tools(req)
+                if tools is not None and found:
+                    tools = tools + [t for t in found if t["name"] not in names]
+                    names = {**found_names, **names}
+                include = req.get("include") if isinstance(req.get("include"), list) else []
+                if use_router and sres is not None and not sres.session_id:
+                    sres = _resolve_and_acquire_session(
+                        svc, self.headers, req, "responses",
+                        messages=messages, tools=shown, kwargs=kw,
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        allow_hash_v2=True,
+                        prompt_tokens=ids,
+                    )
+                    if cancel is not None and sres.session_id:
+                        setattr(cancel, "_strata_session_id", sres.session_id)
+                        setattr(cancel, "_strata_nvme_key", sres.session_key)
+                        setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                        setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                        setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
+                if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") and cancel is not None:
+                    binfo = _extract_base_prefix(svc, req, messages, shown, kw, ids, "responses")
+                    if binfo is not None:
+                        setattr(cancel, "_strata_base_key", binfo.base_key)
+                        setattr(cancel, "_strata_base_len", binfo.root_len)
+                        setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
+                        setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
+                asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
+                                              "reasoning.encrypted_content" in include, validator is not None)
+                if cancel is not None and sres is not None:
+                    setattr(cancel, "_strata_resp_ctx", (sres, messages, shown, kw))
+            except BaseException:
+                resp_guard.release()
+                raise
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
 
@@ -10691,187 +11121,202 @@ def make_handler(svc: Service):
             use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
                           or _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"))
             eff_tools = _canonicalize_tools(tools) if (tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0")) else tools
-            sres = None
-            if use_router:
-                sres = _resolve_and_acquire_session(
-                    svc, self.headers, req, "anthropic",
-                    messages=messages, tools=eff_tools, kwargs=kw,
-                    lineage_store=getattr(svc, "lineage_store", None),
-                    allow_hash_v2=False,
-                )
             cancel = threading.Event()
-            if eff_tools is not None:
-                setattr(cancel, "_strata_canonical_tools_id", id(eff_tools))
-            if sres is not None and sres.session_id:
-                setattr(cancel, "_strata_session_id", sres.session_id)
-                setattr(cancel, "_strata_nvme_key", sres.session_key)
-                setattr(cancel, "_strata_expected_seq", sres.expected_seq)
-                setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
-                setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
-            self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
-            eng_spec = getattr(svc, "engine", None)
-            if (
-                sres is not None
-                and sres.session_key
-                and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
-            ):
-                eng_spec.nvme_maybe_speculative_hydrate(
-                    cancel, sres.session_id, sres.session_key, getattr(svc, "nvme_reaper", None)
-                )
+            anth_guard = svc.begin_admission_prep(cancel)
+            sres = None
             try:
-                with svc.admit_preparing():
-                    ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
-            except ContextOverflow as e:
-                if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
-                    eng_spec.nvme_cleanup_speculative_hydrate(cancel)
-                raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, Strata's sentence after it
-            except BaseException:
-                if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
-                    eng_spec.nvme_cleanup_speculative_hydrate(cancel)
-                raise
-            if use_router and sres is not None and not sres.session_id:
-                sres = _resolve_and_acquire_session(
-                    svc, self.headers, req, "anthropic",
-                    messages=messages, tools=eff_tools, kwargs=kw,
-                    lineage_store=getattr(svc, "lineage_store", None),
-                    allow_hash_v2=True,
-                )
-                if sres.session_id:
+                if use_router:
+                    sres = _resolve_and_acquire_session(
+                        svc, self.headers, req, "anthropic",
+                        messages=messages, tools=eff_tools, kwargs=kw,
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        allow_hash_v2=_hash_v2_prehydrate_on(),
+                    )
+                if eff_tools is not None:
+                    setattr(cancel, "_strata_canonical_tools_id", id(eff_tools))
+                if sres is not None and sres.session_id:
                     setattr(cancel, "_strata_session_id", sres.session_id)
                     setattr(cancel, "_strata_nvme_key", sres.session_key)
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
                     setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
-            if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
-                binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "anthropic")
-                if binfo is not None:
-                    setattr(cancel, "_strata_base_key", binfo.base_key)
-                    setattr(cancel, "_strata_base_len", binfo.root_len)
-                    setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
-                    setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
-            _debug_req("anthropic", req, messages, eff_tools, max_new, thinking, len(ids))
-            events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
-                                      deferred=deferred)
-            events = self._capture(events, "anthropic")
-            if not req.get("stream"):
-                res = anthropic_collect(events)
-                if sres is not None and sres.session_id:
-                    sr = res.get("stop_reason")
-                    has_t = (sr == "tool_use")
-                    fr = "tool_calls" if has_t else "stop"
-                    maybe_acquire_session_lease(svc, sres.session_id, cancel, fr, has_t)
-                    asst_txt = []
-                    asst_rsn = []
-                    asst_calls = []
-                    for blk in res.get("content") or []:
-                        if blk.get("type") == "text" and blk.get("text"):
-                            asst_txt.append(blk["text"])
-                        elif blk.get("type") == "thinking" and blk.get("thinking"):
-                            asst_rsn.append(blk["thinking"])
-                        elif blk.get("type") == "tool_use":
-                            asst_calls.append({"function": {"name": blk.get("name"), "arguments": blk.get("input") or {}}})
-                    asst_msg = {"role": "assistant", "content": "".join(asst_txt)}
-                    if asst_rsn:
-                        asst_msg["reasoning_content"] = "".join(asst_rsn)
-                    if asst_calls:
-                        asst_msg["tool_calls"] = asst_calls
+                self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+                eng_spec = getattr(svc, "engine", None)
+                if (
+                    sres is not None
+                    and sres.session_key
+                    and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
+                ):
+                    eng_spec.nvme_maybe_speculative_hydrate(
+                        cancel, sres.session_id, sres.session_key, getattr(svc, "nvme_reaper", None)
+                    )
+                try:
+                    with svc.admit_preparing(cancel):
+                        ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
+                except ContextOverflow as e:
+                    if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
+                        eng_spec.nvme_cleanup_speculative_hydrate(cancel)
+                    raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, Strata's sentence after it
+                except BaseException:
+                    if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
+                        eng_spec.nvme_cleanup_speculative_hydrate(cancel)
+                    raise
+                if use_router and sres is not None and not sres.session_id:
+                    sres = _resolve_and_acquire_session(
+                        svc, self.headers, req, "anthropic",
+                        messages=messages, tools=eff_tools, kwargs=kw,
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        allow_hash_v2=True,
+                        prompt_tokens=ids,
+                    )
+                    if sres.session_id:
+                        setattr(cancel, "_strata_session_id", sres.session_id)
+                        setattr(cancel, "_strata_nvme_key", sres.session_key)
+                        setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                        setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                        setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
+                if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
+                    binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "anthropic")
+                    if binfo is not None:
+                        setattr(cancel, "_strata_base_key", binfo.base_key)
+                        setattr(cancel, "_strata_base_len", binfo.root_len)
+                        setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
+                        setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
+                _debug_req("anthropic", req, messages, eff_tools, max_new, thinking, len(ids))
+                events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
+                                          deferred=deferred)
+                events = self._capture(events, "anthropic")
+                if not req.get("stream"):
                     try:
-                        _record_turn_lineage(
-                            svc, self.headers, sres,
-                            messages=messages, tools=eff_tools, kwargs=kw,
-                            prompt_tokens=ids,
-                            generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
-                            assistant_message=asst_msg,
-                            lineage_store=getattr(svc, "lineage_store", None),
-                            reaper=getattr(svc, "nvme_reaper", None),
-                        )
-                    except Exception:
-                        logger.warning("_anthropic non-stream _record_turn_lineage failed", exc_info=True)
-                return self._json(200, res)
-            self._sse()
-            anth_stop = None
-            anth_txt: list[str] = []
-            anth_rsn: list[str] = []
-            anth_blocks: dict[int, dict] = {}
-            try:
-                for item in events:
-                    if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
-                    else:
-                        name, e = item
-                        if name == "content_block_start":
-                            anth_blocks[e.get("index", 0)] = dict(e.get("content_block") or {}, _arg_parts=[])
-                        elif name == "content_block_delta":
-                            delta = e.get("delta") or {}
-                            dtype = delta.get("type")
-                            if dtype == "text_delta" and delta.get("text"):
-                                anth_txt.append(delta["text"])
-                            elif dtype == "thinking_delta" and delta.get("thinking"):
-                                anth_rsn.append(delta["thinking"])
-                            elif dtype == "input_json_delta" and delta.get("partial_json"):
-                                blk = anth_blocks.get(e.get("index", 0))
-                                if blk is not None:
-                                    blk["_arg_parts"].append(delta["partial_json"])
-                        elif name == "message_delta":
-                            anth_stop = (e.get("delta") or {}).get("stop_reason")
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-            except OSError:
-                self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)
-                events.close()
-            except EngineDied as e:                          # mid-stream: Anthropic's error event
-                err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
-            except QueueWaitExpired as e:
-                err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
-                                                   "message": str(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
-            except ValueError as e:                          # the engine's ERR after the stream started
-                err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-                self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
-            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
-                self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
-            except ClientGone:
-                raise
-            except Exception:                                # no silent end: the client would take it for a whole answer
-                self._anthropic_failed(self._stream_crashed(), "api_error")
+                        res = anthropic_collect(events)
+                    finally:
+                        anth_guard.release()
+                    if sres is not None and sres.session_id:
+                        sr = res.get("stop_reason")
+                        has_t = (sr == "tool_use")
+                        fr = "tool_calls" if has_t else "stop"
+                        try:
+                            maybe_acquire_session_lease(svc, sres.session_id, cancel, fr, has_t)
+                        except Exception:
+                            logger.warning("_anthropic non-stream maybe_acquire_session_lease failed", exc_info=True)
+                        asst_txt = []
+                        asst_rsn = []
+                        asst_calls = []
+                        for blk in res.get("content") or []:
+                            if blk.get("type") == "text" and blk.get("text"):
+                                asst_txt.append(blk["text"])
+                            elif blk.get("type") == "thinking" and blk.get("thinking"):
+                                asst_rsn.append(blk["thinking"])
+                            elif blk.get("type") == "tool_use":
+                                asst_calls.append({"function": {"name": blk.get("name"), "arguments": blk.get("input") or {}}})
+                        asst_msg = {"role": "assistant", "content": "".join(asst_txt)}
+                        if asst_rsn:
+                            asst_msg["reasoning_content"] = "".join(asst_rsn)
+                        if asst_calls:
+                            asst_msg["tool_calls"] = asst_calls
+                        try:
+                            _record_turn_lineage(
+                                svc, self.headers, sres,
+                                messages=messages, tools=eff_tools, kwargs=kw,
+                                prompt_tokens=ids,
+                                generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                                assistant_message=asst_msg,
+                                lineage_store=getattr(svc, "lineage_store", None),
+                                reaper=getattr(svc, "nvme_reaper", None),
+                            )
+                        except Exception:
+                            logger.warning("_anthropic non-stream _record_turn_lineage failed", exc_info=True)
+                    return self._json(200, res)
+                self._sse()
+                anth_stop = None
+                anth_txt: list[str] = []
+                anth_rsn: list[str] = []
+                anth_blocks: dict[int, dict] = {}
+                try:
+                    for item in events:
+                        if item is None:
+                            self.wfile.write(b": keep-alive\n\n")
+                        else:
+                            name, e = item
+                            if name == "content_block_start":
+                                anth_blocks[e.get("index", 0)] = dict(e.get("content_block") or {}, _arg_parts=[])
+                            elif name == "content_block_delta":
+                                delta = e.get("delta") or {}
+                                dtype = delta.get("type")
+                                if dtype == "text_delta" and delta.get("text"):
+                                    anth_txt.append(delta["text"])
+                                elif dtype == "thinking_delta" and delta.get("thinking"):
+                                    anth_rsn.append(delta["thinking"])
+                                elif dtype == "input_json_delta" and delta.get("partial_json"):
+                                    blk = anth_blocks.get(e.get("index", 0))
+                                    if blk is not None:
+                                        blk["_arg_parts"].append(delta["partial_json"])
+                            elif name == "message_delta":
+                                anth_stop = (e.get("delta") or {}).get("stop_reason")
+                            self.wfile.write(f"event: {name}\n".encode() + b"data: " +
+                                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.flush()
+                except OSError:
+                    self._note(outcome="disconnected")
+                    svc.note_client_disconnect(cancel)
+                    events.close()
+                except EngineDied as e:                          # mid-stream: Anthropic's error event
+                    err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
+                    self._note(error=err["error"])
+                    self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                except QueueWaitExpired as e:
+                    err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
+                                                       "message": str(e)}}
+                    self._note(error=err["error"])
+                    self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                except ValueError as e:                          # the engine's ERR after the stream started
+                    err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
+                    self._note(error=err["error"])
+                    self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
+                    self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
+                except ClientGone:
+                    raise
+                except Exception:                                # no silent end: the client would take it for a whole answer
+                    self._anthropic_failed(self._stream_crashed(), "api_error")
+                finally:
+                    anth_guard.release()
+                    if sres is not None and sres.session_id and anth_stop is not None:
+                        has_t = (anth_stop == "tool_use")
+                        fr = "tool_calls" if has_t else "stop"
+                        try:
+                            maybe_acquire_session_lease(svc, sres.session_id, cancel, fr, has_t)
+                        except Exception:
+                            logger.warning("_anthropic stream maybe_acquire_session_lease failed", exc_info=True)
+                        asst_calls = []
+                        for idx in sorted(anth_blocks):
+                            blk = anth_blocks[idx]
+                            if blk.get("type") == "tool_use":
+                                raw_args = "".join(blk.get("_arg_parts") or [])
+                                try:
+                                    args_obj = json.loads(raw_args) if raw_args else {}
+                                except Exception:
+                                    args_obj = {}
+                                asst_calls.append({"function": {"name": blk.get("name"), "arguments": args_obj}})
+                        asst_msg = {"role": "assistant", "content": "".join(anth_txt)}
+                        if anth_rsn:
+                            asst_msg["reasoning_content"] = "".join(anth_rsn)
+                        if asst_calls:
+                            asst_msg["tool_calls"] = asst_calls
+                        try:
+                            _record_turn_lineage(
+                                svc, self.headers, sres,
+                                messages=messages, tools=eff_tools, kwargs=kw,
+                                prompt_tokens=ids,
+                                generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
+                                assistant_message=asst_msg,
+                                lineage_store=getattr(svc, "lineage_store", None),
+                                reaper=getattr(svc, "nvme_reaper", None),
+                            )
+                        except Exception:
+                            logger.warning("_anthropic stream _record_turn_lineage failed", exc_info=True)
             finally:
-                if sres is not None and sres.session_id and anth_stop is not None:
-                    has_t = (anth_stop == "tool_use")
-                    fr = "tool_calls" if has_t else "stop"
-                    maybe_acquire_session_lease(svc, sres.session_id, cancel, fr, has_t)
-                    asst_calls = []
-                    for idx in sorted(anth_blocks):
-                        blk = anth_blocks[idx]
-                        if blk.get("type") == "tool_use":
-                            raw_args = "".join(blk.get("_arg_parts") or [])
-                            try:
-                                args_obj = json.loads(raw_args) if raw_args else {}
-                            except Exception:
-                                args_obj = {}
-                            asst_calls.append({"function": {"name": blk.get("name"), "arguments": args_obj}})
-                    asst_msg = {"role": "assistant", "content": "".join(anth_txt)}
-                    if anth_rsn:
-                        asst_msg["reasoning_content"] = "".join(anth_rsn)
-                    if asst_calls:
-                        asst_msg["tool_calls"] = asst_calls
-                    try:
-                        _record_turn_lineage(
-                            svc, self.headers, sres,
-                            messages=messages, tools=eff_tools, kwargs=kw,
-                            prompt_tokens=ids,
-                            generated_tokens=getattr(cancel, "_strata_generated_ids", ()),
-                            assistant_message=asst_msg,
-                            lineage_store=getattr(svc, "lineage_store", None),
-                            reaper=getattr(svc, "nvme_reaper", None),
-                        )
-                    except Exception:
-                        logger.warning("_anthropic stream _record_turn_lineage failed", exc_info=True)
+                anth_guard.release()
 
         def _anthropic_failed(self, message, kind):
             err = {"type": "error", "error": {"type": kind, "message": message}}

@@ -811,11 +811,11 @@ def _encode_assistant_variant_tail(
     return var_ids
 
 
-def _encode_with_svc_cache(svc: Any, rendered: str, plain: tuple = ()) -> list[int]:
-    """Tokenize via Service.prompts (PromptEncoder) with store=False when available."""
+def _encode_with_svc_cache(svc: Any, rendered: str, plain: tuple = (), *, store: bool = False) -> list[int]:
+    """Tokenize via Service.prompts (PromptEncoder) with optional store reuse when available."""
     prompts = getattr(svc, "prompts", None)
     if prompts is not None:
-        return list(prompts.encode(rendered, plain=plain, store=False))
+        return list(prompts.encode(rendered, plain=plain, store=store))
     tok = getattr(svc, "tok", None)
     if tok is None:
         return []
@@ -824,7 +824,83 @@ def _encode_with_svc_cache(svc: Any, rendered: str, plain: tuple = ()) -> list[i
     return list(tok.encode(rendered, parse_special=True))
 
 
-def _encode_messages_no_gen_prompt(svc: Any, messages: list[dict], tools: list[dict] | None, kwargs: dict | None) -> list[int]:
+def _slice_prefix_through_last_assistant(
+    svc: Any,
+    msgs: list[dict],
+    last_asst_idx: int,
+    kwargs: dict | None,
+    prompt_tokens: Sequence[int],
+) -> list[int] | None:
+    """Extract tokens of `msgs[:last_asst_idx + 1]` (add_generation_prompt=False) from `prompt_tokens` in O(tail)."""
+    tpl = getattr(svc, "template", None)
+    tok = getattr(svc, "tok", None)
+    if tpl is None or tok is None or not prompt_tokens or last_asst_idx < 0:
+        return None
+    if last_asst_idx >= len(msgs) - 1:
+        return None
+    tail_msgs = msgs[last_asst_idx + 1:]
+    if any(_msg_has_media(m) for m in msgs):
+        return None
+    kw = dict(kwargs or {})
+    if getattr(svc, "effort_end", False):
+        effort = kw.get("reasoning_effort")
+        off = kw.get("enable_thinking") is False
+        if off or effort not in (None, "", "xhigh", "high"):
+            return None
+    dummy = [{"role": "user", "content": "x"}]
+    kw_no_gen = dict(kw)
+    kw_no_gen["add_generation_prompt"] = False
+    kw_gen = dict(kw)
+    kw_gen["add_generation_prompt"] = True
+    literals = getattr(svc, "literals", None) or ()
+    try:
+        if literals:
+            from serve.frontend import mark_think_literals, unmark_think_literals
+            m_base, _, ch_base = mark_think_literals(dummy, None, literals)
+            d_base = tpl.render(m_base, tools=None, **kw_no_gen)
+            plain_base: tuple = ()
+            if ch_base:
+                d_base, plain_base = unmark_think_literals(d_base, literals)
+            m_ext, _, ch_ext = mark_think_literals(dummy + list(tail_msgs), None, literals)
+            d_ext = tpl.render(m_ext, tools=None, **kw_gen)
+            plain_ext: tuple = ()
+            if ch_ext:
+                d_ext, plain_ext = unmark_think_literals(d_ext, literals)
+            if plain_base:
+                return None
+            plain_tail = plain_ext
+        else:
+            d_base = tpl.render(dummy, tools=None, **kw_no_gen)
+            d_ext = tpl.render(dummy + list(tail_msgs), tools=None, **kw_gen)
+            plain_tail = ()
+    except Exception:
+        return None
+    if not d_ext.startswith(d_base):
+        return None
+    tail_str = d_ext[len(d_base):]
+    if not tail_str:
+        return None
+    d_base_ids = _encode_short_piece(svc, d_base)
+    tail_ids = _encode_short_piece(svc, tail_str, plain=plain_tail)
+    d_ext_ids = _encode_short_piece(svc, d_ext, plain=plain_tail)
+    if d_base_ids + tail_ids != d_ext_ids:
+        return None
+    tlen = len(tail_ids)
+    if tlen <= 0 or len(prompt_tokens) <= tlen:
+        return None
+    if list(prompt_tokens[-tlen:]) != tail_ids:
+        return None
+    return list(prompt_tokens[:-tlen])
+
+
+def _encode_messages_no_gen_prompt(
+    svc: Any,
+    messages: list[dict],
+    tools: list[dict] | None,
+    kwargs: dict | None,
+    *,
+    store_prompt_cache: bool = False,
+) -> list[int]:
     """Render and tokenize `messages` with add_generation_prompt=False using LRU memo + PromptEncoder."""
     tpl = getattr(svc, "template", None)
     tok = getattr(svc, "tok", None)
@@ -851,10 +927,10 @@ def _encode_messages_no_gen_prompt(svc: Any, messages: list[dict], tools: list[d
             plain = ()
             if changed:
                 rendered, plain = unmark_think_literals(rendered, literals)
-            ids = _encode_with_svc_cache(svc, rendered, plain=plain)
+            ids = _encode_with_svc_cache(svc, rendered, plain=plain, store=store_prompt_cache)
         else:
             rendered = tpl.render(messages, tools=tools, **kw)
-            ids = _encode_with_svc_cache(svc, rendered)
+            ids = _encode_with_svc_cache(svc, rendered, store=store_prompt_cache)
     except Exception:
         logger.warning("_encode_messages_no_gen_prompt failed", exc_info=True)
         return []
@@ -966,6 +1042,7 @@ def resolve_and_acquire_session(
     kwargs: dict | None = None,
     lineage_store: ResponseLineageStore | None = None,
     allow_hash_v2: bool = True,
+    prompt_tokens: Sequence[int] | None = None,
 ) -> SessionResolution:
     """
     Unified session resolution across /v1/chat/completions ('openai'), /v1/responses ('responses'),
@@ -1039,7 +1116,34 @@ def resolve_and_acquire_session(
                 conversation_id=conv_id,
                 previous_response_id=prev_resp_id,
             )
-        prefix_tokens = _encode_messages_no_gen_prompt(svc, msgs[: last_asst_idx + 1], tools, kwargs)
+        prehydrate_v2 = env_flag("STRATA_HASH_V2_PREHYDRATE", "0")
+        prefix_tokens: list[int] | None = None
+        if prehydrate_v2 and prompt_tokens:
+            prefix_tokens = _slice_prefix_through_last_assistant(
+                svc, msgs, last_asst_idx, kwargs, prompt_tokens
+            )
+            if prefix_tokens:
+                kw_ng = dict(kwargs or {})
+                kw_ng["add_generation_prompt"] = False
+                mfp_c = model_fingerprint(svc)
+                tfp_c = template_fingerprint(svc, kw_ng)
+                c_sha = hashlib.sha256(
+                    _fast_json_bytes({"m": msgs[: last_asst_idx + 1], "t": tools or [], "k": kw_ng})
+                ).hexdigest()
+                ckey_c = (mfp_c, tfp_c, c_sha)
+                with _PREFIX_TOKEN_CACHE_LOCK:
+                    _PREFIX_TOKEN_CACHE[ckey_c] = tuple(prefix_tokens)
+                    _PREFIX_TOKEN_CACHE.move_to_end(ckey_c)
+                    while len(_PREFIX_TOKEN_CACHE) > _PREFIX_TOKEN_CACHE_MAX:
+                        _PREFIX_TOKEN_CACHE.popitem(last=False)
+        if not prefix_tokens:
+            prefix_tokens = _encode_messages_no_gen_prompt(
+                svc,
+                msgs[: last_asst_idx + 1],
+                tools,
+                kwargs,
+                store_prompt_cache=prehydrate_v2,
+            )
         if prefix_tokens:
             tfp = tenant_fingerprint(headers)
             mfp = model_fingerprint(svc)
@@ -1186,6 +1290,13 @@ def record_turn_lineage(
                         hist_len_bytes = len(hist_toks) * 4
                         hist_bytes = prompt_bytes[:hist_len_bytes] if len(prompt_bytes) >= hist_len_bytes else tokens_to_le_bytes(hist_toks)
                         hist_crc = zlib.crc32(hist_bytes) if hist_bytes else 0
+                    prehydrate_v2 = env_flag("STRATA_HASH_V2_PREHYDRATE", "0")
+                    kw_no_gen_lin: dict | None = None
+                    tfp_no_gen_lin = ""
+                    if prehydrate_v2:
+                        kw_no_gen_lin = dict(kwargs or {})
+                        kw_no_gen_lin["add_generation_prompt"] = False
+                        tfp_no_gen_lin = template_fingerprint(svc, kw_no_gen_lin)
                     for variant in _assistant_variants(norm_asst, tools, _already_normalized=True):
                         var_ids = (
                             _encode_assistant_variant_tail(svc, stripped_ctx[0], stripped_ctx[1], kwargs, variant)
@@ -1203,6 +1314,18 @@ def record_turn_lineage(
                                 full_len,
                                 prefix_crc32=rcrc,
                             )
+                            if prehydrate_v2 and stripped_ctx is not None and kw_no_gen_lin is not None:
+                                cand_msgs = list(messages) + [variant]
+                                c_sha = hashlib.sha256(
+                                    _fast_json_bytes({"m": cand_msgs, "t": tools or [], "k": kw_no_gen_lin})
+                                ).hexdigest()
+                                ckey = (mfp, tfp_no_gen_lin, c_sha)
+                                full_prefix_tup = tuple(stripped_ctx[2]) + tuple(var_ids)
+                                with _PREFIX_TOKEN_CACHE_LOCK:
+                                    _PREFIX_TOKEN_CACHE[ckey] = full_prefix_tup
+                                    _PREFIX_TOKEN_CACHE.move_to_end(ckey)
+                                    while len(_PREFIX_TOKEN_CACHE) > _PREFIX_TOKEN_CACHE_MAX:
+                                        _PREFIX_TOKEN_CACHE.popitem(last=False)
                         else:
                             rendered_tokens = _encode_messages_no_gen_prompt(svc, list(messages) + [variant], tools, kwargs)
                             if rendered_tokens:
