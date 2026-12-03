@@ -195,12 +195,12 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
 }
 
 bool NativeHead::run_fp8(const float* mixed, float* logits, int32_t* out_tokens, int T, void* stream, std::string& err,
-                         float temperature, bool spec_gumbel, uint64_t seed, uint64_t counter) const {
+                         float temperature, bool spec_gumbel, uint64_t seed, uint64_t counter, bool requires_dram_logits) const {
     if (!fp8_.enabled) {
         err = "NativeHead::run_fp8: FP8 head is not enabled";
         return false;
     }
-    return run_native_head_fp8(fp8_, mixed, logits, out_tokens, T, stream, err, temperature, spec_gumbel, seed, counter);
+    return run_native_head_fp8(fp8_, mixed, logits, out_tokens, T, stream, err, temperature, spec_gumbel, seed, counter, requires_dram_logits);
 }
 
 // ================================ plan v0.3 P6: THE NATIVE EMBEDDING ================================

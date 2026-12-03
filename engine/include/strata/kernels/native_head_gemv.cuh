@@ -4,10 +4,24 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
+
+#include "strata/kernels/native_head_constraints.hpp"
 
 namespace strata {
 namespace kernels {
+
+inline std::atomic<uint64_t>& lm_head_dram_guard_hits() noexcept {
+    static std::atomic<uint64_t> hits{0};
+    return hits;
+}
+
+inline std::atomic<uint64_t>& lm_head_unseeded_gumbel_block_hits() noexcept {
+    static std::atomic<uint64_t> hits{0};
+    return hits;
+}
 
 struct SoftmaxArgmaxTuple {
     float max_val;
@@ -691,8 +705,13 @@ inline cudaError_t launch_fused_lm_head_gemv_fast_argmax(
     float scale_x,
     const float* scale_w_ptr,
     const float* scale_x_ptr,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool requires_dram_logits = false
 ) {
+    if (requires_dram_logits) {
+        lm_head_dram_guard_hits().fetch_add(1, std::memory_order_relaxed);
+        if (out_logits == nullptr) return cudaErrorInvalidValue;
+    }
     if (T <= 0 || V <= 0 || K <= 0) return cudaSuccess;
     const int num_blocks = (V + 127) / 128;
 
@@ -729,8 +748,14 @@ inline cudaError_t launch_fused_lm_head_gemv_softmax(
     bool spec_gumbel,
     uint64_t seed,
     uint64_t step_counter,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool requires_dram_logits = false
 ) {
+    if (requires_dram_logits) {
+        lm_head_dram_guard_hits().fetch_add(1, std::memory_order_relaxed);
+        if (out_logits == nullptr) return cudaErrorInvalidValue;
+        spec_gumbel = false;
+    }
     if (T <= 0 || V <= 0 || K <= 0) return cudaSuccess;
     const int num_blocks = (V + 127) / 128;
 
@@ -764,20 +789,22 @@ inline cudaError_t launch_fused_lm_head_gemv_softmax(
     float scale_x,
     const float* scale_w_ptr = nullptr,
     const float* scale_x_ptr = nullptr,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool requires_dram_logits = false
 ) {
-    bool spec_gumbel = false;
+    // Never silently auto-promote Gumbel with hardcoded (seed=0, step_counter=0):
+    // callers wanting Gumbel draws must supply explicit (seed, step_counter).
     if (out_logits == nullptr && temperature > 0.0f) {
         const char* eg = std::getenv("STRATA_SPEC_GUMBEL");
         const char* ez = std::getenv("STRATA_ZERO_DRAM_SAMPLER");
         if ((eg != nullptr && eg[0] == '1') || (ez != nullptr && ez[0] == '1')) {
-            spec_gumbel = true;
+            lm_head_unseeded_gumbel_block_hits().fetch_add(1, std::memory_order_relaxed);
         }
     }
     return launch_fused_lm_head_gemv_softmax(
         W_head, X_act, L2_scratchpad, d_out_tokens, d_out_normalizers, out_logits,
         T, V, K, temperature, scale_w, scale_x, scale_w_ptr, scale_x_ptr,
-        spec_gumbel, 0, 0, stream
+        false, 0, 0, stream, requires_dram_logits
     );
 }
 
@@ -795,11 +822,12 @@ inline cudaError_t launch_fused_lm_head_gemv_softmax(
     float scale_x,
     const float* scale_w_ptr = nullptr,
     const float* scale_x_ptr = nullptr,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool requires_dram_logits = false
 ) {
     return launch_fused_lm_head_gemv_softmax(
         W_head, X_act, L2_scratchpad, d_out_tokens, d_out_normalizers, nullptr,
-        T, V, K, temperature, scale_w, scale_x, scale_w_ptr, scale_x_ptr, stream
+        T, V, K, temperature, scale_w, scale_x, scale_w_ptr, scale_x_ptr, stream, requires_dram_logits
     );
 }
 

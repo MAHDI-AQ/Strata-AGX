@@ -810,6 +810,8 @@ int main(int argc, char** argv) {
         cudaMalloc(&d_scratch, scratch_stride * sizeof(float));
         cudaMalloc(&d_attn, n_head * HD * sizeof(float));
         cudaMalloc(&d_out, n_head * HD * sizeof(float));
+        cudaMemset(d_q, 0, n_head * HD * sizeof(float));
+        cudaMemset(d_q_full, 0, n_head * 2 * HD * sizeof(float));
 
         std::vector<int32_t> h_ids(cap);
         for (int64_t i = 0; i < cap; ++i) h_ids[i] = (int32_t) i;
@@ -1075,6 +1077,7 @@ int main(int argc, char** argv) {
         h_steps_pad[strata::kernels::kStepWidth] = (int32_t) cap;
 
         cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemset(d_ids_full, 0xff, cap * sizeof(int32_t));
         cudaMemcpy(d_ids_full, h_ids.data(), actual_sel * sizeof(int32_t), cudaMemcpyHostToDevice);
         cudaMemcpy(d_ids_pad, h_ids.data(), cap * sizeof(int32_t), cudaMemcpyHostToDevice);
         cudaMemcpy(d_steps_short, h_steps_short.data(), h_steps_short.size() * sizeof(int32_t), cudaMemcpyHostToDevice);

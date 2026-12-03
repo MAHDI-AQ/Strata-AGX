@@ -26,6 +26,11 @@
 
 static int num_assertions = 0;
 
+static bool sanitizer_mode_on() {
+    const char* v = std::getenv("STRATA_SANITIZER_MODE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
 // Host helper to convert float to FP8 E4M3 raw byte
 static uint8_t float_to_fp8_e4m3(float val) {
     __nv_fp8_e4m3 raw = __nv_fp8_e4m3(val);
@@ -240,7 +245,7 @@ int test_fp8_gemv_parity() {
     const int32_t V = 256;      // Vocabulary size for test (2 tiles of N=128)
     const int32_t K = 3584;     // Hidden dimension (28 tiles of K=128)
     const int32_t T_batch = 4;  // Microbatch size
-    const int num_iterations = 25; // 25 batches * 4 tokens = 100 sample tokens
+    const int num_iterations = sanitizer_mode_on() ? 5 : 25; // 20 tokens under sanitizer, 100 default
 
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -469,9 +474,17 @@ int test_gemm_fp8_pad_align16_unaligned_t() {
     std::string err;
     TEST_ASSERT(gemm.init(st, 16ll << 20, err), "Gemm::init failed: " + err);
 
+    const bool san = sanitizer_mode_on();
     struct Fp8Shape { int64_t N, K; };
-    const Fp8Shape shapes[] = {{12288, 2560}, {2560, 6144}};
-    const int64_t Ts[] = {129, 149, 150, 197, 255};
+    const std::vector<Fp8Shape> shapes = san
+        ? std::vector<Fp8Shape>{{256, 256}}
+        : std::vector<Fp8Shape>{{12288, 2560}, {2560, 6144}};
+    const std::vector<int64_t> Ts = san
+        ? std::vector<int64_t>{129, 255}
+        : std::vector<int64_t>{129, 149, 150, 197, 255};
+    const std::vector<float> betas = san
+        ? std::vector<float>{1.0f}
+        : std::vector<float>{0.0f, 1.0f};
     std::mt19937 rng(20261130u);
     std::normal_distribution<float> nd(0.0f, 0.35f);
 
@@ -514,7 +527,7 @@ int test_gemm_fp8_pad_align16_unaligned_t() {
             TEST_ASSERT(cudaMalloc(&d_y_got, (size_t) T * sh.N * 4) == cudaSuccess, "d_y_got alloc");
             cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice);
 
-            for (float beta : {0.0f, 1.0f}) {
+            for (float beta : betas) {
                 std::vector<float> y_init((size_t) T * sh.N, beta != 0.0f ? 0.5f : 0.0f);
                 cudaMemcpy(d_y_ref, y_init.data(), y_init.size() * 4, cudaMemcpyHostToDevice);
                 cudaMemcpy(d_y_got, y_init.data(), y_init.size() * 4, cudaMemcpyHostToDevice);
