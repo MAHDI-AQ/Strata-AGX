@@ -157,6 +157,18 @@
         "stack": 40,
         "local": 0,
         "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "{anonymous}::gdn_rec_f64_kernel",
+        "stack": 1104,
+        "local": 0,
+        "reason": "test-only FP64 oracle in engine/src/prefill/gdn_rec_parity.cu"
+      },
+      {
+        "name": "{anonymous}::gdn_tc_scan_kernel<false, false, 3, 1>",
+        "stack": 128,
+        "local": 0,
+        "reason": "test-only gdn_tc.cuh instance in engine/src/prefill/gdn_rec_parity.cu (matches strata::prefill cap)"
       }
     ]
   },
@@ -2961,5 +2973,2812 @@
       }
     ]
   },
-  "sm_60": null
+  "sm_60": null,
+  "sm_89": {
+    "measured_with": "Build cuda_12.4.r12.4/compiler.34043715_0; zero-GGML CUDA static archives + test binaries (strict per-template sm_89 caps)",
+    "instances": [
+      {
+        "name": "q36k::k_route_group<false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "q36k::k_route_group<true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::native_gu_lds_kernel<21, 0, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::route_resident_k",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::attn_chunk_slots_kernel<3, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::block_scores_simt_kernel<32, 64, 32, 4, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::block_topk_reg_kernel<33>",
+        "stack": 200,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::dequant_gu_kernel",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::dequant_kernel<11, float, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::dequant_kernel<11, float, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::dequant_kernel<11, strata::kernels::{anonymous}::H16, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::dequant_kernel<11, strata::kernels::{anonymous}::H16, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::dequant_kernel<11, unsigned short, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::dequant_kernel<11, unsigned short, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::dequant_kernel<14, unsigned short, true>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_down_kernel<20, 1>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_down_kernel<20, 2>",
+        "stack": 112,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_down_kernel<20, 4>",
+        "stack": 352,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_down_kernel<42, 2>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_down_kernel<42, 4>",
+        "stack": 168,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<16, 1, 4>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<16, 2, 4>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<17, 1, 4>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<17, 2, 4>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<18, 1, 4>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<18, 2, 4>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<21, 1, 4>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<21, 2, 2>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<21, 2, 4>",
+        "stack": 56,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<22, 1, 4>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::expdec_gu_kernel<22, 2, 4>",
+        "stack": 56,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gemm4_rows_kernel<1, 1, 8>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gemm_iq_f16_grouped_kernel<128, false, true>",
+        "stack": 512,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gemm_iq_f16_grouped_kernel<256, false, false>",
+        "stack": 544,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gemm_rows_kernel<2, 2, 2>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gemm_rows_kernel<4, 2, 2>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gemm_rows_kernel<8, 2, 4>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gr_down_multi_kernel<2560, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gr_down_staged_kernel<2, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gr_down_staged_kernel<3, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gr_down_staged_kernel<4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gr_down_v3_kernel<1, 7, true, 2, 0, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gr_down_v3_kernel<1, 8, false, 1, 0, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gr_down_v3_kernel<1, 8, true, 4, 0, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::gr_up_q8_fast_kernel<3, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::i8_kernel<23, true, 4, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_kernel<148>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_kernel<149>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<13, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<13, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<144, false, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<144, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<144, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<146, false, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<146, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<146, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<147, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<147, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<148, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<148, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<149, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<149, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<20, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<20, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<23, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<23, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<40, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<40, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<42, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<42, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<8, false, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_down_multi_kernel<8, true, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_kernel<147>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_kernel<148>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_kernel<149>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_kernel<8>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<12, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<12, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<13, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<13, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, false, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, true, false>",
+        "stack": 96,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, true, true>",
+        "stack": 144,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, false, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, true, false>",
+        "stack": 96,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<145, true, true>",
+        "stack": 144,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<147, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<147, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<148, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<148, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<149, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<149, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, false, true>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<16, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<17, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<17, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<17, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<17, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<18, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<18, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<18, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<18, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<21, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<21, false, true>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<21, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<21, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<22, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<22, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<22, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<22, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<23, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<23, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<29, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<29, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<29, true, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<29, true, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<40, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<40, false, true>",
+        "stack": 96,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<42, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<42, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<8, false, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<8, false, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<144, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<21, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 1, 2, 2, 4, true>",
+        "stack": 144,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 1, 2, 2, 5, true>",
+        "stack": 368,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 1, 4, 0, 4, false>",
+        "stack": 104,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 1, 4, 0, 4, true>",
+        "stack": 104,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 1, 4, 0, 5, true>",
+        "stack": 248,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 1, 4, 2, 4, true>",
+        "stack": 912,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 1, 4, 2, 5, true>",
+        "stack": 1040,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 2, 1, 2, 5, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 2, 2, 0, 5, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 2, 2, 2, 4, true>",
+        "stack": 224,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 2, 2, 2, 5, true>",
+        "stack": 424,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 2, 4, 0, 4, false>",
+        "stack": 208,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 2, 4, 0, 4, true>",
+        "stack": 200,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 2, 4, 0, 5, true>",
+        "stack": 344,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 2, 4, 2, 4, true>",
+        "stack": 968,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 2, 4, 2, 5, true>",
+        "stack": 1112,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 1, 0, 5, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 1, 2, 4, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 1, 2, 5, true>",
+        "stack": 24,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 2, 0, 4, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 2, 0, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 2, 0, 5, true>",
+        "stack": 112,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 2, 2, 4, true>",
+        "stack": 272,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 2, 2, 5, true>",
+        "stack": 488,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 4, 0, 4, false>",
+        "stack": 352,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 4, 0, 4, true>",
+        "stack": 352,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 4, 0, 5, true>",
+        "stack": 472,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 4, 2, 4, true>",
+        "stack": 1040,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 3, 4, 2, 5, true>",
+        "stack": 1168,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 1, 2, 5, true>",
+        "stack": 56,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 2, 0, 4, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 2, 0, 4, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 2, 0, 5, true>",
+        "stack": 144,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 2, 2, 4, true>",
+        "stack": 312,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 2, 2, 5, true>",
+        "stack": 520,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 4, 0, 4, false>",
+        "stack": 416,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 4, 0, 4, true>",
+        "stack": 432,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 4, 0, 5, true>",
+        "stack": 696,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 4, 2, 4, true>",
+        "stack": 1120,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 4, 4, 2, 5, true>",
+        "stack": 1272,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 5, 1, 0, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 5, 1, 0, 5, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 5, 1, 2, 5, true>",
+        "stack": 88,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 5, 2, 0, 4, false>",
+        "stack": 72,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 5, 2, 0, 4, true>",
+        "stack": 72,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 5, 2, 0, 5, true>",
+        "stack": 176,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 5, 2, 2, 4, true>",
+        "stack": 368,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 5, 2, 2, 5, true>",
+        "stack": 560,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 6, 1, 0, 4, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 6, 1, 0, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 6, 1, 0, 5, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 6, 1, 2, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 6, 1, 2, 5, true>",
+        "stack": 104,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 6, 2, 0, 4, false>",
+        "stack": 112,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 6, 2, 0, 4, true>",
+        "stack": 112,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 6, 2, 0, 5, true>",
+        "stack": 248,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 6, 2, 2, 4, true>",
+        "stack": 408,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 6, 2, 2, 5, true>",
+        "stack": 576,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 7, 1, 0, 4, false>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 7, 1, 0, 4, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 7, 1, 0, 5, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 7, 1, 2, 4, true>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 7, 1, 2, 5, true>",
+        "stack": 152,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 7, 2, 0, 4, false>",
+        "stack": 144,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 7, 2, 0, 4, true>",
+        "stack": 160,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 7, 2, 0, 5, true>",
+        "stack": 272,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 7, 2, 2, 4, true>",
+        "stack": 480,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 7, 2, 2, 5, true>",
+        "stack": 672,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 8, 1, 0, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 8, 1, 0, 5, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 8, 1, 2, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 8, 1, 2, 5, true>",
+        "stack": 152,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 8, 2, 0, 4, false>",
+        "stack": 176,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 8, 2, 0, 4, true>",
+        "stack": 176,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 8, 2, 0, 5, true>",
+        "stack": 384,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 8, 2, 2, 4, true>",
+        "stack": 528,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlIQ4XS, 8, 2, 2, 5, true>",
+        "stack": 728,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 1, 2, 2, 5, true>",
+        "stack": 176,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 1, 4, 0, 5, true>",
+        "stack": 136,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 1, 4, 2, 4, true>",
+        "stack": 664,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 1, 4, 2, 5, true>",
+        "stack": 792,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 2, 2, 2, 4, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 2, 2, 2, 5, true>",
+        "stack": 200,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 2, 4, 0, 4, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 2, 4, 0, 4, true>",
+        "stack": 72,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 2, 4, 0, 5, true>",
+        "stack": 232,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 2, 4, 2, 4, true>",
+        "stack": 664,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 2, 4, 2, 5, true>",
+        "stack": 816,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 3, 1, 2, 5, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 3, 2, 0, 5, true>",
+        "stack": 24,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 3, 2, 2, 4, true>",
+        "stack": 128,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 3, 2, 2, 5, true>",
+        "stack": 272,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 3, 4, 0, 4, false>",
+        "stack": 184,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 3, 4, 0, 4, true>",
+        "stack": 216,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 3, 4, 0, 5, true>",
+        "stack": 488,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 3, 4, 2, 4, true>",
+        "stack": 736,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 3, 4, 2, 5, true>",
+        "stack": 872,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 1, 2, 5, true>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 2, 0, 4, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 2, 0, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 2, 0, 5, true>",
+        "stack": 128,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 2, 2, 4, true>",
+        "stack": 184,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 2, 2, 5, true>",
+        "stack": 352,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 4, 0, 4, false>",
+        "stack": 288,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 4, 0, 4, true>",
+        "stack": 304,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 4, 0, 5, true>",
+        "stack": 520,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 4, 2, 4, true>",
+        "stack": 816,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 4, 4, 2, 5, true>",
+        "stack": 944,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 5, 1, 0, 4, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 5, 1, 2, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 5, 1, 2, 5, true>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 5, 2, 0, 4, false>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 5, 2, 0, 4, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 5, 2, 0, 5, true>",
+        "stack": 192,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 5, 2, 2, 4, true>",
+        "stack": 264,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 5, 2, 2, 5, true>",
+        "stack": 400,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 6, 1, 0, 4, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 6, 1, 0, 5, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 6, 1, 2, 4, true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 6, 1, 2, 5, true>",
+        "stack": 88,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 6, 2, 0, 4, false>",
+        "stack": 56,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 6, 2, 0, 4, true>",
+        "stack": 96,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 6, 2, 0, 5, true>",
+        "stack": 240,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 6, 2, 2, 4, true>",
+        "stack": 288,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 6, 2, 2, 5, true>",
+        "stack": 424,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 7, 1, 0, 4, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 7, 1, 0, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 7, 1, 0, 5, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 7, 1, 2, 4, true>",
+        "stack": 24,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 7, 1, 2, 5, true>",
+        "stack": 120,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 7, 2, 0, 4, false>",
+        "stack": 104,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 7, 2, 0, 4, true>",
+        "stack": 192,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 7, 2, 0, 5, true>",
+        "stack": 264,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 7, 2, 2, 4, true>",
+        "stack": 344,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 7, 2, 2, 5, true>",
+        "stack": 472,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 8, 1, 0, 4, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 8, 1, 0, 5, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 8, 1, 2, 4, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 8, 1, 2, 5, true>",
+        "stack": 112,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 8, 2, 0, 4, false>",
+        "stack": 144,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 8, 2, 0, 4, true>",
+        "stack": 264,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 8, 2, 0, 5, true>",
+        "stack": 328,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 8, 2, 2, 4, true>",
+        "stack": 376,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ4K, 8, 2, 2, 5, true>",
+        "stack": 520,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 1, 2, 2, 4, true>",
+        "stack": 184,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 1, 2, 2, 5, true>",
+        "stack": 424,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 1, 4, 0, 4, false>",
+        "stack": 152,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 1, 4, 0, 4, true>",
+        "stack": 144,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 1, 4, 0, 5, true>",
+        "stack": 288,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 1, 4, 2, 4, true>",
+        "stack": 1032,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 1, 4, 2, 5, true>",
+        "stack": 1168,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 2, 1, 2, 5, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 2, 2, 0, 5, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 2, 2, 2, 4, true>",
+        "stack": 256,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 2, 2, 2, 5, true>",
+        "stack": 432,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 2, 4, 0, 4, false>",
+        "stack": 208,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 2, 4, 0, 4, true>",
+        "stack": 216,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 2, 4, 0, 5, true>",
+        "stack": 384,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 2, 4, 2, 4, true>",
+        "stack": 1024,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 2, 4, 2, 5, true>",
+        "stack": 1168,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 1, 0, 5, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 1, 2, 4, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 1, 2, 5, true>",
+        "stack": 96,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 2, 0, 5, true>",
+        "stack": 96,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 2, 2, 4, true>",
+        "stack": 272,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 2, 2, 5, true>",
+        "stack": 424,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 4, 0, 4, false>",
+        "stack": 320,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 4, 0, 4, true>",
+        "stack": 336,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 4, 0, 5, true>",
+        "stack": 552,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 4, 2, 4, true>",
+        "stack": 1088,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 3, 4, 2, 5, true>",
+        "stack": 1176,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 1, 2, 4, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 1, 2, 5, true>",
+        "stack": 88,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 2, 0, 4, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 2, 0, 4, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 2, 0, 5, true>",
+        "stack": 184,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 2, 2, 4, true>",
+        "stack": 328,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 2, 2, 5, true>",
+        "stack": 480,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 4, 0, 4, false>",
+        "stack": 424,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 4, 0, 4, true>",
+        "stack": 432,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 4, 0, 5, true>",
+        "stack": 608,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 4, 2, 4, true>",
+        "stack": 1136,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 4, 4, 2, 5, true>",
+        "stack": 1232,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 5, 1, 0, 4, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 5, 1, 0, 4, true>",
+        "stack": 24,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 5, 1, 0, 5, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 5, 1, 2, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 5, 1, 2, 5, true>",
+        "stack": 120,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 5, 2, 0, 4, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 5, 2, 0, 4, true>",
+        "stack": 88,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 5, 2, 0, 5, true>",
+        "stack": 240,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 5, 2, 2, 4, true>",
+        "stack": 376,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 5, 2, 2, 5, true>",
+        "stack": 512,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 6, 1, 0, 4, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 6, 1, 0, 5, true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 6, 1, 2, 4, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 6, 1, 2, 5, true>",
+        "stack": 136,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 6, 2, 0, 4, false>",
+        "stack": 104,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 6, 2, 0, 4, true>",
+        "stack": 168,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 6, 2, 0, 5, true>",
+        "stack": 264,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 6, 2, 2, 4, true>",
+        "stack": 440,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 6, 2, 2, 5, true>",
+        "stack": 560,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 7, 1, 0, 4, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 7, 1, 0, 4, true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 7, 1, 0, 5, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 7, 1, 2, 4, true>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 7, 1, 2, 5, true>",
+        "stack": 184,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 7, 2, 0, 4, false>",
+        "stack": 152,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 7, 2, 0, 4, true>",
+        "stack": 216,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 7, 2, 0, 5, true>",
+        "stack": 336,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 7, 2, 2, 4, true>",
+        "stack": 488,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 7, 2, 2, 5, true>",
+        "stack": 616,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 8, 1, 0, 4, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 8, 1, 0, 4, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 8, 1, 0, 5, true>",
+        "stack": 24,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 8, 1, 2, 4, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 8, 1, 2, 5, true>",
+        "stack": 184,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 8, 2, 0, 4, false>",
+        "stack": 192,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 8, 2, 0, 4, true>",
+        "stack": 336,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 8, 2, 0, 5, true>",
+        "stack": 424,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 8, 2, 2, 4, true>",
+        "stack": 504,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ5K, 8, 2, 2, 5, true>",
+        "stack": 632,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 1, 2, 2, 5, true>",
+        "stack": 248,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 1, 4, 0, 4, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 1, 4, 0, 4, true>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 1, 4, 0, 5, true>",
+        "stack": 152,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 1, 4, 2, 4, true>",
+        "stack": 600,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 1, 4, 2, 5, true>",
+        "stack": 728,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 2, 2, 2, 4, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 2, 2, 2, 5, true>",
+        "stack": 224,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 2, 4, 0, 4, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 2, 4, 0, 4, true>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 2, 4, 0, 5, true>",
+        "stack": 272,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 2, 4, 2, 4, true>",
+        "stack": 640,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 2, 4, 2, 5, true>",
+        "stack": 776,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 3, 1, 2, 5, true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 3, 2, 0, 4, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 3, 2, 0, 5, true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 3, 2, 2, 4, true>",
+        "stack": 136,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 3, 2, 2, 5, true>",
+        "stack": 312,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 3, 4, 0, 4, false>",
+        "stack": 160,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 3, 4, 0, 4, true>",
+        "stack": 176,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 3, 4, 0, 5, true>",
+        "stack": 536,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 3, 4, 2, 4, true>",
+        "stack": 824,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 3, 4, 2, 5, true>",
+        "stack": 1016,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 1, 2, 5, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 2, 0, 4, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 2, 0, 4, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 2, 0, 5, true>",
+        "stack": 88,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 2, 2, 4, true>",
+        "stack": 200,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 2, 2, 5, true>",
+        "stack": 360,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 4, 0, 4, false>",
+        "stack": 464,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 4, 0, 4, true>",
+        "stack": 384,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 4, 0, 5, true>",
+        "stack": 520,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 4, 2, 4, true>",
+        "stack": 888,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel<strata::kernels::{anonymous}::IlQ6K, 4, 4, 2, 5, true>",
+        "stack": 1112,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::pair_kernel",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::prompt_attn_kernel<3, false, true, true>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::rope_table_inv_kernel",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::rope_table_kernel",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::route",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::route_multi",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::route_prior_k",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::route_topk<256, 8>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::s26_gu_l_kernel<true, true, 4, true, true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::s27_gu_kernel<12, true, 4, true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::kernels::{anonymous}::s27_gu_kernel<13, true, 4, true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<12, true, 2, 512, false>",
+        "stack": 72,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<12, true, 4, 512, false>",
+        "stack": 72,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<13, true, 2, 512, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<13, true, 4, 512, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<14, true, 2, 512, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<14, true, 4, 512, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<144, true, 2, 512, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<144, true, 4, 512, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<16, true, 2, 256, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<17, true, 2, 256, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<17, true, 2, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<17, true, 4, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<20, false, 2, 256, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<20, false, 4, 512, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<22, true, 2, 256, false>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<22, true, 2, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<22, true, 4, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<23, true, 2, 256, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<40, false, 2, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<40, false, 4, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<40, true, 2, 512, false>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<40, true, 4, 512, false>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<42, false, 2, 256, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<42, true, 2, 256, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<6, false, 4, 512, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<7, false, 2, 512, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused::{anonymous}::native_kernel<7, false, 4, 512, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<12, true, 2, 512, false>",
+        "stack": 72,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<12, true, 4, 512, false>",
+        "stack": 72,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<13, false, 2, 512, false>",
+        "stack": 56,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<13, false, 4, 512, false>",
+        "stack": 72,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<13, true, 2, 512, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<13, true, 4, 512, false>",
+        "stack": 80,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<14, false, 2, 512, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<14, false, 4, 512, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<14, true, 2, 512, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<14, true, 4, 512, false>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<144, true, 2, 512, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<144, true, 4, 512, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<16, true, 2, 256, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<17, true, 2, 256, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<17, true, 2, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<17, true, 4, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<20, false, 2, 256, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<20, false, 4, 512, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<22, true, 2, 256, false>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<22, true, 2, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<22, true, 4, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<23, true, 2, 256, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<40, false, 2, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<40, false, 4, 512, false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<40, true, 2, 512, false>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<40, true, 4, 512, false>",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<42, false, 2, 256, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<42, true, 2, 256, false>",
+        "stack": 16,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<6, false, 4, 512, false>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<7, false, 2, 512, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::fused_q36::{anonymous}::native_kernel<7, false, 4, 512, false>",
+        "stack": 48,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::gdn_tc_scan_kernel<false, false, 3, 1>",
+        "stack": 128,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::gdn_tc_scan_kernel<false, true, 3, 1>",
+        "stack": 104,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::gdn_tc_scan_kernel<true, true, 3, 1>",
+        "stack": 8,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::gr_write_cvec_norm_rs_kernel",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::gr_write_norm_rs_kernel",
+        "stack": 40,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::rms_rope_rows_kernel<false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::rms_rope_rows_kernel<true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::rope_kernel<false>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::rope_kernel<true>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::route_kernel<16>",
+        "stack": 64,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "strata::prefill::{anonymous}::route_kernel<8>",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      },
+      {
+        "name": "{anonymous}::gdn_rec_f64_kernel",
+        "stack": 1104,
+        "local": 0,
+        "reason": "test-only FP64 oracle in engine/src/prefill/gdn_rec_parity.cu"
+      },
+      {
+        "name": "{anonymous}::gdn_tc_scan_kernel<false, false, 3, 1>",
+        "stack": 128,
+        "local": 0,
+        "reason": "test-only gdn_tc.cuh instance in engine/src/prefill/gdn_rec_parity.cu (matches strata::prefill cap)"
+      },
+      {
+        "name": "{anonymous}::k_attn_prep",
+        "stack": 32,
+        "local": 0,
+        "reason": "inherited, not yet fixed"
+      }
+    ]
+  }
 }
