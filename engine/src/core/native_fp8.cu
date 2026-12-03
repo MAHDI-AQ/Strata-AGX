@@ -13,11 +13,21 @@
 #include <cstring>
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace strata::core {
 
 static bool g_native_head_fp8_enabled = false;
+static std::atomic<uint64_t> g_native_head_dram_guard_hits{0};
+
+uint64_t native_head_fp8_dram_guard_hits() noexcept {
+    return g_native_head_dram_guard_hits.load(std::memory_order_relaxed);
+}
+
+void reset_native_head_fp8_dram_guard_hits() noexcept {
+    g_native_head_dram_guard_hits.store(0, std::memory_order_relaxed);
+}
 static bool g_native_embed_fp8_enabled = false;
 static bool g_pipeline_dma_enabled = false;
 
@@ -262,7 +272,7 @@ void free_native_head_fp8(NativeHeadFp8State& state) {
 }
 
 bool run_native_head_fp8(const NativeHeadFp8State& state, const float* mixed, float* logits, int32_t* out_tokens, int T, void* stream, std::string& err,
-                         float temperature, bool spec_gumbel, uint64_t seed, uint64_t counter) {
+                         float temperature, bool spec_gumbel, uint64_t seed, uint64_t counter, bool requires_dram_logits) {
     if (!state.enabled || !state.d_W_head || !mixed) {
         err = "run_native_head_fp8: not initialized or null activations";
         return false;
@@ -270,6 +280,14 @@ bool run_native_head_fp8(const NativeHeadFp8State& state, const float* mixed, fl
     if (T <= 0 || T > state.max_T) {
         err = "run_native_head_fp8: batch size T=" + std::to_string(T) + " exceeds max_T=" + std::to_string(state.max_T);
         return false;
+    }
+    if (requires_dram_logits) {
+        g_native_head_dram_guard_hits.fetch_add(1, std::memory_order_relaxed);
+        strata::kernels::lm_head_dram_guard_hits().fetch_add(1, std::memory_order_relaxed);
+        if (logits == nullptr) {
+            err = "run_native_head_fp8: DRAM logit materialization (logits != nullptr) required when filter/bias/penalty/logprobs is active";
+            return false;
+        }
     }
 
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
@@ -279,12 +297,16 @@ bool run_native_head_fp8(const NativeHeadFp8State& state, const float* mixed, fl
         mixed, static_cast<uint8_t*>(state.d_X_act), state.d_scale_x, state.K, T
     );
 
-    bool gumbel_enabled = spec_gumbel && (temperature > 0.0f);
-    if (!gumbel_enabled && logits == nullptr && temperature > 0.0f) {
+    bool gumbel_enabled = !requires_dram_logits && spec_gumbel && (temperature > 0.0f);
+    if (!requires_dram_logits && !gumbel_enabled && logits == nullptr && temperature > 0.0f) {
         const char* eg = std::getenv("STRATA_SPEC_GUMBEL");
         const char* ez = std::getenv("STRATA_ZERO_DRAM_SAMPLER");
         if ((eg != nullptr && eg[0] == '1') || (ez != nullptr && ez[0] == '1')) {
-            gumbel_enabled = true;
+            if (seed != 0 || counter != 0) {
+                gumbel_enabled = true;
+            } else {
+                strata::kernels::lm_head_unseeded_gumbel_block_hits().fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -305,7 +327,8 @@ bool run_native_head_fp8(const NativeHeadFp8State& state, const float* mixed, fl
             temperature, 1.0f, 1.0f,
             state.d_scale_w,
             state.d_scale_x,
-            cs
+            cs,
+            requires_dram_logits
         )
         : strata::kernels::launch_fused_lm_head_gemv_softmax(
             static_cast<const uint8_t*>(state.d_W_head),
@@ -321,7 +344,8 @@ bool run_native_head_fp8(const NativeHeadFp8State& state, const float* mixed, fl
             gumbel_enabled,
             seed,
             counter,
-            cs
+            cs,
+            requires_dram_logits
         );
 
     if (kerr != cudaSuccess) {
