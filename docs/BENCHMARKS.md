@@ -4,24 +4,24 @@ All runs below were measured on `4× RTX 4090` (`96 GiB` VRAM, Ada `sm_89`, `CUD
 
 ---
 
-## 2026-12-02 — Post-v144 All-Tracks Release (`v0.2.17-agx`)
+## 2026-12-02: Multi-Track Release (`v0.2.17-agx`, `320K` Shared Resident KV Pool)
 
-Verified on `4× RTX 4090` (`sm_89`, `8×512K @ 320K` resident KV `--kv-resident 327680 --kv q4_0`, `Qwen3.8-Flash-Next IQ3_S`) with pure CUDA `12.4.131` (`0` disallowed register spills across all 6 `.a` libs):
+Verified on `4× RTX 4090` (`sm_89`, `8×512K` max context with `320K` shared resident KV pool `--kv-resident 327680 --kv q4_0`, `Qwen3.8-Flash-Next IQ3_S`) with pure CUDA `12.4.131` (`0` disallowed `sm_89` register spills across engine/kernel static libs):
 
-- **`SD_r262144` Concurrent Decode:** Up to **`755 tok/s`** (`c=8` greedy; `745.07 tok/s` clean-binary `greedy00`, `664.21 tok/s` `std07`) and **`209.39 tok/s`** (`c=1` in `320K` fast gate, `c=4` `604.55 tok/s`, `c=8` `723.84 tok/s`, `MPD` `263.21 / 11,431.9 tok/s`, `8/8` needles, `0` leaks, `0.0 MB` expert reads, min free VRAM `>= 918 MiB` across all 4 GPUs).
-- **Interleaved `A1/B/A2` & Latency:** Arm `B` beat both `A1` and `A2` across all 6 `SD_r262144` cells (`std07`: `+8.16% / +8.60% / +2.70%`; `greedy00`: `+1.85% / +8.72% / +5.80%`), cut `burst65` `itl_p95` by `-50.8%` (`23.87 ms`) and `burst196` `itl_p95` by `-66.7%` (`6.95 ms`).
-- **`BaseClone` & `400K` NVMe-Warm:** `BaseClone` **`3×`** faster (`16K` `3.03×` / `3.15×` `warm_c1`, `65K` `2.91×` / `2.69×` `warm_c1`); `400K` NVMe-warm TTFT **`< 3.0 s`** (`2,877–2,998 ms` interleaved A/B; `384.61 ms` warm `77.69×`).
-- **Offline & 7-Pillar Quality:** `Suite A 16/16 PASS` (`KL_mean=0.00000`, `ΔPPL=+0.000%`), `QA-2 3,996/3,996` (`top1=100.00%`, `KL_mean=0.000000`, `nonfinite=0`), `Challenge-20 20/20` (`100%`), `EvalPlus 12/12` (`100%`), `Suite B` `think_greedy 24/24`, `think_sampled 72/72`, `nothink 23/24`, `Suite C 8/8`, `Suite D 8/8`, `Pillar 2 104/120`, `Pillar 3 32/32`, `Pillar 6 8/8` (`256/256` deltas), `Pillar 7 24/24`, `QA-1 4/4` (`68` turns), `QA-3 3/3`.
+- **`SD_r262144` Concurrent Decode:** Clean-binary `745.07 tok/s` (`c=8` greedy) / `664.21 tok/s` (`c=8` sampled), and `209.39 tok/s` (`c=1`), `604.55 tok/s` (`c=4`), `723.84 tok/s` (`c=8`), `MPD` `263.21 / 11,431.9 tok/s` in the `320K` resident gate (`8/8` needles, `0` leaks, `0.0 MB` expert reads, min free VRAM `>= 918 MiB` across all 4 GPUs).
+- **Interleaved `A1/B/A2` & Latency:** Optimized build beat both `A1` and `A2` baseline runs across all 6 `SD_r262144` cells (sampled: `+8.16% / +8.60% / +2.70%`; greedy: `+1.85% / +8.72% / +5.80%`), cut `burst65` `itl_p95` by `-50.8%` (`23.87 ms`) and `burst196` `itl_p95` by `-66.7%` (`6.95 ms`).
+- **`BaseClone` & `400K` NVMe-Warm:** `BaseClone` ~`3×` faster (`16K` `3.03×` / `3.15×` `warm_c1`, `65K` `2.91×` / `2.69×` `warm_c1`); `400K` NVMe-warm TTFT `2,877–2,998 ms` interleaved A/B (`384.61 ms` RAM-warm TTFT).
+- **Quality & Open Items:** Default-path `Suite A 16/16 PASS` (`KL_mean=0.00000`, `ΔPPL=+0.000%`), `QA-2 3,996/3,996` (`zh/ja/es/fr`, `top1=100.00%`, `KL_mean=0.000000`, `nonfinite=0`), `Challenge-20 20/20` (`100%`), `EvalPlus` 12-task subset `12/12` (`100%`), `Suite B` `think_greedy 24/24`, `think_sampled 72/72`, `Suite C 8/8`, `Suite D 8/8`, `Pillar 3 32/32`, `Pillar 6 8/8` (`256/256` deltas), `Pillar 7 24/24`, `QA-1 4/4` (`68` turns), `QA-3 3/3`. Open items tracked for follow-up: `Pillar 2` `104/120` and `nothink` `23/24`.
 
 ---
 
-## 2026-12-02 — Wave A Speed, Silent-Bug Audit & QA Level-Up
+## 2026-12-02: NVMe Pre-Hydration, Base-Clone Cache & QA Verification
 
-Verified on `4× RTX 4090` (`sm_89`, `8×512K @ 288K` resident KV, `Qwen3.8-Flash-Next IQ3_S`) with opt-in flags `STRATA_NVME_HYDRATE_PUSH=1`, `STRATA_NVME_PREHYDRATE_OVERLAP=1`, `STRATA_NVME_HYDRATE_THREADS=2`, and `STRATA_BASE_CLONE_CACHE=1`:
+Verified on `4× RTX 4090` (`sm_89`, `8×512K` with `288K` shared resident KV pool, `Qwen3.8-Flash-Next IQ3_S`) with opt-in flags `STRATA_NVME_HYDRATE_PUSH=1`, `STRATA_NVME_PREHYDRATE_OVERLAP=1`, `STRATA_NVME_HYDRATE_THREADS=2`, and `STRATA_BASE_CLONE_CACHE=1`:
 
-- **`Suite A` (Wave A flags ON):** `16/16 PASS` vs. both `Strata-AGX` baseline and upstream Vanilla (`a1_run` `4,995` pos: `top1 = 100.00%`, `KL_mean = 0.00000`, `PPL = 4.069 +0.00%`).
+- **`Suite A` (NVMe/clone flags ON):** `16/16 PASS` vs. both `Strata-AGX` baseline and upstream Vanilla (`4,995` positions: `top1 = 100.00%`, `KL_mean = 0.00000`, `PPL = 4.069 +0.00%`).
 - **`400K` NVMe-Warm TTFT (empty RAM post-restart):** `3,153.34 ms` (`-10.46%` / `1.12×` faster than `3,521.65 ms` baseline), `needle_ok = true`.
-- **`<think>`-Stripped Turn-2 NVMe Survival (`STRSESS\x02` multi-stage `sl.checks`):** `65K` `3,929 → 1,001.6 ms` (`3.92×`), `196K` `11,959 → 638.7 ms` (`18.72×`), `400K` `30,264 → 2,778.1 ms` (`10.89×`), `3/3` needles, `0` leaks.
+- **`<think>`-Stripped Turn-2 NVMe Survival (multi-stage checkpoint verification):** `65K` `3,929 -> 1,001.6 ms` (`3.92×`), `196K` `11,959 -> 638.7 ms` (`18.72×`), `400K` `30,264 -> 2,778.1 ms` (`10.89×`), `3/3` needles, `0` leaks.
 - **`SD_r262144` (`c=1/4/8`):** `c=1` `156.17 tok/s`, `c=4` `511.59 tok/s` (`+3.15%`), `c=8` `672.84 tok/s` (`+2.07%`, `wall = 3.58 s`, `ttft_p50 = 842.29 ms`, `0` cold `262K` re-prefills).
 - **`burst196`:** `338.55 turns/min` (`+5.6%` vs. `320.56`), `32/32`, `8/8` needles.
 - **QA Level-Up (`QA-1` / `QA-2` / `QA-3`):**
@@ -192,7 +192,7 @@ STRATA_PF_FUSE_GATE_ATTN=1 STRATA_KV_PARK_RING=1 STRATA_HTTP_KEEPALIVE=1 \
   --concurrent-prefill --group-spread-mtp --mtp-q4 all --mtp-draft-vocab <DRAFT_VOCAB>
 ```
 
-*(Note: `STRATA_GRAPH_KEY_COLLAPSE=1`, `STRATA_PAIR_CHAIN_CTRL=1`, `STRATA_CONV_CKPT_POOL=1`, `STRATA_SUFFIX_EPOCH_TABLE=1`, `STRATA_NVME_BIN_TOKENS=1`, `STRATA_LM_HANDOFF_BF16=1`, `STRATA_MTP_T2_BATCH_KERNELS=1`, `STRATA_VERIFY_HETERO_BATCH=1`, `STRATA_GR_SMEM_SWIZZLE=1`, `STRATA_PF_FUSE_GATE_ATTN=1`, and `STRATA_KV_PARK_RING=1` capture the Waves 1–3 additions over `8b162d96c1`.)*
+*(Note: `STRATA_GRAPH_KEY_COLLAPSE=1`, `STRATA_PAIR_CHAIN_CTRL=1`, `STRATA_CONV_CKPT_POOL=1`, `STRATA_SUFFIX_EPOCH_TABLE=1`, `STRATA_NVME_BIN_TOKENS=1`, `STRATA_LM_HANDOFF_BF16=1`, `STRATA_MTP_T2_BATCH_KERNELS=1`, `STRATA_VERIFY_HETERO_BATCH=1`, `STRATA_GR_SMEM_SWIZZLE=1`, `STRATA_PF_FUSE_GATE_ATTN=1`, and `STRATA_KV_PARK_RING=1` capture the opt-in scheduler, kernel, and NVMe streaming additions over `8b162d96c1`.)*
 
 ### Raw Showdown Metrics (`2026-12-01`)
 
@@ -212,18 +212,18 @@ STRATA_PF_FUSE_GATE_ATTN=1 STRATA_KV_PARK_RING=1 STRATA_HTTP_KEEPALIVE=1 \
 | `burst196` (`8×196K`, 4 turns) | `delta_read_tok_s p50` / `eff_prompt_tok_s p50` | `2.79` / `1,821.17 tok/s` | **`471.77`** / **`378,149.61 tok/s`** | **`169.1×`** / **`207.6×`** |
 | `burst196` (`8×196K`, 4 turns) | Needles / Leaks / `min_vram_free_mib` / Xids | `8/8` / `0` / `958 MiB` / `0` | **`8/8` / `0` / `1,636 MiB` / `0`** | Parity (`+678 MiB` VRAM) |
 | **`fg262` (`8×262K`)** | `hydration_agg_tok_s` | `2,741.97 tok/s` | **`17,553.94 tok/s`** | **`6.40×`** faster |
-| `fg262` (`SD_r262144_c1`) | `agg_decode` (`wall`) / `ttft_p50` / `itl_p95` | `153.75` (`1.98`) / `95,063.6 ms` / `16.01 ms` | **`152.53`** (`133.89`) / **`171.89 ms`** / **`15.76 ms`** | **`67.6×`** wall / **`553.0×`** TTFT |
-| `fg262` (`SD_r262144_c4`) | `agg_decode` (`wall`) / `ttft_p50` / `itl_p95` | `135.89` (`2.58`) / `195,765.9 ms` / `19.76 ms` | **`530.18`** (`413.16`) / **`290.95 ms`** / **`18.72 ms`** | **`3.90×`** decode / **`672.9×`** TTFT |
-| `fg262` (`SD_r262144_c8`) | `agg_decode` (`wall`) / `ttft_p50` / `itl_p95` | `168.25` (`2.55`) / `249,336.7 ms` / `23.96 ms` | **`625.41`** (`432.82`) / **`622.43 ms`** / **`45.59 ms`** | **`3.72×`** decode / **`400.6×`** TTFT |
+| `fg262` (`SD_r262144_c1`) | `agg_decode` (`wall_tok_s`) / `ttft_p50` / `itl_p95` | `153.75` (`1.98`) / `95,063.6 ms` / `16.01 ms` | **`152.53`** (`133.89`) / **`171.89 ms`** / **`15.76 ms`** | **`67.6×`** wall tok/s / **`553.0×`** TTFT |
+| `fg262` (`SD_r262144_c4`) | `agg_decode` (`wall_tok_s`) / `ttft_p50` / `itl_p95` | `135.89` (`2.58`) / `195,765.9 ms` / `19.76 ms` | **`530.18`** (`413.16`) / **`290.95 ms`** / **`18.72 ms`** | **`3.90×`** decode / **`672.9×`** TTFT |
+| `fg262` (`SD_r262144_c8`) | `agg_decode` (`wall_tok_s`) / `ttft_p50` / `itl_p95` | `168.25` (`2.55`) / `249,336.7 ms` / `23.96 ms` | **`625.41`** (`432.82`) / **`622.43 ms`** / **`45.59 ms`** | **`3.72×`** decode / **`400.6×`** TTFT |
 | `fg262` (`MPD_a65536_4D_4P`) | `decode_during_pf` / `p_prefill` / `p_ttft_p50` / `itl_p95` | `99.74` / `1,763.65 tok/s` / `23,680.37 ms` / `31.45 ms` | **`261.13` / `11,127.68 tok/s` / `3,749.65 ms` / `46.17 ms`** | **`2.62×`** decode / **`6.31×`** prefill |
 | `fg262` (`park_262k p50`) | `conversation_kv_save` (`from slot` log) | `1,110.80 ms` (`n=27`) | **`282.45 ms`** (`n=8`) | **`3.93×`** faster (`-74.6%`) |
 | `fg262` (`NEEDLE_GATE`) | Needles / Leaks / `min_vram_free_mib` / Xids | `8/8` / `0` / `1,076 MiB` / `0` | **`8/8` / `0` / `1,630 MiB` / `0`** | Parity (`+554 MiB` VRAM) |
 | **`400K` Needle (isolated)** | Cold `401,600` tok (`elapsed_s` / `prompt_tok_s` / `min_vram`) | `150.10 s` / `2,682.1 tok/s` / `1,222 MiB` (`Exact`) | **`33.00 s` / `13,320.4 tok/s` / `1,418 MiB`** (`Exact`) | **`4.55×`** faster (`4.97×` prefill) |
 | `400K` Needle (isolated) | Warm (`elapsed_s` / `min_vram`) + `post400k_smoke900` | `0.37 s` / `1,218 MiB` + `100%/0%/100%` (`21.58 s`) | **`0.46 s` / `1,418 MiB`** + `100%/0%/100%` (`7.66 s`) | **`2.82×`** faster post-400K smoke |
-| **`Challenge-20` (`c=4`)** | Pass rate (`curated_12` / `new_8` / `trunc` / `syntax_err`) | `19/20` (`95.0%`, `11/12`, `8/8`, `0`, `0`; failed `py_11`) | **`20/20`** (`100.0%`, `12/12`, `8/8`, `0`, `0`) | **`+1` task** (`+5.0 pp`) |
-| **`EvalPlus` (`Pillar 4`)** | `evalplus` (`12`) / `trajectories` (`4`) / `schema_errors` | `12/12` / `4/4` / `0` (`strict_schema=PASS`) | **`12/12` / `4/4` / `0`** (`strict_schema=PASS`) | `100%` parity |
+| **`Challenge-20` (`c=4`)** | Pass rate (`curated_12` / `new_8` / `trunc` / `syntax_err`) | `19/20` (`95.0%`, `11/12`, `8/8`, `0`, `0`; failed `py_11`) | **`20/20`** (`100.0%`, `12/12`, `8/8`, `0`, `0`) | Parity (`20/20` vs `19/20`) |
+| **`EvalPlus` 12-task subset (`Pillar 4`)** | `evalplus` (`12`) / `trajectories` (`4`) / `schema_errors` | `12/12` / `4/4` / `0` (`strict_schema=PASS`) | **`12/12` / `4/4` / `0`** (`strict_schema=PASS`) | `100%` parity |
 
-**Hardware & Telemetry Floor (`2026-12-01`):** `0` new NVIDIA Xids (`XID 3 → 3`) across all runs on both arms; `max_gpu_temp_c <= 58°C` (`bar0_max <= 48.0°C`); `0` cross-session leaks; `463` total `sm_89` spills reported on `Strata-AGX` binary vs `504` on Vanilla (`0` disallowed in `tools/check_cuda_spills.py` across `libstrata_kernels.a`, `libstrata_core.a`, `libstrata_engine.a`).
+**Hardware & Telemetry Floor (`2026-12-01`):** `0` new NVIDIA Xids during benchmark sweeps on both arms; `max_gpu_temp_c <= 58°C` (board sensor `<= 48.0°C`); `0` cross-session leaks; `463` total allowlisted `sm_89` spills reported on `Strata-AGX` binary vs `504` on Vanilla (`0` disallowed in `tools/check_cuda_spills.py` across `libstrata_kernels.a`, `libstrata_core.a`, `libstrata_engine.a`). Note: Because lazy host KV staging frees `40.04 GiB` of idle boot RSS on this `91 GiB` host, Arm 2 configures `--conversation-cache-mib 40960` (`24` slots) while Arm 1 is capped at `16384` (`16` slots) to stay within physical RAM without swapping.
 
 ---
 
