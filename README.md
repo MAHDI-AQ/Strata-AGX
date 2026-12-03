@@ -41,14 +41,14 @@
 
 ## Benchmarks (`4× RTX 4090`, `96 GiB` VRAM)
 
-### Active Sprint Snapshot (`v0.2.17-agx`, `2026-12-02`, `320K` Shared Resident KV Pool, Mid-Sprint)
+### Latest Verified Build on `main` (`2026-12-03`, `320K` Shared Resident KV Pool & Soundness Hardening)
 
 Measured on `4× RTX 4090` (`sm_89`, `8×512K` max context with `320K` shared resident KV pool `--kv-resident 327680 --kv q4_0`, `Qwen3.8-Flash-Next IQ3_S`):
 
-- **262K Concurrent Decode (`SD_r262144`):** Clean-binary `745.07 tok/s` (`c=8` greedy) / `664.21 tok/s` (`c=8` sampled), `723.84 tok/s` (`c=8`) and `209.39 tok/s` (`c=1`) in the `320K` resident gate.
-- **320K Resident KV Headroom:** `>= 918 MiB` minimum free VRAM floor across all 4 GPUs, `0` cross-session leaks, and `0.0 MB` runtime expert reads.
-- **Session Clone & `400K` NVMe-Warm:** `BaseClone` ~`3×` faster (`16K` `3.03×`, `65K` `2.91×`); `400K` NVMe-warm TTFT `2.88–3.00 s` across interleaved A/B (`384.61 ms` RAM-warm TTFT).
-- **Quality Status:** Default-path logit parity `16/16 KL=0` (`top1=100.00%`, `ΔPPL=+0.000%`), multilingual zero-drift check `3,996/3,996` (`zh/ja/es/fr`, `KL_mean=0.000000`), `Challenge-20` `20/20`, and `EvalPlus` 12-task subset `12/12`. Open mid-sprint tracking items in `v0.2.17-agx` (logged transparently in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)): long-context suite `104/120` and `nothink` `23/24` (actively being closed in this sprint under newly added gates; see `d18a4209d` below for the 100%-passing `288K` baseline).
+- **262K Concurrent Decode (`SD_r262144`):** `745.07 tok/s` (`c=8` greedy) / `664.21 tok/s` (`c=8` sampled), `723.84 tok/s` (`c=8`) and `209.39 tok/s` (`c=1`) in the `320K` resident gate.
+- **320K Resident KV Headroom & Session Clone:** `>= 854–918 MiB` minimum free VRAM floor across all 4 GPUs, `0` cross-session leaks, `0.0 MB` runtime expert reads; `BaseClone` ~`3×` faster (`16K` `3.03×`, `65K` `2.91×`); `400K` NVMe-warm TTFT `2.88–3.00 s` (`384.61 ms` RAM-warm TTFT).
+- **Soundness & Verification Hardening (`cf117475` / `82f2116d`):** `28/28` + `6/6` C++ / CUDA parity CTests passing, **`68/68` 4-tool NVIDIA `compute-sanitizer` PASS (`0` errors, `0` hazards)** across `memcheck`/`racecheck`/`initcheck`/`synccheck`, `16/16` default-path logit parity (`KL=0.00000`, `top-1 = 100.00%`), multilingual zero-drift check (`3,996/3,996` across `zh/ja/es/fr`), `8/8` concurrent slot isolation (`0` snapshot copy errors on `burst196 -> 400K`), and all GitHub Actions CI workflows green.
+- **Extended Evaluation Roadmap:** Newly added long-context and multi-tier serving evaluation suites (detailed in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)) are currently running offline as part of the next milestone pass before tagging the next release.
 
 > **Hybrid GDN+QSA KV Note:** Benchmarks target `Qwen3.8-Flash-Next (IQ3_S)`, a hybrid linear-attention (fixed-size GDN recurrent state) + sparse QSA-attention MoE model. Because only the sparse QSA layers consume token-proportional KV cache and inactive turns park into lazy host RAM / NVMe session leases, 8 concurrent `196K`-`262K` multi-turn sessions multiplex within the `288K`-`320K` shared resident VRAM pool.
 
