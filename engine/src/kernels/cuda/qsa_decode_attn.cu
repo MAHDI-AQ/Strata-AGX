@@ -1118,6 +1118,7 @@ __device__ __forceinline__ void attn_chunk_q4_fast_body(
             const float sj = reduce12<false>(part, lane);
             if ((lane & 1) == 0 && hd < G_ACT) sp[hd][base_c + j * 8] = sj * scale;
         }
+        if (b_idx + 1 < n_score_batches) __syncwarp();
     }
     __syncthreads();
 
