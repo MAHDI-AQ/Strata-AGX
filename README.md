@@ -41,14 +41,16 @@
 
 ## Benchmarks (`4× RTX 4090`, `96 GiB` VRAM)
 
-### Latest Release Notes (`v0.2.17-agx`, `2026-12-02`, `320K` Shared Resident KV Pool)
+### Active Sprint Snapshot (`v0.2.17-agx`, `2026-12-02`, `320K` Shared Resident KV Pool, Mid-Sprint)
 
 Measured on `4× RTX 4090` (`sm_89`, `8×512K` max context with `320K` shared resident KV pool `--kv-resident 327680 --kv q4_0`, `Qwen3.8-Flash-Next IQ3_S`):
 
 - **262K Concurrent Decode (`SD_r262144`):** Clean-binary `745.07 tok/s` (`c=8` greedy) / `664.21 tok/s` (`c=8` sampled), `723.84 tok/s` (`c=8`) and `209.39 tok/s` (`c=1`) in the `320K` resident gate.
 - **320K Resident KV Headroom:** `>= 918 MiB` minimum free VRAM floor across all 4 GPUs, `0` cross-session leaks, and `0.0 MB` runtime expert reads.
 - **Session Clone & `400K` NVMe-Warm:** `BaseClone` ~`3×` faster (`16K` `3.03×`, `65K` `2.91×`); `400K` NVMe-warm TTFT `2.88–3.00 s` across interleaved A/B (`384.61 ms` RAM-warm TTFT).
-- **Quality Status:** Default-path logit parity `16/16 KL=0` (`top1=100.00%`, `ΔPPL=+0.000%`), multilingual zero-drift check `3,996/3,996` (`zh/ja/es/fr`, `KL_mean=0.000000`), `Challenge-20` `20/20`, and `EvalPlus` 12-task subset `12/12`. Open tracking items in `v0.2.17-agx` (logged transparently in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)): long-context suite `104/120` and `nothink` `23/24`.
+- **Quality Status:** Default-path logit parity `16/16 KL=0` (`top1=100.00%`, `ΔPPL=+0.000%`), multilingual zero-drift check `3,996/3,996` (`zh/ja/es/fr`, `KL_mean=0.000000`), `Challenge-20` `20/20`, and `EvalPlus` 12-task subset `12/12`. Open mid-sprint tracking items in `v0.2.17-agx` (logged transparently in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)): long-context suite `104/120` and `nothink` `23/24` (actively being closed in this sprint under newly added gates; see `d18a4209d` below for the 100%-passing `288K` baseline).
+
+> **Hybrid GDN+QSA KV Note:** Benchmarks target `Qwen3.8-Flash-Next (IQ3_S)`, a hybrid linear-attention (fixed-size GDN recurrent state) + sparse QSA-attention MoE model. Because only the sparse QSA layers consume token-proportional KV cache and inactive turns park into lazy host RAM / NVMe session leases, 8 concurrent `196K`-`262K` multi-turn sessions multiplex within the `288K`-`320K` shared resident VRAM pool.
 
 ### Full Showdown (`2026-12-01`, `288K` Shared Resident KV Pool)
 
@@ -113,7 +115,10 @@ cmake -S engine -B build \
   -DSTRATA_OWN_CPU_QUANT=ON \
   -DSTRATA_Q6K_EXPERTS=ON \
   -DSTRATA_GEOMETRY=flash_next \
-  -DSTRATA_ENABLE_ADA_FP8=ON
+  -DSTRATA_ENABLE_ADA_FP8=ON \
+  -DSTRATA_ENABLE_FP8_EXPERIMENTAL=ON \
+  -DSTRATA_MMQ_KQUANTS=ON \
+  -DSTRATA_MMQ_TQ_OVERLAY=ON
 cmake --build build -j
 ```
 
