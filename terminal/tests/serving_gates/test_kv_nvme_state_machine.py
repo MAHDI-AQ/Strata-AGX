@@ -727,6 +727,7 @@ class LiveIsolatedKvChaosRunner:
         self.num_agents = 8
         self.canaries = {i: f"CANARY_ALPHA_{i:02d}_{self.rng.randrange(0x1000, 0xFFFF):04X}" for i in range(self.num_agents)}
         self.histories: dict[int, list[dict[str, str]]] = {}
+        self.last_meta: dict[int, dict] = {}
         self.nvme_files_seen: set[str] = set()
         self.total_requests = 0
 
@@ -768,6 +769,10 @@ class LiveIsolatedKvChaosRunner:
         msg_obj = (choices[0].get("message") or {}) if choices else {}
         content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
         leak_surface = f"{msg_obj.get('content') or ''}\n{msg_obj.get('reasoning_content') or ''}"
+        self.last_meta[agent_idx] = {
+            "finish_reason": choices[0].get("finish_reason") if choices else None,
+            "usage": body.get("usage"),
+        }
         msgs.append({"role": "assistant", "content": content})
         self.total_requests += 1
 
@@ -804,12 +809,14 @@ class LiveIsolatedKvChaosRunner:
                 else:
                     reply = self._chat(
                         agent_idx,
-                        "Echo your exact Session reference code from the system prompt.",
+                        "Echo your exact Session reference code followed by END.",
                         max_tokens=64,
                     )
                     if self.canaries[agent_idx] not in reply:
+                        meta = self.last_meta.get(agent_idx) or {}
                         raise AssertionError(
-                            f"Canary recall failed for {_agent_sid(agent_idx)}: expected {self.canaries[agent_idx]}, got {reply!r}"
+                            f"Canary recall failed for {_agent_sid(agent_idx)}: expected {self.canaries[agent_idx]}, "
+                            f"got {reply!r} (finish_reason={meta.get('finish_reason')}, usage={meta.get('usage')})"
                         )
                 if step % 5 == 4:
                     self._verify_nvme_disk_invariants()
