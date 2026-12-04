@@ -725,7 +725,7 @@ class LiveIsolatedKvChaosRunner:
         self.request_timeout = request_timeout
         self.rng = random.Random(seed)
         self.num_agents = 8
-        self.canaries = {i: f"CANARY_ALPHA_{i:02d}_{self.rng.randint(100000, 999999)}" for i in range(self.num_agents)}
+        self.canaries = {i: f"CANARY_ALPHA_{i:02d}_{self.rng.randrange(0x1000, 0xFFFF):04X}" for i in range(self.num_agents)}
         self.histories: dict[int, list[dict[str, str]]] = {}
         self.nvme_files_seen: set[str] = set()
         self.total_requests = 0
