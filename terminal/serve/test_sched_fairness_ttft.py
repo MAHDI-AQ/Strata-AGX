@@ -91,17 +91,22 @@ class TestCohortHeavyIsolation(unittest.TestCase):
         self.assertTrue(raw.startswith(b"BADMIT 2 2 3\n"), raw[:80])
         self.assertEqual(short1.outcome, "cohort")
         self.assertEqual(short2.outcome, "cohort")
-        self.assertEqual(heavy1.outcome, "serial")
-        self.assertEqual(heavy2.outcome, "serial")
+        self.assertIsNone(heavy1.outcome)
+        self.assertIsNone(heavy2.outcome)
+        self.assertIn(heavy1, self.eng._admit_tickets)
+        self.assertIn(heavy2, self.eng._admit_tickets)
 
-    def test_cohort_does_not_pack_multiple_heavy_turns_together(self):
+    def test_cohort_packs_heavy_turns_up_to_delta_budget_when_no_short_waiting(self):
         self.eng._admit_tickets.clear()
         now = time.monotonic()
         heavies = [
             self._make_warm_ticket(i, 196608 + i * 32768, 1024, now + i * 0.001)
             for i in range(4)
         ]
-        lines = _TimedLines([])
+        lines = _TimedLines([
+            "DONE 0 1 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0", "BADM 0 1",
+            "DONE 0 1 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0", "BADM 1 1",
+        ])
         with mock.patch.object(server, "BATCH_ADMIT", True), \
              mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
              mock.patch.object(server, "BATCH_ADMIT_MAX_DELTA", 2048), \
@@ -112,10 +117,29 @@ class TestCohortHeavyIsolation(unittest.TestCase):
             finally:
                 self.eng._release_control()
 
-        self.assertFalse(lead)
-        self.assertEqual(self.eng.proc.stdin.raw, b"")
-        for h in heavies:
-            self.assertEqual(h.outcome, "serial")
+        self.assertTrue(lead)
+        self.assertTrue(self.eng.proc.stdin.raw.startswith(b"BADMIT 2 0 1\n"), self.eng.proc.stdin.raw[:80])
+        self.assertEqual(heavies[0].outcome, "cohort")
+        self.assertEqual(heavies[1].outcome, "cohort")
+        self.assertIsNone(heavies[2].outcome)
+        self.assertIsNone(heavies[3].outcome)
+        self.assertIn(heavies[2], self.eng._admit_tickets)
+        self.assertIn(heavies[3], self.eng._admit_tickets)
+
+    def test_ticket_can_lead_yields_to_serial_short_request(self):
+        self.eng._admit_tickets.clear()
+        self.eng.wait_lens.clear()
+        now = time.monotonic()
+        heavy = self._make_warm_ticket(0, 196608, 1024, now - 0.010)
+        short_cancel = threading.Event()
+        short_entry = [128, now, True, [1] * 4096, short_cancel, None]
+        self.eng.wait_lens.append(heavy.entry)
+        self.eng.wait_lens.append(short_entry)
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
+             mock.patch.object(server, "ADMIT_MAX_WAIT_S", 30.0):
+            self.assertFalse(self.eng._ticket_can_lead(heavy))
+            short_cancel._strata_admit_ticket = _ticket(self.eng, [1] * 4096)
+            self.assertTrue(self.eng._ticket_can_lead(heavy))
 
     def test_cohort_still_batches_four_short_turns_together(self):
         self.eng._admit_tickets.clear()
