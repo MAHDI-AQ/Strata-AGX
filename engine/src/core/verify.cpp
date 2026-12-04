@@ -271,17 +271,24 @@ inline int g_side_mixer() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
     return 0;
 #else
-    static int per_dev[64];   // 0 unknown, else mode + 1
+    static std::atomic<int> per_dev[64]{};   // 0 unknown, else mode + 1
+    const bool clean_before = (cudaPeekAtLastError() == cudaSuccess);
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
-    if (!per_dev[dev]) {
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        if (clean_before) cudaGetLastError();
+        return 0;
+    }
+    if (dev < 0 || dev >= 64) return 0;
+    int cached = per_dev[dev].load(std::memory_order_acquire);
+    if (!cached) {
         int maj = 0, mnr = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        if (!ok) cudaGetLastError();
-        per_dev[dev] = 1 + (ok && strata::sm120_default(maj, mnr) ? 2 : 0);
+        if (!ok && clean_before) cudaGetLastError();
+        cached = 1 + (ok && strata::sm120_default(maj, mnr) ? 2 : 0);
+        per_dev[dev].store(cached, std::memory_order_release);
     }
-    return per_dev[dev] - 1;
+    return cached - 1;
 #endif
 }
 // STRATA_ROUTE_PRIOR=lambda: residency-biased routing (the top-10 picked again with a logit bonus for the resident

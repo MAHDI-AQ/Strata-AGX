@@ -85,8 +85,11 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
     // before the device's context exists, so first thing; STRATA_REMOTE_SPIN=0 keeps the driver's default.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     const char* spin = std::getenv("STRATA_REMOTE_SPIN");
-    if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
-    cudaGetLastError();
+    if (!(spin && spin[0] == '0')) {
+        if (cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0) != cudaSuccess) {
+            cudaGetLastError();
+        }
+    }
 #endif
     // HIP has no cudaInitDevice equivalent; retain its default scheduling policy.
     DeviceScope scope(device);
@@ -233,10 +236,15 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     // Zero-copy: the helper reads its input from, and writes its compact rows into, the pinned host buffers
     // directly - two copies fewer per layer, each of which is a PCIe round trip.  STRATA_REMOTE_ZEROCOPY=0 copies.
     const char* zc = std::getenv("STRATA_REMOTE_ZEROCOPY");
-    zero_copy_ = !(zc && zc[0] == '0') &&
-                 cudaHostGetDevicePointer((void**) &z_x_, h_x_, 0) == cudaSuccess &&
-                 cudaHostGetDevicePointer((void**) &z_out_, h_out_, 0) == cudaSuccess;
-    cudaGetLastError();
+    zero_copy_ = false;
+    if (!(zc && zc[0] == '0')) {
+        if (cudaHostGetDevicePointer((void**) &z_x_, h_x_, 0) == cudaSuccess &&
+            cudaHostGetDevicePointer((void**) &z_out_, h_out_, 0) == cudaSuccess) {
+            zero_copy_ = true;
+        } else {
+            cudaGetLastError();
+        }
+    }
     auto* meta = (RemoteMeta*) d_meta_;
     d_ptr_ = meta->ptr;
     d_start_ = meta->start;

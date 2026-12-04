@@ -666,20 +666,28 @@ bool WeightTable::pack_l2_persist(int dev, std::string& err) {
                k.find("output_norm.weight") != std::string::npos;
     };
     auto align256 = [](size_t n) { return (n + 255) & ~(size_t) 255; };
-    std::vector<WeightRef*> picks;
-    size_t total = 0;
+    std::vector<std::pair<std::string, WeightRef*>> candidates;
     for (auto& kv : table_) {
         WeightRef& w = kv.second;
         if (!w.resident || w.data == nullptr || w.bytes == 0 || w.q8_scale != nullptr) continue;
         if (!is_hot_small(kv.first)) continue;
-        const size_t ab = align256(w.bytes);
+        candidates.emplace_back(kv.first, &w);
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<WeightRef*> picks;
+    size_t total = 0;
+    for (const auto& c : candidates) {
+        const size_t ab = align256(c.second->bytes);
         if (total + ab > budget) continue;
-        picks.push_back(&w);
+        picks.push_back(c.second);
         total += ab;
     }
     if (picks.empty() || total == 0) return true;
     void* slab = nullptr;
-    if (cudaMalloc(&slab, total) != cudaSuccess) {
+    if (const cudaError_t cerr = cudaMalloc(&slab, total); cerr != cudaSuccess) {
+        std::fprintf(stderr, "strata: STRATA_L2_PERSIST=1 GPU%d: cudaMalloc(%zu) failed: %s\n",
+                     dev, total, cudaGetErrorString(cerr));
         cudaGetLastError();
         return true;   // non-fatal: keep original locations
     }
@@ -688,7 +696,9 @@ bool WeightTable::pack_l2_persist(int dev, std::string& err) {
     for (size_t i = 0; i < picks.size(); ++i) {
         WeightRef* w = picks[i];
         void* dst = (uint8_t*) slab + off;
-        if (cudaMemcpy(dst, w->data, w->bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        if (const cudaError_t cerr = cudaMemcpy(dst, w->data, w->bytes, cudaMemcpyDeviceToDevice); cerr != cudaSuccess) {
+            std::fprintf(stderr, "strata: STRATA_L2_PERSIST=1 GPU%d: cudaMemcpy(%zu) failed: %s\n",
+                         dev, w->bytes, cudaGetErrorString(cerr));
             cudaFree(slab);
             cudaGetLastError();
             return true;
