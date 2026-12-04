@@ -3147,8 +3147,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     std::string herr;
                     // Never bake target_logits=nullptr or zero_dram=true into captured CUDA graphs:
                     // a later penalized, logit_bias, or sampled request may replay this graph.
-                    (void) std::getenv("STRATA_LOGITS");
-                    (void) std::getenv("STRATA_SAVE_LOGITS");
                     const bool zero_dram = false;
                     float* const target_logits = hl;
                     const float temp = (!sampling_.greedy && sampling_.temperature > 0.0f) ? sampling_.temperature : 0.0f;
