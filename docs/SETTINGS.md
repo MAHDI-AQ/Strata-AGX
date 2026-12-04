@@ -188,7 +188,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_LM_HIP` | on / off | AMD | - |
 | `STRATA_LM_RESIDENT_GPU_GROUP` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [RELEASE_NOTES_DRAFT.md](RELEASE_NOTES_DRAFT.md), [README.md](../README.md) |
 | `STRATA_LM_STAGE_R_VRAM` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [RELEASE_NOTES_DRAFT.md](RELEASE_NOTES_DRAFT.md), [README.md](../README.md) |
-| `STRATA_LOGITS` | text | NVIDIA and AMD | - |
 | `STRATA_LOGITS_DUMP` | on / off | NVIDIA and AMD, Intel Arc | [KVA.md](KVA.md) |
 | `STRATA_LOGPOS_TOPK` | number | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
 | `STRATA_LOOKUP_MAX_T` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -379,7 +378,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_ROUTE_RESIDENT_MTP` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_SAMPLER_ASYNC` | number | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [AGENTS.md](../AGENTS.md) |
 | `STRATA_SAMPLER_BATCH_ROWS` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [AGENTS.md](../AGENTS.md) |
-| `STRATA_SAVE_LOGITS` | on / off | NVIDIA and AMD | - |
 | `STRATA_SCORES_HALVE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_SCORES_THREAD_TRACE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-11-gfx1100-qsa-scores/README.md) |
 | `STRATA_SELECT_LONG` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md), [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
@@ -549,11 +547,13 @@ engine settings register above. They are off unless set; with them unset the ima
 
 These switches are read by the Python serving router and batch-admission coordinator (`terminal/serve/server.py` and
 `terminal/serve/session_router.py`), not the C++ engine, so they are not listed in `terminal/data/settings-register.json`.
-All four default to off (`0`), keeping the unflagged serving path byte-identical.
+All six default to off (`0`), keeping the unflagged serving path byte-identical.
 
 | Setting | Value | Default | Effect |
 |---|---|---|---|
 | `STRATA_BADMIT_STEAL_IDLE_LEASE` | on / off | off | `1` adds a second pass to `BADMIT` cohort slot selection under `STRATA_STRICT_SESSION_LEASE=1`: after strict lease-affinity placement, remaining cohort members may steal the oldest idle (`!slot_busy`) leased slot and demote that lease cleanly to Tier-2 host RAM. |
 | `STRATA_BATCH_ADMIT_PREP_WINDOW_MS` | number | `0` | Millisecond bound (for example `80`) keeping arriving requests visible in `_pre_admit` across prompt preparation, session resolution, base-prefix extraction, and pre-admit NVMe hydration via `AdmissionPrepGuard`. Extends cohort formation only while `_pre_admit > 0`, so lone `c=1` turns incur `0 ms` wait. |
+| `STRATA_CANONICAL_TOOLS` | on / off | off | `1` sorts tool schemas deterministically by name before prompt rendering so identical tool sets in different orderings keep the same prefix cache key. |
 | `STRATA_HASH_V2_PREHYDRATE` | on / off | off | `1` resolves headerless `STRATA_SESSION_HASH_V2=1` lineage aliases before `Service.prepare()` so `STRATA_NVME_PREHYDRATE_OVERLAP=1` overlaps NVMe hydration with prompt preparation, pre-warming the prefix token cache on turn completion and reusing `prompt_tokens` without double-tokenization. |
 | `STRATA_SLOT_HELD_FAST_META` | on / off | off | `1` caches `(len, prefix64_hash64, crc32, last_turn_idx)` metadata per batch slot in `_set_slot_held` so `_estimate_uncached_len` and VRAM lease checks run in `O(1)` without copying or reversing long token histories. |
+| `STRATA_UNIFIED_SESSION_LEASE` | on / off | off | `1` enables unified session lease routing across `/v1/chat/completions`, `/v1/responses` (with persistent `response_lineage.sqlite`), and `/v1/messages`. |

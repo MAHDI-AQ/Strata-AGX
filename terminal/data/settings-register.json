@@ -2135,7 +2135,7 @@
       "retired_in": ""
     },
     {
-      "name": "STRATA_B6_MMVQ_ROWS",
+      "name": "STRATA_MMVQ_SMALL_ROWS",
       "backends": [
         "cuda-hip"
       ],
@@ -19298,39 +19298,6 @@
       "status": "opt-in",
       "owner": "prefill",
       "note": "Opt-in: keep later-stage layer-major residual rows in VRAM across LB..LE when the super-chunk fits",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_LOGITS",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/core/verify.cpp",
-          "line": 3068,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "string",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "1d416199eb",
-      "first_date": "2026-11-19",
-      "since": null,
-      "last_commit": "1d416199eb",
-      "last_date": "2026-11-19",
-      "status": "opt-in",
-      "owner": "",
-      "note": "",
       "retire_after": "",
       "retired_in": ""
     },
@@ -41719,39 +41686,6 @@
       "status": "research",
       "owner": "kernels/cuda",
       "note": "[auto] off unless set, not documented for users",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_SAVE_LOGITS",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/core/verify.cpp",
-          "line": 3069,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "flag",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "1d416199eb",
-      "first_date": "2026-11-19",
-      "since": null,
-      "last_commit": "1d416199eb",
-      "last_date": "2026-11-19",
-      "status": "opt-in",
-      "owner": "",
-      "note": "",
       "retire_after": "",
       "retired_in": ""
     },
