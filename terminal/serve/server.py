@@ -3124,14 +3124,20 @@ class StrataEngine:
                     stolen_idle_leases.append((slot, displaced_sid))
                 return True
 
+            def _is_heavy_turn(t_cand, eff_cand: int) -> bool:
+                return eff_cand > 512 and len(t_cand.prompt) >= 32768
+
             def _cohort_budget_exceeded(t_cand, eff_cand: int) -> bool:
                 if ADMIT_SHORT_FIRST <= 0 or not chosen:
                     return False
-                if cohort_has_heavy[0]:
-                    return True
-                if eff_cand > 512 and len(t_cand.prompt) >= 32768:
+                if not cohort_has_heavy[0] and _is_heavy_turn(t_cand, eff_cand):
                     return True
                 return (cohort_delta[0] + eff_cand) > BATCH_ADMIT_MAX_DELTA
+
+            deferred_tickets: set = set()
+            for t in cand[BATCH_ADMIT_MAX:]:
+                if not t.cancel.is_set():
+                    deferred_tickets.add(t)
 
             pass2_deferred: list[tuple[object, int, int]] = []
             for t in cand[:BATCH_ADMIT_MAX]:
@@ -3142,6 +3148,7 @@ class StrataEngine:
                 if eff > BATCH_ADMIT_MAX_DELTA and len(t.prompt) > BATCH_ADMIT_MAX_DELTA:
                     continue
                 if _cohort_budget_exceeded(t, eff):
+                    deferred_tickets.add(t)
                     continue
                 placed_or_terminal = _try_claim_ticket(
                     t, hyd, allow_steal_flag=allow_steal_pass1, is_steal_pass=False
@@ -3152,6 +3159,7 @@ class StrataEngine:
             if pass2_deferred and steal_idle_on:
                 for t, hyd, eff in pass2_deferred:
                     if _cohort_budget_exceeded(t, eff):
+                        deferred_tickets.add(t)
                         continue
                     _try_claim_ticket(t, hyd, allow_steal_flag=True, is_steal_pass=True)
 
@@ -3163,7 +3171,11 @@ class StrataEngine:
                     t.slot = None
                     self._admit_tickets.remove(t)
                     self._set_admit_outcome(t, "serial")
+                    if getattr(t.cancel, "_strata_admit_ticket", None) is t:
+                        t.cancel._strata_admit_ticket = None
                 for t in list(self._admit_tickets):
+                    if t in deferred_tickets and not t.cancel.is_set():
+                        continue
                     self._admit_tickets.remove(t)
                     self._set_admit_outcome(t, "serial")
                     if getattr(t.cancel, "_strata_admit_ticket", None) is t:
@@ -3189,7 +3201,10 @@ class StrataEngine:
                 setattr(t.cancel, "_strata_held_count", len(t.prompt))
             # Members that did not qualify (cancel, over-long delta, no free slot) must not wait
             # for an outcome nobody will publish: send them straight back to the serial path.
+            # Tickets deferred solely by cohort budget/isolation stay queued for the next cohort.
             for t in list(self._admit_tickets):
+                if t in deferred_tickets and not t.cancel.is_set():
+                    continue
                 self._admit_tickets.remove(t)
                 self._set_admit_outcome(t, "serial")
                 if getattr(t.cancel, "_strata_admit_ticket", None) is t:
@@ -3328,7 +3343,7 @@ class StrataEngine:
                         if getattr(cancel, "_strata_admit_ticket", None) is ticket:
                             cancel._strata_admit_ticket = None
                         ticket = None
-                    elif self.ctl.acquire(blocking=False):
+                    elif self._ticket_can_lead(ticket) and self.ctl.acquire(blocking=False):
                         ownership = {"handed": False}  # a closed drain may hand ctl to quarantine
                         try:
                             yield from self._admit_cohort(ticket, born, lines_q, ownership)
@@ -3510,6 +3525,23 @@ class StrataEngine:
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
+
+    def _ticket_can_lead(self, ticket) -> bool:
+        """Under ADMIT_SHORT_FIRST, a ticket must not preempt a strictly shorter serial request
+        already selected by _admit_next() without an active admit ticket."""
+        if ADMIT_SHORT_FIRST <= 0:
+            return True
+        with self.slot_cv:
+            nxt = self._admit_next()
+            if nxt is None or nxt is ticket.entry:
+                return True
+            if (nxt[0] <= ADMIT_SHORT_FIRST
+                    and nxt[0] < ticket.plen
+                    and (ADMIT_MAX_WAIT_S <= 0 or (time.monotonic() - nxt[1]) < ADMIT_MAX_WAIT_S)
+                    and len(nxt) > 4
+                    and getattr(nxt[4], "_strata_admit_ticket", None) is None):
+                return False
+            return True
 
     def _admit_next(self):
         """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
