@@ -147,7 +147,7 @@ sums round differently.
 ## Tesla P100 (sm_60)
 
 On a Tesla P100 the engine turns on seven switches that change only how the work is scheduled, so answers stay bit for bit the
-same: `STRATA_ADAPT_NOWAIT=1`, `STRATA_ADAPT_LAG=2`, `STRATA_SIDE_MIXER=2`, `STRATA_FUSE_WAIT=2`, `STRATA_B6_MMVQ_ROWS=1`,
+same: `STRATA_ADAPT_NOWAIT=1`, `STRATA_ADAPT_LAG=2`, `STRATA_SIDE_MIXER=2`, `STRATA_FUSE_WAIT=2`, `STRATA_MMVQ_SMALL_ROWS=1`,
 `STRATA_FUSE_DECODE=1` and `STRATA_GR_UP75=1`. `STRATA_SM60_PERF=0` turns the whole set off, and a switch you set yourself, to
 any value, is kept. The set is used when every visible card has compute capability 6.0. The full list and per-switch results are
 in [DETAILS.md](DETAILS.md#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default).
