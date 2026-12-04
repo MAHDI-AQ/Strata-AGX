@@ -4,6 +4,34 @@ All runs below were measured on `4× RTX 4090` (`96 GiB` VRAM, Ada `sm_89`, `CUD
 
 ---
 
+## Serving & Evaluation Benchmark Suite (`terminal/benchmarks/`)
+
+Public, CI-safe serving gates and quality evaluation harnesses live under [`terminal/benchmarks/`](../terminal/benchmarks/), with unit tests in [`terminal/tests/benchmarks/`](../terminal/tests/benchmarks/).
+
+- **Configuration & Defaults:** All runners default to `STRATA_BASE_URL` (`http://127.0.0.1:8080/v1`), `--model default`, and `AGX_DATASET_CACHE_DIR` (`~/.cache/strata-eval`), and accept `--base-url`, `--model`, `--ca-cert`, and `--api-key-file`.
+- **Serving Gates (`terminal/benchmarks/serving_eval/`):**
+  - `agx_gateway_contract_gate.py` — OpenAI-compatible gateway contract, SSE streaming, and usage accounting gate.
+  - `agx_scheduler_fairness_gate.py` — Multi-slot scheduler fairness (Jain's index) and pooled ITL isolation gate.
+  - `agx_suite_a_plusplus.py` — `Suite A++` logit and perplexity parity gate.
+  - `agx_stateful_goodput_sweep.py` — Stateful W1–W4 goodput sweep, `QPS_knee` bisection, and stationary soak scorer.
+  - `aiperf_w1_w4_runner.py` — Off-box AIPerf W1–W4 workload runner and artifact parser.
+- **Evaluation Harness (`terminal/benchmarks/eval_harness/`):**
+  - `run_tier.py` — Tiered evaluation planner and runner (`inspect_tasks.py`, `harbor_runner.py`, `agx_endurance_soak.py`, `scorecard_stats.py`).
+  - `dataset_loader.py` & `datasets/manifest.lock.json` — Offline loader and 14 pinned dataset revisions (`openai/mrcr`, `nvidia/ruler`, `adobe-research/nolima`, `abanteai/locodiff-bench`, `evalplus/humanevalplus`, `evalplus/mbppplus`, `gorilla-llm/bfcl`, `livebench/reasoning`, `mmmu/vision`, `tiger-lab/mmlu-pro`, `huggingfaceh4/math-500`, `google/ifeval`, `fingertap/gpqa-diamond`, `livecodebench/code_generation_lite`).
+  - `parity_native_vs_agx.py` — Native reference vs. Strata-AGX quality/logit parity comparator (`--agx-base-url`, `--ref-base-url`).
+
+```bash
+# Run the benchmark unit test suite
+PYTHONPATH=terminal python3 -m unittest discover -s terminal/tests/benchmarks -v
+PYTHONPATH=terminal pytest terminal/tests/benchmarks/ -v
+
+# Example: run gateway contract gate against a local server
+PYTHONPATH=terminal python3 terminal/benchmarks/serving_eval/agx_gateway_contract_gate.py \
+  --base-url http://127.0.0.1:8080/v1 --model default
+```
+
+---
+
 ## 2026-12-02: Multi-Track Release (`v0.2.17-agx`, `320K` Shared Resident KV Pool)
 
 Verified on `4× RTX 4090` (`sm_89`, `8×512K` max context with `320K` shared resident KV pool `--kv-resident 327680 --kv q4_0`, `Qwen3.8-Flash-Next IQ3_S`) with pure CUDA `12.4.131` (`0` disallowed `sm_89` register spills across engine/kernel static libs):
