@@ -2734,9 +2734,9 @@ class StrataEngine:
             oldest = eligible[0]
             if now - oldest[1] >= ADMIT_MAX_WAIT_S:
                 return oldest
-            for e in eligible:
-                if e[0] <= ADMIT_SHORT_FIRST:
-                    return e
+            short = [e for e in eligible if e[0] <= ADMIT_SHORT_FIRST]
+            if short:
+                return min(short, key=lambda e: (e[0], e[1]))
             return oldest
         return eligible[0]
 
@@ -3016,13 +3016,24 @@ class StrataEngine:
                             and pre_admit == 0 and recent < 2)):
                     break
                 self.slot_cv.wait(timeout=min(0.05, max(0.001, eff_deadline - now)))
-        if ADMIT_SHORT_FIRST > 0:
-            cand.sort(key=lambda t: (0 if t.plen <= ADMIT_SHORT_FIRST else 1, t.born))
+        now_sort = time.monotonic()
+        def _cohort_sort_key(t):
+            arr = t.entry[1] if (getattr(t, "entry", None) and len(t.entry) > 1) else 0.0
+            if ADMIT_SHORT_FIRST > 0:
+                aged = ADMIT_MAX_WAIT_S > 0 and (now_sort - arr) >= ADMIT_MAX_WAIT_S
+                is_long = 0 if (t.plen <= ADMIT_SHORT_FIRST or aged) else 1
+                sub_plen = t.plen if (t.plen <= ADMIT_SHORT_FIRST and not aged) else 0
+                sub_ctx = len(t.prompt) if sub_plen > 0 else 0
+                return (is_long, sub_plen, sub_ctx, arr)
+            return (arr,)
+        cand.sort(key=_cohort_sort_key)
         window_ms = (time.monotonic() - started) * 1000.0
         claimed_at = time.monotonic()
         chosen: list = []
         chosen_slots: set[int] = set()
         stolen_idle_leases: list[tuple[int, str]] = []
+        cohort_delta = [0]
+        cohort_has_heavy = [False]
         with self.slot_cv:
             nvme_persist_on = self._engine_nvme_flag("STRATA_NVME_PERSIST", "0")
             steal_idle_on = _badmit_steal_idle_lease_on()
@@ -3105,11 +3116,24 @@ class StrataEngine:
                 t.delta_prev_crc = t.held_crc if pfx else None
                 t.state = "claimed"
                 chosen.append(t)
+                delta_t = len(t.prompt) - pfx
+                cohort_delta[0] += delta_t
+                if delta_t > 512 and len(t.prompt) >= 32768:
+                    cohort_has_heavy[0] = True
                 if displaced_sid:
                     stolen_idle_leases.append((slot, displaced_sid))
                 return True
 
-            pass2_deferred: list[tuple[object, int]] = []
+            def _cohort_budget_exceeded(t_cand, eff_cand: int) -> bool:
+                if ADMIT_SHORT_FIRST <= 0 or not chosen:
+                    return False
+                if cohort_has_heavy[0]:
+                    return True
+                if eff_cand > 512 and len(t_cand.prompt) >= 32768:
+                    return True
+                return (cohort_delta[0] + eff_cand) > BATCH_ADMIT_MAX_DELTA
+
+            pass2_deferred: list[tuple[object, int, int]] = []
             for t in cand[:BATCH_ADMIT_MAX]:
                 eff = self._estimate_uncached_len(t.prompt, session_id=t.session_id)
                 hyd = int(getattr(t.cancel, "_strata_nvme_hydrated_tokens", 0) or 0) if nvme_persist_on else 0
@@ -3117,14 +3141,18 @@ class StrataEngine:
                     eff = min(eff, max(1, len(t.prompt) - hyd))
                 if eff > BATCH_ADMIT_MAX_DELTA and len(t.prompt) > BATCH_ADMIT_MAX_DELTA:
                     continue
+                if _cohort_budget_exceeded(t, eff):
+                    continue
                 placed_or_terminal = _try_claim_ticket(
                     t, hyd, allow_steal_flag=allow_steal_pass1, is_steal_pass=False
                 )
                 if not placed_or_terminal and steal_idle_on and not allow_steal_pass1:
-                    pass2_deferred.append((t, hyd))
+                    pass2_deferred.append((t, hyd, eff))
 
             if pass2_deferred and steal_idle_on:
-                for t, hyd in pass2_deferred:
+                for t, hyd, eff in pass2_deferred:
+                    if _cohort_budget_exceeded(t, eff):
+                        continue
                     _try_claim_ticket(t, hyd, allow_steal_flag=True, is_steal_pass=True)
 
             if len(chosen) < 2:
@@ -3492,8 +3520,14 @@ class StrataEngine:
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
         if not ordered:
             return None
-        return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
-                                           e[1]))
+        return min(
+            ordered,
+            key=lambda e: (
+                0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
+                e[0] if (e[0] <= ADMIT_SHORT_FIRST and now - e[1] < ADMIT_MAX_WAIT_S) else 0,
+                e[1],
+            ),
+        )
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
