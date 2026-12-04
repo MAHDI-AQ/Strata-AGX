@@ -757,6 +757,7 @@ class LiveIsolatedKvChaosRunner:
                 "max_tokens": max_tokens,
                 "temperature": 0.0,
                 "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
             },
             headers=headers,
             timeout=self.request_timeout,
@@ -764,13 +765,15 @@ class LiveIsolatedKvChaosRunner:
         if code != 200:
             raise AssertionError(f"HTTP {code} for {sid}: {body}")
         choices = body.get("choices") or []
-        content = (choices[0].get("message") or {}).get("content", "") if choices else ""
+        msg_obj = (choices[0].get("message") or {}) if choices else {}
+        content = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
+        leak_surface = f"{msg_obj.get('content') or ''}\n{msg_obj.get('reasoning_content') or ''}"
         msgs.append({"role": "assistant", "content": content})
         self.total_requests += 1
 
         # Cross-session canary leak check
         for other_idx, other_canary in self.canaries.items():
-            if other_idx != agent_idx and other_canary in content:
+            if other_idx != agent_idx and other_canary in leak_surface:
                 raise AssertionError(f"Cross-session canary leak: {sid} received {other_canary}")
         return content
 
