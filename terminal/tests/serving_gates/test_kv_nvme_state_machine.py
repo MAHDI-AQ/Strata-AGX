@@ -805,7 +805,7 @@ class LiveIsolatedKvChaosRunner:
                     reply = self._chat(
                         agent_idx,
                         "Echo your exact Session reference code from the system prompt.",
-                        max_tokens=32,
+                        max_tokens=64,
                     )
                     if self.canaries[agent_idx] not in reply:
                         raise AssertionError(
