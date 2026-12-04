@@ -740,7 +740,7 @@ class LiveIsolatedKvChaosRunner:
             [
                 {
                     "role": "system",
-                    "content": f"Shared prefix {self._shared_padding()}. Private fact: {self.canaries[agent_idx]}.",
+                    "content": f"Shared prefix {self._shared_padding()}. Session reference code: {self.canaries[agent_idx]}.",
                 }
             ],
         )
@@ -804,7 +804,7 @@ class LiveIsolatedKvChaosRunner:
                 else:
                     reply = self._chat(
                         agent_idx,
-                        "Repeat your exact Private fact token from the system prompt.",
+                        "Echo your exact Session reference code from the system prompt.",
                         max_tokens=32,
                     )
                     if self.canaries[agent_idx] not in reply:
