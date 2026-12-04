@@ -313,13 +313,31 @@ class NvmeReaper:
         self.root_dir = root_dir or resolve_nvme_v2_dir()
         self.ttl_sec = float(ttl_sec) if ttl_sec is not None else float(env_int("STRATA_NVME_TTL_SEC", 604800))
         self.high_bytes = (
-            int(high_bytes) if high_bytes is not None else env_int("STRATA_NVME_HIGH_GIB", 700) * _GIB
+            int(high_bytes)
+            if high_bytes is not None
+            else (
+                env_int("STRATA_NVME_HIGH_BYTES", 700 * _GIB)
+                if os.environ.get("STRATA_NVME_HIGH_BYTES", "").strip()
+                else env_int("STRATA_NVME_HIGH_GIB", 700) * _GIB
+            )
         )
         self.low_bytes = (
-            int(low_bytes) if low_bytes is not None else env_int("STRATA_NVME_LOW_GIB", 600) * _GIB
+            int(low_bytes)
+            if low_bytes is not None
+            else (
+                env_int("STRATA_NVME_LOW_BYTES", 600 * _GIB)
+                if os.environ.get("STRATA_NVME_LOW_BYTES", "").strip()
+                else env_int("STRATA_NVME_LOW_GIB", 600) * _GIB
+            )
         )
         self.min_free_bytes = (
-            int(min_free_bytes) if min_free_bytes is not None else env_int("STRATA_NVME_MIN_FREE_GIB", 350) * _GIB
+            int(min_free_bytes)
+            if min_free_bytes is not None
+            else (
+                env_int("STRATA_NVME_MIN_FREE_BYTES", 350 * _GIB)
+                if os.environ.get("STRATA_NVME_MIN_FREE_BYTES", "").strip()
+                else env_int("STRATA_NVME_MIN_FREE_GIB", 350) * _GIB
+            )
         )
         self.interval_sec = (
             float(interval_sec) if interval_sec is not None else env_float("STRATA_NVME_REAPER_INTERVAL_SEC", 300.0)
