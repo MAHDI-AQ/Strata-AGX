@@ -2135,58 +2135,6 @@
       "retired_in": ""
     },
     {
-      "name": "STRATA_MMVQ_SMALL_ROWS",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/kernels/cuda/native_mmvq.cu",
-          "line": 1233,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": "0",
-      "engine_sets": [],
-      "engine_defaults": [
-        {
-          "file": "engine/src/core/nv_defaults.cpp",
-          "line": 45,
-          "value": "1",
-          "arch": "sm_86"
-        },
-        {
-          "file": "engine/src/core/nv_defaults.cpp",
-          "line": 55,
-          "value": "1",
-          "arch": "sm_60"
-        }
-      ],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [
-        "docs/OLDER_GPUS.md:150",
-        "docs/DETAILS.md:1162",
-        "docs/DETAILS.md:1349",
-        "docs/DETAILS.md:1350",
-        "docs/DETAILS.md:1569"
-      ],
-      "first_commit": "4058aa782b",
-      "first_date": "2026-11-17",
-      "since": null,
-      "last_commit": "4058aa782b",
-      "last_date": "2026-11-17",
-      "status": "default",
-      "owner": "kernels/cuda",
-      "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:39=1; sm_60 src/core/nv_defaults.cpp:49=1); opt-in elsewhere; the variable overrides it",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
       "name": "STRATA_BASE_CLONE_CACHE",
       "backends": [
         "cuda-hip"
@@ -23313,6 +23261,58 @@
       "note": "Retired in 0.2.13 (cleanup 4.5, batch B): code removed, the setting is no longer read. Evidence: [checked] SIMD16 builds of the multi-column mmvq and the wide Q6_K kernel (SYCL only): 'Tried, no gain', no setting beats SIMD32 beyond noise in the engine (phaseA-tests/split145/v1/docs/INTEL.md:442; notes-intel-quants.md:184). Default 32, undocumented in docs/, not set by launch code; sycl/src/kernels/cuda/native_mmvq.dp.cpp:164-174,1789,2212.",
       "retire_after": "",
       "retired_in": "0.2.13"
+    },
+    {
+      "name": "STRATA_MMVQ_SMALL_ROWS",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/kernels/cuda/native_mmvq.cu",
+          "line": 1233,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": "0",
+      "engine_sets": [],
+      "engine_defaults": [
+        {
+          "file": "engine/src/core/nv_defaults.cpp",
+          "line": 45,
+          "value": "1",
+          "arch": "sm_86"
+        },
+        {
+          "file": "engine/src/core/nv_defaults.cpp",
+          "line": 55,
+          "value": "1",
+          "arch": "sm_60"
+        }
+      ],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [
+        "docs/OLDER_GPUS.md:150",
+        "docs/DETAILS.md:1162",
+        "docs/DETAILS.md:1349",
+        "docs/DETAILS.md:1350",
+        "docs/DETAILS.md:1569"
+      ],
+      "first_commit": "4058aa782b",
+      "first_date": "2026-11-17",
+      "since": null,
+      "last_commit": "4058aa782b",
+      "last_date": "2026-11-17",
+      "status": "default",
+      "owner": "kernels/cuda",
+      "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:39=1; sm_60 src/core/nv_defaults.cpp:49=1); opt-in elsewhere; the variable overrides it",
+      "retire_after": "",
+      "retired_in": ""
     },
     {
       "name": "STRATA_MMVQ_WAVE",
