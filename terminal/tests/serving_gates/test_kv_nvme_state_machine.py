@@ -333,16 +333,22 @@ class KvNvmeLeaseStateMachine(RuleBasedStateMachine):
         sk = _agent_key(agent_idx)
         norm_sk = normalize_nvme_key(sk)
         spath = session_path(self.nvme_dir, sk)
-        if norm_sk not in self.nvme_on_disk or not os.path.exists(spath):
+        if (
+            self.expected_tier.get(sid) != "nvme"
+            or norm_sk not in self.nvme_on_disk
+            or not os.path.exists(spath)
+        ):
             return
 
         # Pin hydration and run an adversarial reaper pass past 7-day TTL to verify active-hydration protection
         self.registry.mark_hydrating(sk, True)
         try:
-            assert norm_sk in self.registry.active_nvme_keys()
+            protected_before = set(self.registry.active_nvme_keys())
+            assert norm_sk in protected_before
             fake_statvfs = lambda _p: SimpleNamespace(f_bavail=2048, f_frsize=65536)
             self.reaper.run_reap_pass(now=self.clock + 9 * 86400.0, statvfs_fn=fake_statvfs)
             assert os.path.exists(spath), "Active hydrating STRSESS v2 file was illegally unlinked by reaper"
+            self._reconcile_disk_sets_after_reap(protected_before)
 
             restored = _read_strsess_v2_tokens(spath)
             assert restored == self.expected_tokens[sid]
@@ -395,7 +401,10 @@ class KvNvmeLeaseStateMachine(RuleBasedStateMachine):
         assert os.path.exists(live_tmp), "Live-PID .tmp was prematurely unlinked"
         os.unlink(live_tmp)
 
-        # Every protected active key that was on disk before reap MUST still exist on disk
+        self._reconcile_disk_sets_after_reap(protected_before)
+
+    def _reconcile_disk_sets_after_reap(self, protected_before: set[str]) -> None:
+        """Verify protected keys survived reap and prune unlinked unprotected keys from shadow sets."""
         for pk in list(self.nvme_on_disk):
             spath = session_path(self.nvme_dir, pk)
             if pk in protected_before:
