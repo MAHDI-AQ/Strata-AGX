@@ -1,0 +1,149 @@
+"""serve/test_sched_fairness_ttft.py - Mixed-priority scheduler fairness & interactive TTFT unit tests.
+
+    python -m unittest serve.test_sched_fairness_ttft -v
+"""
+from __future__ import annotations
+
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import serve.server as server  # noqa: E402
+from serve.test_admit_order import AdmitOrderTest  # noqa: E402
+from serve.test_batch_admit import _TimedLines, _make_engine, _run, _ticket  # noqa: E402
+
+
+class TestMixedPriorityShortFirst(AdmitOrderTest):
+    def test_admit_next_prefers_smaller_delta_within_short_first_budget(self):
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
+             mock.patch.object(server, "ADMIT_MAX_WAIT_S", 30.0):
+            order = self.queue(("heavy1", 1024), ("heavy2", 1024), ("short1", 128), ("heavy3", 1024))
+        self.assertEqual(order[0], "short1")
+        self.assertEqual(order[1:], ["heavy1", "heavy2", "heavy3"])
+
+    def test_admit_next_ages_out_heavy_past_max_wait(self):
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
+             mock.patch.object(server, "ADMIT_MAX_WAIT_S", 0.2):
+            self.assertTrue(self.e.ctl.acquire(timeout=1))
+            self.take("heavy_old", 1024, new=True)
+            self.until(lambda: self.e.waiting == 1)
+            time.sleep(0.35)
+            self.take("short_new", 128, new=True)
+            self.until(lambda: self.e.waiting == 2)
+            self.e.ctl.release()
+            self.until(lambda: len(self.order) == 2, s=10.0)
+        self.assertEqual(self.order, ["heavy_old", "short_new"])
+
+
+class TestCohortHeavyIsolation(unittest.TestCase):
+    def setUp(self):
+        self.eng = _make_engine(batch=8)
+        self.slots = iter(range(8))
+        self.eng.pick_slot = lambda prompt, session_id=None, allow_lease_steal=True, allow_nvme_promote=True: next(
+            self.slots, None
+        )
+        self.eng._estimate_uncached_len = lambda prompt, session_id=None: (
+            128 if len(prompt) <= 8192 else 1024
+        )
+
+    def _make_warm_ticket(self, slot_idx: int, ctx_len: int, delta_len: int, arrival_ts: float):
+        prefix = [100 + slot_idx] + [1] * (ctx_len - delta_len - 1)
+        prompt = prefix + [2] * delta_len
+        self.eng.slot_held[slot_idx] = list(prefix)
+        t = _ticket(self.eng, prompt)
+        t.plen = delta_len
+        t.entry = [delta_len, arrival_ts, True, prompt, t.cancel, None]
+        return t
+
+    def test_cohort_prioritizes_short_over_heavy_and_isolates_heavy_turns(self):
+        self.eng._admit_tickets.clear()
+        now = time.monotonic()
+        heavy1 = self._make_warm_ticket(0, 196608, 1024, now - 0.010)
+        heavy2 = self._make_warm_ticket(1, 262144, 1024, now - 0.008)
+        short1 = self._make_warm_ticket(2, 4096, 128, now - 0.004)
+        short2 = self._make_warm_ticket(3, 4096, 128, now - 0.002)
+        slot_map = {196608: 0, 262144: 1}
+        short_iter = iter([2, 3])
+        self.eng.pick_slot = lambda prompt, session_id=None, allow_lease_steal=True, allow_nvme_promote=True: (
+            slot_map[len(prompt)] if len(prompt) in slot_map else next(short_iter, None)
+        )
+
+        lines = _TimedLines([
+            "DONE 0 1 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0", "BADM 2 1",
+            "DONE 0 1 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0", "BADM 3 1",
+        ])
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
+             mock.patch.object(server, "BATCH_ADMIT_MAX_DELTA", 2048), \
+             mock.patch.object(server, "BATCH_ADMIT_WINDOW_MS", 1):
+            self.eng.ctl.acquire()
+            try:
+                lead = _run(self.eng._admit_cohort(short1, self.eng.gen, lines))
+            finally:
+                self.eng._release_control()
+
+        self.assertTrue(lead)
+        raw = self.eng.proc.stdin.raw
+        self.assertTrue(raw.startswith(b"BADMIT 2 2 3\n"), raw[:80])
+        self.assertEqual(short1.outcome, "cohort")
+        self.assertEqual(short2.outcome, "cohort")
+        self.assertEqual(heavy1.outcome, "serial")
+        self.assertEqual(heavy2.outcome, "serial")
+
+    def test_cohort_does_not_pack_multiple_heavy_turns_together(self):
+        self.eng._admit_tickets.clear()
+        now = time.monotonic()
+        heavies = [
+            self._make_warm_ticket(i, 196608 + i * 32768, 1024, now + i * 0.001)
+            for i in range(4)
+        ]
+        lines = _TimedLines([])
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
+             mock.patch.object(server, "BATCH_ADMIT_MAX_DELTA", 2048), \
+             mock.patch.object(server, "BATCH_ADMIT_WINDOW_MS", 1):
+            self.eng.ctl.acquire()
+            try:
+                lead = _run(self.eng._admit_cohort(heavies[0], self.eng.gen, lines))
+            finally:
+                self.eng._release_control()
+
+        self.assertFalse(lead)
+        self.assertEqual(self.eng.proc.stdin.raw, b"")
+        for h in heavies:
+            self.assertEqual(h.outcome, "serial")
+
+    def test_cohort_still_batches_four_short_turns_together(self):
+        self.eng._admit_tickets.clear()
+        now = time.monotonic()
+        shorts = [self._make_warm_ticket(i, 4096, 128, now + i * 0.001) for i in range(4)]
+        lines = _TimedLines([
+            line
+            for i in range(4)
+            for line in (
+                f"DONE 0 {i} 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0",
+                f"BADM {i} 1",
+            )
+        ])
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
+             mock.patch.object(server, "BATCH_ADMIT_MAX_DELTA", 2048), \
+             mock.patch.object(server, "BATCH_ADMIT_WINDOW_MS", 1):
+            self.eng.ctl.acquire()
+            try:
+                lead = _run(self.eng._admit_cohort(shorts[0], self.eng.gen, lines))
+            finally:
+                self.eng._release_control()
+
+        self.assertTrue(lead)
+        self.assertTrue(self.eng.proc.stdin.raw.startswith(b"BADMIT 4 0 1 2 3\n"))
+        for s in shorts:
+            self.assertEqual(s.outcome, "cohort")
+
+
+if __name__ == "__main__":
+    unittest.main()
