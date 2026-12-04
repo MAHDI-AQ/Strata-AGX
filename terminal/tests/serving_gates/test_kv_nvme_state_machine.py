@@ -10,14 +10,21 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import json
 import logging
 import os
+import random
 import re
 import shutil
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -484,16 +491,382 @@ class TestZeroRadixAndPagedKvSymbolBan(unittest.TestCase):
         self.assertEqual(violations, [], f"Banned Radix/PagedKV/HiCache symbols detected: {violations}")
 
 
+def _is_port_open(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        return s.connect_ex((host, port)) == 0
+
+
+def _is_systemd_unit_active(unit: str) -> bool:
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", "--quiet", unit],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 60.0,
+) -> tuple[int, dict]:
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw) if raw.strip() else {"error": str(e)}
+        except Exception:
+            body = {"error": raw or str(e)}
+        return e.code, body
+
+
+class IsolatedStrataServer:
+    """Manages an isolated `:18096` Strata server in a `systemd-run --user --scope` unit with Zero-NVML teardown."""
+
+    def __init__(
+        self,
+        *,
+        base_config: str,
+        port: int = 18096,
+        boot_timeout: float = 240.0,
+        allow_coexist: bool = False,
+        nvme_high_bytes: int = 64 * 1024 * 1024,
+        nvme_low_bytes: int = 32 * 1024 * 1024,
+    ) -> None:
+        if port == 8096:
+            raise ValueError("Port 8096 is reserved for live strata-serve; --mode live-isolated must use an isolated port")
+        self.base_config = base_config
+        self.port = port
+        self.boot_timeout = boot_timeout
+        self.allow_coexist = allow_coexist
+        self.nvme_high_bytes = nvme_high_bytes
+        self.nvme_low_bytes = nvme_low_bytes
+
+        self.tmpdir = ""
+        self.nvme_dir = ""
+        self.conv_dir = ""
+        self.log_path = ""
+        self.unit_name = f"strata-kv-gate-isolated-{os.getpid()}-{int(time.time())}"
+        self.proc: subprocess.Popen | None = None
+        self._log_fh = None
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def _build_isolated_config(self) -> str:
+        with open(self.base_config, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+
+        cfg["host"] = "127.0.0.1"
+        cfg["port"] = self.port
+        cfg["cwd"] = str(TERMINAL_DIR)
+        cfg["log"] = os.path.join(self.tmpdir, "engine.log")
+
+        args = list(cfg.get("args") or [])
+        def _set_arg(flag: str, value: str) -> None:
+            if flag in args:
+                idx = args.index(flag)
+                if idx + 1 < len(args):
+                    args[idx + 1] = value
+                else:
+                    args.append(value)
+            else:
+                args.extend([flag, value])
+
+        _set_arg("--batch", "4")
+        _set_arg("--conversation-cache-slots", "2")
+        _set_arg("--conversation-cache-min-tokens", "64")
+        cfg["args"] = args
+
+        env = dict(cfg.get("env") or {})
+        env.update(
+            {
+                "STRATA_NVME_PERSIST": "1",
+                "STRATA_NVME_REAPER": "1",
+                "STRATA_NVME_PERSIST_DIR": self.nvme_dir,
+                "STRATA_CONVERSATION_CACHE_DIR": self.conv_dir,
+                "STRATA_UNIFIED_SESSION_LEASE": "1",
+                "STRATA_SESSION_HASH_V2": "1",
+                "STRATA_NVME_HYDRATE_MIN_PROMPT_TOKENS": "64",
+                "STRATA_NVME_REAPER_INTERVAL_SEC": "1.0",
+                "STRATA_NVME_HIGH_BYTES": str(self.nvme_high_bytes),
+                "STRATA_NVME_LOW_BYTES": str(self.nvme_low_bytes),
+                "STRATA_NVME_MIN_FREE_BYTES": "0",
+            }
+        )
+        cfg["env"] = env
+
+        cfg_path = os.path.join(self.tmpdir, "config.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+        return cfg_path
+
+    def __enter__(self) -> "IsolatedStrataServer":
+        if not self.allow_coexist and _is_systemd_unit_active("strata-serve.service"):
+            raise RuntimeError(
+                "strata-serve.service is active on :8096; stop it before running --mode live-isolated "
+                "(or pass --allow-coexist with an isolated GPU config)"
+            )
+        if _is_port_open("127.0.0.1", self.port):
+            raise RuntimeError(f"Isolated port 127.0.0.1:{self.port} is already in use")
+
+        self.tmpdir = tempfile.mkdtemp(prefix="strata_kv_live_iso_")
+        self.nvme_dir = os.path.join(self.tmpdir, "nvme_v2")
+        self.conv_dir = os.path.join(self.tmpdir, "conv_cache")
+        os.makedirs(self.nvme_dir, exist_ok=True)
+        os.makedirs(self.conv_dir, exist_ok=True)
+        self.log_path = os.path.join(self.tmpdir, "server.log")
+        cfg_path = self._build_isolated_config()
+
+        cmd = [
+            "systemd-run",
+            "--user",
+            "--scope",
+            f"--unit={self.unit_name}",
+            "-p",
+            "MemoryHigh=infinity",
+            "--",
+            sys.executable,
+            "serve/server.py",
+            "--engine",
+            "strata",
+            "--config",
+            cfg_path,
+            "--port",
+            str(self.port),
+        ]
+        self._log_fh = open(self.log_path, "w", encoding="utf-8")
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(TERMINAL_DIR),
+            stdout=self._log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+        deadline = time.monotonic() + self.boot_timeout
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"Isolated server exited prematurely (rc={self.proc.returncode}); check {self.log_path}"
+                )
+            try:
+                code, body = _http_json(f"{self.base_url}/health", timeout=2.0)
+                if code == 200 and body.get("loaded") is True:
+                    return self
+            except Exception:
+                pass
+            time.sleep(1.0)
+
+        raise TimeoutError(f"Isolated server on :{self.port} did not become ready within {self.boot_timeout}s")
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        # Zero-NVML teardown: wait strictly on PID exit (no nvidia-smi / NVML calls), then quiet settle
+        try:
+            if self.proc is not None and self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=25.0)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=10.0)
+            subprocess.run(
+                ["systemctl", "--user", "stop", f"{self.unit_name}.scope"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10.0,
+                check=False,
+            )
+            time.sleep(5.0)
+        finally:
+            if self._log_fh is not None:
+                self._log_fh.close()
+                self._log_fh = None
+            if self.tmpdir and os.path.isdir(self.tmpdir):
+                shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+
+class LiveIsolatedKvChaosRunner:
+    """Runs a 20x20 chaos sequence against an isolated `:18096` server."""
+
+    def __init__(
+        self,
+        *,
+        server: IsolatedStrataServer,
+        episodes: int = 20,
+        steps_per_episode: int = 20,
+        request_timeout: float = 60.0,
+        seed: int = 20261204,
+    ) -> None:
+        self.server = server
+        self.episodes = episodes
+        self.steps_per_episode = steps_per_episode
+        self.request_timeout = request_timeout
+        self.rng = random.Random(seed)
+        self.num_agents = 8
+        self.canaries = {i: f"CANARY_ALPHA_{i:02d}_{self.rng.randint(100000, 999999)}" for i in range(self.num_agents)}
+        self.histories: dict[int, list[dict[str, str]]] = {}
+        self.nvme_files_seen: set[str] = set()
+        self.total_requests = 0
+
+    def _shared_padding(self) -> str:
+        return " ".join(f"ctx{i:03d}" for i in range(96))
+
+    def _chat(self, agent_idx: int, user_text: str, *, release: bool = False, max_tokens: int = 24) -> str:
+        sid = _agent_sid(agent_idx)
+        msgs = self.histories.setdefault(
+            agent_idx,
+            [
+                {
+                    "role": "system",
+                    "content": f"Shared prefix {self._shared_padding()}. Private fact: {self.canaries[agent_idx]}.",
+                }
+            ],
+        )
+        msgs.append({"role": "user", "content": user_text})
+        headers = {"X-Session-Id": sid}
+        if release:
+            headers["X-Session-Release"] = "true"
+        code, body = _http_json(
+            f"{self.server.base_url}/v1/chat/completions",
+            method="POST",
+            payload={
+                "model": "strata",
+                "messages": msgs,
+                "max_tokens": max_tokens,
+                "temperature": 0.0,
+                "stream": False,
+            },
+            headers=headers,
+            timeout=self.request_timeout,
+        )
+        if code != 200:
+            raise AssertionError(f"HTTP {code} for {sid}: {body}")
+        choices = body.get("choices") or []
+        content = (choices[0].get("message") or {}).get("content", "") if choices else ""
+        msgs.append({"role": "assistant", "content": content})
+        self.total_requests += 1
+
+        # Cross-session canary leak check
+        for other_idx, other_canary in self.canaries.items():
+            if other_idx != agent_idx and other_canary in content:
+                raise AssertionError(f"Cross-session canary leak: {sid} received {other_canary}")
+        return content
+
+    def _verify_nvme_disk_invariants(self) -> None:
+        sess_dir = os.path.join(self.server.nvme_dir, "sessions")
+        if not os.path.isdir(sess_dir):
+            return
+        for fname in os.listdir(sess_dir):
+            if not fname.endswith(".strsess"):
+                continue
+            fpath = os.path.join(sess_dir, fname)
+            st_info = os.stat(fpath)
+            if st_info.st_size % STRSESS_V2_ALIGN_BYTES != 0:
+                raise AssertionError(f"Unaligned STRSESS v2 file: {fpath} ({st_info.st_size} bytes)")
+            if probe_strsess_v2_header(fpath, verify_checksum=True) is None:
+                raise AssertionError(f"Corrupt STRSESS v2 header/checksum: {fpath}")
+            self.nvme_files_seen.add(fname)
+
+    def run(self) -> dict:
+        for ep in range(self.episodes):
+            for step in range(self.steps_per_episode):
+                agent_idx = self.rng.randrange(self.num_agents)
+                op = self.rng.random()
+                if agent_idx not in self.histories or op < 0.55:
+                    self._chat(agent_idx, f"Acknowledge turn ep={ep} step={step} briefly.", max_tokens=12)
+                elif op < 0.80:
+                    self._chat(agent_idx, f"Park check ep={ep} step={step}.", release=True, max_tokens=8)
+                else:
+                    reply = self._chat(
+                        agent_idx,
+                        "Repeat your exact Private fact token from the system prompt.",
+                        max_tokens=32,
+                    )
+                    if self.canaries[agent_idx] not in reply:
+                        raise AssertionError(
+                            f"Canary recall failed for {_agent_sid(agent_idx)}: expected {self.canaries[agent_idx]}, got {reply!r}"
+                        )
+                if step % 5 == 4:
+                    self._verify_nvme_disk_invariants()
+
+        _, metrics = _http_json(f"{self.server.base_url}/metrics", timeout=10.0)
+        self._verify_nvme_disk_invariants()
+        cc = metrics.get("conversation_cache") or {}
+        if int(cc.get("parks", 0) or 0) <= 0:
+            raise AssertionError(f"Expected RAM parks > 0 during 20x20 chaos, got {cc}")
+        return {
+            "episodes": self.episodes,
+            "steps_per_episode": self.steps_per_episode,
+            "total_requests": self.total_requests,
+            "nvme_files_seen": len(self.nvme_files_seen),
+            "conversation_cache": cc,
+            "nvme_reaper": metrics.get("nvme_reaper") or {},
+            "session_tiers": metrics.get("session_tiers") or {},
+        }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Strata KV/NVMe Hypothesis state-machine & Zero-Radix gate")
-    parser.add_argument("--mode", choices=("offline",), default="offline", help="Execution mode (offline model-based)")
-    parser.add_argument("--max-examples", type=int, default=200)
-    parser.add_argument("--stateful-step-count", type=int, default=40)
-    args, remaining = parser.parse_known_args(argv)
+    parser.add_argument(
+        "--mode",
+        choices=("offline", "live-isolated"),
+        default="offline",
+        help="Execution mode (offline model-based or live-isolated :18096 chaos)",
+    )
+    parser.add_argument("--max-examples", type=int, default=None)
+    parser.add_argument("--stateful-step-count", type=int, default=None)
+    parser.add_argument("--port", type=int, default=18096, help="Isolated HTTP port for live-isolated (default 18096)")
+    parser.add_argument("--config", default="/srv/lab/recipes/stock-q3-s/config.json", help="Base config for live-isolated")
+    parser.add_argument("--boot-timeout", type=float, default=240.0)
+    parser.add_argument("--request-timeout", type=float, default=60.0)
+    parser.add_argument("--allow-coexist", action="store_true", help="Allow running even if strata-serve.service is active")
+    args, _remaining = parser.parse_known_args(argv)
 
+    if args.mode == "live-isolated":
+        episodes = args.max_examples if args.max_examples is not None else 20
+        steps = args.stateful_step_count if args.stateful_step_count is not None else 20
+        with IsolatedStrataServer(
+            base_config=args.config,
+            port=args.port,
+            boot_timeout=args.boot_timeout,
+            allow_coexist=args.allow_coexist,
+        ) as srv:
+            summary = LiveIsolatedKvChaosRunner(
+                server=srv,
+                episodes=episodes,
+                steps_per_episode=steps,
+                request_timeout=args.request_timeout,
+            ).run()
+        print(json.dumps({"mode": "live-isolated", "status": "PASS", **summary}, indent=2))
+        return 0
+
+    max_examples = args.max_examples if args.max_examples is not None else 200
+    step_count = args.stateful_step_count if args.stateful_step_count is not None else 40
     TestKvNvmeStateful.settings = settings(
-        max_examples=args.max_examples,
-        stateful_step_count=args.stateful_step_count,
+        max_examples=max_examples,
+        stateful_step_count=step_count,
         deadline=None,
         derandomize=True,
         suppress_health_check=[HealthCheck.too_slow],

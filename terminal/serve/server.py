@@ -7584,8 +7584,22 @@ class Service:
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        session_tiers = {"vram": 0, "ram": 0, "nvme": 0}
+        leases_obj = getattr(self, "session_leases", None)
+        if leases_obj is not None and hasattr(leases_obj, "leases"):
+            lock_obj = getattr(leases_obj, "lock", None)
+            if lock_obj is not None:
+                with lock_obj:
+                    for _info in leases_obj.leases.values():
+                        _t = _info.get("tier")
+                        if _t in session_tiers:
+                            session_tiers[_t] += 1
+        reaper_obj = getattr(self, "nvme_reaper", None)
+        nvme_reaper_stats = dict(getattr(reaper_obj, "last_stats", {}) or {}) if reaper_obj is not None else {}
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
+                "nvme_reaper": nvme_reaper_stats,
+                "session_tiers": session_tiers,
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
