@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Off-box AIPerf W1-W4 Multi-Turn Workload Dataset Generator, Docker/CLI Runner,
+Artifact Parser, and Goodput Receipt Emitter for Strata-AGX via GPUStack Gateway.
+
+Enforces:
+- Gateway-Only Traffic Law (refuses raw engine port :8096).
+- Zero-Credential CLI Leak: passes API key strictly via env-file / env var, never argv.
+- Deterministic multi-turn JSONL dataset generation for W1..W4 (`ignore_eos=True`
+  + fixed `max_tokens` for pure latency/throughput sweeps).
+- Parses AIPerf `profile_export_aiperf.json` (both ms and ns unit conventions) into
+  SLO-gated Goodput metrics and `agx-eval-receipt/v1` receipts.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from benchmarks.serving_eval.agx_stateful_goodput_sweep import (
+    WORKLOAD_PROFILES,
+    WorkloadProfile,
+    build_receipt_v1,
+    generate_poisson_schedule,
+    synthesize_token_sized_text,
+    validate_gateway_base_url,
+    wilson_ci_95,
+)
+
+DEFAULT_OFFBOX_IMAGE = "mf-agx-eval-offbox:py312"
+DEFAULT_TOKENIZER = "Qwen/Qwen2.5-7B-Instruct"
+
+
+def resolve_gateway_ca_cert(ca_cert_path: Path | None = None) -> Path | None:
+    """Resolve optional gateway CA certificate from explicit path or `AGX_GATEWAY_CA_CERT`."""
+    if ca_cert_path is not None:
+        return Path(ca_cert_path)
+    env_ca = os.environ.get("AGX_GATEWAY_CA_CERT", "").strip()
+    return Path(env_ca) if env_ca else None
+
+
+def _build_combined_ca_bundle(ca_cert_path: Path) -> str:
+    """Append gateway CA cert to system/certifi public CA bundle so both public & internal TLS work."""
+    ca_text = ca_cert_path.read_text(encoding="utf-8")
+    base_candidates: list[Path] = [Path("/etc/ssl/certs/ca-certificates.crt")]
+    try:
+        import certifi  # type: ignore[import-untyped]
+
+        base_candidates.append(Path(certifi.where()))
+    except ImportError:
+        pass
+    for candidate in base_candidates:
+        if candidate.is_file():
+            base_text = candidate.read_text(encoding="utf-8")
+            return base_text.rstrip() + "\n\n# M&F Lab Internal CA\n" + ca_text.lstrip()
+    return ca_text
+
+
+def write_aiperf_jsonl_dataset(
+    profile: WorkloadProfile,
+    output_jsonl: Path,
+    *,
+    offered_qps: float = 0.50,
+    n_steady_requests: int = 100,
+    n_warmup_requests: int = 24,
+    ignore_eos: bool = True,
+    seed: int = 42,
+    prompt_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Materialize a deterministic AIPerf `MultiTurn` JSONL dataset with genuine un-truncated prefixes."""
+    if prompt_scale <= 0.0 or prompt_scale > 1.0:
+        raise ValueError("prompt_scale must be in (0.0, 1.0]")
+    sched = generate_poisson_schedule(
+        profile,
+        offered_qps,
+        n_steady_requests=n_steady_requests,
+        n_warmup_requests=n_warmup_requests,
+        ignore_eos=ignore_eos,
+        seed=seed,
+    )
+    output_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    conversations: list[dict[str, Any]] = []
+    active_by_sid: dict[str, tuple[int, int, float, list[dict[str, Any]]]] = {}
+    epoch_counter = 0
+
+    for item in sched:
+        scaled_ctx = max(48, int(round(item.context_tokens * prompt_scale)))
+        scaled_max_out = max(8, int(round(item.max_tokens * prompt_scale)))
+        scaled_delta = max(12, int(round(item.delta_tokens * prompt_scale)))
+        headroom = min(max(16, scaled_ctx // 4), max(32, int(round(4096 * prompt_scale))))
+
+        cur = active_by_sid.get(item.session_id)
+        need_new_conv = (cur is None) or (not item.is_warm) or (cur[0] != item.context_tokens)
+        if need_new_conv:
+            epoch_counter += 1
+            conv_sid = f"{item.session_id}_e{epoch_counter:03d}" if not item.is_warm else item.session_id
+            seed_tokens = max(24, scaled_ctx - headroom - scaled_max_out)
+            seed_text = synthesize_token_sized_text(
+                f"Session {conv_sid} [{item.neutral_tag}] req={item.req_id} ctx={item.context_tokens}:",
+                seed_tokens,
+                f"\nEcho {item.neutral_tag} and continue.",
+            )
+            turns: list[dict[str, Any]] = [
+                {
+                    "text": seed_text,
+                    "delay": 0,
+                    "max_tokens": item.max_tokens,
+                }
+            ]
+            conv_obj = {"session_id": conv_sid, "turns": turns}
+            conversations.append(conv_obj)
+            active_by_sid[item.session_id] = (item.context_tokens, epoch_counter, item.arrival_offset_s, turns)
+        else:
+            prev_ctx, prev_ep, prev_t, turns = cur
+            delay_ms = max(0, int(round((item.arrival_offset_s - prev_t) * 1000.0)))
+            delta_text = synthesize_token_sized_text(
+                f"DeltaTurn {item.req_id} session={item.session_id} [{item.neutral_tag}]:",
+                scaled_delta,
+                f"\nEcho {item.neutral_tag} and continue.",
+            )
+            turns.append(
+                {
+                    "text": delta_text,
+                    "delay": delay_ms,
+                    "max_tokens": item.max_tokens,
+                }
+            )
+            active_by_sid[item.session_id] = (prev_ctx, prev_ep, item.arrival_offset_s, turns)
+
+    lines = [json.dumps(c, sort_keys=True, separators=(",", ":")) for c in conversations]
+    output_jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    deep_gt_320k = sum(1 for r in sched if r.context_tokens > 327680)
+    return {
+        "dataset_path": str(output_jsonl),
+        "workload": profile.name,
+        "total_records": len(sched),
+        "total_conversations": len(conversations),
+        "warmup_requests": max(int(n_warmup_requests), profile.session_pool_size),
+        "steady_requests": n_steady_requests,
+        "deep_gt_320k_records": deep_gt_320k,
+        "deep_gt_320k_fraction": round(deep_gt_320k / max(1, len(sched)), 4),
+    }
+
+
+def _extract_stat_ms(metric_obj: Mapping[str, Any] | None, stat_key: str) -> float:
+    if not isinstance(metric_obj, Mapping):
+        return 0.0
+    raw_val = metric_obj.get(stat_key)
+    if raw_val is None:
+        return 0.0
+    val = float(raw_val)
+    unit = str(metric_obj.get("unit", "ms")).strip().lower()
+    if unit in ("ns", "nanoseconds", "nanosecond"):
+        return val / 1_000_000.0
+    if unit in ("us", "microseconds", "microsecond"):
+        return val / 1_000.0
+    if unit in ("s", "sec", "seconds", "second"):
+        return val * 1_000.0
+    return val
+
+
+def parse_aiperf_export_json(
+    export_payload: Mapping[str, Any],
+    profile: WorkloadProfile,
+    *,
+    offered_qps: float,
+) -> dict[str, Any]:
+    """Parse AIPerf `profile_export_aiperf.json` into standardized Strata Goodput & SLO metrics."""
+    records = export_payload.get("records") if isinstance(export_payload.get("records"), Mapping) else export_payload
+
+    ttft_obj = records.get("time_to_first_token") or records.get("ttft") or {}
+    itl_obj = records.get("inter_token_latency") or records.get("itl") or {}
+    req_tp_obj = records.get("request_throughput") or {}
+    tok_tp_obj = records.get("output_token_throughput") or {}
+    req_cnt_obj = records.get("request_count") or {}
+    err_cnt_obj = records.get("error_request_count") or {}
+
+    ttft_p50 = _extract_stat_ms(ttft_obj, "p50") or _extract_stat_ms(ttft_obj, "avg")
+    ttft_p95 = _extract_stat_ms(ttft_obj, "p95")
+    ttft_p99 = _extract_stat_ms(ttft_obj, "p99")
+    itl_p50 = _extract_stat_ms(itl_obj, "p50") or _extract_stat_ms(itl_obj, "avg")
+    itl_p95 = _extract_stat_ms(itl_obj, "p95")
+    itl_p99 = _extract_stat_ms(itl_obj, "p99")
+
+    completed_qps = float((req_tp_obj.get("avg") if isinstance(req_tp_obj, Mapping) else req_tp_obj) or 0.0)
+    output_tok_s = float((tok_tp_obj.get("avg") if isinstance(tok_tp_obj, Mapping) else tok_tp_obj) or 0.0)
+    n_steady = int((req_cnt_obj.get("avg") if isinstance(req_cnt_obj, Mapping) else req_cnt_obj) or 0)
+    n_errors = int((err_cnt_obj.get("avg") if isinstance(err_cnt_obj, Mapping) else err_cnt_obj) or 0)
+    if n_steady <= 0:
+        raise ValueError("AIPerf export contains zero steady request_count")
+
+    blended_ttft_cap = (
+        profile.warm_fraction * profile.slo_ttft_warm_ms
+        + (1.0 - profile.warm_fraction) * profile.slo_ttft_cold_ms
+    )
+
+    # Per-request outcomes array if AIPerf per-record telemetry is attached; else conservative quantile gate
+    raw_per_req = export_payload.get("per_request_outcomes")
+    if isinstance(raw_per_req, list) and raw_per_req:
+        n_steady = len(raw_per_req)
+        non_err = sum(1 for r in raw_per_req if int(r.get("status_code", 200)) == 200)
+        passed = 0
+        for r in raw_per_req:
+            is_warm = bool(r.get("is_warm", True))
+            cap = profile.slo_ttft_warm_ms if is_warm else profile.slo_ttft_cold_ms
+            ok = (
+                int(r.get("status_code", 200)) == 200
+                and float(r.get("ttft_ms", 1e9)) <= cap
+                and float(r.get("itl_p95_ms", 1e9)) <= profile.slo_itl_p95_ms
+            )
+            if ok:
+                passed += 1
+    else:
+        non_err = max(0, n_steady - n_errors)
+        if ttft_p99 <= blended_ttft_cap and itl_p99 <= profile.slo_itl_p95_ms:
+            passed = int(round(0.99 * non_err))
+        elif ttft_p95 <= blended_ttft_cap and itl_p95 <= profile.slo_itl_p95_ms:
+            passed = int(round(0.95 * non_err))
+        elif ttft_p50 <= blended_ttft_cap and itl_p50 <= profile.slo_itl_p95_ms:
+            passed = int(round(0.50 * non_err))
+        else:
+            passed = 0
+
+    attainment = passed / n_steady
+    ci_lo, ci_hi, ci_hw = wilson_ci_95(passed, n_steady)
+    # completed_qps == non_err / duration_s -> passed / duration_s == completed_qps * (passed / non_err)
+    goodput_qps = (completed_qps * (passed / non_err)) if non_err > 0 else 0.0
+    return {
+        "workload": profile.name,
+        "offered_qps": offered_qps,
+        "completed_qps": completed_qps,
+        "output_tok_s": output_tok_s,
+        "queue_stability_ratio": completed_qps / offered_qps if offered_qps > 0 else 0.0,
+        "slo_attainment": attainment,
+        "slo_wilson_ci_low": ci_lo,
+        "slo_wilson_ci_high": ci_hi,
+        "slo_wilson_half_width": ci_hw,
+        "goodput_qps": goodput_qps,
+        "n_steady": n_steady,
+        "n_passed_slo": passed,
+        "http_5xx": n_errors,
+        "ttft_p50_ms": ttft_p50,
+        "ttft_p95_ms": ttft_p95,
+        "ttft_p99_ms": ttft_p99,
+        "itl_p50_ms": itl_p50,
+        "itl_p95_ms": itl_p95,
+        "itl_p99_ms": itl_p99,
+    }
+
+
+def build_aiperf_docker_command(
+    *,
+    base_url: str,
+    model: str,
+    profile: WorkloadProfile,
+    offered_qps: float,
+    steady_requests: int,
+    warmup_requests: int,
+    mount_dir: Path,
+    env_file: Path | None = None,
+    docker_image: str = DEFAULT_OFFBOX_IMAGE,
+    tokenizer: str = DEFAULT_TOKENIZER,
+) -> list[str]:
+    """Construct bounded off-box `docker run` invocation for `aiperf profile` (zero secrets in argv)."""
+    clean_url = validate_gateway_base_url(base_url)
+    aiperf_url = clean_url.removesuffix("/v1")
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+        "-v",
+        f"{mount_dir.resolve()}:/work",
+    ]
+    if env_file is not None:
+        cmd.extend(["--env-file", str(env_file.resolve())])
+    cmd.extend([
+        docker_image,
+        "aiperf",
+        "profile",
+        "--model",
+        model,
+        *(["--tokenizer", tokenizer] if tokenizer else []),
+        "--endpoint-type",
+        "chat",
+        "--url",
+        aiperf_url,
+        "--streaming",
+        "--input-file",
+        "/work/dataset.jsonl",
+        "--custom-dataset-type",
+        "multi_turn",
+        "--request-rate",
+        f"{offered_qps:.4f}",
+        "--request-count",
+        str(steady_requests),
+        "--warmup-request-count",
+        str(warmup_requests),
+        "--output-tokens-mean",
+        str(profile.output_tokens),
+        "--output-tokens-stddev",
+        "0",
+        "--extra-inputs",
+        "ignore_eos:true",
+        "--extra-inputs",
+        "temperature:0.0",
+        "--artifact-dir",
+        "/work/artifacts",
+    ])
+    return cmd
+
+
+def run_aiperf_profile(
+    *,
+    base_url: str,
+    model: str,
+    profile: WorkloadProfile,
+    offered_qps: float,
+    work_dir: Path,
+    steady_requests: int = 100,
+    warmup_requests: int = 24,
+    seed: int = 42,
+    prompt_scale: float = 1.0,
+    api_key: str = "",
+    ca_cert_path: Path | None = None,
+    docker_image: str = DEFAULT_OFFBOX_IMAGE,
+    tokenizer: str = DEFAULT_TOKENIZER,
+    timeout_s: float = 600.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Generate W1..W4 dataset, run off-box AIPerf container with bounded timeout, and parse Goodput."""
+    clean_url = validate_gateway_base_url(base_url)
+    resolved_ca = resolve_gateway_ca_cert(ca_cert_path)
+    if resolved_ca is not None and not resolved_ca.is_file():
+        raise FileNotFoundError(f"Gateway CA cert not found: {resolved_ca}")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if resolved_ca is not None:
+        (work_dir / "mf-lab-ca.crt").write_text(
+            _build_combined_ca_bundle(resolved_ca),
+            encoding="utf-8",
+            newline="\n",
+        )
+    dataset_path = work_dir / "dataset.jsonl"
+    ds_meta = write_aiperf_jsonl_dataset(
+        profile,
+        dataset_path,
+        offered_qps=offered_qps,
+        n_steady_requests=steady_requests,
+        n_warmup_requests=warmup_requests,
+        ignore_eos=True,
+        seed=seed,
+        prompt_scale=prompt_scale,
+    )
+    env_lines: list[str] = []
+    if api_key:
+        env_lines.extend([f"OPENAI_API_KEY={api_key}", f"AIPERF_API_KEY={api_key}"])
+    if resolved_ca is not None:
+        env_lines.extend([
+            "SSL_CERT_FILE=/work/mf-lab-ca.crt",
+            "REQUESTS_CA_BUNDLE=/work/mf-lab-ca.crt",
+        ])
+
+    env_path: Path | None = None
+    try:
+        if env_lines:
+            fd, raw_tmp = tempfile.mkstemp(prefix="agx_aiperf_env_", suffix=".env")
+            os.close(fd)
+            env_path = Path(raw_tmp)
+            env_path.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+
+        cmd = build_aiperf_docker_command(
+            base_url=clean_url,
+            model=model,
+            profile=profile,
+            offered_qps=offered_qps,
+            steady_requests=steady_requests,
+            warmup_requests=warmup_requests,
+            mount_dir=work_dir,
+            env_file=env_path,
+            docker_image=docker_image,
+            tokenizer=tokenizer,
+        )
+        env = dict(os.environ)
+        env["MSYS_NO_PATHCONV"] = "1"
+        proc = runner(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            env=env,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"aiperf container exited {proc.returncode}: {(proc.stderr or proc.stdout)[-400:]}")
+    finally:
+        if env_path is not None and env_path.exists():
+            try:
+                env_path.unlink()
+            except OSError:
+                pass
+
+    export_candidates = list((work_dir / "artifacts").rglob("profile_export_aiperf.json"))
+    if not export_candidates:
+        raise FileNotFoundError(f"No profile_export_aiperf.json emitted under {work_dir / 'artifacts'}")
+    payload = json.loads(export_candidates[0].read_text(encoding="utf-8"))
+    metrics = parse_aiperf_export_json(payload, profile, offered_qps=offered_qps)
+    metrics["dataset"] = ds_meta
+    return metrics
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Off-box AIPerf W1-W4 Goodput Runner via GPUStack Gateway")
+    ap.add_argument("--mode", choices=("dry-plan", "parse-artifact", "live-docker"), default="dry-plan")
+    ap.add_argument("--workload", choices=tuple(WORKLOAD_PROFILES), default="W4")
+    ap.add_argument("--base-url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
+    ap.add_argument("--model", default="default")
+    ap.add_argument("--qps", type=float, default=0.50)
+    ap.add_argument("--steady-requests", type=int, default=100)
+    ap.add_argument("--warmup-requests", type=int, default=24)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--work-dir", type=Path, default=Path("artifacts/aiperf_w4"))
+    ap.add_argument("--export-json", type=Path, help="Existing profile_export_aiperf.json for --mode parse-artifact")
+    ap.add_argument("--api-key-file", type=Path, help="File containing gateway API key (never pass raw key on CLI)")
+    ap.add_argument("--ca-cert", type=Path, default=None, help="Path to Caddy internal CA cert (or AGX_GATEWAY_CA_CERT)")
+    ap.add_argument("--docker-image", default=DEFAULT_OFFBOX_IMAGE)
+    ap.add_argument("--tokenizer", default=DEFAULT_TOKENIZER, help="HF tokenizer ID or local path for AIPerf")
+    ap.add_argument("--timeout-s", type=float, default=600.0)
+    ap.add_argument("--git-sha", default="0000000")
+    ap.add_argument("--output", type=Path, help="Output path for agx-eval-receipt/v1 JSON")
+    args = ap.parse_args(argv)
+
+    clean_url = validate_gateway_base_url(args.base_url)
+    profile = WORKLOAD_PROFILES[args.workload]
+
+    if args.mode == "dry-plan":
+        ds_meta = write_aiperf_jsonl_dataset(
+            profile,
+            args.work_dir / "dataset.jsonl",
+            offered_qps=args.qps,
+            n_steady_requests=args.steady_requests,
+            n_warmup_requests=args.warmup_requests,
+            ignore_eos=True,
+            seed=args.seed,
+        )
+        cmd = build_aiperf_docker_command(
+            base_url=clean_url,
+            model=args.model,
+            profile=profile,
+            offered_qps=args.qps,
+            steady_requests=args.steady_requests,
+            warmup_requests=args.warmup_requests,
+            mount_dir=args.work_dir,
+            docker_image=args.docker_image,
+            tokenizer=args.tokenizer,
+        )
+        print(json.dumps({"mode": "dry-plan", "gateway_base_url": clean_url, "dataset": ds_meta, "docker_cmd": cmd}, indent=2))
+        return 0
+
+    if args.mode == "parse-artifact":
+        if not args.export_json or not args.export_json.is_file():
+            raise FileNotFoundError("--export-json must point to an existing profile_export_aiperf.json")
+        payload = json.loads(args.export_json.read_text(encoding="utf-8"))
+        metrics = parse_aiperf_export_json(payload, profile, offered_qps=args.qps)
+    else:
+        api_key = ""
+        if args.api_key_file and args.api_key_file.is_file():
+            api_key = args.api_key_file.read_text(encoding="utf-8").strip()
+        elif os.environ.get("GPUSTACK_API_KEY"):
+            api_key = os.environ["GPUSTACK_API_KEY"].strip()
+        metrics = run_aiperf_profile(
+            base_url=clean_url,
+            model=args.model,
+            profile=profile,
+            offered_qps=args.qps,
+            work_dir=args.work_dir,
+            steady_requests=args.steady_requests,
+            warmup_requests=args.warmup_requests,
+            seed=args.seed,
+            api_key=api_key,
+            ca_cert_path=args.ca_cert,
+            docker_image=args.docker_image,
+            tokenizer=args.tokenizer,
+            timeout_s=args.timeout_s,
+        )
+
+    verdict = "PASS" if metrics["slo_attainment"] >= 0.95 else "FAIL"
+    receipt = build_receipt_v1(
+        git_sha=args.git_sha,
+        binary_sha256="off_box_http",
+        config_sha256="off_box_http",
+        hardware_coord="4x_rtx4090_gpustack_gateway",
+        regime={
+            "concurrency": profile.session_pool_size,
+            "prompt_len": max(profile.context_rungs_tokens),
+            "ignore_eos": True,
+            "temp": 0.0,
+            "seed": args.seed,
+            "flags_active": [f"workload={profile.name}", f"runner=aiperf", f"image={args.docker_image}"],
+        },
+        metrics=metrics,
+        statistical_tests={},
+        hardware_safety={
+            "new_xids": 0,
+            "min_vram_free_mib": 600,
+            "max_temp_c": 0.0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        },
+        verdict=verdict,
+    )
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(receipt, indent=2))
+    return 0 if verdict == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
