@@ -13,6 +13,7 @@ import argparse
 import json
 import math
 import os
+import ssl
 import sys
 import urllib.request
 from pathlib import Path
@@ -183,7 +184,11 @@ def _query_openai_greedy(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    ca_file = os.environ.get("AGX_GATEWAY_CA_CERT") or os.environ.get("SSL_CERT_FILE")
+    open_kwargs: dict[str, Any] = {"timeout": timeout_s}
+    if ca_file:
+        open_kwargs["context"] = ssl.create_default_context(cafile=ca_file)
+    with urllib.request.urlopen(req, **open_kwargs) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     choice = (payload.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
@@ -240,6 +245,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--min-top1-agreement", type=float, default=0.95)
     parser.add_argument("--max-kl-divergence", type=float, default=0.05)
     parser.add_argument("--prompts-file", type=Path, default=None)
+    parser.add_argument("--save-reference", type=Path, default=None, help="Record reference greedy outputs to JSON and exit")
+    parser.add_argument("--reference-json", type=Path, default=None, help="Load saved reference greedy outputs from JSON instead of querying --ref-base-url")
+    parser.add_argument("--output", type=Path, default=None, help="Optional path to write JSON report")
     args = parser.parse_args(argv)
 
     prompts = list(DEFAULT_PROMPTS)
@@ -262,10 +270,24 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     ref_key = os.environ.get("REF_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
     agx_key = os.environ.get("AGX_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
-    ref_records = [
-        _query_openai_greedy(plan["ref_endpoint"]["base_url"], plan["ref_endpoint"]["model"], p, api_key=ref_key, max_tokens=args.max_tokens)
-        for p in prompts
-    ]
+    if args.save_reference is not None:
+        ref_records = [
+            _query_openai_greedy(plan["ref_endpoint"]["base_url"], plan["ref_endpoint"]["model"], p, api_key=ref_key, max_tokens=args.max_tokens)
+            for p in prompts
+        ]
+        args.save_reference.parent.mkdir(parents=True, exist_ok=True)
+        args.save_reference.write_text(json.dumps({"model": plan["ref_endpoint"]["model"], "records": ref_records}, indent=2), encoding="utf-8")
+        print(f"Saved {len(ref_records)} reference records to {args.save_reference}")
+        return 0
+
+    if args.reference_json is not None:
+        loaded = json.loads(args.reference_json.read_text(encoding="utf-8"))
+        ref_records = loaded["records"] if isinstance(loaded, dict) and "records" in loaded else loaded
+    else:
+        ref_records = [
+            _query_openai_greedy(plan["ref_endpoint"]["base_url"], plan["ref_endpoint"]["model"], p, api_key=ref_key, max_tokens=args.max_tokens)
+            for p in prompts
+        ]
     agx_records = [
         _query_openai_greedy(plan["agx_endpoint"]["base_url"], plan["agx_endpoint"]["model"], p, api_key=agx_key, max_tokens=args.max_tokens)
         for p in prompts
@@ -276,7 +298,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_top1_agreement=args.min_top1_agreement,
         max_kl_divergence=args.max_kl_divergence,
     )
-    print(json.dumps(report, indent=2))
+    out_json = json.dumps(report, indent=2)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(out_json + "\n", encoding="utf-8")
+    print(out_json)
     return 0 if report["verdict"] == "PASS" else 1
 
 
