@@ -384,6 +384,29 @@ def agx_tier2_coding_and_schema_task(cache_dir: str | None = None) -> Task:
     )
 
 
+def _format_bfcl_prompt(row: Mapping[str, Any]) -> str:
+    msgs = row.get("messages")
+    if isinstance(msgs, str):
+        user_text = msgs
+    elif isinstance(msgs, (list, tuple)):
+        user_text = "\n".join(
+            f"{m.get('role', 'user')}: {m.get('content', '')}" if isinstance(m, Mapping) else str(m)
+            for m in msgs
+        )
+    else:
+        user_text = str(msgs or "")
+    tools = row.get("tools") or ()
+    if not tools:
+        return user_text
+    return (
+        "Available tools (JSON schema):\n"
+        + json.dumps(list(tools), ensure_ascii=False, indent=2)
+        + "\n\nRequest:\n"
+        + user_text
+        + '\n\nRespond ONLY with a valid JSON object of the form {"name": "<tool_name>", "arguments": {<args>}}.'
+    )
+
+
 @task
 def agx_tier2_bfcl_schema_task(cache_dir: str | None = None) -> Task:
     """Inspect AI Tier 2 Strict Function Calling & JSON Schema (`gorilla-llm/bfcl`) Task."""
@@ -392,7 +415,7 @@ def agx_tier2_bfcl_schema_task(cache_dir: str | None = None) -> Task:
     samples = [
         Sample(
             id=str(r["task_id"]),
-            input=json.dumps(r["messages"], ensure_ascii=False) if not isinstance(r["messages"], str) else r["messages"],
+            input=_format_bfcl_prompt(r),
             target="strict_schema",
             metadata={
                 "json_schema": r["json_schema"],
@@ -510,12 +533,15 @@ def agx_vision_track_task(cache_dir: str | None = None) -> Task:
     vis_rows = load_pinned_task_rows("mmmu/vision", cache_root=root)
     samples: list[Sample] = []
     for r in vis_rows:
+        prompt_text = str(r["prompt"])
+        if r.get("options"):
+            prompt_text += f"\n\nOptions: {r['options']}\nReply with only the single option letter (e.g., A, B, C, or D)."
         data_uri = f"data:image/png;base64,{r['image_base64']}"
         if INSPECT_AI_AVAILABLE:
             msg_in: Any = [
                 ChatMessageUser(
                     content=[
-                        ContentText(text=str(r["prompt"])),
+                        ContentText(text=prompt_text),
                         ContentImage(image=data_uri),
                     ]
                 )
@@ -525,7 +551,7 @@ def agx_vision_track_task(cache_dir: str | None = None) -> Task:
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": str(r["prompt"])},
+                        {"type": "text", "text": prompt_text},
                         {"type": "image_url", "image_url": {"url": data_uri}},
                     ],
                 }
