@@ -519,6 +519,8 @@ class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
                 mount_dir=work,
             )
             self.assertIn("ignore_eos:true", cmd)
+            self.assertIn("--no-server-metrics", cmd)
+            self.assertIn('exec aiperf profile "$@" ${OPENAI_API_KEY:+--api-key "$OPENAI_API_KEY"}', cmd)
             self.assertNotIn("8096", " ".join(cmd))
             self.assertEqual(cmd[cmd.index("--url") + 1], "https://127.0.0.1:18443")
             tok_idx = cmd.index("--tokenizer")
