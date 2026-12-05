@@ -284,8 +284,10 @@ def build_aiperf_docker_command(
         cmd.extend(["--env-file", str(env_file.resolve())])
     cmd.extend([
         docker_image,
-        "aiperf",
-        "profile",
+        "sh",
+        "-c",
+        'exec aiperf profile "$@" ${OPENAI_API_KEY:+--api-key "$OPENAI_API_KEY"}',
+        "_",
         "--model",
         model,
         *(["--tokenizer", tokenizer] if tokenizer else []),
@@ -312,6 +314,7 @@ def build_aiperf_docker_command(
         "ignore_eos:true",
         "--extra-inputs",
         "temperature:0.0",
+        "--no-server-metrics",
         "--artifact-dir",
         "/work/artifacts",
     ])
