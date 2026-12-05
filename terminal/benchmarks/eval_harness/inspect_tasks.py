@@ -265,6 +265,20 @@ def deterministic_schema_scorer():
         payload: dict[str, Any] = {"content": raw_out}
         if norm_tcs:
             payload["tool_calls"] = norm_tcs
+        elif meta.get("allowed_tools") and raw_out.strip():
+            _, stripped, collapsed = extract_thinking_tokens_and_body(raw_out)
+            if not collapsed and stripped:
+                cand_txt = stripped.strip()
+                if cand_txt.startswith("```"):
+                    cand_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", cand_txt, flags=re.IGNORECASE | re.DOTALL).strip()
+                try:
+                    parsed = json.loads(cand_txt)
+                    if isinstance(parsed, Mapping) and "name" in parsed:
+                        payload["tool_calls"] = [dict(parsed)]
+                    elif isinstance(parsed, list) and parsed and all(isinstance(x, Mapping) and "name" in x for x in parsed):
+                        payload["tool_calls"] = [dict(x) for x in parsed]
+                except (TypeError, ValueError):
+                    pass
         ok = validate_strict_json_or_tool_call(
             payload,
             expected_schema=meta.get("json_schema"),
