@@ -49,7 +49,7 @@ from benchmarks.serving_eval.agx_stateful_goodput_sweep import validate_gateway_
 try:
     from inspect_ai import Task, task
     from inspect_ai.dataset import MemoryDataset, Sample
-    from inspect_ai.model import ChatMessageUser, ContentImage, ContentText
+    from inspect_ai.model import ChatMessageUser, ContentImage, ContentText, GenerateConfig
     from inspect_ai.scorer import CORRECT, INCORRECT, Score, Target, accuracy, scorer
     from inspect_ai.solver import generate, system_message
 
@@ -82,11 +82,16 @@ except ImportError:  # pragma: no cover - host fallback when inspect_ai lives on
             super().__init__(samples)
             self.name = name
 
+    class GenerateConfig:  # type: ignore[no-redef]
+        def __init__(self, **_kwargs: Any):
+            pass
+
     class Task:  # type: ignore[no-redef]
-        def __init__(self, *, dataset: Any, solver: Any = None, scorer: Any = None, metadata: dict[str, Any] | None = None):
+        def __init__(self, *, dataset: Any, solver: Any = None, scorer: Any = None, config: Any = None, metadata: dict[str, Any] | None = None):
             self.dataset = dataset
             self.solver = solver
             self.scorer = scorer
+            self.config = config
             self.metadata = metadata or {}
 
     def generate(*_args: Any, **_kwargs: Any) -> str:
@@ -650,6 +655,10 @@ def build_inspect_docker_command(
         inspect_model,
         "--max-connections",
         str(int(max_connections)),
+        "--temperature",
+        "0.0",
+        "--seed",
+        "42",
         "--log-dir",
         "/logs",
         "--fail-on-error=0.05",
@@ -658,9 +667,9 @@ def build_inspect_docker_command(
 
 
 _MMLU_CHOICE_PATTERNS = (
-    re.compile(r"\\boxed\{\s*([A-J])\s*\}", re.IGNORECASE),
-    re.compile(r"(?:final\s+)?answer\s*(?:is|:)\s*\(?([A-J])\)?\b", re.IGNORECASE),
-    re.compile(r"^\s*\(?([A-J])\)?(?:\s*[.)]|$)", re.MULTILINE),
+    re.compile(r"\\boxed\{\s*\*{0,2}([A-J])\*{0,2}\s*\}", re.IGNORECASE),
+    re.compile(r"(?:final\s+|correct\s+)?answer\s*(?:is|:)\s*\*{0,2}\(?([A-J])\)?\*{0,2}(?:\b|[.)])", re.IGNORECASE),
+    re.compile(r"^\s*\*{0,2}\(?([A-J])\)?\*{0,2}(?:\s*[.):]|$)", re.MULTILINE),
 )
 
 

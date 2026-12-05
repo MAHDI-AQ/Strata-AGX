@@ -42,7 +42,7 @@ Verified end-to-end through the OpenAI-compatible gateway against `Qwen3.8-Flash
 | --- | --- | --- | --- | --- |
 | `agx_tier2_coding_and_schema_task` (`HumanEval+`) | Full split | `164 / 164` | **`93.29%`** | Deterministic execution scorer |
 | `agx_tier2_livebench_reasoning_task` (`LiveBench/reasoning`) | Full split | `200 / 200` | **`94.50%`** | Deterministic exact-answer scorer |
-| `agx_aa_gpqa_diamond_task` (`GPQA-Diamond`) | Full split | `198 / 198` | **`81.31%`** | Deterministic GPQA scorer |
+| `agx_aa_gpqa_diamond_task` (`GPQA-Diamond`) | Full split | `198 / 198` | **`85.35%`** | Deterministic GPQA scorer (`169/198`; updated extractor) |
 | `agx_tier2_bfcl_schema_task` (`BFCL`) | Bounded (`limit=50`) | `50 / 50` | **`100.0%`** | Strict tool-call JSON schema validation |
 | `agx_aa_ifeval_task` (`IFEval`) | Bounded (`limit=100`) | `100 / 100` | **`96.0%`** | Deterministic instruction-following checks |
 | `agx_tier2_mrcr_task` (`openai/mrcr`) | Bounded (`limit=20`) | `20 / 20` | **`95.0%`** | Multi-round coreference recall |
@@ -57,12 +57,13 @@ Apples-to-apples `--limit 50` comparison on identical `Qwen3.8-Flash-Next IQ3_S`
 
 | Suite (`limit=50`) | Upstream Vanilla (`58ee32277`, `IQ3_S`) | `Strata-AGX` (`IQ3_S`) | `Strata-AGX` vs. Vanilla | Published Native (BF16) |
 | --- | --- | --- | --- | --- |
-| `GPQA-Diamond` | `76.0%` (`38/50`) | **`84.0%`** (`42/50`, `81.31%` full `198`) | **`+8.0` pts** | `91.7%` |
+| `GPQA-Diamond` | `86.0%` (`43/50`) | **`88.0%`** (`44/50`, `85.35%` full `198`) | **`+2.0` pts** | `91.7%` |
 | `LiveCodeBench` | `70.0%` (`35/50`) | **`80.0%`** (`40/50`) | **`+10.0` pts** | `91.9%` (v6) |
 | `IFEval` | `98.0%` (`49/50`) | **`98.0%`** (`49/50`, `96.0%` at `100`) | **`0.0` pts (tie)** | — |
 
 - **1-to-1 Greedy Logprob Parity (`parity_native_vs_agx.py --mode live --max-tokens 1`, `15` prompts vs. Vanilla `58ee32277`):** `top1_token_agreement = 1.0`, `mean_kl_divergence = 0.0`, `max_kl_divergence = 0.0`, `exact_text_match_rate = 1.0`, **`verdict = PASS`**.
-- **Conclusion:** `Strata-AGX` does **not** regress model intelligence relative to upstream Vanilla `Strata` (`KL = 0.0` on greedy next-token distributions, and `+8.0` / `+10.0` pts higher on `50`-sample `GPQA-Diamond` and `LiveCodeBench`); the ~10–12 pt gap vs. published BF16 on `GPQA-Diamond` / `LiveCodeBench` is the **`IQ3_S` weight quantization tax**, not an engine regression.
+- **Conclusion:** `Strata-AGX` does **not** regress model intelligence relative to upstream Vanilla `Strata` (`KL = 0.0` on greedy next-token distributions, `88.0%` vs. `86.0%` on `GPQA-50`, `98.0%` vs. `98.0%` on `IFEval-50`, and `80.0%` vs. `70.0%` on `LiveCodeBench-50`); the ~6–12 pt gap vs. published BF16 on `GPQA-Diamond` / `LiveCodeBench` is the **`IQ3_S` weight quantization tax**, not an engine regression.
+- **Standard Off-the-Shelf Suite (`inspect-evals`):** `mf-agx-eval-offbox:py312` also supports `inspect eval inspect_evals/{gpqa_diamond,ifeval,mmlu_pro,math,humaneval,mbpp}` directly against the gateway (`--temperature 0.0 --seed 42`).
 
 ### Serving & Gateway Contract Gates
 
