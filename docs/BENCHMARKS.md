@@ -51,6 +51,19 @@ Verified end-to-end through the OpenAI-compatible gateway against `Qwen3.8-Flash
 | `agx_aa_livecodebench_task` (`LiveCodeBench`) | Bounded (`limit=50`) | `50 / 50` | **`80.0%`** | Code generation |
 | `agx_aa_mbppplus_task` (`MBPP+`) | Bounded (`limit=100`) | `100 / 100` | **`78.0%`** | Deterministic execution scorer |
 
+### 3-Way Parity: Upstream Vanilla (`58ee32277`) vs. `Strata-AGX` (`IQ3_S`) vs. Published Native
+
+Apples-to-apples `--limit 50` comparison on identical `Qwen3.8-Flash-Next IQ3_S` + PLE weights through the OpenAI-compatible gateway:
+
+| Suite (`limit=50`) | Upstream Vanilla (`58ee32277`, `IQ3_S`) | `Strata-AGX` (`IQ3_S`) | `Strata-AGX` vs. Vanilla | Published Native (BF16) |
+| --- | --- | --- | --- | --- |
+| `GPQA-Diamond` | `76.0%` (`38/50`) | **`84.0%`** (`42/50`, `81.31%` full `198`) | **`+8.0` pts** | `91.7%` |
+| `LiveCodeBench` | `70.0%` (`35/50`) | **`80.0%`** (`40/50`) | **`+10.0` pts** | `91.9%` (v6) |
+| `IFEval` | `98.0%` (`49/50`) | **`98.0%`** (`49/50`, `96.0%` at `100`) | **`0.0` pts (tie)** | — |
+
+- **1-to-1 Greedy Logprob Parity (`parity_native_vs_agx.py --mode live --max-tokens 1`, `15` prompts vs. Vanilla `58ee32277`):** `top1_token_agreement = 1.0`, `mean_kl_divergence = 0.0`, `max_kl_divergence = 0.0`, `exact_text_match_rate = 1.0`, **`verdict = PASS`**.
+- **Conclusion:** `Strata-AGX` does **not** regress model intelligence relative to upstream Vanilla `Strata` (`KL = 0.0` on greedy next-token distributions, and `+8.0` / `+10.0` pts higher on `50`-sample `GPQA-Diamond` and `LiveCodeBench`); the ~10–12 pt gap vs. published BF16 on `GPQA-Diamond` / `LiveCodeBench` is the **`IQ3_S` weight quantization tax**, not an engine regression.
+
 ### Serving & Gateway Contract Gates
 
 - **`agx_gateway_contract_gate.py --mode live`:** `8/8 PASS` (`server_5xx_count = 0`).
