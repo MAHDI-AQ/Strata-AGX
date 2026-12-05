@@ -60,16 +60,11 @@ def build_harbor_docker_command(
     if resolved_ca is not None:
         cmd.extend([
             "-v",
-            f"{resolved_ca.resolve()}:/etc/ssl/certs/mf-lab-ca.crt:ro",
-            "-e",
-            "SSL_CERT_FILE=/etc/ssl/certs/mf-lab-ca.crt",
-            "-e",
-            "REQUESTS_CA_BUNDLE=/etc/ssl/certs/mf-lab-ca.crt",
+            f"{resolved_ca.resolve()}:/etc/ssl/certs/gateway-ca.crt:ro",
         ])
     if env_file is not None:
         cmd.extend(["--env-file", str(env_file.resolve())])
-    cmd.extend([
-        docker_image,
+    harbor_argv = [
         "harbor",
         "run",
         "--dataset",
@@ -80,7 +75,20 @@ def build_harbor_docker_command(
         str(int(concurrency)),
         "--jobs-dir",
         "/jobs",
-    ])
+    ]
+    if resolved_ca is not None:
+        cmd.extend([
+            docker_image,
+            "sh",
+            "-c",
+            "cat /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/gateway-ca.crt > /tmp/combined-ca.crt "
+            "&& export SSL_CERT_FILE=/tmp/combined-ca.crt REQUESTS_CA_BUNDLE=/tmp/combined-ca.crt "
+            'AGX_GATEWAY_CA_CERT=/tmp/combined-ca.crt && exec "$@"',
+            "_",
+            *harbor_argv,
+        ])
+    else:
+        cmd.extend([docker_image, *harbor_argv])
     return cmd
 
 

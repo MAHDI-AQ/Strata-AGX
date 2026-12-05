@@ -229,8 +229,8 @@ class TestDatasetPinsAndBans(unittest.TestCase):
             )
             self.assertIn("--fail-on-error=0.05", inspect_cmd)
             self.assertNotIn("--no-fail-on-error", inspect_cmd)
-            self.assertIn("SSL_CERT_FILE=/etc/ssl/certs/mf-lab-ca.crt", inspect_cmd)
-            self.assertIn("REQUESTS_CA_BUNDLE=/etc/ssl/certs/mf-lab-ca.crt", inspect_cmd)
+            self.assertTrue(any("/etc/ssl/certs/gateway-ca.crt:ro" in arg for arg in inspect_cmd))
+            self.assertTrue(any("/tmp/combined-ca.crt" in arg for arg in inspect_cmd))
 
             harbor_cmd = build_harbor_docker_command(
                 dataset_or_path="terminal-bench-core==0.1.1",
@@ -239,7 +239,8 @@ class TestDatasetPinsAndBans(unittest.TestCase):
                 jobs_dir=p,
                 ca_cert_path=ca_file,
             )
-            self.assertIn("SSL_CERT_FILE=/etc/ssl/certs/mf-lab-ca.crt", harbor_cmd)
+            self.assertTrue(any("/etc/ssl/certs/gateway-ca.crt:ro" in arg for arg in harbor_cmd))
+            self.assertTrue(any("/tmp/combined-ca.crt" in arg for arg in harbor_cmd))
 
             with self.assertRaisesRegex(ValueError, "8096"):
                 build_inspect_docker_command(
@@ -579,6 +580,31 @@ class TestInspectTasksHarborTierRunnerAnd6hSoak(unittest.TestCase):
         )
         self.assertEqual(bad_gp["verdict"], "FAIL")
         self.assertFalse(bad_gp["checks"]["positive_goodput_both_windows"])
+
+    def test_redteam_parity_and_mmlu_hardening(self) -> None:
+        from benchmarks.eval_harness.inspect_tasks import score_mmlu_pro_choice
+        from benchmarks.eval_harness.parity_native_vs_agx import compare_greedy_outputs
+
+        # NaN logprob must fail closed (never clamp to KL = 0.0 PASS)
+        nan_rep = compare_greedy_outputs(
+            [{"text": "4", "logprobs": [{"token": "4", "logprob": float("nan"), "top_logprobs": []}]}],
+            [{"text": "4", "logprobs": [{"token": "4", "logprob": -0.1, "top_logprobs": []}]}],
+        )
+        self.assertEqual(nan_rep["verdict"], "FAIL")
+        self.assertEqual(nan_rep["nonfinite_count"], 1)
+
+        # Empty logprobs must fail closed (never vacuous PASS)
+        empty_rep = compare_greedy_outputs(
+            [{"text": "", "logprobs": []}],
+            [{"text": "", "logprobs": []}],
+        )
+        self.assertEqual(empty_rep["verdict"], "FAIL")
+        self.assertEqual(empty_rep["total_aligned_tokens"], 0)
+
+        # MMLU-Pro: reject multi-char expected_letter, support \boxed{\text{B}}, ignore list item headers
+        self.assertFalse(score_mmlu_pro_choice("Answer: A", "AB"))
+        self.assertTrue(score_mmlu_pro_choice(r"\boxed{\text{B}}", "B"))
+        self.assertTrue(score_mmlu_pro_choice("A) first\nD) last\nTherefore the answer is B.", "B"))
 
 
 if __name__ == "__main__":

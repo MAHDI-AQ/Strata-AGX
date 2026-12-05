@@ -548,6 +548,20 @@ def _parse_prep_window_ms_env() -> int:
     return max(0, min(5000, int(raw)))
 
 
+def _parse_heavy_prep_window_ms_env() -> int:
+    raw = (os.environ.get("STRATA_BADMIT_HEAVY_PREP_WINDOW_MS") or "").strip().lower()
+    if not raw or raw in ("0", "off", "false", "no"):
+        return 0
+    return max(0, min(5000, int(raw)))
+
+
+def _parse_heavy_max_delta_env() -> int:
+    raw = (os.environ.get("STRATA_BADMIT_HEAVY_MAX_DELTA") or "").strip().lower()
+    if not raw or raw in ("0", "off", "false", "no"):
+        return 0
+    return max(256, int(raw))
+
+
 # STRATA_BATCH_ADMIT (strictly opt-in, default OFF): protocol-level cohort admission.  When off,
 # none of the values below are read by a request and the wire path is byte-identical to baseline.
 try:
@@ -558,6 +572,8 @@ try:
     BATCH_ADMIT_WAKE = os.environ.get("STRATA_BATCH_ADMIT_WAKE", "0").strip() == "1"
     BADMIT_STEAL_IDLE_LEASE = os.environ.get("STRATA_BADMIT_STEAL_IDLE_LEASE", "0").strip() == "1"
     BATCH_ADMIT_PREP_WINDOW_MS = _parse_prep_window_ms_env()
+    BADMIT_HEAVY_MAX_DELTA = _parse_heavy_max_delta_env()
+    BADMIT_HEAVY_PREP_WINDOW_MS = _parse_heavy_prep_window_ms_env()
     SLOT_HELD_FAST_META = os.environ.get("STRATA_SLOT_HELD_FAST_META", "0").strip() == "1"
     HASH_V2_PREHYDRATE = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
 except ValueError:
@@ -568,6 +584,8 @@ except ValueError:
     BATCH_ADMIT_WAKE = False
     BADMIT_STEAL_IDLE_LEASE = False
     BATCH_ADMIT_PREP_WINDOW_MS = 0
+    BADMIT_HEAVY_MAX_DELTA = 0
+    BADMIT_HEAVY_PREP_WINDOW_MS = 0
     SLOT_HELD_FAST_META = False
     HASH_V2_PREHYDRATE = False
 
@@ -587,6 +605,24 @@ def _batch_admit_prep_window_ms() -> int:
     return max(0, int(BATCH_ADMIT_PREP_WINDOW_MS or 0))
 
 
+def _badmit_heavy_max_delta() -> int:
+    if "STRATA_BADMIT_HEAVY_MAX_DELTA" in os.environ:
+        try:
+            return _parse_heavy_max_delta_env()
+        except ValueError:
+            return 0
+    return max(0, int(BADMIT_HEAVY_MAX_DELTA or 0))
+
+
+def _badmit_heavy_prep_window_ms() -> int:
+    if "STRATA_BADMIT_HEAVY_PREP_WINDOW_MS" in os.environ:
+        try:
+            return _parse_heavy_prep_window_ms_env()
+        except ValueError:
+            return 0
+    return max(0, int(BADMIT_HEAVY_PREP_WINDOW_MS or 0))
+
+
 def _slot_held_fast_meta_on() -> bool:
     if "STRATA_SLOT_HELD_FAST_META" in os.environ:
         return os.environ["STRATA_SLOT_HELD_FAST_META"].strip() == "1"
@@ -603,7 +639,8 @@ def _refresh_env_settings() -> None:
     """Re-read module-level STRATA_* globals after _main() injects cfg['env'] into os.environ."""
     global ADMIT_SHORT_FIRST, ADMIT_MAX_WAIT_S, ADMIT_FIFO
     global BATCH_ADMIT, BATCH_ADMIT_WINDOW_MS, BATCH_ADMIT_MAX, BATCH_ADMIT_MAX_DELTA, BATCH_ADMIT_WAKE
-    global BADMIT_STEAL_IDLE_LEASE, BATCH_ADMIT_PREP_WINDOW_MS, SLOT_HELD_FAST_META, HASH_V2_PREHYDRATE
+    global BADMIT_STEAL_IDLE_LEASE, BATCH_ADMIT_PREP_WINDOW_MS, BADMIT_HEAVY_MAX_DELTA, BADMIT_HEAVY_PREP_WINDOW_MS
+    global SLOT_HELD_FAST_META, HASH_V2_PREHYDRATE
     global STREAM_WRITE_TIMEOUT_S, ENGINE_STALL_S, VISION_READY_S, VISION_ENCODE_S, ENGINE_READY_S, PEER_STALL_S, START_RETRIES
     global COALESCE_PREFILL, COALESCE_TOKENS, COALESCE_WAIT_MS, COALESCE_MIN_REQS, COALESCE_BURST_MS
     try:
@@ -620,6 +657,8 @@ def _refresh_env_settings() -> None:
         BATCH_ADMIT_WAKE = os.environ.get("STRATA_BATCH_ADMIT_WAKE", "0").strip() == "1"
         BADMIT_STEAL_IDLE_LEASE = os.environ.get("STRATA_BADMIT_STEAL_IDLE_LEASE", "0").strip() == "1"
         BATCH_ADMIT_PREP_WINDOW_MS = _parse_prep_window_ms_env()
+        BADMIT_HEAVY_MAX_DELTA = _parse_heavy_max_delta_env()
+        BADMIT_HEAVY_PREP_WINDOW_MS = _parse_heavy_prep_window_ms_env()
         SLOT_HELD_FAST_META = os.environ.get("STRATA_SLOT_HELD_FAST_META", "0").strip() == "1"
         HASH_V2_PREHYDRATE = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
     except ValueError:
@@ -630,6 +669,8 @@ def _refresh_env_settings() -> None:
         BATCH_ADMIT_WAKE = False
         BADMIT_STEAL_IDLE_LEASE = False
         BATCH_ADMIT_PREP_WINDOW_MS = 0
+        BADMIT_HEAVY_MAX_DELTA = 0
+        BADMIT_HEAVY_PREP_WINDOW_MS = 0
         SLOT_HELD_FAST_META = False
         HASH_V2_PREHYDRATE = False
     STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
@@ -2996,11 +3037,16 @@ class StrataEngine:
         """Leader-only generator: form a cohort under slot_cv, claim distinct slots in ONE block,
         write BADMIT+BGBD atomically, then drain all outcomes.  Caller holds ctl and releases it
         exactly once after this returns.  Returns True when the leader's own slot was admitted."""
+        def _is_heavy_turn(t_cand, eff_cand: int) -> bool:
+            return eff_cand > 512 and len(t_cand.prompt) >= 32768
+
         window = BATCH_ADMIT_WINDOW_MS / 1000.0
         prep_ms = _batch_admit_prep_window_ms() if BATCH_ADMIT_WAKE else 0
+        heavy_prep_ms = _badmit_heavy_prep_window_ms() if BATCH_ADMIT_WAKE else 0
         started = time.monotonic()
         deadline = started + window
         prep_deadline = started + max(window, prep_ms / 1000.0) if prep_ms > 0 else deadline
+        heavy_prep_deadline = started + max(window, heavy_prep_ms / 1000.0) if heavy_prep_ms > 0 else deadline
         while True:
             with self.slot_cv:
                 cand = [t for t in self._admit_tickets
@@ -3009,7 +3055,14 @@ class StrataEngine:
                 recent = sum(1 for ts in self.arrivals if now - ts <= window)
                 enough = len(cand) >= min(BATCH_ADMIT_MAX, max(1, self.batch))
                 pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
-                eff_deadline = prep_deadline if (prep_ms > 0 and pre_admit > 0) else deadline
+                if prep_ms > 0 and pre_admit > 0:
+                    eff_deadline = prep_deadline
+                elif heavy_prep_ms > 0 and pre_admit > 0 and cand:
+                    has_heavy = any(_is_heavy_turn(t, t.plen) for t in cand)
+                    has_short = any(not _is_heavy_turn(t, t.plen) for t in cand)
+                    eff_deadline = heavy_prep_deadline if (has_heavy and not has_short) else deadline
+                else:
+                    eff_deadline = deadline
                 if (enough or now >= eff_deadline
                         or (lead is not None and lead.cancel.is_set())
                         or (len(cand) < 2 and self.waiting == 0
@@ -3124,15 +3177,18 @@ class StrataEngine:
                     stolen_idle_leases.append((slot, displaced_sid))
                 return True
 
-            def _is_heavy_turn(t_cand, eff_cand: int) -> bool:
-                return eff_cand > 512 and len(t_cand.prompt) >= 32768
-
             def _cohort_budget_exceeded(t_cand, eff_cand: int) -> bool:
                 if ADMIT_SHORT_FIRST <= 0 or not chosen:
                     return False
                 if not cohort_has_heavy[0] and _is_heavy_turn(t_cand, eff_cand):
                     return True
-                return (cohort_delta[0] + eff_cand) > BATCH_ADMIT_MAX_DELTA
+                heavy_cap = _badmit_heavy_max_delta()
+                max_delta = (
+                    max(BATCH_ADMIT_MAX_DELTA, heavy_cap)
+                    if (cohort_has_heavy[0] and heavy_cap > 0)
+                    else BATCH_ADMIT_MAX_DELTA
+                )
+                return (cohort_delta[0] + eff_cand) > max_delta
 
             deferred_tickets: set = set()
             for t in cand[BATCH_ADMIT_MAX:]:
@@ -4334,14 +4390,16 @@ class StrataEngine:
                 session_has_lease = bool(session_id and hasattr(self, "session_leases") and self.session_leases.get_slot(session_id) is not None)
                 if alone and left > 1 and solo_allowed and not session_id and not session_has_lease and not (not embeddings and self._turn_in_slot(prompt)):
                     pf = self.pen_from_key(orig_len, len(prompt))
-                    head = f"GENI {left}{leg_keys()}{pf} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
+                    nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
+                    head = f"GENI {left}{leg_keys()}{pf}{nvme_opts} {embeddings}" if embeddings else f"GEN {left}{leg_keys()}{pf}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
                     if not embeddings and os.environ.get("STRATA_BINARY_IPC", "0") == "1" and array.array("i").itemsize == 4:
                         self._send_bin(head.replace("GEN ", "GENB ", 1) + nvme_opts, prompt)
+                    elif embeddings:
+                        self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     else:
                         self._send(f"{head}{nvme_opts} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
@@ -4520,6 +4578,10 @@ class StrataEngine:
                         elif not embeddings and os.environ.get("STRATA_BINARY_IPC", "0") == "1" and array.array("i").itemsize == 4:
                             nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
                             self._send_bin(head.replace("BGEN ", "BGENB ", 1) + nvme_opts, prompt)
+                        elif embeddings:
+                            nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
+                            head_i = f"BGENI {slot} {left}{leg_keys()}{pf}{nvme_opts} {embeddings}"
+                            self._send(f"{head_i} {','.join(str(int(t)) for t in prompt)}")
                         else:
                             nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
                             self._send(f"{head}{nvme_opts} {','.join(str(int(t)) for t in prompt)}")

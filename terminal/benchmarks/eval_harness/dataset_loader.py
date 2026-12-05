@@ -11,9 +11,14 @@ Enforces:
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import os
 import re
+import tarfile
+import tempfile
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -349,3 +354,182 @@ def load_livecodebench_samples(
             "test_cases": cases,
         })
     return out
+
+
+_LOCODIFF_PROMPT_SUFFIX = "_prompt.txt"
+_LOCODIFF_EXPECTED_SUFFIX = "_expectedoutput.txt"
+
+
+def hydrate_locodiff_cache(
+    cache_root: Path,
+    *,
+    tarball_path: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    timeout_s: float = 120.0,
+) -> Path:
+    """Hydrate real git-history prompts from pinned `AbanteAI/LoCoDiff-bench` into offline cache.
+
+    Reads `locodiff-250425/prompts/` (`*_prompt.txt`, `*_expectedoutput.txt`, and `metadata.json`)
+    from either a pre-downloaded `--tarball` or the exact pinned GitHub archive tarball, and writes
+    `data.jsonl` + `manifest_pin.json` atomically so eval runtime stays 100% offline.
+    """
+    manifest = load_manifest_lock(manifest_path)
+    entry = manifest["datasets"].get("abanteai/locodiff-bench")
+    if not isinstance(entry, Mapping):
+        raise KeyError(f"Dataset 'abanteai/locodiff-bench' is not pinned in {manifest_path}")
+    repo_id = str(entry["repo_id"])
+    revision = str(entry["revision"])
+    source_type = str(entry["source_type"])
+    split = str(entry.get("split") or "test")
+
+    ds_dir = _dataset_cache_subdir(Path(cache_root).expanduser(), "abanteai/locodiff-bench", revision)
+    ds_dir.mkdir(parents=True, exist_ok=True)
+
+    tmp_tar: Path | None = None
+    try:
+        if tarball_path is not None:
+            archive_path = Path(tarball_path)
+            if not archive_path.is_file():
+                raise FileNotFoundError(f"LoCoDiff tarball not found: {archive_path}")
+        else:
+            url = f"https://codeload.github.com/{repo_id}/tar.gz/{revision}"
+            req = urllib.request.Request(url, headers={"User-Agent": "strata-eval-hydrator/1.0"})
+            fd, tmp_name = tempfile.mkstemp(prefix="locodiff-", suffix=".tar.gz")
+            os.close(fd)
+            tmp_tar = Path(tmp_name)
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp, tmp_tar.open("wb") as out_f:
+                while True:
+                    chunk = resp.read(1 << 16)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+            archive_path = tmp_tar
+
+        prompts_by_prefix: dict[str, str] = {}
+        expected_by_prefix: dict[str, str] = {}
+        meta_by_prefix: dict[str, dict[str, Any]] = {}
+
+        with tarfile.open(archive_path, mode="r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                parts = Path(member.name).parts
+                if ".." in parts or len(parts) < 4:
+                    continue
+                # Match `<top_dir>/locodiff-250425/prompts/<filename>` (strictly no nested subdirs)
+                if parts[-3] != "locodiff-250425" or parts[-2] != "prompts":
+                    continue
+                fname = parts[-1]
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                text = fobj.read().decode("utf-8", errors="replace")
+                if fname == "metadata.json":
+                    meta_raw = json.loads(text)
+                    batches = meta_raw if isinstance(meta_raw, list) else [meta_raw]
+                    for batch in batches:
+                        if not isinstance(batch, Mapping):
+                            continue
+                        for case in batch.get("benchmark_cases_added") or ():
+                            if isinstance(case, Mapping) and case.get("benchmark_case_prefix"):
+                                meta_by_prefix[str(case["benchmark_case_prefix"])] = dict(case)
+                elif fname.endswith(_LOCODIFF_PROMPT_SUFFIX):
+                    prefix = fname[: -len(_LOCODIFF_PROMPT_SUFFIX)]
+                    prompts_by_prefix[prefix] = text
+                elif fname.endswith(_LOCODIFF_EXPECTED_SUFFIX):
+                    prefix = fname[: -len(_LOCODIFF_EXPECTED_SUFFIX)]
+                    expected_by_prefix[prefix] = text
+
+        if not prompts_by_prefix:
+            raise ValueError(f"No locodiff-250425/prompts/*{_LOCODIFF_PROMPT_SUFFIX} files found in {archive_path}")
+
+        missing_expected = sorted(set(prompts_by_prefix) - set(expected_by_prefix))
+        if missing_expected:
+            raise ValueError(f"LoCoDiff archive missing expectedoutput files for: {missing_expected[:5]}")
+
+        rows_lines: list[str] = []
+        for prefix in sorted(prompts_by_prefix):
+            prompt_txt = prompts_by_prefix[prefix]
+            expected_txt = expected_by_prefix[prefix]
+            norm_exp = expected_txt.replace("\r\n", "\n").strip()
+            if not prompt_txt.strip() or not norm_exp:
+                raise ValueError(f"Empty LoCoDiff prompt or expected output for {prefix!r}")
+            meta = meta_by_prefix.get(prefix) or {}
+            tok_rung = int(meta.get("prompt_tokens") or max(1, len(prompt_txt) // 4))
+            row: dict[str, Any] = {
+                "task_id": prefix,
+                "prompt": prompt_txt,
+                "expected_patch_sha256": hashlib.sha256(norm_exp.encode("utf-8")).hexdigest(),
+                "context_tokens_rung": tok_rung,
+                "repo_name": str(meta.get("repo_name") or ""),
+                "original_filename": str(meta.get("original_filename") or ""),
+                "repo_commit_hash": str(meta.get("repo_commit_hash") or ""),
+                "expected_tokens": int(meta.get("expected_tokens") or max(1, len(norm_exp) // 4)),
+                "num_commits": int(meta.get("num_commits") or 0),
+            }
+            rows_lines.append(json.dumps(row, ensure_ascii=False))
+
+        payload_bytes = ("\n".join(rows_lines) + "\n").encode("utf-8")
+        rows_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+
+        # Remove any stale sibling *.jsonl files so _read_cached_rows loads only the hydrated set.
+        for old_jf in ds_dir.glob("*.jsonl"):
+            if old_jf.name != "data.jsonl":
+                old_jf.unlink()
+
+        data_tmp = ds_dir / "data.jsonl.tmp"
+        data_tmp.write_bytes(payload_bytes)
+        data_tmp.replace(ds_dir / "data.jsonl")
+
+        pin_payload = {
+            "dataset": "abanteai/locodiff-bench",
+            "repo_id": repo_id,
+            "revision": revision,
+            "source_type": source_type,
+            "split": split,
+            "row_count": len(rows_lines),
+            "rows_sha256": rows_sha256,
+        }
+        pin_tmp = ds_dir / "manifest_pin.json.tmp"
+        pin_tmp.write_text(json.dumps(pin_payload, indent=2) + "\n", encoding="utf-8")
+        pin_tmp.replace(ds_dir / "manifest_pin.json")
+        return ds_dir
+    finally:
+        if tmp_tar is not None and tmp_tar.exists():
+            try:
+                tmp_tar.unlink()
+            except OSError:
+                pass
+
+
+def _main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Pinned offline eval dataset loader & hydrator.")
+    parser.add_argument(
+        "--hydrate-locodiff",
+        action="store_true",
+        help="Hydrate pinned AbanteAI/LoCoDiff-bench git-history prompts into offline cache.",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser(),
+        help="Root offline dataset cache directory.",
+    )
+    parser.add_argument(
+        "--tarball",
+        type=Path,
+        default=None,
+        help="Optional pre-downloaded LoCoDiff-bench archive tarball for air-gapped hydration.",
+    )
+    args = parser.parse_args(argv)
+    if args.hydrate_locodiff:
+        ds_dir = hydrate_locodiff_cache(args.cache_dir, tarball_path=args.tarball)
+        rows = load_pinned_task_rows("abanteai/locodiff-bench", cache_root=args.cache_dir)
+        print(f"Hydrated {len(rows)} LoCoDiff-bench rows into {ds_dir}")
+        return 0
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

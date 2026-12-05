@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave 2 Tier 1 Mixed-Priority Scheduler Fairness & Session Isolation Gate (`:18443/v1`).
+"""Tier 1 Mixed-Priority Scheduler Fairness & Session Isolation Gate (`:18443/v1`).
 
 Enforces:
 - Gateway-Only Traffic Law (hard-bans raw engine port `:8096`) and `--ca-cert` /
@@ -699,7 +699,7 @@ def run_scheduler_fairness_gate(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Wave 2 Tier 1 Mixed-Priority Scheduler Fairness & Session Isolation Gate")
+    ap = argparse.ArgumentParser(description="Tier 1 Mixed-Priority Scheduler Fairness & Session Isolation Gate")
     ap.add_argument("--mode", choices=("dry-plan", "live"), default="dry-plan")
     ap.add_argument("--base-url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
     ap.add_argument("--model", default="default")
