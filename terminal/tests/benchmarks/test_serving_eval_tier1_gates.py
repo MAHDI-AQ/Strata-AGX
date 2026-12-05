@@ -1,4 +1,4 @@
-"""Unit and mock-SSE integration tests for Wave 2 Tier 1 HTTP/SSE serving gates:
+"""Unit and mock-SSE integration tests for Tier 1 HTTP/SSE serving gates:
 - terminal/benchmarks/serving_eval/agx_gateway_contract_gate.py
 - terminal/benchmarks/serving_eval/agx_scheduler_fairness_gate.py
 - terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py

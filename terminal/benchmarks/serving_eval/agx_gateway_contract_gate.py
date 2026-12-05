@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave 2 Tier 1 HTTP/SSE Multiformat Gateway Contract Gate (`:18443/v1`).
+"""Tier 1 HTTP/SSE Multiformat Gateway Contract Gate (`:18443/v1`).
 
 Verifies end-to-end GPUStack gateway parity across `/v1/chat/completions`,
 `/v1/messages` (+ `/v1/messages/count_tokens`), and `/v1/responses`:
@@ -1101,7 +1101,7 @@ def run_gateway_contract_suite(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Wave 2 Tier 1 Multiformat HTTP/SSE Gateway Contract Gate")
+    ap = argparse.ArgumentParser(description="Tier 1 Multiformat HTTP/SSE Gateway Contract Gate")
     ap.add_argument("--mode", choices=("dry-plan", "live"), default="dry-plan")
     ap.add_argument("--base-url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
     ap.add_argument("--model", default="default")
