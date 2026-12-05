@@ -32,6 +32,33 @@ PYTHONPATH=terminal python3 terminal/benchmarks/serving_eval/agx_gateway_contrac
 
 ---
 
+## 2026-12-05: Frontier QA & Serving Hardening Scorecard
+
+Verified end-to-end through the OpenAI-compatible gateway against `Qwen3.8-Flash-Next IQ3_S` (`4× RTX 4090`, `320K` resident KV pool, `512K` context):
+
+### Quality & Reasoning Benchmarks (Inspect AI, Offline Pinned Datasets)
+
+| Suite | Scope | Samples | Accuracy | Notes |
+| --- | --- | --- | --- | --- |
+| `agx_tier2_coding_and_schema_task` (`HumanEval+`) | Full split | `164 / 164` | **`93.29%`** | Deterministic execution scorer |
+| `agx_tier2_livebench_reasoning_task` (`LiveBench/reasoning`) | Full split | `200 / 200` | **`94.50%`** | Deterministic exact-answer scorer |
+| `agx_aa_gpqa_diamond_task` (`GPQA-Diamond`) | Full split | `198 / 198` | **`81.31%`** | Deterministic GPQA scorer |
+| `agx_tier2_bfcl_schema_task` (`BFCL`) | Bounded (`limit=50`) | `50 / 50` | **`100.0%`** | Strict tool-call JSON schema validation |
+| `agx_aa_ifeval_task` (`IFEval`) | Bounded (`limit=100`) | `100 / 100` | **`96.0%`** | Deterministic instruction-following checks |
+| `agx_tier2_mrcr_task` (`openai/mrcr`) | Bounded (`limit=20`) | `20 / 20` | **`95.0%`** | Multi-round coreference recall |
+| `agx_aa_math500_task` (`MATH-500`) | Bounded (`limit=100`) | `100 / 100` | **`91.0%`** | Mathematical reasoning |
+| `agx_aa_mmlu_pro_task` (`MMLU-Pro`) | Bounded (`limit=100`) | `100 / 100` | **`88.0%`** | 10-way multiple-choice reasoning |
+| `agx_aa_livecodebench_task` (`LiveCodeBench`) | Bounded (`limit=50`) | `50 / 50` | **`80.0%`** | Code generation |
+| `agx_aa_mbppplus_task` (`MBPP+`) | Bounded (`limit=100`) | `100 / 100` | **`78.0%`** | Deterministic execution scorer |
+
+### Serving & Gateway Contract Gates
+
+- **`agx_gateway_contract_gate.py --mode live`:** `8/8 PASS` (`server_5xx_count = 0`).
+- **`agx_scheduler_fairness_gate.py --mode live` (`ec52ed8f`):** `10/11` checks pass (`64/64` completed, `0` starvation, `0` leaks, `interactive_ttft_p95_ms = 1167.12 ms` vs `<= 1500 ms` SLO, `sd_homogeneous_tok_s = 352.58 tok/s`, `mpd_tok_s = 269.11 tok/s` vs `280.0` floor).
+- **`aiperf_w1_w4_runner.py --mode live-docker --workload W1` (`n_steady=16`):** `0` HTTP 5xx, `completed_qps = 0.683`, `ttft_p50 = 261.6 ms`, `ttft_p95 = 925.6 ms`, `itl_p50 = 5.65 ms`, `itl_p95 = 9.30 ms`, `slo_attainment = 0.50`.
+
+---
+
 ## 2026-12-02: Multi-Track Release (`v0.2.17-agx`, `320K` Shared Resident KV Pool)
 
 Verified on `4× RTX 4090` (`sm_89`, `8×512K` max context with `320K` shared resident KV pool `--kv-resident 327680 --kv q4_0`, `Qwen3.8-Flash-Next IQ3_S`) with pure CUDA `12.4.131` (`0` disallowed `sm_89` register spills across engine/kernel static libs):
