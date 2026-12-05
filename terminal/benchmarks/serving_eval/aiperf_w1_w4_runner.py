@@ -60,7 +60,7 @@ def _build_combined_ca_bundle(ca_cert_path: Path) -> str:
     for candidate in base_candidates:
         if candidate.is_file():
             base_text = candidate.read_text(encoding="utf-8")
-            return base_text.rstrip() + "\n\n# M&F Lab Internal CA\n" + ca_text.lstrip()
+            return base_text.rstrip() + "\n\n# Gateway Internal CA\n" + ca_text.lstrip()
     return ca_text
 
 
@@ -286,7 +286,11 @@ def build_aiperf_docker_command(
         docker_image,
         "sh",
         "-c",
-        'exec aiperf profile "$@" ${OPENAI_API_KEY:+--api-key "$OPENAI_API_KEY"}',
+        'if [ -n "${SSL_CERT_FILE:-}" ] && [ -f "/etc/ssl/certs/ca-certificates.crt" ] && [ -f "$SSL_CERT_FILE" ]; then '
+        'cat /etc/ssl/certs/ca-certificates.crt "$SSL_CERT_FILE" > /tmp/combined-ca.crt && '
+        'export SSL_CERT_FILE=/tmp/combined-ca.crt REQUESTS_CA_BUNDLE=/tmp/combined-ca.crt; fi; '
+        'if [ -n "${OPENAI_API_KEY:-}" ]; then exec aiperf profile --api-key "$OPENAI_API_KEY" "$@"; '
+        'else exec aiperf profile "$@"; fi',
         "_",
         "--model",
         model,
@@ -346,7 +350,7 @@ def run_aiperf_profile(
         raise FileNotFoundError(f"Gateway CA cert not found: {resolved_ca}")
     work_dir.mkdir(parents=True, exist_ok=True)
     if resolved_ca is not None:
-        (work_dir / "mf-lab-ca.crt").write_text(
+        (work_dir / "gateway-ca.crt").write_text(
             _build_combined_ca_bundle(resolved_ca),
             encoding="utf-8",
             newline="\n",
@@ -367,8 +371,8 @@ def run_aiperf_profile(
         env_lines.extend([f"OPENAI_API_KEY={api_key}", f"AIPERF_API_KEY={api_key}"])
     if resolved_ca is not None:
         env_lines.extend([
-            "SSL_CERT_FILE=/work/mf-lab-ca.crt",
-            "REQUESTS_CA_BUNDLE=/work/mf-lab-ca.crt",
+            "SSL_CERT_FILE=/work/gateway-ca.crt",
+            "REQUESTS_CA_BUNDLE=/work/gateway-ca.crt",
         ])
 
     env_path: Path | None = None

@@ -10,6 +10,7 @@ Enforces:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -54,10 +55,15 @@ def _extract_token_dist(pos_entry: Mapping[str, Any]) -> tuple[str, float, dict[
     """Extract (top1_token, top1_logprob, token->prob_map) from an OpenAI logprobs position."""
     top1_tok = str(pos_entry.get("token") or "")
     top1_lp = float(pos_entry.get("logprob", 0.0))
+    if not math.isfinite(top1_lp):
+        raise ValueError(f"Non-finite top1 logprob: {top1_lp!r}")
     dist: dict[str, float] = {}
     for cand in pos_entry.get("top_logprobs") or ():
         if isinstance(cand, Mapping) and "token" in cand and "logprob" in cand:
-            dist[str(cand["token"])] = math.exp(float(cand["logprob"]))
+            cand_lp = float(cand["logprob"])
+            if not math.isfinite(cand_lp):
+                raise ValueError(f"Non-finite candidate logprob: {cand_lp!r}")
+            dist[str(cand["token"])] = math.exp(cand_lp)
     if top1_tok and top1_tok not in dist:
         dist[top1_tok] = math.exp(top1_lp)
     return top1_tok, top1_lp, dist
@@ -73,15 +79,26 @@ def compute_token_kl_divergence(
     keys = set(ref_dist.keys()) | set(agx_dist.keys())
     if not keys:
         return 0.0
-    p_raw = {k: max(eps, float(ref_dist.get(k, 0.0))) for k in keys}
-    q_raw = {k: max(eps, float(agx_dist.get(k, 0.0))) for k in keys}
+    p_raw: dict[str, float] = {}
+    q_raw: dict[str, float] = {}
+    for k in keys:
+        pv = float(ref_dist.get(k, 0.0))
+        qv = float(agx_dist.get(k, 0.0))
+        if not math.isfinite(pv) or not math.isfinite(qv):
+            raise ValueError(f"Non-finite probability for token {k!r}: p={pv!r}, q={qv!r}")
+        p_raw[k] = max(eps, pv)
+        q_raw[k] = max(eps, qv)
     p_sum = math.fsum(p_raw.values())
     q_sum = math.fsum(q_raw.values())
+    if not (math.isfinite(p_sum) and p_sum > 0.0 and math.isfinite(q_sum) and q_sum > 0.0):
+        raise ValueError("Non-finite probability sum in KL divergence")
     kl = 0.0
     for k in keys:
         p = p_raw[k] / p_sum
         q = q_raw[k] / q_sum
         kl += p * math.log(p / q)
+    if not math.isfinite(kl):
+        raise ValueError(f"Non-finite KL divergence: {kl!r}")
     return max(0.0, kl)
 
 
@@ -98,6 +115,8 @@ def compare_greedy_outputs(
 
     total_tokens = 0
     matched_tokens = 0
+    nonfinite_count = 0
+    length_mismatch_count = 0
     kl_values: list[float] = []
     abs_lp_diffs: list[float] = []
     exact_text_matches = 0
@@ -112,18 +131,26 @@ def compare_greedy_outputs(
 
         ref_lps = list(ref.get("logprobs") or ())
         agx_lps = list(agx.get("logprobs") or ())
+        if len(ref_lps) != len(agx_lps):
+            length_mismatch_count += 1
         n_pos = min(len(ref_lps), len(agx_lps))
         p_matched = 0
+        p_nonfinite = 0
         p_kls: list[float] = []
 
         for r_pos, a_pos in zip(ref_lps[:n_pos], agx_lps[:n_pos]):
-            r_tok, r_lp, r_dist = _extract_token_dist(r_pos)
-            a_tok, a_lp, a_dist = _extract_token_dist(a_pos)
+            total_tokens += 1
+            try:
+                r_tok, r_lp, r_dist = _extract_token_dist(r_pos)
+                a_tok, a_lp, a_dist = _extract_token_dist(a_pos)
+                kl = compute_token_kl_divergence(r_dist, a_dist)
+            except ValueError:
+                nonfinite_count += 1
+                p_nonfinite += 1
+                continue
             if r_tok == a_tok:
                 matched_tokens += 1
                 p_matched += 1
-            total_tokens += 1
-            kl = compute_token_kl_divergence(r_dist, a_dist)
             kl_values.append(kl)
             p_kls.append(kl)
             abs_lp_diffs.append(abs(r_lp - a_lp))
@@ -131,22 +158,35 @@ def compare_greedy_outputs(
         per_prompt.append({
             "prompt_index": idx,
             "aligned_tokens": n_pos,
-            "top1_agreement": (p_matched / n_pos) if n_pos else (1.0 if text_match else 0.0),
-            "mean_kl_divergence": (math.fsum(p_kls) / len(p_kls)) if p_kls else 0.0,
+            "nonfinite_tokens": p_nonfinite,
+            "top1_agreement": (p_matched / n_pos) if n_pos else 0.0,
+            "mean_kl_divergence": (math.fsum(p_kls) / len(p_kls)) if p_kls else (float("inf") if p_nonfinite else 0.0),
             "exact_text_match": text_match,
         })
 
-    top1_agreement = (matched_tokens / total_tokens) if total_tokens else (exact_text_matches / len(ref_records))
+    top1_agreement = (matched_tokens / total_tokens) if total_tokens else 0.0
     mean_kl = (math.fsum(kl_values) / len(kl_values)) if kl_values else 0.0
     max_kl = max(kl_values) if kl_values else 0.0
     mean_lp_diff = (math.fsum(abs_lp_diffs) / len(abs_lp_diffs)) if abs_lp_diffs else 0.0
     exact_rate = exact_text_matches / len(ref_records)
-    verdict = "PASS" if (top1_agreement >= min_top1_agreement and mean_kl <= max_kl_divergence) else "FAIL"
+    verdict = (
+        "PASS"
+        if (
+            total_tokens > 0
+            and nonfinite_count == 0
+            and length_mismatch_count == 0
+            and top1_agreement >= min_top1_agreement
+            and mean_kl <= max_kl_divergence
+        )
+        else "FAIL"
+    )
 
     return {
         "schema_version": "agx-native-parity-report/v1",
         "num_prompts": len(ref_records),
         "total_aligned_tokens": total_tokens,
+        "nonfinite_count": nonfinite_count,
+        "length_mismatch_count": length_mismatch_count,
         "top1_token_agreement": top1_agreement,
         "mean_kl_divergence": mean_kl,
         "max_kl_divergence": max_kl,
@@ -187,7 +227,9 @@ def _query_openai_greedy(
     ca_file = os.environ.get("AGX_GATEWAY_CA_CERT") or os.environ.get("SSL_CERT_FILE")
     open_kwargs: dict[str, Any] = {"timeout": timeout_s}
     if ca_file:
-        open_kwargs["context"] = ssl.create_default_context(cafile=ca_file)
+        ctx = ssl.create_default_context()
+        ctx.load_verify_locations(cafile=ca_file)
+        open_kwargs["context"] = ctx
     with urllib.request.urlopen(req, **open_kwargs) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     choice = (payload.get("choices") or [{}])[0]
@@ -268,6 +310,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(plan, indent=2))
         return 0
 
+    prompts_sha256 = hashlib.sha256("\n".join(prompts).encode("utf-8")).hexdigest()
     ref_key = os.environ.get("REF_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
     agx_key = os.environ.get("AGX_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
     if args.save_reference is not None:
@@ -276,13 +319,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             for p in prompts
         ]
         args.save_reference.parent.mkdir(parents=True, exist_ok=True)
-        args.save_reference.write_text(json.dumps({"model": plan["ref_endpoint"]["model"], "records": ref_records}, indent=2), encoding="utf-8")
+        args.save_reference.write_text(
+            json.dumps(
+                {
+                    "model": plan["ref_endpoint"]["model"],
+                    "prompts_sha256": prompts_sha256,
+                    "max_tokens": int(args.max_tokens),
+                    "records": ref_records,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         print(f"Saved {len(ref_records)} reference records to {args.save_reference}")
         return 0
 
     if args.reference_json is not None:
         loaded = json.loads(args.reference_json.read_text(encoding="utf-8"))
-        ref_records = loaded["records"] if isinstance(loaded, dict) and "records" in loaded else loaded
+        if not isinstance(loaded, dict) or "records" not in loaded:
+            raise ValueError("Reference JSON must be an object containing prompts_sha256, max_tokens, and records")
+        if loaded.get("prompts_sha256") != prompts_sha256:
+            raise ValueError(
+                f"Reference JSON prompts_sha256 mismatch: expected {prompts_sha256}, got {loaded.get('prompts_sha256')!r}"
+            )
+        if loaded.get("max_tokens") != int(args.max_tokens):
+            raise ValueError(
+                f"Reference JSON max_tokens mismatch: expected {int(args.max_tokens)}, got {loaded.get('max_tokens')!r}"
+            )
+        ref_records = loaded["records"]
     else:
         ref_records = [
             _query_openai_greedy(plan["ref_endpoint"]["base_url"], plan["ref_endpoint"]["model"], p, api_key=ref_key, max_tokens=args.max_tokens)

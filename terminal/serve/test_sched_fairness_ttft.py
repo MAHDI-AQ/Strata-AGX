@@ -168,6 +168,132 @@ class TestCohortHeavyIsolation(unittest.TestCase):
         for s in shorts:
             self.assertEqual(s.outcome, "cohort")
 
+    def test_opt_in_heavy_max_delta_packs_four_heavy_turns_while_isolating_shorts(self):
+        self.eng._admit_tickets.clear()
+        now = time.monotonic()
+        heavies = [
+            self._make_warm_ticket(i, 196608 + i * 32768, 1024, now + i * 0.001)
+            for i in range(5)
+        ]
+        lines = _TimedLines([
+            line
+            for i in range(4)
+            for line in (
+                f"DONE 0 {i} 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0",
+                f"BADM {i} 1",
+            )
+        ])
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
+             mock.patch.object(server, "BATCH_ADMIT_MAX_DELTA", 2048), \
+             mock.patch.object(server, "BADMIT_HEAVY_MAX_DELTA", 4096), \
+             mock.patch.object(server, "BATCH_ADMIT_WINDOW_MS", 1):
+            self.eng.ctl.acquire()
+            try:
+                lead = _run(self.eng._admit_cohort(heavies[0], self.eng.gen, lines))
+            finally:
+                self.eng._release_control()
+
+        self.assertTrue(lead)
+        self.assertTrue(self.eng.proc.stdin.raw.startswith(b"BADMIT 4 0 1 2 3\n"), self.eng.proc.stdin.raw[:80])
+        for i in range(4):
+            self.assertEqual(heavies[i].outcome, "cohort")
+        self.assertIsNone(heavies[4].outcome)
+        self.assertIn(heavies[4], self.eng._admit_tickets)
+
+    def test_opt_in_heavy_prep_window_coalesces_staggered_heavies(self):
+        self.eng._admit_tickets.clear()
+        now = time.monotonic()
+        h0 = self._make_warm_ticket(0, 196608, 1024, now)
+        self.eng._pre_admit = 1
+
+        def arrive_second_heavy():
+            time.sleep(0.020)
+            with self.eng.slot_cv:
+                h1 = self._make_warm_ticket(1, 262144, 1024, time.monotonic())
+                self.eng._pre_admit = 0
+                self.eng.slot_cv.notify_all()
+                arrived.append(h1)
+
+        arrived = []
+        lines = _TimedLines([
+            "DONE 0 1 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0", "BADM 0 1",
+            "DONE 0 1 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0", "BADM 1 1",
+        ])
+        th = threading.Thread(target=arrive_second_heavy, daemon=True)
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "BATCH_ADMIT_WAKE", True), \
+             mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
+             mock.patch.object(server, "BATCH_ADMIT_MAX_DELTA", 2048), \
+             mock.patch.object(server, "BADMIT_HEAVY_MAX_DELTA", 4096), \
+             mock.patch.object(server, "BATCH_ADMIT_WINDOW_MS", 5), \
+             mock.patch.object(server, "BATCH_ADMIT_PREP_WINDOW_MS", 0), \
+             mock.patch.object(server, "BADMIT_HEAVY_PREP_WINDOW_MS", 120):
+            th.start()
+            self.eng.ctl.acquire()
+            try:
+                lead = _run(self.eng._admit_cohort(h0, self.eng.gen, lines))
+            finally:
+                self.eng._release_control()
+            th.join(timeout=2.0)
+
+        self.assertTrue(lead)
+        self.assertEqual(len(arrived), 1)
+        self.assertTrue(self.eng.proc.stdin.raw.startswith(b"BADMIT 2 0 1\n"), self.eng.proc.stdin.raw[:80])
+        self.assertEqual(h0.outcome, "cohort")
+        self.assertEqual(arrived[0].outcome, "cohort")
+
+    def test_opt_in_heavy_prep_window_snaps_back_immediately_on_short_arrival(self):
+        self.eng._admit_tickets.clear()
+        now = time.monotonic()
+        h0 = self._make_warm_ticket(0, 196608, 1024, now)
+        self.eng._pre_admit = 1
+        arrived_shorts = []
+
+        def arrive_shorts():
+            time.sleep(0.015)
+            with self.eng.slot_cv:
+                s0 = self._make_warm_ticket(2, 4096, 128, time.monotonic())
+                s1 = self._make_warm_ticket(3, 4096, 128, time.monotonic())
+                arrived_shorts.extend([s0, s1])
+                self.eng.slot_cv.notify_all()
+
+        slot_map = {196608: 0}
+        short_iter = iter([2, 3])
+        self.eng.pick_slot = lambda prompt, session_id=None, allow_lease_steal=True, allow_nvme_promote=True: (
+            slot_map[len(prompt)] if len(prompt) in slot_map else next(short_iter, None)
+        )
+        lines = _TimedLines([
+            "DONE 0 1 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0", "BADM 2 1",
+            "DONE 0 1 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0", "BADM 3 1",
+        ])
+        th = threading.Thread(target=arrive_shorts, daemon=True)
+        t0 = time.monotonic()
+        with mock.patch.object(server, "BATCH_ADMIT", True), \
+             mock.patch.object(server, "BATCH_ADMIT_WAKE", True), \
+             mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
+             mock.patch.object(server, "BATCH_ADMIT_MAX_DELTA", 2048), \
+             mock.patch.object(server, "BADMIT_HEAVY_MAX_DELTA", 4096), \
+             mock.patch.object(server, "BATCH_ADMIT_WINDOW_MS", 5), \
+             mock.patch.object(server, "BATCH_ADMIT_PREP_WINDOW_MS", 0), \
+             mock.patch.object(server, "BADMIT_HEAVY_PREP_WINDOW_MS", 500):
+            th.start()
+            self.eng.ctl.acquire()
+            try:
+                _run(self.eng._admit_cohort(h0, self.eng.gen, lines))
+            finally:
+                self.eng._release_control()
+            th.join(timeout=2.0)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+
+        # Must snap back well before the 500ms heavy prep window and admit the shorts first.
+        self.assertLess(elapsed_ms, 200.0)
+        self.assertTrue(self.eng.proc.stdin.raw.startswith(b"BADMIT 2 2 3\n"), self.eng.proc.stdin.raw[:80])
+        self.assertEqual(arrived_shorts[0].outcome, "cohort")
+        self.assertEqual(arrived_shorts[1].outcome, "cohort")
+        self.assertIsNone(h0.outcome)
+        self.assertIn(h0, self.eng._admit_tickets)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Wave 2 Serving Goodput W1-W4, QPS_knee(W4) Bisection,
+"""Unit tests for Tier 1 Serving Goodput W1-W4, QPS_knee(W4) Bisection,
 Stationary 1-Hour W4 Soak, Off-Box AIPerf Runner.
 """
 from __future__ import annotations
@@ -43,7 +43,7 @@ class TestGatewayEnforcement(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "8096"):
             validate_gateway_base_url("http://127.0.0.1:8096/v1")
         with self.assertRaisesRegex(ValueError, "8096"):
-            validate_gateway_base_url("https://ai-server:8096/v1")
+            validate_gateway_base_url("https://strata-host.example:8096/v1")
 
     def test_isolated_18096_requires_opt_in(self) -> None:
         with self.assertRaisesRegex(ValueError, "18096"):
@@ -520,7 +520,8 @@ class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
             )
             self.assertIn("ignore_eos:true", cmd)
             self.assertIn("--no-server-metrics", cmd)
-            self.assertIn('exec aiperf profile "$@" ${OPENAI_API_KEY:+--api-key "$OPENAI_API_KEY"}', cmd)
+            self.assertIn('if [ -n "${OPENAI_API_KEY:-}" ]; then exec aiperf profile --api-key "$OPENAI_API_KEY" "$@";', " ".join(cmd))
+            self.assertIn("/tmp/combined-ca.crt", " ".join(cmd))
             self.assertNotIn("8096", " ".join(cmd))
             self.assertEqual(cmd[cmd.index("--url") + 1], "https://127.0.0.1:18443")
             tok_idx = cmd.index("--tokenizer")
@@ -528,7 +529,7 @@ class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
 
             custom_cmd = build_aiperf_docker_command(
                 base_url="https://127.0.0.1:18443/v1",
-                model="m-f-ai-lab/qwen",
+                model="strata/qwen",
                 profile=w4,
                 offered_qps=0.4,
                 steady_requests=40,
@@ -661,14 +662,14 @@ class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
                     else:
                         os.environ["AGX_GATEWAY_CA_CERT"] = prev_env
 
-                copied_ca = work / "mf-lab-ca.crt"
+                copied_ca = work / "gateway-ca.crt"
                 self.assertTrue(copied_ca.is_file())
                 copied_text = copied_ca.read_text(encoding="utf-8")
                 self.assertIn(ca_file.read_text(encoding="utf-8").strip(), copied_text)
                 self.assertGreater(copied_text.count("-----BEGIN CERTIFICATE-----"), 1)
                 self.assertIn("--env-file", observed_argv)
-                self.assertIn("SSL_CERT_FILE=/work/mf-lab-ca.crt", observed_env[0])
-                self.assertIn("REQUESTS_CA_BUNDLE=/work/mf-lab-ca.crt", observed_env[0])
+                self.assertIn("SSL_CERT_FILE=/work/gateway-ca.crt", observed_env[0])
+                self.assertIn("REQUESTS_CA_BUNDLE=/work/gateway-ca.crt", observed_env[0])
 
             with self.assertRaises(FileNotFoundError):
                 run_aiperf_profile(

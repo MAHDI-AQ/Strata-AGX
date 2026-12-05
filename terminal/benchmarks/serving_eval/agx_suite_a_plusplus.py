@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave 2 Tier 1 Extended Deterministic Quality & Canary Gate (`Suite A++`, `:18443/v1`).
+"""Tier 1 Extended Deterministic Quality & Canary Gate (`Suite A++`, `:18443/v1`).
 
 Enforces:
 - Gateway-Only Traffic Law (`:8096` hard-banned), `--ca-cert` / `AGX_GATEWAY_CA_CERT`
@@ -765,7 +765,7 @@ def run_suite_a_plusplus_live(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Wave 2 Tier 1 Suite A++, Batch 1v8, Nothink & EN/AR+CJK MTP Canary Gate")
+    ap = argparse.ArgumentParser(description="Tier 1 Suite A++, Batch 1v8, Nothink & EN/AR+CJK MTP Canary Gate")
     ap.add_argument("--mode", choices=("dry-plan", "live"), default="dry-plan")
     ap.add_argument("--base-url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
     ap.add_argument("--ref-base-url", default=None)

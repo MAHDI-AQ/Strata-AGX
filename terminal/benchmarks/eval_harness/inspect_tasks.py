@@ -49,7 +49,7 @@ from benchmarks.serving_eval.agx_stateful_goodput_sweep import validate_gateway_
 try:
     from inspect_ai import Task, task
     from inspect_ai.dataset import MemoryDataset, Sample
-    from inspect_ai.model import ChatMessageUser, ContentImage, ContentText, GenerateConfig
+    from inspect_ai.model import ChatMessageUser, ContentImage, ContentText
     from inspect_ai.scorer import CORRECT, INCORRECT, Score, Target, accuracy, scorer
     from inspect_ai.solver import generate, system_message
 
@@ -82,16 +82,11 @@ except ImportError:  # pragma: no cover - host fallback when inspect_ai lives on
             super().__init__(samples)
             self.name = name
 
-    class GenerateConfig:  # type: ignore[no-redef]
-        def __init__(self, **_kwargs: Any):
-            pass
-
     class Task:  # type: ignore[no-redef]
-        def __init__(self, *, dataset: Any, solver: Any = None, scorer: Any = None, config: Any = None, metadata: dict[str, Any] | None = None):
+        def __init__(self, *, dataset: Any, solver: Any = None, scorer: Any = None, metadata: dict[str, Any] | None = None):
             self.dataset = dataset
             self.solver = solver
             self.scorer = scorer
-            self.config = config
             self.metadata = metadata or {}
 
     def generate(*_args: Any, **_kwargs: Any) -> str:
@@ -273,9 +268,7 @@ def deterministic_schema_scorer():
         elif meta.get("allowed_tools") and raw_out.strip():
             _, stripped, collapsed = extract_thinking_tokens_and_body(raw_out)
             if not collapsed and stripped:
-                cand_txt = stripped.strip()
-                if cand_txt.startswith("```"):
-                    cand_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", cand_txt, flags=re.IGNORECASE | re.DOTALL).strip()
+                cand_txt = _strip_markdown_fences(stripped).strip()
                 try:
                     parsed = json.loads(cand_txt)
                     if isinstance(parsed, Mapping) and "name" in parsed:
@@ -555,7 +548,18 @@ def agx_vision_track_task(cache_dir: str | None = None) -> Task:
         prompt_text = str(r["prompt"])
         if r.get("options"):
             prompt_text += f"\n\nOptions: {r['options']}\nReply with only the single option letter (e.g., A, B, C, or D)."
-        data_uri = f"data:image/png;base64,{r['image_base64']}"
+        b64_img = str(r["image_base64"])
+        mime = str(r.get("image_mime") or "").strip()
+        if not mime:
+            if b64_img.startswith("/9j/"):
+                mime = "image/jpeg"
+            elif b64_img.startswith("UklGR"):
+                mime = "image/webp"
+            elif b64_img.startswith("R0lGOD"):
+                mime = "image/gif"
+            else:
+                mime = "image/png"
+        data_uri = f"data:{mime};base64,{b64_img}"
         if INSPECT_AI_AVAILABLE:
             msg_in: Any = [
                 ChatMessageUser(
@@ -641,16 +645,11 @@ def build_inspect_docker_command(
     if resolved_ca is not None:
         cmd.extend([
             "-v",
-            f"{resolved_ca.resolve()}:/etc/ssl/certs/mf-lab-ca.crt:ro",
-            "-e",
-            "SSL_CERT_FILE=/etc/ssl/certs/mf-lab-ca.crt",
-            "-e",
-            "REQUESTS_CA_BUNDLE=/etc/ssl/certs/mf-lab-ca.crt",
+            f"{resolved_ca.resolve()}:/etc/ssl/certs/gateway-ca.crt:ro",
         ])
     if env_file is not None:
         cmd.extend(["--env-file", str(env_file.resolve())])
-    cmd.extend([
-        docker_image,
+    inspect_argv = [
         "inspect",
         "eval",
         task_target,
@@ -666,14 +665,27 @@ def build_inspect_docker_command(
         "--log-dir",
         "/logs",
         "--fail-on-error=0.05",
-    ])
+    ]
+    if resolved_ca is not None:
+        cmd.extend([
+            docker_image,
+            "sh",
+            "-c",
+            "cat /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/gateway-ca.crt > /tmp/combined-ca.crt "
+            "&& export SSL_CERT_FILE=/tmp/combined-ca.crt REQUESTS_CA_BUNDLE=/tmp/combined-ca.crt "
+            'AGX_GATEWAY_CA_CERT=/tmp/combined-ca.crt && exec "$@"',
+            "_",
+            *inspect_argv,
+        ])
+    else:
+        cmd.extend([docker_image, *inspect_argv])
     return cmd
 
 
 _MMLU_CHOICE_PATTERNS = (
-    re.compile(r"\\boxed\{\s*\*{0,2}([A-J])\*{0,2}\s*\}", re.IGNORECASE),
+    re.compile(r"\\boxed\{\s*(?:\\text\{)?\*{0,2}\(?([A-J])\)?\*{0,2}\}?\s*\}", re.IGNORECASE),
     re.compile(r"(?:final\s+|correct\s+)?answer\s*(?:is|:)\s*\*{0,2}\(?([A-J])\)?\*{0,2}(?:\b|[.)])", re.IGNORECASE),
-    re.compile(r"^\s*\*{0,2}\(?([A-J])\)?\*{0,2}(?:\s*[.):]|$)", re.MULTILINE),
+    re.compile(r"^\s*\*{0,2}\(?([A-J])\)?\*{0,2}\s*$", re.MULTILINE),
 )
 
 
@@ -683,7 +695,7 @@ def score_mmlu_pro_choice(completion: str, expected_letter: str) -> bool:
     if collapsed or not stripped:
         return False
     exp = (expected_letter or "").strip().upper()
-    if not exp or exp not in "ABCDEFGHIJ":
+    if len(exp) != 1 or exp not in "ABCDEFGHIJ":
         return False
     for pat in _MMLU_CHOICE_PATTERNS:
         matches = pat.findall(stripped)

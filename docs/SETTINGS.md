@@ -547,10 +547,12 @@ engine settings register above. They are off unless set; with them unset the ima
 
 These switches are read by the Python serving router and batch-admission coordinator (`terminal/serve/server.py` and
 `terminal/serve/session_router.py`), not the C++ engine, so they are not listed in `terminal/data/settings-register.json`.
-All six default to off (`0`), keeping the unflagged serving path byte-identical.
+All eight default to off (`0`), keeping the unflagged serving path byte-identical.
 
 | Setting | Value | Default | Effect |
 |---|---|---|---|
+| `STRATA_BADMIT_HEAVY_MAX_DELTA` | number | `0` | Opt-in aggregate delta token cap for heavy-only `BADMIT` cohorts (`> 512` delta tokens and `>= 32768` prompt tokens when no interactive short turns are waiting, for example `4096` to pack 4x `1024`-token heavy warm turns into one `BADMIT`). `0` keeps `STRATA_BATCH_ADMIT_MAX_DELTA`. Short cohorts remain strictly isolated. |
+| `STRATA_BADMIT_HEAVY_PREP_WINDOW_MS` | number | `0` | Opt-in millisecond coalescing bound (for example `40`–`50`) extending `BADMIT` cohort formation ONLY when heavy turns are waiting, zero interactive short turns are waiting, and other requests are inside `AdmissionPrepGuard` (`_pre_admit > 0`). Snaps back immediately to `STRATA_BATCH_ADMIT_WINDOW_MS` if any short turn arrives or `_pre_admit` reaches `0`. |
 | `STRATA_BADMIT_STEAL_IDLE_LEASE` | on / off | off | `1` adds a second pass to `BADMIT` cohort slot selection under `STRATA_STRICT_SESSION_LEASE=1`: after strict lease-affinity placement, remaining cohort members may steal the oldest idle (`!slot_busy`) leased slot and demote that lease cleanly to Tier-2 host RAM. |
 | `STRATA_BATCH_ADMIT_PREP_WINDOW_MS` | number | `0` | Millisecond bound (for example `80`) keeping arriving requests visible in `_pre_admit` across prompt preparation, session resolution, base-prefix extraction, and pre-admit NVMe hydration via `AdmissionPrepGuard`. Extends cohort formation only while `_pre_admit > 0`, so lone `c=1` turns incur `0 ms` wait. |
 | `STRATA_CANONICAL_TOOLS` | on / off | off | `1` sorts tool schemas deterministically by name before prompt rendering so identical tool sets in different orderings keep the same prefix cache key. |
