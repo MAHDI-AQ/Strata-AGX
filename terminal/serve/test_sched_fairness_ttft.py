@@ -294,6 +294,63 @@ class TestCohortHeavyIsolation(unittest.TestCase):
         self.assertIsNone(h0.outcome)
         self.assertIn(h0, self.eng._admit_tickets)
 
+    def test_think_stripped_turn2_matches_last_turn_idx_checkpoint_in_badmit(self):
+        import array
+        import zlib
+
+        for fast_meta in (True, False):
+            self.eng = _make_engine(batch=8)
+            slots = iter(range(8))
+            self.eng.pick_slot = lambda prompt, session_id=None, allow_lease_steal=True, allow_nvme_promote=True, _s=slots: next(
+                _s, None
+            )
+            self.eng._estimate_uncached_len = lambda prompt, session_id=None: 128
+            self.eng._admit_tickets.clear()
+            turn_id = self.eng.TURN_ID
+            now = time.monotonic()
+
+            # Simulate two leased slots after Turn 1: slot_held includes `<|im_start|>assistant<think>...gen`,
+            # while Turn 2 strips `<think>` and diverges right at `turn_k = last_turn_idx`.
+            expected_pfx: list[int] = []
+            expected_crc: list[int] = []
+            tickets = []
+            for idx, base_len in enumerate((4096, 4096)):
+                shared = [100 + idx] + [7] * (base_len - 1)
+                held = shared + [turn_id, 501, 502, 503, 900, 901, 902]  # assistant header + <think> + gen
+                prompt2 = shared + [turn_id, 501, 600, 601] + [8] * 124  # <think>-stripped Turn 2 (+128 delta)
+                self.eng.slot_held[idx] = held
+                expected_pfx.append(base_len)
+                expected_crc.append(zlib.crc32(array.array("i", shared).tobytes()) & 0xFFFFFFFF)
+                t = _ticket(self.eng, prompt2)
+                t.plen = len(prompt2) - base_len
+                t.entry = [t.plen, now + idx * 0.001, True, prompt2, t.cancel, None]
+                tickets.append(t)
+
+            lines = _TimedLines([
+                "DONE 0 1 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0", "BADM 0 1",
+                "DONE 0 1 0.0 0.0 length 0 0 0 0 0 0 0 0 0.0 0 0 chunk=0", "BADM 1 1",
+            ])
+            with mock.patch.object(server, "BATCH_ADMIT", True), \
+                 mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), \
+                 mock.patch.object(server, "BATCH_ADMIT_MAX_DELTA", 2048), \
+                 mock.patch.object(server, "SLOT_HELD_FAST_META", fast_meta), \
+                 mock.patch.object(server, "BATCH_ADMIT_WINDOW_MS", 1):
+                self.eng.ctl.acquire()
+                try:
+                    lead = _run(self.eng._admit_cohort(tickets[0], self.eng.gen, lines))
+                finally:
+                    self.eng._release_control()
+
+            self.assertTrue(lead, f"failed with fast_meta={fast_meta}")
+            raw = self.eng.proc.stdin.raw
+            self.assertTrue(raw.startswith(b"BADMIT 2 0 1\n"), raw[:120])
+            for idx, t in enumerate(tickets):
+                self.assertEqual(t.outcome, "cohort")
+                self.assertEqual(t.pfx, expected_pfx[idx])
+                self.assertEqual(t.held_crc, expected_crc[idx])
+                expected_hdr = f"pfx={expected_pfx[idx]} pfx_hash={expected_crc[idx]:08x}".encode("ascii")
+                self.assertIn(expected_hdr, raw)
+
 
 if __name__ == "__main__":
     unittest.main()
