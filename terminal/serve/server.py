@@ -3131,11 +3131,34 @@ class StrataEngine:
                             ):
                                 pfx = hlen
                                 pfx_crc = meta_s[2]
+                            else:
+                                turn_k = meta_s[3]
+                                if (
+                                    0 < turn_k < len(t.prompt)
+                                    and turn_k < hlen
+                                    and (turn_k < 64 or _tokens_prefix64_hash64(t.prompt) == meta_s[1])
+                                    and t.prompt[turn_k - 1] == h_ref[turn_k - 1]
+                                    and t.prompt[turn_k >> 1] == h_ref[turn_k >> 1]
+                                    and t.prompt[:turn_k] == h_ref[:turn_k]
+                                ):
+                                    pfx = turn_k
+                                    pfx_crc = zlib.crc32(array.array("i", h_ref[:turn_k]).tobytes()) & 0xFFFFFFFF
                         else:
                             held = list(h_ref)
-                            if t.prompt[:len(held)] == held:
+                            if len(held) <= len(t.prompt) and t.prompt[:len(held)] == held:
                                 pfx = len(held)
                                 pfx_crc = self._get_slot_held_crc(slot, held)
+                            else:
+                                turn_id = getattr(self, "TURN_ID", -1)
+                                turn_k = self._scan_last_turn_idx(held, turn_id) if turn_id >= 0 else 0
+                                if (
+                                    0 < turn_k < len(t.prompt)
+                                    and turn_k < len(held)
+                                    and t.prompt[turn_k - 1] == held[turn_k - 1]
+                                    and t.prompt[:turn_k] == held[:turn_k]
+                                ):
+                                    pfx = turn_k
+                                    pfx_crc = zlib.crc32(array.array("i", held[:turn_k]).tobytes()) & 0xFFFFFFFF
                 if pfx == 0 and hyd > 0:
                     if hyd < len(t.prompt):
                         exp_seq = int(getattr(t.cancel, "_strata_expected_seq", 0) or 0)
