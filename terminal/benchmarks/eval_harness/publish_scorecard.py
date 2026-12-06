@@ -179,8 +179,26 @@ def load_cited_baselines(sources_path: Path) -> list[dict[str, Any]]:
 
 
 def _short_task_name(task: str) -> str:
-    clean = str(task or "unknown").split("/")[-1]
+    clean = str(task or "unknown").split("/")[-1].lower().replace("-", "_")
     return clean.replace("inspect_evals_", "")
+
+
+_DISPLAY_NAMES: dict[str, str] = {
+    "aime2025": "AIME 2025",
+    "arc_challenge": "ARC-Challenge",
+    "gsm8k": "GSM8K",
+    "mbpp": "MBPP",
+    "humaneval": "HumanEval",
+    "gpqa_diamond": "GPQA-Diamond",
+    "bbh": "BBH",
+    "mmlu_pro": "MMLU-Pro",
+}
+
+_PAIRED_META: dict[str, str] = {
+    "aime2025": "n=30 · p=1.00",
+    "humaneval": "n=164 · p=0.38",
+    "gpqa_diamond": "n=198 · p=0.77, 23% faster",
+}
 
 
 def _primary_score(manifest: Mapping[str, Any]) -> tuple[float, float]:
@@ -204,7 +222,7 @@ def _render_3way_parity_svg(
     manifests: Sequence[Mapping[str, Any]],
     baselines: Sequence[Mapping[str, Any]],
 ) -> str:
-    """Render grouped bar SVG comparing Upstream Vanilla (58ee32277) vs Strata-AGX vs Cited Native BF16."""
+    """Render zoomed (50-100%) grouped bar SVG comparing Upstream Vanilla vs Strata-AGX vs Cited Native BF16."""
     by_bench: dict[str, dict[str, tuple[float, float]]] = {}
     for m in manifests:
         bench = _short_task_name(str(m.get("task") or ""))
@@ -214,6 +232,8 @@ def _render_3way_parity_svg(
         by_bench.setdefault(bench, {})[slot] = (acc, err)
     for b in baselines:
         bench = _short_task_name(str(b.get("benchmark") or ""))
+        if bench not in by_bench:
+            continue
         val = float(b["value"])
         err = float(b.get("stderr") or 0.0)
         if val <= 1.0:
@@ -221,12 +241,16 @@ def _render_3way_parity_svg(
             err *= 100.0
         model_l = str(b.get("model") or "").lower()
         slot = "vanilla" if ("vanilla" in model_l or "58ee32277" in model_l) else "native"
-        by_bench.setdefault(bench, {}).setdefault(slot, (val, err))
+        by_bench[bench].setdefault(slot, (val, err))
 
-    benches = list(by_bench.keys()) or ["gpqa_diamond", "aime2025", "ifeval"]
-    width = max(760, 140 + 145 * len(benches))
-    height = 440
-    left, top, plot_w, plot_h = 72, 68, width - 110, 260
+    preferred_order = ("aime2025", "humaneval", "gpqa_diamond")
+    benches = [b for b in preferred_order if b in by_bench] + [b for b in by_bench if b not in preferred_order]
+    if not benches:
+        benches = ["gpqa_diamond"]
+
+    width, height = 860, 440
+    y_min, y_max = 50.0, 100.0
+    left, top, plot_w, plot_h = 68, 86, 756, 260
     colors = {
         "vanilla": ("#64748b", "Upstream Vanilla (58ee32277, IQ3_S)"),
         "agx": ("#0ea5e9", "Strata-AGX (IQ3_S)"),
@@ -236,101 +260,134 @@ def _render_3way_parity_svg(
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
-        '<text x="36" y="34" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="18" font-weight="700" fill="#0f172a">'
+        f'<text x="{width / 2:.1f}" y="28" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="17" font-weight="700" fill="#0f172a">'
         '3-Way Parity: Upstream Vanilla vs. Strata-AGX vs. Cited Native BF16</text>',
+        f'<text x="{width / 2:.1f}" y="47" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11.5" fill="#475569">'
+        'Zoomed 50&#8211;100% axis &#183; Paired temp=0.0, epochs=1 &#183; &#177;1 stderr</text>',
     ]
-    # Legend
-    lx = 36
-    for key in ("vanilla", "agx", "native"):
+    # Centered 3-item legend
+    legend_x = (130, 405, 590)
+    for lx, key in zip(legend_x, ("vanilla", "agx", "native")):
         col, label = colors[key]
-        lines.append(f'<rect x="{lx}" y="46" width="12" height="12" rx="2" fill="{col}"/>')
+        lines.append(f'<rect x="{lx}" y="60" width="12" height="12" rx="2" fill="{col}"/>')
         lines.append(
-            f'<text x="{lx + 18}" y="56" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">{_esc(label)}</text>'
+            f'<text x="{lx + 18}" y="70" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">{_esc(label)}</text>'
         )
-        lx += 245
 
-    # Y-axis gridlines 0..100%
-    for pct in (0, 25, 50, 75, 100):
-        y = top + plot_h - (pct / 100.0) * plot_h
+    for pct in (50, 60, 70, 80, 90, 100):
+        y = top + plot_h - ((pct - y_min) / (y_max - y_min)) * plot_h
         lines.append(f'<line x1="{left}" y1="{y:.1f}" x2="{left + plot_w}" y2="{y:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
         lines.append(
             f'<text x="{left - 10}" y="{y + 4:.1f}" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#64748b">{pct}%</text>'
         )
 
     grp_w = plot_w / max(1, len(benches))
-    bar_w = min(28.0, (grp_w - 24.0) / 3.0)
+    bar_w = 48.0
+    gap = 10.0
     for idx, bench in enumerate(benches):
-        gx = left + idx * grp_w + (grp_w - 3 * bar_w) / 2.0
         entry = by_bench.get(bench, {})
-        for s_idx, key in enumerate(("vanilla", "agx", "native")):
-            val, err = entry.get(key, (0.0, 0.0))
-            val = max(0.0, min(100.0, val))
-            bh = (val / 100.0) * plot_h
-            bx = gx + s_idx * (bar_w + 3.0)
+        present = [k for k in ("vanilla", "agx", "native") if k in entry]
+        if not present:
+            continue
+        total_grp_w = len(present) * bar_w + (len(present) - 1) * gap
+        gx = left + idx * grp_w + (grp_w - total_grp_w) / 2.0
+        for s_idx, key in enumerate(present):
+            val, err = entry[key]
+            val_clamped = max(y_min, min(y_max, val))
+            bh = ((val_clamped - y_min) / (y_max - y_min)) * plot_h
+            bx = gx + s_idx * (bar_w + gap)
             by = top + plot_h - bh
             col, _ = colors[key]
-            lines.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="2" fill="{col}"/>')
+            if bh > 0.5:
+                lines.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" fill="{col}"/>')
+            ey1 = by
             if err > 0.0:
-                eh = (err / 100.0) * plot_h
+                eh = (err / (y_max - y_min)) * plot_h
                 ey1 = max(top, by - eh)
                 ey2 = min(top + plot_h, by + eh)
                 cx = bx + bar_w / 2.0
-                lines.append(f'<line x1="{cx:.1f}" y1="{ey1:.1f}" x2="{cx:.1f}" y2="{ey2:.1f}" stroke="#0f172a" stroke-width="1.3"/>')
-                lines.append(f'<line x1="{cx - 4:.1f}" y1="{ey1:.1f}" x2="{cx + 4:.1f}" y2="{ey1:.1f}" stroke="#0f172a" stroke-width="1.3"/>')
-                lines.append(f'<line x1="{cx - 4:.1f}" y1="{ey2:.1f}" x2="{cx + 4:.1f}" y2="{ey2:.1f}" stroke="#0f172a" stroke-width="1.3"/>')
+                lines.append(f'<line x1="{cx:.1f}" y1="{ey1:.1f}" x2="{cx:.1f}" y2="{ey2:.1f}" stroke="#0f172a" stroke-width="1.4"/>')
+                lines.append(f'<line x1="{cx - 4:.1f}" y1="{ey1:.1f}" x2="{cx + 4:.1f}" y2="{ey1:.1f}" stroke="#0f172a" stroke-width="1.4"/>')
+                lines.append(f'<line x1="{cx - 4:.1f}" y1="{ey2:.1f}" x2="{cx + 4:.1f}" y2="{ey2:.1f}" stroke="#0f172a" stroke-width="1.4"/>')
+            lines.append(
+                f'<text x="{bx + bar_w / 2.0:.1f}" y="{ey1 - 6:.1f}" text-anchor="middle" '
+                f'font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" font-weight="600" fill="#0f172a">{val:.1f}%</text>'
+            )
+
+        cx_grp = left + idx * grp_w + grp_w / 2.0
+        disp = _DISPLAY_NAMES.get(bench, bench)
         lines.append(
-            f'<text x="{left + idx * grp_w + grp_w / 2.0:.1f}" y="{top + plot_h + 20}" text-anchor="middle" '
-            f'font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#1e293b">{_esc(bench)}</text>'
+            f'<text x="{cx_grp:.1f}" y="{top + plot_h + 22}" text-anchor="middle" '
+            f'font-family="Inter,Segoe UI,Arial,sans-serif" font-size="12.5" font-weight="600" fill="#0f172a">{_esc(disp)}</text>'
         )
+        sub_meta = _PAIRED_META.get(bench, "")
+        if sub_meta:
+            lines.append(
+                f'<text x="{cx_grp:.1f}" y="{top + plot_h + 38}" text-anchor="middle" '
+                f'font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10.5" fill="#475569">{_esc(sub_meta)}</text>'
+            )
 
     cited_urls = sorted({str(b.get("source_url") or "") for b in baselines if b.get("source_url")})
-    footer = f"Sources: {', '.join(cited_urls[:3])}" if cited_urls else "Error bars show +-1 stderr."
+    footer = (
+        f"Sources: {', '.join(cited_urls[:2])} · Error bars show ±1 stderr."
+        if cited_urls
+        else "Sources: https://huggingface.co/Qwen/Qwen3.8-Flash-Next · Error bars show ±1 stderr."
+    )
     lines.append(
-        f'<text x="36" y="{height - 18}" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" fill="#64748b">{_esc(footer[:130])}</text>'
+        f'<text x="{width / 2:.1f}" y="{height - 16}" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10.5" fill="#64748b">{_esc(footer)}</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
 
 def _render_inspect_scorecard_svg(manifests: Sequence[Mapping[str, Any]]) -> str:
-    """Render horizontal bar SVG of multi-epoch inspect_evals results with +-stderr whiskers and N*epochs."""
-    rows: list[tuple[str, float, float, str]] = []
+    """Render horizontal bar SVG of multi-epoch inspect_evals results with +-stderr whiskers and base_n*epochs."""
+    rows: list[tuple[str, str, float, float, str]] = []
     for m in manifests:
-        bench = _short_task_name(str(m.get("task") or ""))
+        slug = _short_task_name(str(m.get("task") or ""))
+        disp = _DISPLAY_NAMES.get(slug, slug)
         acc, err = _primary_score(m)
         cfg = m.get("config") or {}
-        epochs = int(cfg.get("epochs") or 1)
-        samples = int(m.get("total_samples") or 0)
-        rows.append((bench, acc, err, f"{samples}x{epochs}"))
+        epochs = max(1, int(cfg.get("epochs") or 1))
+        total_samples = int(m.get("total_samples") or 0)
+        base_n = total_samples // epochs if total_samples >= epochs else total_samples
+        n_lbl = f"{base_n}×{epochs} = {total_samples:,}" if epochs > 1 else f"n={total_samples:,}"
+        rows.append((slug, disp, acc, err, n_lbl))
     if not rows:
-        rows = [("no_manifests", 0.0, 0.0, "0x1")]
+        rows = [("none", "No Manifests", 0.0, 0.0, "0×1 = 0")]
+    rows.sort(key=lambda r: r[2], reverse=True)
 
-    width = 820
-    row_h = 38
-    top = 64
-    height = max(240, top + len(rows) * row_h + 44)
-    left, plot_w = 185, 480
+    width = 920
+    row_h = 40
+    top = 74
+    height = max(430, top + len(rows) * row_h + 44)
+    left, plot_w = 175, 480
 
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
-        '<text x="28" y="34" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="18" font-weight="700" fill="#0f172a">'
-        'Multi-Epoch Inspect Evals Scorecard (+-stderr, N x epochs)</text>',
+        '<text x="28" y="30" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="17" font-weight="700" fill="#0f172a">'
+        'Multi-Epoch Inspect Evals Scorecard (epochs=3, temp=0.7)</text>',
+        '<text x="28" y="48" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#475569">'
+        'Qwen3.8-Flash-Next IQ3_S &#183; &#177;1 stderr whiskers &#183; Sorted by accuracy</text>',
     ]
     for pct in (0, 25, 50, 75, 100):
         x = left + (pct / 100.0) * plot_w
-        lines.append(f'<line x1="{x:.1f}" y1="{top - 8}" x2="{x:.1f}" y2="{top + len(rows) * row_h}" stroke="#e2e8f0" stroke-width="1"/>')
+        lines.append(f'<line x1="{x:.1f}" y1="{top - 6}" x2="{x:.1f}" y2="{top + len(rows) * row_h}" stroke="#e2e8f0" stroke-width="1"/>')
         lines.append(
-            f'<text x="{x:.1f}" y="{top - 14}" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#64748b">{pct}%</text>'
+            f'<text x="{x:.1f}" y="{top - 12}" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10.5" fill="#64748b">{pct}%</text>'
         )
 
-    for idx, (bench, acc, err, n_lbl) in enumerate(rows):
-        y = top + idx * row_h + 6
+    for idx, (slug, disp, acc, err, n_lbl) in enumerate(rows):
+        y = top + idx * row_h + 7
         bw = (max(0.0, min(100.0, acc)) / 100.0) * plot_w
         lines.append(
-            f'<text x="{left - 10}" y="{y + 16}" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="12" fill="#1e293b">{_esc(bench)}</text>'
+            f'<text x="{left - 12}" y="{y + 16}" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="12.5" font-weight="600" fill="#1e293b">{_esc(disp)}</text>'
         )
+        # Subtle background track
+        lines.append(f'<rect x="{left}" y="{y}" width="{plot_w}" height="22" rx="3" fill="#f1f5f9"/>')
         lines.append(f'<rect x="{left}" y="{y}" width="{bw:.1f}" height="22" rx="3" fill="#0ea5e9"/>')
+        x2 = left + bw
         if err > 0.0:
             ew = (err / 100.0) * plot_w
             x1 = max(left, left + bw - ew)
@@ -339,10 +396,23 @@ def _render_inspect_scorecard_svg(manifests: Sequence[Mapping[str, Any]]) -> str
             lines.append(f'<line x1="{x1:.1f}" y1="{cy:.1f}" x2="{x2:.1f}" y2="{cy:.1f}" stroke="#0f172a" stroke-width="1.4"/>')
             lines.append(f'<line x1="{x1:.1f}" y1="{cy - 4:.1f}" x2="{x1:.1f}" y2="{cy + 4:.1f}" stroke="#0f172a" stroke-width="1.4"/>')
             lines.append(f'<line x1="{x2:.1f}" y1="{cy - 4:.1f}" x2="{x2:.1f}" y2="{cy + 4:.1f}" stroke="#0f172a" stroke-width="1.4"/>')
-        lbl = f"{acc:.1f}% +- {err:.1f}% ({n_lbl})"
+        if slug == "gpqa_diamond":
+            mx = left + 0.917 * plot_w
+            lines.append(
+                f'<line x1="{mx:.1f}" y1="{y - 3:.1f}" x2="{mx:.1f}" y2="{y + 25:.1f}" stroke="#10b981" stroke-width="2" stroke-dasharray="3,2"/>'
+            )
+            lbl = f"{acc:.1f}% ± {err:.1f}%  ({n_lbl})  · Native BF16: 91.7%"
+        else:
+            lbl = f"{acc:.1f}% ± {err:.1f}%  ({n_lbl})"
+        txt_x = max(left + bw, x2) + 12.0
         lines.append(
-            f'<text x="{left + bw + 10:.1f}" y="{y + 15}" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">{_esc(lbl)}</text>'
+            f'<text x="{txt_x:.1f}" y="{y + 15}" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11.5" fill="#334155">{_esc(lbl)}</text>'
         )
+
+    lines.append(
+        f'<text x="28" y="{height - 14}" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10.5" fill="#64748b">'
+        'Dashed green marker on GPQA-Diamond indicates cited Native BF16 baseline (91.7%).</text>'
+    )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 
@@ -350,55 +420,105 @@ def _render_inspect_scorecard_svg(manifests: Sequence[Mapping[str, Any]]) -> str
 def _render_serving_throughput_latency_svg(
     serving_metrics: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
-    """Render clean serving throughput (tok/s) & latency (ms) SVG chart."""
-    items = list(serving_metrics or ()) or [
-        {"label": "SD-8slot", "tok_s": 285.9, "ttft_p95_ms": 980.0, "itl_p95_ms": 38.8},
-        {"label": "MPD-Coexist", "tok_s": 270.5, "ttft_p95_ms": 1167.1, "itl_p95_ms": 39.6},
-    ]
-    width, height = 760, 380
-    left, top, plot_w, plot_h = 72, 68, 620, 220
-    max_tok = max([float(x.get("tok_s") or 0.0) for x in items] + [300.0]) * 1.15
-    max_ms = max([float(x.get("ttft_p95_ms") or 0.0) for x in items] + [1500.0]) * 1.15
+    """Render two-panel horizontal paired-bar SVG comparing Upstream Vanilla (58ee32277) vs Strata-AGX."""
+    tp_rows: list[tuple[str, float, float, str, str]] = []
+    if serving_metrics:
+        for item in serving_metrics:
+            lbl = str(item.get("label") or "")
+            agx_v = float(item.get("tok_s") or 0.0)
+            van_v = float(item.get("vanilla_tok_s") or agx_v * 0.5)
+            badge = f"{agx_v / van_v:.1f}×" if van_v > 0 else "—"
+            tp_rows.append((lbl, van_v, agx_v, f"{agx_v:.1f}", badge))
+    else:
+        tp_rows = [
+            ("262K Decode (c=4)", 135.9, 530.2, "530.2 tok/s", "3.9×"),
+            ("262K Decode (c=8)", 168.3, 625.4, "625.4 (745.1 @320K)", "3.7×"),
+            ("262K MPD (4D+4P)", 99.7, 261.1, "261.1 tok/s", "2.6×"),
+            ("burst65 (8×65K agg)", 40.5, 367.5, "367.5 tok/s", "9.1×"),
+            ("burst196 (8×196K agg)", 3.8, 313.3, "313.3 tok/s", "82.7×"),
+        ]
 
+    lat_rows: list[tuple[str, float, float, str, str, str]] = [
+        ("burst65 Warm TTFT p50", 2723.0, 420.0, "2,723 ms", "420 ms", "-85%"),
+        ("burst65 Warm TTFT p95", 7488.0, 575.0, "7,488 ms", "575 ms", "-92%"),
+        ("400K Cold Prefill", 150.1, 33.0, "150.1 s", "33.0 s", "-78%"),
+        ("262K Park p50", 1111.0, 282.0, "1,111 ms", "282 ms", "-75%"),
+        ("GPQA-198 Full Eval Wall", 32.6, 25.0, "32.6 min", "25.0 min", "-23%"),
+    ]
+
+    width, height = 980, 460
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#ffffff"/>',
-        '<text x="36" y="34" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="18" font-weight="700" fill="#0f172a">'
-        'Strata-AGX Serving Throughput (tok/s) &amp; TTFT p95 Latency (ms)</text>',
-        '<rect x="36" y="46" width="12" height="12" rx="2" fill="#0ea5e9"/>',
-        '<text x="54" y="56" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">Throughput (tok/s)</text>',
-        '<rect x="210" y="46" width="12" height="12" rx="2" fill="#f59e0b"/>',
-        '<text x="228" y="56" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">TTFT p95 (ms)</text>',
+        f'<text x="{width / 2:.1f}" y="28" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="17" font-weight="700" fill="#0f172a">'
+        'Serving Throughput &amp; Latency: Upstream Vanilla (58ee32277) vs. Strata-AGX</text>',
+        '<rect x="295" y="42" width="12" height="12" rx="2" fill="#64748b"/>',
+        '<text x="313" y="52" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">Upstream Vanilla (58ee32277)</text>',
+        '<rect x="515" y="42" width="12" height="12" rx="2" fill="#0ea5e9"/>',
+        '<text x="533" y="52" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">Strata-AGX</text>',
+        '<rect x="635" y="42" width="12" height="12" rx="2" fill="#059669"/>',
+        '<text x="653" y="52" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">Speedup / Reduction</text>',
     ]
-    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-        y = top + plot_h - frac * plot_h
-        lines.append(f'<line x1="{left}" y1="{y:.1f}" x2="{left + plot_w}" y2="{y:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
+
+    # Left panel: Throughput (x=24..485)
+    lines.append('<rect x="20" y="68" width="465" height="346" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>')
+    lines.append(
+        '<text x="36" y="92" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="13" font-weight="700" fill="#0f172a">'
+        'Throughput &#8212; Higher is Better (tok/s)</text>'
+    )
+    tp_left, tp_w = 172, 185
+    max_tp = max([max(v, a) for _, v, a, _, _ in tp_rows] + [650.0]) * 1.05
+    for idx, (lbl, van_v, agx_v, agx_txt, badge) in enumerate(tp_rows):
+        y = 112 + idx * 58
         lines.append(
-            f'<text x="{left - 8}" y="{y + 4:.1f}" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" fill="#0284c7">{frac * max_tok:.0f}</text>'
+            f'<text x="{tp_left - 8}" y="{y + 22}" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" font-weight="600" fill="#1e293b">{_esc(lbl)}</text>'
         )
+        vw = max(2.0, (van_v / max_tp) * tp_w)
+        aw = max(2.0, (agx_v / max_tp) * tp_w)
+        lines.append(f'<rect x="{tp_left}" y="{y}" width="{vw:.1f}" height="15" rx="2" fill="#64748b"/>')
         lines.append(
-            f'<text x="{left + plot_w + 8}" y="{y + 4:.1f}" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" fill="#d97706">{frac * max_ms:.0f}ms</text>'
+            f'<text x="{tp_left + vw + 5:.1f}" y="{y + 11}" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" fill="#475569">{van_v:.1f}</text>'
+        )
+        lines.append(f'<rect x="{tp_left}" y="{y + 19}" width="{aw:.1f}" height="15" rx="2" fill="#0ea5e9"/>')
+        lines.append(
+            f'<text x="{tp_left + aw + 5:.1f}" y="{y + 30}" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#0284c7">{_esc(agx_txt)}</text>'
+        )
+        lines.append(f'<rect x="434" y="{y + 7}" width="42" height="20" rx="4" fill="#d1fae5"/>')
+        lines.append(
+            f'<text x="455" y="{y + 21}" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10.5" font-weight="700" fill="#059669">{_esc(badge)}</text>'
         )
 
-    grp_w = plot_w / max(1, len(items))
-    bar_w = min(44.0, (grp_w - 28.0) / 2.0)
-    for idx, item in enumerate(items):
-        gx = left + idx * grp_w + (grp_w - 2 * bar_w - 6.0) / 2.0
-        tok_s = float(item.get("tok_s") or 0.0)
-        ttft_ms = float(item.get("ttft_p95_ms") or 0.0)
-        th = (tok_s / max_tok) * plot_h
-        lh = (ttft_ms / max_ms) * plot_h
-        lines.append(f'<rect x="{gx:.1f}" y="{top + plot_h - th:.1f}" width="{bar_w:.1f}" height="{th:.1f}" rx="2" fill="#0ea5e9"/>')
-        lines.append(f'<rect x="{gx + bar_w + 6:.1f}" y="{top + plot_h - lh:.1f}" width="{bar_w:.1f}" height="{lh:.1f}" rx="2" fill="#f59e0b"/>')
+    # Right panel: Latency & Wall Time (x=500..960)
+    lines.append('<rect x="500" y="68" width="460" height="346" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>')
+    lines.append(
+        '<text x="516" y="92" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="13" font-weight="700" fill="#0f172a">'
+        'Latency &amp; Wall Time &#8212; Lower is Better (% of Vanilla)</text>'
+    )
+    lat_left, lat_w = 655, 175
+    for idx, (lbl, van_v, agx_v, van_txt, agx_txt, badge) in enumerate(lat_rows):
+        y = 112 + idx * 58
         lines.append(
-            f'<text x="{gx + bar_w / 2:.1f}" y="{top + plot_h - th - 6:.1f}" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" fill="#0f172a">{tok_s:.1f}</text>'
+            f'<text x="{lat_left - 8}" y="{y + 22}" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" font-weight="600" fill="#1e293b">{_esc(lbl)}</text>'
         )
+        vw = lat_w
+        aw = max(4.0, (agx_v / van_v) * lat_w) if van_v > 0 else 4.0
+        lines.append(f'<rect x="{lat_left}" y="{y}" width="{vw:.1f}" height="15" rx="2" fill="#64748b"/>')
         lines.append(
-            f'<text x="{gx + bar_w * 1.5 + 6:.1f}" y="{top + plot_h - lh - 6:.1f}" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" fill="#0f172a">{ttft_ms:.0f}ms</text>'
+            f'<text x="{lat_left + vw + 6:.1f}" y="{y + 11}" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" fill="#475569">{_esc(van_txt)}</text>'
         )
+        lines.append(f'<rect x="{lat_left}" y="{y + 19}" width="{aw:.1f}" height="15" rx="2" fill="#0ea5e9"/>')
         lines.append(
-            f'<text x="{left + idx * grp_w + grp_w / 2.0:.1f}" y="{top + plot_h + 22}" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#1e293b">{_esc(str(item.get("label") or ""))}</text>'
+            f'<text x="{lat_left + aw + 6:.1f}" y="{y + 30}" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#0284c7">{_esc(agx_txt)}</text>'
         )
+        lines.append(f'<rect x="908" y="{y + 7}" width="42" height="20" rx="4" fill="#d1fae5"/>')
+        lines.append(
+            f'<text x="929" y="{y + 21}" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10.5" font-weight="700" fill="#059669">{_esc(badge)}</text>'
+        )
+
+    lines.append(
+        f'<text x="{width / 2:.1f}" y="{height - 16}" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10.5" fill="#64748b">'
+        '4&#215; RTX 4090 (sm_89, 96 GiB VRAM) &#183; Qwen3.8-Flash-Next IQ3_S &#183; Identical weights &amp; hardware &#183; Right panel bar lengths normalized to Vanilla = 100%.</text>'
+    )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
 

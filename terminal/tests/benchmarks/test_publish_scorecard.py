@@ -108,9 +108,13 @@ class TestPublishScorecard(unittest.TestCase):
             eval_path = td_p / "gpqa.eval"
             _write_synthetic_eval(eval_path)
             manifest = extract_eval_manifest(eval_path)
+            manifest["total_samples"] = 594  # 198 * 3 epochs as Inspect AI reports
             baselines_path = td_p / "baselines.json"
             baselines_path.write_text(
-                json.dumps([{"model": "Qwen3-235B-BF16", "benchmark": "gpqa_diamond", "value": 71.1, "source_url": "https://huggingface.co/Qwen/Qwen3-235B-A22B", "retrieved_utc": "2026-12-06T00:00:00Z"}]),
+                json.dumps([
+                    {"model": "Qwen3-235B-BF16", "benchmark": "gpqa_diamond", "value": 71.1, "source_url": "https://huggingface.co/Qwen/Qwen3-235B-A22B", "retrieved_utc": "2026-12-06T00:00:00Z"},
+                    {"model": "Qwen3-235B-BF16", "benchmark": "livecodebench_v6", "value": 91.9, "source_url": "https://huggingface.co/Qwen/Qwen3-235B-A22B", "retrieved_utc": "2026-12-06T00:00:00Z"},
+                ]),
                 encoding="utf-8",
             )
             baselines = load_cited_baselines(baselines_path)
@@ -129,6 +133,18 @@ class TestPublishScorecard(unittest.TestCase):
                 self.assertGreater(len(text), 200)
                 self.assertIn("<svg", text)
                 self.assertIn("</svg>", text)
+
+            parity_svg = (out_dir / "3way_parity_vanilla_vs_agx_vs_native.svg").read_text(encoding="utf-8")
+            self.assertNotIn("livecodebench_v6", parity_svg)
+            self.assertNotIn('height="0.0"', parity_svg)
+
+            scorecard_svg = (out_dir / "inspect_evals_3epoch_scorecard.svg").read_text(encoding="utf-8")
+            self.assertIn("198×3 = 594", scorecard_svg)
+            self.assertNotIn("594×3", scorecard_svg)
+
+            serving_svg = (out_dir / "serving_throughput_latency.svg").read_text(encoding="utf-8")
+            self.assertIn("Upstream Vanilla (58ee32277)", serving_svg)
+            self.assertIn("GPQA-198 Full Eval Wall", serving_svg)
 
 
 if __name__ == "__main__":
