@@ -1,0 +1,36 @@
+{
+  "schema_version": "agx-provenance-manifest/v1",
+  "eval_filename": "2026-12-06T01-58-49-00-00_mmlu-pro_LszXwpCQVMssN94WZ38bB3.eval",
+  "eval_sha256": "d5beb4630a61814f55e6ae389501c13f894c9c28edccc648d10662eac8fd919a",
+  "task": "inspect_evals/mmlu_pro",
+  "model": "openai/qwen3.8-flash-next-iq3_s",
+  "config": {
+    "temperature": null,
+    "epochs": 3,
+    "max_connections": null,
+    "limit": 500
+  },
+  "status": "success",
+  "total_samples": 1500,
+  "scores": [
+    {
+      "name": "choice",
+      "accuracy": 0.8713333333333332,
+      "stderr": 0.013619213117205549,
+      "scored_samples": 500,
+      "unscored_samples": 0
+    }
+  ],
+  "model_usage": {
+    "openai/qwen3.8-flash-next-iq3_s": {
+      "input_tokens": 363958,
+      "output_tokens": 5415797,
+      "total_tokens": 5870312,
+      "input_tokens_cache_read": 90557,
+      "reasoning_tokens": 5187514
+    }
+  },
+  "started_at": "2026-12-06T01:58:49+00:00",
+  "completed_at": "2026-12-06T04:28:35+00:00",
+  "command": ""
+}

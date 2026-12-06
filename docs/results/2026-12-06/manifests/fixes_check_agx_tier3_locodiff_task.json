@@ -1,0 +1,35 @@
+{
+  "schema_version": "agx-provenance-manifest/v1",
+  "eval_filename": "2026-12-06T05-26-10-00-00_agx-tier3-locodiff-task_ifxo4737VZsKw7W8FUrhAd.eval",
+  "eval_sha256": "8fc3b37cf74d9749627bd5ff1fabe7454edd75657969b5c1aebbb63d8aa9c79f",
+  "task": "agx_tier3_locodiff_task",
+  "model": "openai/qwen3.8-flash-next-iq3_s",
+  "config": {
+    "temperature": null,
+    "epochs": 1,
+    "max_connections": null,
+    "limit": 20
+  },
+  "status": "success",
+  "total_samples": 20,
+  "scores": [
+    {
+      "name": "deterministic_locodiff_scorer",
+      "accuracy": 0.8,
+      "stderr": null,
+      "scored_samples": 20,
+      "unscored_samples": 0
+    }
+  ],
+  "model_usage": {
+    "openai/qwen3.8-flash-next-iq3_s": {
+      "input_tokens": 723123,
+      "output_tokens": 634761,
+      "total_tokens": 1357884,
+      "reasoning_tokens": 590087
+    }
+  },
+  "started_at": "2026-12-06T05:26:10+00:00",
+  "completed_at": "2026-12-06T05:39:26+00:00",
+  "command": ""
+}

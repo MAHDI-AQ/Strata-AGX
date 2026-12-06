@@ -1,0 +1,43 @@
+{
+  "schema_version": "agx-provenance-manifest/v1",
+  "eval_filename": "2026-12-06T00-55-43-00-00_mbpp_7ktNdmg7RBQcoj4wDkDCDA.eval",
+  "eval_sha256": "8ca3456e96be25c38282e09fc1f4a752fef2cec734be54fd3646401279a71bec",
+  "task": "inspect_evals/mbpp",
+  "model": "openai/qwen3.8-flash-next-iq3_s",
+  "config": {
+    "temperature": null,
+    "epochs": 3,
+    "max_connections": null,
+    "limit": null
+  },
+  "status": "success",
+  "total_samples": 771,
+  "scores": [
+    {
+      "name": "verify",
+      "accuracy": 0.9779507133592737,
+      "stderr": 0.007103128856292062,
+      "scored_samples": 257,
+      "unscored_samples": 0
+    },
+    {
+      "name": "verify",
+      "accuracy": 0.9961089494163424,
+      "stderr": 0.0038910505836575867,
+      "scored_samples": 257,
+      "unscored_samples": 0
+    }
+  ],
+  "model_usage": {
+    "openai/qwen3.8-flash-next-iq3_s": {
+      "input_tokens": 734576,
+      "output_tokens": 845377,
+      "total_tokens": 4368042,
+      "input_tokens_cache_read": 2788089,
+      "reasoning_tokens": 507617
+    }
+  },
+  "started_at": "2026-12-06T00:55:43+00:00",
+  "completed_at": "2026-12-06T01:27:55+00:00",
+  "command": ""
+}
