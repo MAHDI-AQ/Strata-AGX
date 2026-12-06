@@ -44,6 +44,8 @@ Provenance manifests (`<5 KB` JSON extracted via `publish_scorecard.py`) and cit
 | `humaneval` | `164` | `96.3%` | **`98.2%`** | — | `p=0.3750` (`+1.9` pts) |
 | `gpqa_diamond` | `198` | `87.9%` (`32m34s`) | **`86.9%`** (`25m01s`) | **`91.7%`** | `p=0.7744` (**`23%` faster**) |
 
+*Note on `gpqa_diamond` (`172/198` vs `174/198` at `max_tokens=16384`): `Strata-AGX` closes `</think>` at ~60% of `max_tokens` (`~9,830` reasoning tokens) vs. Vanilla's ~75% (`~12,288`), finishing `23%` faster (`25m01s` vs `32m34s`). Without the `16384` cap (`epochs=3, temp=0.7`), `Strata-AGX` scores `91.08%`.*
+
 ### 8-Suite `inspect_evals` (`epochs=3`, `temp=0.7`) & Track Gates
 
 | Suite | Samples (`N×epochs`) | Accuracy | Stderr |
@@ -103,7 +105,7 @@ Apples-to-apples `--limit 50` comparison on identical `Qwen3.8-Flash-Next IQ3_S`
 ### Serving & Gateway Contract Gates
 
 - **`agx_gateway_contract_gate.py --mode live`:** `8/8 PASS` (`server_5xx_count = 0`).
-- **`agx_scheduler_fairness_gate.py --mode live` (`ec52ed8f`):** `10/11` checks pass (`64/64` completed, `0` starvation, `0` leaks, `interactive_ttft_p95_ms = 1167.12 ms` vs `<= 1500 ms` SLO, `sd_homogeneous_tok_s = 352.58 tok/s`, `mpd_tok_s = 269.11 tok/s` vs `280.0` floor).
+- **`agx_scheduler_fairness_gate.py --mode live` (`9c65862ca`, `STRATA_WARM_DELTA_CKPT_MIN=1024`):** **`11/11 PASS`** (`0` starvation, `0` leaks, `interactive_ttft_p95_ms = 940.66 ms` vs `<= 1500 ms` SLO, `pooled_interactive_itl_p95_ms = 34.69 ms`, `sd_homogeneous_tok_s = 314.20 tok/s`, `mpd_tok_s = 285.60 tok/s` vs `280.0` floor).
 - **`aiperf_w1_w4_runner.py --mode live-docker --workload W1` (`n_steady=16`):** `0` HTTP 5xx, `completed_qps = 0.683`, `ttft_p50 = 261.6 ms`, `ttft_p95 = 925.6 ms`, `itl_p50 = 5.65 ms`, `itl_p95 = 9.30 ms`, `slo_attainment = 0.50`.
 
 ---
