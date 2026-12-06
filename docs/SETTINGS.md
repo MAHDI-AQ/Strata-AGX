@@ -547,10 +547,11 @@ engine settings register above. They are off unless set; with them unset the ima
 
 These switches are read by the Python serving router and batch-admission coordinator (`terminal/serve/server.py` and
 `terminal/serve/session_router.py`), not the C++ engine, so they are not listed in `terminal/data/settings-register.json`.
-All eight default to off (`0`), keeping the unflagged serving path byte-identical.
+All nine default to off (`0`), keeping the unflagged serving path byte-identical.
 
 | Setting | Value | Default | Effect |
 |---|---|---|---|
+| `STRATA_ADMIT_INTERLEAVE_AGED` | on / off | off | `1` interleaves aged heavy turns (`>= STRATA_ADMIT_MAX_WAIT_S`) 1-for-1 with waiting interactive short turns in `_admit_next()` (`1 aged heavy -> 1 short -> 1 aged heavy`) so simultaneous heavy aging bursts never stack multiple heavy prefills ahead of interactive short turns. |
 | `STRATA_BADMIT_HEAVY_MAX_DELTA` | number | `0` | Opt-in aggregate delta token cap for heavy-only `BADMIT` cohorts (`> 512` delta tokens and `>= 32768` prompt tokens when no interactive short turns are waiting, for example `4096` to pack 4x `1024`-token heavy warm turns into one `BADMIT`). `0` keeps `STRATA_BATCH_ADMIT_MAX_DELTA`. Short cohorts remain strictly isolated. |
 | `STRATA_BADMIT_HEAVY_PREP_WINDOW_MS` | number | `0` | Opt-in millisecond coalescing bound (for example `40`–`50`) extending `BADMIT` cohort formation ONLY when heavy turns are waiting, zero interactive short turns are waiting, and other requests are inside `AdmissionPrepGuard` (`_pre_admit > 0`). Snaps back immediately to `STRATA_BATCH_ADMIT_WINDOW_MS` if any short turn arrives or `_pre_admit` reaches `0`. |
 | `STRATA_BADMIT_STEAL_IDLE_LEASE` | on / off | off | `1` adds a second pass to `BADMIT` cohort slot selection under `STRATA_STRICT_SESSION_LEASE=1`: after strict lease-affinity placement, remaining cohort members may steal the oldest idle (`!slot_busy`) leased slot and demote that lease cleanly to Tier-2 host RAM. |

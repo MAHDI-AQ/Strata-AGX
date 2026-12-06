@@ -538,6 +538,13 @@ except ValueError:
     ADMIT_SHORT_FIRST = 0
 ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
 ADMIT_FIFO = os.environ.get("STRATA_ADMIT_FIFO", "0").strip() == "1"
+ADMIT_INTERLEAVE_AGED = os.environ.get("STRATA_ADMIT_INTERLEAVE_AGED", "0").strip() == "1"
+
+
+def _admit_interleave_aged_on() -> bool:
+    if "STRATA_ADMIT_INTERLEAVE_AGED" in os.environ:
+        return os.environ["STRATA_ADMIT_INTERLEAVE_AGED"].strip() == "1"
+    return bool(ADMIT_INTERLEAVE_AGED)
 
 def _parse_prep_window_ms_env() -> int:
     raw = (os.environ.get("STRATA_BATCH_ADMIT_PREP_WINDOW_MS") or "").strip().lower()
@@ -637,7 +644,7 @@ def _hash_v2_prehydrate_on() -> bool:
 
 def _refresh_env_settings() -> None:
     """Re-read module-level STRATA_* globals after _main() injects cfg['env'] into os.environ."""
-    global ADMIT_SHORT_FIRST, ADMIT_MAX_WAIT_S, ADMIT_FIFO
+    global ADMIT_SHORT_FIRST, ADMIT_MAX_WAIT_S, ADMIT_FIFO, ADMIT_INTERLEAVE_AGED
     global BATCH_ADMIT, BATCH_ADMIT_WINDOW_MS, BATCH_ADMIT_MAX, BATCH_ADMIT_MAX_DELTA, BATCH_ADMIT_WAKE
     global BADMIT_STEAL_IDLE_LEASE, BATCH_ADMIT_PREP_WINDOW_MS, BADMIT_HEAVY_MAX_DELTA, BADMIT_HEAVY_PREP_WINDOW_MS
     global SLOT_HELD_FAST_META, HASH_V2_PREHYDRATE
@@ -649,6 +656,7 @@ def _refresh_env_settings() -> None:
         ADMIT_SHORT_FIRST = 0
     ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
     ADMIT_FIFO = os.environ.get("STRATA_ADMIT_FIFO", "0").strip() == "1"
+    ADMIT_INTERLEAVE_AGED = os.environ.get("STRATA_ADMIT_INTERLEAVE_AGED", "0").strip() == "1"
     try:
         BATCH_ADMIT = os.environ.get("STRATA_BATCH_ADMIT", "0").strip() == "1"
         BATCH_ADMIT_WINDOW_MS = max(0, int(os.environ.get("STRATA_BATCH_ADMIT_WINDOW_MS") or 12))
@@ -3131,34 +3139,11 @@ class StrataEngine:
                             ):
                                 pfx = hlen
                                 pfx_crc = meta_s[2]
-                            else:
-                                turn_k = meta_s[3]
-                                if (
-                                    0 < turn_k < len(t.prompt)
-                                    and turn_k < hlen
-                                    and (turn_k < 64 or _tokens_prefix64_hash64(t.prompt) == meta_s[1])
-                                    and t.prompt[turn_k - 1] == h_ref[turn_k - 1]
-                                    and t.prompt[turn_k >> 1] == h_ref[turn_k >> 1]
-                                    and t.prompt[:turn_k] == h_ref[:turn_k]
-                                ):
-                                    pfx = turn_k
-                                    pfx_crc = zlib.crc32(array.array("i", h_ref[:turn_k]).tobytes()) & 0xFFFFFFFF
                         else:
                             held = list(h_ref)
-                            if len(held) <= len(t.prompt) and t.prompt[:len(held)] == held:
+                            if t.prompt[:len(held)] == held:
                                 pfx = len(held)
                                 pfx_crc = self._get_slot_held_crc(slot, held)
-                            else:
-                                turn_id = getattr(self, "TURN_ID", -1)
-                                turn_k = self._scan_last_turn_idx(held, turn_id) if turn_id >= 0 else 0
-                                if (
-                                    0 < turn_k < len(t.prompt)
-                                    and turn_k < len(held)
-                                    and t.prompt[turn_k - 1] == held[turn_k - 1]
-                                    and t.prompt[:turn_k] == held[:turn_k]
-                                ):
-                                    pfx = turn_k
-                                    pfx_crc = zlib.crc32(array.array("i", held[:turn_k]).tobytes()) & 0xFFFFFFFF
                 if pfx == 0 and hyd > 0:
                     if hyd < len(t.prompt):
                         exp_seq = int(getattr(t.cancel, "_strata_expected_seq", 0) or 0)
@@ -3504,6 +3489,13 @@ class StrataEngine:
                             if deadline is not None and time.monotonic() >= deadline:
                                 self.ctl.release()
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            if new and ADMIT_SHORT_FIRST > 0 and _admit_interleave_aged_on():
+                                with self.slot_cv:
+                                    self._last_admitted_aged_heavy = (
+                                        ADMIT_MAX_WAIT_S > 0
+                                        and (time.monotonic() - entry[1]) >= ADMIT_MAX_WAIT_S
+                                        and self._entry_is_heavy(entry)
+                                    )
                             break
                         self.ctl.release()                  # it died (or is being restarted) while this one was getting
                         turn = False                        # the lines: not the engine this request was meant for
@@ -3622,15 +3614,53 @@ class StrataEngine:
                 return False
             return True
 
+    @staticmethod
+    def _entry_is_heavy(e) -> bool:
+        """True for heavy/long-context admission entries: uncached delta > ADMIT_SHORT_FIRST, or
+        warm heavy turns (delta > 512 on >= 32K prompt, or delta > 512 when prompt is omitted)."""
+        plen_e = e[0]
+        if ADMIT_SHORT_FIRST > 0 and plen_e > ADMIT_SHORT_FIRST:
+            return True
+        prompt_e = e[3] if len(e) > 3 else None
+        if prompt_e is not None:
+            return plen_e > 512 and len(prompt_e) >= 32768
+        return plen_e > 512
+
     def _admit_next(self):
         """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
         next - one whose prompt is at most that long (it reads little) before a longer one, in arrival order within
         each; a longer one that has waited STRATA_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).
+        With STRATA_ADMIT_INTERLEAVE_AGED=1, aged heavy turns interleave 1-for-1 with waiting short turns so
+        simultaneous aging bursts never stack multiple heavy prefills ahead of interactive short turns.
         Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
         if not ordered:
             return None
+        if _admit_interleave_aged_on() and ADMIT_MAX_WAIT_S > 0:
+            last_aged_heavy = bool(getattr(self, "_last_admitted_aged_heavy", False))
+            has_waiting_short = last_aged_heavy and any(
+                (not self._entry_is_heavy(e)) and e[0] <= ADMIT_SHORT_FIRST
+                for e in ordered
+            )
+
+            def _interleave_key(e):
+                is_heavy = self._entry_is_heavy(e)
+                is_aged = (now - e[1]) >= ADMIT_MAX_WAIT_S
+                if has_waiting_short:
+                    # Just admitted an aged heavy turn: guarantee 1 short turn runs next.
+                    if (not is_heavy) and e[0] <= ADMIT_SHORT_FIRST:
+                        return (0, e[0], e[1])
+                    if is_aged:
+                        return (1, 0, e[1])
+                    return (2 if e[0] <= ADMIT_SHORT_FIRST else 3, e[0], e[1])
+                if is_aged and is_heavy:
+                    return (0, 0, e[1])
+                if e[0] <= ADMIT_SHORT_FIRST or is_aged:
+                    return (0, e[0] if not is_aged else 0, e[1])
+                return (1, 0, e[1])
+
+            return min(ordered, key=_interleave_key)
         return min(
             ordered,
             key=lambda e: (
