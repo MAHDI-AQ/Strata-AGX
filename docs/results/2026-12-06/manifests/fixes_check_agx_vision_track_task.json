@@ -1,0 +1,35 @@
+{
+  "schema_version": "agx-provenance-manifest/v1",
+  "eval_filename": "2026-12-06T05-22-43-00-00_agx-vision-track-task_Jip9ci7swwbXfgJcHUgmJb.eval",
+  "eval_sha256": "b2640a926816cf2f8fe93e4f76e7f1d4e9808ebae501367c21c290a03f7a10a2",
+  "task": "agx_vision_track_task",
+  "model": "openai/qwen3.8-flash-next-iq3_s",
+  "config": {
+    "temperature": null,
+    "epochs": 1,
+    "max_connections": null,
+    "limit": 10
+  },
+  "status": "success",
+  "total_samples": 10,
+  "scores": [
+    {
+      "name": "deterministic_exact_answer_scorer",
+      "accuracy": 0.9,
+      "stderr": null,
+      "scored_samples": 10,
+      "unscored_samples": 0
+    }
+  ],
+  "model_usage": {
+    "openai/qwen3.8-flash-next-iq3_s": {
+      "input_tokens": 3225,
+      "output_tokens": 35232,
+      "total_tokens": 38457,
+      "reasoning_tokens": 35202
+    }
+  },
+  "started_at": "2026-12-06T05:22:43+00:00",
+  "completed_at": "2026-12-06T05:25:45+00:00",
+  "command": ""
+}

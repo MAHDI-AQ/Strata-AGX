@@ -1,0 +1,36 @@
+{
+  "schema_version": "agx-provenance-manifest/v1",
+  "eval_filename": "2026-12-06T04-30-03-00-00_bbh_hCvYtmEmrfU96i8FNw7cqZ.eval",
+  "eval_sha256": "b22a4a3fb87d3d77f7969513398360be3009beaab7cba02232aa47489d369ea2",
+  "task": "inspect_evals/bbh",
+  "model": "openai/qwen3.8-flash-next-iq3_s",
+  "config": {
+    "temperature": null,
+    "epochs": 3,
+    "max_connections": null,
+    "limit": 500
+  },
+  "status": "success",
+  "total_samples": 1500,
+  "scores": [
+    {
+      "name": "bbh_scorer",
+      "accuracy": 0.9040000000000004,
+      "stderr": 0.01179744432997125,
+      "scored_samples": 500,
+      "unscored_samples": 0
+    }
+  ],
+  "model_usage": {
+    "openai/qwen3.8-flash-next-iq3_s": {
+      "input_tokens": 752638,
+      "output_tokens": 1728545,
+      "total_tokens": 2483486,
+      "input_tokens_cache_read": 2303,
+      "reasoning_tokens": 1719497
+    }
+  },
+  "started_at": "2026-12-06T04:30:03+00:00",
+  "completed_at": "2026-12-06T05:14:58+00:00",
+  "command": ""
+}

@@ -1,0 +1,36 @@
+{
+  "schema_version": "agx-provenance-manifest/v1",
+  "eval_filename": "2026-12-06T01-48-58-00-00_arc-challenge_cnPRKbvmbveApFDdYgKSuT.eval",
+  "eval_sha256": "84b99fde1cd5f7411db0b7f4d49f683c7a9d0757564e515905f6b8b56ca3ec22",
+  "task": "inspect_evals/arc_challenge",
+  "model": "openai/qwen3.8-flash-next-iq3_s",
+  "config": {
+    "temperature": null,
+    "epochs": 3,
+    "max_connections": null,
+    "limit": 500
+  },
+  "status": "success",
+  "total_samples": 1500,
+  "scores": [
+    {
+      "name": "choice",
+      "accuracy": 0.982,
+      "stderr": 0.005800129759987064,
+      "scored_samples": 500,
+      "unscored_samples": 0
+    }
+  ],
+  "model_usage": {
+    "openai/qwen3.8-flash-next-iq3_s": {
+      "input_tokens": 237388,
+      "output_tokens": 227646,
+      "total_tokens": 466041,
+      "input_tokens_cache_read": 1007,
+      "reasoning_tokens": 218646
+    }
+  },
+  "started_at": "2026-12-06T01:48:58+00:00",
+  "completed_at": "2026-12-06T01:58:31+00:00",
+  "command": ""
+}

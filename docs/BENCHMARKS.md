@@ -32,6 +32,41 @@ PYTHONPATH=terminal python3 terminal/benchmarks/serving_eval/agx_gateway_contrac
 
 ---
 
+## 2026-12-06: Paired Full-Split Parity & Multi-Epoch `inspect_evals` Scorecard
+
+Provenance manifests (`<5 KB` JSON extracted via `publish_scorecard.py`) and cited external baselines are archived at [results/2026-12-06/manifests/](results/2026-12-06/manifests/) and [results/2026-12-06/sources.json](results/2026-12-06/sources.json).
+
+### Paired Deterministic (`temp=0.0`, `epochs=1`, `seed=42`, `max_tokens=16384`) Full-Split McNemar Table
+
+| Suite | Samples | Upstream Vanilla (`58ee32277`, `IQ3_S`) | `Strata-AGX` (`IQ3_S`) | Cited Native (`BF16`) | McNemar `p` / Notes |
+| --- | --- | --- | --- | --- | --- |
+| `aime2025` | `30` | `86.7%` | **`90.0%`** | — | `p=1.0000` (`+3.3` pts) |
+| `humaneval` | `164` | `96.3%` | **`98.2%`** | — | `p=0.3750` (`+1.9` pts) |
+| `gpqa_diamond` | `198` | `87.9%` (`32m34s`) | **`86.9%`** (`25m01s`) | **`91.7%`** | `p=0.7744` (**`23%` faster**) |
+
+### 8-Suite `inspect_evals` (`epochs=3`, `temp=0.7`) & Track Gates
+
+| Suite | Samples (`N×epochs`) | Accuracy | Stderr |
+| --- | --- | --- | --- |
+| `inspect_evals/gpqa_diamond` | `594` (`198×3`) | **`91.08%`** | `±1.84%` |
+| `inspect_evals/aime2025` | `90` (`30×3`) | **`98.89%`** | `±1.11%` |
+| `inspect_evals/humaneval` | `492` (`164×3`) | **`97.76%`** | `±0.92%` |
+| `inspect_evals/mbpp` | `771` (`257×3`) | **`97.80%`** | `±0.71%` |
+| `inspect_evals/gsm8k` | `1,500` (`500×3`) | **`98.00%`** | `±0.56%` |
+| `inspect_evals/arc_challenge` | `1,500` (`500×3`) | **`98.20%`** | `±0.58%` |
+| `inspect_evals/mmlu_pro` | `1,500` (`500×3`) | **`87.13%`** | `±1.36%` |
+| `inspect_evals/bbh` | `1,500` (`500×3`) | **`90.40%`** | `±1.18%` |
+| `agx_vision_track_task` | `10` (`10×1`) | **`90.0%`** | — |
+| `agx_tier3_locodiff_task` | `20` (`20×1`) | **`80.0%`** | — |
+
+![3-Way Parity: Upstream Vanilla vs Strata-AGX vs Cited Native BF16](assets/3way_parity_vanilla_vs_agx_vs_native.svg)
+
+![Multi-Epoch Inspect Evals Scorecard](assets/inspect_evals_3epoch_scorecard.svg)
+
+![Serving Throughput and TTFT p95 Latency](assets/serving_throughput_latency.svg)
+
+---
+
 ## 2026-12-05: Frontier QA & Serving Hardening Scorecard
 
 Verified end-to-end through the OpenAI-compatible gateway against `Qwen3.8-Flash-Next IQ3_S` (`4× RTX 4090`, `320K` resident KV pool, `512K` context):

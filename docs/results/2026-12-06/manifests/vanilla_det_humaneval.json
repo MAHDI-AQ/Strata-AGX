@@ -1,0 +1,35 @@
+{
+  "schema_version": "agx-provenance-manifest/v1",
+  "eval_filename": "2026-12-06T17-38-47-00-00_humaneval_6ynxxBajzs8uwz4833fNJo.eval",
+  "eval_sha256": "f9761c987a9ddd98d8fe3775ea5de37e7d53cb73db05244af2503c8fdadc9ab6",
+  "task": "inspect_evals/humaneval",
+  "model": "openai/vanilla-58ee32277-iq3_s",
+  "config": {
+    "temperature": null,
+    "epochs": 1,
+    "max_connections": null,
+    "limit": null
+  },
+  "status": "success",
+  "total_samples": 164,
+  "scores": [
+    {
+      "name": "verify",
+      "accuracy": 0.9634146341463414,
+      "stderr": 0.014705050436414693,
+      "scored_samples": 164,
+      "unscored_samples": 0
+    }
+  ],
+  "model_usage": {
+    "openai/vanilla-58ee32277-iq3_s": {
+      "input_tokens": 36408,
+      "output_tokens": 178056,
+      "total_tokens": 214464,
+      "reasoning_tokens": 162954
+    }
+  },
+  "started_at": "2026-12-06T17:38:47+00:00",
+  "completed_at": "2026-12-06T17:44:49+00:00",
+  "command": ""
+}

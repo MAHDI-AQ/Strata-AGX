@@ -83,6 +83,30 @@ Measured on `4× RTX 4090` (`sm_89`, `8×512K` max context with `320K` shared re
 
 ---
 
+## Benchmarks & Reproducibility
+
+### Paired Deterministic Full-Split Parity (`temp=0.0`, `epochs=1`, `seed=42`, `max_tokens=16384`)
+
+| Suite | Samples | Upstream Vanilla (`58ee32277`, `IQ3_S`) | `Strata-AGX` (`IQ3_S`) | Cited Native (`BF16`) | McNemar `p` / Speedup |
+| --- | --- | --- | --- | --- | --- |
+| `aime2025` | `30` | `86.7%` | **`90.0%`** | — | `p=1.0000` (`+3.3` pts) |
+| `humaneval` | `164` | `96.3%` | **`98.2%`** | — | `p=0.3750` (`+1.9` pts) |
+| `gpqa_diamond` | `198` | `87.9%` (`32m34s`) | **`86.9%`** (`25m01s`) | **`91.7%`** | `p=0.7744` (**`23%` faster**) |
+
+### Multi-Epoch `inspect_evals` (`epochs=3`, `temp=0.7`) & Track Gates
+
+- **8-Suite `inspect_evals` (`epochs=3, temp=0.7`):** `gpqa-diamond` **`91.08%`** (`594` samples), `aime2025` **`98.89%`** (`90`), `humaneval` **`97.76%`** (`492`), `mbpp` **`97.80%`** (`771`), `gsm8k` **`98.00%`** (`1,500`), `arc-challenge` **`98.20%`** (`1,500`), `mmlu-pro` **`87.13%`** (`1,500`), `bbh` **`90.40%`** (`1,500`).
+- **Multimodal & Long-Context Diff Gates:** `agx_vision_track_task` **`90.0%`** (`10` samples), `agx_tier3_locodiff_task` **`80.0%`** (`20` samples).
+- **Provenance & Cited Baselines:** [docs/results/2026-12-06/manifests/](docs/results/2026-12-06/manifests/) and [docs/results/2026-12-06/sources.json](docs/results/2026-12-06/sources.json).
+
+![3-Way Parity: Upstream Vanilla vs Strata-AGX vs Cited Native BF16](docs/assets/3way_parity_vanilla_vs_agx_vs_native.svg)
+
+![Multi-Epoch Inspect Evals Scorecard](docs/assets/inspect_evals_3epoch_scorecard.svg)
+
+![Serving Throughput and TTFT p95 Latency](docs/assets/serving_throughput_latency.svg)
+
+---
+
 ## How Quality & Safety Are Verified
 
 Speedups are only accepted if they pass offline and live correctness gates:

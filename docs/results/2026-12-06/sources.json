@@ -1,0 +1,20 @@
+{
+  "baselines": [
+    {
+      "model": "Qwen3.8-Flash-Next (Native BF16)",
+      "benchmark": "gpqa_diamond",
+      "value": 0.917,
+      "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+      "retrieved_utc": "2026-12-06T01:29:00Z",
+      "notes": "Official model card reported GPQA-Diamond score (91.7%)."
+    },
+    {
+      "model": "Qwen3.8-Flash-Next (Native BF16)",
+      "benchmark": "livecodebench_v6",
+      "value": 0.919,
+      "source_url": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+      "retrieved_utc": "2026-12-06T01:29:00Z",
+      "notes": "Official model card reported LiveCodeBench v6 score (91.9%)."
+    }
+  ]
+}
