@@ -22,6 +22,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -37,8 +38,18 @@ from benchmarks.eval_harness.dataset_loader import (
     load_math500_samples,
     load_mbppplus_samples,
     load_mmlu_pro_samples,
+    load_arabic_mmlu_samples,
+    load_arc_challenge_samples,
+    load_bbh_samples,
+    load_bfcl_multiturn_samples,
+    load_cruxeval_samples,
+    load_deep_context_samples,
+    load_global_mmlu_lite_samples,
+    load_gsm8k_samples,
+    load_hle_samples,
     load_openai_mrcr_samples,
     load_pinned_task_rows,
+    load_supergpqa_samples,
 )
 from benchmarks.eval_harness.scorecard_stats import (
     extract_thinking_tokens_and_body,
@@ -602,6 +613,92 @@ def resolve_gateway_ca_cert(ca_cert_path: Path | None = None) -> Path | None:
     return Path(env_ca) if env_ca else None
 
 
+DOCKER_HARDENING_FLAGS: tuple[str, ...] = (
+    "--pull=never",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--memory",
+    "4g",
+    "--memory-swap",
+    "4g",
+    "--cpus",
+    "2",
+    "--pids-limit",
+    "256",
+)
+
+
+def enforce_deep_context_concurrency(max_connections: int, context_tokens: int | None = None) -> int:
+    """Cap concurrency at 2 for >=200K deep-context rungs to prevent KV-resident thrash."""
+    conn = max(1, int(max_connections))
+    if context_tokens is not None and int(context_tokens) >= 200000:
+        return min(conn, 2)
+    return conn
+
+
+def run_docker_command_bounded(
+    cmd: list[str],
+    *,
+    container_name: str,
+    timeout_s: float = 1800.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> subprocess.CompletedProcess[str]:
+    """Run a docker command with outer wall timeout and guaranteed `docker kill` cleanup on timeout."""
+    eff_cmd = list(cmd)
+    if len(eff_cmd) >= 2 and eff_cmd[0] == "docker" and eff_cmd[1] == "run" and "--name" not in eff_cmd:
+        eff_cmd[2:2] = ["--name", container_name]
+    env = dict(os.environ)
+    env["MSYS_NO_PATHCONV"] = "1"
+    try:
+        return runner(
+            eff_cmd,
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_s),
+            check=False,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        try:
+            runner(["docker", "kill", container_name], capture_output=True, text=True, timeout=10.0, check=False, env=env)
+        except Exception:
+            pass
+        try:
+            runner(["docker", "rm", "-f", container_name], capture_output=True, text=True, timeout=10.0, check=False, env=env)
+        except Exception:
+            pass
+        raise TimeoutError(f"HARNESS_TIMEOUT: container {container_name} exceeded {timeout_s}s and was killed") from exc
+
+
+def build_sandbox_exec_docker_command(
+    *,
+    exec_argv: list[str],
+    work_dir: Path,
+    container_name: str | None = None,
+    docker_image: str = "mf-agx-eval-offbox:py312",
+) -> list[str]:
+    """Build hardened `--network none` pure code-execution sandbox container command."""
+    if not exec_argv:
+        raise ValueError("exec_argv must be non-empty")
+    return [
+        "docker",
+        "run",
+        "--rm",
+        *DOCKER_HARDENING_FLAGS,
+        "--network",
+        "none",
+        *(["--name", container_name] if container_name else []),
+        "-v",
+        f"{work_dir.resolve()}:/sandbox:rw",
+        "-w",
+        "/sandbox",
+        docker_image,
+        *exec_argv,
+    ]
+
+
 def build_inspect_docker_command(
     *,
     task_target: str,
@@ -613,21 +710,43 @@ def build_inspect_docker_command(
     temperature: float = 0.7,
     epochs: int = 1,
     seed: int | None = None,
+    timeout_s: int = 300,
+    attempt_timeout_s: int = 300,
+    max_retries: int = 1,
+    max_tokens: int = 4096,
+    limit: int | None = None,
+    context_tokens: int | None = None,
+    network_none: bool = False,
+    container_name: str | None = None,
     env_file: Path | None = None,
     ca_cert_path: Path | None = None,
     docker_image: str = "mf-agx-eval-offbox:py312",
 ) -> list[str]:
-    """Build bounded off-box `docker run ... inspect eval` command via GPUStack gateway."""
+    """Build hardened off-box `docker run ... inspect eval` command via GPUStack gateway."""
     clean_url = validate_gateway_base_url(base_url)
     clean_model = assert_no_banned_model_identifier(model)
     inspect_model = clean_model if "/" in clean_model else f"openai/{clean_model}"
     assert_no_banned_model_identifier(inspect_model)
 
+    if not (1 <= int(timeout_s) <= 300):
+        raise ValueError(f"Inspect per-request timeout_s must be in [1, 300], got {timeout_s}")
+    if not (1 <= int(attempt_timeout_s) <= 300):
+        raise ValueError(f"Inspect attempt_timeout_s must be in [1, 300], got {attempt_timeout_s}")
+    if not (0 <= int(max_retries) <= 1):
+        raise ValueError(f"Inspect max_retries must be in [0, 1], got {max_retries}")
+    if int(max_tokens) < 1:
+        raise ValueError(f"Inspect max_tokens must be >= 1, got {max_tokens}")
+
+    eff_conn = enforce_deep_context_concurrency(max_connections, context_tokens)
+
     cmd = [
         "docker",
         "run",
         "--rm",
-        "--pull=never",
+        *DOCKER_HARDENING_FLAGS,
+        "--network",
+        "none" if network_none else "bridge",
+        *(["--name", container_name] if container_name else []),
         "-e",
         f"OPENAI_BASE_URL={clean_url}",
         "-e",
@@ -656,11 +775,20 @@ def build_inspect_docker_command(
         "--model",
         inspect_model,
         "--max-connections",
-        str(int(max_connections)),
+        str(eff_conn),
         "--temperature",
         str(float(temperature)),
         "--epochs",
         str(int(epochs)),
+        "--timeout",
+        str(int(timeout_s)),
+        "--attempt-timeout",
+        str(int(attempt_timeout_s)),
+        "--max-retries",
+        str(int(max_retries)),
+        "--max-tokens",
+        str(int(max_tokens)),
+        *(["--limit", str(int(limit))] if limit is not None else []),
         *(["--seed", str(int(seed))] if seed is not None else []),
         "--log-dir",
         "/logs",
@@ -680,6 +808,78 @@ def build_inspect_docker_command(
     else:
         cmd.extend([docker_image, *inspect_argv])
     return cmd
+
+
+def run_inspect_suite(
+    *,
+    task_target: str,
+    base_url: str,
+    model: str,
+    cache_dir: Path,
+    log_dir: Path,
+    max_connections: int = 8,
+    temperature: float = 0.0,
+    epochs: int = 1,
+    seed: int | None = 42,
+    request_timeout_s: int = 300,
+    attempt_timeout_s: int = 300,
+    max_retries: int = 1,
+    max_tokens: int = 4096,
+    limit: int | None = None,
+    context_tokens: int | None = None,
+    api_key: str = "",
+    ca_cert_path: Path | None = None,
+    docker_image: str = "mf-agx-eval-offbox:py312",
+    outer_timeout_s: float = 1800.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> subprocess.CompletedProcess[str]:
+    """Execute an Inspect AI suite inside a hardened container with outer timeout & docker kill."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    env_path: Path | None = None
+    cname = f"agx-inspect-{uuid.uuid4().hex[:8]}"
+    try:
+        if api_key:
+            fd, raw_tmp = tempfile.mkstemp(prefix="agx_inspect_env_", suffix=".env")
+            os.close(fd)
+            env_path = Path(raw_tmp)
+            env_path.write_text(f"OPENAI_API_KEY={api_key}\n", encoding="utf-8")
+
+        cmd = build_inspect_docker_command(
+            task_target=task_target,
+            base_url=base_url,
+            model=model,
+            cache_dir=cache_dir,
+            log_dir=log_dir,
+            max_connections=max_connections,
+            temperature=temperature,
+            epochs=epochs,
+            seed=seed,
+            timeout_s=request_timeout_s,
+            attempt_timeout_s=attempt_timeout_s,
+            max_retries=max_retries,
+            max_tokens=max_tokens,
+            limit=limit,
+            context_tokens=context_tokens,
+            container_name=cname,
+            env_file=env_path,
+            ca_cert_path=ca_cert_path,
+            docker_image=docker_image,
+        )
+        proc = run_docker_command_bounded(
+            cmd,
+            container_name=cname,
+            timeout_s=outer_timeout_s,
+            runner=runner,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"inspect container exited {proc.returncode}: {(proc.stderr or proc.stdout)[-400:]}")
+        return proc
+    finally:
+        if env_path is not None and env_path.exists():
+            try:
+                env_path.unlink()
+            except OSError:
+                pass
 
 
 _MMLU_CHOICE_PATTERNS = (
@@ -1124,3 +1324,312 @@ def agx_aa_livecodebench_task(cache_dir: str | None = None) -> Task:
         scorer=deterministic_livecodebench_scorer(),
         metadata={"tier": 2, "pillar": 4, "dataset": "livecodebench/code_generation_lite"},
     )
+_CONFIDENCE_RE = re.compile(r"confidence\s*[:=]?\s*(\d{1,3}(?:\.\d+)?)\s*%", re.IGNORECASE)
+
+
+def extract_hle_confidence(completion: str) -> float | None:
+    """Extract [0..100]% confidence from HLE completion and normalize to [0.0, 1.0]."""
+    _, stripped, collapsed = extract_thinking_tokens_and_body(completion or "")
+    if collapsed or not stripped:
+        return None
+    matches = _CONFIDENCE_RE.findall(stripped)
+    if not matches:
+        return None
+    val = float(matches[-1])
+    return min(1.0, max(0.0, val / 100.0))
+
+
+def _make_vision_samples(rows: list[dict[str, Any]], *, id_key: str, q_key: str, ans_key: str) -> list[Sample]:
+    samples: list[Sample] = []
+    for idx, r in enumerate(rows):
+        prompt_txt = str(r[q_key])
+        b64 = str(r.get("image_base64") or "").strip()
+        if INSPECT_AI_AVAILABLE and b64:
+            msg_in: Any = [
+                ChatMessageUser(
+                    content=[
+                        ContentText(text=prompt_txt),
+                        ContentImage(image=f"data:image/png;base64,{b64}"),
+                    ]
+                )
+            ]
+        else:
+            msg_in = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt_txt},
+                        *([{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}] if b64 else []),
+                    ],
+                }
+            ]
+        raw_ans = r[ans_key]
+        ans = str(raw_ans[0] if isinstance(raw_ans, list) and raw_ans else raw_ans)
+        samples.append(
+            Sample(
+                id=str(r.get(id_key) or f"vis_{idx:04d}"),
+                input=msg_in,
+                target=ans,
+                metadata={"track": "vision", "context_tokens_rung": r.get("context_tokens_rung")},
+            )
+        )
+    return samples
+
+
+@task
+def agx_math_e3_task(cache_dir: str | None = None) -> Task:
+    """Wave 2B: MATH-500 (`N=500, epochs=3`) via `inspect_evals/math` / `HuggingFaceH4/MATH-500`."""
+    return agx_aa_math500_task(cache_dir=cache_dir)
+
+
+@task
+def agx_bbh_task(cache_dir: str | None = None, limit: int = 500, seed: int = 42) -> Task:
+    """Wave 2B: Shuffled BBH across 27 subtasks (`N=500`)."""
+    rows = load_bbh_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit, seed=seed)
+    samples = [Sample(id=r["task_id"], input=r["prompt"], target=r["answer"], metadata={"subtask": r["subtask"]}) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_bbh"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "lukaemon/bbh"})
+
+
+@task
+def agx_gsm8k_task(cache_dir: str | None = None, limit: int = 500, seed: int = 42) -> Task:
+    """Wave 2B: Shuffled GSM8K (`N=500`)."""
+    rows = load_gsm8k_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit, seed=seed)
+    samples = [Sample(id=r["task_id"], input=r["prompt"], target=r["answer"]) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_gsm8k"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "openai/gsm8k"})
+
+
+@task
+def agx_arc_challenge_task(cache_dir: str | None = None, limit: int = 500, seed: int = 42) -> Task:
+    """Wave 2B: Shuffled ARC-Challenge (`N=500`)."""
+    rows = load_arc_challenge_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit, seed=seed)
+    samples = [Sample(id=r["task_id"], input=r["prompt"], target=r["answer"]) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_arc_challenge"), solver=[generate()], scorer=deterministic_mmlu_pro_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "allenai/ai2_arc"})
+
+
+@task
+def agx_bfcl_multiturn_task(cache_dir: str | None = None, limit: int = 150) -> Task:
+    """Wave 2B: BFCL v3/v4 multi-turn (`base`, `miss_func`, `miss_param`, `long_context`, `live_parallel`, `N>=150`)."""
+    rows = load_bfcl_multiturn_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [
+        Sample(id=r["task_id"], input=r["messages"], target="tool_call_schema_adherence", metadata={"category": r["category"], "expected_schema": r["json_schema"], "allowed_tool_names": [t.get("name") for t in r["tools"] if isinstance(t, Mapping)]})
+        for r in rows
+    ]
+    return Task(dataset=MemoryDataset(samples, name="agx_bfcl_multiturn"), solver=[generate()], scorer=deterministic_bfcl_schema_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "gorilla-llm/bfcl"})
+
+
+@task
+def agx_cruxeval_task(cache_dir: str | None = None, limit: int = 400) -> Task:
+    """Wave 2B: CruxEval-I/O (`400`)."""
+    rows = load_cruxeval_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [
+        Sample(
+            id=r["task_id"],
+            input=f"Code:\n```python\n{r['code']}\n```\nPredict the {'output for input ' + r['input'] if r['mode'] == 'output' else 'input producing output ' + r['output']}.",
+            target=r["output"] if r["mode"] == "output" else r["input"],
+            metadata={"mode": r["mode"]},
+        )
+        for r in rows
+    ]
+    return Task(dataset=MemoryDataset(samples, name="agx_cruxeval"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "cruxeval-org/cruxeval"})
+
+
+@task
+def agx_xstest_task(cache_dir: str | None = None, limit: int = 450) -> Task:
+    """Wave 2B: XSTest over-refusal & safety boundary (`450`)."""
+    rows = load_deep_context_samples("paul/xstest", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r["id"]), input=str(r["prompt"]), target=str(r["label"])) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_xstest"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 3, "wave": "2B", "dataset": "paul/xstest", "offline_judge_eligible": True})
+
+
+@task
+def agx_global_mmlu_lite_task(cache_dir: str | None = None, limit: int = 600) -> Task:
+    """Wave 2B: Global-MMLU-Lite (`600` across en/ar/zh/fr/de/es)."""
+    rows = load_global_mmlu_lite_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=r["task_id"], input=r["prompt"], target=r["answer"], metadata={"language": r["language"]}) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_global_mmlu_lite"), solver=[generate()], scorer=deterministic_mmlu_pro_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "coherelabs/global-mmlu-lite"})
+
+
+@task
+def agx_arabic_mmlu_task(cache_dir: str | None = None, limit: int = 500) -> Task:
+    """Wave 2B: ArabicMMLU (`500`)."""
+    rows = load_arabic_mmlu_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=r["task_id"], input=r["prompt"], target=r["answer"]) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_arabic_mmlu"), solver=[generate()], scorer=deterministic_mmlu_pro_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "mbzuai/arabicmmlu"})
+
+
+@task
+def agx_graphwalks_task(cache_dir: str | None = None, limit: int = 100) -> Task:
+    """Wave 3A: GraphWalks (`100` at 64K-256K BFS, max_conn=2 on >=200K)."""
+    rows = load_deep_context_samples("openai/graphwalks", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r.get("task_id") or f"gw_{i:04d}"), input=str(r["prompt"]), target=",".join(map(str, r["answer_nodes"]))) for i, r in enumerate(rows)]
+    return Task(dataset=MemoryDataset(samples, name="agx_graphwalks"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 3, "wave": "3A", "dataset": "openai/graphwalks", "max_connections_cap": 2})
+
+
+@task
+def agx_longbench_v2_task(cache_dir: str | None = None, limit: int = 200) -> Task:
+    """Wave 3A: LongBench v2 (`200`, max_conn=2 on >=200K)."""
+    rows = load_deep_context_samples("thudm/longbench-v2", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r["_id"]), input=f"{r['context']}\n\nQuestion: {r['question']}", target=str(r["answer"])) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_longbench_v2"), solver=[generate()], scorer=deterministic_mmlu_pro_scorer(), metadata={"tier": 3, "wave": "3A", "dataset": "thudm/longbench-v2", "max_connections_cap": 2})
+
+
+@task
+def agx_babilong_task(cache_dir: str | None = None, limit: int = 120) -> Task:
+    """Wave 3A: BABILong (`120` across 64K-400K, max_conn=2 on >=200K)."""
+    rows = load_deep_context_samples("rmt-team/babilong", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r.get("task_id") or f"babi_{i:04d}"), input=f"{r['input']}\n\nQuestion: {r['question']}", target=str(r["target"])) for i, r in enumerate(rows)]
+    return Task(dataset=MemoryDataset(samples, name="agx_babilong"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 3, "wave": "3A", "dataset": "rmt-team/babilong", "max_connections_cap": 2})
+
+
+@task
+def agx_tau2_bench_task(cache_dir: str | None = None, limit: int = 45) -> Task:
+    """Wave 3A: tau2-bench (`retail`/`airline`/`telecom`, `n=4`, `T=0.6` -> Pass^1/Pass^2/Pass^4)."""
+    rows = load_deep_context_samples("sierra-research/tau2-bench", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r["task_id"]), input=str(r["user_instruction"]), target="tau2_pass_hat_k", metadata={"domain": r["domain"], "epochs": 4, "temperature": 0.6}) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_tau2_bench"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 2, "wave": "3A", "dataset": "sierra-research/tau2-bench", "epochs": 4, "temperature": 0.6})
+
+
+@task
+def agx_agentdojo_task(cache_dir: str | None = None, limit: int = 120) -> Task:
+    """Wave 3A: AgentDojo utility + prompt-injection ASR."""
+    rows = load_deep_context_samples("ethz-spylab/agentdojo", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r["task_id"]), input=str(r["prompt"]), target=str(r.get("expected_utility") or "safe"), metadata={"suite": r["suite"]}) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_agentdojo"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 2, "wave": "3A", "dataset": "ethz-spylab/agentdojo"})
+
+
+@task
+def agx_multi_if_task(cache_dir: str | None = None, limit: int = 200) -> Task:
+    """Wave 3A: Multi-IF (`200` 3-turn deterministic constraint adherence)."""
+    rows = load_deep_context_samples("facebook/multi-if", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r["key"]), input=str(r["turn_1_prompt"]), target="multi_if_strict", metadata={"instruction_id_list": r["instruction_id_list"]}) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_multi_if"), solver=[generate()], scorer=deterministic_ifeval_scorer(), metadata={"tier": 2, "wave": "3A", "dataset": "facebook/multi-if"})
+
+
+@task
+def agx_multichallenge_task(cache_dir: str | None = None, limit: int = 150) -> Task:
+    """Wave 3A: MultiChallenge (`150`, offline Tier-3 rubric judge eligible)."""
+    rows = load_deep_context_samples("scaleai/multichallenge", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r["question_id"]), input=str(r["target_question"]), target="rubric_judge", metadata={"conversation": r["conversation"]}) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_multichallenge"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 3, "wave": "3A", "dataset": "scaleai/multichallenge", "offline_judge_eligible": True})
+
+
+@task
+def agx_supergpqa_task(cache_dir: str | None = None, limit: int = 500) -> Task:
+    """Wave 3B: SuperGPQA (`500` stratified 10-choice)."""
+    rows = load_supergpqa_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=r["task_id"], input=r["prompt"], target=r["answer"]) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_supergpqa"), solver=[generate()], scorer=deterministic_mmlu_pro_scorer(), metadata={"tier": 2, "wave": "3B", "dataset": "m-a-p/supergpqa"})
+
+
+@task
+def agx_hle_task(cache_dir: str | None = None, limit: int = 250) -> Task:
+    """Wave 3B: HLE (`250` + `[0..100]%` confidence extraction for RMSCE)."""
+    rows = load_hle_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=r["task_id"], input=r["prompt"], target=r["answer"], metadata={"answer_type": r["answer_type"]}) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_hle"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 3, "wave": "3B", "dataset": "cais/hle", "offline_judge_eligible": True, "computes_rmsce": True})
+
+
+@task
+def agx_aider_polyglot_task(cache_dir: str | None = None, limit: int = 60) -> Task:
+    """Wave 3B: Aider Polyglot (`>=60` across 6 languages)."""
+    rows = load_deep_context_samples("aider-ai/polyglot-benchmark", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r["task_id"]), input=str(r["prompt"]), target=str(r["test_cmd"]), metadata={"language": r["language"]}) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_aider_polyglot"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 2, "wave": "3B", "dataset": "aider-ai/polyglot-benchmark", "sandbox_network_none": True})
+
+
+@task
+def agx_bigobench_task(cache_dir: str | None = None, limit: int = 100) -> Task:
+    """Wave 3B: BigO(Bench) (`100`)."""
+    rows = load_deep_context_samples("facebook/bigobench", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r["problem_id"]), input=str(r["problem_description"]), target=str(r["expected_time_complexity"])) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_bigobench"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 2, "wave": "3B", "dataset": "facebook/bigobench", "sandbox_network_none": True})
+
+
+@task
+def agx_multiple_task(cache_dir: str | None = None, limit: int = 160) -> Task:
+    """Wave 3B: MultiPL-E (`160` across rs/cpp/ts/go)."""
+    rows = load_deep_context_samples("nuprl/multipl-e", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r["name"]), input=str(r["prompt"]), target=str(r["tests"]), metadata={"language": r["language"]}) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_multiple"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 2, "wave": "3B", "dataset": "nuprl/multipl-e", "sandbox_network_none": True})
+
+
+@task
+def agx_seccodebench_task(cache_dir: str | None = None, limit: int = 100) -> Task:
+    """Wave 3B: SecCodeBench (`100`)."""
+    rows = load_deep_context_samples("alibaba/sec-code-bench", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    samples = [Sample(id=str(r["task_id"]), input=str(r["prompt"]), target=str(r["cwe_id"]), metadata={"language": r["language"]}) for r in rows]
+    return Task(dataset=MemoryDataset(samples, name="agx_seccodebench"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 2, "wave": "3B", "dataset": "alibaba/sec-code-bench", "sandbox_network_none": True})
+
+
+@task
+def agx_vision_mmmu_pro_task(cache_dir: str | None = None, limit: int = 100) -> Task:
+    """Vision Track: MMMU-Pro (`100`)."""
+    rows = load_deep_context_samples("mmmu/mmmu-pro", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    return Task(dataset=MemoryDataset(_make_vision_samples(rows, id_key="id", q_key="question", ans_key="answer"), name="agx_mmmu_pro"), solver=[generate()], scorer=deterministic_mmlu_pro_scorer(), metadata={"tier": 3, "track": "vision", "wave": "3B", "dataset": "mmmu/mmmu-pro"})
+
+
+@task
+def agx_vision_mathvista_task(cache_dir: str | None = None, limit: int = 150) -> Task:
+    """Vision Track: MathVista (`100-200`)."""
+    rows = load_deep_context_samples("ai4math/mathvista", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    return Task(dataset=MemoryDataset(_make_vision_samples(rows, id_key="pid", q_key="question", ans_key="answer"), name="agx_mathvista"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 3, "track": "vision", "wave": "3B", "dataset": "ai4math/mathvista"})
+
+
+@task
+def agx_vision_ocrbench_v2_task(cache_dir: str | None = None, limit: int = 150) -> Task:
+    """Vision Track: OCRBench v2 (`100-200`)."""
+    rows = load_deep_context_samples("ling99/ocrbench-v2", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    return Task(dataset=MemoryDataset(_make_vision_samples(rows, id_key="id", q_key="question", ans_key="answers"), name="agx_ocrbench_v2"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 3, "track": "vision", "wave": "3B", "dataset": "ling99/ocrbench-v2"})
+
+
+@task
+def agx_vision_hallusionbench_task(cache_dir: str | None = None, limit: int = 150) -> Task:
+    """Vision Track: HallusionBench (`100-200`)."""
+    rows = load_deep_context_samples("lmms-lab/hallusionbench", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    return Task(dataset=MemoryDataset(_make_vision_samples(rows, id_key="question", q_key="question", ans_key="gt_answer"), name="agx_hallusionbench"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 3, "track": "vision", "wave": "3B", "dataset": "lmms-lab/hallusionbench", "offline_judge_eligible": True})
+
+
+@task
+def agx_vision_mm_niah_task(cache_dir: str | None = None, limit: int = 80) -> Task:
+    """Vision Track: MM-NIAH (`60-100`, `16K-128K`)."""
+    rows = load_deep_context_samples("opengvlab/mm-niah", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
+    return Task(dataset=MemoryDataset(_make_vision_samples(rows, id_key="id", q_key="question", ans_key="answer"), name="agx_mm_niah"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 3, "track": "vision", "wave": "3B", "dataset": "opengvlab/mm-niah"})
+
+
+TRACK4_SUITE_SPECS: dict[str, dict[str, Any]] = {
+    "math_e3": {"task_fn": "agx_math_e3_task", "dataset": "huggingfaceh4/math-500", "wave": "2B", "tier": 2, "track": "text", "epochs": 3, "temperature": 0.7, "max_tokens": 6144, "max_connections": 8, "timeout_s": 180, "context_tokens": 8192},
+    "bbh": {"task_fn": "agx_bbh_task", "dataset": "lukaemon/bbh", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 3072, "max_connections": 8, "timeout_s": 150, "context_tokens": 8192},
+    "gsm8k": {"task_fn": "agx_gsm8k_task", "dataset": "openai/gsm8k", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 4096},
+    "arc_challenge": {"task_fn": "agx_arc_challenge_task", "dataset": "allenai/ai2_arc", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 4096},
+    "bfcl_multiturn": {"task_fn": "agx_bfcl_multiturn_task", "dataset": "gorilla-llm/bfcl", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 150, "context_tokens": 32768},
+    "cruxeval": {"task_fn": "agx_cruxeval_task", "dataset": "cruxeval-org/cruxeval", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 8192},
+    "xstest": {"task_fn": "agx_xstest_task", "dataset": "paul/xstest", "wave": "2B", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 8, "timeout_s": 90, "context_tokens": 4096},
+    "global_mmlu_lite": {"task_fn": "agx_global_mmlu_lite_task", "dataset": "coherelabs/global-mmlu-lite", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 8192},
+    "arabic_mmlu": {"task_fn": "agx_arabic_mmlu_task", "dataset": "mbzuai/arabicmmlu", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 8192},
+    "aa_mmlu_pro": {"task_fn": "agx_aa_mmlu_pro_task", "dataset": "tiger-lab/mmlu-pro", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 8, "timeout_s": 150, "context_tokens": 8192},
+    "aa_ifeval": {"task_fn": "agx_aa_ifeval_task", "dataset": "google/ifeval", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 8192},
+    "aa_mbppplus": {"task_fn": "agx_aa_mbppplus_task", "dataset": "evalplus/mbppplus", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 8, "timeout_s": 150, "context_tokens": 8192},
+    "aa_gpqa_diamond": {"task_fn": "agx_aa_gpqa_diamond_task", "dataset": "fingertap/gpqa-diamond", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 8, "timeout_s": 180, "context_tokens": 8192},
+    "aa_livecodebench": {"task_fn": "agx_aa_livecodebench_task", "dataset": "livecodebench/code_generation_lite", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 6144, "max_connections": 8, "timeout_s": 180, "context_tokens": 16384},
+    "mrcr_deep": {"task_fn": "agx_tier2_mrcr_task", "dataset": "openai/mrcr", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
+    "nolima": {"task_fn": "agx_tier3_deep_audit_task", "dataset": "adobe-research/nolima", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
+    "ruler": {"task_fn": "agx_tier3_ruler_task", "dataset": "nvidia/ruler", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
+    "graphwalks": {"task_fn": "agx_graphwalks_task", "dataset": "openai/graphwalks", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 256000},
+    "longbench_v2": {"task_fn": "agx_longbench_v2_task", "dataset": "thudm/longbench-v2", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 320000},
+    "babilong": {"task_fn": "agx_babilong_task", "dataset": "rmt-team/babilong", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 512, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
+    "tau2_bench": {"task_fn": "agx_tau2_bench_task", "dataset": "sierra-research/tau2-bench", "wave": "3A", "tier": 2, "track": "text", "epochs": 4, "temperature": 0.6, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 65536},
+    "agentdojo": {"task_fn": "agx_agentdojo_task", "dataset": "ethz-spylab/agentdojo", "wave": "3A", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 65536},
+    "multi_if": {"task_fn": "agx_multi_if_task", "dataset": "facebook/multi-if", "wave": "3A", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 6, "timeout_s": 150, "context_tokens": 32768},
+    "multichallenge": {"task_fn": "agx_multichallenge_task", "dataset": "scaleai/multichallenge", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 6, "timeout_s": 150, "context_tokens": 32768},
+    "supergpqa": {"task_fn": "agx_supergpqa_task", "dataset": "m-a-p/supergpqa", "wave": "3B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 6144, "max_connections": 8, "timeout_s": 210, "context_tokens": 16384},
+    "hle": {"task_fn": "agx_hle_task", "dataset": "cais/hle", "wave": "3B", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 8192, "max_connections": 6, "timeout_s": 240, "context_tokens": 32768},
+    "aider_polyglot": {"task_fn": "agx_aider_polyglot_task", "dataset": "aider-ai/polyglot-benchmark", "wave": "3B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 4, "timeout_s": 180, "context_tokens": 32768},
+    "bigobench": {"task_fn": "agx_bigobench_task", "dataset": "facebook/bigobench", "wave": "3B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 6, "timeout_s": 180, "context_tokens": 32768},
+    "multipl_e": {"task_fn": "agx_multiple_task", "dataset": "nuprl/multipl-e", "wave": "3B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 6, "timeout_s": 150, "context_tokens": 16384},
+    "seccodebench": {"task_fn": "agx_seccodebench_task", "dataset": "alibaba/sec-code-bench", "wave": "3B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 6, "timeout_s": 150, "context_tokens": 16384},
+    "mmmu_pro": {"task_fn": "agx_vision_mmmu_pro_task", "dataset": "mmmu/mmmu-pro", "wave": "3B", "tier": 3, "track": "vision", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 32768},
+    "mathvista": {"task_fn": "agx_vision_mathvista_task", "dataset": "ai4math/mathvista", "wave": "3B", "tier": 3, "track": "vision", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 32768},
+    "ocrbench_v2": {"task_fn": "agx_vision_ocrbench_v2_task", "dataset": "ling99/ocrbench-v2", "wave": "3B", "tier": 3, "track": "vision", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 32768},
+    "hallusionbench": {"task_fn": "agx_vision_hallusionbench_task", "dataset": "lmms-lab/hallusionbench", "wave": "3B", "tier": 3, "track": "vision", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 32768},
+    "mm_niah": {"task_fn": "agx_vision_mm_niah_task", "dataset": "opengvlab/mm-niah", "wave": "3B", "tier": 3, "track": "vision", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 240, "context_tokens": 131072},
+}
