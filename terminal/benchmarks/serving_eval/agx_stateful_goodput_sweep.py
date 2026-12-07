@@ -404,8 +404,7 @@ def score_goodput_point(
     outcomes: Sequence[RequestOutcome],
     *,
     steady_window_s: float | None = None,
-    arrival_span_s: float | None = None,
-    departure_span_s: float | None = None,
+    steady_timings: Sequence[tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """Compute exact Goodput G(lambda), SLO attainment + Wilson CI, and latency percentiles."""
     steady = [o for o in outcomes if not o.is_warmup]
@@ -446,17 +445,44 @@ def score_goodput_point(
     n = len(steady)
     duration_s = steady_window_s if (steady_window_s and steady_window_s > 0.0) else (n / offered_qps)
     completed_ok = sum(1 for o in steady if o.status_code == 200 and o.error is None)
-    if (
-        n >= 2
-        and arrival_span_s is not None
-        and arrival_span_s > 0.0
-        and departure_span_s is not None
-        and departure_span_s > 0.0
-    ):
-        actual_offered_qps = (n - 1) / arrival_span_s
-        completed_qps = (completed_ok / n) * ((n - 1) / departure_span_s)
-        queue_stability_ratio = (completed_ok / n) * min(1.0, arrival_span_s / departure_span_s)
-        goodput_qps = (passed_slo / n) * ((n - 1) / departure_span_s)
+    pacing_fidelity_ok = True
+    if n >= 2 and steady_timings is not None and len(steady_timings) == n:
+        arr_times = [float(t[0]) for t in steady_timings]
+        end_times = [float(t[1]) for t in steady_timings]
+        arrival_span_s = max(1e-6, max(arr_times) - min(arr_times))
+        t_offered_s = arrival_span_s * (n / (n - 1))
+        actual_offered_qps = n / t_offered_s
+        pacing_fidelity_ok = (0.95 <= (actual_offered_qps / offered_qps) <= 1.05) if offered_qps > 0 else False
+        ok_indices = [idx for idx, o in enumerate(steady) if o.status_code == 200 and o.error is None]
+        if ok_indices:
+            i_star = max(ok_indices, key=lambda idx: end_times[idx])
+            eff_warm_star = (
+                (steady[i_star].cached_tokens > 0)
+                if steady[i_star].cached_tokens is not None
+                else steady[i_star].is_warm
+            )
+            slo_star_s = (
+                slo_ttft_cap_ms(profile, is_warm=eff_warm_star, prompt_tokens=steady[i_star].prompt_tokens)
+                + float(profile.output_tokens) * float(profile.slo_itl_p95_ms)
+            ) / 1000.0
+            d_by_idx = {idx: max(0.0, end_times[idx] - arr_times[idx]) for idx in ok_indices}
+            same_class_d = [
+                d_by_idx[idx]
+                for idx in ok_indices
+                if (
+                    (steady[idx].cached_tokens > 0)
+                    if steady[idx].cached_tokens is not None
+                    else steady[idx].is_warm
+                ) == eff_warm_star
+            ]
+            ref_service_s = min(slo_star_s, min(same_class_d))
+            backlog_excess_s = max(0.0, d_by_idx[i_star] - ref_service_s)
+        else:
+            backlog_excess_s = 0.0
+        effective_window_s = max(1e-6, t_offered_s + backlog_excess_s)
+        completed_qps = completed_ok / effective_window_s
+        queue_stability_ratio = completed_qps / actual_offered_qps if actual_offered_qps > 0 else 0.0
+        goodput_qps = passed_slo / effective_window_s
     else:
         actual_offered_qps = offered_qps
         completed_qps = completed_ok / duration_s
@@ -470,6 +496,7 @@ def score_goodput_point(
         "offered_qps": offered_qps,
         "nominal_offered_qps": offered_qps,
         "actual_offered_qps": actual_offered_qps,
+        "pacing_fidelity_ok": pacing_fidelity_ok,
         "completed_qps": completed_qps,
         "queue_stability_ratio": queue_stability_ratio,
         "slo_attainment": attainment,
@@ -1163,10 +1190,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             t_bench0 = time.monotonic()
             steady_base_offset = steady_items[0].arrival_offset_s if steady_items else 0.0
-            steady_arrivals: list[float] = []
-            steady_departures: list[float] = []
+            steady_timings: list[tuple[float, float]] = [(0.0, 0.0)] * len(steady_items)
 
-            def _run_and_stamp(req_item: ScheduledRequest) -> RequestOutcome:
+            def _run_and_stamp(rel_idx: int, t_arr_s: float, req_item: ScheduledRequest) -> RequestOutcome:
                 res = _send_live_sse_request(
                     base_url,
                     args.model,
@@ -1175,7 +1201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     session_store=session_store,
                     verify_tls=False if args.insecure_tls else False,
                 )
-                steady_departures.append(time.monotonic() - t_bench0)
+                steady_timings[rel_idx] = (t_arr_s, time.monotonic() - t_bench0)
                 return res
 
             steady_futs: list[tuple[int, concurrent.futures.Future[RequestOutcome]]] = []
@@ -1186,22 +1212,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if rem_s <= 0.0:
                         break
                     time.sleep(min(rem_s, 1.0))
-                steady_arrivals.append(time.monotonic() - t_bench0)
-                steady_futs.append((warmup_count + rel_idx, pool.submit(_run_and_stamp, item)))
+                t_arr_s = time.monotonic() - t_bench0
+                steady_futs.append((warmup_count + rel_idx, pool.submit(_run_and_stamp, rel_idx, t_arr_s, item)))
             for _idx, fut in steady_futs:
                 out = fut.result(timeout=240.0)
                 out.is_warmup = False
                 outcomes.append(out)
         steady_dur = max(1e-3, time.monotonic() - t_bench0)
-        arr_span = max(1e-6, steady_arrivals[-1] - steady_arrivals[0]) if len(steady_arrivals) >= 2 else None
-        dep_span = max(1e-6, max(steady_departures) - min(steady_departures)) if len(steady_departures) >= 2 else None
         return score_goodput_point(
             profile,
             rate_qps,
             outcomes,
             steady_window_s=steady_dur,
-            arrival_span_s=arr_span,
-            departure_span_s=dep_span,
+            steady_timings=steady_timings,
         )
 
     collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True)

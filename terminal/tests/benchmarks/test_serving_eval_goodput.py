@@ -262,25 +262,58 @@ class TestQpsKneeAndAbaDrift(unittest.TestCase):
             )
             for i in range(100)
         ]
+        fast_timings = [(i * 20.0, i * 20.0 + 0.66) for i in range(100)]
         fast_pt = score_goodput_point(
             w1,
             offered_qps=0.05,
             outcomes=ok_outcomes,
-            steady_window_s=1981.0,
-            arrival_span_s=1980.0,
-            departure_span_s=1980.2,
+            steady_window_s=1980.66,
+            steady_timings=fast_timings,
         )
+        self.assertTrue(fast_pt["pacing_fidelity_ok"])
         self.assertGreaterEqual(fast_pt["queue_stability_ratio"], 0.999)
 
+        # Sub-SLO linear drift: 0.5s -> 15.0s over T_offered=125s -> fails < 0.98
+        drift_timings = [(i * 1.25, i * 1.25 + (0.5 + 14.5 * (i / 99.0))) for i in range(100)]
         backlogged_pt = score_goodput_point(
             w1,
-            offered_qps=0.50,
+            offered_qps=0.80,
             outcomes=ok_outcomes,
-            steady_window_s=240.0,
-            arrival_span_s=198.0,
-            departure_span_s=235.0,
+            steady_window_s=140.0,
+            steady_timings=drift_timings,
         )
         self.assertLess(backlogged_pt["queue_stability_ratio"], 0.98)
+
+        # BADMIT warm overtaking cold: item[98] cold 30s finishes after item[99] warm 3s (zero queue)
+        w4 = WORKLOAD_PROFILES["W4"]
+        w4_outcomes = [
+            RequestOutcome(
+                req_id=f"r{i}",
+                session_id="s0",
+                is_warm=(i != 98 and i != 0),
+                status_code=200,
+                ttft_ms=250.0 if (i != 98 and i != 0) else 28000.0,
+                itl_p95_ms=13.0,
+                total_ms=3000.0 if (i != 98 and i != 0) else 30000.0,
+                completion_tokens=64,
+                recalled_tag=True,
+                prompt_tokens=340000,
+                cached_tokens=339000 if (i != 98 and i != 0) else 0,
+            )
+            for i in range(100)
+        ]
+        w4_timings = [
+            (i * 2.0, i * 2.0 + (29.8 if i == 0 else (30.0 if i == 98 else 3.0)))
+            for i in range(100)
+        ]
+        w4_overtake_pt = score_goodput_point(
+            w4,
+            offered_qps=0.50,
+            outcomes=w4_outcomes,
+            steady_window_s=226.0,
+            steady_timings=w4_timings,
+        )
+        self.assertGreaterEqual(w4_overtake_pt["queue_stability_ratio"], 0.995)
 
         dropped = list(ok_outcomes)
         for j in range(5):
@@ -296,13 +329,13 @@ class TestQpsKneeAndAbaDrift(unittest.TestCase):
                 recalled_tag=False,
                 error="503",
             )
+        dropped_timings = [(i * 2.0, i * 2.0 + 0.5) for i in range(100)]
         dropped_pt = score_goodput_point(
             w1,
             offered_qps=0.50,
             outcomes=dropped,
-            steady_window_s=198.0,
-            arrival_span_s=198.0,
-            departure_span_s=198.0,
+            steady_window_s=198.5,
+            steady_timings=dropped_timings,
         )
         self.assertLess(dropped_pt["queue_stability_ratio"], 0.98)
 
