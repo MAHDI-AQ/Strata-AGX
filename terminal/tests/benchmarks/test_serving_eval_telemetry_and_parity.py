@@ -33,7 +33,7 @@ gpu_core_temp_celsius{gpu="1"} 51.0
 
 _SAMPLE_19400 = """
 DCGM_FI_DEV_FB_FREE{gpu="0"} 2400
-DCGM_FI_DEV_FB_FREE{gpu="1"} 2101
+DCGM_FI_DEV_FB_FREE{gpu="1"} 833
 DCGM_FI_DEV_XID_ERRORS{gpu="0"} 43
 DCGM_FI_DEV_XID_ERRORS{gpu="1"} 31
 """
@@ -76,7 +76,7 @@ class TestTelemetryAndExporter(unittest.TestCase):
         self.assertEqual(hw["xid"]["journalctl_new_xids"], 0)
         self.assertEqual(hw["xid"]["dcgm_sticky_snapshot"], [43, 31])
         self.assertEqual(hw["max_temp_c"], 54.0)
-        self.assertEqual(hw["min_vram_free_mib"], 2101.0)
+        self.assertEqual(hw["min_vram_free_mib"], 833.0)
         receipt_schema.validate_eval_receipt(
             receipt_schema.build_eval_receipt(
                 git_sha="7a724cf",
