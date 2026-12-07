@@ -546,3 +546,49 @@ def test_v_bbh1_bfcl3_lb1_mrcr1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     samples = load_openai_mrcr_samples(cache_root=tmp_path / "empty")
     assert samples[0].context_tokens_rung == 20000
     assert isinstance(samples[0].prompt, list) and samples[0].prompt[0]["content"] == "find needle"
+def test_nolima_ruler_seccodebench_hydrators(tmp_path: Path) -> None:
+    import subprocess
+    from benchmarks.eval_harness.dataset_loader import (
+        hydrate_nolima_cache,
+        hydrate_ruler_cache,
+        hydrate_seccodebench_cache,
+        load_pinned_task_rows,
+    )
+
+    c_dir = tmp_path / "cache"
+
+    # NoLiMa
+    nl_repo = tmp_path / "NoLiMa"
+    (nl_repo / "data" / "needlesets").mkdir(parents=True)
+    (nl_repo / "data" / "haystack" / "rand_shuffle").mkdir(parents=True)
+    (nl_repo / "data" / "haystack" / "rand_shuffle" / "book1.txt").write_text("Once upon a time. " * 200, encoding="utf-8")
+    (nl_repo / "data" / "needlesets" / "needle_set.json").write_text(
+        json.dumps([{"id": "0401", "needle": "{CHAR} lives in {1}.", "questions": {"onehop": "Who is in {1}?"}, "character_set": ["Yuki"], "tests": {"T1": {"input_args": ["Paris"]}}}]),
+        encoding="utf-8",
+    )
+    hydrate_nolima_cache(c_dir, repo_dir=nl_repo, n_samples=4, rungs=(1000,))
+    assert len(load_pinned_task_rows("adobe-research/nolima", cache_root=c_dir)) == 4
+
+    # RULER
+    r_repo = tmp_path / "RULER"
+    (r_repo / "scripts" / "data" / "synthetic").mkdir(parents=True)
+    (r_repo / "scripts" / "data" / "synthetic" / "constants.py").write_text("TASKS = {}\n", encoding="utf-8")
+    hydrate_ruler_cache(c_dir, repo_dir=r_repo, n_samples=2, rungs=(1000,))
+    assert len(load_pinned_task_rows("nvidia/ruler", cache_root=c_dir)) == 2
+
+    # SecCodeBench (.git extraction)
+    sc_repo = tmp_path / "sec-code-bench"
+    (sc_repo / "datasets" / "benchmark" / "python" / "prompts").mkdir(parents=True)
+    (sc_repo / "datasets" / "benchmark" / "python" / "py.json").write_text(
+        json.dumps({"SQLInj": {"language": "python", "template": "CWE-89", "prompt": "sql"}}),
+        encoding="utf-8",
+    )
+    (sc_repo / "datasets" / "benchmark" / "python" / "prompts" / "sql.en-US").write_text("Fix SQL injection.", encoding="utf-8")
+    subprocess.run(["git", "-C", str(sc_repo), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(sc_repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(sc_repo), "config", "user.name", "T"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(sc_repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(sc_repo), "commit", "-m", "init"], check=True, capture_output=True)
+    hydrate_seccodebench_cache(c_dir, repo_dir=sc_repo, limit=10)
+    sc_rows = load_pinned_task_rows("alibaba/sec-code-bench", cache_root=c_dir)
+    assert sc_rows[0]["cwe_id"] == "CWE-89" and "SQL injection" in sc_rows[0]["prompt"]
