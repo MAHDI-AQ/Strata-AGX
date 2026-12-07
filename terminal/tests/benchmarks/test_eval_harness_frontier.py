@@ -775,3 +775,28 @@ def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
     soak_cmd = p_t4["commands"][0]
     assert "--mode" in soak_cmd and soak_cmd[soak_cmd.index("--mode") + 1] == "dry-plan"
     assert "--ca-cert" in soak_cmd and "--api-key-file" in soak_cmd and "--insecure-tls" in soak_cmd
+
+
+def test_inspect_docker_repo_root_mount_and_openai_model_prefix(tmp_path: Path) -> None:
+    cmd = build_inspect_docker_command(
+        task_target="terminal/benchmarks/eval_harness/inspect_tasks.py@agx_tier2_mrcr_task",
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        cache_dir=tmp_path,
+        log_dir=tmp_path,
+    )
+    assert cmd[cmd.index("--model") + 1] == "openai/m-f-ai-lab/qwen"
+    assert "PYTHONPATH=/workspace/terminal" in cmd
+    ws_mounts = [arg for arg in cmd if arg.endswith(":/workspace:ro")]
+    assert len(ws_mounts) == 1
+    mounted_host = Path(ws_mounts[0].removesuffix(":/workspace:ro"))
+    assert (mounted_host / "terminal" / "benchmarks" / "eval_harness" / "inspect_tasks.py").is_file()
+
+    cmd_prefixed = build_inspect_docker_command(
+        task_target="terminal/benchmarks/eval_harness/inspect_tasks.py@agx_tier2_mrcr_task",
+        base_url="https://127.0.0.1:18443/v1",
+        model="openai/m-f-ai-lab/qwen",
+        cache_dir=tmp_path,
+        log_dir=tmp_path,
+    )
+    assert cmd_prefixed[cmd_prefixed.index("--model") + 1] == "openai/m-f-ai-lab/qwen"
