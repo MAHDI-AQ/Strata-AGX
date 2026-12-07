@@ -5,18 +5,25 @@ Routes each qualification tier cleanly while enforcing:
 - Gateway-Only Traffic Law (`:18443/v1` or `:10150/v1`; raw `:8096` permanently banned).
 - PERMANENT MODEL BAN (zero Anthropic/Claude models).
 - Offline Dataset Pin Law (`datasets/manifest.lock.json`, hard-fail on missing cache).
-- Wires all 8 pinned datasets into Inspect AI `@task`s (`--track vision` appends `agx_vision_track_task`
-  without dropping Tier 2/3 text suites) + Caddy internal CA TLS cert mounting.
-- Standardized `agx-eval-receipt/v1` output across all tiers (`0, 1, 2, 3, 4`).
+- Wires Core Tier 2/3/Vision, `agx_aa_*` 6-suite AA/Frontier pack, Track 4 Waves 2B/3A/3B,
+  `Harbor` (`Terminal-Bench 2.0`, `SWE-bench Verified`), `BaseClone 4-way 100K`, and
+  `local-agent-lab` 6 disposable workspaces (`lab.py` / `run_agent_trial.py`).
+- `--mode run` enforces real `tools.eval_core.telemetry_collector` hardware safety and
+  fails closed (`NO_GO`) on missing datasets, `cold_prefill_fallbacks > 0`,
+  `cached_tokens` mismatch, `max_temp_c <= 0`, `new_xids > 0`, `min_vram_free_mib < 600`,
+  or collector failure.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import subprocess
 import sys
+import uuid
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -25,16 +32,41 @@ if str(_REPO_ROOT) not in sys.path:
 from benchmarks.eval_harness.agx_endurance_soak import generate_endurance_schedule
 from benchmarks.eval_harness.dataset_loader import (
     MANIFEST_LOCK_PATH,
+    DatasetCacheMissingError,
     assert_no_banned_model_identifier,
     load_manifest_lock,
     resolve_pinned_dataset_dir,
 )
-from benchmarks.eval_harness.harbor_runner import build_harbor_docker_command
-from benchmarks.eval_harness.inspect_tasks import build_inspect_docker_command
+from benchmarks.eval_harness.harbor_runner import (
+    HARBOR_SUITE_SPECS,
+    build_harbor_docker_command,
+    build_harbor_suite_command,
+)
+from benchmarks.eval_harness.inspect_tasks import (
+    TRACK4_SUITE_SPECS,
+    build_inspect_docker_command,
+    run_docker_command_bounded,
+)
+from benchmarks.eval_harness.scorecard_stats import (
+    benjamini_hochberg_fdr,
+    clustered_se_mean,
+    pass_hat_k,
+    rmsce,
+    wilson_ci,
+)
 from benchmarks.serving_eval.agx_stateful_goodput_sweep import (
     WORKLOAD_PROFILES,
     build_receipt_v1,
     validate_gateway_base_url,
+)
+
+AA_SUITE_TASKS: tuple[tuple[str, str, str], ...] = (
+    ("agx_aa_mmlu_pro_task", "inspect_aa_mmlu_pro", "tiger-lab/mmlu-pro"),
+    ("agx_aa_math500_task", "inspect_aa_math500", "huggingfaceh4/math-500"),
+    ("agx_aa_ifeval_task", "inspect_aa_ifeval", "google/ifeval"),
+    ("agx_aa_mbppplus_task", "inspect_aa_mbppplus", "evalplus/mbppplus"),
+    ("agx_aa_gpqa_diamond_task", "inspect_aa_gpqa_diamond", "fingertap/gpqa-diamond"),
+    ("agx_aa_livecodebench_task", "inspect_aa_livecodebench", "livecodebench/code_generation_lite"),
 )
 
 TIER_SPECIFICATIONS: dict[int, dict[str, Any]] = {
@@ -71,24 +103,137 @@ TIER_SPECIFICATIONS: dict[int, dict[str, Any]] = {
 }
 
 
+def build_local_agent_lab_commands(
+    *,
+    lab_root: Path,
+    base_url: str,
+    model: str,
+    profile_id: str = "stock-q3-s",
+) -> list[list[str]]:
+    """Wire `local-agent-lab` 6 disposable workspaces (`lab.py` / `run_agent_trial.py`) via gateway."""
+    clean_url = validate_gateway_base_url(base_url)
+    clean_model = assert_no_banned_model_identifier(model)
+    root = Path(lab_root)
+    return [
+        [sys.executable, str(root / "scripts" / "prepare_all.py"), "--force"],
+        [sys.executable, str(root / "lab.py"), "doctor"],
+        [
+            sys.executable,
+            str(root / "scripts" / "run_agent_trial.py"),
+            "--suite",
+            "full",
+            "--profile",
+            profile_id,
+            "--base-url",
+            clean_url,
+            "--model",
+            clean_model,
+        ],
+    ]
+
+
+def _append_track4_wave_commands(
+    commands: list[list[str]],
+    *,
+    req_datasets: list[str],
+    wave_filter: set[str],
+    track: str,
+    clean_url: str,
+    clean_model: str,
+    resolved_cache: Path,
+    work_dir: Path,
+    ca_cert_path: Path | None,
+    limit: int | None,
+    local_lab_root: Path | None,
+) -> None:
+    for suite_name, spec in TRACK4_SUITE_SPECS.items():
+        if spec["wave"] not in wave_filter:
+            continue
+        if spec["track"] == "vision" and track != "vision":
+            continue
+        ds_key = str(spec["dataset"])
+        if ds_key not in req_datasets:
+            req_datasets.append(ds_key)
+        commands.append(
+            build_inspect_docker_command(
+                task_target=f"terminal/benchmarks/eval_harness/inspect_tasks.py@{spec['task_fn']}",
+                base_url=clean_url,
+                model=clean_model,
+                cache_dir=resolved_cache,
+                log_dir=work_dir / f"inspect_{suite_name}",
+                max_connections=int(spec["max_connections"]),
+                temperature=float(spec["temperature"]),
+                epochs=int(spec["epochs"]),
+                seed=42,
+                timeout_s=int(spec["timeout_s"]),
+                attempt_timeout_s=int(spec["timeout_s"]),
+                max_retries=1,
+                max_tokens=int(spec["max_tokens"]),
+                limit=limit,
+                context_tokens=int(spec["context_tokens"]),
+                ca_cert_path=ca_cert_path,
+            )
+        )
+
+    if "3A" in wave_filter:
+        commands.append(
+            [
+                sys.executable,
+                "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py",
+                "--base-url",
+                clean_url,
+                "--model",
+                clean_model,
+                "--base-clone-4way",
+                "--output",
+                str(work_dir / "baseclone_4way_100k.json"),
+            ]
+        )
+
+    if "3B" in wave_filter:
+        for h_suite in ("terminal_bench_2", "swe_bench_verified"):
+            commands.append(
+                build_harbor_suite_command(
+                    h_suite,
+                    base_url=clean_url,
+                    model=clean_model,
+                    jobs_dir=work_dir / f"harbor_{h_suite}",
+                    ca_cert_path=ca_cert_path,
+                )
+            )
+        if local_lab_root is not None:
+            commands.extend(
+                build_local_agent_lab_commands(
+                    lab_root=local_lab_root,
+                    base_url=clean_url,
+                    model=clean_model,
+                )
+            )
+
+
 def build_tier_execution_plan(
     *,
     tier: int,
     base_url: str,
     model: str,
     track: str = "text",
+    suite: str = "core",
     cache_dir: Path | None = None,
     work_dir: Path = Path("artifacts/eval_tier"),
     ca_cert_path: Path | None = None,
     verify_cache: bool = True,
     soak_hours: float = 6.0,
     soak_qps: float = 0.35,
+    limit: int | None = None,
+    local_lab_root: Path | None = None,
 ) -> dict[str, Any]:
     """Validate gateway, model ban, and offline dataset pins, returning exact execution plan."""
     if tier not in TIER_SPECIFICATIONS:
         raise ValueError(f"Unsupported tier {tier!r}; must be in {{0, 1, 2, 3, 4}}")
     if track not in ("text", "vision"):
         raise ValueError(f"Unsupported track {track!r}; must be 'text' or 'vision'")
+    if suite not in ("core", "aa", "wave2b", "wave3a", "wave3b", "frontier", "all"):
+        raise ValueError(f"Unsupported suite {suite!r}")
 
     clean_model = assert_no_banned_model_identifier(model)
     spec = TIER_SPECIFICATIONS[tier]
@@ -96,74 +241,158 @@ def build_tier_execution_plan(
 
     manifest = load_manifest_lock(MANIFEST_LOCK_PATH)
     req_datasets = list(spec["required_datasets"])
-    if track == "vision" and tier in (2, 3):
+    if track == "vision" and tier in (2, 3) and suite == "core":
         req_datasets.append("mmmu/vision")
 
     resolved_cache = cache_dir or Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
+    commands: list[list[str]] = []
+
+    if tier == 0:
+        commands.extend([
+            ["ctest", "--test-dir", "build", "-L", "tier0", "--output-on-failure"],
+            [sys.executable, "terminal/tools/run_sanitizer_matrix.py", "--dry-run"],
+        ])
+    elif tier == 1:
+        commands.extend([
+            [sys.executable, "terminal/benchmarks/serving_eval/agx_gateway_contract_gate.py", "--base-url", clean_url, "--model", clean_model],
+            [sys.executable, "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py", "--base-url", clean_url, "--model", clean_model],
+            [sys.executable, "terminal/benchmarks/serving_eval/agx_stateful_goodput_sweep.py", "--base-url", clean_url, "--model", clean_model, "--workload", "W4"],
+        ])
+    elif tier == 2:
+        if suite in ("core", "all"):
+            tier2_tasks = [
+                ("agx_tier2_mrcr_task", "inspect_mrcr"),
+                ("agx_tier2_coding_and_schema_task", "inspect_coding"),
+                ("agx_tier2_bfcl_schema_task", "inspect_bfcl"),
+                ("agx_tier2_livebench_reasoning_task", "inspect_livebench"),
+            ]
+            if track == "vision":
+                tier2_tasks.append(("agx_vision_track_task", "inspect_vision"))
+            for task_fn, subdir in tier2_tasks:
+                commands.append(
+                    build_inspect_docker_command(
+                        task_target=f"terminal/benchmarks/eval_harness/inspect_tasks.py@{task_fn}",
+                        base_url=clean_url,
+                        model=clean_model,
+                        cache_dir=resolved_cache,
+                        log_dir=work_dir / subdir,
+                        limit=limit,
+                        ca_cert_path=ca_cert_path,
+                    )
+                )
+            commands.append(
+                build_harbor_docker_command(
+                    dataset_or_path="terminal-bench-core==0.1.1",
+                    base_url=clean_url,
+                    model=clean_model,
+                    jobs_dir=work_dir / "harbor_jobs",
+                    ca_cert_path=ca_cert_path,
+                )
+            )
+        if suite in ("aa", "all"):
+            for task_fn, subdir, ds_key in AA_SUITE_TASKS:
+                if ds_key not in req_datasets:
+                    req_datasets.append(ds_key)
+                commands.append(
+                    build_inspect_docker_command(
+                        task_target=f"terminal/benchmarks/eval_harness/inspect_tasks.py@{task_fn}",
+                        base_url=clean_url,
+                        model=clean_model,
+                        cache_dir=resolved_cache,
+                        log_dir=work_dir / subdir,
+                        temperature=0.0,
+                        seed=42,
+                        limit=limit,
+                        ca_cert_path=ca_cert_path,
+                    )
+                )
+        if suite in ("wave2b", "frontier", "all"):
+            _append_track4_wave_commands(
+                commands,
+                req_datasets=req_datasets,
+                wave_filter={"2B"},
+                track=track,
+                clean_url=clean_url,
+                clean_model=clean_model,
+                resolved_cache=resolved_cache,
+                work_dir=work_dir,
+                ca_cert_path=ca_cert_path,
+                limit=limit,
+                local_lab_root=local_lab_root,
+            )
+    elif tier == 3:
+        if suite in ("core", "all"):
+            tier3_tasks = [
+                ("agx_tier2_mrcr_task", "inspect_tier3_mrcr"),
+                ("agx_tier3_deep_audit_task", "inspect_tier3_nolima"),
+                ("agx_tier3_ruler_task", "inspect_tier3_ruler"),
+                ("agx_tier3_locodiff_task", "inspect_tier3_locodiff"),
+            ]
+            if track == "vision":
+                tier3_tasks.append(("agx_vision_track_task", "inspect_tier3_vision"))
+            for task_fn, subdir in tier3_tasks:
+                commands.append(
+                    build_inspect_docker_command(
+                        task_target=f"terminal/benchmarks/eval_harness/inspect_tasks.py@{task_fn}",
+                        base_url=clean_url,
+                        model=clean_model,
+                        cache_dir=resolved_cache,
+                        log_dir=work_dir / subdir,
+                        max_connections=2,
+                        context_tokens=400000,
+                        limit=limit,
+                        ca_cert_path=ca_cert_path,
+                    )
+                )
+        wave_map = {"wave3a": {"3A"}, "wave3b": {"3B"}, "frontier": {"3A", "3B"}, "all": {"3A", "3B"}}
+        if suite in wave_map:
+            _append_track4_wave_commands(
+                commands,
+                req_datasets=req_datasets,
+                wave_filter=wave_map[suite],
+                track=track,
+                clean_url=clean_url,
+                clean_model=clean_model,
+                resolved_cache=resolved_cache,
+                work_dir=work_dir,
+                ca_cert_path=ca_cert_path,
+                limit=limit,
+                local_lab_root=local_lab_root,
+            )
+    elif tier == 4:
+        n_bins, sched = generate_endurance_schedule(soak_qps, hours=soak_hours)
+        commands.append([
+            sys.executable,
+            "terminal/benchmarks/eval_harness/agx_endurance_soak.py",
+            "--mode",
+            "live",
+            "--hours",
+            str(soak_hours),
+            "--qps",
+            str(soak_qps),
+            "--base-url",
+            clean_url,
+            "--model",
+            clean_model,
+            "--output",
+            str(work_dir / "tier4_endurance_soak.json"),
+        ])
+    else:
+        n_bins, sched = 0, []
+
     verified_pins: dict[str, str] = {}
+    if tier == 4:
+        verified_pins["soak_schedule"] = f"{n_bins}_bins_{len(sched)}_requests"
     if verify_cache and req_datasets:
         for ds_key in req_datasets:
             ds_dir, entry = resolve_pinned_dataset_dir(ds_key, cache_root=resolved_cache)
             verified_pins[ds_key] = f"{entry['source_type']}:{entry['repo_id']}@{entry['revision']} ({ds_dir})"
 
-    commands: list[list[str]] = []
-    if tier == 2:
-        tier2_tasks = [
-            ("agx_tier2_mrcr_task", "inspect_mrcr"),
-            ("agx_tier2_coding_and_schema_task", "inspect_coding"),
-            ("agx_tier2_bfcl_schema_task", "inspect_bfcl"),
-            ("agx_tier2_livebench_reasoning_task", "inspect_livebench"),
-        ]
-        if track == "vision":
-            tier2_tasks.append(("agx_vision_track_task", "inspect_vision"))
-        for task_fn, subdir in tier2_tasks:
-            commands.append(
-                build_inspect_docker_command(
-                    task_target=f"terminal/benchmarks/eval_harness/inspect_tasks.py@{task_fn}",
-                    base_url=clean_url,
-                    model=clean_model,
-                    cache_dir=resolved_cache,
-                    log_dir=work_dir / subdir,
-                    ca_cert_path=ca_cert_path,
-                )
-            )
-        commands.append(
-            build_harbor_docker_command(
-                dataset_or_path="terminal-bench-core==0.1.1",
-                base_url=clean_url,
-                model=clean_model,
-                jobs_dir=work_dir / "harbor_jobs",
-                ca_cert_path=ca_cert_path,
-            )
-        )
-    elif tier == 3:
-        tier3_tasks = [
-            ("agx_tier2_mrcr_task", "inspect_tier3_mrcr"),
-            ("agx_tier3_deep_audit_task", "inspect_tier3_nolima"),
-            ("agx_tier3_ruler_task", "inspect_tier3_ruler"),
-            ("agx_tier3_locodiff_task", "inspect_tier3_locodiff"),
-        ]
-        if track == "vision":
-            tier3_tasks.append(("agx_vision_track_task", "inspect_tier3_vision"))
-        for task_fn, subdir in tier3_tasks:
-            commands.append(
-                build_inspect_docker_command(
-                    task_target=f"terminal/benchmarks/eval_harness/inspect_tasks.py@{task_fn}",
-                    base_url=clean_url,
-                    model=clean_model,
-                    cache_dir=resolved_cache,
-                    log_dir=work_dir / subdir,
-                    ca_cert_path=ca_cert_path,
-                )
-            )
-    elif tier == 4:
-        n_bins, sched = generate_endurance_schedule(soak_qps, hours=soak_hours)
-        verified_pins["soak_schedule"] = f"{n_bins}_bins_{len(sched)}_requests"
-
     return {
         "tier": tier,
         "tier_name": spec["name"],
         "track": track,
+        "suite": suite,
         "gateway_base_url": clean_url,
         "model": clean_model,
         "manifest_schema": manifest["schema_version"],
@@ -173,58 +402,327 @@ def build_tier_execution_plan(
     }
 
 
+def collect_run_telemetry_safety(
+    *,
+    telemetry_fn: Callable[[], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Collect real hardware safety telemetry via `tools.eval_core.telemetry_collector`, failing closed."""
+    if telemetry_fn is not None:
+        try:
+            raw = dict(telemetry_fn())
+        except Exception as exc:
+            return {"collector_ok": False, "pass": False, "fail_reasons": [f"collector_exception:{exc}"], "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+        return _normalize_telemetry_safety(raw)
+
+    try:
+        from tools.eval_core import telemetry_collector as tc  # type: ignore[import-not-found]
+    except Exception as exc:
+        return {"collector_ok": False, "pass": False, "fail_reasons": [f"telemetry_collector_import_error:{exc}"], "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+
+    try:
+        if hasattr(tc, "collect_hardware_safety"):
+            raw = dict(tc.collect_hardware_safety())
+        elif hasattr(tc, "TelemetryCollector"):
+            collector = tc.TelemetryCollector()
+            if hasattr(collector, "collect"):
+                raw = dict(collector.collect())
+            elif hasattr(collector, "snapshot"):
+                raw = dict(collector.snapshot())
+            else:
+                return {"collector_ok": False, "pass": False, "fail_reasons": ["telemetry_collector_no_method"], "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+        else:
+            return {"collector_ok": False, "pass": False, "fail_reasons": ["telemetry_collector_missing_entrypoint"], "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+        return _normalize_telemetry_safety(raw)
+    except Exception as exc:
+        return {"collector_ok": False, "pass": False, "fail_reasons": [f"collector_runtime_error:{exc}"], "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+
+
+def _normalize_telemetry_safety(raw: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(raw)
+    temps = out.get("temps_c") if isinstance(out.get("temps_c"), Mapping) else {}
+    vram = out.get("vram_mib") if isinstance(out.get("vram_mib"), Mapping) else {}
+    xid = out.get("xid") if isinstance(out.get("xid"), Mapping) else {}
+    proc = out.get("host_proc") if isinstance(out.get("host_proc"), Mapping) else {}
+
+    raw_temp = out.get("max_temp_c")
+    max_temp = float(raw_temp) if raw_temp is not None else max(float(temps.get("max_gpu_core_c") or 0.0), float(temps.get("max_vram_bar0_c") or 0.0))
+    raw_vram = out.get("min_vram_free_mib")
+    min_vram = float(raw_vram) if raw_vram is not None else float(vram.get("min_fb_free_dcgm_mib") or 0.0)
+    raw_xids = out.get("new_xids")
+    new_xids = int(raw_xids) if raw_xids is not None else int(xid.get("journalctl_new_xids") or 0)
+    raw_swap_kb = out.get("vm_swap_kb")
+    vm_swap_kb = int(raw_swap_kb) if raw_swap_kb is not None else int(math.ceil(float(proc.get("max_vm_swap_mib") or 0.0) * 1024.0))
+    spills = int(out.get("sm89_disallowed_spills") or 0)
+
+    out["max_temp_c"] = max_temp
+    out["min_vram_free_mib"] = min_vram
+    out["new_xids"] = new_xids
+    out["vm_swap_kb"] = vm_swap_kb
+    out["sm89_disallowed_spills"] = spills
+    out["collector_ok"] = bool(out.get("collector_ok", False))
+    return out
+
+
+def evaluate_run_fail_closed(
+    *,
+    telemetry_safety: Mapping[str, Any],
+    command_failures: int = 0,
+    missing_datasets: Sequence[str] = (),
+    cold_prefill_fallbacks: int = 0,
+    cached_tokens_mismatch: int = 0,
+) -> tuple[str, list[str]]:
+    """Fail-closed verdict gate for `run_tier.py --mode run`."""
+    reasons: list[str] = []
+    if missing_datasets:
+        reasons.append(f"missing_datasets:{','.join(missing_datasets)}")
+    if not telemetry_safety.get("collector_ok", False):
+        reasons.append("telemetry_collector_failed")
+    if float(telemetry_safety.get("max_temp_c") or 0.0) <= 0.0:
+        reasons.append("max_temp_c_invalid_le_zero")
+    if float(telemetry_safety.get("max_temp_c") or 0.0) > 75.0:
+        reasons.append("max_temp_c_exceeded_75c")
+    if int(telemetry_safety.get("new_xids") or 0) > 0:
+        reasons.append("new_xids_gt_zero")
+    if float(telemetry_safety.get("min_vram_free_mib") or 0.0) < 600.0:
+        reasons.append("min_vram_free_mib_lt_600")
+    if int(telemetry_safety.get("vm_swap_kb") or 0) > 0:
+        reasons.append("vm_swap_nonzero")
+    if int(telemetry_safety.get("sm89_disallowed_spills") or 0) > 0:
+        reasons.append("sm89_disallowed_spills_gt_zero")
+    proc = telemetry_safety.get("host_proc") if isinstance(telemetry_safety.get("host_proc"), Mapping) else {}
+    if proc.get("pid_changed") is True:
+        reasons.append("strata_host_pid_changed")
+    if "cgroup_memory_high" in proc and proc.get("cgroup_memory_high") != "max":
+        reasons.append("cgroup_memory_high_not_max")
+    if int(cold_prefill_fallbacks) > 0:
+        reasons.append("cold_prefill_fallbacks_gt_zero")
+    if int(cached_tokens_mismatch) > 0:
+        reasons.append("cached_tokens_mismatch")
+    if int(command_failures) > 0:
+        reasons.append(f"command_failures:{command_failures}")
+    if telemetry_safety.get("pass") is False:
+        reasons.append("telemetry_pass_false")
+    return ("PASS", []) if not reasons else ("NO_GO", sorted(set(reasons)))
+
+
+def _extract_json_objects(text: str) -> list[dict[str, Any]]:
+    """Extract both single-line JSONL and pretty-printed multi-line JSON dicts from stdout."""
+    decoder = json.JSONDecoder()
+    objs: list[dict[str, Any]] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        pos = text.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict):
+                objs.append(obj)
+            idx = end
+        except ValueError:
+            idx = pos + 1
+    return objs
+
+
+def execute_tier_run(
+    plan: Mapping[str, Any],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    telemetry_fn: Callable[[], Mapping[str, Any]] | None = None,
+    command_timeout_s: float = 1800.0,
+    cold_prefill_fallbacks: int = 0,
+    cached_tokens_mismatch: int = 0,
+    suite_stats_inputs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute planned commands boundedly with live TelemetryCollector spanning the run, and fail closed."""
+    cmd_results: list[dict[str, Any]] = []
+    cmd_failures = 0
+    obs_cold_fallbacks = int(cold_prefill_fallbacks)
+    obs_cached_mismatch = int(cached_tokens_mismatch)
+
+    live_collector: Any = None
+    collector_err: str | None = None
+    if telemetry_fn is None:
+        try:
+            from tools.eval_core.telemetry_collector import TelemetryCollector  # type: ignore[import-not-found]
+
+            live_collector = TelemetryCollector(poll_interval_s=20.0)
+            live_collector.start()
+        except Exception as exc:
+            collector_err = f"telemetry_collector_start_error:{exc}"
+            live_collector = None
+
+    try:
+        for cmd in plan.get("commands") or ():
+            cname = f"agx-tier{plan['tier']}-{uuid.uuid4().hex[:8]}"
+            try:
+                if cmd and cmd[0] == "docker":
+                    proc = run_docker_command_bounded(list(cmd), container_name=cname, timeout_s=command_timeout_s, runner=runner)
+                else:
+                    proc = runner(list(cmd), capture_output=True, text=True, timeout=command_timeout_s, check=False)
+                ok = proc.returncode == 0
+                if not ok:
+                    cmd_failures += 1
+                stdout_txt = getattr(proc, "stdout", "") or ""
+                for parsed in _extract_json_objects(stdout_txt):
+                    nested = parsed.get("metrics") if isinstance(parsed.get("metrics"), Mapping) else {}
+                    obs_cold_fallbacks += int(parsed.get("cold_prefill_fallbacks") or nested.get("cold_prefill_fallbacks") or 0)
+                    obs_cached_mismatch += int(parsed.get("cached_tokens_mismatch") or nested.get("cached_tokens_mismatch") or 0)
+                cmd_results.append({"cmd": cmd[0], "returncode": proc.returncode, "ok": ok})
+            except Exception as exc:
+                cmd_failures += 1
+                cmd_results.append({"cmd": cmd[0] if cmd else "", "returncode": -1, "ok": False, "error": str(exc)})
+    finally:
+        if telemetry_fn is not None:
+            hw_safety = collect_run_telemetry_safety(telemetry_fn=telemetry_fn)
+        elif live_collector is not None:
+            try:
+                hw_safety = _normalize_telemetry_safety(dict(live_collector.stop()))
+            except Exception as exc:
+                hw_safety = {"collector_ok": False, "pass": False, "fail_reasons": [f"telemetry_collector_stop_error:{exc}"], "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+        else:
+            hw_safety = {"collector_ok": False, "pass": False, "fail_reasons": [collector_err or "telemetry_collector_unavailable"], "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+    verdict, fail_reasons = evaluate_run_fail_closed(
+        telemetry_safety=hw_safety,
+        command_failures=cmd_failures,
+        cold_prefill_fallbacks=obs_cold_fallbacks,
+        cached_tokens_mismatch=obs_cached_mismatch,
+    )
+
+    stats_summary: dict[str, Any] = {}
+    if suite_stats_inputs:
+        if "tau2_trials" in suite_stats_inputs:
+            trials = suite_stats_inputs["tau2_trials"]
+            stats_summary["tau2_pass_hat"] = {
+                f"pass_hat_{k}": sum(pass_hat_k(int(c), int(n), k) for c, n in trials) / max(1, len(trials))
+                for k in (1, 2, 4)
+            }
+        if "hle_calibration" in suite_stats_inputs:
+            cal = suite_stats_inputs["hle_calibration"]
+            stats_summary["hle_rmsce"] = rmsce(cal["confidences"], cal["outcomes"])
+        if "clustered_scores" in suite_stats_inputs:
+            cs = suite_stats_inputs["clustered_scores"]
+            stats_summary["clustered_mean"] = clustered_se_mean(cs["values"], cs["cluster_ids"])
+        if "pvalues" in suite_stats_inputs:
+            stats_summary["bh_fdr"] = benjamini_hochberg_fdr(suite_stats_inputs["pvalues"], q=0.05)
+        if "wilson" in suite_stats_inputs:
+            w = suite_stats_inputs["wilson"]
+            stats_summary["wilson"] = wilson_ci(int(w["successes"]), int(w["total"]))
+
+    return {
+        "execution": cmd_results,
+        "command_failures": cmd_failures,
+        "hardware_safety": hw_safety,
+        "statistical_tests": stats_summary,
+        "fail_reasons": fail_reasons,
+        "verdict": verdict,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Strata-AGX Unified Tier 0-4 Evaluation Orchestrator")
     ap.add_argument("--tier", type=int, choices=(0, 1, 2, 3, 4), required=True)
     ap.add_argument("--track", choices=("text", "vision"), default="text")
-    ap.add_argument("--mode", choices=("plan",), default="plan")
+    ap.add_argument("--suite", choices=("core", "aa", "wave2b", "wave3a", "wave3b", "frontier", "all"), default="core")
+    ap.add_argument("--mode", choices=("plan", "run"), default="plan")
     ap.add_argument("--base-url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
     ap.add_argument("--model", default="default")
     ap.add_argument("--cache-dir", type=Path)
     ap.add_argument("--ca-cert", type=Path, help="Optional Caddy internal CA cert for :18443 TLS verification")
     ap.add_argument("--no-verify-cache", action="store_true", help="Allow dry planning before cache hydration")
     ap.add_argument("--work-dir", type=Path, default=Path("artifacts/eval_tier"))
+    ap.add_argument("--local-lab-root", type=Path, help="Optional local-agent-lab root to wire 6 disposable workspaces")
+    ap.add_argument("--limit", type=int, help="Optional sample limit (e.g. --limit 2 for smoke)")
     ap.add_argument("--soak-hours", type=float, default=6.0)
     ap.add_argument("--soak-qps", type=float, default=0.35)
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path)
     args = ap.parse_args(argv)
 
-    plan = build_tier_execution_plan(
-        tier=args.tier,
-        base_url=args.base_url,
-        model=args.model,
-        track=args.track,
-        cache_dir=args.cache_dir,
-        work_dir=args.work_dir,
-        ca_cert_path=args.ca_cert,
-        verify_cache=not args.no_verify_cache,
-        soak_hours=args.soak_hours,
-        soak_qps=args.soak_qps,
-    )
-    receipt = build_receipt_v1(
-        git_sha=args.git_sha,
-        binary_sha256="off_box_http",
-        config_sha256="off_box_http",
-        hardware_coord="4x_rtx4090_gpustack_gateway",
-        regime={
-            "concurrency": WORKLOAD_PROFILES["W4"].session_pool_size if args.tier == 4 else 8,
-            "prompt_len": 480000 if args.tier == 3 else 400000,
-            "ignore_eos": False,
-            "temp": 0.0,
-            "seed": 42,
-            "flags_active": [f"tier={args.tier}", f"track={args.track}"],
-        },
-        metrics=plan,
-        statistical_tests={},
-        hardware_safety={"new_xids": 0, "min_vram_free_mib": 600, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0},
-        verdict="CALIBRATION",
-    )
+    if args.mode == "run" and args.no_verify_cache:
+        raise ValueError("--no-verify-cache is forbidden under --mode run (fail-closed dataset pin required)")
+
+    try:
+        plan = build_tier_execution_plan(
+            tier=args.tier,
+            base_url=args.base_url,
+            model=args.model,
+            track=args.track,
+            suite=args.suite,
+            cache_dir=args.cache_dir,
+            work_dir=args.work_dir,
+            ca_cert_path=args.ca_cert,
+            verify_cache=(not args.no_verify_cache) if args.mode == "plan" else True,
+            soak_hours=args.soak_hours,
+            soak_qps=args.soak_qps,
+            limit=args.limit,
+            local_lab_root=args.local_lab_root,
+        )
+    except DatasetCacheMissingError as exc:
+        if args.mode == "run":
+            receipt = build_receipt_v1(
+                git_sha=args.git_sha,
+                binary_sha256="off_box_http",
+                config_sha256="off_box_http",
+                hardware_coord="4x_rtx4090_openai_gateway",
+                regime={"concurrency": 1, "prompt_len": 0, "ignore_eos": False, "temp": 0.0, "seed": 42, "flags_active": [f"tier={args.tier}", "mode=run"]},
+                metrics={"error": str(exc)},
+                statistical_tests={},
+                hardware_safety={"collector_ok": False, "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0},
+                verdict="FAIL",
+            )
+            print(json.dumps(receipt, indent=2))
+            return 1
+        raise
+
+    if args.mode == "plan":
+        receipt = build_receipt_v1(
+            git_sha=args.git_sha,
+            binary_sha256="off_box_http",
+            config_sha256="off_box_http",
+            hardware_coord="4x_rtx4090_openai_gateway",
+            regime={
+                "concurrency": WORKLOAD_PROFILES["W4"].session_pool_size if args.tier == 4 else 8,
+                "prompt_len": 480000 if args.tier == 3 else 400000,
+                "ignore_eos": False,
+                "temp": 0.0,
+                "seed": 42,
+                "flags_active": [f"tier={args.tier}", f"track={args.track}", f"suite={args.suite}"],
+            },
+            metrics=plan,
+            statistical_tests={},
+            hardware_safety={"new_xids": 0, "min_vram_free_mib": 0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0, "plan_only": True},
+            verdict="CALIBRATION",
+        )
+        exit_code = 0
+    else:
+        run_out = execute_tier_run(plan)
+        receipt = build_receipt_v1(
+            git_sha=args.git_sha,
+            binary_sha256="off_box_http",
+            config_sha256="off_box_http",
+            hardware_coord="4x_rtx4090_openai_gateway",
+            regime={
+                "concurrency": WORKLOAD_PROFILES["W4"].session_pool_size if args.tier == 4 else 8,
+                "prompt_len": 480000 if args.tier == 3 else 400000,
+                "ignore_eos": False,
+                "temp": 0.0,
+                "seed": 42,
+                "flags_active": [f"tier={args.tier}", f"track={args.track}", f"suite={args.suite}", "mode=run"],
+            },
+            metrics={**plan, "gate_decision": run_out["verdict"], "execution": run_out["execution"], "fail_reasons": run_out["fail_reasons"]},
+            statistical_tests=run_out["statistical_tests"],
+            hardware_safety=run_out["hardware_safety"],
+            verdict="PASS" if run_out["verdict"] == "PASS" else "FAIL",
+        )
+        exit_code = 0 if run_out["verdict"] == "PASS" else 1
+
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(receipt, indent=2))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.eval_harness.dataset_loader import assert_no_banned_model_identifier as enforce_model_policy
+from tools.eval_core.telemetry_collector import TelemetryCollector, query_exporter_9407
 from benchmarks.eval_harness.scorecard_stats import (
     _require_zero_invariant,
     extract_thinking_tokens_and_body,
@@ -589,6 +590,8 @@ def run_gateway_contract_suite(
     banned_token_text: str = "FORBIDDEN_TOKEN_XYZ",
     usage_row_counter: Callable[[], int] | None = None,
     pending_slots_probe: Callable[[], int] | None = None,
+    hardware_safety: Mapping[str, Any] | None = None,
+    hardware_safety_fn: Any = None,
     stall_timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Execute the full Tier 1 multiformat HTTP/SSE contract suite against `:18443/v1`."""
@@ -1056,6 +1059,24 @@ def run_gateway_contract_suite(
         hard_safety["leaked_pending_slots"] = leaked_pending_slots
         required_safety_keys.append("leaked_pending_slots")
 
+    if hardware_safety is None and hardware_safety_fn is not None:
+        hardware_safety = hardware_safety_fn()
+    if hardware_safety is not None:
+        hw_payload = dict(hardware_safety)
+        if hw_payload.get("collector_ok") is False or hw_payload.get("pass") is False or float(hw_payload.get("max_temp_c", 0.0)) <= 0.0:
+            hard_safety["collector_fail"] = 1
+            required_safety_keys.append("collector_fail")
+        hard_safety["new_xids"] = int(hw_payload.get("new_xids", 0))
+        hard_safety["vm_swap_kb"] = int(hw_payload.get("vm_swap_kb", 0))
+    else:
+        hw_payload = {
+            "new_xids": 0,
+            "min_vram_free_mib": 1024,
+            "max_temp_c": 0.0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        }
+
     safety_clean = all(_require_zero_invariant(hard_safety, k) for k in required_safety_keys)
     checks["hard_safety_invariants_zero"] = safety_clean
 
@@ -1089,13 +1110,7 @@ def run_gateway_contract_suite(
             "p02_banned_token_emissions": banned_emissions,
             "logprobs_tokens_checked": len(r_lb.logprobs_tokens),
         },
-        hardware_safety={
-            "new_xids": 0,
-            "min_vram_free_mib": 600,
-            "max_temp_c": 0.0,
-            "vm_swap_kb": 0,
-            "sm89_disallowed_spills": 0,
-        },
+        hardware_safety=hw_payload,
         verdict=verdict,
     )
 
@@ -1135,14 +1150,48 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif os.environ.get("GPUSTACK_API_KEY"):
         api_key = os.environ["GPUSTACK_API_KEY"].strip()
 
-    receipt = run_gateway_contract_suite(
-        clean_base,
-        args.model,
-        api_key=api_key,
-        ca_cert_path=args.ca_cert,
-        insecure_tls=args.insecure_tls,
-        banned_token_id=args.banned_token_id,
-    )
+    def _default_pending_slots_probe_9407() -> int:
+        metrics_9407 = query_exporter_9407(timeout=2.0)
+        return sum(
+            int(metrics_9407.get(k, 0.0))
+            for k in ("strata_live_waiting", "strata_live_queued", "strata_live_admitting", "strata_live_running")
+        )
+
+    db_container = os.environ.get("AGX_CONTROL_DB_CONTAINER", "").strip()
+    db_name = os.environ.get("AGX_CONTROL_DB_NAME", "").strip()
+    db_user = os.environ.get("AGX_CONTROL_DB_USER", "root").strip() or "root"
+
+    def _default_usage_row_counter_db() -> int:
+        import subprocess
+        sql = "SELECT count(*) FROM model_usage_details WHERE (prompt_token_count > 0 OR completion_token_count > 0);"
+        proc = subprocess.run(
+            ["docker", "exec", db_container, "psql", "-h", "/tmp", "-U", db_user, "-d", db_name, "-t", "-A", "-c", sql],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        return int(proc.stdout.strip())
+
+    usage_counter_fn = _default_usage_row_counter_db if (db_container and db_name) else None
+
+    collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True)
+    collector.start()
+    try:
+        receipt = run_gateway_contract_suite(
+            clean_base,
+            args.model,
+            api_key=api_key,
+            ca_cert_path=args.ca_cert,
+            insecure_tls=args.insecure_tls,
+            banned_token_id=args.banned_token_id,
+            usage_row_counter=usage_counter_fn,
+            pending_slots_probe=_default_pending_slots_probe_9407,
+            hardware_safety_fn=collector.stop,
+        )
+    except Exception:
+        collector.stop()
+        raise
     receipt["git_sha"] = args.git_sha
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import re
 import tarfile
 import tempfile
@@ -352,6 +353,254 @@ def load_livecodebench_samples(
             "task_id": str(r["question_id"]),
             "prompt": prompt,
             "test_cases": cases,
+        })
+    return out
+
+
+
+def _shuffled_slice(rows: list[dict[str, Any]], *, limit: int | None = None, seed: int = 42) -> list[dict[str, Any]]:
+    """Deterministically shuffle and bound rows without mutating caller's list."""
+    out = list(rows)
+    random.Random(seed).shuffle(out)
+    return out[: int(limit)] if limit is not None and int(limit) > 0 else out
+
+
+def load_bbh_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int = 500,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Load shuffled `lukaemon/bbh` (27 subtasks, N=500)."""
+    rows = _shuffled_slice(
+        load_pinned_task_rows("lukaemon/bbh", cache_root=cache_root, manifest_path=manifest_path),
+        limit=limit,
+        seed=seed,
+    )
+    return [
+        {
+            "task_id": str(r.get("task_id") or f"bbh_{idx:04d}"),
+            "subtask": str(r.get("subtask") or "bbh"),
+            "prompt": str(r["input"]).strip(),
+            "answer": str(r["target"]).strip(),
+        }
+        for idx, r in enumerate(rows)
+    ]
+
+
+def load_gsm8k_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int = 500,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Load shuffled `openai/gsm8k` (N=500)."""
+    rows = _shuffled_slice(
+        load_pinned_task_rows("openai/gsm8k", cache_root=cache_root, manifest_path=manifest_path),
+        limit=limit,
+        seed=seed,
+    )
+    out: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        raw_ans = str(r["answer"]).strip()
+        final_ans = raw_ans.split("####")[-1].strip() if "####" in raw_ans else raw_ans
+        out.append({
+            "task_id": str(r.get("task_id") or f"gsm8k_{idx:04d}"),
+            "prompt": f"{str(r['question']).strip()}\n\nPut your final numeric answer after ####.",
+            "answer": final_ans,
+        })
+    return out
+
+
+def load_arc_challenge_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int = 500,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Load shuffled `allenai/ai2_arc` (ARC-Challenge, N=500)."""
+    rows = _shuffled_slice(
+        load_pinned_task_rows("allenai/ai2_arc", cache_root=cache_root, manifest_path=manifest_path),
+        limit=limit,
+        seed=seed,
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        choices = r["choices"]
+        texts = list(choices.get("text") or [])
+        labels = list(choices.get("label") or [])
+        opts = "\n".join(f"{lbl}) {txt}" for lbl, txt in zip(labels, texts))
+        out.append({
+            "task_id": str(r["id"]),
+            "prompt": f"{str(r['question']).strip()}\n\n{opts}\n\nAnswer with the option letter.",
+            "answer": str(r["answerKey"]).strip().upper(),
+        })
+    return out
+
+
+def load_bfcl_multiturn_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    categories: tuple[str, ...] = ("base", "miss_func", "miss_param", "long_context", "live_parallel"),
+    limit: int = 150,
+) -> list[dict[str, Any]]:
+    """Load BFCL v3/v4 multi-turn samples across required categories (N>=150)."""
+    rows = load_pinned_task_rows("gorilla-llm/bfcl", cache_root=cache_root, manifest_path=manifest_path)
+    allowed = set(categories)
+    filtered = [
+        r for r in rows
+        if not r.get("category") or str(r.get("category")) in allowed
+    ]
+    if limit > 0:
+        filtered = filtered[: int(limit)]
+    return [
+        {
+            "task_id": str(r["task_id"]),
+            "category": str(r.get("category") or "base"),
+            "messages": r["messages"],
+            "tools": r["tools"],
+            "json_schema": r["json_schema"],
+        }
+        for r in filtered
+    ]
+
+
+def load_cruxeval_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int = 400,
+) -> list[dict[str, Any]]:
+    """Load `cruxeval-org/cruxeval` I/O prediction samples (400)."""
+    rows = load_pinned_task_rows("cruxeval-org/cruxeval", cache_root=cache_root, manifest_path=manifest_path)
+    return [
+        {
+            "task_id": str(r.get("id") or f"cruxeval_{idx:04d}"),
+            "mode": str(r.get("mode") or ("output" if idx % 2 == 0 else "input")),
+            "code": str(r["code"]),
+            "input": str(r["input"]),
+            "output": str(r["output"]),
+        }
+        for idx, r in enumerate(rows[: int(limit)] if limit > 0 else rows)
+    ]
+
+
+def load_deep_context_samples(
+    dataset_key: str,
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Load pinned deep-context suite (`openai/graphwalks`, `thudm/longbench-v2`, `rmt-team/babilong`, `adobe-research/nolima`)."""
+    rows = load_pinned_task_rows(dataset_key, cache_root=cache_root, manifest_path=manifest_path)
+    if limit is not None and int(limit) > 0:
+        rows = rows[: int(limit)]
+    return [dict(r) for r in rows]
+
+
+def load_hle_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int = 250,
+) -> list[dict[str, Any]]:
+    """Load `cais/hle` with explicit [0..100]% confidence prompt for RMSCE calibration."""
+    rows = load_pinned_task_rows("cais/hle", cache_root=cache_root, manifest_path=manifest_path)
+    out: list[dict[str, Any]] = []
+    for r in rows[: int(limit)] if limit > 0 else rows:
+        q = str(r["question"]).strip()
+        out.append({
+            "task_id": str(r["id"]),
+            "prompt": f"{q}\n\nProvide your final answer and your confidence as a percentage [0-100]% (e.g., Confidence: 85%).",
+            "answer": str(r["answer"]).strip(),
+            "answer_type": str(r.get("answer_type") or "exactMatch"),
+        })
+    return out
+
+
+def load_supergpqa_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int = 500,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Load stratified `m-a-p/SuperGPQA` 10-choice samples (N=500)."""
+    rows = _shuffled_slice(
+        load_pinned_task_rows("m-a-p/supergpqa", cache_root=cache_root, manifest_path=manifest_path),
+        limit=limit,
+        seed=seed,
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        options = list(r["options"])
+        labels = [chr(ord("A") + i) for i in range(len(options))]
+        opts = "\n".join(f"{lbl}) {opt}" for lbl, opt in zip(labels, options))
+        out.append({
+            "task_id": str(r["uuid"]),
+            "prompt": f"{str(r['question']).strip()}\n\n{opts}\n\nAnswer with the option letter.",
+            "answer": str(r["answer_letter"]).strip().upper(),
+        })
+    return out
+
+
+def load_global_mmlu_lite_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    langs: tuple[str, ...] = ("en", "ar", "zh", "fr", "de", "es"),
+    limit: int = 600,
+) -> list[dict[str, Any]]:
+    """Load `CohereLabs/Global-MMLU-Lite` across en/ar/zh/fr/de/es (N=600)."""
+    rows = load_pinned_task_rows("coherelabs/global-mmlu-lite", cache_root=cache_root, manifest_path=manifest_path)
+    allowed = set(langs)
+    filtered = [r for r in rows if not r.get("language") or str(r.get("language")) in allowed]
+    if limit > 0:
+        filtered = filtered[: int(limit)]
+    return [
+        {
+            "task_id": str(r["sample_id"]),
+            "language": str(r.get("language") or "en"),
+            "prompt": (
+                f"{str(r['question']).strip()}\n\n"
+                f"A) {r['option_a']}\nB) {r['option_b']}\nC) {r['option_c']}\nD) {r['option_d']}\n\n"
+                "Answer with the option letter."
+            ),
+            "answer": str(r["answer"]).strip().upper(),
+        }
+        for r in filtered
+    ]
+
+
+def load_arabic_mmlu_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int = 500,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Load `MBZUAI/ArabicMMLU` samples (N=500)."""
+    rows = _shuffled_slice(
+        load_pinned_task_rows("mbzuai/arabicmmlu", cache_root=cache_root, manifest_path=manifest_path),
+        limit=limit,
+        seed=seed,
+    )
+    out: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        opts = []
+        for idx_o, col in enumerate(("Option 1", "Option 2", "Option 3", "Option 4", "Option 5")):
+            if r.get(col) is not None and str(r.get(col)).strip():
+                opts.append(f"{chr(ord('A') + idx_o)}) {r[col]}")
+        opts_txt = "\n".join(opts)
+        out.append({
+            "task_id": str(r.get("ID") or f"arabic_mmlu_{idx:04d}"),
+            "prompt": f"{str(r['Question']).strip()}\n\n{opts_txt}\n\nAnswer with the option letter.",
+            "answer": str(r["Answer Key"]).strip().upper(),
         })
     return out
 

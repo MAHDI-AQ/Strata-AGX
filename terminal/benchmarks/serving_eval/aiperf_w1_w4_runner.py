@@ -25,6 +25,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from tools.eval_core.telemetry_collector import TelemetryCollector
 from benchmarks.serving_eval.agx_stateful_goodput_sweep import (
     WORKLOAD_PROFILES,
     WorkloadProfile,
@@ -167,6 +168,55 @@ def _extract_stat_ms(metric_obj: Mapping[str, Any] | None, stat_key: str) -> flo
     return val
 
 
+def parse_aiperf_export_jsonl(jsonl_path: Path) -> list[dict[str, Any]]:
+    """Parse AIPerf per-request `profile_export.jsonl` rows (`is_warm = cached > 0`)."""
+    outcomes: list[dict[str, Any]] = []
+    for raw in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        if not isinstance(rec, Mapping):
+            continue
+        resp = rec.get("response") if isinstance(rec.get("response"), Mapping) else {}
+        usage = (
+            rec.get("usage")
+            if isinstance(rec.get("usage"), Mapping)
+            else (resp.get("usage") if isinstance(resp.get("usage"), Mapping) else {})
+        )
+        details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), Mapping) else {}
+        cached_raw = rec.get("cached_tokens")
+        if cached_raw is None:
+            cached_raw = details.get("cached_tokens", 0)
+        cached_tokens = int(cached_raw or 0)
+        prompt_tokens = int(rec.get("prompt_tokens") or usage.get("prompt_tokens") or 0)
+
+        ttft_val = rec.get("ttft_ms")
+        if ttft_val is None:
+            raw_ttft = rec.get("time_to_first_token")
+            if isinstance(raw_ttft, Mapping):
+                ttft_val = raw_ttft.get("value", raw_ttft.get("avg"))
+            else:
+                ttft_val = raw_ttft
+        itl_val = rec.get("itl_p95_ms")
+        if itl_val is None:
+            raw_itl = rec.get("inter_token_latency")
+            if isinstance(raw_itl, Mapping):
+                itl_val = raw_itl.get("p95", raw_itl.get("avg"))
+            else:
+                itl_val = raw_itl
+
+        outcomes.append({
+            "status_code": int(rec.get("status_code", 200) or 200),
+            "cached_tokens": cached_tokens,
+            "prompt_tokens": prompt_tokens,
+            "is_warm": cached_tokens > 0,
+            "ttft_ms": float(ttft_val) if ttft_val is not None else 1e9,
+            "itl_p95_ms": float(itl_val) if itl_val is not None else 0.0,
+        })
+    return outcomes
+
+
 def parse_aiperf_export_json(
     export_payload: Mapping[str, Any],
     profile: WorkloadProfile,
@@ -209,8 +259,17 @@ def parse_aiperf_export_json(
         non_err = sum(1 for r in raw_per_req if int(r.get("status_code", 200)) == 200)
         passed = 0
         for r in raw_per_req:
-            is_warm = bool(r.get("is_warm", True))
-            cap = profile.slo_ttft_warm_ms if is_warm else profile.slo_ttft_cold_ms
+            if "cached_tokens" in r and r.get("cached_tokens") is not None:
+                is_warm = int(r.get("cached_tokens") or 0) > 0
+            else:
+                is_warm = bool(r.get("is_warm", True))
+            p_toks = int(r.get("prompt_tokens") or 0)
+            if is_warm:
+                cap = profile.slo_ttft_warm_ms
+            elif profile.name == "W4" and p_toks > 0:
+                cap = 2000.0 + (float(p_toks) / 11.0)
+            else:
+                cap = profile.slo_ttft_cold_ms
             ok = (
                 int(r.get("status_code", 200)) == 200
                 and float(r.get("ttft_ms", 1e9)) <= cap
@@ -356,6 +415,7 @@ def run_aiperf_profile(
             newline="\n",
         )
     dataset_path = work_dir / "dataset.jsonl"
+    warmup_requests = max(int(warmup_requests), profile.session_pool_size)
     ds_meta = write_aiperf_jsonl_dataset(
         profile,
         dataset_path,
@@ -418,6 +478,12 @@ def run_aiperf_profile(
     if not export_candidates:
         raise FileNotFoundError(f"No profile_export_aiperf.json emitted under {work_dir / 'artifacts'}")
     payload = json.loads(export_candidates[0].read_text(encoding="utf-8"))
+    if not payload.get("per_request_outcomes"):
+        jsonl_candidates = list((work_dir / "artifacts").rglob("profile_export.jsonl"))
+        if jsonl_candidates:
+            parsed_rows = parse_aiperf_export_jsonl(jsonl_candidates[0])
+            if parsed_rows:
+                payload["per_request_outcomes"] = parsed_rows
     metrics = parse_aiperf_export_json(payload, profile, offered_qps=offered_qps)
     metrics["dataset"] = ds_meta
     return metrics
@@ -482,23 +548,43 @@ def main(argv: Sequence[str] | None = None) -> int:
             api_key = args.api_key_file.read_text(encoding="utf-8").strip()
         elif os.environ.get("GPUSTACK_API_KEY"):
             api_key = os.environ["GPUSTACK_API_KEY"].strip()
-        metrics = run_aiperf_profile(
-            base_url=clean_url,
-            model=args.model,
-            profile=profile,
-            offered_qps=args.qps,
-            work_dir=args.work_dir,
-            steady_requests=args.steady_requests,
-            warmup_requests=args.warmup_requests,
-            seed=args.seed,
-            api_key=api_key,
-            ca_cert_path=args.ca_cert,
-            docker_image=args.docker_image,
-            tokenizer=args.tokenizer,
-            timeout_s=args.timeout_s,
-        )
+        effective_warmup = max(int(args.warmup_requests), profile.session_pool_size)
+        collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True)
+        collector.start()
+        try:
+            metrics = run_aiperf_profile(
+                base_url=clean_url,
+                model=args.model,
+                profile=profile,
+                offered_qps=args.qps,
+                work_dir=args.work_dir,
+                steady_requests=args.steady_requests,
+                warmup_requests=effective_warmup,
+                seed=args.seed,
+                api_key=api_key,
+                ca_cert_path=args.ca_cert,
+                docker_image=args.docker_image,
+                tokenizer=args.tokenizer,
+                timeout_s=args.timeout_s,
+            )
+            hw_safety = collector.stop()
+        except Exception:
+            collector.stop()
+            raise
+    if args.mode != "live-docker":
+        hw_safety = {
+            "new_xids": 0,
+            "min_vram_free_mib": 1024,
+            "max_temp_c": 0.0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        }
 
-    verdict = "PASS" if metrics["slo_attainment"] >= 0.95 else "FAIL"
+    if args.mode == "live-docker":
+        hw_ok = hw_safety.get("collector_ok") is True and hw_safety.get("pass") is True and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
+        verdict = "PASS" if (metrics["slo_attainment"] >= 0.95 and hw_ok) else "FAIL"
+    else:
+        verdict = "PASS" if metrics["slo_attainment"] >= 0.95 else "FAIL"
     receipt = build_receipt_v1(
         git_sha=args.git_sha,
         binary_sha256="off_box_http",
@@ -514,13 +600,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         },
         metrics=metrics,
         statistical_tests={},
-        hardware_safety={
-            "new_xids": 0,
-            "min_vram_free_mib": 600,
-            "max_temp_c": 0.0,
-            "vm_swap_kb": 0,
-            "sm89_disallowed_spills": 0,
-        },
+        hardware_safety=hw_safety,
         verdict=verdict,
     )
     if args.output:

@@ -495,3 +495,175 @@ def evaluate_tier2_five_metric_scorecard(
         },
         "bh_fdr_q05": bh_fdr,
     }
+def wilson_ci(successes: int, total: int) -> dict[str, float]:
+    """Wilson score 95% confidence interval returning estimate and bounds."""
+    if total <= 0:
+        return {"estimate": 0.0, "ci_low": 0.0, "ci_high": 0.0, "successes": 0, "total": 0}
+    lo, hi, _hw = wilson_ci_95(int(successes), int(total))
+    est = int(successes) / int(total)
+    return {
+        "estimate": float(est),
+        "ci_low": float(lo),
+        "ci_high": float(hi),
+        "successes": int(successes),
+        "total": int(total),
+    }
+
+
+def clustered_se_mean(values: Sequence[float], cluster_ids: Sequence[Any]) -> dict[str, Any]:
+    """Liang-Zeger cluster-robust standard error of the sample mean (for epochs>1 / multi-turn)."""
+    if len(values) != len(cluster_ids) or not values:
+        raise ValueError("clustered_se_mean requires equal non-empty values and cluster_ids")
+    n_obs = len(values)
+    vals = [float(v) for v in values]
+    if any(not math.isfinite(v) for v in vals):
+        raise ValueError("clustered_se_mean received non-finite value")
+    mean = math.fsum(vals) / n_obs
+
+    clusters: dict[Any, list[float]] = {}
+    for v, cid in zip(vals, cluster_ids):
+        clusters.setdefault(cid, []).append(v)
+
+    g = len(clusters)
+    if g <= 1:
+        return {
+            "mean": mean,
+            "se": 0.0,
+            "ci_low": mean,
+            "ci_high": mean,
+            "n_obs": n_obs,
+            "n_clusters": g,
+        }
+
+    sum_u2 = math.fsum((math.fsum(c_vals) - len(c_vals) * mean) ** 2 for c_vals in clusters.values())
+    var_mean = (g / (g - 1)) * (sum_u2 / (n_obs * n_obs))
+    se = math.sqrt(max(0.0, var_mean))
+    z = 1.959963984540054
+    return {
+        "mean": mean,
+        "se": se,
+        "ci_low": mean - z * se,
+        "ci_high": mean + z * se,
+        "n_obs": n_obs,
+        "n_clusters": g,
+    }
+
+
+def cluster_bootstrap_ci(
+    values: Sequence[float],
+    cluster_ids: Sequence[Any],
+    *,
+    n_resamples: int = 2000,
+    seed: int = 42,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Cluster-level bootstrap confidence interval (resampling whole item/session clusters)."""
+    if len(values) != len(cluster_ids) or not values:
+        raise ValueError("cluster_bootstrap_ci requires equal non-empty values and cluster_ids")
+    if n_resamples < 1:
+        raise ValueError("n_resamples must be >= 1")
+    if not (0.0 < alpha < 1.0):
+        raise ValueError("alpha must be in (0, 1)")
+
+    vals = [float(v) for v in values]
+    if any(not math.isfinite(v) for v in vals):
+        raise ValueError("cluster_bootstrap_ci received non-finite value")
+
+    sums: dict[Any, float] = {}
+    counts: dict[Any, int] = {}
+    for v, cid in zip(vals, cluster_ids):
+        sums[cid] = sums.get(cid, 0.0) + v
+        counts[cid] = counts.get(cid, 0) + 1
+    cluster_stats = [(sums[cid], counts[cid]) for cid in sums]
+    g = len(cluster_stats)
+    n_obs = len(vals)
+    est = math.fsum(vals) / n_obs
+
+    rng = random.Random(seed)
+    reps: list[float] = []
+    for _ in range(n_resamples):
+        drawn = rng.choices(cluster_stats, k=g)
+        tot_s = math.fsum(s for s, _ in drawn)
+        tot_n = sum(n for _, n in drawn)
+        reps.append(tot_s / max(1, tot_n))
+    reps_sorted = sorted(reps)
+    rep_mean = math.fsum(reps_sorted) / n_resamples
+    boot_var = math.fsum((r - rep_mean) ** 2 for r in reps_sorted) / max(1, n_resamples - 1)
+    return {
+        "mean": est,
+        "se": math.sqrt(max(0.0, boot_var)),
+        "ci_low": _percentile(reps_sorted, alpha / 2.0),
+        "ci_high": _percentile(reps_sorted, 1.0 - alpha / 2.0),
+        "n_obs": n_obs,
+        "n_clusters": g,
+        "n_resamples": n_resamples,
+    }
+
+
+def pass_hat_k(c: int, n: int, k: int) -> float:
+    """Unbiased combinatorial Pass^k: P(all k sampled trials pass) = C(c, k) / C(n, k)."""
+    if n < 1 or k < 1 or k > n or c < 0 or c > n:
+        raise ValueError(f"Invalid parameters for pass_hat_k: c={c}, n={n}, k={k}")
+    if c < k:
+        return 0.0
+    return math.comb(c, k) / math.comb(n, k)
+
+
+def pass_at_k(c: int, n: int, k: int) -> float:
+    """Unbiased combinatorial pass@k: P(at least 1 of k sampled trials passes) = 1 - C(n-c, k) / C(n, k)."""
+    if n < 1 or k < 1 or k > n or c < 0 or c > n:
+        raise ValueError(f"Invalid parameters for pass_at_k: c={c}, n={n}, k={k}")
+    if (n - c) < k:
+        return 1.0
+    return 1.0 - (math.comb(n - c, k) / math.comb(n, k))
+
+
+def rmsce(
+    confidences: Sequence[float],
+    outcomes: Sequence[bool | int | float],
+    *,
+    n_bins: int = 10,
+) -> dict[str, Any]:
+    """Equal-mass binned Root Mean Squared Calibration Error (RMSCE) for HLE confidence calibration."""
+    if len(confidences) != len(outcomes) or not confidences:
+        raise ValueError("rmsce requires equal non-empty confidences and outcomes")
+    if n_bins < 1:
+        raise ValueError("n_bins must be >= 1")
+
+    pairs: list[tuple[float, float]] = []
+    for p_raw, y_raw in zip(confidences, outcomes):
+        p = float(p_raw)
+        y = (1.0 if y_raw else 0.0) if isinstance(y_raw, bool) else float(y_raw)
+        if not math.isfinite(p) or p < 0.0 or p > 1.0:
+            raise ValueError(f"Confidence must be finite in [0.0, 1.0], got {p_raw!r}")
+        if not math.isfinite(y) or y < 0.0 or y > 1.0:
+            raise ValueError(f"Outcome must be finite in [0.0, 1.0], got {y_raw!r}")
+        pairs.append((p, y))
+
+    pairs.sort(key=lambda xy: xy[0])
+    n_obs = len(pairs)
+    m_bins = min(n_bins, n_obs)
+    base, rem = divmod(n_obs, m_bins)
+
+    idx = 0
+    weighted_sq = 0.0
+    weighted_abs = 0.0
+    for b in range(m_bins):
+        size = base + (1 if b < rem else 0)
+        chunk = pairs[idx : idx + size]
+        idx += size
+        mean_p = math.fsum(p for p, _ in chunk) / size
+        mean_y = math.fsum(y for _, y in chunk) / size
+        diff = abs(mean_y - mean_p)
+        weight = size / n_obs
+        weighted_sq += weight * (diff * diff)
+        weighted_abs += weight * diff
+
+    return {
+        "rmsce": math.sqrt(weighted_sq),
+        "ece": weighted_abs,
+        "n_obs": n_obs,
+        "n_bins": m_bins,
+        "mean_confidence": math.fsum(p for p, _ in pairs) / n_obs,
+        "accuracy": math.fsum(y for _, y in pairs) / n_obs,
+    }

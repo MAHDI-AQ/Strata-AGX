@@ -44,6 +44,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.eval_harness.dataset_loader import assert_no_banned_model_identifier as enforce_model_policy
+from tools.eval_core.telemetry_collector import TelemetryCollector
 from benchmarks.eval_harness.scorecard_stats import (
     _require_zero_invariant,
     benjamini_hochberg_fdr,
@@ -423,9 +424,12 @@ def run_suite_a_plusplus_live(
     insecure_tls: bool = False,
     allow_small_n_mock: bool = False,
     solo_logprobs: bool = False,
+    top_logprobs: int = 20,
     prompt_scale: float = 1.0,
     tokens_per_task: int = 512,
     alpha_telemetry: Mapping[str, Sequence[float]] | None = None,
+    hardware_safety: Mapping[str, Any] | None = None,
+    hardware_safety_fn: Any = None,
     stall_timeout_s: float = 90.0,
 ) -> dict[str, Any]:
     """Execute live Suite A++, `batch=1 vs 8`, dual `nothink`, and `EN/AR+CJK` MTP canary via `:18443/v1`."""
@@ -470,7 +474,7 @@ def run_suite_a_plusplus_live(
         }
         if with_logprobs:
             payload["logprobs"] = True
-            payload["top_logprobs"] = 5
+            payload["top_logprobs"] = int(top_logprobs)
         if extra:
             payload.update(extra)
         res = send_gateway_request(
@@ -701,7 +705,23 @@ def run_suite_a_plusplus_live(
         "vm_swap_kb": 0,
         "sm89_disallowed_spills": 0,
     }
-    safety_ok = all(
+    if hardware_safety is None and hardware_safety_fn is not None:
+        hardware_safety = hardware_safety_fn()
+    if hardware_safety is not None:
+        hw_payload = dict(hardware_safety)
+        safety_map["new_xids"] = int(hw_payload.get("new_xids", 0))
+        safety_map["vm_swap_kb"] = int(hw_payload.get("vm_swap_kb", 0))
+        collector_ok = hw_payload.get("collector_ok") is not False and hw_payload.get("pass") is not False and float(hw_payload.get("max_temp_c", 0.0)) > 0.0
+    else:
+        hw_payload = {
+            "new_xids": 0,
+            "min_vram_free_mib": 1024,
+            "max_temp_c": 0.0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        }
+        collector_ok = bool(allow_small_n_mock)
+    safety_ok = collector_ok and all(
         _require_zero_invariant(safety_map, k)
         for k in ("new_xids", "server_5xx", "nonfinite_count", "garble_hits", "vm_swap_kb", "sm89_disallowed_spills")
     )
@@ -727,7 +747,7 @@ def run_suite_a_plusplus_live(
             "model": model,
             "tasks_count": len(catalog),
             "small_n_mock_mode": bool(allow_small_n_mock),
-            "top_logprobs": 5,
+            "top_logprobs": int(top_logprobs),
         },
         metrics={
             "checks": all_checks,
@@ -753,13 +773,7 @@ def run_suite_a_plusplus_live(
             "mtp_en_alpha": mtp_eval["en_alpha"],
             "mtp_ar_alpha": mtp_eval["ar_alpha"],
         },
-        hardware_safety={
-            "new_xids": 0,
-            "min_vram_free_mib": 600,
-            "max_temp_c": 0.0,
-            "vm_swap_kb": 0,
-            "sm89_disallowed_spills": 0,
-        },
+        hardware_safety=hw_payload,
         verdict=verdict,
     )
 
@@ -775,6 +789,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--insecure-tls", action="store_true")
     ap.add_argument("--allow-small-n-mock", action="store_true", help="Opt-in small-N mode strictly for offline unit tests")
     ap.add_argument("--solo-logprobs", action="store_true", help="Use multi-token logprobs only against a --batch 1 reference server")
+    ap.add_argument("--top-logprobs", type=int, default=20, help="top_logprobs count for single-step probes (default: 20)")
     ap.add_argument("--alpha-telemetry-json", type=Path, default=None, help="Optional JSON file with EN/AR/CJK alpha arrays")
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path, default=None)
@@ -819,17 +834,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.alpha_telemetry_json and args.alpha_telemetry_json.is_file():
         alpha_telem = json.loads(args.alpha_telemetry_json.read_text(encoding="utf-8"))
 
-    receipt = run_suite_a_plusplus_live(
-        clean_base,
-        args.model,
-        ref_base_url=args.ref_base_url,
-        api_key=api_key,
-        ca_cert_path=args.ca_cert,
-        insecure_tls=args.insecure_tls,
-        allow_small_n_mock=args.allow_small_n_mock,
-        solo_logprobs=args.solo_logprobs,
-        alpha_telemetry=alpha_telem,
-    )
+    collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True)
+    collector.start()
+    try:
+        receipt = run_suite_a_plusplus_live(
+            clean_base,
+            args.model,
+            ref_base_url=args.ref_base_url,
+            api_key=api_key,
+            ca_cert_path=args.ca_cert,
+            insecure_tls=args.insecure_tls,
+            allow_small_n_mock=args.allow_small_n_mock,
+            solo_logprobs=args.solo_logprobs,
+            top_logprobs=args.top_logprobs,
+            alpha_telemetry=alpha_telem,
+            hardware_safety_fn=collector.stop,
+        )
+    except Exception:
+        collector.stop()
+        raise
     receipt["git_sha"] = args.git_sha
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

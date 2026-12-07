@@ -31,7 +31,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import concurrent.futures
+import time
+from tools.eval_core.telemetry_collector import TelemetryCollector, query_exporter_9407
 from benchmarks.serving_eval.agx_stateful_goodput_sweep import (
+    SessionPrefixStore,
+    _send_live_sse_request,
     WORKLOAD_PROFILES,
     RequestOutcome,
     ScheduledRequest,
@@ -191,12 +196,187 @@ def evaluate_endurance_soak(
     }
 
 
+def _utc_iso_now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def run_endurance_dry_validate(*, hours: float = 6.0, qps: float = 0.35, seed: int = 20261203) -> dict[str, Any]:
+    """Offline `--hours 6` drift/rollover & hourly telemetry contract validation."""
+    n_bins, sched = generate_endurance_schedule(qps, hours=hours, seed=seed)
+    outcomes = [
+        RequestOutcome(
+            req_id=item.req_id,
+            session_id=item.session_id,
+            is_warm=(idx >= WORKLOAD_PROFILES["W4"].session_pool_size),
+            status_code=200,
+            ttft_ms=1200.0 if idx >= WORKLOAD_PROFILES["W4"].session_pool_size else 18000.0,
+            itl_p95_ms=12.0,
+            total_ms=2500.0,
+            completion_tokens=item.max_tokens,
+            recalled_tag=True,
+            cross_agent_leak=False,
+            bin_index=item.bin_index,
+            prompt_tokens=item.context_tokens,
+        )
+        for idx, item in enumerate(sched)
+    ]
+    full_hours = max(1, int(math.ceil(hours)))
+    telem_samples: list[dict[str, Any]] = []
+    for h in range(full_hours):
+        base_s = max(620.0, h * 3600.0 + 120.0)
+        telem_samples.append({"elapsed_s": base_s, "vm_rss_mib": 48000.0 + h * 4.0, "vm_swap_kb": 0, "min_vram_free_mib": 2100.0, "max_temp_c": 65.0, "new_xids": 0})
+        telem_samples.append({"elapsed_s": base_s + 600.0, "vm_rss_mib": 48000.0 + h * 4.0 + 1.0, "vm_swap_kb": 0, "min_vram_free_mib": 2100.0, "max_temp_c": 66.0, "new_xids": 0})
+    soak_end = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
+    smokes = [
+        {"passed": True, "verdict": "PASS", "timestamp_utc": (soak_end + _dt.timedelta(seconds=5 + i)).isoformat().replace("+00:00", "Z")}
+        for i in range(3)
+    ]
+    return evaluate_endurance_soak(
+        outcomes,
+        hours=hours,
+        soak_end_utc=soak_end.isoformat().replace("+00:00", "Z"),
+        telemetry_samples=telem_samples,
+        evictions_total=max(1, len(sched) // 10),
+        post_soak_smokes=smokes,
+    )
+
+
+def run_endurance_live(
+    base_url: str,
+    model: str,
+    *,
+    api_key: str = "",
+    hours: float = 1.0,
+    qps: float = 0.35,
+    seed: int = 20261203,
+    ca_cert_path: Path | None = None,
+    insecure_tls: bool = False,
+    bin_seconds: float = 300.0,
+) -> dict[str, Any]:
+    """Run live concurrent W4 mixed-fleet endurance soak (`12` x 5m bins for `--hours 1`) with 20s telemetry."""
+    clean_url = validate_gateway_base_url(base_url)
+    n_bins, sched = generate_endurance_schedule(qps, hours=hours, bin_seconds=bin_seconds, seed=seed)
+    session_store = SessionPrefixStore(prompt_scale=1.0)
+    max_workers = max(1, min(32, WORKLOAD_PROFILES["W4"].session_pool_size))
+
+    try:
+        ev_start = int(query_exporter_9407(timeout=2.0).get("strata_conv_cache_evictions_total", 0.0))
+    except Exception:
+        ev_start = 0
+
+    collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True)
+    collector.start()
+    t0 = time.monotonic()
+    outcomes: list[RequestOutcome] = []
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs: list[tuple[int, concurrent.futures.Future[RequestOutcome]]] = []
+            for idx, item in enumerate(sched):
+                while True:
+                    rem_s = item.arrival_offset_s - (time.monotonic() - t0)
+                    if rem_s <= 0.0:
+                        break
+                    time.sleep(min(rem_s, 1.0))
+                futs.append((
+                    idx,
+                    pool.submit(
+                        _send_live_sse_request,
+                        clean_url,
+                        model,
+                        api_key,
+                        item,
+                        session_store=session_store,
+                        ca_cert_path=ca_cert_path,
+                        insecure_tls=insecure_tls,
+                    ),
+                ))
+            for _idx, fut in futs:
+                outcomes.append(fut.result(timeout=300.0))
+
+        soak_end_dt = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
+        soak_end_utc = soak_end_dt.isoformat().replace("+00:00", "Z")
+        time.sleep(1.5)
+
+        smokes: list[dict[str, Any]] = []
+        for s_idx in range(3):
+            smoke_item = ScheduledRequest(
+                req_id=f"post-soak-smoke-{s_idx}",
+                arrival_offset_s=0.0,
+                session_id=f"smoke-sess-{s_idx}",
+                neutral_tag=f"SMOKE_{s_idx}",
+                context_tokens=256,
+                delta_tokens=64,
+                is_warm=False,
+                max_tokens=32,
+                ignore_eos=False,
+                bin_index=n_bins - 1,
+            )
+            sm_out = _send_live_sse_request(
+                clean_url,
+                model,
+                api_key,
+                smoke_item,
+                session_store=session_store,
+                ca_cert_path=ca_cert_path,
+                insecure_tls=insecure_tls,
+            )
+            sm_ok = (sm_out.status_code == 200 and sm_out.error is None)
+            smokes.append({
+                "passed": sm_ok,
+                "verdict": "PASS" if sm_ok else "FAIL",
+                "timestamp_utc": _utc_iso_now(),
+            })
+        hw_safety = collector.stop()
+    except Exception:
+        collector.stop()
+        raise
+
+    try:
+        ev_end = int(query_exporter_9407(timeout=2.0).get("strata_conv_cache_evictions_total", 0.0))
+    except Exception:
+        ev_end = ev_start
+    evictions_total = max(0, ev_end - ev_start)
+
+    telem_samples: list[dict[str, Any]] = []
+    t0_epoch = collector.samples[0]["timestamp_epoch"] if collector.samples else time.time()
+    for s in collector.samples:
+        c_max = max((s.get("core_temps") or {}).values(), default=0.0)
+        v_max = max((s.get("vram_temps") or {}).values(), default=0.0)
+        fb_min = min((s.get("fb_free") or {}).values(), default=0.0)
+        telem_samples.append({
+            "elapsed_s": max(0.0, float(s["timestamp_epoch"]) - float(t0_epoch)),
+            "vm_rss_mib": float(s.get("vm_rss_kb", 0)) / 1024.0,
+            "vm_swap_kb": int(s.get("vm_swap_kb", 0)),
+            "min_vram_free_mib": float(fb_min),
+            "max_temp_c": max(float(c_max), float(v_max)),
+            "new_xids": int(hw_safety.get("new_xids", 0)),
+        })
+
+    eval_res = evaluate_endurance_soak(
+        outcomes,
+        hours=hours,
+        soak_end_utc=soak_end_utc,
+        telemetry_samples=telem_samples,
+        evictions_total=evictions_total,
+        post_soak_smokes=smokes,
+        bin_seconds=bin_seconds,
+    )
+    eval_res["hardware_safety"] = hw_safety
+    if not (hw_safety.get("collector_ok") is True and hw_safety.get("pass") is True and float(hw_safety.get("max_temp_c", 0.0)) > 0.0):
+        eval_res["verdict"] = "FAIL"
+    return eval_res
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Strata-AGX Multi-Hour Stationary W4 Endurance Soak (--hours 6)")
-    ap.add_argument("--mode", choices=("dry-plan",), default="dry-plan")
+    ap = argparse.ArgumentParser(description="Strata-AGX Multi-Hour Stationary W4 Endurance Soak")
+    ap.add_argument("--mode", choices=("dry-plan", "dry-validate", "live"), default="dry-plan")
     ap.add_argument("--hours", type=float, default=6.0)
     ap.add_argument("--qps", type=float, default=0.35)
     ap.add_argument("--base-url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
+    ap.add_argument("--model", default="default")
+    ap.add_argument("--api-key-file", type=Path, default=None)
+    ap.add_argument("--ca-cert", type=Path, default=None)
+    ap.add_argument("--insecure-tls", action="store_true")
     ap.add_argument("--seed", type=int, default=20261203)
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path)
@@ -204,6 +384,44 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     clean_url = validate_gateway_base_url(args.base_url)
     n_bins, sched = generate_endurance_schedule(args.qps, hours=args.hours, seed=args.seed)
+
+    if args.mode == "dry-validate":
+        res = run_endurance_dry_validate(hours=args.hours, qps=args.qps, seed=args.seed)
+        metrics_payload = res
+        hw_safety = res["hardware_safety"]
+        verdict = res["verdict"]
+    elif args.mode == "live":
+        api_key = ""
+        if args.api_key_file and args.api_key_file.is_file():
+            api_key = args.api_key_file.read_text(encoding="utf-8").strip()
+        elif os.environ.get("AGX_GATEWAY_API_KEY"):
+            api_key = os.environ["AGX_GATEWAY_API_KEY"].strip()
+        elif os.environ.get("OPENAI_API_KEY"):
+            api_key = os.environ["OPENAI_API_KEY"].strip()
+        res = run_endurance_live(
+            clean_url,
+            args.model,
+            api_key=api_key,
+            hours=args.hours,
+            qps=args.qps,
+            seed=args.seed,
+            ca_cert_path=args.ca_cert,
+            insecure_tls=args.insecure_tls,
+        )
+        metrics_payload = res
+        hw_safety = res["hardware_safety"]
+        verdict = res["verdict"]
+    else:
+        metrics_payload = {
+            "gateway_base_url": clean_url,
+            "hours": args.hours,
+            "n_bins": n_bins,
+            "scheduled_requests": len(sched),
+            "session_pool_size": WORKLOAD_PROFILES["W4"].session_pool_size,
+        }
+        hw_safety = {"new_xids": 0, "min_vram_free_mib": 1024, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+        verdict = "CALIBRATION"
+
     receipt = build_receipt_v1(
         git_sha=args.git_sha,
         binary_sha256="off_box_http",
@@ -215,24 +433,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             "ignore_eos": False,
             "temp": 0.7,
             "seed": args.seed,
-            "flags_active": [f"tier=4_soak", f"hours={args.hours}", f"bins={n_bins}"],
+            "flags_active": [f"tier=4_soak", f"mode={args.mode}", f"hours={args.hours}", f"bins={n_bins}"],
         },
-        metrics={
-            "gateway_base_url": clean_url,
-            "hours": args.hours,
-            "n_bins": n_bins,
-            "scheduled_requests": len(sched),
-            "session_pool_size": WORKLOAD_PROFILES["W4"].session_pool_size,
-        },
+        metrics=metrics_payload,
         statistical_tests={},
-        hardware_safety={"new_xids": 0, "min_vram_free_mib": 600, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0},
-        verdict="CALIBRATION",
+        hardware_safety=hw_safety,
+        verdict=verdict,
     )
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(receipt, indent=2))
-    return 0
+    return 0 if verdict in ("PASS", "CALIBRATION") else 1
 
 
 if __name__ == "__main__":

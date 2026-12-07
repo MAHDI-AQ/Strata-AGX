@@ -34,7 +34,14 @@ import time
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
+import sys
 from typing import Any, Callable, Mapping, Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tools.eval_core.telemetry_collector import TelemetryCollector, query_exporter_9407
 
 
 RECEIPT_SCHEMA_VERSION = "agx-eval-receipt/v1"
@@ -156,6 +163,8 @@ class RequestOutcome:
     bin_index: int = 0
     is_warmup: bool = False
     itl_samples_ms: tuple[float, ...] = ()
+    prompt_tokens: int | None = None
+    cached_tokens: int | None = None
 
 
 def validate_gateway_base_url(base_url: str, *, allow_isolated_test_port: bool = False) -> str:
@@ -337,6 +346,49 @@ def generate_poisson_schedule(
     return schedule
 
 
+def slo_ttft_cap_ms(
+    profile: WorkloadProfile,
+    *,
+    is_warm: bool,
+    prompt_tokens: int | None = None,
+) -> float:
+    """Return TTFT SLO cap (ms); W4 cold (`cached == 0`) uses physics-grounded `2000 + prompt_tokens / 11.0`."""
+    if is_warm:
+        return float(profile.slo_ttft_warm_ms)
+    if profile.name == "W4" and prompt_tokens is not None and prompt_tokens > 0:
+        return 2000.0 + (float(prompt_tokens) / 11.0)
+    return float(profile.slo_ttft_cold_ms)
+
+
+def wait_for_9407_drain(
+    url: str = "http://127.0.0.1:9407/metrics",
+    *,
+    timeout_s: float = 120.0,
+    settle_s: float = 2.0,
+    query_fn: Any = None,
+    sleep_fn: Any = time.sleep,
+) -> bool:
+    """Block until `:9407` `live.{running,queued,waiting,admitting} == 0` + `settle_s`, bounded by `timeout_s`."""
+    qfn = query_fn or (lambda: query_exporter_9407(url, timeout=2.0))
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    while True:
+        try:
+            m = qfn()
+            pending = sum(
+                int(m.get(k, 0.0))
+                for k in ("strata_live_running", "strata_live_queued", "strata_live_waiting", "strata_live_admitting")
+            )
+            if pending == 0:
+                if settle_s > 0.0:
+                    sleep_fn(settle_s)
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        sleep_fn(0.5)
+
+
 def score_goodput_point(
     profile: WorkloadProfile,
     offered_qps: float,
@@ -358,7 +410,8 @@ def score_goodput_point(
     for o in steady:
         if o.status_code >= 500:
             http_5xx += 1
-        ttft_cap = profile.slo_ttft_warm_ms if o.is_warm else profile.slo_ttft_cold_ms
+        eff_warm = (o.cached_tokens > 0) if o.cached_tokens is not None else o.is_warm
+        ttft_cap = slo_ttft_cap_ms(profile, is_warm=eff_warm, prompt_tokens=o.prompt_tokens)
         ok = (
             o.status_code == 200
             and o.error is None
@@ -889,6 +942,8 @@ def _send_live_sse_request(
             itls: list[float] = []
             text_buf: list[str] = []
             comp_tokens = 0
+            obs_prompt_tokens: int | None = None
+            obs_cached_tokens: int | None = None
             last_data_t = time.monotonic()
 
             while True:
@@ -956,8 +1011,14 @@ def _send_live_sse_request(
                             itls.append((now_ev - last_tok_t) * 1000.0)
                         last_tok_t = now_ev
                 usage = evt.get("usage")
-                if isinstance(usage, Mapping) and isinstance(usage.get("completion_tokens"), int):
-                    comp_tokens = usage["completion_tokens"]
+                if isinstance(usage, Mapping):
+                    if isinstance(usage.get("completion_tokens"), int):
+                        comp_tokens = usage["completion_tokens"]
+                    if isinstance(usage.get("prompt_tokens"), int):
+                        obs_prompt_tokens = usage["prompt_tokens"]
+                    details = usage.get("prompt_tokens_details")
+                    if isinstance(details, Mapping) and isinstance(details.get("cached_tokens"), int):
+                        obs_cached_tokens = details["cached_tokens"]
 
             joined = "".join(text_buf)
             assistant_completed = joined or f"ACK {req.neutral_tag}"
@@ -978,6 +1039,8 @@ def _send_live_sse_request(
                 error=None,
                 bin_index=req.bin_index,
                 itl_samples_ms=tuple(itls),
+                prompt_tokens=obs_prompt_tokens if obs_prompt_tokens is not None else req.context_tokens,
+                cached_tokens=obs_cached_tokens,
             )
         finally:
             conn.close()
@@ -1039,22 +1102,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         session_store = SessionPrefixStore(prompt_scale=1.0)
         max_workers = max(1, min(32, profile.session_pool_size))
-        futs: list[tuple[int, concurrent.futures.Future[RequestOutcome]]] = []
-        t_bench0 = time.monotonic()
-        steady_idx = min(len(sched) - 1, warmup_count)
-        t_steady_start: float | None = None
+        warmup_items = sched[:warmup_count]
+        steady_items = sched[warmup_count:]
+        outcomes: list[RequestOutcome] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            for idx, item in enumerate(sched):
+            warm_futs = [
+                (
+                    idx,
+                    pool.submit(
+                        _send_live_sse_request,
+                        base_url,
+                        args.model,
+                        api_key,
+                        item,
+                        session_store=session_store,
+                    ),
+                )
+                for idx, item in enumerate(warmup_items)
+            ]
+            for idx, fut in warm_futs:
+                out = fut.result(timeout=240.0)
+                out.is_warmup = True
+                outcomes.append(out)
+
+            if not wait_for_9407_drain(timeout_s=120.0, settle_s=2.0):
+                raise RuntimeError("Warmup-drain barrier on :9407 timed out after 120s")
+
+            t_bench0 = time.monotonic()
+            steady_base_offset = steady_items[0].arrival_offset_s if steady_items else 0.0
+            steady_futs: list[tuple[int, concurrent.futures.Future[RequestOutcome]]] = []
+            for rel_idx, item in enumerate(steady_items):
+                rel_offset = max(0.0, item.arrival_offset_s - steady_base_offset)
                 while True:
-                    rem_s = item.arrival_offset_s - (time.monotonic() - t_bench0)
+                    rem_s = rel_offset - (time.monotonic() - t_bench0)
                     if rem_s <= 0.0:
                         break
                     time.sleep(min(rem_s, 1.0))
-                if idx == steady_idx and t_steady_start is None:
-                    t_steady_start = time.monotonic()
-                futs.append(
+                steady_futs.append(
                     (
-                        idx,
+                        warmup_count + rel_idx,
                         pool.submit(
                             _send_live_sse_request,
                             base_url,
@@ -1065,21 +1151,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                         ),
                     )
                 )
-            outcomes: list[RequestOutcome] = []
-            for idx, fut in futs:
+            for _idx, fut in steady_futs:
                 out = fut.result(timeout=240.0)
-                out.is_warmup = idx < warmup_count
+                out.is_warmup = False
                 outcomes.append(out)
-        t_start = t_steady_start if t_steady_start is not None else t_bench0
-        steady_dur = max(1e-3, time.monotonic() - t_start)
+        steady_dur = max(1e-3, time.monotonic() - t_bench0)
         return score_goodput_point(profile, rate_qps, outcomes, steady_window_s=steady_dur)
 
-    if args.mode == "single-rate":
-        metrics = _eval_one_rate(args.qps)
-        verdict = "PASS" if metrics["slo_attainment"] >= 0.95 else "FAIL"
-    else:
-        metrics = find_qps_knee(_eval_one_rate)
-        verdict = "CALIBRATION" if metrics["qps_knee"] > 0.0 else "FAIL"
+    collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True)
+    collector.start()
+    try:
+        if args.mode == "single-rate":
+            metrics = _eval_one_rate(args.qps)
+            hw_safety = collector.stop()
+            hw_ok = hw_safety.get("collector_ok") is True and hw_safety.get("pass") is True and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
+            verdict = "PASS" if (metrics["slo_attainment"] >= 0.95 and hw_ok) else "FAIL"
+        else:
+            metrics = find_qps_knee(_eval_one_rate)
+            hw_safety = collector.stop()
+            hw_ok = hw_safety.get("collector_ok") is True and hw_safety.get("pass") is True and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
+            verdict = "CALIBRATION" if (metrics["qps_knee"] > 0.0 and hw_ok) else "FAIL"
+    except Exception:
+        collector.stop()
+        raise
 
     receipt = build_receipt_v1(
         git_sha=args.git_sha,
@@ -1096,13 +1190,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         },
         metrics=metrics,
         statistical_tests={},
-        hardware_safety={
-            "new_xids": 0,
-            "min_vram_free_mib": 600,
-            "max_temp_c": 0.0,
-            "vm_swap_kb": 0,
-            "sm89_disallowed_spills": 0,
-        },
+        hardware_safety=hw_safety,
         verdict=verdict,
     )
     if args.output:

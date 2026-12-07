@@ -2,9 +2,10 @@
 """Off-Box Harbor Agentic Benchmark Runner (`harbor==0.27.0`) for Strata-AGX Tier 2/3.
 
 Wraps `harbor run` inside `mf-agx-eval-offbox:py312` for multi-step terminal/SWE coding
-tasks (`Terminal-Bench 2.0`, `SWE-bench Verified`) routed strictly through the GPUStack
+tasks (`Terminal-Bench 2.0`, `SWE-bench Verified`) routed strictly through the OpenAI-compatible
 gateway (`:18443/v1` or `:10150/v1`), never `:8096` and never any banned model.
-Supports Caddy internal CA TLS mounting via `ca_cert_path` / `AGX_GATEWAY_CA_CERT`.
+Enforces Docker capability/resource hardening, strict network isolation, bounded
+per-request timeouts (`<=300s`), and `docker kill` cleanup on outer host timeout.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -21,7 +23,11 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from benchmarks.eval_harness.dataset_loader import assert_no_banned_model_identifier
-from benchmarks.eval_harness.inspect_tasks import resolve_gateway_ca_cert
+from benchmarks.eval_harness.inspect_tasks import (
+    DOCKER_HARDENING_FLAGS,
+    resolve_gateway_ca_cert,
+    run_docker_command_bounded,
+)
 from benchmarks.serving_eval.agx_stateful_goodput_sweep import validate_gateway_base_url
 
 DEFAULT_OFFBOX_IMAGE = "mf-agx-eval-offbox:py312"
@@ -34,21 +40,40 @@ def build_harbor_docker_command(
     model: str,
     jobs_dir: Path,
     concurrency: int = 4,
+    timeout_s: int = 300,
+    attempt_timeout_s: int = 300,
+    max_retries: int = 1,
+    max_tokens: int = 4096,
+    n_tasks: int | None = None,
+    network_none: bool = False,
+    container_name: str | None = None,
     env_file: Path | None = None,
     ca_cert_path: Path | None = None,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
 ) -> list[str]:
-    """Construct bounded off-box `docker run ... harbor run` command with zero secrets in argv."""
+    """Construct hardened off-box `docker run ... harbor run` command with zero secrets in argv."""
     clean_url = validate_gateway_base_url(base_url)
     clean_model = assert_no_banned_model_identifier(model)
     harbor_model = clean_model if "/" in clean_model else f"openai/{clean_model}"
     assert_no_banned_model_identifier(harbor_model)
 
+    if not (1 <= int(timeout_s) <= 300):
+        raise ValueError(f"Harbor per-request timeout_s must be in [1, 300], got {timeout_s}")
+    if not (1 <= int(attempt_timeout_s) <= 300):
+        raise ValueError(f"Harbor attempt_timeout_s must be in [1, 300], got {attempt_timeout_s}")
+    if not (0 <= int(max_retries) <= 1):
+        raise ValueError(f"Harbor max_retries must be in [0, 1], got {max_retries}")
+    if int(max_tokens) < 1:
+        raise ValueError(f"Harbor max_tokens must be >= 1, got {max_tokens}")
+
     cmd = [
         "docker",
         "run",
         "--rm",
-        "--pull=never",
+        *DOCKER_HARDENING_FLAGS,
+        "--network",
+        "none" if network_none else "bridge",
+        *(["--name", container_name] if container_name else []),
         "-e",
         f"OPENAI_BASE_URL={clean_url}",
         "-e",
@@ -64,6 +89,8 @@ def build_harbor_docker_command(
         ])
     if env_file is not None:
         cmd.extend(["--env-file", str(env_file.resolve())])
+    timeout_mult = round(min(1.0, float(timeout_s) / 300.0), 4)
+    agent_mult = round(min(1.0, float(attempt_timeout_s) / 300.0), 4)
     harbor_argv = [
         "harbor",
         "run",
@@ -73,6 +100,17 @@ def build_harbor_docker_command(
         harbor_model,
         "--n-concurrent",
         str(int(concurrency)),
+        "--max-retries",
+        str(int(max_retries)),
+        "--timeout-multiplier",
+        str(timeout_mult),
+        "--agent-timeout-multiplier",
+        str(agent_mult),
+        "--ak",
+        f"max_tokens={int(max_tokens)}",
+        "--ak",
+        f"timeout={int(attempt_timeout_s)}",
+        *(["--n-tasks", str(int(n_tasks))] if n_tasks is not None else []),
         "--jobs-dir",
         "/jobs",
     ]
@@ -126,15 +164,22 @@ def run_harbor_suite(
     model: str,
     jobs_dir: Path,
     concurrency: int = 4,
+    request_timeout_s: int = 300,
+    attempt_timeout_s: int = 300,
+    max_retries: int = 1,
+    max_tokens: int = 4096,
+    n_tasks: int | None = None,
+    network_none: bool = False,
     api_key: str = "",
     ca_cert_path: Path | None = None,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
     timeout_s: float = 1800.0,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> list[dict[str, Any]]:
-    """Execute Harbor benchmark job inside `mf-agx-eval-offbox:py312` with bounded wall timeout."""
+    """Execute Harbor benchmark job inside `mf-agx-eval-offbox:py312` with bounded wall timeout & docker kill."""
     jobs_dir.mkdir(parents=True, exist_ok=True)
     env_path: Path | None = None
+    cname = f"agx-harbor-{uuid.uuid4().hex[:8]}"
     try:
         if api_key:
             fd, raw_tmp = tempfile.mkstemp(prefix="agx_harbor_env_", suffix=".env")
@@ -148,19 +193,22 @@ def run_harbor_suite(
             model=model,
             jobs_dir=jobs_dir,
             concurrency=concurrency,
+            timeout_s=request_timeout_s,
+            attempt_timeout_s=attempt_timeout_s,
+            max_retries=max_retries,
+            max_tokens=max_tokens,
+            n_tasks=n_tasks,
+            network_none=network_none,
+            container_name=cname,
             env_file=env_path,
             ca_cert_path=ca_cert_path,
             docker_image=docker_image,
         )
-        env = dict(os.environ)
-        env["MSYS_NO_PATHCONV"] = "1"
-        proc = runner(
+        proc = run_docker_command_bounded(
             cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-            env=env,
+            container_name=cname,
+            timeout_s=timeout_s,
+            runner=runner,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"harbor container exited {proc.returncode}: {(proc.stderr or proc.stdout)[-400:]}")
@@ -172,3 +220,52 @@ def run_harbor_suite(
                 pass
 
     return parse_harbor_job_results(jobs_dir)
+HARBOR_SUITE_SPECS: dict[str, dict[str, Any]] = {
+    "terminal_bench_2": {
+        "dataset_or_path": "terminal-bench-core==0.1.1",
+        "n_tasks": 30,
+        "concurrency": 4,
+        "timeout_s": 300,
+        "attempt_timeout_s": 300,
+        "max_tokens": 4096,
+        "wave": "3B",
+    },
+    "swe_bench_verified": {
+        "dataset_or_path": "princeton-nlp/SWE-bench_Verified",
+        "n_tasks": 50,
+        "concurrency": 4,
+        "timeout_s": 300,
+        "attempt_timeout_s": 300,
+        "max_tokens": 4096,
+        "wave": "3B",
+    },
+}
+
+
+def build_harbor_suite_command(
+    suite_name: str,
+    *,
+    base_url: str,
+    model: str,
+    jobs_dir: Path,
+    ca_cert_path: Path | None = None,
+    docker_image: str = DEFAULT_OFFBOX_IMAGE,
+) -> list[str]:
+    """Build hardened Harbor docker command from `HARBOR_SUITE_SPECS`."""
+    if suite_name not in HARBOR_SUITE_SPECS:
+        raise KeyError(f"Unknown Harbor suite {suite_name!r}; expected one of {sorted(HARBOR_SUITE_SPECS)}")
+    spec = HARBOR_SUITE_SPECS[suite_name]
+    return build_harbor_docker_command(
+        dataset_or_path=str(spec["dataset_or_path"]),
+        base_url=base_url,
+        model=model,
+        jobs_dir=jobs_dir,
+        concurrency=int(spec["concurrency"]),
+        timeout_s=int(spec["timeout_s"]),
+        attempt_timeout_s=int(spec["attempt_timeout_s"]),
+        max_retries=1,
+        max_tokens=int(spec["max_tokens"]),
+        n_tasks=int(spec["n_tasks"]),
+        ca_cert_path=ca_cert_path,
+        docker_image=docker_image,
+    )
