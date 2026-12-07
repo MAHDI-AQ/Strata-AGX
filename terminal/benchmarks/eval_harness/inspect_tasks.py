@@ -718,6 +718,7 @@ def build_inspect_docker_command(
     context_tokens: int | None = None,
     network_none: bool = False,
     container_name: str | None = None,
+    hf_home_dir: Path | None = None,
     env_file: Path | None = None,
     ca_cert_path: Path | None = None,
     docker_image: str = "mf-agx-eval-offbox:py312",
@@ -760,6 +761,16 @@ def build_inspect_docker_command(
         "-v",
         f"{log_dir.resolve()}:/logs",
     ]
+    raw_hf = str(hf_home_dir) if hf_home_dir is not None else os.environ.get("HF_HOME", "").strip()
+    if raw_hf and Path(raw_hf).expanduser().is_dir():
+        cmd.extend([
+            "-v",
+            f"{Path(raw_hf).expanduser().resolve()}:/hf-cache:ro",
+            "-e",
+            "HF_HOME=/hf-cache",
+            "-e",
+            "HF_HUB_OFFLINE=1",
+        ])
     resolved_ca = resolve_gateway_ca_cert(ca_cert_path)
     if resolved_ca is not None:
         cmd.extend([
@@ -827,6 +838,7 @@ def run_inspect_suite(
     max_tokens: int = 4096,
     limit: int | None = None,
     context_tokens: int | None = None,
+    hf_home_dir: Path | None = None,
     api_key: str = "",
     ca_cert_path: Path | None = None,
     docker_image: str = "mf-agx-eval-offbox:py312",
@@ -861,6 +873,7 @@ def run_inspect_suite(
             limit=limit,
             context_tokens=context_tokens,
             container_name=cname,
+            hf_home_dir=hf_home_dir,
             env_file=env_path,
             ca_cert_path=ca_cert_path,
             docker_image=docker_image,

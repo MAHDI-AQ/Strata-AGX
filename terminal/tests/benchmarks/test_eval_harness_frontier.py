@@ -362,3 +362,15 @@ def test_hf_home_offline_fallback_and_fail_closed(tmp_path: Path, monkeypatch: p
     (gsm_hub / "refs" / "main").write_text("deadbeef" * 5, encoding="utf-8")
     with pytest.raises(DatasetCacheMissingError):
         resolve_pinned_dataset_dir("openai/gsm8k", cache_root=tmp_path / "empty_cache")
+# V-HF1: build_inspect_docker_command mounts HF_HOME as /hf-cache:ro + HF_HOME=/hf-cache
+    docker_cmd = build_inspect_docker_command(
+        task_target="terminal/benchmarks/eval_harness/inspect_tasks.py@agx_tier2_mrcr_task",
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        cache_dir=tmp_path / "empty_cache",
+        log_dir=tmp_path / "logs",
+    )
+    joined_docker = " ".join(docker_cmd)
+    assert ":/hf-cache:ro" in joined_docker
+    assert "HF_HOME=/hf-cache" in docker_cmd
+    assert "HF_HUB_OFFLINE=1" in docker_cmd
