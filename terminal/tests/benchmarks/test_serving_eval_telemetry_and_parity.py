@@ -120,6 +120,42 @@ class TestTelemetryAndExporter(unittest.TestCase):
                 enforce_safety_pass=True,
             )
 
+
+    def test_collector_ssh_host_probe_and_journalctl(self) -> None:
+        import json
+        import subprocess
+
+        seen_cmds: list[list[str]] = []
+
+        def _fake_ssh_run(cmd, **_kwargs):
+            seen_cmds.append(list(cmd))
+            if "journalctl" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            payload = {
+                "metrics": {
+                    "http://127.0.0.1:9405/metrics": _SAMPLE_9405,
+                    "http://127.0.0.1:19400/metrics": _SAMPLE_19400,
+                    "http://127.0.0.1:9406/metrics": _SAMPLE_9406,
+                    "http://127.0.0.1:9407/metrics": _SAMPLE_9407,
+                },
+                "metrics_errors": {},
+                "proc": {"pid": 4321, "vm_rss_kb": 1024000, "vm_swap_kb": 0, "cgroup_memory_high": "max"},
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        hw = telemetry_collector.collect_hardware_safety(
+            duration_s=0.0,
+            ssh_host="lab-host",
+            ssh_runner=_fake_ssh_run,
+        )
+        self.assertTrue(hw["collector_ok"])
+        self.assertTrue(hw["pass"])
+        self.assertEqual(hw["max_temp_c"], 54.0)
+        self.assertEqual(hw["min_vram_free_mib"], 833.0)
+        self.assertEqual(hw["xid"]["journalctl_new_xids"], 0)
+        self.assertTrue(any("ssh" == c[0] and "lab-host" in c for c in seen_cmds))
+        self.assertTrue(any("journalctl" in c for c in seen_cmds))
+
     def test_exporter_9407_renders_all_additive_gauges(self) -> None:
         payload = {
             "totals": {"requests": 42},

@@ -325,6 +325,8 @@ def build_aiperf_docker_command(
     warmup_requests: int,
     mount_dir: Path,
     env_file: Path | None = None,
+    hf_cache_dir: Path | None = None,
+    insecure_tls: bool = False,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
     tokenizer: str = DEFAULT_TOKENIZER,
 ) -> list[str]:
@@ -336,9 +338,30 @@ def build_aiperf_docker_command(
         "run",
         "--rm",
         "--pull=never",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--memory",
+        "4g",
+        "--cpus",
+        "2",
+        "--pids-limit",
+        "256",
         "-v",
         f"{mount_dir.resolve()}:/work",
     ]
+    if hf_cache_dir is not None:
+        cmd.extend([
+            "-v",
+            f"{hf_cache_dir.resolve()}:/root/.cache/huggingface:ro",
+            "-e",
+            "HF_HUB_OFFLINE=1",
+            "-e",
+            "TRANSFORMERS_OFFLINE=1",
+        ])
+    if insecure_tls:
+        cmd.extend(["-e", "PYTHONHTTPSVERIFY=0", "-e", "AIPERF_HTTP_CLIENT_SSL_VERIFY=false"])
     if env_file is not None:
         cmd.extend(["--env-file", str(env_file.resolve())])
     cmd.extend([
@@ -397,6 +420,8 @@ def run_aiperf_profile(
     prompt_scale: float = 1.0,
     api_key: str = "",
     ca_cert_path: Path | None = None,
+    hf_cache_dir: Path | None = None,
+    insecure_tls: bool = False,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
     tokenizer: str = DEFAULT_TOKENIZER,
     timeout_s: float = 600.0,
@@ -443,6 +468,9 @@ def run_aiperf_profile(
             env_path = Path(raw_tmp)
             env_path.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
 
+        resolved_hf = hf_cache_dir
+        if resolved_hf is None and os.environ.get("AGX_HF_CACHE_DIR", "").strip():
+            resolved_hf = Path(os.environ["AGX_HF_CACHE_DIR"].strip())
         cmd = build_aiperf_docker_command(
             base_url=clean_url,
             model=model,
@@ -452,6 +480,8 @@ def run_aiperf_profile(
             warmup_requests=warmup_requests,
             mount_dir=work_dir,
             env_file=env_path,
+            hf_cache_dir=resolved_hf,
+            insecure_tls=insecure_tls,
             docker_image=docker_image,
             tokenizer=tokenizer,
         )
@@ -503,8 +533,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--export-json", type=Path, help="Existing profile_export_aiperf.json for --mode parse-artifact")
     ap.add_argument("--api-key-file", type=Path, help="File containing gateway API key (never pass raw key on CLI)")
     ap.add_argument("--ca-cert", type=Path, default=None, help="Path to Caddy internal CA cert (or AGX_GATEWAY_CA_CERT)")
+    ap.add_argument("--insecure-tls", action="store_true", help="Disable TLS verification inside AIPerf container")
+    ap.add_argument("--hf-cache-dir", type=Path, default=None, help="Optional host HuggingFace cache mounted :ro (or AGX_HF_CACHE_DIR)")
+    ap.add_argument("--ssh-host", default=None, help="Optional SSH host for remote telemetry (or AGX_TELEMETRY_SSH_HOST)")
     ap.add_argument("--docker-image", default=DEFAULT_OFFBOX_IMAGE)
-    ap.add_argument("--tokenizer", default=DEFAULT_TOKENIZER, help="HF tokenizer ID or local path for AIPerf")
+    ap.add_argument("--tokenizer", default=DEFAULT_TOKENIZER, help="HF tokenizer ID, local path, or 'builtin' for offline AIPerf")
     ap.add_argument("--timeout-s", type=float, default=600.0)
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path, help="Output path for agx-eval-receipt/v1 JSON")
@@ -549,7 +582,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif os.environ.get("GPUSTACK_API_KEY"):
             api_key = os.environ["GPUSTACK_API_KEY"].strip()
         effective_warmup = max(int(args.warmup_requests), profile.session_pool_size)
-        collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True)
+        collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True, ssh_host=args.ssh_host)
         collector.start()
         try:
             metrics = run_aiperf_profile(
@@ -563,6 +596,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=args.seed,
                 api_key=api_key,
                 ca_cert_path=args.ca_cert,
+                hf_cache_dir=args.hf_cache_dir,
+                insecure_tls=args.insecure_tls,
                 docker_image=args.docker_image,
                 tokenizer=args.tokenizer,
                 timeout_s=args.timeout_s,
