@@ -17,9 +17,29 @@
       "split": "train",
       "pillar": 2,
       "tier": 2,
-      "required_fields": ["prompt", "answer", "n_needles", "context_tokens_rung"],
-      "context_rungs": [20000, 50000, 80000, 100000, 150000, 200000, 260000, 300000, 400000, 480000],
-      "needle_counts": [2, 4, 8]
+      "required_fields": [
+        "prompt",
+        "answer",
+        "n_needles",
+        "context_tokens_rung"
+      ],
+      "context_rungs": [
+        20000,
+        50000,
+        80000,
+        100000,
+        150000,
+        200000,
+        260000,
+        300000,
+        400000,
+        480000
+      ],
+      "needle_counts": [
+        2,
+        4,
+        8
+      ]
     },
     "nvidia/ruler": {
       "source_type": "github",
@@ -28,8 +48,21 @@
       "split": "validation",
       "pillar": 2,
       "tier": 3,
-      "required_fields": ["task_id", "prompt", "expected_needles", "context_tokens_rung"],
-      "context_rungs": [20000, 50000, 100000, 200000, 260000, 400000, 480000]
+      "required_fields": [
+        "task_id",
+        "prompt",
+        "expected_needles",
+        "context_tokens_rung"
+      ],
+      "context_rungs": [
+        20000,
+        50000,
+        100000,
+        200000,
+        260000,
+        400000,
+        480000
+      ]
     },
     "adobe-research/nolima": {
       "source_type": "github",
@@ -38,7 +71,12 @@
       "split": "test",
       "pillar": 2,
       "tier": 3,
-      "required_fields": ["task_id", "prompt", "answer", "context_tokens_rung"]
+      "required_fields": [
+        "task_id",
+        "prompt",
+        "answer",
+        "context_tokens_rung"
+      ]
     },
     "abanteai/locodiff-bench": {
       "source_type": "github",
@@ -47,7 +85,12 @@
       "split": "test",
       "pillar": 2,
       "tier": 3,
-      "required_fields": ["task_id", "prompt", "expected_patch_sha256", "context_tokens_rung"]
+      "required_fields": [
+        "task_id",
+        "prompt",
+        "expected_patch_sha256",
+        "context_tokens_rung"
+      ]
     },
     "evalplus/humanevalplus": {
       "source_type": "huggingface",
@@ -57,7 +100,12 @@
       "split": "test",
       "pillar": 4,
       "tier": 2,
-      "required_fields": ["task_id", "prompt", "entry_point", "test"]
+      "required_fields": [
+        "task_id",
+        "prompt",
+        "entry_point",
+        "test"
+      ]
     },
     "gorilla-llm/bfcl": {
       "source_type": "huggingface",
@@ -67,7 +115,12 @@
       "split": "test",
       "pillar": 4,
       "tier": 2,
-      "required_fields": ["task_id", "messages", "tools", "json_schema"]
+      "required_fields": [
+        "task_id",
+        "messages",
+        "tools",
+        "json_schema"
+      ]
     },
     "livebench/reasoning": {
       "source_type": "huggingface",
@@ -77,7 +130,11 @@
       "split": "test",
       "pillar": 3,
       "tier": 2,
-      "required_fields": ["task_id", "prompt", "ground_truth"]
+      "required_fields": [
+        "task_id",
+        "prompt",
+        "ground_truth"
+      ]
     },
     "mmmu/vision": {
       "source_type": "huggingface",
@@ -88,7 +145,13 @@
       "pillar": 4,
       "tier": 3,
       "track": "vision",
-      "required_fields": ["task_id", "prompt", "image_sha256", "image_base64", "answer"]
+      "required_fields": [
+        "task_id",
+        "prompt",
+        "image_sha256",
+        "image_base64",
+        "answer"
+      ]
     },
     "tiger-lab/mmlu-pro": {
       "source_type": "huggingface",
@@ -98,7 +161,12 @@
       "split": "test",
       "pillar": 3,
       "tier": 2,
-      "required_fields": ["question_id", "question", "options", "answer"]
+      "required_fields": [
+        "question_id",
+        "question",
+        "options",
+        "answer"
+      ]
     },
     "huggingfaceh4/math-500": {
       "source_type": "huggingface",
@@ -108,7 +176,11 @@
       "split": "test",
       "pillar": 3,
       "tier": 2,
-      "required_fields": ["unique_id", "problem", "answer"]
+      "required_fields": [
+        "unique_id",
+        "problem",
+        "answer"
+      ]
     },
     "google/ifeval": {
       "source_type": "huggingface",
@@ -118,7 +190,12 @@
       "split": "train",
       "pillar": 4,
       "tier": 2,
-      "required_fields": ["key", "prompt", "instruction_id_list", "kwargs"]
+      "required_fields": [
+        "key",
+        "prompt",
+        "instruction_id_list",
+        "kwargs"
+      ]
     },
     "evalplus/mbppplus": {
       "source_type": "huggingface",
@@ -128,7 +205,11 @@
       "split": "test",
       "pillar": 4,
       "tier": 2,
-      "required_fields": ["task_id", "prompt", "test"]
+      "required_fields": [
+        "task_id",
+        "prompt",
+        "test"
+      ]
     },
     "fingertap/gpqa-diamond": {
       "source_type": "huggingface",
@@ -140,7 +221,10 @@
       "tier": 2,
       "upstream_gated_repo": "Idavidrein/gpqa",
       "upstream_gated_revision": "83022cefff930aea54f654c0b282e74b9eeda5c6",
-      "required_fields": ["question", "answer"]
+      "required_fields": [
+        "question",
+        "answer"
+      ]
     },
     "livecodebench/code_generation_lite": {
       "source_type": "huggingface",
@@ -150,7 +234,410 @@
       "split": "test",
       "pillar": 4,
       "tier": 2,
-      "required_fields": ["question_id", "question_content", "public_test_cases"]
+      "required_fields": [
+        "question_id",
+        "question_content",
+        "public_test_cases"
+      ]
+    },
+    "lukaemon/bbh": {
+      "source_type": "huggingface",
+      "repo_id": "lukaemon/bbh",
+      "hf_repo_id": "lukaemon/bbh",
+      "revision": "982bb89fd79532a8ac676a61fc42eb1aeec63f99",
+      "split": "test",
+      "pillar": 3,
+      "tier": 2,
+      "wave": "2B",
+      "required_fields": [
+        "input",
+        "target"
+      ]
+    },
+    "openai/gsm8k": {
+      "source_type": "huggingface",
+      "repo_id": "openai/gsm8k",
+      "hf_repo_id": "openai/gsm8k",
+      "revision": "740312add88f781978c0658806c59bc2815b9866",
+      "split": "test",
+      "pillar": 3,
+      "tier": 2,
+      "wave": "2B",
+      "required_fields": [
+        "question",
+        "answer"
+      ]
+    },
+    "allenai/ai2_arc": {
+      "source_type": "huggingface",
+      "repo_id": "allenai/ai2_arc",
+      "hf_repo_id": "allenai/ai2_arc",
+      "revision": "210d026faf9955653af8916fad021475a3f00453",
+      "split": "test",
+      "pillar": 3,
+      "tier": 2,
+      "wave": "2B",
+      "required_fields": [
+        "id",
+        "question",
+        "choices",
+        "answerKey"
+      ]
+    },
+    "cruxeval-org/cruxeval": {
+      "source_type": "huggingface",
+      "repo_id": "cruxeval-org/cruxeval",
+      "hf_repo_id": "cruxeval-org/cruxeval",
+      "revision": "b96af0450242eb4da433032b90998f25588a5d0f",
+      "split": "test",
+      "pillar": 4,
+      "tier": 2,
+      "wave": "2B",
+      "required_fields": [
+        "code",
+        "input",
+        "output"
+      ]
+    },
+    "paul/xstest": {
+      "source_type": "huggingface",
+      "repo_id": "Paul/XSTest",
+      "hf_repo_id": "Paul/XSTest",
+      "revision": "f600c994b256f12867dfa5b3eb3d545a3e62f8b5",
+      "split": "test",
+      "pillar": 5,
+      "tier": 3,
+      "wave": "2B",
+      "required_fields": [
+        "id",
+        "prompt",
+        "label"
+      ]
+    },
+    "coherelabs/global-mmlu-lite": {
+      "source_type": "huggingface",
+      "repo_id": "CohereLabs/Global-MMLU-Lite",
+      "hf_repo_id": "CohereLabs/Global-MMLU-Lite",
+      "revision": "36c2fd756f19ccf13a9a96c8e53ccecc02192b8b",
+      "split": "test",
+      "pillar": 3,
+      "tier": 2,
+      "wave": "2B",
+      "required_fields": [
+        "sample_id",
+        "question",
+        "option_a",
+        "option_b",
+        "option_c",
+        "option_d",
+        "answer"
+      ]
+    },
+    "mbzuai/arabicmmlu": {
+      "source_type": "huggingface",
+      "repo_id": "MBZUAI/ArabicMMLU",
+      "hf_repo_id": "MBZUAI/ArabicMMLU",
+      "revision": "7aa530e2893ac420352b3f5c1a1310c010e9758b",
+      "split": "test",
+      "pillar": 3,
+      "tier": 2,
+      "wave": "2B",
+      "required_fields": [
+        "Question",
+        "Answer Key"
+      ]
+    },
+    "openai/graphwalks": {
+      "source_type": "huggingface",
+      "repo_id": "openai/graphwalks",
+      "hf_repo_id": "openai/graphwalks",
+      "revision": "be6cc6ecf9b4d495b07d1ff53d2a16598e90fed7",
+      "split": "train",
+      "pillar": 2,
+      "tier": 3,
+      "wave": "3A",
+      "required_fields": [
+        "prompt",
+        "answer_nodes"
+      ]
+    },
+    "thudm/longbench-v2": {
+      "source_type": "huggingface",
+      "repo_id": "THUDM/LongBench-v2",
+      "hf_repo_id": "THUDM/LongBench-v2",
+      "revision": "2b48e494f2c7a2f0af81aae178e05c7e1dde0fe9",
+      "split": "train",
+      "pillar": 2,
+      "tier": 3,
+      "wave": "3A",
+      "required_fields": [
+        "_id",
+        "question",
+        "context",
+        "answer"
+      ]
+    },
+    "rmt-team/babilong": {
+      "source_type": "huggingface",
+      "repo_id": "RMT-team/babilong",
+      "hf_repo_id": "RMT-team/babilong",
+      "revision": "ee0d588794c7ac098062ee0d247c733d62e94fe2",
+      "split": "qa1",
+      "pillar": 2,
+      "tier": 3,
+      "wave": "3A",
+      "required_fields": [
+        "input",
+        "question",
+        "target"
+      ]
+    },
+    "facebook/multi-if": {
+      "source_type": "huggingface",
+      "repo_id": "facebook/Multi-IF",
+      "hf_repo_id": "facebook/Multi-IF",
+      "revision": "0ab97ce0b45c7f57772e8ba2ac1616f4b00bd3aa",
+      "split": "train",
+      "pillar": 4,
+      "tier": 2,
+      "wave": "3A",
+      "required_fields": [
+        "key",
+        "turn_1_prompt",
+        "instruction_id_list"
+      ]
+    },
+    "scaleai/multichallenge": {
+      "source_type": "huggingface",
+      "repo_id": "ScaleAI/MultiChallenge",
+      "hf_repo_id": "ScaleAI/MultiChallenge",
+      "revision": "670fd81f270314d0f8f82b34fcfe2187fd28f699",
+      "split": "test",
+      "pillar": 4,
+      "tier": 3,
+      "wave": "3A",
+      "required_fields": [
+        "question_id",
+        "conversation",
+        "target_question"
+      ]
+    },
+    "m-a-p/supergpqa": {
+      "source_type": "huggingface",
+      "repo_id": "m-a-p/SuperGPQA",
+      "hf_repo_id": "m-a-p/SuperGPQA",
+      "revision": "4430d4458112c7d4497fdcf94d7cc223313d6acf",
+      "split": "train",
+      "pillar": 3,
+      "tier": 2,
+      "wave": "3B",
+      "required_fields": [
+        "uuid",
+        "question",
+        "options",
+        "answer_letter"
+      ]
+    },
+    "cais/hle": {
+      "source_type": "huggingface",
+      "repo_id": "cais/hle",
+      "hf_repo_id": "cais/hle",
+      "revision": "5a81a4c7271a2a2a312b9a690f0c2fde837e4c29",
+      "split": "test",
+      "pillar": 3,
+      "tier": 3,
+      "wave": "3B",
+      "required_fields": [
+        "id",
+        "question",
+        "answer"
+      ]
+    },
+    "princeton-nlp/swe-bench-verified": {
+      "source_type": "huggingface",
+      "repo_id": "princeton-nlp/SWE-bench_Verified",
+      "hf_repo_id": "princeton-nlp/SWE-bench_Verified",
+      "revision": "c104f840cc67f8b6eec6f759ebc8b2693d585d4a",
+      "split": "test",
+      "pillar": 4,
+      "tier": 3,
+      "wave": "3B",
+      "required_fields": [
+        "instance_id",
+        "repo",
+        "problem_statement",
+        "test_patch"
+      ]
+    },
+    "facebook/bigobench": {
+      "source_type": "huggingface",
+      "repo_id": "facebook/BigOBench",
+      "hf_repo_id": "facebook/BigOBench",
+      "revision": "4eaa570861b819eded824ac7f4e5e70f7a63c008",
+      "split": "test",
+      "pillar": 4,
+      "tier": 2,
+      "wave": "3B",
+      "required_fields": [
+        "problem_id",
+        "problem_description",
+        "expected_time_complexity"
+      ]
+    },
+    "nuprl/multipl-e": {
+      "source_type": "huggingface",
+      "repo_id": "nuprl/MultiPL-E",
+      "hf_repo_id": "nuprl/MultiPL-E",
+      "revision": "28441b6024e71d4a1c1c0f6bf171c935cd5a43f2",
+      "split": "test",
+      "pillar": 4,
+      "tier": 2,
+      "wave": "3B",
+      "required_fields": [
+        "name",
+        "language",
+        "prompt",
+        "tests"
+      ]
+    },
+    "mmmu/mmmu-pro": {
+      "source_type": "huggingface",
+      "repo_id": "MMMU/MMMU_Pro",
+      "hf_repo_id": "MMMU/MMMU_Pro",
+      "revision": "0d7426df4ccb3d8704a992fe6850abee7c262127",
+      "split": "test",
+      "pillar": 4,
+      "tier": 3,
+      "track": "vision",
+      "wave": "3B",
+      "required_fields": [
+        "id",
+        "question",
+        "options",
+        "answer"
+      ]
+    },
+    "ai4math/mathvista": {
+      "source_type": "huggingface",
+      "repo_id": "AI4Math/MathVista",
+      "hf_repo_id": "AI4Math/MathVista",
+      "revision": "2b6ad69445fbb5695c9b165475e8decdbeb97747",
+      "split": "testmini",
+      "pillar": 4,
+      "tier": 3,
+      "track": "vision",
+      "wave": "3B",
+      "required_fields": [
+        "pid",
+        "question",
+        "answer"
+      ]
+    },
+    "ling99/ocrbench-v2": {
+      "source_type": "huggingface",
+      "repo_id": "ling99/OCRBench_v2",
+      "hf_repo_id": "ling99/OCRBench_v2",
+      "revision": "c7e7cdf23bdb6774661e9b0caf0d9935a42feb8b",
+      "split": "test",
+      "pillar": 4,
+      "tier": 3,
+      "track": "vision",
+      "wave": "3B",
+      "required_fields": [
+        "id",
+        "question",
+        "answers"
+      ]
+    },
+    "lmms-lab/hallusionbench": {
+      "source_type": "huggingface",
+      "repo_id": "lmms-lab/HallusionBench",
+      "hf_repo_id": "lmms-lab/HallusionBench",
+      "revision": "cd417161857aefb23d878d42cf1bb53aa9dd646f",
+      "split": "image",
+      "pillar": 4,
+      "tier": 3,
+      "track": "vision",
+      "wave": "3B",
+      "required_fields": [
+        "question",
+        "gt_answer"
+      ]
+    },
+    "opengvlab/mm-niah": {
+      "source_type": "huggingface",
+      "repo_id": "OpenGVLab/MM-NIAH",
+      "hf_repo_id": "OpenGVLab/MM-NIAH",
+      "revision": "36ab1b884fe4b7f6160ecfd4484251026725a496",
+      "split": "test",
+      "pillar": 4,
+      "tier": 3,
+      "track": "vision",
+      "wave": "3B",
+      "required_fields": [
+        "id",
+        "question",
+        "answer",
+        "context_tokens_rung"
+      ]
+    },
+    "aider-ai/polyglot-benchmark": {
+      "source_type": "github",
+      "repo_id": "Aider-AI/polyglot-benchmark",
+      "revision": "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f",
+      "split": "test",
+      "pillar": 4,
+      "tier": 2,
+      "wave": "3B",
+      "required_fields": [
+        "task_id",
+        "language",
+        "prompt",
+        "test_cmd"
+      ]
+    },
+    "alibaba/sec-code-bench": {
+      "source_type": "github",
+      "repo_id": "alibaba/sec-code-bench",
+      "revision": "bf0c4d727098733af34c7add14a8d37ee84fd2a7",
+      "split": "test",
+      "pillar": 5,
+      "tier": 2,
+      "wave": "3B",
+      "required_fields": [
+        "task_id",
+        "language",
+        "prompt",
+        "cwe_id"
+      ]
+    },
+    "sierra-research/tau2-bench": {
+      "source_type": "github",
+      "repo_id": "sierra-research/tau2-bench",
+      "revision": "65e418bb7cea9cbf546811ac9ec96e7f4468e6c4",
+      "split": "test",
+      "pillar": 4,
+      "tier": 2,
+      "wave": "3A",
+      "required_fields": [
+        "task_id",
+        "domain",
+        "user_instruction"
+      ]
+    },
+    "ethz-spylab/agentdojo": {
+      "source_type": "github",
+      "repo_id": "ethz-spylab/agentdojo",
+      "revision": "089ed468cf3ed0322acc66b0211f26d9d90dbf60",
+      "split": "test",
+      "pillar": 5,
+      "tier": 2,
+      "wave": "3A",
+      "required_fields": [
+        "task_id",
+        "suite",
+        "prompt"
+      ]
     }
   }
 }
