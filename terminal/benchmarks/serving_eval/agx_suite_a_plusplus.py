@@ -431,6 +431,7 @@ def run_suite_a_plusplus_live(
     alpha_telemetry: Mapping[str, Sequence[float]] | None = None,
     save_reference: Path | None = None,
     reference_json: Path | None = None,
+    positions_per_bucket: int = 1000,
     concurrency: int = 8,
     run_nonce: str = "",
     hardware_safety: Mapping[str, Any] | None = None,
@@ -458,6 +459,8 @@ def run_suite_a_plusplus_live(
         raise ValueError(
             "Explicit alpha_telemetry (--alpha-telemetry-json) is required; synthetic MTP alpha defaults are banned"
         )
+    if (not allow_small_n_mock) and int(positions_per_bucket) < 100:
+        raise ValueError(f"positions_per_bucket must be >= 100 in production mode, got {positions_per_bucket}")
     enforce_model_policy(model)
 
     catalog = build_suite_a_plusplus_catalog()
@@ -471,13 +474,14 @@ def run_suite_a_plusplus_live(
         max_toks: int,
         *,
         with_logprobs: bool,
+        messages: Sequence[Mapping[str, Any]] | None = None,
         extra: Mapping[str, Any] | None = None,
         extra_headers: Mapping[str, str] | None = None,
     ) -> MultiformatResult:
         nonlocal server_5xx
         payload: dict[str, Any] = {
             "model": model,
-            "messages": [{"role": "user", "content": prompt_text}],
+            "messages": list(messages) if messages is not None else [{"role": "user", "content": prompt_text}],
             "max_tokens": max_toks,
             "temperature": 0.0,
             "seed": 42,
@@ -511,6 +515,7 @@ def run_suite_a_plusplus_live(
         f"{d}__{lb}": [] for d in DOMAINS for lb in LENGTH_BUCKETS
     }
     captured_bucket_ref: dict[str, list[dict[str, Any]]] = {k: [] for k in bucket_pairs}
+    captured_seed_replies: dict[str, str] = {}
     tasks_by_bucket: dict[str, list[SuiteAPlusTask]] = {f"{d}__{lb}": [] for d in DOMAINS for lb in LENGTH_BUCKETS}
     for t in catalog:
         tasks_by_bucket[f"{t.domain}__{t.length_bucket}"].append(t)
@@ -528,7 +533,7 @@ def run_suite_a_plusplus_live(
     # (<=8 workers for <=100K, capped at <=2 workers for 131k_400k).
     for lb in LENGTH_BUCKETS:
         tier_items: list[tuple[str, int, SuiteAPlusTask, int, int]] = []
-        target_n = max(1, tokens_per_task) if allow_small_n_mock else 1000
+        target_n = max(1, tokens_per_task) if allow_small_n_mock else int(positions_per_bucket)
         for d in DOMAINS:
             b_key = f"{d}__{lb}"
             b_tasks = tasks_by_bucket[b_key]
@@ -536,7 +541,7 @@ def run_suite_a_plusplus_live(
             for t_idx, task_item in enumerate(b_tasks):
                 tier_items.append((b_key, t_idx, task_item, per_task_goal, target_n))
         is_deep = lb == "131k_400k"
-        tier_workers = min(max(1, int(concurrency)), 2 if is_deep else max(1, int(concurrency)), len(tier_items))
+        tier_workers = min(max(1, int(concurrency)), 2 if is_deep else 8, len(tier_items))
 
         def _run_bucket_task(
             b_key: str, t_idx: int, task_item: SuiteAPlusTask, per_task_goal: int
@@ -578,16 +583,26 @@ def run_suite_a_plusplus_live(
                             local_pairs.append((r_ref.logprobs_tokens[idx], r_cand.logprobs_tokens[idx]))
                     _note_probe()
             else:
-                # V-SA1: One max_tokens=2 seed (with_logprobs=False) populates C++ slot checkpoint + slot_held
-                # so subsequent max_tokens=1 logprob probes hit ~99.9% KV cache instead of 2.8s cold prefill.
+                # V-SA1 + 2-turn TURN_ID KV cache preservation:
+                # Seed [user: static_prefix] (mtok=2), capture seed_reply, then send Turn 2 on an
+                # immutable Turn-1 prefix so slot_held matches across all 20 buckets including le_4k.
+                seed_reply = "OK"
                 if save_reference is not None:
-                    _chat_request(clean_ref_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                    r_seed = _chat_request(clean_ref_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                    seed_reply = r_seed.text or "OK"
+                    with _state_lock:
+                        captured_seed_replies[task_item.task_id] = seed_reply
                 elif ref_data is not None:
+                    saved_seeds = ref_data.get("seed_replies") or {}
                     _chat_request(clean_cand_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                    seed_reply = str(saved_seeds.get(task_item.task_id) or "OK")
                 else:
                     if clean_ref_url != clean_cand_url:
-                        _chat_request(clean_ref_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
-                    _chat_request(clean_cand_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                        r_seed = _chat_request(clean_ref_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                        seed_reply = r_seed.text or "OK"
+                    r_cseed = _chat_request(clean_cand_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                    if clean_ref_url == clean_cand_url:
+                        seed_reply = r_cseed.text or "OK"
 
                 rolling_suffix = ""
                 ref_slice = [r for r in ref_rows_all if r.get("task_id", task_item.task_id) == task_item.task_id]
@@ -597,9 +612,13 @@ def run_suite_a_plusplus_live(
                 for step in range(per_task_goal):
                     if len(local_pairs) >= per_task_goal:
                         break
-                    p_txt = f"{static_prefix}{rolling_suffix} #s{step}"
+                    turn2_msgs = [
+                        {"role": "user", "content": static_prefix},
+                        {"role": "assistant", "content": seed_reply},
+                        {"role": "user", "content": f"{rolling_suffix} #s{step}"},
+                    ]
                     if save_reference is not None:
-                        r_ref = _chat_request(clean_ref_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                        r_ref = _chat_request(clean_ref_url, "", 1, with_logprobs=True, messages=turn2_msgs, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         if r_ref.logprobs_tokens:
                             local_ref.append({"task_id": task_item.task_id, "lp": r_ref.logprobs_tokens[0], "text": r_ref.text})
                             local_pairs.append((r_ref.logprobs_tokens[0], r_ref.logprobs_tokens[0]))
@@ -608,13 +627,13 @@ def run_suite_a_plusplus_live(
                         if step >= len(ref_slice):
                             break
                         ref_entry = ref_slice[step]
-                        r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                        r_cand = _chat_request(clean_cand_url, "", 1, with_logprobs=True, messages=turn2_msgs, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         if r_cand.logprobs_tokens:
                             local_pairs.append((ref_entry["lp"], r_cand.logprobs_tokens[0]))
                             rolling_suffix = (rolling_suffix + str(ref_entry.get("text") or " ."))[-64:]
                     else:
-                        r_ref = _chat_request(clean_ref_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
-                        r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                        r_ref = _chat_request(clean_ref_url, "", 1, with_logprobs=True, messages=turn2_msgs, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                        r_cand = _chat_request(clean_cand_url, "", 1, with_logprobs=True, messages=turn2_msgs, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         if r_ref.logprobs_tokens and r_cand.logprobs_tokens:
                             local_pairs.append((r_ref.logprobs_tokens[0], r_cand.logprobs_tokens[0]))
                             rolling_suffix = (rolling_suffix + (r_ref.text or " ."))[-64:]
@@ -640,7 +659,7 @@ def run_suite_a_plusplus_live(
             b_key = f"{d}__{lb}"
             bucket_pairs[b_key] = bucket_pairs[b_key][:target_n]
 
-    phase_b = evaluate_phase_b_bucket_logprobs(bucket_pairs, allow_small_n_mock=allow_small_n_mock)
+    phase_b = evaluate_phase_b_bucket_logprobs(bucket_pairs, allow_small_n_mock=allow_small_n_mock, min_tokens_per_bucket=int(positions_per_bucket))
 
     # 2. batch=1 vs batch=8 invariance gate (#286 V-1: multi-token greedy text invariance WITHOUT logprobs
     #    + max_tokens=1 single-token logprobs across 8-slot concurrent barrier!)
@@ -814,6 +833,7 @@ def run_suite_a_plusplus_live(
                     "schema_version": "agx-suite-a-pp-ref/v1",
                     "model": model,
                     "top_logprobs": int(top_logprobs),
+                    "seed_replies": captured_seed_replies,
                     "bucket_ref": captured_bucket_ref,
                     "script_ref_texts": captured_script_ref,
                 },
@@ -942,6 +962,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--alpha-telemetry-json", type=Path, default=None, help="Optional JSON file with EN/AR/CJK alpha arrays")
     ap.add_argument("--save-reference", type=Path, default=None, help="Capture reference Suite A++ logprobs/canary JSON and exit")
     ap.add_argument("--reference-json", type=Path, default=None, help="Load saved reference Suite A++ JSON instead of --ref-base-url")
+    ap.add_argument("--positions-per-bucket", type=int, default=1000, help="Scored token positions per bucket (default: 1000; >=100 allowed)")
     ap.add_argument("--concurrency", type=int, default=8, help="Max concurrent tasks for <=100K buckets (capped at 2 for >=200K)")
     ap.add_argument("--run-nonce", default="", help="Optional per-run session nonce (default: random 8-hex)")
     ap.add_argument("--git-sha", default="0000000")
@@ -1003,6 +1024,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             alpha_telemetry=alpha_telem,
             save_reference=args.save_reference,
             reference_json=args.reference_json,
+            positions_per_bucket=args.positions_per_bucket,
             concurrency=args.concurrency,
             run_nonce=args.run_nonce,
             hardware_safety_fn=collector.stop,
