@@ -1608,6 +1608,7 @@ def test_tier0_require_strata_proc_false_vs_tier2_fail_closed() -> None:
         collect_hardware_safety=lambda *, require_strata_proc=True: (seen_req.append(require_strata_proc), t0_tel)[1]
     )
     with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "tools.eval_core", types.SimpleNamespace(telemetry_collector=fake_tc))
         mp.setitem(sys.modules, "tools.eval_core.telemetry_collector", fake_tc)
         collect_run_telemetry_safety(require_strata_proc=False)
     assert seen_req == [False]
