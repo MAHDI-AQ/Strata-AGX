@@ -35,6 +35,7 @@ import os
 import re
 import sys
 import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -430,6 +431,8 @@ def run_suite_a_plusplus_live(
     alpha_telemetry: Mapping[str, Sequence[float]] | None = None,
     save_reference: Path | None = None,
     reference_json: Path | None = None,
+    concurrency: int = 8,
+    run_nonce: str = "",
     hardware_safety: Mapping[str, Any] | None = None,
     hardware_safety_fn: Any = None,
     stall_timeout_s: float = 90.0,
@@ -459,6 +462,8 @@ def run_suite_a_plusplus_live(
 
     catalog = build_suite_a_plusplus_catalog()
     server_5xx = 0
+    _state_lock = threading.Lock()
+    _nonce = run_nonce or uuid.uuid4().hex[:8]
 
     def _chat_request(
         target_url: str,
@@ -467,6 +472,7 @@ def run_suite_a_plusplus_live(
         *,
         with_logprobs: bool,
         extra: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> MultiformatResult:
         nonlocal server_5xx
         payload: dict[str, Any] = {
@@ -491,10 +497,12 @@ def run_suite_a_plusplus_live(
             ca_cert_path=ca_cert_path,
             insecure_tls=insecure_tls,
             stall_timeout_s=stall_timeout_s,
+            extra_headers=extra_headers,
         )
         assert isinstance(res, MultiformatResult)
         if res.status_code >= 500:
-            server_5xx += 1
+            with _state_lock:
+                server_5xx += 1
         return res
 
     # 1. Suite A++ bucketed logprob collection (#286 V-1: live --batch 8 allows logprobs ONLY for max_tokens=1;
@@ -507,70 +515,105 @@ def run_suite_a_plusplus_live(
     for t in catalog:
         tasks_by_bucket[f"{t.domain}__{t.length_bucket}"].append(t)
 
+    probe_progress = {"done": 0}
+
+    def _note_probe() -> None:
+        with _state_lock:
+            probe_progress["done"] += 1
+            n = probe_progress["done"]
+            if n % 500 == 0:
+                print(f"[suite_a++] probes_done={n}", file=sys.stderr, flush=True)
+
     for b_key, b_tasks in tasks_by_bucket.items():
         target_n = max(1, tokens_per_task) if allow_small_n_mock else 1000
         per_task_goal = max(1, math.ceil(target_n / len(b_tasks)))
-        ref_rows = (ref_data.get("bucket_ref") or {}).get(b_key, []) if ref_data is not None else []
-        ref_cursor = 0
-        for task_item in b_tasks:
+        ref_rows_all = (ref_data.get("bucket_ref") or {}).get(b_key, []) if ref_data is not None else []
+        is_deep = "131k_400k" in b_key
+        bucket_workers = min(max(1, int(concurrency)), 2 if is_deep else max(1, int(concurrency)), len(b_tasks))
+
+        def _run_bucket_task(t_idx: int, task_item: SuiteAPlusTask) -> tuple[list[tuple[Mapping[str, Any], Mapping[str, Any]]], list[dict[str, Any]]]:
+            local_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+            local_ref: list[dict[str, Any]] = []
             scaled_p = max(32, int(round(task_item.prompt_tokens * prompt_scale)))
+            static_prefix = synthesize_token_sized_text(
+                f"[{task_item.task_id}] ",
+                scaled_p,
+                f"\n{task_item.seed_instruction}",
+            )
+            sess_hdrs = {"X-Session-ID": f"suite-app-{_nonce}-{task_item.task_id}"}
             if solo_logprobs:
                 reps = max(1, math.ceil(per_task_goal / max(1, tokens_per_task)))
+                ref_slice = [r for r in ref_rows_all if r.get("task_id", task_item.task_id) == task_item.task_id]
+                ref_pos = 0
                 for rep in range(reps):
-                    if len(bucket_pairs[b_key]) >= target_n:
+                    if len(local_pairs) >= per_task_goal:
                         break
-                    p_txt = synthesize_token_sized_text(
-                        f"[{task_item.task_id}#r{rep}] ", scaled_p, f"\n{task_item.seed_instruction}"
-                    )
+                    p_txt = f"{static_prefix}\n#r{rep}"
                     if save_reference is not None:
-                        r_ref = _chat_request(clean_ref_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True})
+                        r_ref = _chat_request(clean_ref_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         for tok_lp in r_ref.logprobs_tokens:
-                            captured_bucket_ref[b_key].append({"lp": tok_lp, "text": r_ref.text})
-                            bucket_pairs[b_key].append((tok_lp, tok_lp))
+                            local_ref.append({"task_id": task_item.task_id, "lp": tok_lp, "text": r_ref.text})
+                            local_pairs.append((tok_lp, tok_lp))
                     elif ref_data is not None:
-                        r_cand = _chat_request(clean_cand_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True})
+                        r_cand = _chat_request(clean_cand_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         for tok_lp in r_cand.logprobs_tokens:
-                            if ref_cursor >= len(ref_rows):
+                            if ref_pos >= len(ref_slice):
                                 break
-                            bucket_pairs[b_key].append((ref_rows[ref_cursor]["lp"], tok_lp))
-                            ref_cursor += 1
+                            local_pairs.append((ref_slice[ref_pos]["lp"], tok_lp))
+                            ref_pos += 1
                     else:
-                        r_ref = _chat_request(clean_ref_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True})
-                        r_cand = _chat_request(clean_cand_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True})
+                        r_ref = _chat_request(clean_ref_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                        r_cand = _chat_request(clean_cand_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         for idx in range(min(len(r_ref.logprobs_tokens), len(r_cand.logprobs_tokens))):
-                            bucket_pairs[b_key].append((r_ref.logprobs_tokens[idx], r_cand.logprobs_tokens[idx]))
+                            local_pairs.append((r_ref.logprobs_tokens[idx], r_cand.logprobs_tokens[idx]))
+                    _note_probe()
             else:
-                # --batch 8 safe: rolling-prefix max_tokens=1 single-token logprob admissions
+                # --batch 8 safe: static prefix at index 0 + rolling step/suffix at tail (preserves KV cache!)
                 rolling_suffix = ""
+                ref_slice = [r for r in ref_rows_all if r.get("task_id", task_item.task_id) == task_item.task_id]
+                if not ref_slice and ref_rows_all:
+                    start_off = t_idx * per_task_goal
+                    ref_slice = ref_rows_all[start_off : start_off + per_task_goal]
                 for step in range(per_task_goal):
-                    if len(bucket_pairs[b_key]) >= target_n:
+                    if len(local_pairs) >= per_task_goal:
                         break
-                    p_txt = synthesize_token_sized_text(
-                        f"[{task_item.task_id}#s{step}] ",
-                        scaled_p,
-                        f"\n{task_item.seed_instruction}{rolling_suffix}",
-                    )
+                    p_txt = f"{static_prefix}{rolling_suffix} #s{step}"
                     if save_reference is not None:
-                        r_ref = _chat_request(clean_ref_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True})
+                        r_ref = _chat_request(clean_ref_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         if r_ref.logprobs_tokens:
-                            captured_bucket_ref[b_key].append({"lp": r_ref.logprobs_tokens[0], "text": r_ref.text})
-                            bucket_pairs[b_key].append((r_ref.logprobs_tokens[0], r_ref.logprobs_tokens[0]))
+                            local_ref.append({"task_id": task_item.task_id, "lp": r_ref.logprobs_tokens[0], "text": r_ref.text})
+                            local_pairs.append((r_ref.logprobs_tokens[0], r_ref.logprobs_tokens[0]))
                             rolling_suffix += r_ref.text or " ."
                     elif ref_data is not None:
-                        if ref_cursor >= len(ref_rows):
+                        if step >= len(ref_slice):
                             break
-                        ref_entry = ref_rows[ref_cursor]
-                        ref_cursor += 1
-                        r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True})
+                        ref_entry = ref_slice[step]
+                        r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         if r_cand.logprobs_tokens:
-                            bucket_pairs[b_key].append((ref_entry["lp"], r_cand.logprobs_tokens[0]))
+                            local_pairs.append((ref_entry["lp"], r_cand.logprobs_tokens[0]))
                             rolling_suffix += str(ref_entry.get("text") or " .")
                     else:
-                        r_ref = _chat_request(clean_ref_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True})
-                        r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True})
+                        r_ref = _chat_request(clean_ref_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                        r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         if r_ref.logprobs_tokens and r_cand.logprobs_tokens:
-                            bucket_pairs[b_key].append((r_ref.logprobs_tokens[0], r_cand.logprobs_tokens[0]))
+                            local_pairs.append((r_ref.logprobs_tokens[0], r_cand.logprobs_tokens[0]))
                             rolling_suffix += r_ref.text or " ."
+                    _note_probe()
+            return local_pairs, local_ref
+
+        if bucket_workers <= 1:
+            for t_idx, task_item in enumerate(b_tasks):
+                lp_list, lr_list = _run_bucket_task(t_idx, task_item)
+                bucket_pairs[b_key].extend(lp_list)
+                captured_bucket_ref[b_key].extend(lr_list)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=bucket_workers) as bpool:
+                futs = [bpool.submit(_run_bucket_task, t_idx, task_item) for t_idx, task_item in enumerate(b_tasks)]
+                for fut in futs:
+                    lp_list, lr_list = fut.result(timeout=stall_timeout_s * max(1, per_task_goal) + 60.0)
+                    bucket_pairs[b_key].extend(lp_list)
+                    captured_bucket_ref[b_key].extend(lr_list)
+        bucket_pairs[b_key] = bucket_pairs[b_key][:target_n]
 
     phase_b = evaluate_phase_b_bucket_logprobs(bucket_pairs, allow_small_n_mock=allow_small_n_mock)
 
@@ -874,6 +917,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--alpha-telemetry-json", type=Path, default=None, help="Optional JSON file with EN/AR/CJK alpha arrays")
     ap.add_argument("--save-reference", type=Path, default=None, help="Capture reference Suite A++ logprobs/canary JSON and exit")
     ap.add_argument("--reference-json", type=Path, default=None, help="Load saved reference Suite A++ JSON instead of --ref-base-url")
+    ap.add_argument("--concurrency", type=int, default=8, help="Max concurrent tasks for <=100K buckets (capped at 2 for >=200K)")
+    ap.add_argument("--run-nonce", default="", help="Optional per-run session nonce (default: random 8-hex)")
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path, default=None)
     args = ap.parse_args(argv)
@@ -933,6 +978,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             alpha_telemetry=alpha_telem,
             save_reference=args.save_reference,
             reference_json=args.reference_json,
+            concurrency=args.concurrency,
+            run_nonce=args.run_nonce,
             hardware_safety_fn=collector.stop,
         )
     except Exception:
