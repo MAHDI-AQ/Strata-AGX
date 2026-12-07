@@ -286,6 +286,7 @@ def validate_strict_json_or_tool_call(
     *,
     expected_schema: Mapping[str, Any] | None = None,
     allowed_tool_names: Sequence[str] | None = None,
+    tool_schemas: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
     """Deterministic Draft 2020-12 JSON Schema & OpenAI tool-call argument validator."""
     raw_text_for_loop = str(output_payload.get("content") or "")
@@ -313,7 +314,12 @@ def validate_strict_json_or_tool_call(
                 return False
             if not isinstance(parsed_args, Mapping):
                 return False
-            if expected_schema is not None and not _validate_schema_instance(parsed_args, expected_schema):
+            target_schema = (
+                tool_schemas[name]
+                if tool_schemas is not None and name in tool_schemas
+                else expected_schema
+            )
+            if target_schema is not None and not _validate_schema_instance(parsed_args, target_schema):
                 return False
         return True
 

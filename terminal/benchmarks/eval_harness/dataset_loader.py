@@ -485,6 +485,58 @@ def load_openai_mrcr_samples(
     return samples
 
 
+_BFCL_TYPE_MAP: dict[str, str] = {
+    "dict": "object",
+    "hashmap": "object",
+    "list": "array",
+    "tuple": "array",
+    "array": "array",
+    "arraylist": "array",
+    "float": "number",
+    "double": "number",
+    "int": "integer",
+    "integer": "integer",
+    "long": "integer",
+    "short": "integer",
+    "byte": "integer",
+    "str": "string",
+    "string": "string",
+    "char": "string",
+    "bool": "boolean",
+    "boolean": "boolean",
+}
+
+
+def _normalize_bfcl_json_schema(schema: Any) -> dict[str, Any]:
+    """Recursively convert BFCL Python/Java-style type names into Draft 2020-12 JSON Schema."""
+    if not isinstance(schema, Mapping):
+        return {"type": "object"}
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k == "type" and isinstance(v, str):
+            low = v.strip().lower()
+            if low in ("", "any"):
+                continue
+            out[k] = _BFCL_TYPE_MAP.get(low, v)
+        elif k == "properties" and isinstance(v, Mapping):
+            out[k] = {
+                str(pk): _normalize_bfcl_json_schema(pv) if isinstance(pv, Mapping) else pv
+                for pk, pv in v.items()
+            }
+        elif k == "items":
+            if isinstance(v, Mapping):
+                out[k] = _normalize_bfcl_json_schema(v)
+            elif isinstance(v, list):
+                out[k] = [_normalize_bfcl_json_schema(item) if isinstance(item, Mapping) else item for item in v]
+            else:
+                out[k] = v
+        elif k in ("additionalProperties", "additional_properties") and isinstance(v, Mapping):
+            out[k] = _normalize_bfcl_json_schema(v)
+        else:
+            out[k] = v
+    return out
+
+
 def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize real HF/GH column aliases into canonical manifest fields without inventing data."""
     row = dict(raw_row)
@@ -539,10 +591,22 @@ def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -
                 row["tools"] = [{"name": str(c)} for c in (row.get("involved_classes") or [])]
             else:
                 row["tools"] = []
+        tools = row.get("tools")
+        if "tool_schemas" not in row:
+            tool_schemas: dict[str, dict[str, Any]] = {}
+            if isinstance(tools, list):
+                for t in tools:
+                    if isinstance(t, Mapping) and t.get("name"):
+                        params = t.get("parameters")
+                        tool_schemas[str(t["name"])] = (
+                            _normalize_bfcl_json_schema(params) if isinstance(params, Mapping) else {"type": "object"}
+                        )
+            row["tool_schemas"] = tool_schemas
         if "json_schema" not in row:
-            tools = row.get("tools")
             first_params = tools[0].get("parameters") if isinstance(tools, list) and tools and isinstance(tools[0], Mapping) else None
-            row["json_schema"] = dict(first_params) if isinstance(first_params, Mapping) else {"type": "object"}
+            row["json_schema"] = _normalize_bfcl_json_schema(first_params) if isinstance(first_params, Mapping) else {"type": "object"}
+        else:
+            row["json_schema"] = _normalize_bfcl_json_schema(row["json_schema"])
     return row
 
 
@@ -821,6 +885,7 @@ def load_bfcl_multiturn_samples(
             "messages": r["messages"],
             "tools": r["tools"],
             "json_schema": r["json_schema"],
+            "tool_schemas": r.get("tool_schemas", {}),
         }
         for r in filtered
     ]
@@ -1619,3 +1684,68 @@ def _main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(_main())
+
+
+def load_polyglot_exec_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int = 60,
+) -> list[dict[str, Any]]:
+    """Load Aider Polyglot Python + C++ exercises from offline repo (34 py + 26 cpp = 60)."""
+    root = Path(cache_root) if cache_root else Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
+    repo_dir = root / "repos" / "polyglot-benchmark"
+    out: list[dict[str, Any]] = []
+    if repo_dir.is_dir():
+        for lang in ("python", "cpp"):
+            practice_dir = repo_dir / lang / "exercises" / "practice"
+            if not practice_dir.is_dir():
+                continue
+            for ex_dir in sorted(p for p in practice_dir.iterdir() if p.is_dir()):
+                docs_md = ex_dir / ".docs" / "instructions.md"
+                if not docs_md.is_file():
+                    continue
+                instr = docs_md.read_text(encoding="utf-8", errors="replace").strip()
+                append_md = ex_dir / ".docs" / "instructions.append.md"
+                if append_md.is_file():
+                    instr += "\n\n" + append_md.read_text(encoding="utf-8", errors="replace").strip()
+                if lang == "python":
+                    stubs = [p for p in sorted(ex_dir.glob("*.py")) if not p.name.endswith("_test.py")]
+                    tests = sorted(ex_dir.glob("*_test.py"))
+                else:
+                    stubs = [p for p in sorted(ex_dir.glob("*.h")) + sorted(ex_dir.glob("*.cpp")) if not p.name.endswith("_test.cpp")]
+                    tests = sorted(ex_dir.glob("*_test.cpp"))
+                if not stubs or not tests:
+                    continue
+                stub_blobs = {p.name: p.read_text(encoding="utf-8", errors="replace") for p in stubs}
+                fence = "python" if lang == "python" else "cpp"
+                stub_txt = "\n\n".join(f"File `{name}`:\n```{fence}\n{code}\n```" for name, code in stub_blobs.items())
+                ref_test_txt = ""
+                if lang == "cpp" and tests:
+                    test_code = tests[0].read_text(encoding="utf-8", errors="replace")
+                    ref_test_txt = f"\n\nReference test suite `{tests[0].name}` (read-only; defines exact required namespace, function/class signatures, and types):\n```cpp\n{test_code}\n```"
+                    block_instr = "Respond with two ```cpp ... ``` code blocks: first the complete header file, then the complete .cpp implementation file."
+                else:
+                    block_instr = f"Respond with the complete file(s) inside ```{fence} ... ``` code block(s)."
+                prompt = (
+                    f"{instr}\n\n{stub_txt}{ref_test_txt}\n\n"
+                    f"Implement the complete {lang.upper()} solution matching the exact file/symbol signatures above. "
+                    f"{block_instr}"
+                )
+                out.append({
+                    "task_id": f"polyglot_{lang}_{ex_dir.name}",
+                    "slug": ex_dir.name,
+                    "language": lang,
+                    "prompt": prompt,
+                    "exercise_dir": str(ex_dir),
+                    "stub_files": list(stub_blobs.keys()),
+                    "test_files": [p.name for p in tests],
+                })
+                if limit > 0 and len(out) >= limit:
+                    return out
+        if out:
+            return out
+
+    rows = load_deep_context_samples("aider-ai/polyglot-benchmark", cache_root=root, manifest_path=manifest_path, limit=max(limit * 4, 240))
+    filtered = [r for r in rows if str(r.get("language", "")).lower() in ("python", "cpp")]
+    return filtered[:limit] if limit > 0 else filtered
