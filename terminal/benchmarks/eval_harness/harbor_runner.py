@@ -54,7 +54,7 @@ def build_harbor_docker_command(
     """Construct hardened off-box `docker run ... harbor run` command with zero secrets in argv."""
     clean_url = validate_gateway_base_url(base_url)
     clean_model = assert_no_banned_model_identifier(model)
-    harbor_model = clean_model if "/" in clean_model else f"openai/{clean_model}"
+    harbor_model = clean_model if clean_model.startswith(("openai/", "openai-api/")) else f"openai/{clean_model}"
     assert_no_banned_model_identifier(harbor_model)
 
     if not (1 <= int(timeout_s) <= 300):
