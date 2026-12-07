@@ -1178,3 +1178,22 @@ def test_bfcl_python_type_schema_normalization_and_multitool_lookup(tmp_path: Pa
         tool_schemas=r["tool_schemas"],
     )
     assert ok is True
+
+    from benchmarks.eval_harness.dataset_loader import _normalize_bfcl_json_schema
+    java_norm = _normalize_bfcl_json_schema({
+        "type": "HashMap",
+        "properties": {
+            "items": {"type": "ArrayList", "items": {"type": "double"}},
+            "flag": {"type": "Boolean"},
+            "label": {"type": "String"},
+            "type": {"type": "char"},
+            "extra": {"type": ""},
+        },
+    })
+    assert java_norm["type"] == "object"
+    assert java_norm["properties"]["items"]["type"] == "array"
+    assert java_norm["properties"]["items"]["items"]["type"] == "number"
+    assert java_norm["properties"]["flag"]["type"] == "boolean"
+    assert java_norm["properties"]["label"]["type"] == "string"
+    assert java_norm["properties"]["type"]["type"] == "string"
+    assert "type" not in java_norm["properties"]["extra"]
