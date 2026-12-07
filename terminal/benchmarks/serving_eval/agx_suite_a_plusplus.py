@@ -432,7 +432,7 @@ def run_suite_a_plusplus_live(
     save_reference: Path | None = None,
     reference_json: Path | None = None,
     positions_per_bucket: int = 1000,
-    concurrency: int = 8,
+    concurrency: int = 1,
     run_nonce: str = "",
     hardware_safety: Mapping[str, Any] | None = None,
     hardware_safety_fn: Any = None,
@@ -541,7 +541,7 @@ def run_suite_a_plusplus_live(
             for t_idx, task_item in enumerate(b_tasks):
                 tier_items.append((b_key, t_idx, task_item, per_task_goal, target_n))
         is_deep = lb == "131k_400k"
-        tier_workers = min(max(1, int(concurrency)), 2 if is_deep else 8, len(tier_items))
+        tier_workers = 1 if (not solo_logprobs and int(concurrency) <= 1) else min(max(1, int(concurrency)), 2 if is_deep else 8, len(tier_items))
 
         def _run_bucket_task(
             b_key: str, t_idx: int, task_item: SuiteAPlusTask, per_task_goal: int
@@ -963,7 +963,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--save-reference", type=Path, default=None, help="Capture reference Suite A++ logprobs/canary JSON and exit")
     ap.add_argument("--reference-json", type=Path, default=None, help="Load saved reference Suite A++ JSON instead of --ref-base-url")
     ap.add_argument("--positions-per-bucket", type=int, default=1000, help="Scored token positions per bucket (default: 1000; >=100 allowed)")
-    ap.add_argument("--concurrency", type=int, default=8, help="Max concurrent tasks for <=100K buckets (capped at 2 for >=200K)")
+    ap.add_argument("--concurrency", type=int, default=1, help="Max concurrent tasks (default: 1 to avoid --prompt-cache 12 thrash under serialized max_tokens=1 logprobs)")
     ap.add_argument("--run-nonce", default="", help="Optional per-run session nonce (default: random 8-hex)")
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path, default=None)

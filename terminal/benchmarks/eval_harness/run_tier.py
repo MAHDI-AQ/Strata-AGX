@@ -281,6 +281,8 @@ def build_tier_execution_plan(
                 str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"),
                 "--mode",
                 t1_mode,
+                "--concurrency",
+                "1",
                 "--base-url",
                 clean_url,
                 "--model",
