@@ -696,6 +696,7 @@ def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
     )
     bc_cmds = [c for c in p_3a["commands"] if "--base-clone-4way" in c]
     assert len(bc_cmds) == 1
+    assert "--mode" in bc_cmds[0] and bc_cmds[0][bc_cmds[0].index("--mode") + 1] == "dry-plan"
     assert "--ca-cert" in bc_cmds[0] and str(ca_p) in bc_cmds[0]
     assert "--api-key-file" in bc_cmds[0] and str(key_p) in bc_cmds[0]
     assert "--insecure-tls" in bc_cmds[0]
@@ -722,6 +723,19 @@ def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
         verify_cache=False,
         mode="run",
     )
+    p_3a_run = build_tier_execution_plan(
+        tier=3,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        suite="wave3a",
+        cache_dir=cache_root,
+        work_dir=tmp_path / "w_3a_run",
+        verify_cache=True,
+        mode="run",
+    )
+    bc_run_cmds = [c for c in p_3a_run["commands"] if "--base-clone-4way" in c]
+    assert bc_run_cmds[0][bc_run_cmds[0].index("--mode") + 1] == "live"
+
     sweep_cmd = [c for c in p_t1["commands"] if "agx_stateful_goodput_sweep.py" in c[1]][0]
     assert "--insecure-tls" in sweep_cmd and "--ca-cert" not in sweep_cmd
 

@@ -153,6 +153,7 @@ def _append_track4_wave_commands(
     local_lab_root: Path | None,
     key_args: Sequence[str] = (),
     tls_args: Sequence[str] = (),
+    mode: str = "plan",
 ) -> None:
     _BUILTIN_INSPECT_TARGETS: dict[str, tuple[str, ...]] = {
         "tau2_bench": ("inspect_evals/tau2_airline", "inspect_evals/tau2_retail", "inspect_evals/tau2_telecom"),
@@ -218,6 +219,8 @@ def _append_track4_wave_commands(
             [
                 sys.executable,
                 str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"),
+                "--mode",
+                "live" if mode == "run" else "dry-plan",
                 "--base-url",
                 clean_url,
                 "--model",
@@ -425,6 +428,7 @@ def build_tier_execution_plan(
                 local_lab_root=local_lab_root,
                 key_args=key_args,
                 tls_args=tls_args,
+                mode=mode,
             )
     elif tier == 3:
         if suite in ("core", "all"):
@@ -470,6 +474,7 @@ def build_tier_execution_plan(
                 local_lab_root=local_lab_root,
                 key_args=key_args,
                 tls_args=tls_args,
+                mode=mode,
             )
     elif tier == 4:
         n_bins, sched = generate_endurance_schedule(soak_qps, hours=soak_hours)
