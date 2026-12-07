@@ -596,6 +596,128 @@ class TestStationarySoakAndVerdict(unittest.TestCase):
         self.assertEqual(st2.accumulated_delta_tokens, 0)
 
 
+
+    def test_run_endurance_live_end_to_end_http_mock(self) -> None:
+        from unittest.mock import patch
+        from benchmarks.eval_harness import agx_endurance_soak as soak_mod
+
+        class _FakeSoakResp:
+            status = 200
+
+            def __init__(self, tag: str) -> None:
+                self._lines = [
+                    f'data: {{"choices":[{{"delta":{{"content":"{tag}"}}}}]}}\n'.encode("utf-8"),
+                    b'data: {"choices":[{"delta":{"content":" ok"}}]}\n',
+                    b'data: {"choices":[],"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":900}}}\n',
+                    b'data: [DONE]\n',
+                ]
+                self._idx = 0
+
+            def readline(self) -> bytes:
+                if self._idx >= len(self._lines):
+                    return b""
+                out = self._lines[self._idx]
+                self._idx += 1
+                return out
+
+        class _FakeSoakConn:
+            sock = None
+
+            def __init__(self, *_a, **_kw) -> None:
+                self._tag = "SMOKE_0"
+
+            def request(self, _method, _path, body=None, **_kw) -> None:
+                import json as _json
+                import re as _re
+                payload = _json.loads(body.decode("utf-8"))
+                last_txt = payload["messages"][-1]["content"]
+                m = _re.search(r"\b(NEUTRAL_TAG_\d+_\d+|SMOKE_\d+)\b", last_txt)
+                if m:
+                    self._tag = m.group(1)
+
+            def getresponse(self) -> _FakeSoakResp:
+                return _FakeSoakResp(self._tag)
+
+            def close(self) -> None:
+                pass
+
+        import time as _time
+        base_ts = _time.time()
+
+        class _FakeCollector:
+            def __init__(self, **_kw) -> None:
+                self.samples = [
+                    {
+                        "timestamp_epoch": base_ts + (i + 1) * 200.0,
+                        "core_temps": {"0": 52.0},
+                        "vram_temps": {"0": 48.0},
+                        "fb_free": {"0": 1500.0},
+                        "vm_rss_kb": 48000 * 1024,
+                        "vm_swap_kb": 0,
+                    }
+                    for i in range(18)
+                ]
+
+            def start(self):
+                return self
+
+            def stop(self):
+                return {
+                    "collector_ok": True,
+                    "pass": True,
+                    "new_xids": 0,
+                    "min_vram_free_mib": 1500.0,
+                    "max_temp_c": 52.0,
+                    "vm_swap_kb": 0,
+                    "sm89_disallowed_spills": 0,
+                }
+
+        import sys as _sys
+        orig_sleep = _time.sleep
+        mono_state = {"t": 0.0}
+
+        def _fast_sleep(_sec: float) -> None:
+            if abs(_sec - 1.5) < 1e-6:
+                orig_sleep(1.1)
+            else:
+                mono_state["t"] += 50.0
+
+        def _fast_mono() -> float:
+            fr = _sys._getframe(1)
+            for _ in range(4):
+                if fr is None:
+                    break
+                if fr.f_code.co_filename.endswith("agx_endurance_soak.py"):
+                    return mono_state["t"]
+                fr = fr.f_back
+            return 0.0
+
+        with (
+            patch.object(soak_mod, "TelemetryCollector", _FakeCollector),
+            patch.object(soak_mod, "wait_for_9407_drain", return_value=True),
+            patch.object(
+                soak_mod,
+                "query_exporter_9407",
+                side_effect=[
+                    {"strata_conv_cache_evictions_total": 10.0},
+                    {"strata_conv_cache_evictions_total": 25.0},
+                ],
+            ),
+            patch.object(soak_mod.time, "sleep", side_effect=_fast_sleep),
+            patch.object(soak_mod.time, "monotonic", side_effect=_fast_mono),
+            patch("http.client.HTTPSConnection", _FakeSoakConn),
+        ):
+            rec = soak_mod.run_endurance_live(
+                "https://127.0.0.1:18443/v1",
+                "default",
+                hours=1.0,
+                qps=0.06,
+                bin_seconds=300.0,
+                insecure_tls=True,
+            )
+        self.assertEqual(rec["verdict"], "PASS", rec.get("checks"))
+
+
 class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
     def test_session_prefix_store_untruncated_w4_and_stateful_warm_history(self) -> None:
         # Live default prompt_scale=1.0 MUST NOT truncate 344K/400K W4 prompts at 4K words,
