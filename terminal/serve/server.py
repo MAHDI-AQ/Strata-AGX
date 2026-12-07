@@ -4832,16 +4832,16 @@ class StrataEngine:
                         started = getattr(cancel, "_strata_queue_started", None)
                         if started is not None:
                             started()
-                        if _tier2_delta_admit_on() and held_snap:
-                            _prev_skeys = self.__dict__.get("_slot_last_session_key") or {}
-                            _prev_skey = _prev_skeys.get(slot)
-                            _cur_skey = self._tier2_shadow_key(getattr(cancel, "_strata_nvme_key", None) or session_id)
-                            if _prev_skey and _prev_skey != _cur_skey:
-                                self._tier2_shadow_park(_prev_skey, held_snap)
-                        if session_id or getattr(cancel, "_strata_nvme_key", None):
+                        if _tier2_delta_admit_on():
                             _skey_now = self._tier2_shadow_key(getattr(cancel, "_strata_nvme_key", None) or session_id)
+                            _slot_skeys = self.__dict__.setdefault("_slot_last_session_key", {})
+                            _prev_skey = _slot_skeys.get(slot)
+                            if held_snap and _prev_skey and _prev_skey != _skey_now:
+                                self._tier2_shadow_park(_prev_skey, held_snap)
                             if _skey_now:
-                                self.__dict__.setdefault("_slot_last_session_key", {})[slot] = _skey_now
+                                _slot_skeys[slot] = _skey_now
+                            else:
+                                _slot_skeys.pop(slot, None)
                         self._set_slot_held(slot, [])           # the admission overwrites what the slot held
                         adm_from = len(out)                     # (the admission's own token comes after these)
                         admission_pending, admission_before = True, self.last

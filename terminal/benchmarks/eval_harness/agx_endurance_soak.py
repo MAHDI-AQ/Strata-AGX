@@ -394,8 +394,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         api_key = ""
         if args.api_key_file and args.api_key_file.is_file():
             api_key = args.api_key_file.read_text(encoding="utf-8").strip()
-        elif os.environ.get("GPUSTACK_API_KEY"):
-            api_key = os.environ["GPUSTACK_API_KEY"].strip()
+        elif os.environ.get("AGX_GATEWAY_API_KEY"):
+            api_key = os.environ["AGX_GATEWAY_API_KEY"].strip()
+        elif os.environ.get("OPENAI_API_KEY"):
+            api_key = os.environ["OPENAI_API_KEY"].strip()
         res = run_endurance_live(
             clean_url,
             args.model,

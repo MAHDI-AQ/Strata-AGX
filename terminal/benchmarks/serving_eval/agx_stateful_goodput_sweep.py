@@ -164,6 +164,7 @@ class RequestOutcome:
     is_warmup: bool = False
     itl_samples_ms: tuple[float, ...] = ()
     prompt_tokens: int | None = None
+    cached_tokens: int | None = None
 
 
 def validate_gateway_base_url(base_url: str, *, allow_isolated_test_port: bool = False) -> str:
@@ -409,7 +410,8 @@ def score_goodput_point(
     for o in steady:
         if o.status_code >= 500:
             http_5xx += 1
-        ttft_cap = slo_ttft_cap_ms(profile, is_warm=o.is_warm, prompt_tokens=o.prompt_tokens)
+        eff_warm = (o.cached_tokens > 0) if o.cached_tokens is not None else o.is_warm
+        ttft_cap = slo_ttft_cap_ms(profile, is_warm=eff_warm, prompt_tokens=o.prompt_tokens)
         ok = (
             o.status_code == 200
             and o.error is None
@@ -940,6 +942,8 @@ def _send_live_sse_request(
             itls: list[float] = []
             text_buf: list[str] = []
             comp_tokens = 0
+            obs_prompt_tokens: int | None = None
+            obs_cached_tokens: int | None = None
             last_data_t = time.monotonic()
 
             while True:
@@ -1007,8 +1011,14 @@ def _send_live_sse_request(
                             itls.append((now_ev - last_tok_t) * 1000.0)
                         last_tok_t = now_ev
                 usage = evt.get("usage")
-                if isinstance(usage, Mapping) and isinstance(usage.get("completion_tokens"), int):
-                    comp_tokens = usage["completion_tokens"]
+                if isinstance(usage, Mapping):
+                    if isinstance(usage.get("completion_tokens"), int):
+                        comp_tokens = usage["completion_tokens"]
+                    if isinstance(usage.get("prompt_tokens"), int):
+                        obs_prompt_tokens = usage["prompt_tokens"]
+                    details = usage.get("prompt_tokens_details")
+                    if isinstance(details, Mapping) and isinstance(details.get("cached_tokens"), int):
+                        obs_cached_tokens = details["cached_tokens"]
 
             joined = "".join(text_buf)
             assistant_completed = joined or f"ACK {req.neutral_tag}"
@@ -1029,7 +1039,8 @@ def _send_live_sse_request(
                 error=None,
                 bin_index=req.bin_index,
                 itl_samples_ms=tuple(itls),
-                prompt_tokens=req.context_tokens,
+                prompt_tokens=obs_prompt_tokens if obs_prompt_tokens is not None else req.context_tokens,
+                cached_tokens=obs_cached_tokens,
             )
         finally:
             conn.close()

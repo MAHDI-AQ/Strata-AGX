@@ -591,6 +591,7 @@ def run_gateway_contract_suite(
     usage_row_counter: Callable[[], int] | None = None,
     pending_slots_probe: Callable[[], int] | None = None,
     hardware_safety: Mapping[str, Any] | None = None,
+    hardware_safety_fn: Any = None,
     stall_timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Execute the full Tier 1 multiformat HTTP/SSE contract suite against `:18443/v1`."""
@@ -1058,6 +1059,8 @@ def run_gateway_contract_suite(
         hard_safety["leaked_pending_slots"] = leaked_pending_slots
         required_safety_keys.append("leaked_pending_slots")
 
+    if hardware_safety is None and hardware_safety_fn is not None:
+        hardware_safety = hardware_safety_fn()
     if hardware_safety is not None:
         hw_payload = dict(hardware_safety)
         if hw_payload.get("collector_ok") is False or hw_payload.get("pass") is False or float(hw_payload.get("max_temp_c", 0.0)) <= 0.0:
@@ -1184,7 +1187,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             banned_token_id=args.banned_token_id,
             usage_row_counter=usage_counter_fn,
             pending_slots_probe=_default_pending_slots_probe_9407,
-            hardware_safety=collector.stop(),
+            hardware_safety_fn=collector.stop,
         )
     except Exception:
         collector.stop()
