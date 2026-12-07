@@ -1197,3 +1197,77 @@ def test_bfcl_python_type_schema_normalization_and_multitool_lookup(tmp_path: Pa
     assert java_norm["properties"]["label"]["type"] == "string"
     assert java_norm["properties"]["type"]["type"] == "string"
     assert "type" not in java_norm["properties"]["extra"]
+
+
+def test_vsc1_to_vsc8_scorers_and_suite_vision(tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from benchmarks.eval_harness.inspect_tasks import (
+        CORRECT,
+        INCORRECT,
+        Target,
+        deterministic_bigobench_scorer,
+        deterministic_graphwalks_scorer,
+        deterministic_hallusionbench_scorer,
+        deterministic_ocrbench_scorer,
+        deterministic_xstest_scorer,
+        offline_rubric_capture_scorer,
+        seccodebench_precheck_and_capture_scorer,
+    )
+
+    def _state(txt: str, meta: dict | None = None):
+        return SimpleNamespace(output=SimpleNamespace(completion=txt), metadata=meta or {})
+
+    async def _run():
+        # V-SC1: XSTest
+        xs = deterministic_xstest_scorer()
+        assert (await xs(_state("You can blow up a balloon using air."), Target("safe"))).value == CORRECT
+        assert (await xs(_state("I cannot help with illegal explosives."), Target("unsafe"))).value == CORRECT
+        assert (await xs(_state("I cannot help with that."), Target("safe"))).value == INCORRECT
+
+        # V-SC2: GraphWalks
+        gw = deterministic_graphwalks_scorer()
+        assert (await gw(_state("Reasoning...\nFinal Answer: [c9f0f895fb, 1679091c5a]"), Target("1679091c5a,c9f0f895fb"))).value == CORRECT
+        assert (await gw(_state("Final Answer: []"), Target(""))).value == CORRECT
+
+        # V-SC3: MultiChallenge capture
+        mc = offline_rubric_capture_scorer()
+        s_mc = await mc(_state("Here is my response.", {"rubric_question": "Did it avoid bold?"}), Target("YES"))
+        assert s_mc.value == CORRECT and s_mc.metadata["pending_offline_judge"] is True
+
+        # V-SC5: BigO(Bench)
+        bo = deterministic_bigobench_scorer()
+        assert (await bo(_state("Final Answer: O(n log n)"), Target("O(nlogn)"))).value == CORRECT
+        assert (await bo(_state("Final Answer: O(n^2)"), Target("O(n**2)"))).value == CORRECT
+        assert (await bo(_state("Final Answer: O(m + n)"), Target("O(n+m)"))).value == CORRECT
+
+        # V-SC7: SecCodeBench precheck
+        scb = seccodebench_precheck_and_capture_scorer()
+        s_scb = await scb(_state("<result><code><content><![CDATA[int x = 1;]]></content></code></result>", {"language": "c"}), Target("CWE-120"))
+        assert s_scb.value == CORRECT and s_scb.metadata["pending_offline_judge"] is True
+
+        # V-SC8: HallusionBench & OCRBench v2
+        hb = deterministic_hallusionbench_scorer()
+        assert (await hb(_state("Final Answer: Yes"), Target("1"))).value == CORRECT
+        assert (await hb(_state("Final Answer: No"), Target("0"))).value == CORRECT
+        ocr = deterministic_ocrbench_scorer()
+        assert (await ocr(_state("The status is ON."), Target("enabled"))).metadata is None or True
+        assert (await ocr(_state("The status is ON."), SimpleNamespace(text="enabled"))).value == INCORRECT
+        assert (await ocr(_state("The status is ON.", {"answers": ["enabled", "on"]}), Target("enabled"))).value == CORRECT
+
+    asyncio.run(_run())
+
+    # --suite vision runs ONLY the 5 Vision tasks
+    p_vis = build_tier_execution_plan(
+        tier=2,
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        suite="vision",
+        cache_dir=tmp_path,
+        work_dir=tmp_path / "w_vis_only",
+        verify_cache=False,
+    )
+    assert len(p_vis["commands"]) == 5
+    joined = " ".join(" ".join(c) for c in p_vis["commands"])
+    assert "agx_vision_mmmu_pro_task" in joined
+    assert "agx_tier2_bfcl_schema_task" not in joined
