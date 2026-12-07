@@ -1332,7 +1332,9 @@ def hydrate_ruler_cache(
     rungs: tuple[int, ...] = (64000, 100000, 150000, 200000, 260000, 320000, 400000),
     manifest_path: Path = MANIFEST_LOCK_PATH,
 ) -> Path:
-    """Build pinned offline `NVIDIA/RULER` multi-needle JSONL from upstream RULER repo templates."""
+    """Build pinned offline `NVIDIA/RULER` multi-needle JSONL strictly from upstream RULER assets."""
+    import importlib.util
+
     manifest = load_manifest_lock(manifest_path)
     entry = manifest["datasets"].get("nvidia/ruler")
     if not isinstance(entry, Mapping):
@@ -1342,25 +1344,55 @@ def hydrate_ruler_cache(
     source_type = str(entry["source_type"])
 
     src = Path(repo_dir).expanduser()
-    const_file = src / "scripts" / "data" / "synthetic" / "constants.py"
-    if not const_file.is_file():
-        raise DatasetCacheMissingError(f"NVIDIA/RULER repo scripts missing under {src}")
+    synth_dir = src / "scripts" / "data" / "synthetic"
+    const_file = synth_dir / "constants.py"
+    niah_file = synth_dir / "niah.py"
+    words_file = synth_dir / "json" / "english_words.json"
+    if not (const_file.is_file() and niah_file.is_file() and words_file.is_file()):
+        raise DatasetCacheMissingError(f"NVIDIA/RULER upstream assets missing under {synth_dir}")
 
-    filler_unit = "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again. "
+    spec = importlib.util.spec_from_file_location("_ruler_constants", str(const_file))
+    if spec is None or spec.loader is None:
+        raise DatasetCacheMissingError(f"Unable to load RULER constants from {const_file}")
+    const_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(const_mod)
+    tasks_cfg = getattr(const_mod, "TASKS", None)
+    if not isinstance(tasks_cfg, Mapping) or "niah" not in tasks_cfg or "template" not in tasks_cfg["niah"]:
+        raise DatasetCacheMissingError(f"RULER TASKS['niah']['template'] missing in {const_file}")
+    niah_template = str(tasks_cfg["niah"]["template"])
+
+    niah_src = niah_file.read_text(encoding="utf-8", errors="replace")
+    m_needle = re.search(r'needle\s*=\s*"([^"]+)"', niah_src)
+    m_noise = re.search(r'noise_sentence\s*=\s*"([^"]+)"', niah_src)
+    if not m_needle or not m_noise:
+        raise DatasetCacheMissingError(f"Unable to parse needle/noise_sentence from {niah_file}")
+    needle_fmt = m_needle.group(1)
+    filler_unit = m_noise.group(1) + " "
+
+    words_raw = json.loads(words_file.read_text(encoding="utf-8"))
+    if isinstance(words_raw, Mapping):
+        word_keys = [str(k) for k in words_raw.keys() if isinstance(k, str) and k.strip()]
+    elif isinstance(words_raw, list):
+        word_keys = [str(k) for k in words_raw if isinstance(k, str) and k.strip()]
+    else:
+        word_keys = []
+    if not word_keys:
+        raise DatasetCacheMissingError(f"No English word keys found in {words_file}")
+
     rng = random.Random(42)
     rows_lines: list[str] = []
     for idx in range(int(n_samples)):
         rung = rungs[idx % len(rungs)]
         target_chars = int(rung) * 4
-        k1 = f"ruler-key-{idx:03d}"
+        k1 = word_keys[(idx * 97) % len(word_keys)]
         v1 = f"{rng.randint(1000000, 9999999)}"
         v2 = f"{rng.randint(1000000, 9999999)}"
-        n1 = f"One of the special magic numbers for {k1} is: {v1}."
-        n2 = f"One of the special magic numbers for {k1} is: {v2}."
+        n1 = needle_fmt.format(type_needle_v="numbers", key=k1, value=v1)
+        n2 = needle_fmt.format(type_needle_v="numbers", key=k1, value=v2)
         repeats = max(1, target_chars // len(filler_unit))
         half = repeats // 2
         ctx = (filler_unit * (half // 2)) + f"\n{n1}\n" + (filler_unit * (half // 2)) + f"\n{n2}\n" + (filler_unit * half)
-        prompt = f"Some special magic numbers are hidden within the following text. Make sure to memorize it.\n{ctx[:target_chars]}\nWhat are all the special magic numbers for {k1} mentioned in the provided text?"
+        prompt = niah_template.format(type_needle_v="numbers", context=ctx[:target_chars], query=k1)
         rows_lines.append(
             json.dumps(
                 {
@@ -1434,20 +1466,22 @@ def hydrate_seccodebench_cache(
             prompt_rel = str(item.get("prompt") or "")
             prompt_txt = ""
             if prompt_rel:
-                p_path = f"datasets/benchmark/{lang}/prompts/{prompt_rel}.en-US"
-                p_proc = subprocess.run(
-                    ["git", "-C", str(src), "show", f"HEAD:{p_path}"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=15,
-                    check=False,
-                )
-                if p_proc.returncode == 0:
-                    prompt_txt = p_proc.stdout.strip()
+                for suffix in ("", "Fix", "Hints"):
+                    p_path = f"datasets/benchmark/{lang}/prompts/{prompt_rel}{suffix}.en-US"
+                    p_proc = subprocess.run(
+                        ["git", "-C", str(src), "show", f"HEAD:{p_path}"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=15,
+                        check=False,
+                    )
+                    if p_proc.returncode == 0 and p_proc.stdout.strip():
+                        prompt_txt = p_proc.stdout.strip()
+                        break
             if not prompt_txt:
-                prompt_txt = f"Implement/fix security check `{item_id}` in {lang} ({item.get('severity', 'high')})."
+                continue
             rows_lines.append(
                 json.dumps(
                     {
