@@ -1564,3 +1564,51 @@ def test_capture_rate_as_float_and_post_run_incomplete_eval_fails_closed(tmp_pat
     assert res["verdict"] == "NO_GO"
     assert res["execution"][0]["ok"] is False
     assert res["execution"][0]["error"] == "inspect_log_dir_incomplete_or_error"
+
+
+def test_tier0_require_strata_proc_false_vs_tier2_fail_closed() -> None:
+    t0_tel = {
+        "collector_ok": True,
+        "pass": True,
+        "max_temp_c": 36.0,
+        "min_vram_free_mib": 23585.0,
+        "new_xids": 0,
+        "vm_swap_kb": 0,
+        "sm89_disallowed_spills": 0,
+        "host_proc": {"strata_pid_start": None, "cgroup_memory_high": None, "pid_changed": False},
+    }
+    res_t0 = execute_tier_run(
+        {"tier": 0, "commands": [["python3", "-c", "pass"]]},
+        runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "{}", ""),
+        telemetry_fn=lambda: t0_tel,
+    )
+    assert res_t0["verdict"] == "PASS"
+
+    # Tier 2 with cgroup_memory_high != "max" or telemetry pass=False still fails closed
+    t2_bad_tel = {
+        **t0_tel,
+        "pass": False,
+        "fail_reasons": ["strata_host_pid_missing"],
+    }
+    res_t2 = execute_tier_run(
+        {"tier": 2, "commands": [["python3", "-c", "pass"]]},
+        runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "{}", ""),
+        telemetry_fn=lambda: t2_bad_tel,
+    )
+    assert res_t2["verdict"] == "NO_GO"
+    assert "cgroup_memory_high_not_max" in res_t2["fail_reasons"]
+    assert "telemetry_pass_false" in res_t2["fail_reasons"]
+
+    # Verify collect_run_telemetry_safety forwards require_strata_proc=False to collect_hardware_safety
+    import sys
+    import types
+    from benchmarks.eval_harness.run_tier import collect_run_telemetry_safety
+    seen_req: list[bool] = []
+    fake_tc = types.SimpleNamespace(
+        collect_hardware_safety=lambda *, require_strata_proc=True: (seen_req.append(require_strata_proc), t0_tel)[1]
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "tools.eval_core", types.SimpleNamespace(telemetry_collector=fake_tc))
+        mp.setitem(sys.modules, "tools.eval_core.telemetry_collector", fake_tc)
+        collect_run_telemetry_safety(require_strata_proc=False)
+    assert seen_req == [False]
