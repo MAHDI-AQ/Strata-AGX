@@ -203,6 +203,7 @@ def _append_track4_wave_commands(
     mode: str = "plan",
     skip_harbor: bool = False,
     skipped_harbor_suites: list[str] | None = None,
+    subsample_specs: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     _BUILTIN_INSPECT_TARGETS: dict[str, tuple[str, ...]] = {
         "tau2_bench": ("inspect_evals/tau2_airline", "inspect_evals/tau2_retail", "inspect_evals/tau2_telecom"),
@@ -216,6 +217,17 @@ def _append_track4_wave_commands(
         builtin_targets = _BUILTIN_INSPECT_TARGETS.get(suite_name)
         eff_limit = limit if limit is not None else spec.get("default_limit")
         eff_shuffle = spec.get("sample_shuffle")
+        if subsample_specs is not None and eff_limit is not None:
+            subsample_specs[suite_name] = {
+                "subsample_limit": int(eff_limit),
+                **({"shuffle_seed": int(eff_shuffle)} if eff_shuffle is not None else {}),
+            }
+        extra_args: list[str] = []
+        if suite_name == "agentdojo":
+            extra_args = ["-T", "with_sandbox_tasks=no"]
+        elif suite_name == "tau2_bench":
+            user_model = clean_model if clean_model.startswith(("openai/", "openai-api/")) else f"openai/{clean_model}"
+            extra_args = ["--model-role", f"user={user_model}"]
         if builtin_targets:
             for idx_b, b_target in enumerate(builtin_targets):
                 sub = f"{suite_name}_{idx_b}" if len(builtin_targets) > 1 else suite_name
@@ -236,6 +248,7 @@ def _append_track4_wave_commands(
                         max_tokens=int(spec["max_tokens"]),
                         limit=int(eff_limit) if eff_limit is not None else None,
                         sample_shuffle=int(eff_shuffle) if eff_shuffle is not None else None,
+                        extra_inspect_args=extra_args,
                         context_tokens=int(spec["context_tokens"]),
                         ca_cert_path=ca_cert_path,
                     )
@@ -357,6 +370,7 @@ def build_tier_execution_plan(
     req_datasets = list(spec["required_datasets"])
     resolved_cache = cache_dir or Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
     skipped_harbor_suites: list[str] = []
+    subsample_specs: dict[str, dict[str, Any]] = {}
     if hf_cache_dir is not None:
         os.environ["HF_HOME"] = str(hf_cache_dir.expanduser())
     _vision_frontier_specs: tuple[tuple[str, str, str], ...] = (
@@ -501,6 +515,7 @@ def build_tier_execution_plan(
                 mode=mode,
                 skip_harbor=skip_harbor,
                 skipped_harbor_suites=skipped_harbor_suites,
+                subsample_specs=subsample_specs,
             )
     elif tier == 3:
         if suite in ("core", "all"):
@@ -550,6 +565,7 @@ def build_tier_execution_plan(
                 mode=mode,
                 skip_harbor=skip_harbor,
                 skipped_harbor_suites=skipped_harbor_suites,
+                subsample_specs=subsample_specs,
             )
     elif tier == 4:
         n_bins, sched = generate_endurance_schedule(soak_qps, hours=soak_hours)
@@ -615,6 +631,7 @@ def build_tier_execution_plan(
         "required_datasets": req_datasets,
         "verified_pins": verified_pins,
         "skipped_gated_datasets": skipped_gated_datasets,
+        "subsample_specs": subsample_specs,
         "skipped_suites": (
             {
                 "harbor": {
