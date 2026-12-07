@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 from tools.eval_core import receipt_schema, strata_metrics_exporter, telemetry_collector
 from benchmarks.eval_harness import agx_endurance_soak, parity_native_vs_agx
 from benchmarks.serving_eval import agx_stateful_goodput_sweep as goodput
+from benchmarks.serving_eval import agx_suite_a_plusplus as suite_a
 from benchmarks.serving_eval import aiperf_w1_w4_runner as aiperf
 from serve import server as strata_server
 from serve.server_parts.openai_api import openai_collect
@@ -352,6 +353,40 @@ class TestGoodputAiPerfAndSoak(unittest.TestCase):
         res = agx_endurance_soak.run_endurance_dry_validate(hours=6.0, qps=0.35)
         self.assertEqual(res["verdict"], "PASS")
         self.assertEqual(res["n_bins"], 72)
+
+
+
+    def test_suite_a_save_reference_and_reference_json_url_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ref_path = Path(td) / "ref.json"
+            alpha_path = Path(td) / "alpha.json"
+            alpha_path.write_text(
+                json.dumps({"en_cand": [0.7, 0.72], "en_ref": [0.7, 0.7], "ar_cand": [0.65, 0.66], "ar_ref": [0.65, 0.65], "cjk_cand": [0.3]}),
+                encoding="utf-8",
+            )
+            fake_lp = [{"token": "x", "logprob": -0.1, "bytes": [120], "top_logprobs": [{"token": "x", "logprob": -0.1}]}]
+            fake_res = suite_a.MultiformatResult(dialect="chat", stream=False, status_code=200, text="Hello مرحبا こんにちは", thinking="", finish_reason="stop", logprobs_tokens=fake_lp)
+            fake_hw = {"collector_ok": True, "pass": True, "new_xids": 0, "min_vram_free_mib": 1500.0, "max_temp_c": 50.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+            fake_col = SimpleNamespace(start=lambda: None, stop=lambda: fake_hw)
+            with patch.object(suite_a, "send_gateway_request", return_value=fake_res), patch.object(suite_a, "TelemetryCollector", return_value=fake_col):
+                rc = suite_a.main([
+                    "--mode", "live",
+                    "--ref-base-url", "https://127.0.0.1:18443/v1",
+                    "--model", "default",
+                    "--save-reference", str(ref_path),
+                    "--allow-small-n-mock",
+                ])
+                self.assertEqual(rc, 0)
+                self.assertTrue(ref_path.is_file())
+                rc2 = suite_a.main([
+                    "--mode", "live",
+                    "--base-url", "https://127.0.0.1:18443/v1",
+                    "--model", "default",
+                    "--reference-json", str(ref_path),
+                    "--alpha-telemetry-json", str(alpha_path),
+                    "--allow-small-n-mock",
+                ])
+                self.assertEqual(rc2, 0)
 
 
 if __name__ == "__main__":
