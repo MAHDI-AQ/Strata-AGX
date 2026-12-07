@@ -247,7 +247,7 @@ def parse_aiperf_export_jsonl(jsonl_path: Path) -> list[dict[str, Any]]:
             "prompt_tokens": prompt_tokens,
             "is_warm": cached_tokens > 0,
             "ttft_ms": float(ttft_val) if ttft_val is not None else 1e9,
-            "itl_p95_ms": float(itl_val) if itl_val is not None else 0.0,
+            "itl_p95_ms": float(itl_val) if itl_val is not None else 1e9,
         }
         if meta.get("request_start_ns") is not None and meta.get("request_end_ns") is not None:
             row["request_start_ns"] = int(meta["request_start_ns"])
@@ -329,12 +329,18 @@ def parse_aiperf_export_json(
             passed = 0
 
     queue_stability_ratio = completed_qps / offered_qps if offered_qps > 0 else 0.0
+    realized_offered_qps: float | None = None
+    arr_span_s_val: float | None = None
+    dep_span_s_val: float | None = None
     if isinstance(raw_per_req, list) and len(raw_per_req) >= 2:
         starts = [int(r["request_start_ns"]) for r in raw_per_req if r.get("request_start_ns") is not None]
         ends = [int(r["request_end_ns"]) for r in raw_per_req if r.get("request_end_ns") is not None]
         if len(starts) >= 2 and len(ends) >= 2:
             arr_span_s = max(1e-6, (max(starts) - min(starts)) / 1e9)
             dep_span_s = max(1e-6, (max(ends) - min(ends)) / 1e9)
+            arr_span_s_val = arr_span_s
+            dep_span_s_val = dep_span_s
+            realized_offered_qps = (n_steady - 1) / arr_span_s
             completed_qps = (non_err / n_steady) * ((n_steady - 1) / dep_span_s)
             queue_stability_ratio = (non_err / n_steady) * min(1.0, arr_span_s / dep_span_s)
 
@@ -342,7 +348,7 @@ def parse_aiperf_export_json(
     ci_lo, ci_hi, ci_hw = wilson_ci_95(passed, n_steady)
     # completed_qps == non_err / duration_s -> passed / duration_s == completed_qps * (passed / non_err)
     goodput_qps = (completed_qps * (passed / non_err)) if non_err > 0 else 0.0
-    return {
+    out_dict: dict[str, Any] = {
         "workload": profile.name,
         "offered_qps": offered_qps,
         "completed_qps": completed_qps,
@@ -363,6 +369,11 @@ def parse_aiperf_export_json(
         "itl_p95_ms": itl_p95,
         "itl_p99_ms": itl_p99,
     }
+    if realized_offered_qps is not None:
+        out_dict["realized_offered_qps"] = realized_offered_qps
+        out_dict["arr_span_s"] = arr_span_s_val
+        out_dict["dep_span_s"] = dep_span_s_val
+    return out_dict
 
 
 def build_aiperf_docker_command(
