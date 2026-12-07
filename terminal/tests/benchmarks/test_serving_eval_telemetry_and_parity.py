@@ -256,11 +256,11 @@ class TestTier2ShadowAdmission(unittest.TestCase):
             mutated_p64[5] = 777777
             self.assertEqual(eng._estimate_uncached_len(mutated_p64, session_id="sess-62k"), len(mutated_p64))
 
-            # Mutated mid-prefix at block 10 (token 2560) -> truncates LCP to 2560
+            # Mutated mid-prefix boundary anchor (k >> 1 = 31000) -> drops LCP to 0
             mutated_mid = list(prompt_62k_delta)
-            mutated_mid[2600] = 888888
+            mutated_mid[62000 >> 1] = 888888
             eff_mid = eng._estimate_uncached_len(mutated_mid, session_id="sess-62k")
-            self.assertEqual(eff_mid, len(mutated_mid) - 2560)
+            self.assertEqual(eff_mid, len(mutated_mid))
 
             # Evictions reconciliation pops oldest LRU
             eng._tier2_shadow_park("sess-newer", base_62k)

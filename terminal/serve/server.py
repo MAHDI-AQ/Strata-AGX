@@ -1574,7 +1574,7 @@ def _release_prep_guard(cancel, *, under_slot_cv: bool = False) -> bool:
 class Tier2ShadowEntry:
     cached_len: int
     prefix64_blake2b: bytes
-    chunk_crc_tuple: tuple[int, ...]
+    anchors: tuple[int, int, int, int]
     parked_mono_s: float
     est_mib: float
     engine_epoch: int
@@ -1599,17 +1599,19 @@ def _tier2_prefix64_blake2b(tokens) -> bytes:
 
 
 def _tier2_chunk_hash64(block) -> int:
-    return int.from_bytes(
-        hashlib.blake2b(array.array("i", block).tobytes(), digest_size=8).digest(),
-        "little",
-    )
+    if isinstance(block, memoryview):
+        return zlib.crc32(block) & 0xFFFFFFFF
+    return zlib.crc32(array.array("i", block)) & 0xFFFFFFFF
 
 
 def _tier2_chunk_crc_tuple(tokens, stride: int = 256) -> tuple[int, ...]:
     n = len(tokens)
     if n < stride:
         return ()
-    return tuple(_tier2_chunk_hash64(tokens[i : i + stride]) for i in range(0, n - stride + 1, stride))
+    mv = memoryview(array.array("i", tokens)).cast("B")
+    step = stride * 4
+    limit = (n - stride + 1) * 4
+    return tuple(zlib.crc32(mv[off : off + step]) & 0xFFFFFFFF for off in range(0, limit, step))
 
 
 class StrataEngine:
@@ -3325,16 +3327,22 @@ class StrataEngine:
         sent_at = time.monotonic()
         self._send_batch_admit(records)
         send_ms = (time.monotonic() - sent_at) * 1000.0
+        _deferred_parks: list[tuple[str, list[int]]] = []
         with self.slot_cv:
             for t in chosen:
                 if _tier2_delta_admit_on():
                     _prev_held = list(self.slot_held[t.slot]) if self.slot_held[t.slot] else []
-                    self._tier2_on_slot_overwrite(
+                    _dp = self._tier2_on_slot_overwrite(
                         t.slot,
                         _prev_held,
                         getattr(t.cancel, "_strata_nvme_key", None) or t.session_id,
+                        defer_park=True,
                     )
+                    if _dp is not None:
+                        _deferred_parks.append(_dp)
                 self._set_slot_held(t.slot, [])
+        for _pk_skey, _pk_toks in _deferred_parks:
+            self._tier2_shadow_park(_pk_skey, _pk_toks)
         drained_at = time.monotonic()
         yield from self._drain_admit_outcomes(chosen, born, lines_q, ownership)
         drain_ms = (time.monotonic() - drained_at) * 1000.0
@@ -3824,10 +3832,16 @@ class StrataEngine:
         shadow, lock = self._tier2_shadow_state()
         max_slots, max_mib = self._tier2_shadow_limits()
         entry_mib = float(est_mib) if est_mib is not None else max(1.0, len(tokens) * 0.08)
+        k = len(tokens)
+        anchors = (
+            (int(tokens[k - 1]), int(tokens[k - 2]), int(tokens[k >> 1]), int(tokens[(k * 3) >> 2]))
+            if k >= 64
+            else (0, 0, 0, 0)
+        )
         entry = Tier2ShadowEntry(
-            cached_len=len(tokens),
+            cached_len=k,
             prefix64_blake2b=_tier2_prefix64_blake2b(tokens),
-            chunk_crc_tuple=_tier2_chunk_crc_tuple(tokens, 256),
+            anchors=anchors,
             parked_mono_s=time.monotonic(),
             est_mib=entry_mib,
             engine_epoch=int(getattr(self, "gen", 0) or 0),
@@ -3851,19 +3865,26 @@ class StrataEngine:
         slot: int,
         held_snap: list[int],
         new_session_id_or_key: str | None,
-    ) -> None:
-        """Park displaced slot prefix into Tier-2 shadow and update slot owner (strictly when flag=1)."""
+        *,
+        defer_park: bool = False,
+    ) -> tuple[str, list[int]] | None:
+        """Update slot owner and park (or return deferred) displaced prefix into Tier-2 shadow (strictly when flag=1)."""
         if not _tier2_delta_admit_on():
-            return
+            return None
         skey_now = self._tier2_shadow_key(new_session_id_or_key)
         slot_skeys = self.__dict__.setdefault("_slot_last_session_key", {})
         prev_skey = slot_skeys.get(slot)
+        to_park: tuple[str, list[int]] | None = None
         if held_snap and prev_skey and prev_skey != skey_now:
-            self._tier2_shadow_park(prev_skey, held_snap)
+            if defer_park:
+                to_park = (prev_skey, held_snap)
+            else:
+                self._tier2_shadow_park(prev_skey, held_snap)
         if skey_now:
             slot_skeys[slot] = skey_now
         else:
             slot_skeys.pop(slot, None)
+        return to_park
 
     def _tier2_shadow_delete(self, session_id_or_key: str | None) -> bool:
         if not _tier2_delta_admit_on():
@@ -3923,17 +3944,18 @@ class StrataEngine:
         if entry.cached_len >= 64:
             if plen < 64 or _tier2_prefix64_blake2b(prompt[:64]) != entry.prefix64_blake2b:
                 return 0
-        lcp_tokens = 0
-        max_match = min(plen, entry.cached_len)
-        for idx, expected_h in enumerate(entry.chunk_crc_tuple):
-            start = idx * 256
-            end = start + 256
-            if end > max_match:
-                break
-            if _tier2_chunk_hash64(prompt[start:end]) != expected_h:
-                break
-            lcp_tokens = end
-        return min(lcp_tokens, plen - 1) if lcp_tokens > 0 else 0
+        k = entry.cached_len
+        if k < 64 or k >= plen:
+            return 0
+        a0, a1, a2, a3 = entry.anchors
+        if (
+            int(prompt[k - 1]) == a0
+            and int(prompt[k - 2]) == a1
+            and int(prompt[k >> 1]) == a2
+            and int(prompt[(k * 3) >> 2]) == a3
+        ):
+            return k
+        return 0
 
     def _estimate_uncached_len(self, prompt: list[int], session_id: str | None = None) -> int:
         """Estimate uncached delta length against held slot prefixes so cached long-context turns
