@@ -79,6 +79,7 @@ class WorkloadProfile:
     slo_ttft_cold_ms: float
     slo_itl_p95_ms: float
     session_pool_size: int
+    cold_context_rungs_tokens: tuple[int, ...] | None = None
 
 
 WORKLOAD_PROFILES: dict[str, WorkloadProfile] = {
@@ -117,6 +118,7 @@ WORKLOAD_PROFILES: dict[str, WorkloadProfile] = {
         slo_ttft_cold_ms=6000.0,
         slo_itl_p95_ms=50.0,
         session_pool_size=12,
+        cold_context_rungs_tokens=(32768,),
     ),
     "W4": WorkloadProfile(
         name="W4",
@@ -336,6 +338,14 @@ def generate_poisson_schedule(
         if sid not in seeded_sessions:
             is_warm = False
             seeded_sessions.add(sid)
+        elif profile.cold_context_rungs_tokens:
+            if ctx in profile.cold_context_rungs_tokens:
+                cold_rungs_count = sum(1 for r in profile.context_rungs_tokens if r in profile.cold_context_rungs_tokens)
+                cold_share = max(1e-6, cold_rungs_count / max(1, n_rungs))
+                cold_prob = min(1.0, (1.0 - profile.warm_fraction) / cold_share)
+                is_warm = rng.random() >= cold_prob
+            else:
+                is_warm = True
         else:
             is_warm = rng.random() < profile.warm_fraction
         schedule.append(
@@ -1174,28 +1184,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         session_store = SessionPrefixStore(prompt_scale=1.0)
         max_workers = max(1, min(32, profile.session_pool_size))
+        warmup_workers = 1 if max(profile.context_rungs_tokens) >= 196608 else min(4, max_workers)
         warmup_items = sched[:warmup_count]
         steady_items = sched[warmup_count:]
         outcomes: list[RequestOutcome] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=warmup_workers) as warm_pool:
             warm_futs = [
                 (
                     idx,
-                    pool.submit(
+                    warm_pool.submit(
                         _send_live_sse_request,
                         base_url,
                         args.model,
                         api_key,
                         item,
                         session_store=session_store,
+                        stall_timeout_s=90.0,
+                        total_timeout_s=240.0,
                     ),
                 )
                 for idx, item in enumerate(warmup_items)
             ]
             for idx, fut in warm_futs:
                 out = fut.result(timeout=240.0)
+                if out.status_code != 200 or out.error is not None:
+                    raise RuntimeError(
+                        f"Warmup seed failed for {out.req_id} ({out.session_id}): "
+                        f"status={out.status_code} err={out.error}"
+                    )
                 out.is_warmup = True
                 outcomes.append(out)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
 
             if not wait_for_9407_drain(timeout_s=120.0, settle_s=2.0):
                 raise RuntimeError("Warmup-drain barrier on :9407 timed out after 120s")

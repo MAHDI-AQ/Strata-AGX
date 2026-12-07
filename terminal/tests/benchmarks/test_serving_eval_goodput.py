@@ -531,6 +531,18 @@ class TestStationarySoakAndVerdict(unittest.TestCase):
 
 
 
+
+    def test_w3_cold_turns_target_32k_and_warmup_seeds_all_rungs(self) -> None:
+        w3 = WORKLOAD_PROFILES["W3"]
+        sched = generate_poisson_schedule(w3, 0.10, n_steady_requests=60, n_warmup_requests=12, seed=42)
+        warm_seeds = sched[:12]
+        steady = sched[12:]
+        self.assertEqual({r.context_tokens for r in warm_seeds}, {32768, 196608, 262144})
+        self.assertTrue(all(not r.is_warm for r in warm_seeds))
+        steady_cold = [r for r in steady if not r.is_warm]
+        self.assertTrue(len(steady_cold) > 0)
+        self.assertTrue(all(r.context_tokens == 32768 for r in steady_cold))
+
     def test_session_prefix_store_headroom_fence_and_epoch_rollover(self) -> None:
         store = SessionPrefixStore(prompt_scale=1.0)
         # W1 4K: headroom >= 24,576
