@@ -311,6 +311,7 @@ def build_tier_execution_plan(
     track: str = "text",
     suite: str = "core",
     cache_dir: Path | None = None,
+    hf_cache_dir: Path | None = None,
     work_dir: Path = Path("artifacts/eval_tier"),
     ca_cert_path: Path | None = None,
     verify_cache: bool = True,
@@ -342,6 +343,8 @@ def build_tier_execution_plan(
     manifest = load_manifest_lock(MANIFEST_LOCK_PATH)
     req_datasets = list(spec["required_datasets"])
     resolved_cache = cache_dir or Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
+    if hf_cache_dir is not None:
+        os.environ["HF_HOME"] = str(hf_cache_dir.expanduser())
     _vision_frontier_specs: tuple[tuple[str, str, str], ...] = (
         ("agx_vision_mmmu_pro_task", "inspect_vision_mmmu_pro", "mmmu/mmmu-pro"),
         ("agx_vision_mathvista_task", "inspect_vision_mathvista", "ai4math/mathvista"),
@@ -853,6 +856,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--positions-per-bucket", type=int, help="Optional Suite A++ positions-per-bucket override for Tier 1")
     ap.add_argument("--model", default="default")
     ap.add_argument("--cache-dir", type=Path)
+    ap.add_argument("--hf-cache-dir", type=Path, help="Optional HF_HOME directory to mount at /hf-cache:ro")
     ap.add_argument("--ca-cert", type=Path, help="Optional Caddy internal CA cert for :18443 TLS verification")
     ap.add_argument("--no-verify-cache", action="store_true", help="Allow dry planning before cache hydration")
     ap.add_argument("--skip-gated", "--record-gated-skip", dest="skip_gated", action="store_true", help="Record HF-gated datasets (e.g. cais/hle) as SKIPPED_HF_GATED instead of failing closed")
@@ -877,6 +881,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             track=args.track,
             suite=args.suite,
             cache_dir=args.cache_dir,
+            hf_cache_dir=args.hf_cache_dir,
             work_dir=args.work_dir,
             ca_cert_path=args.ca_cert,
             verify_cache=(not args.no_verify_cache) if args.mode == "plan" else True,
