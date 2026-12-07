@@ -729,7 +729,14 @@ def run_suite_a_plusplus_live(
     # 2. batch=1 vs batch=8 invariance gate (#286 V-1: multi-token greedy text invariance WITHOUT logprobs
     #    + max_tokens=1 single-token logprobs across 8-slot concurrent barrier!)
     batch_prompts = [
-        f"BatchInvariance#{i}: Compute deterministic step trace for index {i * 7 + 3}." for i in range(8)
+        "Compute 12 + 15. Reply with only the integer.",
+        "Compute 7 * 8. Reply with only the integer.",
+        "Count the comma-separated items in: alpha,beta,gamma,delta,epsilon,zeta. Reply with only the integer.",
+        "Echo this exact JSON object without markdown: {\"slot\": 3, \"status\": \"ok\"}",
+        "Compute 100 - 37. Reply with only the integer.",
+        "What is the sum of 10, 20, 30, 40, 50? Reply with only the integer.",
+        "Echo this exact JSON object without markdown: {\"index\": 6, \"parity\": true}",
+        "Count the comma-separated items in: red,green,blue,yellow. Reply with only the integer.",
     ]
     b1_text_res = [
         _chat_request(clean_cand_url, bp, 64, with_logprobs=False, extra={"chat_template_kwargs": {"enable_thinking": False}})
