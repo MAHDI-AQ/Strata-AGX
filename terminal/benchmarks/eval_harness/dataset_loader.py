@@ -1280,10 +1280,12 @@ def hydrate_nolima_cache(
                     continue
                 ch = str(chars[len(needle_specs) % len(chars)])
                 n_str = needle_t.replace("{CHAR}", ch)
-                q_str = q_t
+                q_str = q_t.replace("{CHAR}", ch)
                 for i_a, a_val in enumerate(args, 1):
                     n_str = n_str.replace(f"{{{i_a}}}", str(a_val))
                     q_str = q_str.replace(f"{{{i_a}}}", str(a_val))
+                if "{" in n_str or "{" in q_str:
+                    continue
                 needle_specs.append((f"{item.get('id', 'nl')}_{t_name}", tmpl, n_str, q_str + "|" + ch))
 
     if not needle_specs:
