@@ -224,7 +224,7 @@ def _append_track4_wave_commands(
             }
         extra_args: list[str] = []
         if suite_name == "agentdojo":
-            extra_args = ["-T", "with_sandbox_tasks=no", "--sandbox", "local"]
+            extra_args = ["-T", "with_sandbox_tasks='no'"]
         elif suite_name == "tau2_bench":
             user_model = clean_model if clean_model.startswith(("openai/", "openai-api/")) else f"openai/{clean_model}"
             extra_args = ["--model-role", f"user={user_model}"]
@@ -898,6 +898,18 @@ def execute_tier_run(
                         run_kw["env"] = {**os.environ, **extra_env}
                     proc = runner(list(cmd), **run_kw)
                 ok = proc.returncode == 0
+                inspect_err: str | None = None
+                if ok and cmd and cmd[0] == "docker":
+                    post_log_dir: Path | None = None
+                    for idx_arg, arg_val in enumerate(cmd[:-1]):
+                        if arg_val == "-v" and cmd[idx_arg + 1].endswith(":/logs"):
+                            post_log_dir = Path(cmd[idx_arg + 1][: -len(":/logs")])
+                            break
+                    if post_log_dir is not None:
+                        has_eval_files = post_log_dir.is_dir() and any(post_log_dir.glob("*.eval"))
+                        if (has_eval_files or runner is subprocess.run) and not _is_completed_inspect_log_dir(post_log_dir):
+                            ok = False
+                            inspect_err = "inspect_log_dir_incomplete_or_error"
                 if not ok:
                     cmd_failures += 1
                 stdout_txt = getattr(proc, "stdout", "") or ""
@@ -906,6 +918,8 @@ def execute_tier_run(
                     obs_cold_fallbacks += int(parsed.get("cold_prefill_fallbacks") or nested.get("cold_prefill_fallbacks") or 0)
                     obs_cached_mismatch += int(parsed.get("cached_tokens_mismatch") or nested.get("cached_tokens_mismatch") or 0)
                 entry_res: dict[str, Any] = {"cmd": cmd[0], "returncode": proc.returncode, "ok": ok}
+                if inspect_err:
+                    entry_res["error"] = inspect_err
                 if not ok:
                     stderr_txt = (getattr(proc, "stderr", "") or "").strip()
                     if api_key_val:
