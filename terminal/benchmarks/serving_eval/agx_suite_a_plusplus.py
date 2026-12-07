@@ -429,6 +429,7 @@ def run_suite_a_plusplus_live(
     tokens_per_task: int = 512,
     alpha_telemetry: Mapping[str, Sequence[float]] | None = None,
     hardware_safety: Mapping[str, Any] | None = None,
+    hardware_safety_fn: Any = None,
     stall_timeout_s: float = 90.0,
 ) -> dict[str, Any]:
     """Execute live Suite A++, `batch=1 vs 8`, dual `nothink`, and `EN/AR+CJK` MTP canary via `:18443/v1`."""
@@ -704,6 +705,8 @@ def run_suite_a_plusplus_live(
         "vm_swap_kb": 0,
         "sm89_disallowed_spills": 0,
     }
+    if hardware_safety is None and hardware_safety_fn is not None:
+        hardware_safety = hardware_safety_fn()
     if hardware_safety is not None:
         hw_payload = dict(hardware_safety)
         safety_map["new_xids"] = int(hw_payload.get("new_xids", 0))
@@ -845,7 +848,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             solo_logprobs=args.solo_logprobs,
             top_logprobs=args.top_logprobs,
             alpha_telemetry=alpha_telem,
-            hardware_safety=collector.stop(),
+            hardware_safety_fn=collector.stop,
         )
     except Exception:
         collector.stop()
