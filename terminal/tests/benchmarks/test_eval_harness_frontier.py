@@ -1271,3 +1271,38 @@ def test_vsc1_to_vsc8_scorers_and_suite_vision(tmp_path: Path) -> None:
     joined = " ".join(" ".join(c) for c in p_vis["commands"])
     assert "agx_vision_mmmu_pro_task" in joined
     assert "agx_tier2_bfcl_schema_task" not in joined
+
+
+def test_vcpp1_polyglot_test_suite_and_vcpp2_multiple_preamble(tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from benchmarks.eval_harness.dataset_loader import load_polyglot_exec_samples
+    from benchmarks.eval_harness.inspect_tasks import CORRECT, Target, deterministic_multiple_cpp_scorer
+
+    repo = tmp_path / "repos" / "polyglot-benchmark" / "cpp" / "exercises" / "practice" / "demo"
+    (repo / ".docs").mkdir(parents=True)
+    (repo / ".docs" / "instructions.md").write_text("Implement add_one.", encoding="utf-8")
+    (repo / "demo.h").write_text("namespace demo {}", encoding="utf-8")
+    (repo / "demo.cpp").write_text('#include "demo.h"\nnamespace demo {}', encoding="utf-8")
+    (repo / "demo_test.cpp").write_text("TEST_CASE(\"a\") { REQUIRE(demo::add_one(1) == 2); }", encoding="utf-8")
+    rows = load_polyglot_exec_samples(cache_root=tmp_path, limit=10)
+    assert len(rows) == 1
+    assert "demo_test.cpp" in rows[0]["prompt"] and "demo::add_one" in rows[0]["prompt"]
+
+    # V-CPP2: full-function completion without repeating #include<assert.h> preserves prompt_prefix includes
+    sc_mult = deterministic_multiple_cpp_scorer()
+    meta = {
+        "language": "cpp",
+        "prompt_prefix": "#include<assert.h>\n#include<vector>\nint sum2(std::vector<int> v) {\n",
+    }
+    tgt = Target("}\nint main() {\n    assert(sum2({1, 2}) == 3);\n    return 0;\n}")
+    res = asyncio.run(
+        sc_mult(
+            SimpleNamespace(
+                output=SimpleNamespace(completion="```cpp\nint sum2(std::vector<int> v) { return v[0] + v[1]; }\n```"),
+                metadata=meta,
+            ),
+            tgt,
+        )
+    )
+    assert res.value == CORRECT
