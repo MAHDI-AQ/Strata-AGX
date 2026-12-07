@@ -986,3 +986,123 @@ def test_harbor_agent_flag_skip_harbor_and_stderr_tail(tmp_path: Path) -> None:
     )
     assert res["verdict"] == "NO_GO"
     assert len(res["execution"][0]["stderr_tail"]) == 500
+
+
+def test_run_tier_command_timeout_s_and_stderr_redaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import benchmarks.eval_harness.run_tier as rt_mod
+
+    seen_timeouts: list[float] = []
+    monkeypatch.setattr(
+        rt_mod,
+        "execute_tier_run",
+        lambda plan, **kw: (
+            seen_timeouts.append(float(kw.get("command_timeout_s", -1.0))),
+            {
+                "verdict": "PASS",
+                "fail_reasons": [],
+                "execution": [],
+                "statistical_tests": {},
+                "hardware_safety": {"collector_ok": True, "pass": True, "max_temp_c": 50.0, "min_vram_free_mib": 2000.0, "new_xids": 0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0},
+            },
+        )[1],
+    )
+    out_p = tmp_path / "t1_run.json"
+    rc = run_tier_main([
+        "--tier", "1",
+        "--mode", "run",
+        "--command-timeout-s", "7200",
+        "--work-dir", str(tmp_path / "w"),
+        "--output", str(out_p),
+    ])
+    assert rc == 0 and seen_timeouts == [7200.0]
+
+    key_p = tmp_path / "k.key"
+    key_p.write_text("secret-abc-123\n", encoding="utf-8")
+    res = execute_tier_run(
+        {"tier": 2, "api_key_file": str(key_p), "commands": [["python3", "-c", "pass"]]},
+        runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", "failed with secret-abc-123"),
+        telemetry_fn=lambda: {
+            "collector_ok": True,
+            "pass": True,
+            "max_temp_c": 50.0,
+            "min_vram_free_mib": 2000.0,
+            "new_xids": 0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        },
+    )
+    assert "secret-abc-123" not in res["execution"][0]["stderr_tail"]
+    assert "[REDACTED]" in res["execution"][0]["stderr_tail"]
+
+
+def test_stratified_default_limits_and_fail_closed_resume(tmp_path: Path) -> None:
+    import zipfile
+
+    p_2b = build_tier_execution_plan(
+        tier=2,
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        suite="wave2b",
+        cache_dir=tmp_path,
+        work_dir=tmp_path / "w2b",
+        verify_cache=False,
+    )
+    mmlu_cmd = [c for c in p_2b["commands"] if any("agx_aa_mmlu_pro_task" in a for a in c)][0]
+    assert mmlu_cmd[mmlu_cmd.index("--limit") + 1] == "1000"
+    assert mmlu_cmd[mmlu_cmd.index("--sample-shuffle") + 1] == "42"
+    lcb_cmd = [c for c in p_2b["commands"] if any("agx_aa_livecodebench_task" in a for a in c)][0]
+    assert lcb_cmd[lcb_cmd.index("--limit") + 1] == "400"
+    assert lcb_cmd[lcb_cmd.index("--sample-shuffle") + 1] == "42"
+
+    p_3a = build_tier_execution_plan(
+        tier=3,
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        suite="wave3a",
+        cache_dir=tmp_path,
+        work_dir=tmp_path / "w3a",
+        verify_cache=False,
+    )
+    dojo_cmd = [c for c in p_3a["commands"] if any("inspect_evals/agentdojo" in a for a in c)][0]
+    assert dojo_cmd[dojo_cmd.index("--limit") + 1] == "200"
+    assert dojo_cmd[dojo_cmd.index("--sample-shuffle") + 1] == "42"
+    assert "-T" in dojo_cmd and dojo_cmd[dojo_cmd.index("-T") + 1] == "with_sandbox_tasks=no"
+    tau_cmd = [c for c in p_3a["commands"] if any("inspect_evals/tau2_airline" in a for a in c)][0]
+    assert tau_cmd[tau_cmd.index("--limit") + 1] == "20"
+    assert tau_cmd[tau_cmd.index("--sample-shuffle") + 1] == "42"
+    assert "--model-role" in tau_cmd and tau_cmd[tau_cmd.index("--model-role") + 1] == "user=openai/m-f-ai-lab/qwen"
+    assert p_3a["subsample_specs"]["agentdojo"] == {"subsample_limit": 200, "shuffle_seed": 42}
+    assert p_3a["subsample_specs"]["tau2_bench"] == {"subsample_limit": 20, "shuffle_seed": 42}
+
+    # Fail-closed --resume: skip status==success with scores, re-run error/partial
+    ok_logs = tmp_path / "ok_logs"
+    ok_logs.mkdir(parents=True)
+    with zipfile.ZipFile(ok_logs / "run.eval", "w") as zf:
+        zf.writestr("header.json", json.dumps({"status": "success", "results": {"scores": [{"name": "acc", "metrics": {"accuracy": {"value": 0.9}}}]}}))
+
+    err_logs = tmp_path / "err_logs"
+    err_logs.mkdir(parents=True)
+    with zipfile.ZipFile(err_logs / "partial.eval", "w") as zf:
+        zf.writestr("header.json", json.dumps({"status": "error", "results": {"scores": []}}))
+
+    c_ok = build_inspect_docker_command(task_target="t@a", base_url="https://127.0.0.1:18443/v1", model="m-f-ai-lab/qwen", cache_dir=tmp_path, log_dir=ok_logs)
+    c_err = build_inspect_docker_command(task_target="t@b", base_url="https://127.0.0.1:18443/v1", model="m-f-ai-lab/qwen", cache_dir=tmp_path, log_dir=err_logs)
+    ran_cmds: list[list[str]] = []
+
+    res = execute_tier_run(
+        {"tier": 2, "commands": [c_ok, c_err]},
+        runner=lambda argv, **_kw: (ran_cmds.append(list(argv)), subprocess.CompletedProcess(argv, 0, "{}", ""))[1],
+        telemetry_fn=lambda: {
+            "collector_ok": True,
+            "pass": True,
+            "max_temp_c": 50.0,
+            "min_vram_free_mib": 2000.0,
+            "new_xids": 0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        },
+        resume=True,
+    )
+    assert res["verdict"] == "PASS"
+    assert res["execution"][0].get("resumed") is True
+    assert len(ran_cmds) == 1 and any("t@b" in a for a in ran_cmds[0])
