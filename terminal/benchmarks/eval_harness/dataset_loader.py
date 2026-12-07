@@ -329,8 +329,15 @@ def _read_cached_rows(
     raise DatasetCacheMissingError(f"No cached .jsonl, .parquet, .csv, .json, or HF arrow files found in {ds_dir}")
 
 
-def _iter_cached_rows_streaming(ds_dir: Path):
-    """Yield rows one-by-one from jsonl or small Parquet batches without buffering huge files."""
+def _iter_mrcr_rows_lowmem(
+    ds_dir: Path,
+    allowed_rungs: list[int],
+    allowed_rung_set: set[int],
+    allowed_needles: set[int],
+    bucket_counts: dict[tuple[int, int], int],
+    max_per_bucket: int,
+):
+    """Yield matching `openai/mrcr` rows using metadata-first Parquet row-group filtering (<400 MiB RSS)."""
     jsonl_files = sorted(ds_dir.glob("*.jsonl")) or sorted(ds_dir.rglob("*.jsonl"))
     if jsonl_files:
         for jf in jsonl_files:
@@ -343,13 +350,51 @@ def _iter_cached_rows_streaming(ds_dir: Path):
 
     parquet_files = sorted(ds_dir.glob("*.parquet")) or sorted(ds_dir.rglob("*.parquet"))
     if parquet_files:
+        import gc
         import pyarrow.parquet as pq
 
+        total_buckets = max(1, len(allowed_rung_set) * len(allowed_needles))
         for pf in parquet_files:
             pf_reader = pq.ParquetFile(pf)
-            for batch in pf_reader.iter_batches(batch_size=32):
-                for row in batch.to_pylist():
-                    yield row
+            col_names = set(pf_reader.schema_arrow.names)
+            meta_cols = [c for c in ("n_needles", "n_chars", "context_tokens_rung", "n_tokens_rung") if c in col_names]
+            for rg_idx in range(pf_reader.num_row_groups):
+                if max_per_bucket > 0 and len(bucket_counts) >= total_buckets and all(v >= max_per_bucket for v in bucket_counts.values()):
+                    return
+                meta_tbl = pf_reader.read_row_group(rg_idx, columns=meta_cols) if meta_cols else None
+                if meta_tbl is not None:
+                    meta_rows = meta_tbl.to_pylist()
+                    wanted_indices: list[int] = []
+                    for r_i, mr in enumerate(meta_rows):
+                        nn = int(mr.get("n_needles") or 0)
+                        if nn not in allowed_needles:
+                            continue
+                        rr = mr.get("context_tokens_rung") or mr.get("n_tokens_rung")
+                        if rr is not None:
+                            rg = int(rr)
+                        else:
+                            nc = int(mr.get("n_chars") or 0)
+                            if nc <= 0 or nc > 1_920_000:
+                                continue
+                            est = nc // 4
+                            rg = min(allowed_rungs, key=lambda r: abs(r - est)) if allowed_rungs else est
+                        if rg in allowed_rung_set and (max_per_bucket <= 0 or bucket_counts.get((rg, nn), 0) < max_per_bucket):
+                            wanted_indices.append(r_i)
+                    del meta_tbl, meta_rows
+                    if not wanted_indices:
+                        continue
+                    full_tbl = pf_reader.read_row_group(rg_idx)
+                    full_rows = full_tbl.to_pylist()
+                    for r_i in wanted_indices:
+                        yield full_rows[r_i]
+                    del full_tbl, full_rows
+                    gc.collect()
+                else:
+                    full_tbl = pf_reader.read_row_group(rg_idx)
+                    for row in full_tbl.to_pylist():
+                        yield row
+                    del full_tbl
+                    gc.collect()
         return
 
     for row in _read_cached_rows(ds_dir):
@@ -374,7 +419,9 @@ def load_openai_mrcr_samples(
     bucket_counts: dict[tuple[int, int], int] = {}
     saw_any_row = False
 
-    for idx, row in enumerate(_iter_cached_rows_streaming(ds_dir)):
+    for idx, row in enumerate(
+        _iter_mrcr_rows_lowmem(ds_dir, allowed_rungs, allowed_rung_set, allowed_needles, bucket_counts, max_per_bucket)
+    ):
         saw_any_row = True
         n_needles = int(row.get("n_needles", 0))
         if n_needles not in allowed_needles:
