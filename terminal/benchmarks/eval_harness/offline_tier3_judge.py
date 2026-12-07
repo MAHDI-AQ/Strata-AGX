@@ -226,6 +226,7 @@ def evaluate_item_via_http(
     judge_url: str,
     model_name: str = "default",
     timeout_s: float = 60.0,
+    transport_stats: dict[str, int] | None = None,
 ) -> bool:
     """Query single-load OpenAI-compatible loopback local judge at T=0.0, failing closed on ambiguity."""
     parsed_url = urllib.parse.urlparse(judge_url)
@@ -266,10 +267,14 @@ def evaluate_item_via_http(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    if transport_stats is not None:
+        transport_stats["attempted"] = transport_stats.get("attempted", 0) + 1
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        if transport_stats is not None:
+            transport_stats["transport_errors"] = transport_stats.get("transport_errors", 0) + 1
         return False
     raw = _content_to_text((((data.get("choices") or [{}])[0]).get("message") or {}).get("content"))
     _, body, collapsed = extract_thinking_tokens_and_body(raw)
@@ -386,10 +391,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         raise ValueError("Either --eval-zips or --responses is required")
 
+    transport_stats: dict[str, int] = {"attempted": 0, "transport_errors": 0}
     if args.judge_url:
-        evaluator = lambda item: evaluate_item_via_http(item, judge_url=args.judge_url, model_name=args.judge_model_name)
+        evaluator = lambda item: evaluate_item_via_http(
+            item,
+            judge_url=args.judge_url,
+            model_name=args.judge_model_name,
+            transport_stats=transport_stats,
+        )
 
     receipt = grade_rubric_responses_offline(raw_items, judge_info=info, evaluator=evaluator)
+    if transport_stats["attempted"] > 0 and transport_stats["transport_errors"] == transport_stats["attempted"]:
+        raise RuntimeError(
+            f"All {transport_stats['attempted']} offline HTTP judge requests failed with transport errors at {args.judge_url}"
+        )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return 0

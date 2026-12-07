@@ -1493,3 +1493,10 @@ def test_offline_judge_rj1_rj2_rj3_hardening(tmp_path: Path) -> None:
     judge_gguf.write_bytes(b"GGUF")
     with pytest.raises(ValueError, match="No pending_offline_judge items"):
         judge_main(["--judge-model", str(judge_gguf), "--eval-zips", str(empty_dir), "--output", str(tmp_path / "out.json")])
+
+    # 100% HTTP transport errors raise RuntimeError instead of silently writing 0/N receipt
+    import urllib.error
+    with pytest.raises(RuntimeError, match="transport errors"):
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("urllib.request.urlopen", lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.URLError("down")))
+            judge_main(["--judge-model", str(judge_gguf), "--eval-zips", str(z_path), "--judge-url", "http://127.0.0.1:18096/v1", "--output", str(tmp_path / "out2.json")])
