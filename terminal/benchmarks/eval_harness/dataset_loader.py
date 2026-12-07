@@ -485,6 +485,47 @@ def load_openai_mrcr_samples(
     return samples
 
 
+_BFCL_TYPE_MAP: dict[str, str] = {
+    "dict": "object",
+    "float": "number",
+    "int": "integer",
+    "str": "string",
+    "bool": "boolean",
+    "list": "array",
+    "tuple": "array",
+}
+
+
+def _normalize_bfcl_json_schema(schema: Any) -> dict[str, Any]:
+    """Recursively convert BFCL Python-style type names into Draft 2020-12 JSON Schema."""
+    if not isinstance(schema, Mapping):
+        return {"type": "object"}
+    out: dict[str, Any] = {}
+    for k, v in schema.items():
+        if k == "type" and isinstance(v, str):
+            low = v.strip().lower()
+            if low == "any":
+                continue
+            out[k] = _BFCL_TYPE_MAP.get(low, v)
+        elif k == "properties" and isinstance(v, Mapping):
+            out[k] = {
+                str(pk): _normalize_bfcl_json_schema(pv) if isinstance(pv, Mapping) else pv
+                for pk, pv in v.items()
+            }
+        elif k == "items":
+            if isinstance(v, Mapping):
+                out[k] = _normalize_bfcl_json_schema(v)
+            elif isinstance(v, list):
+                out[k] = [_normalize_bfcl_json_schema(item) if isinstance(item, Mapping) else item for item in v]
+            else:
+                out[k] = v
+        elif k in ("additionalProperties", "additional_properties") and isinstance(v, Mapping):
+            out[k] = _normalize_bfcl_json_schema(v)
+        else:
+            out[k] = v
+    return out
+
+
 def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize real HF/GH column aliases into canonical manifest fields without inventing data."""
     row = dict(raw_row)
@@ -539,10 +580,22 @@ def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -
                 row["tools"] = [{"name": str(c)} for c in (row.get("involved_classes") or [])]
             else:
                 row["tools"] = []
+        tools = row.get("tools")
+        if "tool_schemas" not in row:
+            tool_schemas: dict[str, dict[str, Any]] = {}
+            if isinstance(tools, list):
+                for t in tools:
+                    if isinstance(t, Mapping) and t.get("name"):
+                        params = t.get("parameters")
+                        tool_schemas[str(t["name"])] = (
+                            _normalize_bfcl_json_schema(params) if isinstance(params, Mapping) else {"type": "object"}
+                        )
+            row["tool_schemas"] = tool_schemas
         if "json_schema" not in row:
-            tools = row.get("tools")
             first_params = tools[0].get("parameters") if isinstance(tools, list) and tools and isinstance(tools[0], Mapping) else None
-            row["json_schema"] = dict(first_params) if isinstance(first_params, Mapping) else {"type": "object"}
+            row["json_schema"] = _normalize_bfcl_json_schema(first_params) if isinstance(first_params, Mapping) else {"type": "object"}
+        else:
+            row["json_schema"] = _normalize_bfcl_json_schema(row["json_schema"])
     return row
 
 
@@ -821,6 +874,7 @@ def load_bfcl_multiturn_samples(
             "messages": r["messages"],
             "tools": r["tools"],
             "json_schema": r["json_schema"],
+            "tool_schemas": r.get("tool_schemas", {}),
         }
         for r in filtered
     ]
