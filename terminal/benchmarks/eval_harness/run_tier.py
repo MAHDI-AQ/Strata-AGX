@@ -20,6 +20,7 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 import sys
 import uuid
 from pathlib import Path
@@ -752,13 +753,16 @@ def execute_tier_run(
             live_collector = None
 
     extra_env: dict[str, str] = {}
+    api_key_val = ""
     plan_key_file = plan.get("api_key_file")
-    if plan_key_file and not os.environ.get("SGLANG_API_KEY"):
+    if plan_key_file:
         kp = Path(str(plan_key_file))
         if kp.is_file():
-            key_val = kp.read_text(encoding="utf-8").strip()
-            if key_val:
-                extra_env["SGLANG_API_KEY"] = key_val
+            api_key_val = kp.read_text(encoding="utf-8").strip()
+    if not api_key_val:
+        api_key_val = (os.environ.get("OPENAI_API_KEY") or os.environ.get("SGLANG_API_KEY") or "").strip()
+    if api_key_val and not os.environ.get("SGLANG_API_KEY"):
+        extra_env["SGLANG_API_KEY"] = api_key_val
     plan_ca_cert = plan.get("ca_cert")
     if plan_ca_cert:
         cp = Path(str(plan_ca_cert))
@@ -771,7 +775,34 @@ def execute_tier_run(
             cname = f"agx-tier{plan['tier']}-{uuid.uuid4().hex[:8]}"
             try:
                 if cmd and cmd[0] == "docker":
-                    proc = run_docker_command_bounded(list(cmd), container_name=cname, timeout_s=command_timeout_s, runner=runner)
+                    docker_cmd = list(cmd)
+                    for idx_arg, arg_val in enumerate(docker_cmd[:-1]):
+                        if arg_val == "-v":
+                            spec_v = docker_cmd[idx_arg + 1]
+                            for target_suffix in (":/logs", ":/jobs"):
+                                if spec_v.endswith(target_suffix):
+                                    Path(spec_v[: -len(target_suffix)]).mkdir(parents=True, exist_ok=True)
+                    env_tmp_path: Path | None = None
+                    try:
+                        if api_key_val and "--env-file" not in docker_cmd and "run" in docker_cmd:
+                            with tempfile.NamedTemporaryFile(
+                                mode="w",
+                                suffix=".env",
+                                prefix="agx_eval_",
+                                delete=False,
+                                encoding="utf-8",
+                            ) as tf_env:
+                                tf_env.write(f"OPENAI_API_KEY={api_key_val}\n")
+                                env_tmp_path = Path(tf_env.name)
+                            run_pos = docker_cmd.index("run") + 1
+                            docker_cmd[run_pos:run_pos] = ["--env-file", str(env_tmp_path)]
+                        proc = run_docker_command_bounded(docker_cmd, container_name=cname, timeout_s=command_timeout_s, runner=runner)
+                    finally:
+                        if env_tmp_path is not None:
+                            try:
+                                env_tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                 else:
                     run_kw: dict[str, Any] = {
                         "cwd": str(_STRATA_ROOT),
