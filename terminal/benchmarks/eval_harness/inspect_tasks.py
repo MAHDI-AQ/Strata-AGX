@@ -13,6 +13,7 @@ Enforces:
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import keyword
@@ -1352,17 +1353,44 @@ def extract_hle_confidence(completion: str) -> float | None:
     return min(1.0, max(0.0, val / 100.0))
 
 
+def _extract_image_data_uris(row: Mapping[str, Any]) -> list[str]:
+    """Extract data URIs from `image_base64` or HF Image struct dicts (`decoded_image`, `image`, `image_1..7`)."""
+    uris: list[str] = []
+    b64 = str(row.get("image_base64") or "").strip()
+    if b64:
+        uris.append(b64 if b64.startswith("data:") else f"data:image/png;base64,{b64}")
+    for key in ("decoded_image", "image", *(f"image_{i}" for i in range(1, 8))):
+        val = row.get(key)
+        if isinstance(val, Mapping) and isinstance(val.get("bytes"), (bytes, bytearray)) and val["bytes"]:
+            raw_bytes = bytes(val["bytes"])
+            mime = "image/jpeg" if raw_bytes[:2] == b"\xff\xd8" else "image/png"
+            uris.append(f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}")
+    return uris
+
+
 def _make_vision_samples(rows: list[dict[str, Any]], *, id_key: str, q_key: str, ans_key: str) -> list[Sample]:
     samples: list[Sample] = []
     for idx, r in enumerate(rows):
-        prompt_txt = str(r[q_key])
-        b64 = str(r.get("image_base64") or "").strip()
-        if INSPECT_AI_AVAILABLE and b64:
+        ctx = str(r.get("context") or "").strip()
+        q_txt = str(r[q_key])
+        prompt_txt = f"{ctx}\n\n{q_txt}" if ctx else q_txt
+        raw_opts = r.get("options") or r.get("choices")
+        if isinstance(raw_opts, str):
+            try:
+                raw_opts = json.loads(raw_opts)
+            except ValueError:
+                raw_opts = None
+        if isinstance(raw_opts, list) and raw_opts:
+            opts_lines = "\n".join(f"{chr(ord('A') + i)}) {opt}" for i, opt in enumerate(raw_opts))
+            prompt_txt = f"{prompt_txt}\n\n{opts_lines}\n\nAnswer with the option letter."
+
+        img_uris = _extract_image_data_uris(r)
+        if INSPECT_AI_AVAILABLE and img_uris:
             msg_in: Any = [
                 ChatMessageUser(
                     content=[
                         ContentText(text=prompt_txt),
-                        ContentImage(image=f"data:image/png;base64,{b64}"),
+                        *(ContentImage(image=uri) for uri in img_uris),
                     ]
                 )
             ]
@@ -1372,7 +1400,7 @@ def _make_vision_samples(rows: list[dict[str, Any]], *, id_key: str, q_key: str,
                     "role": "user",
                     "content": [
                         {"type": "text", "text": prompt_txt},
-                        *([{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}] if b64 else []),
+                        *({"type": "image_url", "image_url": {"url": uri}} for uri in img_uris),
                     ],
                 }
             ]

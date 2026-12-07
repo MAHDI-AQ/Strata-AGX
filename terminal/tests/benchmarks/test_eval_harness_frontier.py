@@ -462,3 +462,30 @@ def test_vhf5_vhf6_vhf7_streaming_bfcl_doc_and_global_mmlu_null(tmp_path: Path, 
         encoding="utf-8",
     )
     assert len(load_deep_context_samples("facebook/bigobench", cache_root=tmp_path / "empty", limit=3)) == 3
+def test_v_niah1_vis1_bfcl2_real_payloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_pinned_task_rows
+    from benchmarks.eval_harness.inspect_tasks import _make_vision_samples
+
+    # V-NIAH1 + V-VIS1: context prepended, HF Image bytes encoded (JPEG), MMMU_Pro options rendered
+    vis_rows = [
+        {"id": "mn1", "context": "HAYSTACK_NEEDLE_HERE", "question": "Find needle", "answer": "42", "context_tokens_rung": 16384},
+        {"id": "mp1", "question": "Pick one", "options": '["alpha", "beta"]', "image_1": {"bytes": b"\xff\xd8\xff\xe0jpeg"}, "answer": "A"},
+    ]
+    samples = _make_vision_samples(vis_rows, id_key="id", q_key="question", ans_key="answer")
+    txt0 = samples[0].input[0]["content"][0]["text"]
+    assert "HAYSTACK_NEEDLE_HERE" in txt0 and "Find needle" in txt0
+    c1 = samples[1].input[0]["content"]
+    txt1 = c1[0].text if hasattr(c1[0], "text") else c1[0]["text"]
+    img1 = c1[1].image if hasattr(c1[1], "image") else c1[1]["image_url"]["url"]
+    assert "A) alpha" in txt1 and "B) beta" in txt1
+    assert img1.startswith("data:image/jpeg;base64,")
+
+    # V-BFCL2: *_chatable.json excluded when tool-calling BFCL_v*.json exists
+    hf_home = tmp_path / "hf_bfcl2"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    bf = hf_home / "hub" / "datasets--gorilla-llm--Berkeley-Function-Calling-Leaderboard" / "snapshots" / "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
+    bf.mkdir(parents=True)
+    (bf / "BFCL_v3_chatable.json").write_text('{"id": "chat_1", "question": [[{"role": "user", "content": "hi"}]]}\n', encoding="utf-8")
+    (bf / "BFCL_v3_exec_simple.json").write_text('{"id": "exec_1", "question": [[{"role": "user", "content": "run"}]], "function": [{"name": "f", "parameters": {"type": "object"}}]}\n', encoding="utf-8")
+    rows = load_pinned_task_rows("gorilla-llm/bfcl", cache_root=tmp_path / "empty")
+    assert [r["task_id"] for r in rows] == ["exec_1"]
