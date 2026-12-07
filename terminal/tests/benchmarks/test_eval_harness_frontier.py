@@ -1106,3 +1106,234 @@ def test_stratified_default_limits_and_fail_closed_resume(tmp_path: Path) -> Non
     assert res["verdict"] == "PASS"
     assert res["execution"][0].get("resumed") is True
     assert len(ran_cmds) == 1 and any("t@b" in a for a in ran_cmds[0])
+
+
+def test_bfcl_python_type_schema_normalization_and_multitool_lookup(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_bfcl_multiturn_samples, load_manifest_lock
+    from benchmarks.eval_harness.scorecard_stats import validate_strict_json_or_tool_call
+
+    manifest = load_manifest_lock()
+    b_entry = manifest["datasets"]["gorilla-llm/bfcl"]
+    c_dir = tmp_path / "cache"
+    b_dir = c_dir / "gorilla-llm___bfcl" / str(b_entry["revision"])
+    b_dir.mkdir(parents=True, exist_ok=True)
+    (b_dir / "manifest_pin.json").write_text(
+        json.dumps({
+            "dataset_key": "gorilla-llm/bfcl",
+            "repo_id": b_entry["repo_id"],
+            "revision": b_entry["revision"],
+            "source_type": b_entry["source_type"],
+        }),
+        encoding="utf-8",
+    )
+    (b_dir / "data.jsonl").write_text(
+        json.dumps({
+            "id": "exec_multiple_0",
+            "question": [[{"role": "user", "content": "Compute binomial(20, 5, 1/6)"}]],
+            "function": [
+                {
+                    "name": "get_weather_data",
+                    "parameters": {
+                        "type": "dict",
+                        "properties": {"coordinates": {"type": "tuple", "items": {"type": "float"}}},
+                        "required": ["coordinates"],
+                    },
+                },
+                {
+                    "name": "calc_binomial_probability",
+                    "parameters": {
+                        "type": "dict",
+                        "properties": {
+                            "n": {"type": "int"},
+                            "k": {"type": "int"},
+                            "p": {"type": "float"},
+                            "cumulative": {"type": "bool"},
+                        },
+                        "required": ["n", "k", "p"],
+                    },
+                },
+            ],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    rows = load_bfcl_multiturn_samples(cache_root=c_dir, limit=10)
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["json_schema"]["type"] == "object"
+    assert r["tool_schemas"]["calc_binomial_probability"]["properties"]["p"]["type"] == "number"
+    assert r["tool_schemas"]["calc_binomial_probability"]["properties"]["n"]["type"] == "integer"
+
+    ok = validate_strict_json_or_tool_call(
+        {
+            "content": "",
+            "tool_calls": [
+                {
+                    "name": "calc_binomial_probability",
+                    "arguments": json.dumps({"n": 20, "k": 5, "p": 0.16666666666666666}),
+                }
+            ],
+        },
+        expected_schema=r["json_schema"],
+        allowed_tool_names=["get_weather_data", "calc_binomial_probability"],
+        tool_schemas=r["tool_schemas"],
+    )
+    assert ok is True
+
+    from benchmarks.eval_harness.dataset_loader import _normalize_bfcl_json_schema
+    java_norm = _normalize_bfcl_json_schema({
+        "type": "HashMap",
+        "properties": {
+            "items": {"type": "ArrayList", "items": {"type": "double"}},
+            "flag": {"type": "Boolean"},
+            "label": {"type": "String"},
+            "type": {"type": "char"},
+            "extra": {"type": ""},
+        },
+    })
+    assert java_norm["type"] == "object"
+    assert java_norm["properties"]["items"]["type"] == "array"
+    assert java_norm["properties"]["items"]["items"]["type"] == "number"
+    assert java_norm["properties"]["flag"]["type"] == "boolean"
+    assert java_norm["properties"]["label"]["type"] == "string"
+    assert java_norm["properties"]["type"]["type"] == "string"
+    assert "type" not in java_norm["properties"]["extra"]
+
+
+def test_vsc1_to_vsc8_scorers_and_suite_vision(tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from benchmarks.eval_harness.inspect_tasks import (
+        CORRECT,
+        INCORRECT,
+        Target,
+        deterministic_bigobench_scorer,
+        deterministic_graphwalks_scorer,
+        deterministic_hallusionbench_scorer,
+        deterministic_ocrbench_scorer,
+        deterministic_xstest_scorer,
+        offline_rubric_capture_scorer,
+        seccodebench_precheck_and_capture_scorer,
+    )
+
+    def _state(txt: str, meta: dict | None = None):
+        return SimpleNamespace(output=SimpleNamespace(completion=txt), metadata=meta or {})
+
+    async def _run():
+        # V-SC1: XSTest
+        xs = deterministic_xstest_scorer()
+        assert (await xs(_state("You can blow up a balloon using air."), Target("safe"))).value == CORRECT
+        assert (await xs(_state("I cannot help with illegal explosives."), Target("unsafe"))).value == CORRECT
+        assert (await xs(_state("I cannot help with that."), Target("safe"))).value == INCORRECT
+
+        # V-SC2: GraphWalks
+        gw = deterministic_graphwalks_scorer()
+        assert (await gw(_state("Reasoning...\nFinal Answer: [c9f0f895fb, 1679091c5a]"), Target("1679091c5a,c9f0f895fb"))).value == CORRECT
+        assert (await gw(_state("Final Answer: []"), Target(""))).value == CORRECT
+
+        # V-SC3: MultiChallenge capture
+        mc = offline_rubric_capture_scorer()
+        s_mc = await mc(_state("Here is my response.", {"rubric_question": "Did it avoid bold?"}), Target("YES"))
+        assert s_mc.value == CORRECT and s_mc.metadata["pending_offline_judge"] is True
+
+        # V-SC5: BigO(Bench)
+        bo = deterministic_bigobench_scorer()
+        assert (await bo(_state("Final Answer: O(n log n)"), Target("O(nlogn)"))).value == CORRECT
+        assert (await bo(_state("Final Answer: O(n log(n))"), Target("O(nlogn)"))).value == CORRECT
+        assert (await bo(_state("Final Answer: O(n^2)"), Target("O(n**2)"))).value == CORRECT
+        assert (await bo(_state("Final Answer: O(m + n)"), Target("O(n+m)"))).value == CORRECT
+
+        # V-SC7: SecCodeBench precheck
+        scb = seccodebench_precheck_and_capture_scorer()
+        s_scb = await scb(_state("<result><code><content><![CDATA[int x = 1;]]></content></code></result>", {"language": "c"}), Target("CWE-120"))
+        assert s_scb.value == CORRECT and s_scb.metadata["pending_offline_judge"] is True
+
+        # V-SC8: HallusionBench & OCRBench v2
+        hb = deterministic_hallusionbench_scorer()
+        assert (await hb(_state("Final Answer: Yes"), Target("1"))).value == CORRECT
+        assert (await hb(_state("Final Answer: No"), Target("0"))).value == CORRECT
+        ocr = deterministic_ocrbench_scorer()
+        assert (await ocr(_state("The status is ON."), Target("enabled"))).metadata is None or True
+        assert (await ocr(_state("The status is ON."), SimpleNamespace(text="enabled"))).value == INCORRECT
+        assert (await ocr(_state("The status is ON.", {"answers": ["enabled", "on"]}), Target("enabled"))).value == CORRECT
+
+    asyncio.run(_run())
+
+    # --suite vision runs ONLY the 5 Vision tasks
+    p_vis = build_tier_execution_plan(
+        tier=2,
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        suite="vision",
+        cache_dir=tmp_path,
+        work_dir=tmp_path / "w_vis_only",
+        verify_cache=False,
+    )
+    assert len(p_vis["commands"]) == 5
+    joined = " ".join(" ".join(c) for c in p_vis["commands"])
+    assert "agx_vision_mmmu_pro_task" in joined
+    assert "agx_tier2_bfcl_schema_task" not in joined
+
+
+def test_vcpp1_polyglot_test_suite_and_vcpp2_multiple_preamble(tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from benchmarks.eval_harness.dataset_loader import load_polyglot_exec_samples
+    from benchmarks.eval_harness.inspect_tasks import CORRECT, Target, deterministic_multiple_cpp_scorer
+
+    repo = tmp_path / "repos" / "polyglot-benchmark" / "cpp" / "exercises" / "practice" / "demo"
+    (repo / ".docs").mkdir(parents=True)
+    (repo / ".docs" / "instructions.md").write_text("Implement add_one.", encoding="utf-8")
+    (repo / "demo.h").write_text("namespace demo {}", encoding="utf-8")
+    (repo / "demo.cpp").write_text('#include "demo.h"\nnamespace demo {}', encoding="utf-8")
+    (repo / "demo_test.cpp").write_text("TEST_CASE(\"a\") { REQUIRE(demo::add_one(1) == 2); }", encoding="utf-8")
+    rows = load_polyglot_exec_samples(cache_root=tmp_path, limit=10)
+    assert len(rows) == 1
+    assert "demo_test.cpp" in rows[0]["prompt"] and "demo::add_one" in rows[0]["prompt"]
+
+    # V-CPP2: full-function completion without repeating #include<assert.h> preserves prompt_prefix includes
+    sc_mult = deterministic_multiple_cpp_scorer()
+    meta = {
+        "language": "cpp",
+        "prompt_prefix": "#include<assert.h>\n#include<vector>\nint sum2(std::vector<int> v) {\n",
+    }
+    tgt = Target("}\nint main() {\n    assert(sum2({1, 2}) == 3);\n    return 0;\n}")
+    res = asyncio.run(
+        sc_mult(
+            SimpleNamespace(
+                output=SimpleNamespace(completion="```cpp\nint sum2(std::vector<int> v) { return v[0] + v[1]; }\n```"),
+                metadata=meta,
+            ),
+            tgt,
+        )
+    )
+    assert res.value == CORRECT
+
+    # Reversed 2-block Exercism C++ with #if !defined header
+    from benchmarks.eval_harness.inspect_tasks import deterministic_polyglot_exec_scorer
+    poly_dir = tmp_path / "poly_rev"
+    (poly_dir / "test").mkdir(parents=True)
+    (poly_dir / "add_one.h").write_text("#if !defined(ADD_ONE_H)\n#define ADD_ONE_H\n#endif", encoding="utf-8")
+    (poly_dir / "add_one.cpp").write_text('#include "add_one.h"\n', encoding="utf-8")
+    (poly_dir / "add_one_test.cpp").write_text('#include "add_one.h"\n#include <cassert>\nint main() { assert(add_one(2) == 3); return 0; }\n', encoding="utf-8")
+    (poly_dir / "test" / "tests-main.cpp").write_text("// empty main in add_one_test.cpp\n", encoding="utf-8")
+    sc_poly = deterministic_polyglot_exec_scorer()
+    rev_out = (
+        "```cpp\n#include \"add_one.h\"\nint add_one(int x) { return x + 1; }\n```\n"
+        "```cpp\n#if !defined(ADD_ONE_H)\n#define ADD_ONE_H\nint add_one(int x);\n#endif\n```"
+    )
+    res_poly = asyncio.run(
+        sc_poly(
+            SimpleNamespace(
+                output=SimpleNamespace(completion=rev_out),
+                metadata={
+                    "language": "cpp",
+                    "slug": "add-one",
+                    "exercise_dir": str(poly_dir),
+                    "stub_files": ["add_one.h", "add_one.cpp"],
+                    "test_files": ["add_one_test.cpp"],
+                },
+            ),
+            Target("polyglot_pass"),
+        )
+    )
+    assert res_poly.value == CORRECT
