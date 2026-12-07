@@ -213,6 +213,8 @@ def _query_openai_greedy(
     *,
     api_key: str,
     max_tokens: int = 128,
+    ca_cert_path: Path | None = None,
+    insecure_tls: bool = False,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     url = f"{base_url.rstrip('/')}/chat/completions"
@@ -229,9 +231,11 @@ def _query_openai_greedy(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    ca_file = os.environ.get("AGX_GATEWAY_CA_CERT") or os.environ.get("SSL_CERT_FILE")
+    ca_file = str(ca_cert_path) if ca_cert_path else (os.environ.get("AGX_GATEWAY_CA_CERT") or os.environ.get("SSL_CERT_FILE"))
     open_kwargs: dict[str, Any] = {"timeout": timeout_s}
-    if ca_file:
+    if insecure_tls:
+        open_kwargs["context"] = ssl._create_unverified_context()
+    elif ca_file:
         ctx = ssl.create_default_context()
         ctx.load_verify_locations(cafile=ca_file)
         open_kwargs["context"] = ctx
@@ -303,6 +307,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--prompts-file", type=Path, default=None)
     parser.add_argument("--save-reference", type=Path, default=None, help="Record reference greedy outputs to JSON and exit")
     parser.add_argument("--reference-json", type=Path, default=None, help="Load saved reference greedy outputs from JSON instead of querying --ref-base-url")
+    parser.add_argument("--api-key-file", type=Path, default=None, help="File containing gateway API key")
+    parser.add_argument("--ca-cert", type=Path, default=None, help="Path to gateway CA cert")
+    parser.add_argument("--insecure-tls", action="store_true", help="Allow unverified TLS for local/lab gateway")
     parser.add_argument("--output", type=Path, default=None, help="Optional path to write JSON report")
     args = parser.parse_args(argv)
 
@@ -325,11 +332,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     prompts_sha256 = hashlib.sha256("\n".join(prompts).encode("utf-8")).hexdigest()
-    ref_key = os.environ.get("REF_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
-    agx_key = os.environ.get("AGX_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
+    file_key = args.api_key_file.read_text(encoding="utf-8").strip() if (args.api_key_file and args.api_key_file.is_file()) else ""
+    ref_key = file_key or os.environ.get("REF_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
+    agx_key = file_key or os.environ.get("AGX_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
     if args.save_reference is not None:
         ref_records = [
-            _query_openai_greedy(plan["ref_endpoint"]["base_url"], plan["ref_endpoint"]["model"], p, api_key=ref_key, max_tokens=args.max_tokens)
+            _query_openai_greedy(plan["ref_endpoint"]["base_url"], plan["ref_endpoint"]["model"], p, api_key=ref_key, max_tokens=args.max_tokens, ca_cert_path=args.ca_cert, insecure_tls=args.insecure_tls)
             for p in prompts
         ]
         args.save_reference.parent.mkdir(parents=True, exist_ok=True)
@@ -363,11 +371,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         ref_records = loaded["records"]
     else:
         ref_records = [
-            _query_openai_greedy(plan["ref_endpoint"]["base_url"], plan["ref_endpoint"]["model"], p, api_key=ref_key, max_tokens=args.max_tokens)
+            _query_openai_greedy(plan["ref_endpoint"]["base_url"], plan["ref_endpoint"]["model"], p, api_key=ref_key, max_tokens=args.max_tokens, ca_cert_path=args.ca_cert, insecure_tls=args.insecure_tls)
             for p in prompts
         ]
     agx_records = [
-        _query_openai_greedy(plan["agx_endpoint"]["base_url"], plan["agx_endpoint"]["model"], p, api_key=agx_key, max_tokens=args.max_tokens)
+        _query_openai_greedy(plan["agx_endpoint"]["base_url"], plan["agx_endpoint"]["model"], p, api_key=agx_key, max_tokens=args.max_tokens, ca_cert_path=args.ca_cert, insecure_tls=args.insecure_tls)
         for p in prompts
     ]
     report = compare_greedy_outputs(
