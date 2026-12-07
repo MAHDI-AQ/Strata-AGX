@@ -1515,12 +1515,18 @@ def test_capture_rate_as_float_and_post_run_incomplete_eval_fails_closed(tmp_pat
     from benchmarks.eval_harness.inspect_tasks import capture_rate_pending_offline_judge
 
     m_fn = capture_rate_pending_offline_judge()
-    val = m_fn([
-        SimpleNamespace(score=SimpleNamespace(as_float=lambda: 1.0, value="C")),
-        SimpleNamespace(score=SimpleNamespace(as_float=lambda: 0.0, value="I")),
-        SimpleNamespace(score=SimpleNamespace(as_float=lambda: 1.0, value="C")),
+    val_raw = m_fn([
+        SimpleNamespace(score=SimpleNamespace(value="C")),
+        SimpleNamespace(score=SimpleNamespace(value="I")),
+        SimpleNamespace(score=SimpleNamespace(value="C")),
     ])
-    assert math.isclose(val, 2.0 / 3.0)
+    assert math.isclose(val_raw, 2.0 / 3.0)
+    val_reduced = m_fn([
+        SimpleNamespace(score=SimpleNamespace(value=1.0)),
+        SimpleNamespace(score=SimpleNamespace(value=0.0)),
+        SimpleNamespace(score=SimpleNamespace(value=1.0)),
+    ])
+    assert math.isclose(val_reduced, 2.0 / 3.0)
 
     # Bug B: Inspect container exits 0, but wrote status=='error' .eval -> fail closed NO_GO
     bad_logs = tmp_path / "bad_logs"
