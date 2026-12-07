@@ -678,3 +678,24 @@ def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
     joined_3b = " ".join(" ".join(c) for c in plan["commands"])
     assert "agx_hle_task" not in joined_3b
     assert "agx_supergpqa_task" in joined_3b
+
+    # 4. wave3a forwards --ca-cert, --api-key-file, and --insecure-tls to --base-clone-4way
+    ca_p = tmp_path / "ca.crt"
+    key_p = tmp_path / "gw.key"
+    p_3a = build_tier_execution_plan(
+        tier=3,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        suite="wave3a",
+        cache_dir=cache_root,
+        work_dir=tmp_path / "w_3a",
+        ca_cert_path=ca_p,
+        api_key_file=key_p,
+        insecure_tls=True,
+        verify_cache=True,
+    )
+    bc_cmds = [c for c in p_3a["commands"] if "--base-clone-4way" in c]
+    assert len(bc_cmds) == 1
+    assert "--ca-cert" in bc_cmds[0] and str(ca_p) in bc_cmds[0]
+    assert "--api-key-file" in bc_cmds[0] and str(key_p) in bc_cmds[0]
+    assert "--insecure-tls" in bc_cmds[0]
