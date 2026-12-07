@@ -1598,3 +1598,16 @@ def test_tier0_require_strata_proc_false_vs_tier2_fail_closed() -> None:
     assert res_t2["verdict"] == "NO_GO"
     assert "cgroup_memory_high_not_max" in res_t2["fail_reasons"]
     assert "telemetry_pass_false" in res_t2["fail_reasons"]
+
+    # Verify collect_run_telemetry_safety forwards require_strata_proc=False to collect_hardware_safety
+    import sys
+    import types
+    from benchmarks.eval_harness.run_tier import collect_run_telemetry_safety
+    seen_req: list[bool] = []
+    fake_tc = types.SimpleNamespace(
+        collect_hardware_safety=lambda *, require_strata_proc=True: (seen_req.append(require_strata_proc), t0_tel)[1]
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, "tools.eval_core.telemetry_collector", fake_tc)
+        collect_run_telemetry_safety(require_strata_proc=False)
+    assert seen_req == [False]
