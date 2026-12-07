@@ -950,6 +950,186 @@ class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
             self.assertEqual(receipt["schema_version"], RECEIPT_SCHEMA_VERSION)
             _dt.datetime.fromisoformat(receipt["timestamp_utc"].replace("Z", "+00:00"))
 
+
+    def test_parse_aiperf_real_nested_jsonl_filters_warmup_and_computes_stability(self) -> None:
+        from benchmarks.serving_eval.aiperf_w1_w4_runner import parse_aiperf_export_jsonl
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            jsonl_path = work / "profile_export.jsonl"
+            rows = [
+                {
+                    "metadata": {
+                        "benchmark_phase": "warmup",
+                        "request_start_ns": 1000_000_000_000,
+                        "request_end_ns": 1001_000_000_000,
+                    },
+                    "metrics": {
+                        "time_to_first_token": {"value": 99999.0, "unit": "ms"},
+                        "inter_token_latency": {"value": 5.0, "unit": "ms"},
+                        "usage_prompt_tokens": {"value": 3000, "unit": "tokens"},
+                        "usage_prompt_cache_read_tokens": {"value": 0, "unit": "tokens"},
+                    },
+                },
+                {
+                    "metadata": {
+                        "benchmark_phase": "profiling",
+                        "request_start_ns": 2000_000_000_000,
+                        "request_end_ns": 2000_500_000_000,
+                    },
+                    "metrics": {
+                        "time_to_first_token": {"value": 320.0, "unit": "ms"},
+                        "inter_token_latency": {"value": 7.5, "unit": "ms"},
+                        "usage_prompt_tokens": {"value": 4000, "unit": "tokens"},
+                        "usage_prompt_cache_read_tokens": {"value": 3800, "unit": "tokens"},
+                    },
+                },
+                {
+                    "metadata": {
+                        "benchmark_phase": "profiling",
+                        "request_start_ns": 2002_000_000_000,
+                        "request_end_ns": 2002_400_000_000,
+                    },
+                    "metrics": {
+                        "time_to_first_token": {"value": 950.0, "unit": "ms"},
+                        "inter_token_latency": {"value": 8.0, "unit": "ms"},
+                        "usage_prompt_tokens": {"value": 4000, "unit": "tokens"},
+                        "usage_prompt_cache_read_tokens": {"value": 0, "unit": "tokens"},
+                    },
+                },
+            ]
+            jsonl_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            parsed = parse_aiperf_export_jsonl(jsonl_path)
+            self.assertEqual(len(parsed), 2)
+            self.assertTrue(parsed[0]["is_warm"])
+            self.assertFalse(parsed[1]["is_warm"])
+            self.assertAlmostEqual(parsed[0]["ttft_ms"], 320.0)
+            self.assertAlmostEqual(parsed[1]["ttft_ms"], 950.0)
+
+            res = parse_aiperf_export_json(
+                {
+                    "records": {
+                        "time_to_first_token": {"unit": "ms", "p50": 320.0, "p95": 950.0, "p99": 950.0},
+                        "inter_token_latency": {"unit": "ms", "p50": 7.5, "p95": 8.0, "p99": 8.0},
+                        "request_throughput": {"avg": 0.44},
+                        "request_count": {"avg": 2},
+                        "error_request_count": {"avg": 0},
+                    },
+                    "per_request_outcomes": parsed,
+                },
+                WORKLOAD_PROFILES["W1"],
+                offered_qps=0.50,
+            )
+            self.assertEqual(res["n_steady"], 2)
+            self.assertEqual(res["n_passed_slo"], 2)
+            self.assertGreaterEqual(res["queue_stability_ratio"], 0.99)
+            self.assertIn("realized_offered_qps", res)
+            self.assertIn("arr_span_s", res)
+            self.assertIn("dep_span_s", res)
+
+            # S-AP1: missing inter_token_latency fails closed to 1e9
+            jsonl_missing_itl = work / "missing_itl.jsonl"
+            bad_row = {
+                "metadata": {"benchmark_phase": "profiling"},
+                "metrics": {
+                    "time_to_first_token": {"value": 200.0, "unit": "ms"},
+                    "usage_prompt_tokens": {"value": 4000, "unit": "tokens"},
+                    "usage_prompt_cache_read_tokens": {"value": 3800, "unit": "tokens"},
+                },
+            }
+            jsonl_missing_itl.write_text(json.dumps(bad_row) + "\n", encoding="utf-8")
+            parsed_bad = parse_aiperf_export_jsonl(jsonl_missing_itl)
+            self.assertEqual(parsed_bad[0]["itl_p95_ms"], 1e9)
+
+
+    def test_parse_artifact_preserves_live_hw_safety_and_enforces_stability_and_5xx(self) -> None:
+        from benchmarks.serving_eval.aiperf_w1_w4_runner import main as aiperf_main
+        from tools.eval_core.receipt_schema import validate_eval_receipt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            export_json = work / "profile_export_aiperf.json"
+            export_jsonl = work / "profile_export.jsonl"
+            out_receipt = work / "aiperf_w2.json"
+
+            export_json.write_text(
+                json.dumps({
+                    "records": {
+                        "time_to_first_token": {"unit": "ms", "p50": 400.0, "p95": 900.0, "p99": 1000.0},
+                        "inter_token_latency": {"unit": "ms", "p50": 8.0, "p95": 15.0, "p99": 18.0},
+                        "request_throughput": {"avg": 0.38},
+                        "request_count": {"avg": 2},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            jsonl_rows = [
+                {
+                    "metadata": {"benchmark_phase": "profiling", "request_start_ns": 1000_000_000_000, "request_end_ns": 1000_500_000_000},
+                    "metrics": {
+                        "time_to_first_token": {"value": 400.0, "unit": "ms"},
+                        "inter_token_latency": {"value": 8.0, "unit": "ms"},
+                        "usage_prompt_tokens": {"value": 64000, "unit": "tokens"},
+                        "usage_prompt_cache_read_tokens": {"value": 63000, "unit": "tokens"},
+                    },
+                },
+                {
+                    "metadata": {"benchmark_phase": "profiling", "request_start_ns": 1002_000_000_000, "request_end_ns": 1002_500_000_000},
+                    "metrics": {
+                        "time_to_first_token": {"value": 500.0, "unit": "ms"},
+                        "inter_token_latency": {"value": 9.0, "unit": "ms"},
+                        "usage_prompt_tokens": {"value": 64000, "unit": "tokens"},
+                        "usage_prompt_cache_read_tokens": {"value": 63000, "unit": "tokens"},
+                    },
+                },
+            ]
+            export_jsonl.write_text("\n".join(json.dumps(r) for r in jsonl_rows) + "\n", encoding="utf-8")
+            out_receipt.write_text(
+                json.dumps({
+                    "schema_version": "agx-eval-receipt/v1",
+                    "timestamp_utc": "2026-12-07T11:20:00Z",
+                    "git_sha": "db1b967",
+                    "hardware_safety": {
+                        "collector_ok": True,
+                        "pass": True,
+                        "new_xids": 0,
+                        "min_vram_free_mib": 855.0,
+                        "max_temp_c": 48.0,
+                        "vm_swap_kb": 0,
+                        "sm89_disallowed_spills": 0,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            rc = aiperf_main([
+                "--mode", "parse-artifact",
+                "--workload", "W2",
+                "--qps", "0.38",
+                "--export-json", str(export_json),
+                "--output", str(out_receipt),
+            ])
+            self.assertEqual(rc, 0)
+            rescored = json.loads(out_receipt.read_text(encoding="utf-8"))
+            self.assertEqual(rescored["verdict"], "PASS")
+            self.assertEqual(rescored["timestamp_utc"], "2026-12-07T11:20:00Z")
+            self.assertEqual(rescored["git_sha"], "db1b967")
+            self.assertEqual(rescored["hardware_safety"]["max_temp_c"], 48.0)
+            validate_eval_receipt(rescored, enforce_safety_pass=True)
+
+            # V-AP3: cancelled JSONL row -> http_5xx == 1 and verdict == FAIL
+            jsonl_rows[1]["metadata"]["was_cancelled"] = True
+            export_jsonl.write_text("\n".join(json.dumps(r) for r in jsonl_rows) + "\n", encoding="utf-8")
+            rc_fail = aiperf_main([
+                "--mode", "parse-artifact",
+                "--workload", "W2",
+                "--qps", "0.38",
+                "--export-json", str(export_json),
+                "--output", str(out_receipt),
+            ])
+            self.assertEqual(rc_fail, 1)
+            failed = json.loads(out_receipt.read_text(encoding="utf-8"))
+            self.assertEqual(failed["verdict"], "FAIL")
+            self.assertEqual(failed["metrics"]["http_5xx"], 1)
+
     def test_aiperf_ca_cert_mount_and_env_file(self) -> None:
         w4 = WORKLOAD_PROFILES["W4"]
         fake_export = {

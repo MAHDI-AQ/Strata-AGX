@@ -169,8 +169,28 @@ def _extract_stat_ms(metric_obj: Mapping[str, Any] | None, stat_key: str) -> flo
     return val
 
 
+def _extract_nested_metric_ms(obj: Any) -> float | None:
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        for k in ("value", "p95", "avg"):
+            if obj.get(k) is not None:
+                return _extract_stat_ms(obj, k)
+        return None
+    return float(obj)
+
+
+def _extract_nested_metric_int(obj: Any) -> int | None:
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        val = obj.get("value", obj.get("avg"))
+        return int(round(float(val))) if val is not None else None
+    return int(round(float(obj)))
+
+
 def parse_aiperf_export_jsonl(jsonl_path: Path) -> list[dict[str, Any]]:
-    """Parse AIPerf per-request `profile_export.jsonl` rows (`is_warm = cached > 0`)."""
+    """Parse AIPerf per-request `profile_export.jsonl` rows (`is_warm = cached > 0`, filtering warmup)."""
     outcomes: list[dict[str, Any]] = []
     for raw in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
@@ -179,6 +199,12 @@ def parse_aiperf_export_jsonl(jsonl_path: Path) -> list[dict[str, Any]]:
         rec = json.loads(line)
         if not isinstance(rec, Mapping):
             continue
+        meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+        phase = str(meta.get("benchmark_phase") or meta.get("phase_kind") or "").strip().lower()
+        if phase == "warmup":
+            continue
+
+        metrics = rec.get("metrics") if isinstance(rec.get("metrics"), Mapping) else {}
         resp = rec.get("response") if isinstance(rec.get("response"), Mapping) else {}
         usage = (
             rec.get("usage")
@@ -188,33 +214,45 @@ def parse_aiperf_export_jsonl(jsonl_path: Path) -> list[dict[str, Any]]:
         details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), Mapping) else {}
         cached_raw = rec.get("cached_tokens")
         if cached_raw is None:
-            cached_raw = details.get("cached_tokens", 0)
+            cached_raw = details.get("cached_tokens")
+        if cached_raw is None:
+            cached_raw = _extract_nested_metric_int(metrics.get("usage_prompt_cache_read_tokens"))
         cached_tokens = int(cached_raw or 0)
-        prompt_tokens = int(rec.get("prompt_tokens") or usage.get("prompt_tokens") or 0)
+
+        prompt_raw = rec.get("prompt_tokens")
+        if prompt_raw is None:
+            prompt_raw = usage.get("prompt_tokens")
+        if prompt_raw is None:
+            prompt_raw = _extract_nested_metric_int(metrics.get("usage_prompt_tokens"))
+        prompt_tokens = int(prompt_raw or 0)
 
         ttft_val = rec.get("ttft_ms")
         if ttft_val is None:
-            raw_ttft = rec.get("time_to_first_token")
-            if isinstance(raw_ttft, Mapping):
-                ttft_val = raw_ttft.get("value", raw_ttft.get("avg"))
-            else:
-                ttft_val = raw_ttft
+            ttft_val = _extract_nested_metric_ms(metrics.get("time_to_first_token"))
+        if ttft_val is None:
+            ttft_val = _extract_nested_metric_ms(rec.get("time_to_first_token"))
+
         itl_val = rec.get("itl_p95_ms")
         if itl_val is None:
-            raw_itl = rec.get("inter_token_latency")
-            if isinstance(raw_itl, Mapping):
-                itl_val = raw_itl.get("p95", raw_itl.get("avg"))
-            else:
-                itl_val = raw_itl
+            itl_val = _extract_nested_metric_ms(metrics.get("inter_token_latency"))
+        if itl_val is None:
+            itl_val = _extract_nested_metric_ms(rec.get("inter_token_latency"))
 
-        outcomes.append({
-            "status_code": int(rec.get("status_code", 200) or 200),
+        has_err = bool(rec.get("error") or meta.get("was_cancelled") or meta.get("context_overflow_skip"))
+        status_code = int(rec.get("status_code") or (500 if has_err else 200))
+
+        row: dict[str, Any] = {
+            "status_code": status_code,
             "cached_tokens": cached_tokens,
             "prompt_tokens": prompt_tokens,
             "is_warm": cached_tokens > 0,
             "ttft_ms": float(ttft_val) if ttft_val is not None else 1e9,
-            "itl_p95_ms": float(itl_val) if itl_val is not None else 0.0,
-        })
+            "itl_p95_ms": float(itl_val) if itl_val is not None else 1e9,
+        }
+        if meta.get("request_start_ns") is not None and meta.get("request_end_ns") is not None:
+            row["request_start_ns"] = int(meta["request_start_ns"])
+            row["request_end_ns"] = int(meta["request_end_ns"])
+        outcomes.append(row)
     return outcomes
 
 
@@ -258,6 +296,7 @@ def parse_aiperf_export_json(
     if isinstance(raw_per_req, list) and raw_per_req:
         n_steady = len(raw_per_req)
         non_err = sum(1 for r in raw_per_req if int(r.get("status_code", 200)) == 200)
+        n_errors = max(n_errors, n_steady - non_err)
         passed = 0
         for r in raw_per_req:
             if "cached_tokens" in r and r.get("cached_tokens") is not None:
@@ -289,16 +328,32 @@ def parse_aiperf_export_json(
         else:
             passed = 0
 
+    queue_stability_ratio = completed_qps / offered_qps if offered_qps > 0 else 0.0
+    realized_offered_qps: float | None = None
+    arr_span_s_val: float | None = None
+    dep_span_s_val: float | None = None
+    if isinstance(raw_per_req, list) and len(raw_per_req) >= 2:
+        starts = [int(r["request_start_ns"]) for r in raw_per_req if r.get("request_start_ns") is not None]
+        ends = [int(r["request_end_ns"]) for r in raw_per_req if r.get("request_end_ns") is not None]
+        if len(starts) >= 2 and len(ends) >= 2:
+            arr_span_s = max(1e-6, (max(starts) - min(starts)) / 1e9)
+            dep_span_s = max(1e-6, (max(ends) - min(ends)) / 1e9)
+            arr_span_s_val = arr_span_s
+            dep_span_s_val = dep_span_s
+            realized_offered_qps = (n_steady - 1) / arr_span_s
+            completed_qps = (non_err / n_steady) * ((n_steady - 1) / dep_span_s)
+            queue_stability_ratio = (non_err / n_steady) * min(1.0, arr_span_s / dep_span_s)
+
     attainment = passed / n_steady
     ci_lo, ci_hi, ci_hw = wilson_ci_95(passed, n_steady)
     # completed_qps == non_err / duration_s -> passed / duration_s == completed_qps * (passed / non_err)
     goodput_qps = (completed_qps * (passed / non_err)) if non_err > 0 else 0.0
-    return {
+    out_dict: dict[str, Any] = {
         "workload": profile.name,
         "offered_qps": offered_qps,
         "completed_qps": completed_qps,
         "output_tok_s": output_tok_s,
-        "queue_stability_ratio": completed_qps / offered_qps if offered_qps > 0 else 0.0,
+        "queue_stability_ratio": queue_stability_ratio,
         "slo_attainment": attainment,
         "slo_wilson_ci_low": ci_lo,
         "slo_wilson_ci_high": ci_hi,
@@ -314,6 +369,11 @@ def parse_aiperf_export_json(
         "itl_p95_ms": itl_p95,
         "itl_p99_ms": itl_p99,
     }
+    if realized_offered_qps is not None:
+        out_dict["realized_offered_qps"] = realized_offered_qps
+        out_dict["arr_span_s"] = arr_span_s_val
+        out_dict["dep_span_s"] = dep_span_s_val
+    return out_dict
 
 
 def build_aiperf_docker_command(
@@ -524,7 +584,9 @@ def run_aiperf_profile(
     export_candidates = list((work_dir / "artifacts").rglob("profile_export_aiperf.json"))
     if not export_candidates:
         raise FileNotFoundError(f"No profile_export_aiperf.json emitted under {work_dir / 'artifacts'}")
-    payload = json.loads(export_candidates[0].read_text(encoding="utf-8"))
+    prof_cands = [p for p in export_candidates if "profiling" in p.parts]
+    chosen_export = prof_cands[0] if prof_cands else export_candidates[0]
+    payload = json.loads(chosen_export.read_text(encoding="utf-8"))
     if not payload.get("per_request_outcomes"):
         jsonl_candidates = list((work_dir / "artifacts").rglob("profile_export.jsonl"))
         if jsonl_candidates:
@@ -548,6 +610,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--work-dir", type=Path, default=Path("artifacts/aiperf_w4"))
     ap.add_argument("--export-json", type=Path, help="Existing profile_export_aiperf.json for --mode parse-artifact")
+    ap.add_argument("--base-receipt", type=Path, default=None, help="Optional existing receipt JSON whose live hardware_safety is preserved during --mode parse-artifact")
     ap.add_argument("--api-key-file", type=Path, help="File containing gateway API key (never pass raw key on CLI)")
     ap.add_argument("--ca-cert", type=Path, default=None, help="Path to Caddy internal CA cert (or AGX_GATEWAY_CA_CERT)")
     ap.add_argument("--insecure-tls", action="store_true", help="Disable TLS verification inside AIPerf container")
@@ -591,6 +654,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.export_json or not args.export_json.is_file():
             raise FileNotFoundError("--export-json must point to an existing profile_export_aiperf.json")
         payload = json.loads(args.export_json.read_text(encoding="utf-8"))
+        if not payload.get("per_request_outcomes"):
+            for cand_jsonl in (
+                args.export_json.parent / "profile_export.jsonl",
+                args.export_json.parent.parent.parent / "profile_export.jsonl",
+            ):
+                if cand_jsonl.is_file():
+                    parsed_rows = parse_aiperf_export_jsonl(cand_jsonl)
+                    if parsed_rows:
+                        payload["per_request_outcomes"] = parsed_rows
+                        break
         metrics = parse_aiperf_export_json(payload, profile, offered_qps=args.qps)
     else:
         api_key = ""
@@ -623,6 +696,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception:
             collector.stop()
             raise
+    preserved_ts: str | None = None
+    eff_git_sha = args.git_sha
+    has_live_hw = args.mode == "live-docker"
+
     if args.mode != "live-docker":
         hw_safety = {
             "new_xids": 0,
@@ -631,14 +708,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vm_swap_kb": 0,
             "sm89_disallowed_spills": 0,
         }
+        if args.mode == "parse-artifact":
+            base_path = args.base_receipt or (args.output if (args.output and args.output.is_file()) else None)
+            if base_path is not None and base_path.is_file():
+                base_obj = json.loads(base_path.read_text(encoding="utf-8"))
+                base_hw = base_obj.get("hardware_safety") if isinstance(base_obj.get("hardware_safety"), Mapping) else {}
+                if base_hw and ("collector_ok" in base_hw or float(base_hw.get("max_temp_c", 0.0)) > 0.0):
+                    hw_safety = dict(base_hw)
+                    has_live_hw = True
+                if base_obj.get("timestamp_utc"):
+                    preserved_ts = str(base_obj["timestamp_utc"])
+                if eff_git_sha == "0000000" and base_obj.get("git_sha"):
+                    eff_git_sha = str(base_obj["git_sha"])
+                base_ds = (base_obj.get("metrics") or {}).get("dataset")
+                if base_ds and "dataset" not in metrics:
+                    metrics["dataset"] = base_ds
 
-    if args.mode == "live-docker":
-        hw_ok = hw_safety.get("collector_ok") is True and hw_safety.get("pass") is True and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
-        verdict = "PASS" if (metrics["slo_attainment"] >= 0.95 and hw_ok) else "FAIL"
+    gate_ok = (
+        float(metrics["slo_attainment"]) >= 0.95
+        and float(metrics["queue_stability_ratio"]) >= 0.98
+        and int(metrics["http_5xx"]) == 0
+    )
+    if has_live_hw:
+        hw_ok = (
+            hw_safety.get("collector_ok") is True
+            and hw_safety.get("pass") is True
+            and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
+        )
+        verdict = "PASS" if (gate_ok and hw_ok) else "FAIL"
     else:
-        verdict = "PASS" if metrics["slo_attainment"] >= 0.95 else "FAIL"
+        verdict = "PASS" if gate_ok else "FAIL"
+
     receipt = build_receipt_v1(
-        git_sha=args.git_sha,
+        git_sha=eff_git_sha,
         binary_sha256="off_box_http",
         config_sha256="off_box_http",
         hardware_coord="4x_rtx4090_gpustack_gateway",
@@ -655,6 +757,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         hardware_safety=hw_safety,
         verdict=verdict,
     )
+    if preserved_ts is not None:
+        receipt["timestamp_utc"] = preserved_ts
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
