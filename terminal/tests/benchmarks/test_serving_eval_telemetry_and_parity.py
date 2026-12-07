@@ -427,3 +427,75 @@ class TestGoodputAiPerfAndSoak(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBaseCloneProbe(unittest.TestCase):
+    def _fake_hw(self):
+        class _Col:
+            def start(self):
+                return self
+
+            def stop(self):
+                return {
+                    "collector_ok": True,
+                    "pass": True,
+                    "max_temp_c": 51.0,
+                    "min_vram_free_mib": 1400.0,
+                    "new_xids": 0,
+                    "vm_swap_kb": 0,
+                }
+        return _Col()
+
+    def test_base_clone_4way_and_8way_pass(self) -> None:
+        for ways, base_tok in ((4, 100000), (8, 65536)):
+            def _req(msgs, sid):
+                user_msg = msgs[-1]["content"]
+                tag = user_msg.split("Remember tag ")[1].split(".")[0]
+                is_leader = "leader" in sid
+                return {
+                    "status_code": 200,
+                    "text": tag,
+                    "ttft_ms": 2200.0 if is_leader else 180.0,
+                    "cached_tokens": 0 if is_leader else base_tok - 10,
+                    "error": None,
+                }
+
+            rec = suite_a.run_base_clone_probe(
+                base_url="https://127.0.0.1:18443/v1",
+                model="default",
+                ways=ways,
+                base_tokens=base_tok,
+                run_nonce="abc123",
+                request_fn=_req,
+                collector_factory=self._fake_hw,
+            )
+            self.assertEqual(rec["verdict"], "PASS")
+            self.assertEqual(rec["metrics"]["ways"], ways)
+            self.assertEqual(rec["metrics"]["base_tokens"], base_tok)
+            self.assertEqual(rec["metrics"]["cross_session_bleed_count"], 0)
+            self.assertGreater(rec["metrics"]["follower_cached_tokens_mean"], 0.0)
+
+    def test_base_clone_fails_closed_on_cross_session_bleed(self) -> None:
+        def _bleed_req(msgs, sid):
+            user_msg = msgs[-1]["content"]
+            tag = user_msg.split("Remember tag ")[1].split(".")[0]
+            txt = "TAG_CLONE_bleed_0" if sid.endswith("_w1") else tag
+            return {
+                "status_code": 200,
+                "text": txt,
+                "ttft_ms": 200.0,
+                "cached_tokens": 99000,
+                "error": None,
+            }
+
+        rec = suite_a.run_base_clone_probe(
+            base_url="https://127.0.0.1:18443/v1",
+            model="default",
+            ways=4,
+            base_tokens=100000,
+            run_nonce="bleed",
+            request_fn=_bleed_req,
+            collector_factory=self._fake_hw,
+        )
+        self.assertEqual(rec["verdict"], "FAIL")
+        self.assertGreaterEqual(rec["metrics"]["cross_session_bleed_count"], 1)
