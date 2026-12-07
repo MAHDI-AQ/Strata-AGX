@@ -183,6 +183,7 @@ def _read_cached_rows(
     *,
     max_rows: int | None = None,
     allowed_langs: frozenset[str] | None = None,
+    strip_keys: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     limit = int(max_rows) if max_rows is not None and int(max_rows) > 0 else None
 
@@ -194,7 +195,11 @@ def _read_cached_rows(
                 for raw_ln in f:
                     ln = raw_ln.strip()
                     if ln:
-                        rows.append(json.loads(ln))
+                        obj = json.loads(ln)
+                        if strip_keys and isinstance(obj, dict):
+                            for sk in strip_keys:
+                                obj.pop(sk, None)
+                        rows.append(obj)
                         if limit is not None and len(rows) >= limit:
                             return rows
         return rows
@@ -547,7 +552,8 @@ def load_pinned_task_rows(
     """Load and validate rows for any pinned dataset in `manifest.lock.json`, failing hard on missing cache."""
     ds_dir, entry = resolve_pinned_dataset_dir(dataset_key, cache_root=cache_root, manifest_path=manifest_path)
     eff_langs = allowed_langs or (frozenset({"en", "ar", "zh", "fr", "de", "es"}) if dataset_key == "coherelabs/global-mmlu-lite" else None)
-    rows = _read_cached_rows(ds_dir, max_rows=max_rows, allowed_langs=eff_langs)
+    strip_keys = frozenset({"private_test_cases"}) if dataset_key == "livecodebench/code_generation_lite" else None
+    rows = _read_cached_rows(ds_dir, max_rows=max_rows, allowed_langs=eff_langs, strip_keys=strip_keys)
     if not rows:
         raise DatasetCacheMissingError(f"Cached dataset {dataset_key} in {ds_dir} contains 0 rows")
     req_fields = [str(f) for f in entry.get("required_fields", [])]
