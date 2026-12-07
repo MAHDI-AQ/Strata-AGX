@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_STRATA_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
@@ -179,7 +180,7 @@ def _append_track4_wave_commands(
         commands.append(
             [
                 sys.executable,
-                "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py",
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"),
                 "--base-url",
                 clean_url,
                 "--model",
@@ -226,6 +227,9 @@ def build_tier_execution_plan(
     soak_qps: float = 0.35,
     limit: int | None = None,
     local_lab_root: Path | None = None,
+    api_key_file: Path | None = None,
+    insecure_tls: bool = False,
+    mode: str = "plan",
 ) -> dict[str, Any]:
     """Validate gateway, model ban, and offline dataset pins, returning exact execution plan."""
     if tier not in TIER_SPECIFICATIONS:
@@ -247,16 +251,30 @@ def build_tier_execution_plan(
     resolved_cache = cache_dir or Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
     commands: list[list[str]] = []
 
+    key_args = ["--api-key-file", str(api_key_file)] if api_key_file is not None else []
+    tls_args = ["--insecure-tls"] if insecure_tls else []
+    ca_args = ["--ca-cert", str(ca_cert_path)] if ca_cert_path is not None else []
+
     if tier == 0:
+        san_cmd = [
+            sys.executable,
+            str(_STRATA_ROOT / "terminal/tools/run_sanitizer_matrix.py"),
+            "--build-dir",
+            str(_STRATA_ROOT / "build"),
+        ]
+        if mode == "plan":
+            san_cmd.append("--dry-run")
         commands.extend([
-            ["ctest", "--test-dir", "build", "-L", "tier0", "--output-on-failure"],
-            [sys.executable, "terminal/tools/run_sanitizer_matrix.py", "--dry-run"],
+            ["ctest", "--test-dir", str(_STRATA_ROOT / "build"), "-L", "tier0", "--output-on-failure"],
+            san_cmd,
         ])
     elif tier == 1:
+        t1_mode = "live" if mode == "run" else "dry-plan"
+        sweep_mode = "knee-sweep" if mode == "run" else "dry-plan"
         commands.extend([
-            [sys.executable, "terminal/benchmarks/serving_eval/agx_gateway_contract_gate.py", "--base-url", clean_url, "--model", clean_model],
-            [sys.executable, "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py", "--base-url", clean_url, "--model", clean_model],
-            [sys.executable, "terminal/benchmarks/serving_eval/agx_stateful_goodput_sweep.py", "--base-url", clean_url, "--model", clean_model, "--workload", "W4"],
+            [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_gateway_contract_gate.py"), "--mode", t1_mode, "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args],
+            [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"), "--mode", t1_mode, "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args],
+            [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_stateful_goodput_sweep.py"), "--mode", sweep_mode, "--base-url", clean_url, "--model", clean_model, "--workload", "W4", *key_args],
         ])
     elif tier == 2:
         if suite in ("core", "all"):
@@ -363,7 +381,7 @@ def build_tier_execution_plan(
         n_bins, sched = generate_endurance_schedule(soak_qps, hours=soak_hours)
         commands.append([
             sys.executable,
-            "terminal/benchmarks/eval_harness/agx_endurance_soak.py",
+            str(_STRATA_ROOT / "terminal/benchmarks/eval_harness/agx_endurance_soak.py"),
             "--mode",
             "live",
             "--hours",
@@ -560,7 +578,7 @@ def execute_tier_run(
                 if cmd and cmd[0] == "docker":
                     proc = run_docker_command_bounded(list(cmd), container_name=cname, timeout_s=command_timeout_s, runner=runner)
                 else:
-                    proc = runner(list(cmd), capture_output=True, text=True, timeout=command_timeout_s, check=False)
+                    proc = runner(list(cmd), cwd=str(_STRATA_ROOT), capture_output=True, text=True, timeout=command_timeout_s, check=False)
                 ok = proc.returncode == 0
                 if not ok:
                     cmd_failures += 1
@@ -626,7 +644,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--track", choices=("text", "vision"), default="text")
     ap.add_argument("--suite", choices=("core", "aa", "wave2b", "wave3a", "wave3b", "frontier", "all"), default="core")
     ap.add_argument("--mode", choices=("plan", "run"), default="plan")
-    ap.add_argument("--base-url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
+    ap.add_argument("--base-url", "--gateway-base-url", dest="base_url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
+    ap.add_argument("--api-key-file", type=Path, help="Optional file containing gateway API key (never pass raw key in argv)")
+    ap.add_argument("--insecure-tls", action="store_true", help="Forward --insecure-tls to Tier 1 serving gates")
     ap.add_argument("--model", default="default")
     ap.add_argument("--cache-dir", type=Path)
     ap.add_argument("--ca-cert", type=Path, help="Optional Caddy internal CA cert for :18443 TLS verification")
@@ -658,6 +678,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             soak_qps=args.soak_qps,
             limit=args.limit,
             local_lab_root=args.local_lab_root,
+            api_key_file=args.api_key_file,
+            insecure_tls=args.insecure_tls,
+            mode=args.mode,
         )
     except DatasetCacheMissingError as exc:
         if args.mode == "run":

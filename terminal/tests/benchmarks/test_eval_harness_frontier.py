@@ -304,3 +304,27 @@ def test_manifest_track4_loaders_fail_hard_and_offline_judge(tmp_path: Path) -> 
         judge_info=info,
     )
     assert graded["passed"] == 1 and graded["temperature"] == 0.0
+def test_tier0_tier1_repo_root_paths_and_gateway_flag_forwarding(tmp_path: Path) -> None:
+    key_file = tmp_path / "gw.key"
+    key_file.write_text("dummy\n", encoding="utf-8")
+    p0 = build_tier_execution_plan(tier=0, base_url="https://127.0.0.1:18443/v1", model="default", mode="run", verify_cache=False)
+    assert Path(p0["commands"][0][2]).name == "build"
+    assert Path(p0["commands"][1][1]).is_absolute()
+    assert "--dry-run" not in p0["commands"][1]
+
+    p1 = build_tier_execution_plan(
+        tier=1,
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        api_key_file=key_file,
+        insecure_tls=True,
+        mode="run",
+        verify_cache=False,
+    )
+    assert len(p1["commands"]) == 3
+    for cmd in p1["commands"]:
+        assert Path(cmd[1]).is_absolute()
+        assert "--base-url" in cmd and "--model" in cmd and "--api-key-file" in cmd
+    assert "--insecure-tls" in p1["commands"][0] and "--mode" in p1["commands"][0]
+    assert "live" in p1["commands"][0]
+    assert "knee-sweep" in p1["commands"][2]
