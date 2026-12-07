@@ -569,10 +569,23 @@ def test_nolima_ruler_seccodebench_hydrators(tmp_path: Path) -> None:
     hydrate_nolima_cache(c_dir, repo_dir=nl_repo, n_samples=4, rungs=(1000,))
     assert len(load_pinned_task_rows("adobe-research/nolima", cache_root=c_dir)) == 4
 
-    # RULER
+    # RULER (fails closed without niah.py / english_words.json, succeeds with upstream assets)
     r_repo = tmp_path / "RULER"
-    (r_repo / "scripts" / "data" / "synthetic").mkdir(parents=True)
-    (r_repo / "scripts" / "data" / "synthetic" / "constants.py").write_text("TASKS = {}\n", encoding="utf-8")
+    (r_repo / "scripts" / "data" / "synthetic" / "json").mkdir(parents=True)
+    (r_repo / "scripts" / "data" / "synthetic" / "constants.py").write_text(
+        "TASKS = {'niah': {'template': 'Find {type_needle_v}:\\n{context}\\nQuery: {query}'}}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DatasetCacheMissingError):
+        hydrate_ruler_cache(c_dir, repo_dir=r_repo, n_samples=2, rungs=(1000,))
+    (r_repo / "scripts" / "data" / "synthetic" / "niah.py").write_text(
+        'needle = "One of the special magic {type_needle_v} for {key} is: {value}."\nnoise_sentence = "The grass is green."\n',
+        encoding="utf-8",
+    )
+    (r_repo / "scripts" / "data" / "synthetic" / "json" / "english_words.json").write_text(
+        json.dumps(["apple", "banana", "cherry"]),
+        encoding="utf-8",
+    )
     hydrate_ruler_cache(c_dir, repo_dir=r_repo, n_samples=2, rungs=(1000,))
     assert len(load_pinned_task_rows("nvidia/ruler", cache_root=c_dir)) == 2
 
