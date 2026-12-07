@@ -319,6 +319,7 @@ def test_tier0_tier1_repo_root_paths_and_gateway_flag_forwarding(tmp_path: Path)
         api_key_file=key_file,
         insecure_tls=True,
         mode="run",
+        positions_per_bucket=100,
         verify_cache=False,
     )
     assert len(p1["commands"]) == 3
@@ -327,4 +328,6 @@ def test_tier0_tier1_repo_root_paths_and_gateway_flag_forwarding(tmp_path: Path)
         assert "--base-url" in cmd and "--model" in cmd and "--api-key-file" in cmd
     assert "--insecure-tls" in p1["commands"][0] and "--mode" in p1["commands"][0]
     assert "live" in p1["commands"][0]
+    assert "--concurrency" in p1["commands"][1] and p1["commands"][1][p1["commands"][1].index("--concurrency") + 1] == "1"
+    assert "--positions-per-bucket" in p1["commands"][1] and p1["commands"][1][p1["commands"][1].index("--positions-per-bucket") + 1] == "100"
     assert "knee-sweep" in p1["commands"][2]
