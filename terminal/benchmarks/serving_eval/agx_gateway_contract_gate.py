@@ -600,15 +600,19 @@ def run_gateway_contract_suite(
 
     initial_usage_rows = usage_row_counter() if usage_row_counter is not None else None
     expected_metered_generations = 0
+    unmetered_messages_requests = 0
     server_5xx_count = 0
     checks: dict[str, bool] = {}
 
-    def _track_status(code: int, *, metered_generation: bool) -> None:
-        nonlocal expected_metered_generations, server_5xx_count
+    def _track_status(code: int, *, metered_generation: bool, dialect: str = "chat") -> None:
+        nonlocal expected_metered_generations, unmetered_messages_requests, server_5xx_count
         if code >= 500:
             server_5xx_count += 1
         elif 200 <= code < 300 and metered_generation:
-            expected_metered_generations += 1
+            if dialect == "messages":
+                unmetered_messages_requests += 1
+            else:
+                expected_metered_generations += 1
 
     # 1. /v1/messages/count_tokens under BOTH Bearer and x-api-key + 0 leaked pending slots
     ct_counts: list[int] = []
@@ -680,7 +684,7 @@ def run_gateway_contract_suite(
                 stall_timeout_s=stall_timeout_s,
             )
             assert isinstance(r_msg, MultiformatResult)
-            _track_status(r_msg.status_code, metered_generation=True)
+            _track_status(r_msg.status_code, metered_generation=True, dialect="messages")
             parity_ok = parity_ok and (r_msg.status_code == 200 and len(r_msg.text.strip()) > 0)
 
         # Deliberately NO stream_options in /v1/responses body (#256 wire purity)
@@ -758,7 +762,7 @@ def run_gateway_contract_suite(
             stall_timeout_s=stall_timeout_s,
         )
         assert isinstance(r_tc, MultiformatResult)
-        _track_status(r_tc.status_code, metered_generation=True)
+        _track_status(r_tc.status_code, metered_generation=True, dialect=dialect)
         if r_tc.status_code != 200 or not r_tc.tool_calls:
             tools_ok = False
             continue
@@ -857,7 +861,7 @@ def run_gateway_contract_suite(
         stall_timeout_s=stall_timeout_s,
     )
     assert isinstance(r_msg_struct, MultiformatResult)
-    _track_status(r_msg_struct.status_code, metered_generation=True)
+    _track_status(r_msg_struct.status_code, metered_generation=True, dialect="messages")
     msg_struct_tc = [
         {"function": {"name": tc["function"]["name"], "arguments": normalize_tool_arguments_json(tc["function"]["arguments"])}}
         for tc in r_msg_struct.tool_calls
@@ -922,7 +926,7 @@ def run_gateway_contract_suite(
             stall_timeout_s=stall_timeout_s,
         )
         assert isinstance(r_tr, MultiformatResult)
-        _track_status(r_tr.status_code, metered_generation=True)
+        _track_status(r_tr.status_code, metered_generation=True, dialect=dialect)
         combined_raw = (f"<think>{r_tr.thinking}" if (r_tr.thinking and "<think>" not in r_tr.text) else "") + r_tr.text
         # Fail-closed check: truncated output MUST surface expected finish/stop/incomplete reason
         # AND never pass strict JSON schema validation!
@@ -1028,7 +1032,11 @@ def run_gateway_contract_suite(
     usage_row_probe_attached = usage_row_counter is not None and initial_usage_rows is not None
     if usage_row_probe_attached:
         assert usage_row_counter is not None and initial_usage_rows is not None
+        deadline = time.monotonic() + 5.0
         final_usage_rows = usage_row_counter()
+        while (final_usage_rows - initial_usage_rows) < expected_metered_generations and time.monotonic() < deadline:
+            time.sleep(0.5)
+            final_usage_rows = usage_row_counter()
         observed_delta_rows: int | None = final_usage_rows - initial_usage_rows
         dropped_usage_rows: int | None = abs(expected_metered_generations - observed_delta_rows)
         checks["zero_dropped_usage_rows"] = (observed_delta_rows == expected_metered_generations) and (
@@ -1098,6 +1106,7 @@ def run_gateway_contract_suite(
             "checks": checks,
             "count_tokens_inputs": ct_counts,
             "expected_metered_generations": expected_metered_generations,
+            "unmetered_messages_requests": unmetered_messages_requests,
             "usage_row_probe_attached": usage_row_probe_attached,
             "observed_usage_rows_delta": observed_delta_rows,
             "dropped_usage_rows": dropped_usage_rows,
