@@ -315,6 +315,41 @@ class TestQpsKneeAndAbaDrift(unittest.TestCase):
         )
         self.assertGreaterEqual(w4_overtake_pt["queue_stability_ratio"], 0.995)
 
+        # Multi-rung W4 (65K cold 3.5s + 400K cold 28.0s + 65K warm 1.5s, 0 queue): no false fail
+        w4_mixed_outcomes = []
+        w4_mixed_timings = []
+        for i in range(24):
+            if i == 23 or i == 10:
+                ptok, warm, lat = 400000, False, (28.0 if i == 23 else 27.8)
+            elif i % 3 == 0:
+                ptok, warm, lat = 65536, False, 3.5
+            else:
+                ptok, warm, lat = 65536, True, 1.5
+            w4_mixed_outcomes.append(
+                RequestOutcome(
+                    req_id=f"m{i}",
+                    session_id=f"s{i % 4}",
+                    is_warm=warm,
+                    status_code=200,
+                    ttft_ms=(lat - 0.5) * 1000.0,
+                    itl_p95_ms=13.0,
+                    total_ms=lat * 1000.0,
+                    completion_tokens=64,
+                    recalled_tag=True,
+                    prompt_tokens=ptok,
+                    cached_tokens=ptok - 256 if warm else 0,
+                )
+            )
+            w4_mixed_timings.append((i * 20.0, i * 20.0 + lat))
+        w4_mixed_pt = score_goodput_point(
+            w4,
+            offered_qps=0.05,
+            outcomes=w4_mixed_outcomes,
+            steady_window_s=488.0,
+            steady_timings=w4_mixed_timings,
+        )
+        self.assertGreaterEqual(w4_mixed_pt["queue_stability_ratio"], 0.995)
+
         dropped = list(ok_outcomes)
         for j in range(5):
             dropped[j] = RequestOutcome(
