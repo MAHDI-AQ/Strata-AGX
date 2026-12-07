@@ -838,6 +838,11 @@ def _main(argv: list[str] | None = None) -> int:
         help="Hydrate pinned AbanteAI/LoCoDiff-bench git-history prompts into offline cache.",
     )
     parser.add_argument(
+        "--hydrate-track4-subsets",
+        action="store_true",
+        help="Hydrate bounded Track 4 parquet/jsonl subsets (MathVista, BABILong, BigOBench, MM-NIAH).",
+    )
+    parser.add_argument(
         "--cache-dir",
         type=Path,
         default=Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser(),
