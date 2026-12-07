@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 RECEIPT_SCHEMA_VERSION = "agx-eval-receipt/v1"
-ALLOWED_VERDICTS = frozenset({"PASS", "FAIL", "CALIBRATION", "CONFOUNDED"})
+ALLOWED_VERDICTS = frozenset({"PASS", "FAIL", "CALIBRATION", "CONFOUNDED", "NO_GO"})
 
 REQUIRED_TOP_FIELDS = (
     "schema_version",

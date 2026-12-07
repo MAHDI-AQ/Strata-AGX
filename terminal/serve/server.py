@@ -3327,6 +3327,13 @@ class StrataEngine:
         send_ms = (time.monotonic() - sent_at) * 1000.0
         with self.slot_cv:
             for t in chosen:
+                if _tier2_delta_admit_on():
+                    _prev_held = list(self.slot_held[t.slot]) if self.slot_held[t.slot] else []
+                    self._tier2_on_slot_overwrite(
+                        t.slot,
+                        _prev_held,
+                        getattr(t.cancel, "_strata_nvme_key", None) or t.session_id,
+                    )
                 self._set_slot_held(t.slot, [])
         drained_at = time.monotonic()
         yield from self._drain_admit_outcomes(chosen, born, lines_q, ownership)
@@ -3838,6 +3845,25 @@ class StrataEngine:
                 evicted += 1
             if evicted:
                 self.__dict__["_tier2_explicit_evictions"] = self.__dict__.get("_tier2_explicit_evictions", 0) + evicted
+
+    def _tier2_on_slot_overwrite(
+        self,
+        slot: int,
+        held_snap: list[int],
+        new_session_id_or_key: str | None,
+    ) -> None:
+        """Park displaced slot prefix into Tier-2 shadow and update slot owner (strictly when flag=1)."""
+        if not _tier2_delta_admit_on():
+            return
+        skey_now = self._tier2_shadow_key(new_session_id_or_key)
+        slot_skeys = self.__dict__.setdefault("_slot_last_session_key", {})
+        prev_skey = slot_skeys.get(slot)
+        if held_snap and prev_skey and prev_skey != skey_now:
+            self._tier2_shadow_park(prev_skey, held_snap)
+        if skey_now:
+            slot_skeys[slot] = skey_now
+        else:
+            slot_skeys.pop(slot, None)
 
     def _tier2_shadow_delete(self, session_id_or_key: str | None) -> bool:
         if not _tier2_delta_admit_on():
@@ -4832,16 +4858,11 @@ class StrataEngine:
                         started = getattr(cancel, "_strata_queue_started", None)
                         if started is not None:
                             started()
-                        if _tier2_delta_admit_on():
-                            _skey_now = self._tier2_shadow_key(getattr(cancel, "_strata_nvme_key", None) or session_id)
-                            _slot_skeys = self.__dict__.setdefault("_slot_last_session_key", {})
-                            _prev_skey = _slot_skeys.get(slot)
-                            if held_snap and _prev_skey and _prev_skey != _skey_now:
-                                self._tier2_shadow_park(_prev_skey, held_snap)
-                            if _skey_now:
-                                _slot_skeys[slot] = _skey_now
-                            else:
-                                _slot_skeys.pop(slot, None)
+                        self._tier2_on_slot_overwrite(
+                            slot,
+                            held_snap,
+                            getattr(cancel, "_strata_nvme_key", None) or session_id,
+                        )
                         self._set_slot_held(slot, [])           # the admission overwrites what the slot held
                         adm_from = len(out)                     # (the admission's own token comes after these)
                         admission_pending, admission_before = True, self.last
