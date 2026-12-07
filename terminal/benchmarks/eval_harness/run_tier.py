@@ -699,7 +699,10 @@ def collect_run_telemetry_safety(
 
     try:
         if hasattr(tc, "collect_hardware_safety"):
-            raw = dict(tc.collect_hardware_safety())
+            try:
+                raw = dict(tc.collect_hardware_safety(require_strata_proc=require_strata_proc))
+            except TypeError:
+                raw = dict(tc.collect_hardware_safety())
         elif hasattr(tc, "TelemetryCollector"):
             try:
                 collector = tc.TelemetryCollector(require_strata_proc=require_strata_proc)
