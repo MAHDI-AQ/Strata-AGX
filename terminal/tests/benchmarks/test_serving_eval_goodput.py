@@ -532,6 +532,29 @@ class TestStationarySoakAndVerdict(unittest.TestCase):
 
 
 
+
+    def test_w4_temporal_locality_h5_80_20_and_soak_bins(self) -> None:
+        w4 = WORKLOAD_PROFILES["W4"]
+        sched = generate_poisson_schedule(w4, 0.05, n_steady_requests=100, n_warmup_requests=30, seed=42, run_nonce="abc123")
+        warm_seeds = sched[:30]
+        steady = sched[30:]
+        self.assertEqual(len({r.session_id for r in warm_seeds}), 30)
+        self.assertTrue(all("w4_abc123_sess_" in r.session_id for r in sched))
+        self.assertTrue(all(r.neutral_tag.startswith("TAG_W4_") and "abc123" not in r.neutral_tag for r in sched))
+        hot_ids = {f"w4_abc123_sess_{k:03d}" for k in range(25, 30)}
+        seen_hot = {r.session_id for r in steady if r.session_id in hot_ids}
+        self.assertEqual(seen_hot, hot_ids)
+        hot_frac = sum(1 for r in steady if r.session_id in hot_ids) / len(steady)
+        self.assertAlmostEqual(hot_frac, 0.80, places=2)
+
+        soak = generate_stationary_soak_bins(0.06, n_bins=4, bin_seconds=300.0, seed=99, run_nonce="rk1")
+        b0 = [r for r in soak if r.bin_index == 0]
+        b1 = [r for r in soak if r.bin_index == 1]
+        self.assertEqual(len(b0), 20)
+        self.assertEqual(len(b1), 20)
+        self.assertTrue(all(300.0 <= r.arrival_offset_s < 600.0 for r in b1))
+        self.assertTrue(all("soak_rk1_sess_" in r.session_id for r in soak))
+
     def test_w3_cold_turns_target_32k_and_warmup_seeds_all_rungs(self) -> None:
         w3 = WORKLOAD_PROFILES["W3"]
         sched = generate_poisson_schedule(w3, 0.10, n_steady_requests=60, n_warmup_requests=12, seed=42)
@@ -571,6 +594,128 @@ class TestStationarySoakAndVerdict(unittest.TestCase):
         self.assertEqual(len(msgs2), 1)
         self.assertEqual(st2.epoch, epoch_before + 1)
         self.assertEqual(st2.accumulated_delta_tokens, 0)
+
+
+
+    def test_run_endurance_live_end_to_end_http_mock(self) -> None:
+        from unittest.mock import patch
+        from benchmarks.eval_harness import agx_endurance_soak as soak_mod
+
+        class _FakeSoakResp:
+            status = 200
+
+            def __init__(self, tag: str) -> None:
+                self._lines = [
+                    f'data: {{"choices":[{{"delta":{{"content":"{tag}"}}}}]}}\n'.encode("utf-8"),
+                    b'data: {"choices":[{"delta":{"content":" ok"}}]}\n',
+                    b'data: {"choices":[],"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":900}}}\n',
+                    b'data: [DONE]\n',
+                ]
+                self._idx = 0
+
+            def readline(self) -> bytes:
+                if self._idx >= len(self._lines):
+                    return b""
+                out = self._lines[self._idx]
+                self._idx += 1
+                return out
+
+        class _FakeSoakConn:
+            sock = None
+
+            def __init__(self, *_a, **_kw) -> None:
+                self._tag = "SMOKE_0"
+
+            def request(self, _method, _path, body=None, **_kw) -> None:
+                import json as _json
+                import re as _re
+                payload = _json.loads(body.decode("utf-8"))
+                last_txt = payload["messages"][-1]["content"]
+                m = _re.search(r"\b(NEUTRAL_TAG_\d+_\d+|SMOKE_\d+)\b", last_txt)
+                if m:
+                    self._tag = m.group(1)
+
+            def getresponse(self) -> _FakeSoakResp:
+                return _FakeSoakResp(self._tag)
+
+            def close(self) -> None:
+                pass
+
+        import time as _time
+        base_ts = _time.time()
+
+        class _FakeCollector:
+            def __init__(self, **_kw) -> None:
+                self.samples = [
+                    {
+                        "timestamp_epoch": base_ts + (i + 1) * 200.0,
+                        "core_temps": {"0": 52.0},
+                        "vram_temps": {"0": 48.0},
+                        "fb_free": {"0": 1500.0},
+                        "vm_rss_kb": 48000 * 1024,
+                        "vm_swap_kb": 0,
+                    }
+                    for i in range(18)
+                ]
+
+            def start(self):
+                return self
+
+            def stop(self):
+                return {
+                    "collector_ok": True,
+                    "pass": True,
+                    "new_xids": 0,
+                    "min_vram_free_mib": 1500.0,
+                    "max_temp_c": 52.0,
+                    "vm_swap_kb": 0,
+                    "sm89_disallowed_spills": 0,
+                }
+
+        import sys as _sys
+        orig_sleep = _time.sleep
+        mono_state = {"t": 0.0}
+
+        def _fast_sleep(_sec: float) -> None:
+            if abs(_sec - 1.5) < 1e-6:
+                orig_sleep(1.1)
+            else:
+                mono_state["t"] += 50.0
+
+        def _fast_mono() -> float:
+            fr = _sys._getframe(1)
+            for _ in range(4):
+                if fr is None:
+                    break
+                if fr.f_code.co_filename.endswith("agx_endurance_soak.py"):
+                    return mono_state["t"]
+                fr = fr.f_back
+            return 0.0
+
+        with (
+            patch.object(soak_mod, "TelemetryCollector", _FakeCollector),
+            patch.object(soak_mod, "wait_for_9407_drain", return_value=True),
+            patch.object(
+                soak_mod,
+                "query_exporter_9407",
+                side_effect=[
+                    {"strata_conv_cache_evictions_total": 10.0},
+                    {"strata_conv_cache_evictions_total": 25.0},
+                ],
+            ),
+            patch.object(soak_mod.time, "sleep", side_effect=_fast_sleep),
+            patch.object(soak_mod.time, "monotonic", side_effect=_fast_mono),
+            patch("http.client.HTTPSConnection", _FakeSoakConn),
+        ):
+            rec = soak_mod.run_endurance_live(
+                "https://127.0.0.1:18443/v1",
+                "default",
+                hours=1.0,
+                qps=0.06,
+                bin_seconds=300.0,
+                insecure_tls=True,
+            )
+        self.assertEqual(rec["verdict"], "PASS", rec.get("checks"))
 
 
 class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):

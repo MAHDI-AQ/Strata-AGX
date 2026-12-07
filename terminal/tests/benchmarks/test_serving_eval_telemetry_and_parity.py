@@ -507,3 +507,51 @@ class TestBaseCloneProbe(unittest.TestCase):
         self.assertEqual(rc, 0)
         rc8 = suite_a.main(["--base-url", "https://127.0.0.1:18443/v1", "--model", "default", "--base-clone-8way", "--mode", "dry-plan"])
         self.assertEqual(rc8, 0)
+
+    def test_send_base_clone_request_direct_http_mock(self) -> None:
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"content":"TAG_CLONE_xyz_0"}}]}',
+            b'data: {"choices":[],"usage":{"prompt_tokens":100000,"prompt_tokens_details":{"cached_tokens":99950}}}',
+            b'data: [DONE]',
+        ]
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self) -> None:
+                self._idx = 0
+
+            def readline(self) -> bytes:
+                if self._idx >= len(sse_lines):
+                    return b""
+                out = sse_lines[self._idx]
+                self._idx += 1
+                return out
+
+        class _FakeConn:
+            sock = None
+
+            def __init__(self, *_a, **_kw) -> None:
+                pass
+
+            def request(self, *_a, **_kw) -> None:
+                pass
+
+            def getresponse(self) -> _FakeResp:
+                return _FakeResp()
+
+            def close(self) -> None:
+                pass
+
+        with patch.object(suite_a.http.client, "HTTPSConnection", _FakeConn):
+            res = suite_a._send_base_clone_request(
+                "https://127.0.0.1:18443/v1",
+                "default",
+                [{"role": "user", "content": "hi"}],
+                session_id="baseclone_xyz_w0",
+                insecure_tls=True,
+            )
+        self.assertEqual(res["status_code"], 200)
+        self.assertEqual(res["text"], "TAG_CLONE_xyz_0")
+        self.assertEqual(res["cached_tokens"], 99950)
+        self.assertGreaterEqual(res["ttft_ms"], 0.0)
