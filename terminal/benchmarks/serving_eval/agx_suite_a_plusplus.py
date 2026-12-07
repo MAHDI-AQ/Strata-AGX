@@ -1335,6 +1335,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.base_clone_4way or args.base_clone_8way:
         ways = 8 if args.base_clone_8way else 4
         base_tokens = 65536 if args.base_clone_8way else 100000
+        if args.mode == "dry-plan":
+            plan = {
+                "mode": "dry-plan",
+                "suite": f"base_clone_{ways}way",
+                "gateway_base_url": clean_base,
+                "model": args.model,
+                "ways": ways,
+                "base_tokens": base_tokens,
+            }
+            print(json.dumps(plan, indent=2))
+            return 0
         api_key = ""
         if args.api_key_file and args.api_key_file.is_file():
             api_key = args.api_key_file.read_text(encoding="utf-8").strip()
