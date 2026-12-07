@@ -950,6 +950,79 @@ class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
             self.assertEqual(receipt["schema_version"], RECEIPT_SCHEMA_VERSION)
             _dt.datetime.fromisoformat(receipt["timestamp_utc"].replace("Z", "+00:00"))
 
+
+    def test_parse_aiperf_real_nested_jsonl_filters_warmup_and_computes_stability(self) -> None:
+        from benchmarks.serving_eval.aiperf_w1_w4_runner import parse_aiperf_export_jsonl
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            jsonl_path = work / "profile_export.jsonl"
+            rows = [
+                {
+                    "metadata": {
+                        "benchmark_phase": "warmup",
+                        "request_start_ns": 1000_000_000_000,
+                        "request_end_ns": 1001_000_000_000,
+                    },
+                    "metrics": {
+                        "time_to_first_token": {"value": 99999.0, "unit": "ms"},
+                        "inter_token_latency": {"value": 5.0, "unit": "ms"},
+                        "usage_prompt_tokens": {"value": 3000, "unit": "tokens"},
+                        "usage_prompt_cache_read_tokens": {"value": 0, "unit": "tokens"},
+                    },
+                },
+                {
+                    "metadata": {
+                        "benchmark_phase": "profiling",
+                        "request_start_ns": 2000_000_000_000,
+                        "request_end_ns": 2000_500_000_000,
+                    },
+                    "metrics": {
+                        "time_to_first_token": {"value": 320.0, "unit": "ms"},
+                        "inter_token_latency": {"value": 7.5, "unit": "ms"},
+                        "usage_prompt_tokens": {"value": 4000, "unit": "tokens"},
+                        "usage_prompt_cache_read_tokens": {"value": 3800, "unit": "tokens"},
+                    },
+                },
+                {
+                    "metadata": {
+                        "benchmark_phase": "profiling",
+                        "request_start_ns": 2002_000_000_000,
+                        "request_end_ns": 2002_400_000_000,
+                    },
+                    "metrics": {
+                        "time_to_first_token": {"value": 950.0, "unit": "ms"},
+                        "inter_token_latency": {"value": 8.0, "unit": "ms"},
+                        "usage_prompt_tokens": {"value": 4000, "unit": "tokens"},
+                        "usage_prompt_cache_read_tokens": {"value": 0, "unit": "tokens"},
+                    },
+                },
+            ]
+            jsonl_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            parsed = parse_aiperf_export_jsonl(jsonl_path)
+            self.assertEqual(len(parsed), 2)
+            self.assertTrue(parsed[0]["is_warm"])
+            self.assertFalse(parsed[1]["is_warm"])
+            self.assertAlmostEqual(parsed[0]["ttft_ms"], 320.0)
+            self.assertAlmostEqual(parsed[1]["ttft_ms"], 950.0)
+
+            res = parse_aiperf_export_json(
+                {
+                    "records": {
+                        "time_to_first_token": {"unit": "ms", "p50": 320.0, "p95": 950.0, "p99": 950.0},
+                        "inter_token_latency": {"unit": "ms", "p50": 7.5, "p95": 8.0, "p99": 8.0},
+                        "request_throughput": {"avg": 0.44},
+                        "request_count": {"avg": 2},
+                        "error_request_count": {"avg": 0},
+                    },
+                    "per_request_outcomes": parsed,
+                },
+                WORKLOAD_PROFILES["W1"],
+                offered_qps=0.50,
+            )
+            self.assertEqual(res["n_steady"], 2)
+            self.assertEqual(res["n_passed_slo"], 2)
+            self.assertGreaterEqual(res["queue_stability_ratio"], 0.99)
+
     def test_aiperf_ca_cert_mount_and_env_file(self) -> None:
         w4 = WORKLOAD_PROFILES["W4"]
         fake_export = {
