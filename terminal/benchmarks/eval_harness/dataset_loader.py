@@ -751,6 +751,85 @@ def hydrate_locodiff_cache(
                 pass
 
 
+TRACK4_SUBSET_FILES: dict[str, tuple[str, ...]] = {
+    "ai4math/mathvista": (
+        "data/testmini-00000-of-00001-725687bf7a18d64b.parquet",
+    ),
+    "rmt-team/babilong": (
+        "data/qa1/64k.json",
+        "data/qa1/128k.json",
+        "data/qa2/64k.json",
+        "data/qa3/64k.json",
+        "data/qa4/64k.json",
+        "data/qa5/64k.json",
+    ),
+    "facebook/bigobench": (
+        "data/complexity_labels_full/complexity_labels_full_0-49.jsonl",
+        "data/complexity_labels_full/complexity_labels_full_50-99.jsonl",
+        "data/complexity_labels_full/complexity_labels_full_100-149.jsonl",
+    ),
+    "opengvlab/mm-niah": (
+        "mm_niah_test/annotations/retrieval-text.jsonl",
+        "mm_niah_test/annotations/counting-text.jsonl",
+    ),
+}
+
+
+def hydrate_track4_subset_caches(
+    cache_root: Path,
+    *,
+    dataset_keys: tuple[str, ...] | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    timeout_s: float = 60.0,
+) -> dict[str, Path]:
+    """Download bounded Track 4 subset files (parquet/json/jsonl) at pinned revisions in <60s."""
+    manifest = load_manifest_lock(manifest_path)
+    targets = dataset_keys or tuple(TRACK4_SUBSET_FILES.keys())
+    out_dirs: dict[str, Path] = {}
+    root = Path(cache_root).expanduser()
+
+    for ds_key in targets:
+        if ds_key not in TRACK4_SUBSET_FILES:
+            raise KeyError(f"No bounded subset file list for {ds_key!r}")
+        entry = manifest["datasets"].get(ds_key)
+        if not isinstance(entry, Mapping):
+            raise KeyError(f"Dataset {ds_key!r} is not pinned in {manifest_path}")
+        repo_id = str(entry["repo_id"])
+        revision = str(entry["revision"])
+        source_type = str(entry["source_type"])
+        ds_dir = _dataset_cache_subdir(root, ds_key, revision)
+        ds_dir.mkdir(parents=True, exist_ok=True)
+
+        for rel_path in TRACK4_SUBSET_FILES[ds_key]:
+            url = f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{rel_path}"
+            req = urllib.request.Request(url, headers={"User-Agent": "strata-eval-hydrator/1.0"})
+            dest = ds_dir / Path(rel_path).name
+            if rel_path.endswith(".json"):
+                dest = ds_dir / f"{Path(rel_path).parent.name}_{Path(rel_path).name}l"
+                raw_bytes = urllib.request.urlopen(req, timeout=timeout_s).read()
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+                rows = parsed if isinstance(parsed, list) else parsed.get("data", [parsed])
+                dest.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+            else:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp, dest.open("wb") as out_f:
+                    while True:
+                        chunk = resp.read(1 << 16)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+
+        pin_payload = {
+            "dataset": ds_key,
+            "repo_id": repo_id,
+            "revision": revision,
+            "source_type": source_type,
+            "split": str(entry.get("split") or "test"),
+        }
+        (ds_dir / "manifest_pin.json").write_text(json.dumps(pin_payload, indent=2) + "\n", encoding="utf-8")
+        out_dirs[ds_key] = ds_dir
+    return out_dirs
+
+
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pinned offline eval dataset loader & hydrator.")
     parser.add_argument(
@@ -775,6 +854,11 @@ def _main(argv: list[str] | None = None) -> int:
         ds_dir = hydrate_locodiff_cache(args.cache_dir, tarball_path=args.tarball)
         rows = load_pinned_task_rows("abanteai/locodiff-bench", cache_root=args.cache_dir)
         print(f"Hydrated {len(rows)} LoCoDiff-bench rows into {ds_dir}")
+        return 0
+    if args.hydrate_track4_subsets:
+        dirs = hydrate_track4_subset_caches(args.cache_dir)
+        for k, d in dirs.items():
+            print(f"Hydrated {k} -> {d}")
         return 0
     parser.print_help()
     return 1
