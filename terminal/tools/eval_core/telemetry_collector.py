@@ -1,7 +1,9 @@
 """Shared fail-closed hardware & serving telemetry collector for Strata-AGX gates."""
 from __future__ import annotations
 
+import base64
 import datetime as _dt
+import json
 import os
 import re
 import subprocess
@@ -157,13 +159,108 @@ def default_proc_reader(pid: int | None = None) -> dict[str, Any]:
     }
 
 
-def default_journalctl_xids(t_start_epoch: float, t_end_epoch: float) -> tuple[bool, list[str]]:
-    """Query `journalctl -k` over `[t_start, t_end]` for `NVRM: Xid` events."""
+_REMOTE_PROBE_PY = """
+import json, os, sys, urllib.request
+from pathlib import Path
+
+urls = json.loads(sys.argv[1])
+metrics = {}
+metrics_errors = {}
+for key, url in urls.items():
+    try:
+        with urllib.request.urlopen(url, timeout=2.0) as resp:
+            metrics[key] = resp.read().decode("utf-8", errors="replace")
+    except Exception as exc:
+        metrics_errors[key] = type(exc).__name__
+
+pid = None
+pids = []
+proc_root = Path("/proc")
+if proc_root.is_dir():
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if (entry / "comm").read_text(encoding="utf-8", errors="replace").strip() == "strata-host":
+                pids.append(int(entry.name))
+        except OSError:
+            continue
+if pids:
+    pid = min(pids)
+
+proc_info = {"pid": pid, "vm_rss_kb": 0, "vm_swap_kb": 0, "cgroup_memory_high": None}
+if pid is not None:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if line.startswith("VmRSS:") and len(parts) >= 2 and parts[1].isdigit():
+                proc_info["vm_rss_kb"] = int(parts[1])
+            elif line.startswith("VmSwap:") and len(parts) >= 2 and parts[1].isdigit():
+                proc_info["vm_swap_kb"] = int(parts[1])
+    except OSError:
+        proc_info["pid"] = None
+    if proc_info["pid"] is not None:
+        try:
+            for line in Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split(":", 2)
+                if len(parts) == 3 and parts[2].startswith("/"):
+                    rel = parts[2].lstrip("/")
+                    mem_high = Path("/sys/fs/cgroup") / rel / "memory.high"
+                    if mem_high.is_file():
+                        proc_info["cgroup_memory_high"] = mem_high.read_text(encoding="utf-8", errors="replace").strip()
+                        break
+        except OSError:
+            pass
+
+print(json.dumps({"metrics": metrics, "metrics_errors": metrics_errors, "proc": proc_info}))
+""".strip()
+
+
+def default_ssh_probe(
+    ssh_host: str,
+    urls: Mapping[str, str],
+    *,
+    timeout: float = 10.0,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Run one bounded SSH command to scrape localhost metrics, `/proc`, and cgroup `memory.high`."""
+    b64 = base64.b64encode(_REMOTE_PROBE_PY.encode("utf-8")).decode("ascii")
+    urls_b64 = base64.b64encode(json.dumps(dict(urls)).encode("utf-8")).decode("ascii")
+    remote_cmd = (
+        "python3 -c \"import base64,sys;"
+        f"sys.argv=['probe',base64.b64decode('{urls_b64}').decode()];"
+        f"exec(base64.b64decode('{b64}').decode())\""
+    )
+    cmd = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_host, remote_cmd]
+    run_fn = runner or subprocess.run
+    proc = run_fn(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ssh_probe_failed:rc={proc.returncode}")
+    data = json.loads(proc.stdout)
+    if not isinstance(data, dict):
+        raise ValueError("ssh_probe_invalid_json")
+    return data
+
+
+def default_journalctl_xids(
+    t_start_epoch: float,
+    t_end_epoch: float,
+    *,
+    ssh_host: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[bool, list[str]]:
+    """Query `journalctl -k` over `[t_start, t_end]` for `NVRM: Xid` events (optionally over SSH)."""
     start_arg = f"@{int(t_start_epoch)}"
     end_arg = f"@{int(t_end_epoch) + 1}"
-    cmd = ["journalctl", "-k", "--since", start_arg, "--until", end_arg, "-o", "cat", "--no-pager"]
+    j_cmd = ["journalctl", "-k", "--since", start_arg, "--until", end_arg, "-o", "cat", "--no-pager"]
+    cmd = (
+        ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_host, *j_cmd]
+        if ssh_host
+        else j_cmd
+    )
+    run_fn = runner or subprocess.run
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        proc = run_fn(cmd, capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False, []
     if proc.returncode != 0:
@@ -194,9 +291,11 @@ class TelemetryCollector:
         vram_floor_mib: float = 600.0,
         require_strata_proc: bool = True,
         require_9407: bool = False,
+        ssh_host: str | None = None,
         fetch_fn: Callable[[str, float], str] | None = None,
         proc_reader: Callable[[], Mapping[str, Any]] | None = None,
         journalctl_fn: Callable[[float, float], tuple[bool, list[str]]] | None = None,
+        ssh_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ) -> None:
         self.url_9405 = url_9405
         self.url_19400 = url_19400
@@ -207,9 +306,17 @@ class TelemetryCollector:
         self.vram_floor_mib = float(vram_floor_mib)
         self.require_strata_proc = bool(require_strata_proc)
         self.require_9407 = bool(require_9407)
+        raw_ssh = ssh_host if ssh_host is not None else os.environ.get("AGX_TELEMETRY_SSH_HOST", "")
+        self.ssh_host = raw_ssh.strip() or None
+        self._custom_fetch = fetch_fn
+        self._custom_proc_reader = proc_reader
+        self._custom_journalctl = journalctl_fn
+        self._ssh_runner = ssh_runner
         self._fetch = fetch_fn or default_http_fetch
         self._proc_reader = proc_reader or default_proc_reader
-        self._journalctl = journalctl_fn or default_journalctl_xids
+        self._journalctl = journalctl_fn or (
+            lambda ts, te: default_journalctl_xids(ts, te, ssh_host=self.ssh_host, runner=self._ssh_runner)
+        )
 
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
@@ -223,11 +330,42 @@ class TelemetryCollector:
         now_epoch = time.time()
         now_mono = time.monotonic()
         errors: list[str] = []
+        fetch_fn = self._fetch
+        proc_fn = self._proc_reader
+
+        if self.ssh_host and self._custom_fetch is None and self._custom_proc_reader is None:
+            urls = {
+                self.url_9405: self.url_9405,
+                self.url_19400: self.url_19400,
+                self.url_9406: self.url_9406,
+                self.url_9407: self.url_9407,
+            }
+            try:
+                probe = default_ssh_probe(self.ssh_host, urls, runner=self._ssh_runner)
+                probe_metrics = probe.get("metrics") or {}
+                probe_errors = probe.get("metrics_errors") or {}
+                probe_proc = probe.get("proc") or {}
+
+                def _ssh_fetch(url: str, _timeout: float = 2.0) -> str:
+                    if url in probe_metrics:
+                        return str(probe_metrics[url])
+                    raise RuntimeError(str(probe_errors.get(url, "ssh_metric_missing")))
+
+                fetch_fn = _ssh_fetch
+                proc_fn = lambda: dict(probe_proc)  # noqa: E731
+            except Exception as exc:
+                err_name = type(exc).__name__
+
+                def _ssh_fail(_url: str, _timeout: float = 2.0) -> str:
+                    raise RuntimeError(f"ssh_probe_failed:{err_name}")
+
+                fetch_fn = _ssh_fail
+                proc_fn = lambda: {"pid": None, "vm_rss_kb": 0, "vm_swap_kb": 0, "cgroup_memory_high": None}  # noqa: E731
 
         core_temps: dict[str, float] = {}
         vram_temps: dict[str, float] = {}
         try:
-            text_9405 = self._fetch(self.url_9405, 2.0)
+            text_9405 = fetch_fn(self.url_9405, 2.0)
             for name, labels, val in parse_prometheus_text(text_9405):
                 gpu = labels.get("gpu", "0")
                 if name == "gpu_core_temp_celsius":
@@ -242,7 +380,7 @@ class TelemetryCollector:
         fb_free: dict[str, float] = {}
         dcgm_xid_sticky: dict[str, int] = {}
         try:
-            text_19400 = self._fetch(self.url_19400, 2.0)
+            text_19400 = fetch_fn(self.url_19400, 2.0)
             for name, labels, val in parse_prometheus_text(text_19400):
                 gpu = labels.get("gpu", "0")
                 if name == "DCGM_FI_DEV_FB_FREE":
@@ -256,7 +394,7 @@ class TelemetryCollector:
 
         pcie_mb_s: list[float] = []
         try:
-            text_9406 = self._fetch(self.url_9406, 2.0)
+            text_9406 = fetch_fn(self.url_9406, 2.0)
             for name, _labels, val in parse_prometheus_text(text_9406):
                 if name == "pcie_throughput_mb_s":
                     pcie_mb_s.append(val)
@@ -265,12 +403,12 @@ class TelemetryCollector:
 
         exporter_9407: dict[str, float] = {}
         try:
-            exporter_9407 = query_exporter_9407(self.url_9407, timeout=2.0, fetch_fn=self._fetch)
+            exporter_9407 = query_exporter_9407(self.url_9407, timeout=2.0, fetch_fn=fetch_fn)
         except Exception as exc:
             if self.require_9407:
                 errors.append(f"scrape_9407_failed:{type(exc).__name__}")
 
-        proc_info = dict(self._proc_reader())
+        proc_info = dict(proc_fn())
         sample = {
             "timestamp_epoch": now_epoch,
             "monotonic_s": now_mono,
@@ -460,17 +598,21 @@ def collect_hardware_safety(
     duration_s: float = 0.0,
     poll_interval_s: float = 20.0,
     require_strata_proc: bool = True,
+    ssh_host: str | None = None,
     fetch_fn: Callable[[str, float], str] | None = None,
     proc_reader: Callable[[], Mapping[str, Any]] | None = None,
     journalctl_fn: Callable[[float, float], tuple[bool, list[str]]] | None = None,
+    ssh_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     """Collect a bounded fail-closed `hardware_safety` snapshot over `duration_s`."""
     collector = TelemetryCollector(
         poll_interval_s=poll_interval_s,
         require_strata_proc=require_strata_proc,
+        ssh_host=ssh_host,
         fetch_fn=fetch_fn,
         proc_reader=proc_reader,
         journalctl_fn=journalctl_fn,
+        ssh_runner=ssh_runner,
     )
     collector.start()
     if duration_s > 0.0:

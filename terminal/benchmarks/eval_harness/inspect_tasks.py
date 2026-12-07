@@ -13,6 +13,8 @@ Enforces:
 """
 from __future__ import annotations
 
+import ast
+import base64
 import hashlib
 import json
 import keyword
@@ -718,6 +720,7 @@ def build_inspect_docker_command(
     context_tokens: int | None = None,
     network_none: bool = False,
     container_name: str | None = None,
+    hf_home_dir: Path | None = None,
     env_file: Path | None = None,
     ca_cert_path: Path | None = None,
     docker_image: str = "mf-agx-eval-offbox:py312",
@@ -760,6 +763,16 @@ def build_inspect_docker_command(
         "-v",
         f"{log_dir.resolve()}:/logs",
     ]
+    raw_hf = str(hf_home_dir) if hf_home_dir is not None else os.environ.get("HF_HOME", "").strip()
+    if raw_hf and Path(raw_hf).expanduser().is_dir():
+        cmd.extend([
+            "-v",
+            f"{Path(raw_hf).expanduser().resolve()}:/hf-cache:ro",
+            "-e",
+            "HF_HOME=/hf-cache",
+            "-e",
+            "HF_HUB_OFFLINE=1",
+        ])
     resolved_ca = resolve_gateway_ca_cert(ca_cert_path)
     if resolved_ca is not None:
         cmd.extend([
@@ -827,6 +840,7 @@ def run_inspect_suite(
     max_tokens: int = 4096,
     limit: int | None = None,
     context_tokens: int | None = None,
+    hf_home_dir: Path | None = None,
     api_key: str = "",
     ca_cert_path: Path | None = None,
     docker_image: str = "mf-agx-eval-offbox:py312",
@@ -861,6 +875,7 @@ def run_inspect_suite(
             limit=limit,
             context_tokens=context_tokens,
             container_name=cname,
+            hf_home_dir=hf_home_dir,
             env_file=env_path,
             ca_cert_path=ca_cert_path,
             docker_image=docker_image,
@@ -1339,17 +1354,47 @@ def extract_hle_confidence(completion: str) -> float | None:
     return min(1.0, max(0.0, val / 100.0))
 
 
+def _extract_image_data_uris(row: Mapping[str, Any]) -> list[str]:
+    """Extract data URIs from `image_base64` or HF Image struct dicts (`decoded_image`, `image`, `image_1..7`)."""
+    uris: list[str] = []
+    b64 = str(row.get("image_base64") or "").strip()
+    if b64:
+        uris.append(b64 if b64.startswith("data:") else f"data:image/png;base64,{b64}")
+    for key in ("decoded_image", "image", *(f"image_{i}" for i in range(1, 8))):
+        val = row.get(key)
+        if isinstance(val, Mapping) and isinstance(val.get("bytes"), (bytes, bytearray)) and val["bytes"]:
+            raw_bytes = bytes(val["bytes"])
+            mime = "image/jpeg" if raw_bytes[:2] == b"\xff\xd8" else "image/png"
+            uris.append(f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}")
+    return uris
+
+
 def _make_vision_samples(rows: list[dict[str, Any]], *, id_key: str, q_key: str, ans_key: str) -> list[Sample]:
     samples: list[Sample] = []
     for idx, r in enumerate(rows):
-        prompt_txt = str(r[q_key])
-        b64 = str(r.get("image_base64") or "").strip()
-        if INSPECT_AI_AVAILABLE and b64:
+        ctx = str(r.get("context") or "").strip()
+        q_txt = str(r[q_key])
+        prompt_txt = f"{ctx}\n\n{q_txt}" if ctx else q_txt
+        raw_opts = r.get("options") or r.get("choices")
+        if isinstance(raw_opts, str):
+            try:
+                raw_opts = json.loads(raw_opts)
+            except ValueError:
+                try:
+                    raw_opts = ast.literal_eval(raw_opts)
+                except (ValueError, SyntaxError):
+                    raw_opts = None
+        if isinstance(raw_opts, list) and raw_opts:
+            opts_lines = "\n".join(f"{chr(ord('A') + i)}) {opt}" for i, opt in enumerate(raw_opts))
+            prompt_txt = f"{prompt_txt}\n\n{opts_lines}\n\nAnswer with the option letter."
+
+        img_uris = _extract_image_data_uris(r)
+        if INSPECT_AI_AVAILABLE and img_uris:
             msg_in: Any = [
                 ChatMessageUser(
                     content=[
                         ContentText(text=prompt_txt),
-                        ContentImage(image=f"data:image/png;base64,{b64}"),
+                        *(ContentImage(image=uri) for uri in img_uris),
                     ]
                 )
             ]
@@ -1359,7 +1404,7 @@ def _make_vision_samples(rows: list[dict[str, Any]], *, id_key: str, q_key: str,
                     "role": "user",
                     "content": [
                         {"type": "text", "text": prompt_txt},
-                        *([{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}] if b64 else []),
+                        *({"type": "image_url", "image_url": {"url": uri}} for uri in img_uris),
                     ],
                 }
             ]
@@ -1411,10 +1456,19 @@ def agx_bfcl_multiturn_task(cache_dir: str | None = None, limit: int = 150) -> T
     """Wave 2B: BFCL v3/v4 multi-turn (`base`, `miss_func`, `miss_param`, `long_context`, `live_parallel`, `N>=150`)."""
     rows = load_bfcl_multiturn_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
     samples = [
-        Sample(id=r["task_id"], input=r["messages"], target="tool_call_schema_adherence", metadata={"category": r["category"], "expected_schema": r["json_schema"], "allowed_tool_names": [t.get("name") for t in r["tools"] if isinstance(t, Mapping)]})
+        Sample(
+            id=r["task_id"],
+            input=_format_bfcl_prompt(r),
+            target="strict_schema",
+            metadata={
+                "category": r["category"],
+                "json_schema": r["json_schema"],
+                "allowed_tools": [str(t["name"]) for t in r["tools"] if isinstance(t, Mapping) and t.get("name")],
+            },
+        )
         for r in rows
     ]
-    return Task(dataset=MemoryDataset(samples, name="agx_bfcl_multiturn"), solver=[generate()], scorer=deterministic_bfcl_schema_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "gorilla-llm/bfcl"})
+    return Task(dataset=MemoryDataset(samples, name="agx_bfcl_multiturn"), solver=[generate()], scorer=deterministic_schema_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "gorilla-llm/bfcl"})
 
 
 @task
@@ -1469,7 +1523,11 @@ def agx_graphwalks_task(cache_dir: str | None = None, limit: int = 100) -> Task:
 def agx_longbench_v2_task(cache_dir: str | None = None, limit: int = 200) -> Task:
     """Wave 3A: LongBench v2 (`200`, max_conn=2 on >=200K)."""
     rows = load_deep_context_samples("thudm/longbench-v2", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
-    samples = [Sample(id=str(r["_id"]), input=f"{r['context']}\n\nQuestion: {r['question']}", target=str(r["answer"])) for r in rows]
+    samples: list[Sample] = []
+    for r in rows:
+        opts = [f"{lbl}) {r[f'choice_{lbl}']}" for lbl in ("A", "B", "C", "D") if r.get(f"choice_{lbl}") is not None]
+        opts_txt = ("\n" + "\n".join(opts) + "\n\nAnswer with the option letter.") if opts else ""
+        samples.append(Sample(id=str(r["_id"]), input=f"{r['context']}\n\nQuestion: {r['question']}{opts_txt}", target=str(r["answer"])))
     return Task(dataset=MemoryDataset(samples, name="agx_longbench_v2"), solver=[generate()], scorer=deterministic_mmlu_pro_scorer(), metadata={"tier": 3, "wave": "3A", "dataset": "thudm/longbench-v2", "max_connections_cap": 2})
 
 
@@ -1501,7 +1559,11 @@ def agx_agentdojo_task(cache_dir: str | None = None, limit: int = 120) -> Task:
 def agx_multi_if_task(cache_dir: str | None = None, limit: int = 200) -> Task:
     """Wave 3A: Multi-IF (`200` 3-turn deterministic constraint adherence)."""
     rows = load_deep_context_samples("facebook/multi-if", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
-    samples = [Sample(id=str(r["key"]), input=str(r["turn_1_prompt"]), target="multi_if_strict", metadata={"instruction_id_list": r["instruction_id_list"]}) for r in rows]
+    samples = []
+    for r in rows:
+        raw_kw = r.get("kwargs") or []
+        kw_list = [json.loads(k) if isinstance(k, str) else (dict(k) if isinstance(k, Mapping) else {}) for k in raw_kw]
+        samples.append(Sample(id=str(r["key"]), input=str(r["turn_1_prompt"]), target="multi_if_strict", metadata={"instruction_id_list": r["instruction_id_list"], "kwargs": kw_list}))
     return Task(dataset=MemoryDataset(samples, name="agx_multi_if"), solver=[generate()], scorer=deterministic_ifeval_scorer(), metadata={"tier": 2, "wave": "3A", "dataset": "facebook/multi-if"})
 
 

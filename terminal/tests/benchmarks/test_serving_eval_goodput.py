@@ -237,6 +237,143 @@ class TestGoodputSchedulesAndScoring(unittest.TestCase):
 
 
 class TestQpsKneeAndAbaDrift(unittest.TestCase):
+
+    def test_conditioned_poisson_schedule_exact_span_and_stability(self) -> None:
+        for wname in ("W1", "W2", "W3", "W4"):
+            prof = WORKLOAD_PROFILES[wname]
+            sched = generate_poisson_schedule(prof, 0.05, n_steady_requests=100, n_warmup_requests=30, seed=42)
+            steady = sched[max(30, prof.session_pool_size):]
+            self.assertEqual(len(steady), 100)
+            span = steady[-1].arrival_offset_s - steady[0].arrival_offset_s
+            self.assertAlmostEqual(span, 99.0 / 0.05, places=6)
+
+        w1 = WORKLOAD_PROFILES["W1"]
+        ok_outcomes = [
+            RequestOutcome(
+                req_id=f"r{i}",
+                session_id="s0",
+                is_warm=True,
+                status_code=200,
+                ttft_ms=250.0,
+                itl_p95_ms=13.0,
+                total_ms=500.0,
+                completion_tokens=64,
+                recalled_tag=True,
+            )
+            for i in range(100)
+        ]
+        fast_timings = [(i * 20.0, i * 20.0 + 0.66) for i in range(100)]
+        fast_pt = score_goodput_point(
+            w1,
+            offered_qps=0.05,
+            outcomes=ok_outcomes,
+            steady_window_s=1980.66,
+            steady_timings=fast_timings,
+        )
+        self.assertTrue(fast_pt["pacing_fidelity_ok"])
+        self.assertGreaterEqual(fast_pt["queue_stability_ratio"], 0.999)
+
+        # Sub-SLO linear drift: 0.5s -> 15.0s over T_offered=125s -> fails < 0.98
+        drift_timings = [(i * 1.25, i * 1.25 + (0.5 + 14.5 * (i / 99.0))) for i in range(100)]
+        backlogged_pt = score_goodput_point(
+            w1,
+            offered_qps=0.80,
+            outcomes=ok_outcomes,
+            steady_window_s=140.0,
+            steady_timings=drift_timings,
+        )
+        self.assertLess(backlogged_pt["queue_stability_ratio"], 0.98)
+
+        # BADMIT warm overtaking cold: item[98] cold 30s finishes after item[99] warm 3s (zero queue)
+        w4 = WORKLOAD_PROFILES["W4"]
+        w4_outcomes = [
+            RequestOutcome(
+                req_id=f"r{i}",
+                session_id="s0",
+                is_warm=(i != 98 and i != 0),
+                status_code=200,
+                ttft_ms=250.0 if (i != 98 and i != 0) else 28000.0,
+                itl_p95_ms=13.0,
+                total_ms=3000.0 if (i != 98 and i != 0) else 30000.0,
+                completion_tokens=64,
+                recalled_tag=True,
+                prompt_tokens=340000,
+                cached_tokens=339000 if (i != 98 and i != 0) else 0,
+            )
+            for i in range(100)
+        ]
+        w4_timings = [
+            (i * 2.0, i * 2.0 + (29.8 if i == 0 else (30.0 if i == 98 else 3.0)))
+            for i in range(100)
+        ]
+        w4_overtake_pt = score_goodput_point(
+            w4,
+            offered_qps=0.50,
+            outcomes=w4_outcomes,
+            steady_window_s=226.0,
+            steady_timings=w4_timings,
+        )
+        self.assertGreaterEqual(w4_overtake_pt["queue_stability_ratio"], 0.995)
+
+        # Multi-rung W4 (65K cold 3.5s + 400K cold 28.0s + 65K warm 1.5s, 0 queue): no false fail
+        w4_mixed_outcomes = []
+        w4_mixed_timings = []
+        for i in range(24):
+            if i == 23 or i == 10:
+                ptok, warm, lat = 400000, False, (28.0 if i == 23 else 27.8)
+            elif i % 3 == 0:
+                ptok, warm, lat = 65536, False, 3.5
+            else:
+                ptok, warm, lat = 65536, True, 1.5
+            w4_mixed_outcomes.append(
+                RequestOutcome(
+                    req_id=f"m{i}",
+                    session_id=f"s{i % 4}",
+                    is_warm=warm,
+                    status_code=200,
+                    ttft_ms=(lat - 0.5) * 1000.0,
+                    itl_p95_ms=13.0,
+                    total_ms=lat * 1000.0,
+                    completion_tokens=64,
+                    recalled_tag=True,
+                    prompt_tokens=ptok,
+                    cached_tokens=ptok - 256 if warm else 0,
+                )
+            )
+            w4_mixed_timings.append((i * 20.0, i * 20.0 + lat))
+        w4_mixed_pt = score_goodput_point(
+            w4,
+            offered_qps=0.05,
+            outcomes=w4_mixed_outcomes,
+            steady_window_s=488.0,
+            steady_timings=w4_mixed_timings,
+        )
+        self.assertGreaterEqual(w4_mixed_pt["queue_stability_ratio"], 0.995)
+
+        dropped = list(ok_outcomes)
+        for j in range(5):
+            dropped[j] = RequestOutcome(
+                req_id=f"r{j}",
+                session_id="s0",
+                is_warm=True,
+                status_code=503,
+                ttft_ms=None,
+                itl_p95_ms=None,
+                total_ms=100.0,
+                completion_tokens=0,
+                recalled_tag=False,
+                error="503",
+            )
+        dropped_timings = [(i * 2.0, i * 2.0 + 0.5) for i in range(100)]
+        dropped_pt = score_goodput_point(
+            w1,
+            offered_qps=0.50,
+            outcomes=dropped,
+            steady_window_s=198.5,
+            steady_timings=dropped_timings,
+        )
+        self.assertLess(dropped_pt["queue_stability_ratio"], 0.98)
+
     def test_find_qps_knee_bisects_within_0_05_step(self) -> None:
         # True knee is at 0.62 QPS: above 0.62 QPS ITL exceeds 1.5x unloaded (20ms -> >30ms)
         def synth_eval(rate: float) -> dict[str, float | str | int]:
@@ -520,6 +657,20 @@ class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
             )
             self.assertIn("ignore_eos:true", cmd)
             self.assertIn("--no-server-metrics", cmd)
+            self.assertIn("--cap-drop", cmd)
+            self.assertIn("no-new-privileges", cmd)
+            self.assertIn("--pids-limit", cmd)
+            insecure_cmd = build_aiperf_docker_command(
+                base_url="https://127.0.0.1:18443/v1",
+                model="default",
+                profile=w4,
+                offered_qps=0.4,
+                steady_requests=40,
+                warmup_requests=10,
+                mount_dir=work,
+                insecure_tls=True,
+            )
+            self.assertIn("AIPERF_HTTP_SSL_VERIFY=false", insecure_cmd)
             self.assertIn('if [ -n "${OPENAI_API_KEY:-}" ]; then exec aiperf profile --api-key "$OPENAI_API_KEY" "$@";', " ".join(cmd))
             self.assertIn("/tmp/combined-ca.crt", " ".join(cmd))
             self.assertNotIn("8096", " ".join(cmd))
