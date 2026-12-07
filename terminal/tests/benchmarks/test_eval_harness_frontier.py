@@ -200,6 +200,17 @@ def test_run_tier_mode_run_fail_closed_and_aa_wiring(tmp_path: Path) -> None:
     assert "princeton-nlp/SWE-bench_Verified" in joined_3b
     assert "run_agent_trial.py" in joined_3b
 
+    # Multi-line indent=2 stdout receipt with nested metrics triggers fail-closed NO_GO
+    multiline_receipt = json.dumps({"metrics": {"cold_prefill_fallbacks": 2, "cached_tokens_mismatch": 1}}, indent=2)
+    res_ml = execute_tier_run(
+        p_aa,
+        runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, multiline_receipt, ""),
+        telemetry_fn=_good_telemetry,
+    )
+    assert res_ml["verdict"] == "NO_GO"
+    assert "cold_prefill_fallbacks_gt_zero" in res_ml["fail_reasons"]
+    assert "cached_tokens_mismatch" in res_ml["fail_reasons"]
+
     # Clean execution + clean telemetry -> PASS + stats populated
     res_ok = execute_tier_run(
         p_aa,
@@ -281,7 +292,10 @@ def test_manifest_track4_loaders_fail_hard_and_offline_judge(tmp_path: Path) -> 
         cuda_device="2",
     )
     assert "CUDA_VISIBLE_DEVICES=2" in script
+    assert "systemctl stop" in script
     assert "while kill -0" in script
+    with pytest.raises(ValueError, match="no evaluator"):
+        grade_rubric_responses_offline([{"task_id": "missing_verdict"}], judge_info=info)
     with pytest.raises(ValueError):
         build_zero_nvml_judge_shell_script(judge_model_path="x", responses_jsonl="y", output_json="z", cuda_device="0")
 
