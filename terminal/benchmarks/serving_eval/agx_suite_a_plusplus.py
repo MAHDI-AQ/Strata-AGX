@@ -524,14 +524,23 @@ def run_suite_a_plusplus_live(
             if n % 500 == 0:
                 print(f"[suite_a++] probes_done={n}", file=sys.stderr, flush=True)
 
-    for b_key, b_tasks in tasks_by_bucket.items():
+    # V-SA2: Group by length_bucket so all 5-9 domains run concurrently per length tier
+    # (<=8 workers for <=100K, capped at <=2 workers for 131k_400k).
+    for lb in LENGTH_BUCKETS:
+        tier_items: list[tuple[str, int, SuiteAPlusTask, int, int]] = []
         target_n = max(1, tokens_per_task) if allow_small_n_mock else 1000
-        per_task_goal = max(1, math.ceil(target_n / len(b_tasks)))
-        ref_rows_all = (ref_data.get("bucket_ref") or {}).get(b_key, []) if ref_data is not None else []
-        is_deep = "131k_400k" in b_key
-        bucket_workers = min(max(1, int(concurrency)), 2 if is_deep else max(1, int(concurrency)), len(b_tasks))
+        for d in DOMAINS:
+            b_key = f"{d}__{lb}"
+            b_tasks = tasks_by_bucket[b_key]
+            per_task_goal = max(1, math.ceil(target_n / len(b_tasks)))
+            for t_idx, task_item in enumerate(b_tasks):
+                tier_items.append((b_key, t_idx, task_item, per_task_goal, target_n))
+        is_deep = lb == "131k_400k"
+        tier_workers = min(max(1, int(concurrency)), 2 if is_deep else max(1, int(concurrency)), len(tier_items))
 
-        def _run_bucket_task(t_idx: int, task_item: SuiteAPlusTask) -> tuple[list[tuple[Mapping[str, Any], Mapping[str, Any]]], list[dict[str, Any]]]:
+        def _run_bucket_task(
+            b_key: str, t_idx: int, task_item: SuiteAPlusTask, per_task_goal: int
+        ) -> tuple[str, list[tuple[Mapping[str, Any], Mapping[str, Any]]], list[dict[str, Any]]]:
             local_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
             local_ref: list[dict[str, Any]] = []
             scaled_p = max(32, int(round(task_item.prompt_tokens * prompt_scale)))
@@ -541,6 +550,7 @@ def run_suite_a_plusplus_live(
                 f"\n{task_item.seed_instruction}",
             )
             sess_hdrs = {"X-Session-ID": f"suite-app-{_nonce}-{task_item.task_id}"}
+            ref_rows_all = (ref_data.get("bucket_ref") or {}).get(b_key, []) if ref_data is not None else []
             if solo_logprobs:
                 reps = max(1, math.ceil(per_task_goal / max(1, tokens_per_task)))
                 ref_slice = [r for r in ref_rows_all if r.get("task_id", task_item.task_id) == task_item.task_id]
@@ -568,7 +578,17 @@ def run_suite_a_plusplus_live(
                             local_pairs.append((r_ref.logprobs_tokens[idx], r_cand.logprobs_tokens[idx]))
                     _note_probe()
             else:
-                # --batch 8 safe: static prefix at index 0 + rolling step/suffix at tail (preserves KV cache!)
+                # V-SA1: One max_tokens=2 seed (with_logprobs=False) populates C++ slot checkpoint + slot_held
+                # so subsequent max_tokens=1 logprob probes hit ~99.9% KV cache instead of 2.8s cold prefill.
+                if save_reference is not None:
+                    _chat_request(clean_ref_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                elif ref_data is not None:
+                    _chat_request(clean_cand_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                else:
+                    if clean_ref_url != clean_cand_url:
+                        _chat_request(clean_ref_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+                    _chat_request(clean_cand_url, static_prefix, 2, with_logprobs=False, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
+
                 rolling_suffix = ""
                 ref_slice = [r for r in ref_rows_all if r.get("task_id", task_item.task_id) == task_item.task_id]
                 if not ref_slice and ref_rows_all:
@@ -583,7 +603,7 @@ def run_suite_a_plusplus_live(
                         if r_ref.logprobs_tokens:
                             local_ref.append({"task_id": task_item.task_id, "lp": r_ref.logprobs_tokens[0], "text": r_ref.text})
                             local_pairs.append((r_ref.logprobs_tokens[0], r_ref.logprobs_tokens[0]))
-                            rolling_suffix += r_ref.text or " ."
+                            rolling_suffix = (rolling_suffix + (r_ref.text or " ."))[-64:]
                     elif ref_data is not None:
                         if step >= len(ref_slice):
                             break
@@ -591,29 +611,34 @@ def run_suite_a_plusplus_live(
                         r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         if r_cand.logprobs_tokens:
                             local_pairs.append((ref_entry["lp"], r_cand.logprobs_tokens[0]))
-                            rolling_suffix += str(ref_entry.get("text") or " .")
+                            rolling_suffix = (rolling_suffix + str(ref_entry.get("text") or " ."))[-64:]
                     else:
                         r_ref = _chat_request(clean_ref_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True}, extra_headers=sess_hdrs)
                         if r_ref.logprobs_tokens and r_cand.logprobs_tokens:
                             local_pairs.append((r_ref.logprobs_tokens[0], r_cand.logprobs_tokens[0]))
-                            rolling_suffix += r_ref.text or " ."
+                            rolling_suffix = (rolling_suffix + (r_ref.text or " ."))[-64:]
                     _note_probe()
-            return local_pairs, local_ref
+            return b_key, local_pairs, local_ref
 
-        if bucket_workers <= 1:
-            for t_idx, task_item in enumerate(b_tasks):
-                lp_list, lr_list = _run_bucket_task(t_idx, task_item)
-                bucket_pairs[b_key].extend(lp_list)
-                captured_bucket_ref[b_key].extend(lr_list)
+        if tier_workers <= 1:
+            for b_key, t_idx, task_item, per_task_goal, _tn in tier_items:
+                bk, lp_list, lr_list = _run_bucket_task(b_key, t_idx, task_item, per_task_goal)
+                bucket_pairs[bk].extend(lp_list)
+                captured_bucket_ref[bk].extend(lr_list)
         else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=bucket_workers) as bpool:
-                futs = [bpool.submit(_run_bucket_task, t_idx, task_item) for t_idx, task_item in enumerate(b_tasks)]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=tier_workers) as tpool:
+                futs = [
+                    tpool.submit(_run_bucket_task, b_key, t_idx, task_item, per_task_goal)
+                    for b_key, t_idx, task_item, per_task_goal, _tn in tier_items
+                ]
                 for fut in futs:
-                    lp_list, lr_list = fut.result(timeout=stall_timeout_s * max(1, per_task_goal) + 60.0)
-                    bucket_pairs[b_key].extend(lp_list)
-                    captured_bucket_ref[b_key].extend(lr_list)
-        bucket_pairs[b_key] = bucket_pairs[b_key][:target_n]
+                    bk, lp_list, lr_list = fut.result(timeout=stall_timeout_s * max(1, target_n) + 120.0)
+                    bucket_pairs[bk].extend(lp_list)
+                    captured_bucket_ref[bk].extend(lr_list)
+        for d in DOMAINS:
+            b_key = f"{d}__{lb}"
+            bucket_pairs[b_key] = bucket_pairs[b_key][:target_n]
 
     phase_b = evaluate_phase_b_bucket_logprobs(bucket_pairs, allow_small_n_mock=allow_small_n_mock)
 
