@@ -443,6 +443,7 @@ class TestBaseCloneProbe(unittest.TestCase):
                     "min_vram_free_mib": 1400.0,
                     "new_xids": 0,
                     "vm_swap_kb": 0,
+                    "sm89_disallowed_spills": 0,
                 }
         return _Col()
 
@@ -474,6 +475,7 @@ class TestBaseCloneProbe(unittest.TestCase):
             self.assertEqual(rec["metrics"]["base_tokens"], base_tok)
             self.assertEqual(rec["metrics"]["cross_session_bleed_count"], 0)
             self.assertGreater(rec["metrics"]["follower_cached_tokens_mean"], 0.0)
+            receipt_schema.validate_eval_receipt(rec, enforce_safety_pass=True)
 
     def test_base_clone_fails_closed_on_cross_session_bleed(self) -> None:
         def _bleed_req(msgs, sid):

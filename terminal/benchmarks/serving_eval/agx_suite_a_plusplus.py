@@ -1178,7 +1178,9 @@ def run_base_clone_probe(
     enforce_model_policy(model)
     nonce = run_nonce or uuid.uuid4().hex[:8]
     root_text = _synthesize_base_root(nonce, base_tokens)
+    leader_tag = f"TAG_CLONE_{nonce}_leader"
     tags = [f"TAG_CLONE_{nonce}_{i}" for i in range(ways)]
+    all_tags = [leader_tag, *tags]
     req_callable = request_fn or (
         lambda msgs, sid: _send_base_clone_request(
             clean_url,
@@ -1197,15 +1199,15 @@ def run_base_clone_probe(
         # Phase 1: Leader session seeds shared system root
         leader_msgs = [
             {"role": "system", "content": root_text},
-            {"role": "user", "content": f"Remember tag {tags[0]}. Reply with only the exact tag {tags[0]}."},
+            {"role": "user", "content": f"Remember tag {leader_tag}. Reply with only the exact tag {leader_tag}."},
         ]
         leader_res = dict(req_callable(leader_msgs, f"baseclone_{nonce}_leader"))
         leader_txt = str(leader_res.get("text", ""))
         leader_ok = (
             int(leader_res.get("status_code", 0)) == 200
             and not leader_res.get("error")
-            and tags[0] in leader_txt
-            and not any(tags[j] in leader_txt for j in range(1, ways))
+            and leader_tag in leader_txt
+            and not any(t in leader_txt for t in tags)
         )
 
         # Phase 2: Concurrent `ways` distinct sessions sharing exact system root
@@ -1217,7 +1219,7 @@ def run_base_clone_probe(
             res = dict(req_callable(msgs, f"baseclone_{nonce}_w{idx}"))
             txt = str(res.get("text", ""))
             recalled = tags[idx] in txt
-            bleed = any(tags[j] in txt for j in range(ways) if j != idx)
+            bleed = any(t in txt for t in all_tags if t != tags[idx])
             return {
                 "way_index": idx,
                 "status_code": int(res.get("status_code", 0)),
@@ -1243,8 +1245,8 @@ def run_base_clone_probe(
         {
             "status_code": int(leader_res.get("status_code", 0)),
             "error": leader_res.get("error"),
-            "recalled": tags[0] in leader_txt,
-            "bleed": any(tags[j] in leader_txt for j in range(1, ways)),
+            "recalled": leader_tag in leader_txt,
+            "bleed": any(t in leader_txt for t in tags),
         },
         *followers,
     ]
@@ -1282,6 +1284,12 @@ def run_base_clone_probe(
             "model": model,
             "ways": ways,
             "base_tokens": base_tokens,
+            "concurrency": ways,
+            "prompt_len": base_tokens,
+            "ignore_eos": False,
+            "temp": 0.0,
+            "seed": 42,
+            "flags_active": [f"base_clone_{ways}way"],
         },
         metrics={
             "checks": checks,
