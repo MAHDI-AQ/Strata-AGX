@@ -1022,6 +1022,23 @@ class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
             self.assertEqual(res["n_steady"], 2)
             self.assertEqual(res["n_passed_slo"], 2)
             self.assertGreaterEqual(res["queue_stability_ratio"], 0.99)
+            self.assertIn("realized_offered_qps", res)
+            self.assertIn("arr_span_s", res)
+            self.assertIn("dep_span_s", res)
+
+            # S-AP1: missing inter_token_latency fails closed to 1e9
+            jsonl_missing_itl = work / "missing_itl.jsonl"
+            bad_row = {
+                "metadata": {"benchmark_phase": "profiling"},
+                "metrics": {
+                    "time_to_first_token": {"value": 200.0, "unit": "ms"},
+                    "usage_prompt_tokens": {"value": 4000, "unit": "tokens"},
+                    "usage_prompt_cache_read_tokens": {"value": 3800, "unit": "tokens"},
+                },
+            }
+            jsonl_missing_itl.write_text(json.dumps(bad_row) + "\n", encoding="utf-8")
+            parsed_bad = parse_aiperf_export_jsonl(jsonl_missing_itl)
+            self.assertEqual(parsed_bad[0]["itl_p95_ms"], 1e9)
 
 
     def test_parse_artifact_preserves_live_hw_safety_and_enforces_stability_and_5xx(self) -> None:
