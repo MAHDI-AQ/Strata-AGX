@@ -760,7 +760,7 @@ def execute_tier_run(
         if kp.is_file():
             api_key_val = kp.read_text(encoding="utf-8").strip()
     if not api_key_val:
-        api_key_val = (os.environ.get("OPENAI_API_KEY") or os.environ.get("SGLANG_API_KEY") or "").strip()
+        api_key_val = (os.environ.get("OPENAI_API_KEY") or os.environ.get("GPUSTACK_API_KEY") or os.environ.get("SGLANG_API_KEY") or "").strip()
     if api_key_val and not os.environ.get("SGLANG_API_KEY"):
         extra_env["SGLANG_API_KEY"] = api_key_val
     plan_ca_cert = plan.get("ca_cert")

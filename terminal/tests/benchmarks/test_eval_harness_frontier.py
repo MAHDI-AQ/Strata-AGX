@@ -787,6 +787,7 @@ def test_inspect_docker_repo_root_mount_and_openai_model_prefix(tmp_path: Path) 
     )
     assert cmd[cmd.index("--model") + 1] == "openai/m-f-ai-lab/qwen"
     assert "PYTHONPATH=/workspace/terminal" in cmd
+    assert "-w" in cmd and cmd[cmd.index("-w") + 1] == "/workspace"
     ws_mounts = [arg for arg in cmd if arg.endswith(":/workspace:ro")]
     assert len(ws_mounts) == 1
     mounted_host = Path(ws_mounts[0].removesuffix(":/workspace:ro"))
