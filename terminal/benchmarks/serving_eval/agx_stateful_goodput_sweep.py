@@ -474,7 +474,7 @@ def score_goodput_point(
             star_key = _peer_key(steady[i_star])
             peers = [d_by_idx[idx] for idx in ok_indices if idx != i_star and _peer_key(steady[idx]) == star_key]
             ref_service_s = min(slo_star_s, min(peers)) if peers else slo_star_s
-            backlog_excess_s = max(0.0, d_by_idx[i_star] - ref_service_s)
+            backlog_excess_s = max(0.0, (end_times[i_star] - ref_service_s) - max(arr_times))
         else:
             backlog_excess_s = 0.0
         effective_window_s = max(1e-6, t_offered_s + backlog_excess_s)
