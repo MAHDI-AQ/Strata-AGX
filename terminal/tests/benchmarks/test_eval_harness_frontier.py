@@ -775,3 +775,100 @@ def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
     soak_cmd = p_t4["commands"][0]
     assert "--mode" in soak_cmd and soak_cmd[soak_cmd.index("--mode") + 1] == "dry-plan"
     assert "--ca-cert" in soak_cmd and "--api-key-file" in soak_cmd and "--insecure-tls" in soak_cmd
+
+
+def test_inspect_docker_repo_root_mount_and_openai_model_prefix(tmp_path: Path) -> None:
+    cmd = build_inspect_docker_command(
+        task_target="terminal/benchmarks/eval_harness/inspect_tasks.py@agx_tier2_mrcr_task",
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        cache_dir=tmp_path,
+        log_dir=tmp_path,
+    )
+    assert cmd[cmd.index("--model") + 1] == "openai/m-f-ai-lab/qwen"
+    assert "PYTHONPATH=/workspace/terminal" in cmd
+    assert "-w" in cmd and cmd[cmd.index("-w") + 1] == "/workspace"
+    ws_mounts = [arg for arg in cmd if arg.endswith(":/workspace:ro")]
+    assert len(ws_mounts) == 1
+    mounted_host = Path(ws_mounts[0].removesuffix(":/workspace:ro"))
+    assert (mounted_host / "terminal" / "benchmarks" / "eval_harness" / "inspect_tasks.py").is_file()
+
+    cmd_prefixed = build_inspect_docker_command(
+        task_target="terminal/benchmarks/eval_harness/inspect_tasks.py@agx_tier2_mrcr_task",
+        base_url="https://127.0.0.1:18443/v1",
+        model="openai/m-f-ai-lab/qwen",
+        cache_dir=tmp_path,
+        log_dir=tmp_path,
+    )
+    assert cmd_prefixed[cmd_prefixed.index("--model") + 1] == "openai/m-f-ai-lab/qwen"
+
+
+def test_harbor_openai_model_prefix_and_docker_env_file_injection(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.harbor_runner import build_harbor_docker_command
+
+    h_cmd = build_harbor_docker_command(
+        dataset_or_path="terminal-bench-core==0.1.1",
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        jobs_dir=tmp_path / "jobs",
+    )
+    assert h_cmd[h_cmd.index("--model") + 1] == "openai/m-f-ai-lab/qwen"
+
+    h_cmd2 = build_harbor_docker_command(
+        dataset_or_path="terminal-bench-core==0.1.1",
+        base_url="https://127.0.0.1:18443/v1",
+        model="openai/m-f-ai-lab/qwen",
+        jobs_dir=tmp_path / "jobs2",
+    )
+    assert h_cmd2[h_cmd2.index("--model") + 1] == "openai/m-f-ai-lab/qwen"
+
+    secret_val = "sk-test-secret-do-not-leak"
+    key_file = tmp_path / "gw.key"
+    key_file.write_text(secret_val + "\n", encoding="utf-8")
+    logs_dir = tmp_path / "fresh_logs_dir"
+    docker_cmd = build_inspect_docker_command(
+        task_target="terminal/benchmarks/eval_harness/inspect_tasks.py@agx_tier2_mrcr_task",
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        cache_dir=tmp_path,
+        log_dir=logs_dir,
+    )
+    plan = {
+        "tier": 2,
+        "api_key_file": str(key_file),
+        "ca_cert": None,
+        "commands": [docker_cmd],
+    }
+    assert secret_val not in json.dumps(plan)
+
+    seen_env_contents: list[str] = []
+    seen_env_paths: list[Path] = []
+    seen_argvs: list[list[str]] = []
+
+    def _fake_runner(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        seen_argvs.append(list(argv))
+        assert "--env-file" in argv
+        ef = Path(argv[argv.index("--env-file") + 1])
+        seen_env_paths.append(ef)
+        seen_env_contents.append(ef.read_text(encoding="utf-8"))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    res = execute_tier_run(
+        plan,
+        runner=_fake_runner,
+        telemetry_fn=lambda: {
+            "collector_ok": True,
+            "pass": True,
+            "max_temp_c": 52.0,
+            "min_vram_free_mib": 2000.0,
+            "new_xids": 0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        },
+    )
+    assert res["verdict"] == "PASS"
+    assert logs_dir.is_dir()
+    assert len(seen_env_contents) == 1
+    assert f"OPENAI_API_KEY={secret_val}" in seen_env_contents[0]
+    assert secret_val not in " ".join(seen_argvs[0])
+    assert not seen_env_paths[0].exists()

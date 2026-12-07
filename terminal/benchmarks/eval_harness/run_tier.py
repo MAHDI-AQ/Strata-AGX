@@ -20,6 +20,7 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 import sys
 import uuid
 from pathlib import Path
@@ -311,6 +312,7 @@ def build_tier_execution_plan(
     track: str = "text",
     suite: str = "core",
     cache_dir: Path | None = None,
+    hf_cache_dir: Path | None = None,
     work_dir: Path = Path("artifacts/eval_tier"),
     ca_cert_path: Path | None = None,
     verify_cache: bool = True,
@@ -342,6 +344,8 @@ def build_tier_execution_plan(
     manifest = load_manifest_lock(MANIFEST_LOCK_PATH)
     req_datasets = list(spec["required_datasets"])
     resolved_cache = cache_dir or Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
+    if hf_cache_dir is not None:
+        os.environ["HF_HOME"] = str(hf_cache_dir.expanduser())
     _vision_frontier_specs: tuple[tuple[str, str, str], ...] = (
         ("agx_vision_mmmu_pro_task", "inspect_vision_mmmu_pro", "mmmu/mmmu-pro"),
         ("agx_vision_mathvista_task", "inspect_vision_mathvista", "ai4math/mathvista"),
@@ -749,13 +753,16 @@ def execute_tier_run(
             live_collector = None
 
     extra_env: dict[str, str] = {}
+    api_key_val = ""
     plan_key_file = plan.get("api_key_file")
-    if plan_key_file and not os.environ.get("SGLANG_API_KEY"):
+    if plan_key_file:
         kp = Path(str(plan_key_file))
         if kp.is_file():
-            key_val = kp.read_text(encoding="utf-8").strip()
-            if key_val:
-                extra_env["SGLANG_API_KEY"] = key_val
+            api_key_val = kp.read_text(encoding="utf-8").strip()
+    if not api_key_val:
+        api_key_val = (os.environ.get("OPENAI_API_KEY") or os.environ.get("AGX_GATEWAY_API_KEY") or os.environ.get("SGLANG_API_KEY") or "").strip()
+    if api_key_val and not os.environ.get("SGLANG_API_KEY"):
+        extra_env["SGLANG_API_KEY"] = api_key_val
     plan_ca_cert = plan.get("ca_cert")
     if plan_ca_cert:
         cp = Path(str(plan_ca_cert))
@@ -768,7 +775,34 @@ def execute_tier_run(
             cname = f"agx-tier{plan['tier']}-{uuid.uuid4().hex[:8]}"
             try:
                 if cmd and cmd[0] == "docker":
-                    proc = run_docker_command_bounded(list(cmd), container_name=cname, timeout_s=command_timeout_s, runner=runner)
+                    docker_cmd = list(cmd)
+                    for idx_arg, arg_val in enumerate(docker_cmd[:-1]):
+                        if arg_val == "-v":
+                            spec_v = docker_cmd[idx_arg + 1]
+                            for target_suffix in (":/logs", ":/jobs"):
+                                if spec_v.endswith(target_suffix):
+                                    Path(spec_v[: -len(target_suffix)]).mkdir(parents=True, exist_ok=True)
+                    env_tmp_path: Path | None = None
+                    try:
+                        if api_key_val and "--env-file" not in docker_cmd and "run" in docker_cmd:
+                            with tempfile.NamedTemporaryFile(
+                                mode="w",
+                                suffix=".env",
+                                prefix="agx_eval_",
+                                delete=False,
+                                encoding="utf-8",
+                            ) as tf_env:
+                                tf_env.write(f"OPENAI_API_KEY={api_key_val}\n")
+                                env_tmp_path = Path(tf_env.name)
+                            run_pos = docker_cmd.index("run") + 1
+                            docker_cmd[run_pos:run_pos] = ["--env-file", str(env_tmp_path)]
+                        proc = run_docker_command_bounded(docker_cmd, container_name=cname, timeout_s=command_timeout_s, runner=runner)
+                    finally:
+                        if env_tmp_path is not None:
+                            try:
+                                env_tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                 else:
                     run_kw: dict[str, Any] = {
                         "cwd": str(_STRATA_ROOT),
@@ -853,6 +887,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--positions-per-bucket", type=int, help="Optional Suite A++ positions-per-bucket override for Tier 1")
     ap.add_argument("--model", default="default")
     ap.add_argument("--cache-dir", type=Path)
+    ap.add_argument("--hf-cache-dir", type=Path, help="Optional HF_HOME directory to mount at /hf-cache:ro")
     ap.add_argument("--ca-cert", type=Path, help="Optional Caddy internal CA cert for :18443 TLS verification")
     ap.add_argument("--no-verify-cache", action="store_true", help="Allow dry planning before cache hydration")
     ap.add_argument("--skip-gated", "--record-gated-skip", dest="skip_gated", action="store_true", help="Record HF-gated datasets (e.g. cais/hle) as SKIPPED_HF_GATED instead of failing closed")
@@ -877,6 +912,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             track=args.track,
             suite=args.suite,
             cache_dir=args.cache_dir,
+            hf_cache_dir=args.hf_cache_dir,
             work_dir=args.work_dir,
             ca_cert_path=args.ca_cert,
             verify_cache=(not args.no_verify_cache) if args.mode == "plan" else True,
