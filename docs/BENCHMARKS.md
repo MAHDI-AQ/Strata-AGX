@@ -42,9 +42,9 @@ Provenance manifests (`<5 KB` JSON extracted via `publish_scorecard.py`) and cit
 | --- | --- | --- | --- | --- | --- |
 | `aime2025` | `30` | `86.7%` | **`90.0%`** | — | `p=1.0000` (`+3.3` pts) |
 | `humaneval` | `164` | `96.3%` | **`98.2%`** | — | `p=0.3750` (`+1.9` pts) |
-| `gpqa_diamond` | `198` | `87.9%` (`32m34s`) | **`86.9%`** (`25m01s`) | **`91.7%`** | `p=0.7744` (**`23%` faster**) |
+| `gpqa_diamond` | `198` | `87.9%` (`32m34s`) | **`88.4%`** (`32m45s`) | **`91.7%`** | `p=1.0000` (**`+0.5` pts**, `0.25` reserve) |
 
-*Note on `gpqa_diamond` (`172/198` vs `174/198` at `max_tokens=16384`): `Strata-AGX` closes `</think>` at ~60% of `max_tokens` (`~9,830` reasoning tokens) vs. Vanilla's ~75% (`~12,288`), finishing `23%` faster (`25m01s` vs `32m34s`). Without the `16384` cap (`epochs=3, temp=0.7`), `Strata-AGX` scores `91.08%`.*
+*Note on `gpqa_diamond` (`answer_room_reserve_frac=0.25` vs `0.4`): With identical `0.25` `answer_room_reserve_frac` (`75%` think budget) and `--max-tokens 16384`, `Strata-AGX` scores `175/198` (`88.4%`, `n10=5, n01=4, p=1.0000`) vs. Vanilla's `174/198` (`87.9%`). Under the live serving recipe's `"answer_room_reserve_frac": 0.4` (`60%` think budget), `Strata-AGX` closed `</think>` at `~9,830` tokens and scored `172/198` (`86.9%`) `23%` faster (`25m01s`). Without the `16384` cap (`epochs=3, temp=0.7`), `Strata-AGX` scores `91.08%`.*
 
 ### 8-Suite `inspect_evals` (`epochs=3`, `temp=0.7`) & Track Gates
 

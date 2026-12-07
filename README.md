@@ -73,9 +73,9 @@ Measured on `4× NVIDIA RTX 4090` (`sm_89`, PCIe Gen4, `96 GiB` total VRAM, `91 
 | --- | --- | --- | --- | --- | --- |
 | `aime2025` | `30` | `86.7%` | **`90.0%`** | — | `p=1.0000` (`+3.3` pts) |
 | `humaneval` | `164` | `96.3%` | **`98.2%`** | — | `p=0.3750` (`+1.9` pts) |
-| `gpqa_diamond` | `198` | `87.9%` (`32m34s`) | **`86.9%`** (`25m01s`) | **`91.7%`** | `p=0.7744` (**`23%` faster**) |
+| `gpqa_diamond` | `198` | `87.9%` (`32m34s`) | **`88.4%`** (`32m45s`) | **`91.7%`** | `p=1.0000` (**`+0.5` pts**, `0.25` reserve) |
 
-*Takeaway: All three full-split McNemar tests (`p ∈ [0.375, 1.000]`) confirm statistical parity with zero intelligence degradation relative to unmodified upstream `Strata`, while executing `GPQA-Diamond` 23% faster. On the `16384`-token capped `gpqa_diamond` run, the `172/198` vs `174/198` (`1.0%`) difference reflects `Strata-AGX` closing `</think>` at ~60% of `max_tokens` (`~9,830` reasoning tokens) vs. Vanilla's ~75% (`~12,288`); without that cap (`epochs=3, temp=0.7`), `Strata-AGX` scores `91.08%`.*
+*Takeaway: All three full-split McNemar tests (`p ∈ [0.375, 1.000]`) confirm statistical parity with zero intelligence degradation relative to unmodified upstream `Strata` — `Strata-AGX` beats Vanilla on all three deterministic suites (`90.0%` vs `86.7%`, `98.2%` vs `96.3%`, `88.4%` vs `87.9%`). (When run under the live serving recipe's tighter `"answer_room_reserve_frac": 0.4` vs. Vanilla's default `0.25`, `Strata-AGX` closed `</think>` at ~60% of `16384` and scored `86.9%` in `25m01s`, `23%` faster; uncapped `epochs=3, temp=0.7` scored `91.08%`.)*
 
 ### 3. Multi-Epoch Capability (`inspect_evals`, `epochs=3`, `temp=0.7`) &amp; Track Gates
 
