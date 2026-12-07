@@ -912,3 +912,35 @@ def test_livebench_reasoning_normalization_and_unique_sample_ids(tmp_path: Path)
     ids = [s.id for s in ds]
     assert len(ids) == 3 and len(set(ids)) == 3
     assert ids[0] == "dup_id" and ids[1] == "dup_id__1" and ids[2] == "uniq_id"
+
+
+def test_livecodebench_strips_private_test_cases_blob(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_livecodebench_samples, load_manifest_lock
+
+    manifest = load_manifest_lock()
+    lcb_entry = manifest["datasets"]["livecodebench/code_generation_lite"]
+    c_dir = tmp_path / "cache"
+    lcb_dir = c_dir / "livecodebench___code_generation_lite" / str(lcb_entry["revision"])
+    lcb_dir.mkdir(parents=True, exist_ok=True)
+    (lcb_dir / "manifest_pin.json").write_text(
+        json.dumps({
+            "dataset_key": "livecodebench/code_generation_lite",
+            "repo_id": lcb_entry["repo_id"],
+            "revision": lcb_entry["revision"],
+            "source_type": lcb_entry["source_type"],
+        }),
+        encoding="utf-8",
+    )
+    (lcb_dir / "test.jsonl").write_text(
+        json.dumps({
+            "question_id": "lcb_001",
+            "question_content": "Print a+b",
+            "starter_code": "",
+            "public_test_cases": json.dumps([{"input": "1 2\n", "output": "3\n"}]),
+            "private_test_cases": "X" * 100000,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    rows = load_livecodebench_samples(cache_root=c_dir)
+    assert len(rows) == 1 and rows[0]["task_id"] == "lcb_001"
+    assert "private_test_cases" not in rows[0]
