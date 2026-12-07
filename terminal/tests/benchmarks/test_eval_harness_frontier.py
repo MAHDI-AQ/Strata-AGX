@@ -872,3 +872,43 @@ def test_harbor_openai_model_prefix_and_docker_env_file_injection(tmp_path: Path
     assert f"OPENAI_API_KEY={secret_val}" in seen_env_contents[0]
     assert secret_val not in " ".join(seen_argvs[0])
     assert not seen_env_paths[0].exists()
+
+
+def test_livebench_reasoning_normalization_and_unique_sample_ids(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_manifest_lock, load_pinned_task_rows
+    from benchmarks.eval_harness.inspect_tasks import MemoryDataset, Sample
+
+    manifest = load_manifest_lock()
+    lb_entry = manifest["datasets"]["livebench/reasoning"]
+    c_dir = tmp_path / "cache"
+    lb_dir = c_dir / "livebench___reasoning" / str(lb_entry["revision"])
+    lb_dir.mkdir(parents=True, exist_ok=True)
+    (lb_dir / "manifest_pin.json").write_text(
+        json.dumps({
+            "dataset_key": "livebench/reasoning",
+            "repo_id": lb_entry["repo_id"],
+            "revision": lb_entry["revision"],
+            "source_type": lb_entry["source_type"],
+        }),
+        encoding="utf-8",
+    )
+    (lb_dir / "data.jsonl").write_text(
+        json.dumps({"question_id": "lb_001", "turns": ["Solve X", "Show Y"], "ground_truth": "42"}) + "\n",
+        encoding="utf-8",
+    )
+    lb_rows = load_pinned_task_rows("livebench/reasoning", cache_root=c_dir)
+    assert lb_rows[0]["task_id"] == "lb_001"
+    assert "Solve X" in lb_rows[0]["prompt"] and "Show Y" in lb_rows[0]["prompt"]
+    assert lb_rows[0]["answer"] == "42"
+
+    ds = MemoryDataset(
+        [
+            Sample(id="dup_id", input="p1", target="a1"),
+            Sample(id="dup_id", input="p2", target="a2"),
+            Sample(id="uniq_id", input="p3", target="a3"),
+        ],
+        name="test_dup",
+    )
+    ids = [s.id for s in ds]
+    assert len(ids) == 3 and len(set(ids)) == 3
+    assert ids[0] == "dup_id" and ids[1] == "dup_id__1" and ids[2] == "uniq_id"

@@ -508,6 +508,14 @@ def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -
         if "kwargs" not in row and "turn_1_kwargs" in row:
             val = row["turn_1_kwargs"]
             row["kwargs"] = json.loads(val) if isinstance(val, str) else val
+    elif dataset_key == "livebench/reasoning":
+        if "task_id" not in row and "question_id" in row:
+            row["task_id"] = str(row["question_id"])
+        if "prompt" not in row and "turns" in row:
+            turns = row["turns"]
+            row["prompt"] = "\n\n".join(str(t) for t in turns) if isinstance(turns, list) else str(turns)
+        if "answer" not in row and "ground_truth" in row:
+            row["answer"] = row["ground_truth"]
     elif dataset_key == "gorilla-llm/bfcl":
         if "task_id" not in row and "id" in row:
             row["task_id"] = row["id"]
