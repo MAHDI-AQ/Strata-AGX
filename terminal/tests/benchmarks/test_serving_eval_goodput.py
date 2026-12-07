@@ -523,6 +523,17 @@ class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
             self.assertIn("--cap-drop", cmd)
             self.assertIn("no-new-privileges", cmd)
             self.assertIn("--pids-limit", cmd)
+            insecure_cmd = build_aiperf_docker_command(
+                base_url="https://127.0.0.1:18443/v1",
+                model="default",
+                profile=w4,
+                offered_qps=0.4,
+                steady_requests=40,
+                warmup_requests=10,
+                mount_dir=work,
+                insecure_tls=True,
+            )
+            self.assertIn("AIPERF_HTTP_SSL_VERIFY=false", insecure_cmd)
             self.assertIn('if [ -n "${OPENAI_API_KEY:-}" ]; then exec aiperf profile --api-key "$OPENAI_API_KEY" "$@";', " ".join(cmd))
             self.assertIn("/tmp/combined-ca.crt", " ".join(cmd))
             self.assertNotIn("8096", " ".join(cmd))

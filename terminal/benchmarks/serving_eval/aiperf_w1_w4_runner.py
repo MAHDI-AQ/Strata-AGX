@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -327,6 +328,7 @@ def build_aiperf_docker_command(
     env_file: Path | None = None,
     hf_cache_dir: Path | None = None,
     insecure_tls: bool = False,
+    container_name: str | None = None,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
     tokenizer: str = DEFAULT_TOKENIZER,
 ) -> list[str]:
@@ -361,7 +363,9 @@ def build_aiperf_docker_command(
             "TRANSFORMERS_OFFLINE=1",
         ])
     if insecure_tls:
-        cmd.extend(["-e", "PYTHONHTTPSVERIFY=0", "-e", "AIPERF_HTTP_CLIENT_SSL_VERIFY=false"])
+        cmd.extend(["-e", "PYTHONHTTPSVERIFY=0", "-e", "AIPERF_HTTP_SSL_VERIFY=false"])
+    if container_name:
+        cmd.extend(["--name", container_name])
     if env_file is not None:
         cmd.extend(["--env-file", str(env_file.resolve())])
     cmd.extend([
@@ -471,6 +475,7 @@ def run_aiperf_profile(
         resolved_hf = hf_cache_dir
         if resolved_hf is None and os.environ.get("AGX_HF_CACHE_DIR", "").strip():
             resolved_hf = Path(os.environ["AGX_HF_CACHE_DIR"].strip())
+        container_name = f"agx-aiperf-{os.getpid()}-{int(time.time())}"
         cmd = build_aiperf_docker_command(
             base_url=clean_url,
             model=model,
@@ -482,19 +487,31 @@ def run_aiperf_profile(
             env_file=env_path,
             hf_cache_dir=resolved_hf,
             insecure_tls=insecure_tls,
+            container_name=container_name,
             docker_image=docker_image,
             tokenizer=tokenizer,
         )
         env = dict(os.environ)
         env["MSYS_NO_PATHCONV"] = "1"
-        proc = runner(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-            env=env,
-        )
+        try:
+            proc = runner(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                env=env,
+            )
+            raise
         if proc.returncode != 0:
             raise RuntimeError(f"aiperf container exited {proc.returncode}: {(proc.stderr or proc.stdout)[-400:]}")
     finally:
