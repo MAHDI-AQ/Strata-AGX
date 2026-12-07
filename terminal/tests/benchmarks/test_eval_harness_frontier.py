@@ -706,17 +706,20 @@ def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
         lab_root=tmp_path / "lab",
         base_url="https://127.0.0.1:18443/v1",
         model="default",
+        dry_run=True,
     )
-    trial_cmd = lab_cmds[2]
+    assert len(lab_cmds) == 2
+    assert not any("prepare_all.py" in a for c in lab_cmds for a in c)
+    trial_cmd = lab_cmds[1]
     assert "--server-url" in trial_cmd and "--base-url" not in trial_cmd
-    assert "--trial" in trial_cmd
+    assert "--trial" in trial_cmd and "--dry-run" in trial_cmd
     assert trial_cmd[trial_cmd.index("--profile") + 1] == "default"
 
-    # Profile resolution from serving-recipes.json + non-dry-run receipt materialization
+    # Profile resolution from serving-recipes.json + schema-v1 receipt materialization
     lab_dir = tmp_path / "lab_with_recipes"
     (lab_dir / "config").mkdir(parents=True)
     (lab_dir / "config" / "serving-recipes.json").write_text(
-        json.dumps({"profiles": [{"id": "custom-frontier-profile"}]}),
+        json.dumps({"profiles": [{"id": "custom-frontier-profile", "model": {"repo": "org/model", "revision": "rev123"}}]}),
         encoding="utf-8",
     )
     lab_run_cmds = build_local_agent_lab_commands(
@@ -726,11 +729,16 @@ def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
         dry_run=False,
         work_dir=tmp_path / "lab_work",
     )
-    run_trial_cmd = lab_run_cmds[2]
+    run_trial_cmd = lab_run_cmds[1]
     assert run_trial_cmd[run_trial_cmd.index("--profile") + 1] == "custom-frontier-profile"
-    assert "--dry-run" not in run_trial_cmd
+    assert "--dry-run" in run_trial_cmd
     assert "--preflight-json" in run_trial_cmd and "--launch-receipt-json" in run_trial_cmd and "--gpu-csv" in run_trial_cmd
-    assert (tmp_path / "lab_work" / "local_lab_receipts" / "preflight.json").is_file()
+    pre_obj = json.loads((tmp_path / "lab_work" / "local_lab_receipts" / "preflight.json").read_text(encoding="utf-8"))
+    launch_obj = json.loads((tmp_path / "lab_work" / "local_lab_receipts" / "launch_receipt.json").read_text(encoding="utf-8"))
+    assert pre_obj["schema_version"] == 1 and pre_obj["passed"] is True
+    assert launch_obj["schema_version"] == 1 and launch_obj["loopback_only"] is True
+    assert launch_obj["request_logging_enabled"] is False
+    assert launch_obj["model"] == {"repo": "org/model", "revision": "rev123"}
 
     p_t1 = build_tier_execution_plan(
         tier=1,

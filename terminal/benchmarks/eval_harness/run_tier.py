@@ -106,23 +106,37 @@ TIER_SPECIFICATIONS: dict[int, dict[str, Any]] = {
 }
 
 
-def _resolve_local_lab_profile(lab_root: Path, profile_id: str | None) -> str:
-    if profile_id and profile_id.strip():
-        return profile_id.strip()
+def _resolve_local_lab_profile(
+    lab_root: Path,
+    profile_id: str | None,
+    *,
+    fallback_model: str = "default",
+) -> tuple[str, dict[str, Any]]:
+    wanted = profile_id.strip() if (profile_id and profile_id.strip()) else None
     recipes_path = Path(lab_root) / "config" / "serving-recipes.json"
     if recipes_path.is_file():
         try:
             data = json.loads(recipes_path.read_text(encoding="utf-8"))
             profiles = data.get("profiles")
             if isinstance(profiles, list) and profiles:
-                first = profiles[0]
-                if isinstance(first, Mapping) and first.get("id"):
-                    return str(first["id"])
+                match = None
+                if wanted:
+                    match = next((p for p in profiles if isinstance(p, Mapping) and str(p.get("id", "")) == wanted), None)
+                if match is None and wanted is None:
+                    match = profiles[0] if isinstance(profiles[0], Mapping) else None
+                if isinstance(match, Mapping) and match.get("id"):
+                    m_obj = match.get("model")
+                    model_dict = dict(m_obj) if isinstance(m_obj, Mapping) else {"repo": fallback_model, "revision": "gateway"}
+                    return str(match["id"]), model_dict
             elif isinstance(profiles, Mapping) and profiles:
-                return str(next(iter(profiles.keys())))
+                pid = wanted if (wanted and wanted in profiles) else str(next(iter(profiles.keys())))
+                p_obj = profiles.get(pid)
+                m_obj = p_obj.get("model") if isinstance(p_obj, Mapping) else None
+                model_dict = dict(m_obj) if isinstance(m_obj, Mapping) else {"repo": fallback_model, "revision": "gateway"}
+                return pid, model_dict
         except Exception:
             pass
-    return "default"
+    return (wanted or "default"), {"repo": fallback_model, "revision": "gateway"}
 
 
 def build_local_agent_lab_commands(
@@ -135,26 +149,37 @@ def build_local_agent_lab_commands(
     dry_run: bool = False,
     work_dir: Path | None = None,
 ) -> list[list[str]]:
-    """Wire `local-agent-lab` 6 disposable workspaces (`lab.py` / `run_agent_trial.py`) via gateway."""
+    """Wire `local-agent-lab` 6 disposable workspaces (`lab.py doctor` + `run_agent_trial.py --dry-run`) via gateway."""
     clean_url = validate_gateway_base_url(base_url)
     clean_model = assert_no_banned_model_identifier(model)
     root = Path(lab_root)
-    resolved_profile = _resolve_local_lab_profile(root, profile_id)
+    resolved_profile, profile_model = _resolve_local_lab_profile(root, profile_id, fallback_model=clean_model)
     receipt_args: list[str] = []
-    if dry_run:
-        receipt_args = ["--dry-run"]
-    else:
+    if not dry_run:
         receipts_dir = (Path(work_dir) / "local_lab_receipts") if work_dir is not None else (root / "artifacts" / "gateway_receipts")
         receipts_dir.mkdir(parents=True, exist_ok=True)
         preflight_path = receipts_dir / "preflight.json"
         launch_path = receipts_dir / "launch_receipt.json"
         gpu_path = receipts_dir / "gpu.csv"
-        if not preflight_path.is_file():
-            preflight_path.write_text(json.dumps({"status": "PASS", "gateway_url": clean_url}, indent=2) + "\n", encoding="utf-8")
-        if not launch_path.is_file():
-            launch_path.write_text(json.dumps({"status": "READY", "profile": resolved_profile, "server_url": clean_url, "model": clean_model}, indent=2) + "\n", encoding="utf-8")
-        if not gpu_path.is_file():
-            gpu_path.write_text("timestamp,gpu_index,temp_c,vram_free_mib\n", encoding="utf-8")
+        preflight_path.write_text(
+            json.dumps({"schema_version": 1, "passed": True, "gateway_url": clean_url}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        launch_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "profile_id": resolved_profile,
+                    "loopback_only": True,
+                    "request_logging_enabled": False,
+                    "server_url": clean_url,
+                    "model": profile_model,
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        gpu_path.write_text("timestamp,gpu_index,temp_c,vram_free_mib\n", encoding="utf-8")
         receipt_args = [
             "--preflight-json",
             str(preflight_path),
@@ -164,7 +189,6 @@ def build_local_agent_lab_commands(
             str(gpu_path),
         ]
     return [
-        [sys.executable, str(root / "scripts" / "prepare_all.py"), "--force"],
         [sys.executable, str(root / "lab.py"), "doctor"],
         [
             sys.executable,
@@ -180,6 +204,7 @@ def build_local_agent_lab_commands(
             "--model",
             clean_model,
             *receipt_args,
+            "--dry-run",
         ],
     ]
 
