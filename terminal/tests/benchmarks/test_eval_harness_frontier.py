@@ -710,6 +710,27 @@ def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
     trial_cmd = lab_cmds[2]
     assert "--server-url" in trial_cmd and "--base-url" not in trial_cmd
     assert "--trial" in trial_cmd
+    assert trial_cmd[trial_cmd.index("--profile") + 1] == "default"
+
+    # Profile resolution from serving-recipes.json + non-dry-run receipt materialization
+    lab_dir = tmp_path / "lab_with_recipes"
+    (lab_dir / "config").mkdir(parents=True)
+    (lab_dir / "config" / "serving-recipes.json").write_text(
+        json.dumps({"profiles": [{"id": "custom-frontier-profile"}]}),
+        encoding="utf-8",
+    )
+    lab_run_cmds = build_local_agent_lab_commands(
+        lab_root=lab_dir,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        dry_run=False,
+        work_dir=tmp_path / "lab_work",
+    )
+    run_trial_cmd = lab_run_cmds[2]
+    assert run_trial_cmd[run_trial_cmd.index("--profile") + 1] == "custom-frontier-profile"
+    assert "--dry-run" not in run_trial_cmd
+    assert "--preflight-json" in run_trial_cmd and "--launch-receipt-json" in run_trial_cmd and "--gpu-csv" in run_trial_cmd
+    assert (tmp_path / "lab_work" / "local_lab_receipts" / "preflight.json").is_file()
 
     p_t1 = build_tier_execution_plan(
         tier=1,
