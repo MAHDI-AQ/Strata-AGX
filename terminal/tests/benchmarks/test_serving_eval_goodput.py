@@ -542,11 +542,15 @@ class TestStationarySoakAndVerdict(unittest.TestCase):
         self.assertTrue(all("w4_abc123_sess_" in r.session_id for r in sched))
         self.assertTrue(all(r.neutral_tag.startswith("TAG_W4_") and "abc123" not in r.neutral_tag for r in sched))
         hot_ids = {f"w4_abc123_sess_{k:03d}" for k in range(25, 30)}
+        seen_hot = {r.session_id for r in steady if r.session_id in hot_ids}
+        self.assertEqual(seen_hot, hot_ids)
         hot_frac = sum(1 for r in steady if r.session_id in hot_ids) / len(steady)
-        self.assertGreaterEqual(hot_frac, 0.70)
+        self.assertAlmostEqual(hot_frac, 0.80, places=2)
 
         soak = generate_stationary_soak_bins(0.06, n_bins=4, bin_seconds=300.0, seed=99, run_nonce="rk1")
+        b0 = [r for r in soak if r.bin_index == 0]
         b1 = [r for r in soak if r.bin_index == 1]
+        self.assertEqual(len(b0), 20)
         self.assertEqual(len(b1), 20)
         self.assertTrue(all(300.0 <= r.arrival_offset_s < 600.0 for r in b1))
         self.assertTrue(all("soak_rk1_sess_" in r.session_id for r in soak))
