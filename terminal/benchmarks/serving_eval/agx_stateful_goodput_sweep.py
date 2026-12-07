@@ -466,16 +466,14 @@ def score_goodput_point(
                 + float(profile.output_tokens) * float(profile.slo_itl_p95_ms)
             ) / 1000.0
             d_by_idx = {idx: max(0.0, end_times[idx] - arr_times[idx]) for idx in ok_indices}
-            same_class_d = [
-                d_by_idx[idx]
-                for idx in ok_indices
-                if (
-                    (steady[idx].cached_tokens > 0)
-                    if steady[idx].cached_tokens is not None
-                    else steady[idx].is_warm
-                ) == eff_warm_star
-            ]
-            ref_service_s = min(slo_star_s, min(same_class_d))
+
+            def _peer_key(o: RequestOutcome) -> tuple[bool, int]:
+                w = (o.cached_tokens > 0) if o.cached_tokens is not None else o.is_warm
+                return (w, (o.prompt_tokens or 0) // 16384)
+
+            star_key = _peer_key(steady[i_star])
+            peers = [d_by_idx[idx] for idx in ok_indices if idx != i_star and _peer_key(steady[idx]) == star_key]
+            ref_service_s = min(slo_star_s, min(peers)) if peers else slo_star_s
             backlog_excess_s = max(0.0, d_by_idx[i_star] - ref_service_s)
         else:
             backlog_excess_s = 0.0
