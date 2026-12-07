@@ -352,8 +352,15 @@ def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -
                 if row.get(alt):
                     row["problem_description"] = row[alt]
                     break
-        if "expected_time_complexity" not in row and row.get("time_complexity_inferred") is not None:
-            row["expected_time_complexity"] = row["time_complexity_inferred"]
+        if "expected_time_complexity" not in row:
+            tc = row.get("time_complexity_inferred")
+            if tc is not None:
+                row["expected_time_complexity"] = tc
+            elif row.get("space_complexity_inferred") is not None:
+                row["expected_time_complexity"] = row["space_complexity_inferred"]
+    elif dataset_key == "opengvlab/mm-niah":
+        if "context_tokens_rung" not in row:
+            row["context_tokens_rung"] = int(row.get("length") or max(1024, len(str(row.get("context") or row.get("question") or "")) // 4))
     elif dataset_key == "facebook/multi-if":
         if "instruction_id_list" not in row and "turn_1_instruction_id_list" in row:
             val = row["turn_1_instruction_id_list"]
@@ -398,6 +405,8 @@ def load_pinned_task_rows(
     for idx, raw_row in enumerate(rows):
         row = _normalize_known_dataset_row(dataset_key, raw_row)
         if dataset_key == "coherelabs/global-mmlu-lite" and row.get("question") is None:
+            continue
+        if dataset_key == "facebook/bigobench" and row.get("expected_time_complexity") is None:
             continue
         missing = [f for f in req_fields if f not in row or row[f] is None]
         if missing:
