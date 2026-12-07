@@ -850,6 +850,8 @@ def execute_tier_run(
                 entry_res: dict[str, Any] = {"cmd": cmd[0], "returncode": proc.returncode, "ok": ok}
                 if not ok:
                     stderr_txt = (getattr(proc, "stderr", "") or "").strip()
+                    if api_key_val:
+                        stderr_txt = stderr_txt.replace(api_key_val, "[REDACTED]")
                     if stderr_txt:
                         entry_res["stderr_tail"] = stderr_txt[-500:]
                 cmd_results.append(entry_res)
@@ -928,6 +930,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--limit", type=int, help="Optional sample limit (e.g. --limit 2 for smoke)")
     ap.add_argument("--soak-hours", type=float, default=6.0)
     ap.add_argument("--soak-qps", type=float, default=0.35)
+    ap.add_argument("--command-timeout-s", type=float, default=1800.0, help="Per-command wall-clock timeout in seconds under --mode run (default: 1800)")
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path)
     args = ap.parse_args(argv)
@@ -999,7 +1002,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         exit_code = 0
     else:
-        run_out = execute_tier_run(plan)
+        if float(args.command_timeout_s) <= 0:
+            raise ValueError(f"--command-timeout-s must be > 0, got {args.command_timeout_s}")
+        run_out = execute_tier_run(plan, command_timeout_s=float(args.command_timeout_s))
         receipt = build_receipt_v1(
             git_sha=args.git_sha,
             binary_sha256="off_box_http",
