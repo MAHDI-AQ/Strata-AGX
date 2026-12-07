@@ -180,20 +180,6 @@ def validate_eval_receipt(
                 raise ReceiptValidationError("PASS receipt cannot have collector_ok=False")
             if safety.get("pass") is False:
                 raise ReceiptValidationError(f"PASS receipt cannot have hardware_safety.pass=False ({safety.get('fail_reasons')})")
-        if enforce_safety_pass:
-            if float(safety["max_temp_c"]) <= 0.0:
-                raise ReceiptValidationError(f"PASS receipt cannot have max_temp_c={safety['max_temp_c']} <= 0.0")
-            if safety.get("collector_ok") is False:
-                raise ReceiptValidationError("PASS receipt cannot have collector_ok=False")
-            if safety.get("pass") is False:
-                raise ReceiptValidationError(f"PASS receipt cannot have hardware_safety.pass=False ({safety.get('fail_reasons')})")
-        if enforce_safety_pass:
-            if float(safety["max_temp_c"]) <= 0.0:
-                raise ReceiptValidationError(f"PASS receipt cannot have max_temp_c={safety['max_temp_c']} <= 0.0")
-            if safety.get("collector_ok") is False:
-                raise ReceiptValidationError("PASS receipt cannot have collector_ok=False")
-            if safety.get("pass") is False:
-                raise ReceiptValidationError(f"PASS receipt cannot have hardware_safety.pass=False ({safety.get('fail_reasons')})")
 
     return dict(receipt)
 
