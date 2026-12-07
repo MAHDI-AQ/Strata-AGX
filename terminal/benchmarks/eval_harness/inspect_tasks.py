@@ -1482,7 +1482,11 @@ def agx_graphwalks_task(cache_dir: str | None = None, limit: int = 100) -> Task:
 def agx_longbench_v2_task(cache_dir: str | None = None, limit: int = 200) -> Task:
     """Wave 3A: LongBench v2 (`200`, max_conn=2 on >=200K)."""
     rows = load_deep_context_samples("thudm/longbench-v2", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
-    samples = [Sample(id=str(r["_id"]), input=f"{r['context']}\n\nQuestion: {r['question']}", target=str(r["answer"])) for r in rows]
+    samples: list[Sample] = []
+    for r in rows:
+        opts = [f"{lbl}) {r[f'choice_{lbl}']}" for lbl in ("A", "B", "C", "D") if r.get(f"choice_{lbl}") is not None]
+        opts_txt = ("\n" + "\n".join(opts) + "\n\nAnswer with the option letter.") if opts else ""
+        samples.append(Sample(id=str(r["_id"]), input=f"{r['context']}\n\nQuestion: {r['question']}{opts_txt}", target=str(r["answer"])))
     return Task(dataset=MemoryDataset(samples, name="agx_longbench_v2"), solver=[generate()], scorer=deterministic_mmlu_pro_scorer(), metadata={"tier": 3, "wave": "3A", "dataset": "thudm/longbench-v2", "max_connections_cap": 2})
 
 
@@ -1514,7 +1518,11 @@ def agx_agentdojo_task(cache_dir: str | None = None, limit: int = 120) -> Task:
 def agx_multi_if_task(cache_dir: str | None = None, limit: int = 200) -> Task:
     """Wave 3A: Multi-IF (`200` 3-turn deterministic constraint adherence)."""
     rows = load_deep_context_samples("facebook/multi-if", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
-    samples = [Sample(id=str(r["key"]), input=str(r["turn_1_prompt"]), target="multi_if_strict", metadata={"instruction_id_list": r["instruction_id_list"]}) for r in rows]
+    samples = []
+    for r in rows:
+        raw_kw = r.get("kwargs") or []
+        kw_list = [json.loads(k) if isinstance(k, str) else (dict(k) if isinstance(k, Mapping) else {}) for k in raw_kw]
+        samples.append(Sample(id=str(r["key"]), input=str(r["turn_1_prompt"]), target="multi_if_strict", metadata={"instruction_id_list": r["instruction_id_list"], "kwargs": kw_list}))
     return Task(dataset=MemoryDataset(samples, name="agx_multi_if"), solver=[generate()], scorer=deterministic_ifeval_scorer(), metadata={"tier": 2, "wave": "3A", "dataset": "facebook/multi-if"})
 
 
