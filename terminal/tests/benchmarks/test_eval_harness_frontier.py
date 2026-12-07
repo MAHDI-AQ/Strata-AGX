@@ -1484,3 +1484,12 @@ def test_offline_judge_rj1_rj2_rj3_hardening(tmp_path: Path) -> None:
     # R-J3: reject non-loopback judge_url
     with pytest.raises(ValueError, match="loopback"):
         evaluate_item_via_http(by_id["mc_list"], judge_url="https://example.com/v1")
+
+    # V-J2: HTTP error fails closed per item, and empty --eval-zips raises ValueError
+    from benchmarks.eval_harness.offline_tier3_judge import main as judge_main
+    empty_dir = tmp_path / "empty_zips"
+    empty_dir.mkdir()
+    judge_gguf = tmp_path / "Ornith-1.5-35B-Q4_K_M.gguf"
+    judge_gguf.write_bytes(b"GGUF")
+    with pytest.raises(ValueError, match="No pending_offline_judge items"):
+        judge_main(["--judge-model", str(judge_gguf), "--eval-zips", str(empty_dir), "--output", str(tmp_path / "out.json")])
