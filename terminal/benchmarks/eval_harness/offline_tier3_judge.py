@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -265,9 +266,12 @@ def evaluate_item_via_http(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    raw = str((((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
+    raw = _content_to_text((((data.get("choices") or [{}])[0]).get("message") or {}).get("content"))
     _, body, collapsed = extract_thinking_tokens_and_body(raw)
     if collapsed or not body.strip():
         return False
@@ -362,6 +366,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     evaluator = None
     if args.eval_zips:
         raw_items = extract_pending_judge_items_from_eval_zips(args.eval_zips)
+        if not raw_items:
+            raise ValueError("No pending_offline_judge items found in --eval-zips")
     elif args.judge_cmd:
         if not args.responses:
             raise ValueError("--responses is required with --judge-cmd")
