@@ -331,3 +331,20 @@ def test_tier0_tier1_repo_root_paths_and_gateway_flag_forwarding(tmp_path: Path)
     assert "--concurrency" in p1["commands"][1] and p1["commands"][1][p1["commands"][1].index("--concurrency") + 1] == "1"
     assert "--positions-per-bucket" in p1["commands"][1] and p1["commands"][1][p1["commands"][1].index("--positions-per-bucket") + 1] == "100"
     assert "knee-sweep" in p1["commands"][2]
+def test_hf_home_offline_fallback_and_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.eval_harness.dataset_loader import resolve_pinned_dataset_dir
+
+    hf_home = tmp_path / "hf_home"
+    rev = "f4c69fae7cf81f7ca26b9fee34b392a50f6b8a1d"
+    snap = hf_home / "hub" / "datasets--openai--mrcr" / "snapshots" / rev / "data"
+    snap.mkdir(parents=True)
+    (snap / "train.jsonl").write_text('{"prompt":"hi","answer":"ok","n_needles":2,"context_tokens_rung":20000}\n', encoding="utf-8")
+
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    ds_dir, entry = resolve_pinned_dataset_dir("openai/mrcr", cache_root=tmp_path / "empty_cache")
+    assert ds_dir == snap.parent
+    assert entry["revision"] == rev
+
+    # Genuinely missing dataset still fails closed
+    with pytest.raises(DatasetCacheMissingError):
+        resolve_pinned_dataset_dir("cais/hle", cache_root=tmp_path / "empty_cache")

@@ -84,6 +84,26 @@ def _dataset_cache_subdir(cache_root: Path, dataset_key: str, revision: str) -> 
     return cache_root / safe_key / revision
 
 
+def _resolve_hf_home_snapshot(repo_id: str, revision: str) -> Path | None:
+    """Resolve an existing offline HuggingFace hub snapshot under HF_HOME when cache_root lacks the dataset."""
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if not hf_home or "/" not in repo_id:
+        return None
+    hub_dir = Path(hf_home).expanduser() / "hub" / f"datasets--{repo_id.replace('/', '--')}"
+    if not hub_dir.is_dir():
+        return None
+    snap_exact = hub_dir / "snapshots" / revision
+    if snap_exact.is_dir() and any(snap_exact.rglob("*")):
+        return snap_exact
+    ref_main = hub_dir / "refs" / "main"
+    if ref_main.is_file():
+        ref_sha = ref_main.read_text(encoding="utf-8").strip()
+        snap_ref = hub_dir / "snapshots" / ref_sha
+        if snap_ref.is_dir() and any(snap_ref.rglob("*")):
+            return snap_ref
+    return None
+
+
 def resolve_pinned_dataset_dir(
     dataset_key: str,
     *,
@@ -102,6 +122,9 @@ def resolve_pinned_dataset_dir(
     resolved_root = cache_root or Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
     ds_dir = _dataset_cache_subdir(Path(resolved_root), dataset_key, revision)
     if not ds_dir.is_dir():
+        hf_snap = _resolve_hf_home_snapshot(expected_repo_id, revision)
+        if hf_snap is not None:
+            return hf_snap, dict(entry)
         raise DatasetCacheMissingError(
             f"Missing offline cache directory for {dataset_key} ({expected_source_type}:{expected_repo_id}@{revision}): expected {ds_dir}"
         )
@@ -126,7 +149,7 @@ def resolve_pinned_dataset_dir(
 
 
 def _read_cached_rows(ds_dir: Path) -> list[dict[str, Any]]:
-    jsonl_files = sorted(ds_dir.glob("*.jsonl"))
+    jsonl_files = sorted(ds_dir.glob("*.jsonl")) or sorted(ds_dir.rglob("*.jsonl"))
     if jsonl_files:
         rows: list[dict[str, Any]] = []
         for jf in jsonl_files:
@@ -136,7 +159,7 @@ def _read_cached_rows(ds_dir: Path) -> list[dict[str, Any]]:
                     rows.append(json.loads(ln))
         return rows
 
-    parquet_files = sorted(ds_dir.glob("*.parquet"))
+    parquet_files = sorted(ds_dir.glob("*.parquet")) or sorted(ds_dir.rglob("*.parquet"))
     if parquet_files:
         import pyarrow.parquet as pq
 
