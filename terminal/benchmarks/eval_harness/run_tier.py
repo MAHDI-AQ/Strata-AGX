@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import sys
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -213,6 +214,8 @@ def _append_track4_wave_commands(
         if spec["track"] == "vision" and track != "vision":
             continue
         builtin_targets = _BUILTIN_INSPECT_TARGETS.get(suite_name)
+        eff_limit = limit if limit is not None else spec.get("default_limit")
+        eff_shuffle = spec.get("sample_shuffle")
         if builtin_targets:
             for idx_b, b_target in enumerate(builtin_targets):
                 sub = f"{suite_name}_{idx_b}" if len(builtin_targets) > 1 else suite_name
@@ -231,7 +234,8 @@ def _append_track4_wave_commands(
                         attempt_timeout_s=int(spec["timeout_s"]),
                         max_retries=1,
                         max_tokens=int(spec["max_tokens"]),
-                        limit=limit,
+                        limit=int(eff_limit) if eff_limit is not None else None,
+                        sample_shuffle=int(eff_shuffle) if eff_shuffle is not None else None,
                         context_tokens=int(spec["context_tokens"]),
                         ca_cert_path=ca_cert_path,
                     )
@@ -255,7 +259,8 @@ def _append_track4_wave_commands(
                 attempt_timeout_s=int(spec["timeout_s"]),
                 max_retries=1,
                 max_tokens=int(spec["max_tokens"]),
-                limit=limit,
+                limit=int(eff_limit) if eff_limit is not None else None,
+                sample_shuffle=int(eff_shuffle) if eff_shuffle is not None else None,
                 context_tokens=int(spec["context_tokens"]),
                 ca_cert_path=ca_cert_path,
             )
@@ -749,6 +754,27 @@ def _extract_json_objects(text: str) -> list[dict[str, Any]]:
     return objs
 
 
+def _is_completed_inspect_log_dir(log_dir: Path) -> bool:
+    """Return True iff `log_dir` holds an `.eval` ZIP with status=='success' and non-empty scores."""
+    if not log_dir.is_dir():
+        return False
+    for eval_path in sorted(log_dir.glob("*.eval")):
+        try:
+            with zipfile.ZipFile(eval_path, "r") as zf:
+                if "header.json" not in zf.namelist():
+                    continue
+                hdr = json.loads(zf.read("header.json").decode("utf-8"))
+                if hdr.get("status") != "success":
+                    continue
+                results = hdr.get("results")
+                scores = results.get("scores") if isinstance(results, Mapping) else None
+                if isinstance(scores, list) and len(scores) > 0:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 def execute_tier_run(
     plan: Mapping[str, Any],
     *,
@@ -758,6 +784,7 @@ def execute_tier_run(
     cold_prefill_fallbacks: int = 0,
     cached_tokens_mismatch: int = 0,
     suite_stats_inputs: Mapping[str, Any] | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Execute planned commands boundedly with live TelemetryCollector spanning the run, and fail closed."""
     cmd_results: list[dict[str, Any]] = []
@@ -801,6 +828,14 @@ def execute_tier_run(
             try:
                 if cmd and cmd[0] == "docker":
                     docker_cmd = list(cmd)
+                    resumed_dir: Path | None = None
+                    for idx_arg, arg_val in enumerate(docker_cmd[:-1]):
+                        if arg_val == "-v" and docker_cmd[idx_arg + 1].endswith(":/logs"):
+                            resumed_dir = Path(docker_cmd[idx_arg + 1][: -len(":/logs")])
+                            break
+                    if resume and resumed_dir is not None and _is_completed_inspect_log_dir(resumed_dir):
+                        cmd_results.append({"cmd": "docker", "returncode": 0, "ok": True, "resumed": True})
+                        continue
                     for idx_arg, arg_val in enumerate(docker_cmd[:-1]):
                         if arg_val == "-v":
                             spec_v = docker_cmd[idx_arg + 1]
@@ -931,6 +966,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--soak-hours", type=float, default=6.0)
     ap.add_argument("--soak-qps", type=float, default=0.35)
     ap.add_argument("--command-timeout-s", type=float, default=1800.0, help="Per-command wall-clock timeout in seconds under --mode run (default: 1800)")
+    ap.add_argument("--resume", action="store_true", help="Skip Inspect containers whose /logs dir already contains a status=='success' .eval file")
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path)
     args = ap.parse_args(argv)
@@ -1002,9 +1038,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         exit_code = 0
     else:
-        if float(args.command_timeout_s) <= 0:
-            raise ValueError(f"--command-timeout-s must be > 0, got {args.command_timeout_s}")
-        run_out = execute_tier_run(plan, command_timeout_s=float(args.command_timeout_s))
+        ct_val = float(args.command_timeout_s)
+        if not math.isfinite(ct_val) or ct_val <= 0:
+            raise ValueError(f"--command-timeout-s must be finite and > 0, got {args.command_timeout_s}")
+        run_out = execute_tier_run(plan, command_timeout_s=ct_val, resume=bool(args.resume))
         receipt = build_receipt_v1(
             git_sha=args.git_sha,
             binary_sha256="off_box_http",
