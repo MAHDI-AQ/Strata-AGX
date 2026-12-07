@@ -392,7 +392,15 @@ class TestQpsKneeAndAbaDrift(unittest.TestCase):
                 "itl_p95_ms": itl,
             }
 
-        res = find_qps_knee(synth_eval, unloaded_qps=0.05, coarse_rates=(0.10, 0.25, 0.50, 0.75, 1.00), max_step_qps=0.05)
+        seen_pts: list[float] = []
+        res = find_qps_knee(
+            synth_eval,
+            unloaded_qps=0.05,
+            coarse_rates=(0.10, 0.25, 0.50, 0.75, 1.00),
+            max_step_qps=0.05,
+            on_point=lambda pt, _st: seen_pts.append(float(pt["offered_qps"])),
+        )
+        self.assertEqual(len(seen_pts), len(res["evaluated_points"]))
         self.assertGreaterEqual(res["qps_knee"], 0.59)
         self.assertLessEqual(res["qps_knee"], 0.625)
         lo_soak, hi_soak = res["recommended_soak_qps_range"]
