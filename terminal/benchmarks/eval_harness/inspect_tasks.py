@@ -41,6 +41,7 @@ from benchmarks.eval_harness.dataset_loader import (
     load_math500_samples,
     load_mbppplus_samples,
     load_mmlu_pro_samples,
+    load_polyglot_exec_samples,
     load_arabic_mmlu_samples,
     load_arc_challenge_samples,
     load_bbh_samples,
