@@ -699,3 +699,44 @@ def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
     assert "--ca-cert" in bc_cmds[0] and str(ca_p) in bc_cmds[0]
     assert "--api-key-file" in bc_cmds[0] and str(key_p) in bc_cmds[0]
     assert "--insecure-tls" in bc_cmds[0]
+
+    # 5. CLI callee audit: run_agent_trial uses --server-url + --trial (not --base-url); tier1/tier4 forward TLS/key flags
+    lab_cmds = build_local_agent_lab_commands(
+        lab_root=tmp_path / "lab",
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+    )
+    trial_cmd = lab_cmds[2]
+    assert "--server-url" in trial_cmd and "--base-url" not in trial_cmd
+    assert "--trial" in trial_cmd
+
+    p_t1 = build_tier_execution_plan(
+        tier=1,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        cache_dir=cache_root,
+        work_dir=tmp_path / "w_t1",
+        ca_cert_path=ca_p,
+        api_key_file=key_p,
+        insecure_tls=True,
+        verify_cache=False,
+        mode="run",
+    )
+    sweep_cmd = [c for c in p_t1["commands"] if "agx_stateful_goodput_sweep.py" in c[1]][0]
+    assert "--insecure-tls" in sweep_cmd and "--ca-cert" not in sweep_cmd
+
+    p_t4 = build_tier_execution_plan(
+        tier=4,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        cache_dir=cache_root,
+        work_dir=tmp_path / "w_t4",
+        ca_cert_path=ca_p,
+        api_key_file=key_p,
+        insecure_tls=True,
+        verify_cache=False,
+        mode="plan",
+    )
+    soak_cmd = p_t4["commands"][0]
+    assert "--mode" in soak_cmd and soak_cmd[soak_cmd.index("--mode") + 1] == "dry-plan"
+    assert "--ca-cert" in soak_cmd and "--api-key-file" in soak_cmd and "--insecure-tls" in soak_cmd
