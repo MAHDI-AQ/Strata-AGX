@@ -296,6 +296,7 @@ def parse_aiperf_export_json(
     if isinstance(raw_per_req, list) and raw_per_req:
         n_steady = len(raw_per_req)
         non_err = sum(1 for r in raw_per_req if int(r.get("status_code", 200)) == 200)
+        n_errors = max(n_errors, n_steady - non_err)
         passed = 0
         for r in raw_per_req:
             if "cached_tokens" in r and r.get("cached_tokens") is not None:
@@ -598,6 +599,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--work-dir", type=Path, default=Path("artifacts/aiperf_w4"))
     ap.add_argument("--export-json", type=Path, help="Existing profile_export_aiperf.json for --mode parse-artifact")
+    ap.add_argument("--base-receipt", type=Path, default=None, help="Optional existing receipt JSON whose live hardware_safety is preserved during --mode parse-artifact")
     ap.add_argument("--api-key-file", type=Path, help="File containing gateway API key (never pass raw key on CLI)")
     ap.add_argument("--ca-cert", type=Path, default=None, help="Path to Caddy internal CA cert (or AGX_GATEWAY_CA_CERT)")
     ap.add_argument("--insecure-tls", action="store_true", help="Disable TLS verification inside AIPerf container")
@@ -683,6 +685,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception:
             collector.stop()
             raise
+    preserved_ts: str | None = None
+    eff_git_sha = args.git_sha
+    has_live_hw = args.mode == "live-docker"
+
     if args.mode != "live-docker":
         hw_safety = {
             "new_xids": 0,
@@ -691,14 +697,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vm_swap_kb": 0,
             "sm89_disallowed_spills": 0,
         }
+        if args.mode == "parse-artifact":
+            base_path = args.base_receipt or (args.output if (args.output and args.output.is_file()) else None)
+            if base_path is not None and base_path.is_file():
+                base_obj = json.loads(base_path.read_text(encoding="utf-8"))
+                base_hw = base_obj.get("hardware_safety") if isinstance(base_obj.get("hardware_safety"), Mapping) else {}
+                if base_hw and ("collector_ok" in base_hw or float(base_hw.get("max_temp_c", 0.0)) > 0.0):
+                    hw_safety = dict(base_hw)
+                    has_live_hw = True
+                if base_obj.get("timestamp_utc"):
+                    preserved_ts = str(base_obj["timestamp_utc"])
+                if eff_git_sha == "0000000" and base_obj.get("git_sha"):
+                    eff_git_sha = str(base_obj["git_sha"])
+                base_ds = (base_obj.get("metrics") or {}).get("dataset")
+                if base_ds and "dataset" not in metrics:
+                    metrics["dataset"] = base_ds
 
-    if args.mode == "live-docker":
-        hw_ok = hw_safety.get("collector_ok") is True and hw_safety.get("pass") is True and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
-        verdict = "PASS" if (metrics["slo_attainment"] >= 0.95 and hw_ok) else "FAIL"
+    gate_ok = (
+        float(metrics["slo_attainment"]) >= 0.95
+        and float(metrics["queue_stability_ratio"]) >= 0.98
+        and int(metrics["http_5xx"]) == 0
+    )
+    if has_live_hw:
+        hw_ok = (
+            hw_safety.get("collector_ok") is True
+            and hw_safety.get("pass") is True
+            and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
+        )
+        verdict = "PASS" if (gate_ok and hw_ok) else "FAIL"
     else:
-        verdict = "PASS" if metrics["slo_attainment"] >= 0.95 else "FAIL"
+        verdict = "PASS" if gate_ok else "FAIL"
+
     receipt = build_receipt_v1(
-        git_sha=args.git_sha,
+        git_sha=eff_git_sha,
         binary_sha256="off_box_http",
         config_sha256="off_box_http",
         hardware_coord="4x_rtx4090_gpustack_gateway",
@@ -715,6 +746,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         hardware_safety=hw_safety,
         verdict=verdict,
     )
+    if preserved_ts is not None:
+        receipt["timestamp_utc"] = preserved_ts
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
