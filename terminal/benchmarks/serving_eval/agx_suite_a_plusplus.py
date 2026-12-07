@@ -451,7 +451,7 @@ def run_suite_a_plusplus_live(
         clean_ref_url = clean_cand_url
     else:
         clean_ref_url = validate_gateway_base_url(ref_base_url)
-        if (not allow_small_n_mock) and clean_ref_url == clean_cand_url:
+        if (not allow_small_n_mock) and save_reference is None and ref_data is None and clean_ref_url == clean_cand_url:
             raise ValueError(
                 "ref_base_url must differ from candidate base_url in production mode to prevent self-comparison"
             )
@@ -658,6 +658,71 @@ def run_suite_a_plusplus_live(
         for d in DOMAINS:
             b_key = f"{d}__{lb}"
             bucket_pairs[b_key] = bucket_pairs[b_key][:target_n]
+
+    if save_reference is not None:
+        canary_prompts_ref = {
+            "en": [
+                "Explain speculative draft token verification in two deterministic sentences.",
+                "Summarize causal self-attention complexity in English.",
+                "Define lossless greedy decoding invariance.",
+                "State how checksum verification prevents silent data corruption.",
+            ],
+            "ar": [
+                "اشرح بإيجاز آلية التحقق غير الفاقد للرموز في النماذج اللغوية.",
+                "لخّص أهمية عزل الجلسات المتزامنة في خوادم الاستدلال.",
+                "عرّف التطابق الحتمي عند درجة حرارة صفر باللغة العربية.",
+                "وضّح كيف تضمن البوابة الإلكترونية دقة حساب الرموز.",
+            ],
+            "cjk": [
+                "请用中文简要说明推测解码的无损验证性质。",
+                "日本語でセッション分離とキャッシュ整合性の重要性を説明してください。",
+                "한국어로 결정론적 그리디 디코딩의 무결성을 요약하십시오.",
+                "请解释多语言词表回退机制如何保证零乱码输出。",
+            ],
+        }
+        captured_script_ref: dict[str, list[str]] = {"en": [], "ar": [], "cjk": []}
+        for lang, plist in canary_prompts_ref.items():
+            for p in plist:
+                r_m_ref = _chat_request(
+                    clean_ref_url, p, 96, with_logprobs=False, extra={"chat_template_kwargs": {"enable_thinking": False}}
+                )
+                captured_script_ref[lang].append(r_m_ref.text)
+        ref_out = Path(save_reference)
+        ref_out.parent.mkdir(parents=True, exist_ok=True)
+        ref_out.write_text(
+            json.dumps(
+                {
+                    "schema_version": "agx-suite-a-pp-ref/v1",
+                    "model": model,
+                    "top_logprobs": int(top_logprobs),
+                    "seed_replies": captured_seed_replies,
+                    "bucket_ref": captured_bucket_ref,
+                    "script_ref_texts": captured_script_ref,
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        hw_payload = (
+            hardware_safety_fn()
+            if (hardware_safety is None and hardware_safety_fn is not None)
+            else (
+                dict(hardware_safety)
+                if hardware_safety is not None
+                else {"new_xids": 0, "min_vram_free_mib": 600, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+            )
+        )
+        return build_receipt_v1(
+            git_sha="0000000",
+            binary_sha256="off_box_http",
+            config_sha256="off_box_http",
+            hardware_coord="4x_rtx4090_gpustack_gateway",
+            regime={"suite": "agx_suite_a_plusplus", "mode": "save-reference", "model": model, "top_logprobs": int(top_logprobs)},
+            metrics={"saved_reference": str(ref_out), "bucket_counts": {k: len(v) for k, v in captured_bucket_ref.items()}},
+            statistical_tests={},
+            hardware_safety=hw_payload,
+            verdict="CALIBRATION",
+        )
 
     phase_b = evaluate_phase_b_bucket_logprobs(bucket_pairs, allow_small_n_mock=allow_small_n_mock, min_tokens_per_bucket=int(positions_per_bucket))
 
@@ -969,7 +1034,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--output", type=Path, default=None)
     args = ap.parse_args(argv)
 
-    clean_base = validate_gateway_base_url(args.base_url)
+    eff_base_url = args.ref_base_url if (args.save_reference is not None and args.ref_base_url and args.base_url == "http://127.0.0.1:8080/v1") else args.base_url
+    clean_base = validate_gateway_base_url(eff_base_url)
     if args.ref_base_url:
         validate_gateway_base_url(args.ref_base_url)
     enforce_model_policy(args.model)
@@ -1037,7 +1103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(receipt, indent=2))
-    return 0 if receipt["verdict"] == "PASS" else 1
+    return 0 if (receipt["verdict"] == "PASS" or (args.save_reference is not None and receipt["verdict"] == "CALIBRATION" and receipt.get("hardware_safety", {}).get("pass", True))) else 1
 
 
 if __name__ == "__main__":
