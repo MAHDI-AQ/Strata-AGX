@@ -1456,10 +1456,19 @@ def agx_bfcl_multiturn_task(cache_dir: str | None = None, limit: int = 150) -> T
     """Wave 2B: BFCL v3/v4 multi-turn (`base`, `miss_func`, `miss_param`, `long_context`, `live_parallel`, `N>=150`)."""
     rows = load_bfcl_multiturn_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
     samples = [
-        Sample(id=r["task_id"], input=r["messages"], target="tool_call_schema_adherence", metadata={"category": r["category"], "expected_schema": r["json_schema"], "allowed_tool_names": [t.get("name") for t in r["tools"] if isinstance(t, Mapping)]})
+        Sample(
+            id=r["task_id"],
+            input=_format_bfcl_prompt(r),
+            target="strict_schema",
+            metadata={
+                "category": r["category"],
+                "json_schema": r["json_schema"],
+                "allowed_tools": [str(t["name"]) for t in r["tools"] if isinstance(t, Mapping) and t.get("name")],
+            },
+        )
         for r in rows
     ]
-    return Task(dataset=MemoryDataset(samples, name="agx_bfcl_multiturn"), solver=[generate()], scorer=deterministic_bfcl_schema_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "gorilla-llm/bfcl"})
+    return Task(dataset=MemoryDataset(samples, name="agx_bfcl_multiturn"), solver=[generate()], scorer=deterministic_schema_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "gorilla-llm/bfcl"})
 
 
 @task

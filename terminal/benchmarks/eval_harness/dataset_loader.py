@@ -200,6 +200,7 @@ def _read_cached_rows(
         return rows
 
     parquet_files = sorted(ds_dir.glob("*.parquet")) or sorted(ds_dir.rglob("*.parquet"))
+    parquet_files = [pf for pf in parquet_files if "few_shot_prompts" not in pf.parts]
     if parquet_files:
         import pyarrow.parquet as pq
 
@@ -264,13 +265,49 @@ def _read_cached_rows(
                 if not first_ch:
                     continue
                 if first_ch == "[":
-                    arr = json.load(f)
-                    if isinstance(arr, list):
-                        for item in arr:
+                    decoder = json.JSONDecoder()
+                    buf = ""
+                    pos = 0
+                    started = False
+                    eof = False
+                    while True:
+                        while pos < len(buf) and buf[pos] in " \t\r\n,":
+                            pos += 1
+                        if not started:
+                            if pos < len(buf):
+                                if buf[pos] == "[":
+                                    started = True
+                                    pos += 1
+                                    continue
+                                break
+                        elif pos < len(buf) and buf[pos] == "]":
+                            break
+                        if pos >= len(buf):
+                            if eof:
+                                break
+                            chunk = f.read(2 << 20)
+                            if chunk:
+                                buf = buf[pos:] + chunk
+                                pos = 0
+                                continue
+                            eof = True
+                            break
+                        try:
+                            item, end = decoder.raw_decode(buf, pos)
+                            pos = end
                             if isinstance(item, Mapping):
                                 out_json.append(dict(item))
                                 if limit is not None and len(out_json) >= limit:
                                     return out_json
+                        except json.JSONDecodeError:
+                            if eof:
+                                break
+                            chunk = f.read(2 << 20)
+                            if not chunk:
+                                eof = True
+                            else:
+                                buf = buf[pos:] + chunk
+                                pos = 0
                 else:
                     for raw_ln in f:
                         ln_s = raw_ln.strip()
@@ -292,6 +329,33 @@ def _read_cached_rows(
     raise DatasetCacheMissingError(f"No cached .jsonl, .parquet, .csv, .json, or HF arrow files found in {ds_dir}")
 
 
+def _iter_cached_rows_streaming(ds_dir: Path):
+    """Yield rows one-by-one from jsonl or small Parquet batches without buffering huge files."""
+    jsonl_files = sorted(ds_dir.glob("*.jsonl")) or sorted(ds_dir.rglob("*.jsonl"))
+    if jsonl_files:
+        for jf in jsonl_files:
+            with jf.open("r", encoding="utf-8") as f:
+                for raw_ln in f:
+                    ln = raw_ln.strip()
+                    if ln:
+                        yield json.loads(ln)
+        return
+
+    parquet_files = sorted(ds_dir.glob("*.parquet")) or sorted(ds_dir.rglob("*.parquet"))
+    if parquet_files:
+        import pyarrow.parquet as pq
+
+        for pf in parquet_files:
+            pf_reader = pq.ParquetFile(pf)
+            for batch in pf_reader.iter_batches(batch_size=32):
+                for row in batch.to_pylist():
+                    yield row
+        return
+
+    for row in _read_cached_rows(ds_dir):
+        yield row
+
+
 def load_openai_mrcr_samples(
     *,
     cache_root: Path | None = None,
@@ -299,28 +363,50 @@ def load_openai_mrcr_samples(
     rungs: tuple[int, ...] | None = None,
     needle_counts: tuple[int, ...] = (2, 4, 8),
     concurrency: int = 1,
+    max_per_bucket: int = 8,
 ) -> list[MRCRSample]:
-    """Load real cached `openai/mrcr` multi-needle disambiguation samples; fail hard if cache missing."""
+    """Stream real cached `openai/mrcr` samples with bounded memory (<400 MiB); fail hard if missing."""
     ds_dir, entry = resolve_pinned_dataset_dir("openai/mrcr", cache_root=cache_root, manifest_path=manifest_path)
-    raw_rows = _read_cached_rows(ds_dir)
-    if not raw_rows:
-        raise DatasetCacheMissingError(f"Cached openai/mrcr dataset in {ds_dir} contains 0 rows")
-
-    allowed_rungs = set(rungs) if rungs is not None else set(int(x) for x in entry["context_rungs"])
+    allowed_rungs = sorted(set(rungs) if rungs is not None else set(int(x) for x in entry["context_rungs"]))
+    allowed_rung_set = set(allowed_rungs)
     allowed_needles = set(int(x) for x in needle_counts)
     samples: list[MRCRSample] = []
+    bucket_counts: dict[tuple[int, int], int] = {}
+    saw_any_row = False
 
-    for idx, row in enumerate(raw_rows):
+    for idx, row in enumerate(_iter_cached_rows_streaming(ds_dir)):
+        saw_any_row = True
         n_needles = int(row.get("n_needles", 0))
-        rung = int(row.get("context_tokens_rung") or row.get("n_tokens_rung") or 0)
-        if n_needles not in allowed_needles or rung not in allowed_rungs:
+        if n_needles not in allowed_needles:
             continue
+        raw_rung = row.get("context_tokens_rung") or row.get("n_tokens_rung")
+        if raw_rung is not None:
+            rung = int(raw_rung)
+        else:
+            n_chars = int(row.get("n_chars") or 0)
+            if n_chars <= 0 or n_chars > 1_920_000:
+                continue
+            est_toks = n_chars // 4
+            rung = min(allowed_rungs, key=lambda r: abs(r - est_toks)) if allowed_rungs else est_toks
+        if rung not in allowed_rung_set:
+            continue
+
+        bkey = (rung, n_needles)
+        if max_per_bucket > 0 and bucket_counts.get(bkey, 0) >= max_per_bucket:
+            continue
+
         prompt = row.get("prompt")
+        if isinstance(prompt, str) and prompt.lstrip().startswith("["):
+            try:
+                prompt = json.loads(prompt)
+            except ValueError:
+                pass
         answer = str(row.get("answer") or "").strip()
         prefix_tok = str(row.get("random_string_to_prepend") or "").strip()
         if not prompt or not answer:
             raise ValueError(f"Malformed openai/mrcr row at index {idx}: missing prompt or answer")
         tid = str(row.get("task_id") or f"mrcr_{rung}_{n_needles}n_{idx:05d}")
+        bucket_counts[bkey] = bucket_counts.get(bkey, 0) + 1
         samples.append(
             MRCRSample(
                 task_id=tid,
@@ -333,9 +419,11 @@ def load_openai_mrcr_samples(
             )
         )
 
+    if not saw_any_row:
+        raise DatasetCacheMissingError(f"Cached openai/mrcr dataset in {ds_dir} contains 0 rows")
     if not samples:
         raise DatasetCacheMissingError(
-            f"Zero openai/mrcr samples matched rungs={sorted(allowed_rungs)} needles={sorted(allowed_needles)} in {ds_dir}"
+            f"Zero openai/mrcr samples matched rungs={allowed_rungs} needles={sorted(allowed_needles)} in {ds_dir}"
         )
     return samples
 
