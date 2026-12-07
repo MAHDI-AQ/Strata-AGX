@@ -563,11 +563,12 @@ def test_nolima_ruler_seccodebench_hydrators(tmp_path: Path) -> None:
     (nl_repo / "data" / "haystack" / "rand_shuffle").mkdir(parents=True)
     (nl_repo / "data" / "haystack" / "rand_shuffle" / "book1.txt").write_text("Once upon a time. " * 200, encoding="utf-8")
     (nl_repo / "data" / "needlesets" / "needle_set.json").write_text(
-        json.dumps([{"id": "0401", "needle": "{CHAR} lives in {1}.", "questions": {"onehop": "Who is in {1}?"}, "character_set": ["Yuki"], "tests": {"T1": {"input_args": ["Paris"]}}}]),
+        json.dumps([{"id": "0401", "needle": "{CHAR} lives in {1}.", "questions": {"onehop": "Who is in {1}? {CHAR} or Bob?"}, "character_set": ["Yuki"], "tests": {"T1": {"input_args": ["Paris"]}}}]),
         encoding="utf-8",
     )
     hydrate_nolima_cache(c_dir, repo_dir=nl_repo, n_samples=4, rungs=(1000,))
-    assert len(load_pinned_task_rows("adobe-research/nolima", cache_root=c_dir)) == 4
+    nl_rows = load_pinned_task_rows("adobe-research/nolima", cache_root=c_dir)
+    assert len(nl_rows) == 4 and "{CHAR}" not in nl_rows[0]["prompt"]
 
     # RULER (fails closed without niah.py / english_words.json, succeeds with upstream assets)
     r_repo = tmp_path / "RULER"
