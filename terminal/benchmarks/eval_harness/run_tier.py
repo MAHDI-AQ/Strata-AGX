@@ -262,6 +262,7 @@ def build_tier_execution_plan(
     reference_json: Path | None = None,
     alpha_telemetry_json: Path | None = None,
     positions_per_bucket: int | None = None,
+    skip_gated: bool = False,
 ) -> dict[str, Any]:
     """Validate gateway, model ban, and offline dataset pins, returning exact execution plan."""
     if tier not in TIER_SPECIFICATIONS:
@@ -277,10 +278,31 @@ def build_tier_execution_plan(
 
     manifest = load_manifest_lock(MANIFEST_LOCK_PATH)
     req_datasets = list(spec["required_datasets"])
-    if track == "vision" and tier in (2, 3) and suite == "core":
-        req_datasets.append("mmmu/vision")
-
     resolved_cache = cache_dir or Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
+    _vision_frontier_specs: tuple[tuple[str, str, str], ...] = (
+        ("agx_vision_mmmu_pro_task", "inspect_vision_mmmu_pro", "mmmu/mmmu-pro"),
+        ("agx_vision_mathvista_task", "inspect_vision_mathvista", "ai4math/mathvista"),
+        ("agx_vision_ocrbench_v2_task", "inspect_vision_ocrbench_v2", "ling99/ocrbench-v2"),
+        ("agx_vision_hallusionbench_task", "inspect_vision_hallusionbench", "lmms-lab/hallusionbench"),
+        ("agx_vision_mm_niah_task", "inspect_vision_mm_niah", "opengvlab/mm-niah"),
+    )
+    _use_legacy_vision = False
+    if track == "vision" and tier in (2, 3) and suite == "core":
+        if verify_cache:
+            try:
+                resolve_pinned_dataset_dir("mmmu/vision", cache_root=resolved_cache)
+                try:
+                    resolve_pinned_dataset_dir("mmmu/mmmu-pro", cache_root=resolved_cache)
+                except DatasetCacheMissingError:
+                    _use_legacy_vision = True
+            except DatasetCacheMissingError:
+                _use_legacy_vision = False
+        if _use_legacy_vision:
+            req_datasets.append("mmmu/vision")
+        else:
+            for _, _, v_ds in _vision_frontier_specs:
+                if v_ds not in req_datasets:
+                    req_datasets.append(v_ds)
     commands: list[list[str]] = []
 
     key_args = ["--api-key-file", str(api_key_file)] if api_key_file is not None else []
@@ -334,7 +356,11 @@ def build_tier_execution_plan(
                 ("agx_tier2_livebench_reasoning_task", "inspect_livebench"),
             ]
             if track == "vision":
-                tier2_tasks.append(("agx_vision_track_task", "inspect_vision"))
+                if _use_legacy_vision:
+                    tier2_tasks.append(("agx_vision_track_task", "inspect_vision"))
+                else:
+                    for v_fn, v_sub, _ in _vision_frontier_specs:
+                        tier2_tasks.append((v_fn, v_sub))
             for task_fn, subdir in tier2_tasks:
                 commands.append(
                     build_inspect_docker_command(
@@ -396,7 +422,11 @@ def build_tier_execution_plan(
                 ("agx_tier3_locodiff_task", "inspect_tier3_locodiff"),
             ]
             if track == "vision":
-                tier3_tasks.append(("agx_vision_track_task", "inspect_tier3_vision"))
+                if _use_legacy_vision:
+                    tier3_tasks.append(("agx_vision_track_task", "inspect_tier3_vision"))
+                else:
+                    for v_fn, v_sub, _ in _vision_frontier_specs:
+                        tier3_tasks.append((v_fn, f"tier3_{v_sub}"))
             for task_fn, subdir in tier3_tasks:
                 commands.append(
                     build_inspect_docker_command(
@@ -448,12 +478,33 @@ def build_tier_execution_plan(
         n_bins, sched = 0, []
 
     verified_pins: dict[str, str] = {}
+    skipped_gated_datasets: dict[str, dict[str, str]] = {}
+    gated_keys = {"cais/hle"}
     if tier == 4:
         verified_pins["soak_schedule"] = f"{n_bins}_bins_{len(sched)}_requests"
     if verify_cache and req_datasets:
         for ds_key in req_datasets:
-            ds_dir, entry = resolve_pinned_dataset_dir(ds_key, cache_root=resolved_cache)
-            verified_pins[ds_key] = f"{entry['source_type']}:{entry['repo_id']}@{entry['revision']} ({ds_dir})"
+            try:
+                ds_dir, entry = resolve_pinned_dataset_dir(ds_key, cache_root=resolved_cache)
+                verified_pins[ds_key] = f"{entry['source_type']}:{entry['repo_id']}@{entry['revision']} ({ds_dir})"
+            except DatasetCacheMissingError as exc:
+                entry = manifest.get("datasets", {}).get(ds_key, {})
+                is_gated = bool(entry.get("gated")) or ds_key in gated_keys
+                if skip_gated and is_gated:
+                    skipped_gated_datasets[ds_key] = {
+                        "status": "SKIPPED_HF_GATED",
+                        "repo_id": str(entry.get("repo_id", ds_key)),
+                        "revision": str(entry.get("revision", "")),
+                        "error": str(exc),
+                    }
+                    continue
+                raise
+
+    if "cais/hle" in skipped_gated_datasets:
+        commands = [
+            cmd for cmd in commands
+            if not any("agx_hle_task" in part or "inspect_hle" in part for part in cmd)
+        ]
 
     return {
         "tier": tier,
@@ -465,6 +516,7 @@ def build_tier_execution_plan(
         "manifest_schema": manifest["schema_version"],
         "required_datasets": req_datasets,
         "verified_pins": verified_pins,
+        "skipped_gated_datasets": skipped_gated_datasets,
         "commands": commands,
     }
 
@@ -703,6 +755,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--cache-dir", type=Path)
     ap.add_argument("--ca-cert", type=Path, help="Optional Caddy internal CA cert for :18443 TLS verification")
     ap.add_argument("--no-verify-cache", action="store_true", help="Allow dry planning before cache hydration")
+    ap.add_argument("--skip-gated", "--record-gated-skip", dest="skip_gated", action="store_true", help="Record HF-gated datasets (e.g. cais/hle) as SKIPPED_HF_GATED instead of failing closed")
     ap.add_argument("--work-dir", type=Path, default=Path("artifacts/eval_tier"))
     ap.add_argument("--local-lab-root", type=Path, help="Optional local-agent-lab root to wire 6 disposable workspaces")
     ap.add_argument("--limit", type=int, help="Optional sample limit (e.g. --limit 2 for smoke)")
@@ -736,6 +789,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reference_json=args.reference_json,
             alpha_telemetry_json=args.alpha_telemetry_json,
             positions_per_bucket=args.positions_per_bucket,
+            skip_gated=args.skip_gated,
         )
     except DatasetCacheMissingError as exc:
         if args.mode == "run":

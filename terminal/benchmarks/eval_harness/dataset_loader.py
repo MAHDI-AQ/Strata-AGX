@@ -1234,6 +1234,288 @@ def hydrate_polyglot_cache(
     (ds_dir / "manifest_pin.json").write_text(json.dumps(pin_payload, indent=2) + "\n", encoding="utf-8")
     return ds_dir
 
+def hydrate_nolima_cache(
+    cache_root: Path,
+    *,
+    repo_dir: Path,
+    n_samples: int = 150,
+    rungs: tuple[int, ...] = (64000, 128000, 200000, 260000, 400000),
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+) -> Path:
+    """Build pinned offline `adobe-research/NoLiMa` JSONL from real needlesets + rand_book haystacks."""
+    manifest = load_manifest_lock(manifest_path)
+    entry = manifest["datasets"].get("adobe-research/nolima")
+    if not isinstance(entry, Mapping):
+        raise KeyError(f"Dataset 'adobe-research/nolima' is not pinned in {manifest_path}")
+    revision = str(entry["revision"])
+    repo_id = str(entry["repo_id"])
+    source_type = str(entry["source_type"])
+
+    src = Path(repo_dir).expanduser()
+    needle_files = sorted((src / "data" / "needlesets").glob("needle_set*.json"))
+    book_files = sorted((src / "data" / "haystack" / "rand_shuffle_long").glob("*.txt")) or sorted(
+        (src / "data" / "haystack" / "rand_shuffle").glob("*.txt")
+    )
+    if not needle_files or not book_files:
+        raise DatasetCacheMissingError(f"NoLiMa needlesets or haystacks missing under {src / 'data'}")
+
+    books = [bf.read_text(encoding="utf-8", errors="replace") for bf in book_files]
+    needle_specs: list[tuple[str, str, str, str]] = []
+    for nf in needle_files:
+        items = json.loads(nf.read_text(encoding="utf-8"))
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            tmpl = str(item.get("task_template") or "{haystack}\n\nQuestion: {question}")
+            needle_t = str(item.get("needle") or "")
+            q_dict = item.get("questions") if isinstance(item.get("questions"), Mapping) else {}
+            q_t = str(q_dict.get("onehop") or q_dict.get("twohop") or "")
+            chars = list(item.get("character_set") or ["Yuki", "Stuart"])
+            tests = item.get("tests") if isinstance(item.get("tests"), Mapping) else {}
+            for t_name, t_obj in tests.items():
+                args = list((t_obj or {}).get("input_args") or []) if isinstance(t_obj, Mapping) else []
+                if not args or not needle_t or not q_t:
+                    continue
+                ch = str(chars[len(needle_specs) % len(chars)])
+                n_str = needle_t.replace("{CHAR}", ch)
+                q_str = q_t.replace("{CHAR}", ch)
+                for i_a, a_val in enumerate(args, 1):
+                    n_str = n_str.replace(f"{{{i_a}}}", str(a_val))
+                    q_str = q_str.replace(f"{{{i_a}}}", str(a_val))
+                if "{" in n_str or "{" in q_str:
+                    continue
+                needle_specs.append((f"{item.get('id', 'nl')}_{t_name}", tmpl, n_str, q_str + "|" + ch))
+
+    if not needle_specs:
+        raise DatasetCacheMissingError(f"Zero valid NoLiMa needle specs parsed under {src}")
+
+    rows_lines: list[str] = []
+    for idx in range(int(n_samples)):
+        tid, tmpl, n_str, q_ch = needle_specs[idx % len(needle_specs)]
+        q_str, answer = q_ch.rsplit("|", 1)
+        rung = rungs[idx % len(rungs)]
+        target_chars = int(rung) * 4
+        book = books[idx % len(books)]
+        while len(book) < target_chars:
+            book = book + "\n" + books[(idx + 1) % len(books)]
+        hay = book[:target_chars]
+        mid = len(hay) // 2
+        hay_with_needle = hay[:mid] + f"\n{n_str}\n" + hay[mid:]
+        prompt = tmpl.replace("{haystack}", hay_with_needle).replace("{question}", q_str)
+        rows_lines.append(
+            json.dumps(
+                {
+                    "task_id": f"nolima_{rung}_{idx:04d}_{tid}",
+                    "prompt": prompt,
+                    "answer": answer,
+                    "context_tokens_rung": int(rung),
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    ds_dir = _dataset_cache_subdir(Path(cache_root).expanduser(), "adobe-research/nolima", revision)
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    (ds_dir / "data.jsonl").write_text("\n".join(rows_lines) + "\n", encoding="utf-8")
+    (ds_dir / "manifest_pin.json").write_text(
+        json.dumps({"dataset": "adobe-research/nolima", "repo_id": repo_id, "revision": revision, "source_type": source_type, "split": "test", "row_count": len(rows_lines)}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return ds_dir
+
+
+def hydrate_ruler_cache(
+    cache_root: Path,
+    *,
+    repo_dir: Path,
+    n_samples: int = 42,
+    rungs: tuple[int, ...] = (64000, 100000, 150000, 200000, 260000, 320000, 400000),
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+) -> Path:
+    """Build pinned offline `NVIDIA/RULER` multi-needle JSONL strictly from upstream RULER assets."""
+    import importlib.util
+
+    manifest = load_manifest_lock(manifest_path)
+    entry = manifest["datasets"].get("nvidia/ruler")
+    if not isinstance(entry, Mapping):
+        raise KeyError(f"Dataset 'nvidia/ruler' is not pinned in {manifest_path}")
+    revision = str(entry["revision"])
+    repo_id = str(entry["repo_id"])
+    source_type = str(entry["source_type"])
+
+    src = Path(repo_dir).expanduser()
+    synth_dir = src / "scripts" / "data" / "synthetic"
+    const_file = synth_dir / "constants.py"
+    niah_file = synth_dir / "niah.py"
+    words_file = synth_dir / "json" / "english_words.json"
+    if not (const_file.is_file() and niah_file.is_file() and words_file.is_file()):
+        raise DatasetCacheMissingError(f"NVIDIA/RULER upstream assets missing under {synth_dir}")
+
+    spec = importlib.util.spec_from_file_location("_ruler_constants", str(const_file))
+    if spec is None or spec.loader is None:
+        raise DatasetCacheMissingError(f"Unable to load RULER constants from {const_file}")
+    const_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(const_mod)
+    tasks_cfg = getattr(const_mod, "TASKS", None)
+    if not isinstance(tasks_cfg, Mapping) or "niah" not in tasks_cfg or "template" not in tasks_cfg["niah"]:
+        raise DatasetCacheMissingError(f"RULER TASKS['niah']['template'] missing in {const_file}")
+    niah_template = str(tasks_cfg["niah"]["template"])
+
+    niah_src = niah_file.read_text(encoding="utf-8", errors="replace")
+    m_needle = re.search(r'needle\s*=\s*"([^"]+)"', niah_src)
+    m_noise = re.search(r'(?:haystack|noise_sentence)\s*=\s*"([^"]+)"', niah_src)
+    if not m_needle or not m_noise:
+        raise DatasetCacheMissingError(f"Unable to parse needle/haystack from {niah_file}")
+    needle_fmt = m_needle.group(1)
+    filler_unit = m_noise.group(1) + " "
+
+    words_raw = json.loads(words_file.read_text(encoding="utf-8"))
+    if isinstance(words_raw, Mapping):
+        word_keys = [str(v) for v in words_raw.values() if isinstance(v, str) and v.strip()] or [
+            str(k) for k in words_raw.keys() if isinstance(k, str) and k.strip()
+        ]
+    elif isinstance(words_raw, list):
+        word_keys = [str(k) for k in words_raw if isinstance(k, str) and k.strip()]
+    else:
+        word_keys = []
+    if not word_keys:
+        raise DatasetCacheMissingError(f"No English word keys found in {words_file}")
+
+    rng = random.Random(42)
+    rows_lines: list[str] = []
+    for idx in range(int(n_samples)):
+        rung = rungs[idx % len(rungs)]
+        target_chars = int(rung) * 4
+        k1 = word_keys[(idx * 97) % len(word_keys)]
+        v1 = f"{rng.randint(1000000, 9999999)}"
+        v2 = f"{rng.randint(1000000, 9999999)}"
+        n1 = needle_fmt.format(type_needle_v="numbers", key=k1, value=v1)
+        n2 = needle_fmt.format(type_needle_v="numbers", key=k1, value=v2)
+        repeats = max(1, target_chars // len(filler_unit))
+        half = repeats // 2
+        ctx = (filler_unit * (half // 2)) + f"\n{n1}\n" + (filler_unit * (half // 2)) + f"\n{n2}\n" + (filler_unit * half)
+        prompt = niah_template.format(type_needle_v="numbers", context=ctx[:target_chars], query=k1)
+        if v1 not in prompt or v2 not in prompt:
+            raise ValueError(f"RULER generated prompt truncated needle values at idx={idx}, rung={rung}")
+        rows_lines.append(
+            json.dumps(
+                {
+                    "task_id": f"ruler_niah_{rung}_{idx:04d}",
+                    "prompt": prompt,
+                    "expected_needles": [v1, v2],
+                    "context_tokens_rung": int(rung),
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    ds_dir = _dataset_cache_subdir(Path(cache_root).expanduser(), "nvidia/ruler", revision)
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    (ds_dir / "data.jsonl").write_text("\n".join(rows_lines) + "\n", encoding="utf-8")
+    (ds_dir / "manifest_pin.json").write_text(
+        json.dumps({"dataset": "nvidia/ruler", "repo_id": repo_id, "revision": revision, "source_type": source_type, "split": "validation", "row_count": len(rows_lines)}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return ds_dir
+
+
+def hydrate_seccodebench_cache(
+    cache_root: Path,
+    *,
+    repo_dir: Path,
+    limit: int = 120,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+) -> Path:
+    """Extract `alibaba/sec-code-bench` items directly from `.git` (NTFS colon-safe) into offline JSONL."""
+    import subprocess
+
+    manifest = load_manifest_lock(manifest_path)
+    entry = manifest["datasets"].get("alibaba/sec-code-bench")
+    if not isinstance(entry, Mapping):
+        raise KeyError(f"Dataset 'alibaba/sec-code-bench' is not pinned in {manifest_path}")
+    revision = str(entry["revision"])
+    repo_id = str(entry["repo_id"])
+    source_type = str(entry["source_type"])
+
+    src = Path(repo_dir).expanduser()
+    if not (src / ".git").exists():
+        raise DatasetCacheMissingError(f"alibaba/sec-code-bench .git missing under {src}")
+
+    ls_proc = subprocess.run(
+        ["git", "-C", str(src), "ls-tree", "-r", "--name-only", "HEAD", "datasets/benchmark"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    json_paths = [p.strip() for p in ls_proc.stdout.splitlines() if p.strip().endswith(".json") and not p.strip().endswith("-test.json")]
+    rows_lines: list[str] = []
+    for jp in sorted(json_paths):
+        show_proc = subprocess.run(
+            ["git", "-C", str(src), "show", f"HEAD:{jp}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=True,
+        )
+        data = json.loads(show_proc.stdout)
+        if not isinstance(data, Mapping):
+            continue
+        for item_id, item in data.items():
+            if not isinstance(item, Mapping):
+                continue
+            lang = str(item.get("language") or Path(jp).parent.name)
+            prompt_rel = str(item.get("prompt") or "")
+            prompt_txt = ""
+            if prompt_rel:
+                for suffix in ("", "Fix", "Hints"):
+                    p_path = f"datasets/benchmark/{lang}/prompts/{prompt_rel}{suffix}.en-US"
+                    p_proc = subprocess.run(
+                        ["git", "-C", str(src), "show", f"HEAD:{p_path}"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=15,
+                        check=False,
+                    )
+                    if p_proc.returncode == 0 and p_proc.stdout.strip():
+                        prompt_txt = p_proc.stdout.strip()
+                        break
+            if not prompt_txt:
+                continue
+            rows_lines.append(
+                json.dumps(
+                    {
+                        "task_id": f"{lang}/{item_id}",
+                        "language": lang,
+                        "prompt": prompt_txt,
+                        "cwe_id": str(item.get("template") or item_id),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            if len(rows_lines) >= int(limit):
+                break
+        if len(rows_lines) >= int(limit):
+            break
+
+    if not rows_lines:
+        raise DatasetCacheMissingError(f"Zero sec-code-bench items extracted from {src}")
+
+    ds_dir = _dataset_cache_subdir(Path(cache_root).expanduser(), "alibaba/sec-code-bench", revision)
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    (ds_dir / "data.jsonl").write_text("\n".join(rows_lines) + "\n", encoding="utf-8")
+    (ds_dir / "manifest_pin.json").write_text(
+        json.dumps({"dataset": "alibaba/sec-code-bench", "repo_id": repo_id, "revision": revision, "source_type": source_type, "split": "test", "row_count": len(rows_lines)}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return ds_dir
+
 
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pinned offline eval dataset loader & hydrator.")
@@ -1254,6 +1536,24 @@ def _main(argv: list[str] | None = None) -> int:
         help="Root offline dataset cache directory.",
     )
     parser.add_argument(
+        "--hydrate-nolima",
+        type=Path,
+        default=None,
+        help="Path to local adobe-research/NoLiMa clone to index into offline cache.",
+    )
+    parser.add_argument(
+        "--hydrate-ruler",
+        type=Path,
+        default=None,
+        help="Path to local NVIDIA/RULER clone to index into offline cache.",
+    )
+    parser.add_argument(
+        "--hydrate-seccodebench",
+        type=Path,
+        default=None,
+        help="Path to local alibaba/sec-code-bench clone to index into offline cache.",
+    )
+    parser.add_argument(
         "--hydrate-polyglot",
         type=Path,
         default=None,
@@ -1270,6 +1570,18 @@ def _main(argv: list[str] | None = None) -> int:
         ds_dir = hydrate_locodiff_cache(args.cache_dir, tarball_path=args.tarball)
         rows = load_pinned_task_rows("abanteai/locodiff-bench", cache_root=args.cache_dir)
         print(f"Hydrated {len(rows)} LoCoDiff-bench rows into {ds_dir}")
+        return 0
+    if args.hydrate_nolima:
+        ds_dir = hydrate_nolima_cache(args.cache_dir, repo_dir=args.hydrate_nolima)
+        print(f"Hydrated adobe-research/nolima -> {ds_dir}")
+        return 0
+    if args.hydrate_ruler:
+        ds_dir = hydrate_ruler_cache(args.cache_dir, repo_dir=args.hydrate_ruler)
+        print(f"Hydrated nvidia/ruler -> {ds_dir}")
+        return 0
+    if args.hydrate_seccodebench:
+        ds_dir = hydrate_seccodebench_cache(args.cache_dir, repo_dir=args.hydrate_seccodebench)
+        print(f"Hydrated alibaba/sec-code-bench -> {ds_dir}")
         return 0
     if args.hydrate_polyglot:
         ds_dir = hydrate_polyglot_cache(args.cache_dir, repo_dir=args.hydrate_polyglot)
