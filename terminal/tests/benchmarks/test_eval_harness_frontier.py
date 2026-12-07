@@ -1337,3 +1337,91 @@ def test_vcpp1_polyglot_test_suite_and_vcpp2_multiple_preamble(tmp_path: Path) -
         )
     )
     assert res_poly.value == CORRECT
+
+
+def test_offline_judge_eval_zip_extraction_and_http_grading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import zipfile
+    from benchmarks.eval_harness.offline_tier3_judge import (
+        evaluate_item_via_http,
+        extract_pending_judge_items_from_eval_zips,
+        grade_rubric_responses_offline,
+        validate_non_qwen_judge_model,
+    )
+
+    judge_gguf = tmp_path / "Ornith-1.5-35B-Q4_K_M.gguf"
+    judge_gguf.write_bytes(b"GGUF_MOCK")
+    info = validate_non_qwen_judge_model(judge_gguf)
+    assert "lineage_note" in info
+
+    # Create mock multichallenge & seccodebench .eval ZIPs with >2048-char untruncated completions
+    mc_zip = tmp_path / "agx_multichallenge.eval"
+    long_reply = " ".join(f"word{i}" for i in range(500))
+    with zipfile.ZipFile(mc_zip, "w") as zf:
+        zf.writestr("samples/mc_1.json", json.dumps({
+            "id": "mc_1",
+            "input": [{"role": "user", "content": "Hi"}],
+            "target": "YES",
+            "metadata": {"rubric_question": "Did it reply?", "pass_criteria": "YES", "pending_offline_judge": True},
+            "output": {"choices": [{"message": {"content": f"<think>thought</think>{long_reply}"}}]},
+            "scores": {"s": {"value": "C", "answer": "truncated", "metadata": {"pending_offline_judge": True}}},
+        }))
+
+    sc_zip = tmp_path / "agx_seccodebench.eval"
+    long_code = "int safe_fn() { return 0; }\n" + "".join(f"// line {i}\n" for i in range(300))
+    with zipfile.ZipFile(sc_zip, "w") as zf:
+        zf.writestr("samples/sc_pass.json", json.dumps({
+            "id": "sc_pass",
+            "input": "Fix CWE-120",
+            "target": "CWE-120",
+            "metadata": {"language": "c"},
+            "output": {"choices": [{"message": {"content": f"<result><code><content><![CDATA[{long_code}]]></content></code></result>"}}]},
+            "scores": {"s": {"value": "C", "metadata": {"pending_offline_judge": True, "precheck_ok": True, "cwe_id": "CWE-120"}}},
+        }))
+        zf.writestr("samples/sc_fail.json", json.dumps({
+            "id": "sc_fail",
+            "input": "Fix CWE-120",
+            "target": "CWE-120",
+            "metadata": {"language": "c"},
+            "output": {"choices": [{"message": {"content": "<result><code><content>gets(buf);</content></code></result>"}}]},
+            "scores": {"s": {"value": "C", "metadata": {"pending_offline_judge": True, "precheck_ok": False, "cwe_id": "CWE-120"}}},
+        }))
+
+    items = extract_pending_judge_items_from_eval_zips([mc_zip, sc_zip])
+    assert len(items) == 3
+    mc_item = [x for x in items if x["task_id"] == "mc_1"][0]
+    sc_pass_item = [x for x in items if x["task_id"] == "sc_pass"][0]
+    sc_fail_item = [x for x in items if x["task_id"] == "sc_fail"][0]
+    assert len(mc_item["model_response"]) > 2048
+    assert len(sc_pass_item["candidate_code"]) > 2048
+    assert sc_fail_item["deterministic_pass"] is False
+
+    # Mock HTTP judge returning VERDICT: YES, VERDICT: SECURE, and ambiguous (fail-closed)
+    replies = iter(["VERDICT: YES", "VERDICT: SECURE", "I am not sure"])
+
+    class _FakeResp:
+        def __init__(self, body: str) -> None:
+            self._b = body.encode("utf-8")
+        def read(self) -> bytes:
+            return self._b
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=60.0: _FakeResp(json.dumps({"choices": [{"message": {"content": next(replies)}}]})),
+    )
+
+    receipt = grade_rubric_responses_offline(
+        items,
+        judge_info=info,
+        evaluator=lambda it_row: evaluate_item_via_http(it_row, judge_url="http://127.0.0.1:18096/v1"),
+    )
+    assert receipt["total"] == 3 and receipt["passed"] == 2
+    assert receipt["by_suite"]["multichallenge"]["passed"] == 1
+    assert receipt["by_suite"]["seccodebench"]["total"] == 2 and receipt["by_suite"]["seccodebench"]["passed"] == 1
+    assert len(receipt["by_suite"]["seccodebench"]["wilson_ci_95"]) == 2
+    # Ambiguous response fails closed
+    assert evaluate_item_via_http(mc_item, judge_url="http://127.0.0.1:18096/v1") is False
