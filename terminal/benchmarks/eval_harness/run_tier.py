@@ -147,10 +147,39 @@ def _append_track4_wave_commands(
     limit: int | None,
     local_lab_root: Path | None,
 ) -> None:
+    _BUILTIN_INSPECT_TARGETS: dict[str, tuple[str, ...]] = {
+        "tau2_bench": ("inspect_evals/tau2_airline", "inspect_evals/tau2_retail", "inspect_evals/tau2_telecom"),
+        "agentdojo": ("inspect_evals/agentdojo",),
+    }
     for suite_name, spec in TRACK4_SUITE_SPECS.items():
         if spec["wave"] not in wave_filter:
             continue
         if spec["track"] == "vision" and track != "vision":
+            continue
+        builtin_targets = _BUILTIN_INSPECT_TARGETS.get(suite_name)
+        if builtin_targets:
+            for idx_b, b_target in enumerate(builtin_targets):
+                sub = f"{suite_name}_{idx_b}" if len(builtin_targets) > 1 else suite_name
+                commands.append(
+                    build_inspect_docker_command(
+                        task_target=b_target,
+                        base_url=clean_url,
+                        model=clean_model,
+                        cache_dir=resolved_cache,
+                        log_dir=work_dir / f"inspect_{sub}",
+                        max_connections=int(spec["max_connections"]),
+                        temperature=float(spec["temperature"]),
+                        epochs=int(spec["epochs"]),
+                        seed=42,
+                        timeout_s=int(spec["timeout_s"]),
+                        attempt_timeout_s=int(spec["timeout_s"]),
+                        max_retries=1,
+                        max_tokens=int(spec["max_tokens"]),
+                        limit=limit,
+                        context_tokens=int(spec["context_tokens"]),
+                        ca_cert_path=ca_cert_path,
+                    )
+                )
             continue
         ds_key = str(spec["dataset"])
         if ds_key not in req_datasets:
