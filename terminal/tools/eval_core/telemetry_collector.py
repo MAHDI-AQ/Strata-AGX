@@ -191,7 +191,7 @@ class TelemetryCollector:
         url_9407: str = "http://127.0.0.1:9407/metrics",
         poll_interval_s: float = 20.0,
         temp_cap_c: float = 75.0,
-        vram_floor_mib: float = 1024.0,
+        vram_floor_mib: float = 600.0,
         require_strata_proc: bool = True,
         require_9407: bool = False,
         fetch_fn: Callable[[str, float], str] | None = None,
