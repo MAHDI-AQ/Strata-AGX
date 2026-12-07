@@ -79,6 +79,7 @@ class WorkloadProfile:
     slo_ttft_cold_ms: float
     slo_itl_p95_ms: float
     session_pool_size: int
+    cold_context_rungs_tokens: tuple[int, ...] | None = None
 
 
 WORKLOAD_PROFILES: dict[str, WorkloadProfile] = {
@@ -117,6 +118,7 @@ WORKLOAD_PROFILES: dict[str, WorkloadProfile] = {
         slo_ttft_cold_ms=6000.0,
         slo_itl_p95_ms=50.0,
         session_pool_size=12,
+        cold_context_rungs_tokens=(32768,),
     ),
     "W4": WorkloadProfile(
         name="W4",
@@ -336,6 +338,14 @@ def generate_poisson_schedule(
         if sid not in seeded_sessions:
             is_warm = False
             seeded_sessions.add(sid)
+        elif profile.cold_context_rungs_tokens:
+            if ctx in profile.cold_context_rungs_tokens:
+                cold_rungs_count = sum(1 for r in profile.context_rungs_tokens if r in profile.cold_context_rungs_tokens)
+                cold_share = max(1e-6, cold_rungs_count / max(1, n_rungs))
+                cold_prob = min(1.0, (1.0 - profile.warm_fraction) / cold_share)
+                is_warm = rng.random() >= cold_prob
+            else:
+                is_warm = True
         else:
             is_warm = rng.random() < profile.warm_fraction
         schedule.append(
@@ -852,8 +862,12 @@ class SessionPrefixStore:
         st.epoch += 1
         scaled_ctx = max(48, int(round(req.context_tokens * self.prompt_scale)))
         scaled_max_out = max(8, int(round(req.max_tokens * self.prompt_scale)))
-        headroom = min(max(16, scaled_ctx // 4), max(32, int(round(4096 * self.prompt_scale))))
-        base_tokens = max(24, scaled_ctx - headroom - scaled_max_out)
+        max_seq_fence = max(96, int(round(406528 * self.prompt_scale)))
+        init_back_off = min(max(16, scaled_ctx // 4), max(32, int(round(4096 * self.prompt_scale))))
+        target_base = max(24, scaled_ctx - init_back_off - scaled_max_out)
+        desired_headroom = max(32, int(round(24576 * self.prompt_scale)))
+        base_tokens = max(24, min(target_base, max_seq_fence - desired_headroom - scaled_max_out))
+        headroom = max(init_back_off, min(desired_headroom, max_seq_fence - base_tokens - scaled_max_out))
         cold_base_user = synthesize_token_sized_text(
             f"Session {req.session_id} [{req.neutral_tag}] epoch={st.epoch} ctx={req.context_tokens}:",
             base_tokens,
@@ -870,7 +884,12 @@ class SessionPrefixStore:
             scaled_max_out = max(8, int(round(req.max_tokens * self.prompt_scale)))
             scaled_delta = max(12, int(round(req.delta_tokens * self.prompt_scale)))
 
-            if (not req.is_warm) or (not st.base_messages) or (st.context_tokens != req.context_tokens):
+            if (
+                (not req.is_warm)
+                or (not st.base_messages)
+                or (st.context_tokens != req.context_tokens)
+                or ((st.accumulated_delta_tokens + scaled_delta + scaled_max_out) > st.delta_headroom_tokens)
+            ):
                 cold_user_msg, headroom = self._build_cold_seed_msg_locked(st, req)
                 meta = {
                     "kind": "cold_seed",
@@ -879,11 +898,6 @@ class SessionPrefixStore:
                     "headroom": headroom,
                 }
                 return st, [cold_user_msg], meta, 0
-
-            if (st.accumulated_delta_tokens + scaled_delta + scaled_max_out) > st.delta_headroom_tokens:
-                # Rewind cumulative turns back to the exact cached [cold_base_user, assistant_reply_1] prefix
-                st.history_messages = list(st.base_messages)
-                st.accumulated_delta_tokens = 0
 
             delta_msg = {
                 "role": "user",
@@ -948,6 +962,7 @@ def _send_live_sse_request(
 
     store = session_store or SessionPrefixStore(prompt_scale=1.0)
     st, messages, delta_msg, turn_toks = store.acquire_turn_messages(req)
+    effective_is_warm = bool(req.is_warm and delta_msg.get("kind") != "cold_seed")
     assistant_completed: str | None = None
     try:
         body = {
@@ -985,7 +1000,7 @@ def _send_live_sse_request(
                 return RequestOutcome(
                     req_id=req.req_id,
                     session_id=req.session_id,
-                    is_warm=req.is_warm,
+                    is_warm=effective_is_warm,
                     status_code=status,
                     ttft_ms=None,
                     itl_p95_ms=None,
@@ -1011,7 +1026,7 @@ def _send_live_sse_request(
                     return RequestOutcome(
                         req_id=req.req_id,
                         session_id=req.session_id,
-                        is_warm=req.is_warm,
+                        is_warm=effective_is_warm,
                         status_code=504,
                         ttft_ms=ttft_ms,
                         itl_p95_ms=_percentile(itls, 0.95) if itls else None,
@@ -1030,7 +1045,7 @@ def _send_live_sse_request(
                     return RequestOutcome(
                         req_id=req.req_id,
                         session_id=req.session_id,
-                        is_warm=req.is_warm,
+                        is_warm=effective_is_warm,
                         status_code=504,
                         ttft_ms=ttft_ms,
                         itl_p95_ms=_percentile(itls, 0.95) if itls else None,
@@ -1087,7 +1102,7 @@ def _send_live_sse_request(
             return RequestOutcome(
                 req_id=req.req_id,
                 session_id=req.session_id,
-                is_warm=req.is_warm,
+                is_warm=effective_is_warm,
                 status_code=200,
                 ttft_ms=ttft_ms or ((time.monotonic() - t0) * 1000.0),
                 itl_p95_ms=_percentile(itls, 0.95) if itls else 0.0,
@@ -1169,28 +1184,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         session_store = SessionPrefixStore(prompt_scale=1.0)
         max_workers = max(1, min(32, profile.session_pool_size))
+        warmup_workers = 1 if max(profile.context_rungs_tokens) >= 196608 else min(4, max_workers)
         warmup_items = sched[:warmup_count]
         steady_items = sched[warmup_count:]
         outcomes: list[RequestOutcome] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=warmup_workers) as warm_pool:
             warm_futs = [
                 (
                     idx,
-                    pool.submit(
+                    warm_pool.submit(
                         _send_live_sse_request,
                         base_url,
                         args.model,
                         api_key,
                         item,
                         session_store=session_store,
+                        stall_timeout_s=90.0,
+                        total_timeout_s=240.0,
                     ),
                 )
                 for idx, item in enumerate(warmup_items)
             ]
             for idx, fut in warm_futs:
                 out = fut.result(timeout=240.0)
+                if out.status_code != 200 or out.error is not None:
+                    raise RuntimeError(
+                        f"Warmup seed failed for {out.req_id} ({out.session_id}): "
+                        f"status={out.status_code} err={out.error}"
+                    )
                 out.is_warmup = True
                 outcomes.append(out)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
 
             if not wait_for_9407_drain(timeout_s=120.0, settle_s=2.0):
                 raise RuntimeError("Warmup-drain barrier on :9407 timed out after 120s")
