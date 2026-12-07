@@ -106,6 +106,7 @@ def _is_data_json_file(p: Path) -> bool:
     return (
         p.name not in ("manifest_pin.json", "dataset_info.json")
         and "possible_answer" not in p.parts
+        and "multi_turn_func_doc" not in p.parts
     )
 
 
@@ -177,15 +178,25 @@ def resolve_pinned_dataset_dir(
     return ds_dir, dict(entry)
 
 
-def _read_cached_rows(ds_dir: Path) -> list[dict[str, Any]]:
+def _read_cached_rows(
+    ds_dir: Path,
+    *,
+    max_rows: int | None = None,
+    allowed_langs: frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    limit = int(max_rows) if max_rows is not None and int(max_rows) > 0 else None
+
     jsonl_files = sorted(ds_dir.glob("*.jsonl")) or sorted(ds_dir.rglob("*.jsonl"))
     if jsonl_files:
         rows: list[dict[str, Any]] = []
         for jf in jsonl_files:
-            for raw_ln in jf.read_text(encoding="utf-8").splitlines():
-                ln = raw_ln.strip()
-                if ln:
-                    rows.append(json.loads(ln))
+            with jf.open("r", encoding="utf-8") as f:
+                for raw_ln in f:
+                    ln = raw_ln.strip()
+                    if ln:
+                        rows.append(json.loads(ln))
+                        if limit is not None and len(rows) >= limit:
+                            return rows
         return rows
 
     parquet_files = sorted(ds_dir.glob("*.parquet")) or sorted(ds_dir.rglob("*.parquet"))
@@ -200,14 +211,27 @@ def _read_cached_rows(ds_dir: Path) -> list[dict[str, Any]]:
             if test_only:
                 parquet_files = test_only
 
+        if allowed_langs:
+            lang_filtered = [pf for pf in parquet_files if pf.parent.name in allowed_langs]
+            if lang_filtered:
+                parquet_files = lang_filtered
+
+        # MultiPL-E: prefer rs/cpp/ts/go shards when present instead of opening 543 files
+        multiplex = [pf for pf in parquet_files if any(tag in str(pf) for tag in ("humaneval-rs", "humaneval-cpp", "humaneval-ts", "humaneval-go", "-rs", "-cpp", "-ts", "-go"))]
+        if multiplex and len(parquet_files) > 50:
+            parquet_files = multiplex
+
         out: list[dict[str, Any]] = []
         for pf in parquet_files:
-            table = pq.read_table(pf)
             parent_lang = pf.parent.name if len(pf.parent.name) == 2 and pf.parent != ds_dir else None
-            for row in table.to_pylist():
-                if parent_lang and "language" not in row:
-                    row["language"] = parent_lang
-                out.append(row)
+            pf_reader = pq.ParquetFile(pf)
+            for batch in pf_reader.iter_batches(batch_size=min(1024, limit) if limit else 1024):
+                for row in batch.to_pylist():
+                    if parent_lang and "language" not in row:
+                        row["language"] = parent_lang
+                    out.append(row)
+                    if limit is not None and len(out) >= limit:
+                        return out
         return out
 
     csv_files = sorted(ds_dir.glob("*.csv")) or sorted(ds_dir.rglob("*.csv"))
@@ -223,23 +247,39 @@ def _read_cached_rows(ds_dir: Path) -> list[dict[str, Any]]:
 
     top_jsons = [jf for jf in sorted(ds_dir.glob("*.json")) if _is_data_json_file(jf)]
     json_files = top_jsons or [jf for jf in sorted(ds_dir.rglob("*.json")) if _is_data_json_file(jf)]
+    bfcl_main = [jf for jf in json_files if jf.name.startswith("BFCL_v")]
+    if bfcl_main:
+        json_files = bfcl_main
     if json_files:
         out_json: list[dict[str, Any]] = []
         for jf in json_files:
-            raw = jf.read_text(encoding="utf-8").strip()
-            if not raw:
-                continue
-            if raw.startswith("["):
-                arr = json.loads(raw)
-                if isinstance(arr, list):
-                    out_json.extend(dict(item) for item in arr if isinstance(item, Mapping))
-            else:
-                for ln in raw.splitlines():
-                    ln_s = ln.strip()
-                    if ln_s:
-                        parsed = json.loads(ln_s)
-                        if isinstance(parsed, Mapping):
-                            out_json.append(dict(parsed))
+            with jf.open("r", encoding="utf-8") as f:
+                first_ch = ""
+                while True:
+                    ch = f.read(1)
+                    if not ch or not ch.isspace():
+                        first_ch = ch
+                        break
+                f.seek(0)
+                if not first_ch:
+                    continue
+                if first_ch == "[":
+                    arr = json.load(f)
+                    if isinstance(arr, list):
+                        for item in arr:
+                            if isinstance(item, Mapping):
+                                out_json.append(dict(item))
+                                if limit is not None and len(out_json) >= limit:
+                                    return out_json
+                else:
+                    for raw_ln in f:
+                        ln_s = raw_ln.strip()
+                        if ln_s:
+                            parsed = json.loads(ln_s)
+                            if isinstance(parsed, Mapping):
+                                out_json.append(dict(parsed))
+                                if limit is not None and len(out_json) >= limit:
+                                    return out_json
         return out_json
 
     hf_disk_marker = ds_dir / "dataset_info.json"
@@ -344,20 +384,27 @@ def load_pinned_task_rows(
     *,
     cache_root: Path | None = None,
     manifest_path: Path = MANIFEST_LOCK_PATH,
+    max_rows: int | None = None,
+    allowed_langs: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Load and validate rows for any pinned dataset in `manifest.lock.json`, failing hard on missing cache."""
     ds_dir, entry = resolve_pinned_dataset_dir(dataset_key, cache_root=cache_root, manifest_path=manifest_path)
-    rows = _read_cached_rows(ds_dir)
+    eff_langs = allowed_langs or (frozenset({"en", "ar", "zh", "fr", "de", "es"}) if dataset_key == "coherelabs/global-mmlu-lite" else None)
+    rows = _read_cached_rows(ds_dir, max_rows=max_rows, allowed_langs=eff_langs)
     if not rows:
         raise DatasetCacheMissingError(f"Cached dataset {dataset_key} in {ds_dir} contains 0 rows")
     req_fields = [str(f) for f in entry.get("required_fields", [])]
     norm_rows: list[dict[str, Any]] = []
     for idx, raw_row in enumerate(rows):
         row = _normalize_known_dataset_row(dataset_key, raw_row)
+        if dataset_key == "coherelabs/global-mmlu-lite" and row.get("question") is None:
+            continue
         missing = [f for f in req_fields if f not in row or row[f] is None]
         if missing:
             raise ValueError(f"Dataset {dataset_key} row {idx} missing required fields: {missing}")
         norm_rows.append(row)
+    if not norm_rows:
+        raise DatasetCacheMissingError(f"Cached dataset {dataset_key} in {ds_dir} yielded 0 valid rows")
     return norm_rows
 
 
@@ -635,7 +682,7 @@ def load_deep_context_samples(
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Load pinned deep-context suite (`openai/graphwalks`, `thudm/longbench-v2`, `rmt-team/babilong`, `adobe-research/nolima`)."""
-    rows = load_pinned_task_rows(dataset_key, cache_root=cache_root, manifest_path=manifest_path)
+    rows = load_pinned_task_rows(dataset_key, cache_root=cache_root, manifest_path=manifest_path, max_rows=limit)
     if limit is not None and int(limit) > 0:
         rows = rows[: int(limit)]
     return [dict(r) for r in rows]
@@ -695,7 +742,7 @@ def load_global_mmlu_lite_samples(
     limit: int = 600,
 ) -> list[dict[str, Any]]:
     """Load `CohereLabs/Global-MMLU-Lite` across en/ar/zh/fr/de/es (N=600)."""
-    rows = load_pinned_task_rows("coherelabs/global-mmlu-lite", cache_root=cache_root, manifest_path=manifest_path)
+    rows = load_pinned_task_rows("coherelabs/global-mmlu-lite", cache_root=cache_root, manifest_path=manifest_path, allowed_langs=frozenset(langs))
     allowed = set(langs)
     filtered = [r for r in rows if not r.get("language") or str(r.get("language")) in allowed]
     if limit > 0:
