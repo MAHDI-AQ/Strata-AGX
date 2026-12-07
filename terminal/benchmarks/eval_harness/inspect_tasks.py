@@ -728,7 +728,7 @@ def build_inspect_docker_command(
     """Build hardened off-box `docker run ... inspect eval` command via GPUStack gateway."""
     clean_url = validate_gateway_base_url(base_url)
     clean_model = assert_no_banned_model_identifier(model)
-    inspect_model = clean_model if "/" in clean_model else f"openai/{clean_model}"
+    inspect_model = clean_model if clean_model.startswith(("openai/", "openai-api/")) else f"openai/{clean_model}"
     assert_no_banned_model_identifier(inspect_model)
 
     if not (1 <= int(timeout_s) <= 300):
@@ -756,8 +756,12 @@ def build_inspect_docker_command(
         "AGX_DATASET_CACHE_DIR=/cache",
         "-e",
         "HF_DATASETS_OFFLINE=1",
+        "-e",
+        "PYTHONPATH=/workspace/terminal",
+        "-w",
+        "/workspace",
         "-v",
-        f"{_REPO_ROOT.resolve()}:/workspace:ro",
+        f"{_REPO_ROOT.parent.resolve()}:/workspace:ro",
         "-v",
         f"{cache_dir.resolve()}:/cache:ro",
         "-v",
