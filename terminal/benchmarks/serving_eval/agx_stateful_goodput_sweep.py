@@ -337,7 +337,8 @@ def generate_poisson_schedule(
         if idx >= effective_warmup and profile.session_pool_size >= 24 and cold_pool:
             rel_i = idx - effective_warmup
             if (rel_i % 5) != 4:
-                sess_num = hot_pool[rel_i % len(hot_pool)]
+                hot_step = rel_i - (rel_i // 5)
+                sess_num = hot_pool[hot_step % len(hot_pool)]
             else:
                 sess_num = cold_pool[(rel_i // 5) % len(cold_pool)]
         else:
@@ -653,7 +654,7 @@ def generate_stationary_soak_bins(
     for b_idx in range(n_bins):
         bin_rng = random.Random(seed + b_idx * 1009)
         t_offset = b_idx * bin_seconds
-        n_bin_reqs = pool_size if b_idx == 0 else steady_per_bin
+        n_bin_reqs = steady_per_bin
         gaps = [0.0 if j == 0 else bin_rng.expovariate(qps) for j in range(n_bin_reqs)]
         gap_sum = sum(gaps)
         max_span = max(0.5, bin_seconds - 1.0)
@@ -665,7 +666,7 @@ def generate_stationary_soak_bins(
         for j in range(n_bin_reqs):
             t_in_bin += gaps[j]
             if b_idx == 0:
-                sess_num = j % pool_size
+                sess_num = (hot_start + j) % pool_size
             elif j < hot_count:
                 sess_num = hot_start + (j % n_rungs)
             else:
