@@ -487,24 +487,35 @@ def load_openai_mrcr_samples(
 
 _BFCL_TYPE_MAP: dict[str, str] = {
     "dict": "object",
-    "float": "number",
-    "int": "integer",
-    "str": "string",
-    "bool": "boolean",
+    "hashmap": "object",
     "list": "array",
     "tuple": "array",
+    "array": "array",
+    "arraylist": "array",
+    "float": "number",
+    "double": "number",
+    "int": "integer",
+    "integer": "integer",
+    "long": "integer",
+    "short": "integer",
+    "byte": "integer",
+    "str": "string",
+    "string": "string",
+    "char": "string",
+    "bool": "boolean",
+    "boolean": "boolean",
 }
 
 
 def _normalize_bfcl_json_schema(schema: Any) -> dict[str, Any]:
-    """Recursively convert BFCL Python-style type names into Draft 2020-12 JSON Schema."""
+    """Recursively convert BFCL Python/Java-style type names into Draft 2020-12 JSON Schema."""
     if not isinstance(schema, Mapping):
         return {"type": "object"}
     out: dict[str, Any] = {}
     for k, v in schema.items():
         if k == "type" and isinstance(v, str):
             low = v.strip().lower()
-            if low == "any":
+            if low in ("", "any"):
                 continue
             out[k] = _BFCL_TYPE_MAP.get(low, v)
         elif k == "properties" and isinstance(v, Mapping):
