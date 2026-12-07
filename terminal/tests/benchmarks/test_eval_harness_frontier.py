@@ -431,5 +431,14 @@ def test_vhf2_vhf3_vhf4_csv_json_wsl_and_schema_aliases(tmp_path: Path, monkeypa
     bf = hf_home / "hub" / "datasets--gorilla-llm--Berkeley-Function-Calling-Leaderboard" / "snapshots" / "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
     bf.mkdir(parents=True)
     (bf / "BFCL_v3_simple.json").write_text(json.dumps({"id": "b1", "question": [[{"role": "user", "content": "hi"}]], "function": [{"name": "fn", "parameters": {"type": "object"}}]}) + "\n", encoding="utf-8")
-    bf_rows = load_pinned_task_rows("gorilla-llm/bfcl", cache_root=tmp_path / "empty")
-    assert bf_rows[0]["task_id"] == "b1" and bf_rows[0]["tools"][0]["name"] == "fn"
+    (bf / "BFCL_v3_multi_turn_base.json").write_text(json.dumps({"id": "b2", "question": [[{"role": "user", "content": "mt"}]], "involved_classes": ["GorillaFileSystem"]}) + "\n", encoding="utf-8")
+    bf_by_id = {r["task_id"]: r for r in load_pinned_task_rows("gorilla-llm/bfcl", cache_root=tmp_path / "empty")}
+    assert bf_by_id["b1"]["tools"][0]["name"] == "fn"
+    assert bf_by_id["b2"]["tools"][0]["name"] == "GorillaFileSystem"
+
+    # R-JSON1: top-level manifest_pin.json must not mask nested *.json
+    nested_dir = tmp_path / "rjson1" / "thudm___longbench-v2" / "2b48e494f2c7a2f0af81aae178e05c7e1dde0fe9"
+    (nested_dir / "sub").mkdir(parents=True)
+    (nested_dir / "manifest_pin.json").write_text(json.dumps({"source_type": "huggingface", "repo_id": "THUDM/LongBench-v2", "revision": "2b48e494f2c7a2f0af81aae178e05c7e1dde0fe9"}), encoding="utf-8")
+    (nested_dir / "sub" / "data.json").write_text(json.dumps([{"_id": "n1", "question": "q", "context": "c", "answer": "A"}]), encoding="utf-8")
+    assert len(load_pinned_task_rows("thudm/longbench-v2", cache_root=tmp_path / "rjson1")) == 1
