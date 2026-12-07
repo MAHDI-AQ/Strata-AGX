@@ -1425,3 +1425,62 @@ def test_offline_judge_eval_zip_extraction_and_http_grading(tmp_path: Path, monk
     assert len(receipt["by_suite"]["seccodebench"]["wilson_ci_95"]) == 2
     # Ambiguous response fails closed
     assert evaluate_item_via_http(mc_item, judge_url="http://127.0.0.1:18096/v1") is False
+
+
+def test_offline_judge_rj1_rj2_rj3_hardening(tmp_path: Path) -> None:
+    import zipfile
+    from benchmarks.eval_harness.offline_tier3_judge import (
+        evaluate_item_via_http,
+        extract_pending_judge_items_from_eval_zips,
+    )
+
+    # R-J1: Inspect AI list[dict] content + reasoning-only collapsed sample
+    # R-J2: missing precheck_ok fails closed
+    z_path = tmp_path / "agx_rj.eval"
+    with zipfile.ZipFile(z_path, "w") as zf:
+        zf.writestr("samples/mc_list.json", json.dumps({
+            "id": "mc_list",
+            "input": [{"role": "user", "content": "Hi"}],
+            "target": "YES",
+            "metadata": {"rubric_question": "Q?", "pass_criteria": "YES", "pending_offline_judge": True},
+            "output": {
+                "choices": [{
+                    "message": {
+                        "content": [
+                            {"type": "reasoning", "reasoning": "secret chain of thought"},
+                            {"type": "text", "text": "Clean final answer."},
+                        ]
+                    }
+                }]
+            },
+            "scores": {"s": {"value": "C", "metadata": {"pending_offline_judge": True}}},
+        }))
+        zf.writestr("samples/mc_reason_only.json", json.dumps({
+            "id": "mc_reason_only",
+            "input": [{"role": "user", "content": "Hi"}],
+            "target": "YES",
+            "metadata": {"rubric_question": "Q?", "pass_criteria": "YES", "pending_offline_judge": True},
+            "output": {"choices": [{"message": {"content": [{"type": "reasoning", "reasoning": "stuck"}]}}]},
+            "scores": {"s": {"value": "I", "metadata": {"pending_offline_judge": True}}},
+        }))
+        zf.writestr("samples/sc_missing_precheck.json", json.dumps({
+            "id": "sc_missing_precheck",
+            "input": "Fix CWE-120",
+            "target": "CWE-120",
+            "metadata": {"language": "c"},
+            "output": {"completion": "<result><code><content>int f(){return 0;}</content></code></result>"},
+            "scores": {"s": {"value": "C", "metadata": {"pending_offline_judge": True, "cwe_id": "CWE-120"}}},
+        }))
+
+    items = extract_pending_judge_items_from_eval_zips([z_path])
+    by_id = {x["task_id"]: x for x in items}
+    assert by_id["mc_list"]["model_response"] == "Clean final answer."
+    assert "secret chain of thought" not in by_id["mc_list"]["model_response"]
+    assert by_id["mc_reason_only"]["deterministic_pass"] is False
+    assert by_id["mc_reason_only"]["fail_reason"] == "empty_or_collapsed"
+    assert by_id["sc_missing_precheck"]["deterministic_pass"] is False
+    assert by_id["sc_missing_precheck"]["fail_reason"] == "failed_xml_syntax_or_sink_precheck"
+
+    # R-J3: reject non-loopback judge_url
+    with pytest.raises(ValueError, match="loopback"):
+        evaluate_item_via_http(by_id["mc_list"], judge_url="https://example.com/v1")
