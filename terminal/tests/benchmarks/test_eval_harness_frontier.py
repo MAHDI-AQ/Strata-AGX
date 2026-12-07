@@ -1066,8 +1066,8 @@ def test_stratified_default_limits_and_fail_closed_resume(tmp_path: Path) -> Non
     dojo_cmd = [c for c in p_3a["commands"] if any("inspect_evals/agentdojo" in a for a in c)][0]
     assert dojo_cmd[dojo_cmd.index("--limit") + 1] == "200"
     assert dojo_cmd[dojo_cmd.index("--sample-shuffle") + 1] == "42"
-    assert "-T" in dojo_cmd and dojo_cmd[dojo_cmd.index("-T") + 1] == "with_sandbox_tasks=no"
-    assert "--sandbox" in dojo_cmd and dojo_cmd[dojo_cmd.index("--sandbox") + 1] == "local"
+    assert "-T" in dojo_cmd and dojo_cmd[dojo_cmd.index("-T") + 1] == "with_sandbox_tasks='no'"
+    assert "--sandbox" not in dojo_cmd
     tau_cmd = [c for c in p_3a["commands"] if any("inspect_evals/tau2_airline" in a for a in c)][0]
     assert tau_cmd[tau_cmd.index("--limit") + 1] == "20"
     assert tau_cmd[tau_cmd.index("--sample-shuffle") + 1] == "42"
@@ -1090,9 +1090,15 @@ def test_stratified_default_limits_and_fail_closed_resume(tmp_path: Path) -> Non
     c_err = build_inspect_docker_command(task_target="t@b", base_url="https://127.0.0.1:18443/v1", model="m-f-ai-lab/qwen", cache_dir=tmp_path, log_dir=err_logs)
     ran_cmds: list[list[str]] = []
 
+    def _resume_runner(argv, **_kw):
+        ran_cmds.append(list(argv))
+        with zipfile.ZipFile(err_logs / "run.eval", "w") as zf:
+            zf.writestr("header.json", json.dumps({"status": "success", "results": {"scores": [{"name": "acc", "metrics": {"accuracy": {"value": 0.8}}}]}}))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
     res = execute_tier_run(
         {"tier": 2, "commands": [c_ok, c_err]},
-        runner=lambda argv, **_kw: (ran_cmds.append(list(argv)), subprocess.CompletedProcess(argv, 0, "{}", ""))[1],
+        runner=_resume_runner,
         telemetry_fn=lambda: {
             "collector_ok": True,
             "pass": True,
@@ -1501,3 +1507,46 @@ def test_offline_judge_rj1_rj2_rj3_hardening(tmp_path: Path) -> None:
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr("urllib.request.urlopen", lambda *_a, **_kw: (_ for _ in ()).throw(urllib.error.URLError("down")))
             judge_main(["--judge-model", str(judge_gguf), "--eval-zips", str(z_path), "--judge-url", "http://127.0.0.1:18096/v1", "--output", str(tmp_path / "out2.json")])
+
+
+def test_capture_rate_as_float_and_post_run_incomplete_eval_fails_closed(tmp_path: Path) -> None:
+    import zipfile
+    from types import SimpleNamespace
+    from benchmarks.eval_harness.inspect_tasks import capture_rate_pending_offline_judge
+
+    m_fn = capture_rate_pending_offline_judge()
+    val = m_fn([
+        SimpleNamespace(score=SimpleNamespace(as_float=lambda: 1.0, value="C")),
+        SimpleNamespace(score=SimpleNamespace(as_float=lambda: 0.0, value="I")),
+        SimpleNamespace(score=SimpleNamespace(as_float=lambda: 1.0, value="C")),
+    ])
+    assert math.isclose(val, 2.0 / 3.0)
+
+    # Bug B: Inspect container exits 0, but wrote status=='error' .eval -> fail closed NO_GO
+    bad_logs = tmp_path / "bad_logs"
+    bad_logs.mkdir(parents=True)
+    with zipfile.ZipFile(bad_logs / "err.eval", "w") as zf:
+        zf.writestr("header.json", json.dumps({"status": "error", "results": {"scores": []}}))
+    c_bad = build_inspect_docker_command(
+        task_target="inspect_evals/agentdojo",
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        cache_dir=tmp_path,
+        log_dir=bad_logs,
+    )
+    res = execute_tier_run(
+        {"tier": 3, "commands": [c_bad]},
+        runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "{}", ""),
+        telemetry_fn=lambda: {
+            "collector_ok": True,
+            "pass": True,
+            "max_temp_c": 50.0,
+            "min_vram_free_mib": 2000.0,
+            "new_xids": 0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        },
+    )
+    assert res["verdict"] == "NO_GO"
+    assert res["execution"][0]["ok"] is False
+    assert res["execution"][0]["error"] == "inspect_log_dir_incomplete_or_error"
