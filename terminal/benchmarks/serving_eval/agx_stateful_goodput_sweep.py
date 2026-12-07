@@ -354,6 +354,8 @@ def generate_poisson_schedule(
         if sid not in seeded_sessions:
             is_warm = False
             seeded_sessions.add(sid)
+        elif idx >= effective_warmup and profile.session_pool_size >= 24 and cold_pool:
+            is_warm = ((idx - effective_warmup) % 5) != 4
         elif profile.cold_context_rungs_tokens:
             if ctx in profile.cold_context_rungs_tokens:
                 cold_rungs_count = sum(1 for r in profile.context_rungs_tokens if r in profile.cold_context_rungs_tokens)
@@ -667,11 +669,14 @@ def generate_stationary_soak_bins(
             t_in_bin += gaps[j]
             if b_idx == 0:
                 sess_num = (hot_start + j) % pool_size
-            elif j < hot_count:
-                sess_num = hot_start + (j % n_rungs)
+            elif (j % 5) != 4 or hot_start <= 0:
+                hot_idx = j - (j // 5)
+                sess_num = hot_start + (hot_idx % n_rungs)
             else:
-                outer_idx = j - hot_count
-                sess_num = (b_idx * outer_count + outer_idx) % hot_start if hot_start > 0 else (j % pool_size)
+                outer_idx = j // 5
+                hot_rem = (4 * (steady_per_bin // n_rungs)) % n_rungs
+                outer_base = (b_idx - 1) * n_rungs + hot_rem
+                sess_num = (outer_base + outer_idx) % hot_start
             sid = f"soak_{run_nonce}_sess_{sess_num:03d}" if run_nonce else f"soak_sess_{sess_num:03d}"
             tag = f"NEUTRAL_TAG_{sess_num:03d}_{9100 + sess_num * 13}"
             rung = w4.context_rungs_tokens[sess_num % n_rungs]
@@ -679,7 +684,7 @@ def generate_stationary_soak_bins(
                 is_warm = False
                 seeded_sessions.add(sid)
             else:
-                is_warm = ((j + (j // n_rungs)) % n_rungs) != 0
+                is_warm = (j % 5) != 4
             out_toks = bin_rng.choice((128, 256, 384, 512))
             delta = bin_rng.randint(w4.delta_range_tokens[0], w4.delta_range_tokens[1])
             all_reqs.append(
@@ -987,6 +992,8 @@ def _send_live_sse_request(
     stall_timeout_s: float = 45.0,
     total_timeout_s: float = 180.0,
     verify_tls: bool = False,
+    ca_cert_path: Path | None = None,
+    insecure_tls: bool = False,
 ) -> RequestOutcome:
     """Execute one bounded stateful SSE chat request via the GPUStack gateway."""
     url = f"{base_url}/chat/completions"
@@ -1016,7 +1023,17 @@ def _send_live_sse_request(
             headers["Authorization"] = f"Bearer {api_key}"
 
         t0 = time.monotonic()
-        ctx = ssl._create_unverified_context() if (parsed.scheme == "https" and not verify_tls) else (ssl.create_default_context() if parsed.scheme == "https" else None)
+        resolved_ca = ca_cert_path
+        if resolved_ca is None and os.environ.get("AGX_GATEWAY_CA_CERT", "").strip():
+            resolved_ca = Path(os.environ["AGX_GATEWAY_CA_CERT"].strip())
+        ctx = None
+        if parsed.scheme == "https":
+            if insecure_tls or (not verify_tls and resolved_ca is None):
+                ctx = ssl._create_unverified_context()
+            elif resolved_ca is not None:
+                ctx = ssl.create_default_context(cafile=str(resolved_ca))
+            else:
+                ctx = ssl.create_default_context()
         conn = (
             http.client.HTTPSConnection(parsed.hostname, port, timeout=min(15.0, stall_timeout_s), context=ctx)
             if parsed.scheme == "https"

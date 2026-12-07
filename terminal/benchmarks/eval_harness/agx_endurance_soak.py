@@ -47,6 +47,7 @@ from benchmarks.serving_eval.agx_stateful_goodput_sweep import (
     generate_stationary_soak_bins,
     score_goodput_point,
     validate_gateway_base_url,
+    wait_for_9407_drain,
 )
 
 
@@ -56,11 +57,14 @@ def generate_endurance_schedule(
     hours: float = 6.0,
     bin_seconds: float = 300.0,
     seed: int = 20261203,
+    run_nonce: str = "",
 ) -> tuple[int, list[ScheduledRequest]]:
     if hours < 1.0:
         raise ValueError("Endurance soak hours must be >= 1.0")
     n_bins = max(12, int(round((hours * 3600.0) / bin_seconds)))
-    sched = generate_stationary_soak_bins(qps, n_bins=n_bins, bin_seconds=bin_seconds, seed=seed)
+    sched = generate_stationary_soak_bins(
+        qps, n_bins=n_bins, bin_seconds=bin_seconds, seed=seed, run_nonce=run_nonce
+    )
     return n_bins, sched
 
 
@@ -267,14 +271,39 @@ def run_endurance_live(
 
     collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True)
     collector.start()
-    t0 = time.monotonic()
+    bin0_items = [item for item in sched if item.bin_index == 0]
+    steady_items = [item for item in sched if item.bin_index >= 1]
     outcomes: list[RequestOutcome] = []
+    t_steady_start_epoch = time.time()
     try:
+        # Serial Bin 0 pre-soak warmup with 6s NVMe flush pauses + drain before steady t0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as warm_pool:
+            for idx, item in enumerate(bin0_items):
+                fut = warm_pool.submit(
+                    _send_live_sse_request,
+                    clean_url,
+                    model,
+                    api_key,
+                    item,
+                    session_store=session_store,
+                    stall_timeout_s=90.0,
+                    total_timeout_s=240.0,
+                    ca_cert_path=ca_cert_path,
+                    insecure_tls=insecure_tls,
+                )
+                outcomes.append(fut.result(timeout=300.0))
+                if ((idx + 1) % 8 == 0) or (idx + 1 == len(bin0_items)):
+                    time.sleep(6.0)
+        wait_for_9407_drain(timeout_s=120.0, settle_s=2.0)
+
+        t_steady_start_epoch = time.time()
+        t0_steady = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs: list[tuple[int, concurrent.futures.Future[RequestOutcome]]] = []
-            for idx, item in enumerate(sched):
+            for idx, item in enumerate(steady_items):
+                rel_offset = max(0.0, item.arrival_offset_s - bin_seconds)
                 while True:
-                    rem_s = item.arrival_offset_s - (time.monotonic() - t0)
+                    rem_s = rel_offset - (time.monotonic() - t0_steady)
                     if rem_s <= 0.0:
                         break
                     time.sleep(min(rem_s, 1.0))
@@ -341,13 +370,16 @@ def run_endurance_live(
     evictions_total = max(0, ev_end - ev_start)
 
     telem_samples: list[dict[str, Any]] = []
-    t0_epoch = collector.samples[0]["timestamp_epoch"] if collector.samples else time.time()
-    for s in collector.samples:
+    t0_virtual_epoch = float(t_steady_start_epoch) - float(bin_seconds)
+    steady_samples = [
+        s for s in collector.samples if float(s.get("timestamp_epoch", 0.0)) >= float(t_steady_start_epoch)
+    ] or list(collector.samples)
+    for s in steady_samples:
         c_max = max((s.get("core_temps") or {}).values(), default=0.0)
         v_max = max((s.get("vram_temps") or {}).values(), default=0.0)
         fb_min = min((s.get("fb_free") or {}).values(), default=0.0)
         telem_samples.append({
-            "elapsed_s": max(0.0, float(s["timestamp_epoch"]) - float(t0_epoch)),
+            "elapsed_s": max(0.0, float(s["timestamp_epoch"]) - t0_virtual_epoch),
             "vm_rss_mib": float(s.get("vm_rss_kb", 0)) / 1024.0,
             "vm_swap_kb": int(s.get("vm_swap_kb", 0)),
             "min_vram_free_mib": float(fb_min),
