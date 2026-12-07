@@ -530,6 +530,37 @@ class TestStationarySoakAndVerdict(unittest.TestCase):
         self.assertFalse(dead_tel_res["checks"]["telemetry_coverage_post_10m"])
 
 
+
+    def test_session_prefix_store_headroom_fence_and_epoch_rollover(self) -> None:
+        store = SessionPrefixStore(prompt_scale=1.0)
+        # W1 4K: headroom >= 24,576
+        r_w1 = ScheduledRequest("w1_0", 0.0, "s_w1", "TAG_W1", 4096, 256, False, 128, True)
+        st, _msgs, meta, _toks = store.acquire_turn_messages(r_w1)
+        store.release_turn(st, meta, "ok", 0)
+        self.assertGreaterEqual(st.delta_headroom_tokens, 24576)
+
+        # W4 344K & 400K: base > 327,680 and base + headroom + max_out <= 406,528
+        for idx, ctx in enumerate((344064, 400000)):
+            r_w4 = ScheduledRequest(f"w4_{idx}", 0.0, f"s_w4_{idx}", "TAG_W4", ctx, 512, False, 256, True)
+            st4, msgs4, meta4, _ = store.acquire_turn_messages(r_w4)
+            store.release_turn(st4, meta4, "ok", 0)
+            base_tok_est = len(msgs4[0]["content"].split())
+            self.assertGreater(base_tok_est, 327680)
+            self.assertLessEqual(base_tok_est + st4.delta_headroom_tokens + 256, 406528)
+
+        # Exhaust headroom -> monotonic epoch rollover (kind == "cold_seed", epoch increments)
+        st_roll = store._get_state("s_w1")
+        epoch_before = st_roll.epoch
+        st_roll.accumulated_delta_tokens = st_roll.delta_headroom_tokens - 10
+        r_over = ScheduledRequest("w1_over", 1.0, "s_w1", "TAG_W1", 4096, 256, True, 128, True)
+        st2, msgs2, meta2, toks2 = store.acquire_turn_messages(r_over)
+        store.release_turn(st2, meta2, "rolled", toks2)
+        self.assertEqual(meta2["kind"], "cold_seed")
+        self.assertEqual(len(msgs2), 1)
+        self.assertEqual(st2.epoch, epoch_before + 1)
+        self.assertEqual(st2.accumulated_delta_tokens, 0)
+
+
 class TestAIPerfRunnerAndV79DryRun(unittest.TestCase):
     def test_session_prefix_store_untruncated_w4_and_stateful_warm_history(self) -> None:
         # Live default prompt_scale=1.0 MUST NOT truncate 344K/400K W4 prompts at 4K words,
