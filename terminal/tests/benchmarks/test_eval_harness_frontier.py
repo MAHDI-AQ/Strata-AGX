@@ -607,3 +607,74 @@ def test_nolima_ruler_seccodebench_hydrators(tmp_path: Path) -> None:
     hydrate_seccodebench_cache(c_dir, repo_dir=sc_repo, limit=10)
     sc_rows = load_pinned_task_rows("alibaba/sec-code-bench", cache_root=c_dir)
     assert sc_rows[0]["cwe_id"] == "CWE-89" and "SQL injection" in sc_rows[0]["prompt"]
+
+
+def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_manifest_lock
+    from benchmarks.eval_harness.run_tier import build_tier_execution_plan, main as run_tier_main
+
+    cache_root = tmp_path / "cache"
+    manifest = load_manifest_lock()
+    for ds_key, entry in manifest["datasets"].items():
+        if ds_key in ("mmmu/vision", "cais/hle"):
+            continue
+        d = cache_root / ds_key.replace("/", "___") / str(entry["revision"])
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "manifest_pin.json").write_text(
+            json.dumps({
+                "dataset_key": ds_key,
+                "repo_id": entry["repo_id"],
+                "revision": entry["revision"],
+                "source_type": entry["source_type"],
+            }),
+            encoding="utf-8",
+        )
+        (d / "data.jsonl").write_text('{"prompt": "hi", "answer": "ok"}\n', encoding="utf-8")
+
+    # 1. Vision track without legacy mmmu/vision routes to all 5 Vision datasets
+    p_vis = build_tier_execution_plan(
+        tier=2,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        track="vision",
+        suite="core",
+        cache_dir=cache_root,
+        work_dir=tmp_path / "w_vis",
+        verify_cache=True,
+    )
+    for v_ds in ("mmmu/mmmu-pro", "ai4math/mathvista", "ling99/ocrbench-v2", "lmms-lab/hallusionbench", "opengvlab/mm-niah"):
+        assert v_ds in p_vis["verified_pins"]
+    joined_vis = " ".join(" ".join(c) for c in p_vis["commands"])
+    assert "agx_vision_mmmu_pro_task" in joined_vis
+    assert "agx_vision_mm_niah_task" in joined_vis
+
+    # 2. wave3b fails closed by default on gated cais/hle
+    with pytest.raises(DatasetCacheMissingError):
+        build_tier_execution_plan(
+            tier=3,
+            base_url="https://127.0.0.1:18443/v1",
+            model="default",
+            suite="wave3b",
+            cache_dir=cache_root,
+            work_dir=tmp_path / "w_3b_fail",
+            verify_cache=True,
+        )
+
+    # 3. --skip-gated / --record-gated-skip records SKIPPED_HF_GATED and drops agx_hle_task
+    out_json = tmp_path / "wave3b_plan.json"
+    rc = run_tier_main([
+        "--tier", "3",
+        "--suite", "wave3b",
+        "--mode", "plan",
+        "--cache-dir", str(cache_root),
+        "--work-dir", str(tmp_path / "w_3b_skip"),
+        "--skip-gated",
+        "--output", str(out_json),
+    ])
+    assert rc == 0
+    receipt = json.loads(out_json.read_text(encoding="utf-8"))
+    plan = receipt["metrics"]
+    assert plan["skipped_gated_datasets"]["cais/hle"]["status"] == "SKIPPED_HF_GATED"
+    joined_3b = " ".join(" ".join(c) for c in plan["commands"])
+    assert "agx_hle_task" not in joined_3b
+    assert "agx_supergpqa_task" in joined_3b
