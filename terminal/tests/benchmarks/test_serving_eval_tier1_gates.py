@@ -328,7 +328,6 @@ def _make_handler(state: _MockGatewayState):
                 last_txt = str(msgs[-1].get("content", ""))
                 is_stream = bool(body.get("stream", False))
                 thinking_disabled = (body.get("thinking") or {}).get("type") == "disabled"
-                state.record_usage()
 
                 if "[SIMULATE_TRUNCATED_THINK]" in last_txt:
                     self._send_sse(
