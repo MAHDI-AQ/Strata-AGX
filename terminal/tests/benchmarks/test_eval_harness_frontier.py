@@ -986,3 +986,50 @@ def test_harbor_agent_flag_skip_harbor_and_stderr_tail(tmp_path: Path) -> None:
     )
     assert res["verdict"] == "NO_GO"
     assert len(res["execution"][0]["stderr_tail"]) == 500
+
+
+def test_run_tier_command_timeout_s_and_stderr_redaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import benchmarks.eval_harness.run_tier as rt_mod
+
+    seen_timeouts: list[float] = []
+    monkeypatch.setattr(
+        rt_mod,
+        "execute_tier_run",
+        lambda plan, **kw: (
+            seen_timeouts.append(float(kw.get("command_timeout_s", -1.0))),
+            {
+                "verdict": "PASS",
+                "fail_reasons": [],
+                "execution": [],
+                "statistical_tests": {},
+                "hardware_safety": {"collector_ok": True, "pass": True, "max_temp_c": 50.0, "min_vram_free_mib": 2000.0, "new_xids": 0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0},
+            },
+        )[1],
+    )
+    out_p = tmp_path / "t1_run.json"
+    rc = run_tier_main([
+        "--tier", "1",
+        "--mode", "run",
+        "--command-timeout-s", "7200",
+        "--work-dir", str(tmp_path / "w"),
+        "--output", str(out_p),
+    ])
+    assert rc == 0 and seen_timeouts == [7200.0]
+
+    key_p = tmp_path / "k.key"
+    key_p.write_text("secret-abc-123\n", encoding="utf-8")
+    res = execute_tier_run(
+        {"tier": 2, "api_key_file": str(key_p), "commands": [["python3", "-c", "pass"]]},
+        runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", "failed with secret-abc-123"),
+        telemetry_fn=lambda: {
+            "collector_ok": True,
+            "pass": True,
+            "max_temp_c": 50.0,
+            "min_vram_free_mib": 2000.0,
+            "new_xids": 0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        },
+    )
+    assert "secret-abc-123" not in res["execution"][0]["stderr_tail"]
+    assert "[REDACTED]" in res["execution"][0]["stderr_tail"]
