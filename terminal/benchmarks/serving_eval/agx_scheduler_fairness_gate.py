@@ -29,6 +29,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.eval_harness.dataset_loader import assert_no_banned_model_identifier as enforce_model_policy
+from tools.eval_core.telemetry_collector import TelemetryCollector
 from benchmarks.eval_harness.scorecard_stats import _require_zero_invariant
 from benchmarks.serving_eval.agx_gateway_contract_gate import resolve_gateway_ssl_context
 from benchmarks.serving_eval.agx_stateful_goodput_sweep import (
@@ -460,6 +462,9 @@ def run_scheduler_fairness_gate(
     short_max_tokens: int = 128,
     heavy_max_tokens: int = 192,
     min_mpd_tok_s: float = 280.0,
+    run_nonce: str = "",
+    hardware_safety: Mapping[str, Any] | None = None,
+    hardware_safety_fn: Any = None,
     stall_timeout_s: float = 60.0,
 ) -> dict[str, Any]:
     """Execute homogeneous 8-slot + warm-seeded mixed 4-short/4-heavy fairness gate."""
@@ -474,7 +479,7 @@ def run_scheduler_fairness_gate(
     homo_barrier = threading.Barrier(8)
 
     def _run_homo_slot(slot_idx: int) -> list[FairnessTurnOutcome]:
-        sid = f"fair-homo-{slot_idx}"
+        sid = f"{run_nonce}fair-homo-{slot_idx}"
         anchor = f"ANCHOR_FAIR_{sid}"
         homo_barrier.wait(timeout=15.0)
         slot_outs: list[FairnessTurnOutcome] = []
@@ -511,7 +516,7 @@ def run_scheduler_fairness_gate(
     # Phase 2: Short solo interactive baseline + Heavy 196K-344K cold prefix seeding (#256)
     short_solo_outcomes: list[FairnessTurnOutcome] = []
     for slot in range(4):
-        sid = f"fair-short-{slot}"
+        sid = f"{run_nonce}fair-short-{slot}"
         anchor = f"ANCHOR_FAIR_{sid}"
         submitted_total += 1
         short_solo_outcomes.append(
@@ -537,7 +542,7 @@ def run_scheduler_fairness_gate(
 
     heavy_seed_outcomes: list[FairnessTurnOutcome] = []
     for slot, rung in enumerate(HEAVY_CONTEXT_RUNGS):
-        sid = f"fair-heavy-{slot}"
+        sid = f"{run_nonce}fair-heavy-{slot}"
         anchor = f"ANCHOR_FAIR_{sid}"
         submitted_total += 1
         heavy_seed_outcomes.append(
@@ -568,7 +573,7 @@ def run_scheduler_fairness_gate(
     mixed_barrier = threading.Barrier(8)
 
     def _run_heavy_mixed_slot(slot_idx: int, rung: int) -> list[FairnessTurnOutcome]:
-        sid_h = f"fair-heavy-{slot_idx}"
+        sid_h = f"{run_nonce}fair-heavy-{slot_idx}"
         mixed_barrier.wait(timeout=15.0)
         outs: list[FairnessTurnOutcome] = []
         for r in range(rounds_per_slot):
@@ -595,7 +600,7 @@ def run_scheduler_fairness_gate(
         return outs
 
     def _run_short_mixed_slot(slot_idx: int) -> list[FairnessTurnOutcome]:
-        sid_s = f"fair-short-{slot_idx}"
+        sid_s = f"{run_nonce}fair-short-{slot_idx}"
         mixed_barrier.wait(timeout=15.0)
         outs: list[FairnessTurnOutcome] = []
         for r in range(rounds_per_slot):
@@ -634,8 +639,8 @@ def run_scheduler_fairness_gate(
     # Phase 4: Explicit Canary Recall Pass across all 8 mixed sessions (ignore_eos=False)
     canary_recall_outcomes: list[FairnessTurnOutcome] = []
     for sid, rung in (
-        *[("fair-short-" + str(i), 4096) for i in range(4)],
-        *[("fair-heavy-" + str(i), HEAVY_CONTEXT_RUNGS[i]) for i in range(4)],
+        *[(f"{run_nonce}fair-short-{i}", 4096) for i in range(4)],
+        *[(f"{run_nonce}fair-heavy-{i}", HEAVY_CONTEXT_RUNGS[i]) for i in range(4)],
     ):
         submitted_total += 1
         canary_recall_outcomes.append(
@@ -671,6 +676,21 @@ def run_scheduler_fairness_gate(
         submitted_total=submitted_total,
         min_mpd_tok_s=min_mpd_tok_s,
     )
+    if hardware_safety is None and hardware_safety_fn is not None:
+        hardware_safety = hardware_safety_fn()
+    if hardware_safety is not None:
+        hw_payload = dict(hardware_safety)
+        hw_ok = hw_payload.get("collector_ok") is True and hw_payload.get("pass") is True and float(hw_payload.get("max_temp_c", 0.0)) > 0.0
+    else:
+        hw_payload = {
+            "new_xids": scored["hardware_safety"]["new_xids"],
+            "min_vram_free_mib": 600,
+            "max_temp_c": 0.0,
+            "vm_swap_kb": scored["hardware_safety"]["vm_swap_kb"],
+            "sm89_disallowed_spills": scored["hardware_safety"]["sm89_disallowed_spills"],
+        }
+        hw_ok = True
+    final_verdict = "PASS" if (scored["verdict"] == "PASS" and hw_ok) else "FAIL"
     return build_receipt_v1(
         git_sha="0000000",
         binary_sha256="off_box_http",
@@ -687,14 +707,8 @@ def run_scheduler_fairness_gate(
         },
         metrics={**scored["metrics"], "checks": scored["checks"]},
         statistical_tests=scored["statistical_tests"],
-        hardware_safety={
-            "new_xids": scored["hardware_safety"]["new_xids"],
-            "min_vram_free_mib": 600,
-            "max_temp_c": 0.0,
-            "vm_swap_kb": scored["hardware_safety"]["vm_swap_kb"],
-            "sm89_disallowed_spills": scored["hardware_safety"]["sm89_disallowed_spills"],
-        },
-        verdict=scored["verdict"],
+        hardware_safety=hw_payload,
+        verdict=final_verdict,
     )
 
 
@@ -708,6 +722,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--insecure-tls", action="store_true")
     ap.add_argument("--rounds-per-slot", type=int, default=3)
     ap.add_argument("--min-mpd-tok-s", type=float, default=280.0)
+    ap.add_argument("--run-nonce", default=None, help="Unique per-run session nonce (default: random 8-hex)")
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path, default=None)
     args = ap.parse_args(argv)
@@ -739,15 +754,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif os.environ.get("GPUSTACK_API_KEY"):
         api_key = os.environ["GPUSTACK_API_KEY"].strip()
 
-    receipt = run_scheduler_fairness_gate(
-        clean_base,
-        args.model,
-        api_key=api_key,
-        ca_cert_path=args.ca_cert,
-        insecure_tls=args.insecure_tls,
-        rounds_per_slot=args.rounds_per_slot,
-        min_mpd_tok_s=args.min_mpd_tok_s,
-    )
+    nonce = args.run_nonce if args.run_nonce is not None else f"r{uuid.uuid4().hex[:8]}-"
+    collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True)
+    collector.start()
+    try:
+        receipt = run_scheduler_fairness_gate(
+            clean_base,
+            args.model,
+            api_key=api_key,
+            ca_cert_path=args.ca_cert,
+            insecure_tls=args.insecure_tls,
+            rounds_per_slot=args.rounds_per_slot,
+            min_mpd_tok_s=args.min_mpd_tok_s,
+            run_nonce=nonce,
+            hardware_safety_fn=collector.stop,
+        )
+    except Exception:
+        collector.stop()
+        raise
     receipt["git_sha"] = args.git_sha
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
