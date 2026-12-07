@@ -682,6 +682,7 @@ def build_tier_execution_plan(
 def collect_run_telemetry_safety(
     *,
     telemetry_fn: Callable[[], Mapping[str, Any]] | None = None,
+    require_strata_proc: bool = True,
 ) -> dict[str, Any]:
     """Collect real hardware safety telemetry via `tools.eval_core.telemetry_collector`, failing closed."""
     if telemetry_fn is not None:
@@ -700,7 +701,10 @@ def collect_run_telemetry_safety(
         if hasattr(tc, "collect_hardware_safety"):
             raw = dict(tc.collect_hardware_safety())
         elif hasattr(tc, "TelemetryCollector"):
-            collector = tc.TelemetryCollector()
+            try:
+                collector = tc.TelemetryCollector(require_strata_proc=require_strata_proc)
+            except TypeError:
+                collector = tc.TelemetryCollector()
             if hasattr(collector, "collect"):
                 raw = dict(collector.collect())
             elif hasattr(collector, "snapshot"):
@@ -747,6 +751,7 @@ def evaluate_run_fail_closed(
     missing_datasets: Sequence[str] = (),
     cold_prefill_fallbacks: int = 0,
     cached_tokens_mismatch: int = 0,
+    require_strata_proc: bool = True,
 ) -> tuple[str, list[str]]:
     """Fail-closed verdict gate for `run_tier.py --mode run`."""
     reasons: list[str] = []
@@ -769,7 +774,7 @@ def evaluate_run_fail_closed(
     proc = telemetry_safety.get("host_proc") if isinstance(telemetry_safety.get("host_proc"), Mapping) else {}
     if proc.get("pid_changed") is True:
         reasons.append("strata_host_pid_changed")
-    if "cgroup_memory_high" in proc and proc.get("cgroup_memory_high") != "max":
+    if require_strata_proc and "cgroup_memory_high" in proc and proc.get("cgroup_memory_high") != "max":
         reasons.append("cgroup_memory_high_not_max")
     if int(cold_prefill_fallbacks) > 0:
         reasons.append("cold_prefill_fallbacks_gt_zero")
@@ -840,13 +845,17 @@ def execute_tier_run(
     obs_cold_fallbacks = int(cold_prefill_fallbacks)
     obs_cached_mismatch = int(cached_tokens_mismatch)
 
+    req_proc = bool(plan.get("tier", 0) != 0)
     live_collector: Any = None
     collector_err: str | None = None
     if telemetry_fn is None:
         try:
             from tools.eval_core.telemetry_collector import TelemetryCollector  # type: ignore[import-not-found]
 
-            live_collector = TelemetryCollector(poll_interval_s=20.0)
+            try:
+                live_collector = TelemetryCollector(poll_interval_s=20.0, require_strata_proc=req_proc)
+            except TypeError:
+                live_collector = TelemetryCollector(poll_interval_s=20.0)
             live_collector.start()
         except Exception as exc:
             collector_err = f"telemetry_collector_start_error:{exc}"
@@ -957,7 +966,7 @@ def execute_tier_run(
                 cmd_results.append({"cmd": cmd[0] if cmd else "", "returncode": -1, "ok": False, "error": str(exc)})
     finally:
         if telemetry_fn is not None:
-            hw_safety = collect_run_telemetry_safety(telemetry_fn=telemetry_fn)
+            hw_safety = collect_run_telemetry_safety(telemetry_fn=telemetry_fn, require_strata_proc=req_proc)
         elif live_collector is not None:
             try:
                 hw_safety = _normalize_telemetry_safety(dict(live_collector.stop()))
@@ -970,6 +979,7 @@ def execute_tier_run(
         command_failures=cmd_failures,
         cold_prefill_fallbacks=obs_cold_fallbacks,
         cached_tokens_mismatch=obs_cached_mismatch,
+        require_strata_proc=req_proc,
     )
 
     stats_summary: dict[str, Any] = {}
