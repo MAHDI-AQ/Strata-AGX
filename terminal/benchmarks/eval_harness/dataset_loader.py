@@ -183,6 +183,7 @@ def _read_cached_rows(
     *,
     max_rows: int | None = None,
     allowed_langs: frozenset[str] | None = None,
+    strip_keys: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     limit = int(max_rows) if max_rows is not None and int(max_rows) > 0 else None
 
@@ -194,7 +195,11 @@ def _read_cached_rows(
                 for raw_ln in f:
                     ln = raw_ln.strip()
                     if ln:
-                        rows.append(json.loads(ln))
+                        obj = json.loads(ln)
+                        if strip_keys and isinstance(obj, dict):
+                            for sk in strip_keys:
+                                obj.pop(sk, None)
+                        rows.append(obj)
                         if limit is not None and len(rows) >= limit:
                             return rows
         return rows
@@ -508,6 +513,19 @@ def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -
         if "kwargs" not in row and "turn_1_kwargs" in row:
             val = row["turn_1_kwargs"]
             row["kwargs"] = json.loads(val) if isinstance(val, str) else val
+    elif dataset_key == "livebench/reasoning":
+        if "task_id" not in row and "question_id" in row:
+            row["task_id"] = str(row["question_id"])
+        if "prompt" not in row and "turns" in row:
+            turns = row["turns"]
+            if isinstance(turns, str) and turns.lstrip().startswith("["):
+                try:
+                    turns = json.loads(turns)
+                except ValueError:
+                    pass
+            row["prompt"] = "\n\n".join(str(t) for t in turns) if isinstance(turns, list) else str(turns)
+        if "answer" not in row and "ground_truth" in row:
+            row["answer"] = row["ground_truth"]
     elif dataset_key == "gorilla-llm/bfcl":
         if "task_id" not in row and "id" in row:
             row["task_id"] = row["id"]
@@ -539,7 +557,8 @@ def load_pinned_task_rows(
     """Load and validate rows for any pinned dataset in `manifest.lock.json`, failing hard on missing cache."""
     ds_dir, entry = resolve_pinned_dataset_dir(dataset_key, cache_root=cache_root, manifest_path=manifest_path)
     eff_langs = allowed_langs or (frozenset({"en", "ar", "zh", "fr", "de", "es"}) if dataset_key == "coherelabs/global-mmlu-lite" else None)
-    rows = _read_cached_rows(ds_dir, max_rows=max_rows, allowed_langs=eff_langs)
+    strip_keys = frozenset({"private_test_cases"}) if dataset_key == "livecodebench/code_generation_lite" else None
+    rows = _read_cached_rows(ds_dir, max_rows=max_rows, allowed_langs=eff_langs, strip_keys=strip_keys)
     if not rows:
         raise DatasetCacheMissingError(f"Cached dataset {dataset_key} in {ds_dir} contains 0 rows")
     req_fields = [str(f) for f in entry.get("required_fields", [])]
@@ -680,7 +699,7 @@ def load_livecodebench_samples(
         raw_tc = r["public_test_cases"]
         cases = json.loads(raw_tc) if isinstance(raw_tc, str) else list(raw_tc)
         if not isinstance(cases, list) or not cases:
-            raise ValueError(f"LiveCodeBench row {idx} has empty public_test_cases")
+            continue
         starter = str(r.get("starter_code") or "").strip()
         prompt = str(r["question_content"]).strip()
         if starter:
@@ -690,6 +709,8 @@ def load_livecodebench_samples(
             "prompt": prompt,
             "test_cases": cases,
         })
+    if not out:
+        raise ValueError("LiveCodeBench yielded 0 rows with non-empty public_test_cases")
     return out
 
 

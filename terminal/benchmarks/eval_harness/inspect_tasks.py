@@ -122,6 +122,39 @@ except ImportError:  # pragma: no cover - host fallback when inspect_ai lives on
     INCORRECT = "I"
 
 
+
+_RAW_MEMORY_DATASET = MemoryDataset
+
+
+def _ensure_unique_sample_ids(samples: list[Sample]) -> list[Sample]:
+    """Disambiguate duplicate Sample.id values so Inspect AI never fails on repeated upstream IDs."""
+    seen: set[str] = set()
+    counts: dict[str, int] = {}
+    out: list[Sample] = []
+    for idx, s in enumerate(samples):
+        raw_val = getattr(s, "id", None)
+        base_id = str(raw_val).strip() if raw_val is not None and str(raw_val).strip() else f"sample_{idx}"
+        cnt = counts.get(base_id, 0)
+        counts[base_id] = cnt + 1
+        sid = base_id if cnt == 0 else f"{base_id}__dup{cnt}"
+        while sid in seen:
+            cnt += 1
+            counts[base_id] = cnt + 1
+            sid = f"{base_id}__dup{cnt}"
+        seen.add(sid)
+        if sid != getattr(s, "id", None):
+            s = Sample(
+                id=sid,
+                input=s.input,
+                target=s.target,
+                metadata=dict(getattr(s, "metadata", None) or {}),
+            )
+        out.append(s)
+    return out
+
+
+def MemoryDataset(samples: list[Sample], name: str = "", **kwargs: Any) -> Any:  # type: ignore[no-redef]
+    return _RAW_MEMORY_DATASET(_ensure_unique_sample_ids(list(samples)), name=name, **kwargs)
 def _strip_markdown_fences(body: str) -> str:
     if "```" not in body:
         return body

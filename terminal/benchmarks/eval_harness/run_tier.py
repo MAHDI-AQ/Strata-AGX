@@ -200,6 +200,8 @@ def _append_track4_wave_commands(
     key_args: Sequence[str] = (),
     tls_args: Sequence[str] = (),
     mode: str = "plan",
+    skip_harbor: bool = False,
+    skipped_harbor_suites: list[str] | None = None,
 ) -> None:
     _BUILTIN_INSPECT_TARGETS: dict[str, tuple[str, ...]] = {
         "tau2_bench": ("inspect_evals/tau2_airline", "inspect_evals/tau2_retail", "inspect_evals/tau2_telecom"),
@@ -282,6 +284,10 @@ def _append_track4_wave_commands(
 
     if "3B" in wave_filter:
         for h_suite in ("terminal_bench_2", "swe_bench_verified"):
+            if skip_harbor:
+                if skipped_harbor_suites is not None:
+                    skipped_harbor_suites.append(h_suite)
+                continue
             commands.append(
                 build_harbor_suite_command(
                     h_suite,
@@ -328,6 +334,7 @@ def build_tier_execution_plan(
     alpha_telemetry_json: Path | None = None,
     positions_per_bucket: int | None = None,
     skip_gated: bool = False,
+    skip_harbor: bool = False,
 ) -> dict[str, Any]:
     """Validate gateway, model ban, and offline dataset pins, returning exact execution plan."""
     if tier not in TIER_SPECIFICATIONS:
@@ -344,6 +351,7 @@ def build_tier_execution_plan(
     manifest = load_manifest_lock(MANIFEST_LOCK_PATH)
     req_datasets = list(spec["required_datasets"])
     resolved_cache = cache_dir or Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
+    skipped_harbor_suites: list[str] = []
     if hf_cache_dir is not None:
         os.environ["HF_HOME"] = str(hf_cache_dir.expanduser())
     _vision_frontier_specs: tuple[tuple[str, str, str], ...] = (
@@ -440,15 +448,18 @@ def build_tier_execution_plan(
                         ca_cert_path=ca_cert_path,
                     )
                 )
-            commands.append(
-                build_harbor_docker_command(
-                    dataset_or_path="terminal-bench-core==0.1.1",
-                    base_url=clean_url,
-                    model=clean_model,
-                    jobs_dir=work_dir / "harbor_jobs",
-                    ca_cert_path=ca_cert_path,
+            if skip_harbor:
+                skipped_harbor_suites.append("terminal-bench-core==0.1.1")
+            else:
+                commands.append(
+                    build_harbor_docker_command(
+                        dataset_or_path="terminal-bench-core==0.1.1",
+                        base_url=clean_url,
+                        model=clean_model,
+                        jobs_dir=work_dir / "harbor_jobs",
+                        ca_cert_path=ca_cert_path,
+                    )
                 )
-            )
         if suite in ("aa", "all"):
             for task_fn, subdir, ds_key in AA_SUITE_TASKS:
                 if ds_key not in req_datasets:
@@ -483,6 +494,8 @@ def build_tier_execution_plan(
                 key_args=key_args,
                 tls_args=tls_args,
                 mode=mode,
+                skip_harbor=skip_harbor,
+                skipped_harbor_suites=skipped_harbor_suites,
             )
     elif tier == 3:
         if suite in ("core", "all"):
@@ -530,6 +543,8 @@ def build_tier_execution_plan(
                 key_args=key_args,
                 tls_args=tls_args,
                 mode=mode,
+                skip_harbor=skip_harbor,
+                skipped_harbor_suites=skipped_harbor_suites,
             )
     elif tier == 4:
         n_bins, sched = generate_endurance_schedule(soak_qps, hours=soak_hours)
@@ -595,6 +610,16 @@ def build_tier_execution_plan(
         "required_datasets": req_datasets,
         "verified_pins": verified_pins,
         "skipped_gated_datasets": skipped_gated_datasets,
+        "skipped_suites": (
+            {
+                "harbor": {
+                    "status": "SKIPPED_HOST_HARBOR_AND_D_VHDX_GUARD",
+                    "suites": skipped_harbor_suites,
+                }
+            }
+            if skipped_harbor_suites
+            else {}
+        ),
         "api_key_file": str(api_key_file) if api_key_file is not None else None,
         "ca_cert": str(ca_cert_path) if ca_cert_path is not None else None,
         "commands": commands,
@@ -822,7 +847,12 @@ def execute_tier_run(
                     nested = parsed.get("metrics") if isinstance(parsed.get("metrics"), Mapping) else {}
                     obs_cold_fallbacks += int(parsed.get("cold_prefill_fallbacks") or nested.get("cold_prefill_fallbacks") or 0)
                     obs_cached_mismatch += int(parsed.get("cached_tokens_mismatch") or nested.get("cached_tokens_mismatch") or 0)
-                cmd_results.append({"cmd": cmd[0], "returncode": proc.returncode, "ok": ok})
+                entry_res: dict[str, Any] = {"cmd": cmd[0], "returncode": proc.returncode, "ok": ok}
+                if not ok:
+                    stderr_txt = (getattr(proc, "stderr", "") or "").strip()
+                    if stderr_txt:
+                        entry_res["stderr_tail"] = stderr_txt[-500:]
+                cmd_results.append(entry_res)
             except Exception as exc:
                 cmd_failures += 1
                 cmd_results.append({"cmd": cmd[0] if cmd else "", "returncode": -1, "ok": False, "error": str(exc)})
@@ -891,6 +921,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--ca-cert", type=Path, help="Optional Caddy internal CA cert for :18443 TLS verification")
     ap.add_argument("--no-verify-cache", action="store_true", help="Allow dry planning before cache hydration")
     ap.add_argument("--skip-gated", "--record-gated-skip", dest="skip_gated", action="store_true", help="Record HF-gated datasets (e.g. cais/hle) as SKIPPED_HF_GATED instead of failing closed")
+    ap.add_argument("--skip-harbor", action="store_true", help="Omit Harbor suites on off-box runs without Docker-in-Docker and record SKIPPED_HOST_HARBOR_AND_D_VHDX_GUARD")
     ap.add_argument("--work-dir", type=Path, default=Path("artifacts/eval_tier"))
     ap.add_argument("--local-lab-root", type=Path, help="Optional local-agent-lab root to wire 6 disposable workspaces")
     ap.add_argument("--lab-profile", default=None, help="Optional local-agent-lab serving profile ID (defaults to first profile in serving-recipes.json)")
@@ -928,6 +959,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             alpha_telemetry_json=args.alpha_telemetry_json,
             positions_per_bucket=args.positions_per_bucket,
             skip_gated=args.skip_gated,
+            skip_harbor=args.skip_harbor,
         )
     except DatasetCacheMissingError as exc:
         if args.mode == "run":

@@ -872,3 +872,117 @@ def test_harbor_openai_model_prefix_and_docker_env_file_injection(tmp_path: Path
     assert f"OPENAI_API_KEY={secret_val}" in seen_env_contents[0]
     assert secret_val not in " ".join(seen_argvs[0])
     assert not seen_env_paths[0].exists()
+
+
+def test_livebench_reasoning_normalization_and_unique_sample_ids(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_manifest_lock, load_pinned_task_rows
+    from benchmarks.eval_harness.inspect_tasks import MemoryDataset, Sample
+
+    manifest = load_manifest_lock()
+    lb_entry = manifest["datasets"]["livebench/reasoning"]
+    c_dir = tmp_path / "cache"
+    lb_dir = c_dir / "livebench___reasoning" / str(lb_entry["revision"])
+    lb_dir.mkdir(parents=True, exist_ok=True)
+    (lb_dir / "manifest_pin.json").write_text(
+        json.dumps({
+            "dataset_key": "livebench/reasoning",
+            "repo_id": lb_entry["repo_id"],
+            "revision": lb_entry["revision"],
+            "source_type": lb_entry["source_type"],
+        }),
+        encoding="utf-8",
+    )
+    (lb_dir / "data.jsonl").write_text(
+        json.dumps({"question_id": "lb_001", "turns": ["Solve X", "Show Y"], "ground_truth": "42"}) + "\n",
+        encoding="utf-8",
+    )
+    lb_rows = load_pinned_task_rows("livebench/reasoning", cache_root=c_dir)
+    assert lb_rows[0]["task_id"] == "lb_001"
+    assert "Solve X" in lb_rows[0]["prompt"] and "Show Y" in lb_rows[0]["prompt"]
+    assert lb_rows[0]["answer"] == "42"
+
+    ds = MemoryDataset(
+        [
+            Sample(id="dup_id", input="p1", target="a1"),
+            Sample(id="dup_id", input="p2", target="a2"),
+            Sample(id="uniq_id", input="p3", target="a3"),
+        ],
+        name="test_dup",
+    )
+    ids = [s.id for s in ds]
+    assert len(ids) == 3 and len(set(ids)) == 3
+    assert ids[0] == "dup_id" and ids[1] == "dup_id__dup1" and ids[2] == "uniq_id"
+
+
+def test_livecodebench_strips_private_test_cases_blob(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_livecodebench_samples, load_manifest_lock
+
+    manifest = load_manifest_lock()
+    lcb_entry = manifest["datasets"]["livecodebench/code_generation_lite"]
+    c_dir = tmp_path / "cache"
+    lcb_dir = c_dir / "livecodebench___code_generation_lite" / str(lcb_entry["revision"])
+    lcb_dir.mkdir(parents=True, exist_ok=True)
+    (lcb_dir / "manifest_pin.json").write_text(
+        json.dumps({
+            "dataset_key": "livecodebench/code_generation_lite",
+            "repo_id": lcb_entry["repo_id"],
+            "revision": lcb_entry["revision"],
+            "source_type": lcb_entry["source_type"],
+        }),
+        encoding="utf-8",
+    )
+    (lcb_dir / "test.jsonl").write_text(
+        json.dumps({
+            "question_id": "lcb_001",
+            "question_content": "Print a+b",
+            "starter_code": "",
+            "public_test_cases": json.dumps([{"input": "1 2\n", "output": "3\n"}]),
+            "private_test_cases": "X" * 100000,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    rows = load_livecodebench_samples(cache_root=c_dir)
+    assert len(rows) == 1 and rows[0]["task_id"] == "lcb_001"
+    assert "private_test_cases" not in rows[0]
+
+
+def test_harbor_agent_flag_skip_harbor_and_stderr_tail(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.harbor_runner import build_harbor_docker_command
+
+    h_cmd = build_harbor_docker_command(
+        dataset_or_path="terminal-bench-core==0.1.1",
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        jobs_dir=tmp_path / "jobs",
+    )
+    assert "--agent" in h_cmd and h_cmd[h_cmd.index("--agent") + 1] == "terminus-2"
+
+    p_skip = build_tier_execution_plan(
+        tier=2,
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        suite="core",
+        cache_dir=tmp_path,
+        work_dir=tmp_path / "w_skip",
+        verify_cache=False,
+        skip_harbor=True,
+    )
+    assert p_skip["skipped_suites"]["harbor"]["status"] == "SKIPPED_HOST_HARBOR_AND_D_VHDX_GUARD"
+    assert "terminal-bench-core==0.1.1" in p_skip["skipped_suites"]["harbor"]["suites"]
+    assert not any("harbor" in c for c in p_skip["commands"])
+
+    res = execute_tier_run(
+        {"tier": 2, "commands": [["python3", "-c", "pass"]]},
+        runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", "X" * 700),
+        telemetry_fn=lambda: {
+            "collector_ok": True,
+            "pass": True,
+            "max_temp_c": 50.0,
+            "min_vram_free_mib": 2000.0,
+            "new_xids": 0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        },
+    )
+    assert res["verdict"] == "NO_GO"
+    assert len(res["execution"][0]["stderr_tail"]) == 500
