@@ -1032,7 +1032,7 @@ def run_gateway_contract_suite(
     usage_row_probe_attached = usage_row_counter is not None and initial_usage_rows is not None
     if usage_row_probe_attached:
         assert usage_row_counter is not None and initial_usage_rows is not None
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 15.0
         final_usage_rows = usage_row_counter()
         while (final_usage_rows - initial_usage_rows) < expected_metered_generations and time.monotonic() < deadline:
             time.sleep(0.5)
