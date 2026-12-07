@@ -499,3 +499,9 @@ class TestBaseCloneProbe(unittest.TestCase):
         )
         self.assertEqual(rec["verdict"], "FAIL")
         self.assertGreaterEqual(rec["metrics"]["cross_session_bleed_count"], 1)
+
+    def test_base_clone_cli_dry_plan(self) -> None:
+        rc = suite_a.main(["--base-url", "https://127.0.0.1:18443/v1", "--model", "default", "--base-clone-4way", "--mode", "dry-plan"])
+        self.assertEqual(rc, 0)
+        rc8 = suite_a.main(["--base-url", "https://127.0.0.1:18443/v1", "--model", "default", "--base-clone-8way", "--mode", "dry-plan"])
+        self.assertEqual(rc8, 0)
