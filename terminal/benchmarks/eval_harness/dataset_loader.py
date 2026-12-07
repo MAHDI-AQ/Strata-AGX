@@ -518,6 +518,11 @@ def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -
             row["task_id"] = str(row["question_id"])
         if "prompt" not in row and "turns" in row:
             turns = row["turns"]
+            if isinstance(turns, str) and turns.lstrip().startswith("["):
+                try:
+                    turns = json.loads(turns)
+                except ValueError:
+                    pass
             row["prompt"] = "\n\n".join(str(t) for t in turns) if isinstance(turns, list) else str(turns)
         if "answer" not in row and "ground_truth" in row:
             row["answer"] = row["ground_truth"]
@@ -694,7 +699,7 @@ def load_livecodebench_samples(
         raw_tc = r["public_test_cases"]
         cases = json.loads(raw_tc) if isinstance(raw_tc, str) else list(raw_tc)
         if not isinstance(cases, list) or not cases:
-            raise ValueError(f"LiveCodeBench row {idx} has empty public_test_cases")
+            continue
         starter = str(r.get("starter_code") or "").strip()
         prompt = str(r["question_content"]).strip()
         if starter:
@@ -704,6 +709,8 @@ def load_livecodebench_samples(
             "prompt": prompt,
             "test_cases": cases,
         })
+    if not out:
+        raise ValueError("LiveCodeBench yielded 0 rows with non-empty public_test_cases")
     return out
 
 

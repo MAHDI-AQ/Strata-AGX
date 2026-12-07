@@ -911,7 +911,7 @@ def test_livebench_reasoning_normalization_and_unique_sample_ids(tmp_path: Path)
     )
     ids = [s.id for s in ds]
     assert len(ids) == 3 and len(set(ids)) == 3
-    assert ids[0] == "dup_id" and ids[1] == "dup_id__1" and ids[2] == "uniq_id"
+    assert ids[0] == "dup_id" and ids[1] == "dup_id__dup1" and ids[2] == "uniq_id"
 
 
 def test_livecodebench_strips_private_test_cases_blob(tmp_path: Path) -> None:
@@ -944,3 +944,45 @@ def test_livecodebench_strips_private_test_cases_blob(tmp_path: Path) -> None:
     rows = load_livecodebench_samples(cache_root=c_dir)
     assert len(rows) == 1 and rows[0]["task_id"] == "lcb_001"
     assert "private_test_cases" not in rows[0]
+
+
+def test_harbor_agent_flag_skip_harbor_and_stderr_tail(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.harbor_runner import build_harbor_docker_command
+
+    h_cmd = build_harbor_docker_command(
+        dataset_or_path="terminal-bench-core==0.1.1",
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        jobs_dir=tmp_path / "jobs",
+    )
+    assert "--agent" in h_cmd and h_cmd[h_cmd.index("--agent") + 1] == "terminus-2"
+
+    p_skip = build_tier_execution_plan(
+        tier=2,
+        base_url="https://127.0.0.1:18443/v1",
+        model="m-f-ai-lab/qwen",
+        suite="core",
+        cache_dir=tmp_path,
+        work_dir=tmp_path / "w_skip",
+        verify_cache=False,
+        skip_harbor=True,
+    )
+    assert p_skip["skipped_suites"]["harbor"]["status"] == "SKIPPED_HOST_HARBOR_AND_D_VHDX_GUARD"
+    assert "terminal-bench-core==0.1.1" in p_skip["skipped_suites"]["harbor"]["suites"]
+    assert not any("harbor" in c for c in p_skip["commands"])
+
+    res = execute_tier_run(
+        {"tier": 2, "commands": [["python3", "-c", "pass"]]},
+        runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, "", "X" * 700),
+        telemetry_fn=lambda: {
+            "collector_ok": True,
+            "pass": True,
+            "max_temp_c": 50.0,
+            "min_vram_free_mib": 2000.0,
+            "new_xids": 0,
+            "vm_swap_kb": 0,
+            "sm89_disallowed_spills": 0,
+        },
+    )
+    assert res["verdict"] == "NO_GO"
+    assert len(res["execution"][0]["stderr_tail"]) == 500

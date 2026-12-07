@@ -49,6 +49,7 @@ def build_harbor_docker_command(
     container_name: str | None = None,
     env_file: Path | None = None,
     ca_cert_path: Path | None = None,
+    agent: str = "terminus-2",
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
 ) -> list[str]:
     """Construct hardened off-box `docker run ... harbor run` command with zero secrets in argv."""
@@ -96,6 +97,8 @@ def build_harbor_docker_command(
         "run",
         "--dataset",
         dataset_or_path,
+        "--agent",
+        str(agent),
         "--model",
         harbor_model,
         "--n-concurrent",
