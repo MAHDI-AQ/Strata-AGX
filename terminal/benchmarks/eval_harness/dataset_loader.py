@@ -1720,10 +1720,17 @@ def load_polyglot_exec_samples(
                 stub_blobs = {p.name: p.read_text(encoding="utf-8", errors="replace") for p in stubs}
                 fence = "python" if lang == "python" else "cpp"
                 stub_txt = "\n\n".join(f"File `{name}`:\n```{fence}\n{code}\n```" for name, code in stub_blobs.items())
+                ref_test_txt = ""
+                if lang == "cpp" and tests:
+                    test_code = tests[0].read_text(encoding="utf-8", errors="replace")
+                    ref_test_txt = f"\n\nReference test suite `{tests[0].name}` (read-only; defines exact required namespace, function/class signatures, and types):\n```cpp\n{test_code}\n```"
+                    block_instr = "Respond with two ```cpp ... ``` code blocks: first the complete header file, then the complete .cpp implementation file."
+                else:
+                    block_instr = f"Respond with the complete file(s) inside ```{fence} ... ``` code block(s)."
                 prompt = (
-                    f"{instr}\n\n{stub_txt}\n\n"
+                    f"{instr}\n\n{stub_txt}{ref_test_txt}\n\n"
                     f"Implement the complete {lang.upper()} solution matching the exact file/symbol signatures above. "
-                    f"Respond with the complete file(s) inside ```{fence} ... ``` code block(s)."
+                    f"{block_instr}"
                 )
                 out.append({
                     "task_id": f"polyglot_{lang}_{ex_dir.name}",
