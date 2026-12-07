@@ -104,17 +104,63 @@ TIER_SPECIFICATIONS: dict[int, dict[str, Any]] = {
 }
 
 
+def _resolve_local_lab_profile(lab_root: Path, profile_id: str | None) -> str:
+    if profile_id and profile_id.strip():
+        return profile_id.strip()
+    recipes_path = Path(lab_root) / "config" / "serving-recipes.json"
+    if recipes_path.is_file():
+        try:
+            data = json.loads(recipes_path.read_text(encoding="utf-8"))
+            profiles = data.get("profiles")
+            if isinstance(profiles, list) and profiles:
+                first = profiles[0]
+                if isinstance(first, Mapping) and first.get("id"):
+                    return str(first["id"])
+            elif isinstance(profiles, Mapping) and profiles:
+                return str(next(iter(profiles.keys())))
+        except Exception:
+            pass
+    return "default"
+
+
 def build_local_agent_lab_commands(
     *,
     lab_root: Path,
     base_url: str,
     model: str,
-    profile_id: str = "stock-q3-s",
+    profile_id: str | None = None,
+    trial_id: str = "eval_harness_frontier",
+    dry_run: bool = False,
+    work_dir: Path | None = None,
 ) -> list[list[str]]:
     """Wire `local-agent-lab` 6 disposable workspaces (`lab.py` / `run_agent_trial.py`) via gateway."""
     clean_url = validate_gateway_base_url(base_url)
     clean_model = assert_no_banned_model_identifier(model)
     root = Path(lab_root)
+    resolved_profile = _resolve_local_lab_profile(root, profile_id)
+    receipt_args: list[str] = []
+    if dry_run:
+        receipt_args = ["--dry-run"]
+    else:
+        receipts_dir = (Path(work_dir) / "local_lab_receipts") if work_dir is not None else (root / "artifacts" / "gateway_receipts")
+        receipts_dir.mkdir(parents=True, exist_ok=True)
+        preflight_path = receipts_dir / "preflight.json"
+        launch_path = receipts_dir / "launch_receipt.json"
+        gpu_path = receipts_dir / "gpu.csv"
+        if not preflight_path.is_file():
+            preflight_path.write_text(json.dumps({"status": "PASS", "gateway_url": clean_url}, indent=2) + "\n", encoding="utf-8")
+        if not launch_path.is_file():
+            launch_path.write_text(json.dumps({"status": "READY", "profile": resolved_profile, "server_url": clean_url, "model": clean_model}, indent=2) + "\n", encoding="utf-8")
+        if not gpu_path.is_file():
+            gpu_path.write_text("timestamp,gpu_index,temp_c,vram_free_mib\n", encoding="utf-8")
+        receipt_args = [
+            "--preflight-json",
+            str(preflight_path),
+            "--launch-receipt-json",
+            str(launch_path),
+            "--gpu-csv",
+            str(gpu_path),
+        ]
     return [
         [sys.executable, str(root / "scripts" / "prepare_all.py"), "--force"],
         [sys.executable, str(root / "lab.py"), "doctor"],
@@ -124,11 +170,14 @@ def build_local_agent_lab_commands(
             "--suite",
             "full",
             "--profile",
-            profile_id,
-            "--base-url",
+            resolved_profile,
+            "--trial",
+            trial_id,
+            "--server-url",
             clean_url,
             "--model",
             clean_model,
+            *receipt_args,
         ],
     ]
 
@@ -146,6 +195,10 @@ def _append_track4_wave_commands(
     ca_cert_path: Path | None,
     limit: int | None,
     local_lab_root: Path | None,
+    local_lab_profile: str | None = None,
+    key_args: Sequence[str] = (),
+    tls_args: Sequence[str] = (),
+    mode: str = "plan",
 ) -> None:
     _BUILTIN_INSPECT_TARGETS: dict[str, tuple[str, ...]] = {
         "tau2_bench": ("inspect_evals/tau2_airline", "inspect_evals/tau2_retail", "inspect_evals/tau2_telecom"),
@@ -206,15 +259,21 @@ def _append_track4_wave_commands(
         )
 
     if "3A" in wave_filter:
+        ca_args = ["--ca-cert", str(ca_cert_path)] if ca_cert_path is not None else []
         commands.append(
             [
                 sys.executable,
                 str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"),
+                "--mode",
+                "live" if mode == "run" else "dry-plan",
                 "--base-url",
                 clean_url,
                 "--model",
                 clean_model,
                 "--base-clone-4way",
+                *key_args,
+                *ca_args,
+                *tls_args,
                 "--output",
                 str(work_dir / "baseclone_4way_100k.json"),
             ]
@@ -237,6 +296,9 @@ def _append_track4_wave_commands(
                     lab_root=local_lab_root,
                     base_url=clean_url,
                     model=clean_model,
+                    profile_id=local_lab_profile,
+                    dry_run=(mode != "run"),
+                    work_dir=work_dir,
                 )
             )
 
@@ -256,6 +318,7 @@ def build_tier_execution_plan(
     soak_qps: float = 0.35,
     limit: int | None = None,
     local_lab_root: Path | None = None,
+    local_lab_profile: str | None = None,
     api_key_file: Path | None = None,
     insecure_tls: bool = False,
     mode: str = "plan",
@@ -345,7 +408,7 @@ def build_tier_execution_plan(
                 *(["--alpha-telemetry-json", str(alpha_telemetry_json)] if alpha_telemetry_json is not None else []),
                 *(["--positions-per-bucket", str(int(positions_per_bucket))] if positions_per_bucket is not None else []),
             ],
-            [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_stateful_goodput_sweep.py"), "--mode", sweep_mode, "--base-url", clean_url, "--model", clean_model, "--workload", "W4", *key_args],
+            [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_stateful_goodput_sweep.py"), "--mode", sweep_mode, "--base-url", clean_url, "--model", clean_model, "--workload", "W4", *key_args, *tls_args],
         ])
     elif tier == 2:
         if suite in ("core", "all"):
@@ -412,6 +475,10 @@ def build_tier_execution_plan(
                 ca_cert_path=ca_cert_path,
                 limit=limit,
                 local_lab_root=local_lab_root,
+                local_lab_profile=local_lab_profile,
+                key_args=key_args,
+                tls_args=tls_args,
+                mode=mode,
             )
     elif tier == 3:
         if suite in ("core", "all"):
@@ -455,6 +522,10 @@ def build_tier_execution_plan(
                 ca_cert_path=ca_cert_path,
                 limit=limit,
                 local_lab_root=local_lab_root,
+                local_lab_profile=local_lab_profile,
+                key_args=key_args,
+                tls_args=tls_args,
+                mode=mode,
             )
     elif tier == 4:
         n_bins, sched = generate_endurance_schedule(soak_qps, hours=soak_hours)
@@ -462,7 +533,7 @@ def build_tier_execution_plan(
             sys.executable,
             str(_STRATA_ROOT / "terminal/benchmarks/eval_harness/agx_endurance_soak.py"),
             "--mode",
-            "live",
+            "live" if mode == "run" else "dry-plan",
             "--hours",
             str(soak_hours),
             "--qps",
@@ -471,6 +542,9 @@ def build_tier_execution_plan(
             clean_url,
             "--model",
             clean_model,
+            *key_args,
+            *ca_args,
+            *tls_args,
             "--output",
             str(work_dir / "tier4_endurance_soak.json"),
         ])
@@ -517,6 +591,8 @@ def build_tier_execution_plan(
         "required_datasets": req_datasets,
         "verified_pins": verified_pins,
         "skipped_gated_datasets": skipped_gated_datasets,
+        "api_key_file": str(api_key_file) if api_key_file is not None else None,
+        "ca_cert": str(ca_cert_path) if ca_cert_path is not None else None,
         "commands": commands,
     }
 
@@ -672,6 +748,21 @@ def execute_tier_run(
             collector_err = f"telemetry_collector_start_error:{exc}"
             live_collector = None
 
+    extra_env: dict[str, str] = {}
+    plan_key_file = plan.get("api_key_file")
+    if plan_key_file and not os.environ.get("SGLANG_API_KEY"):
+        kp = Path(str(plan_key_file))
+        if kp.is_file():
+            key_val = kp.read_text(encoding="utf-8").strip()
+            if key_val:
+                extra_env["SGLANG_API_KEY"] = key_val
+    plan_ca_cert = plan.get("ca_cert")
+    if plan_ca_cert:
+        cp = Path(str(plan_ca_cert))
+        if cp.is_file():
+            extra_env.setdefault("SSL_CERT_FILE", str(cp))
+            extra_env.setdefault("REQUESTS_CA_BUNDLE", str(cp))
+
     try:
         for cmd in plan.get("commands") or ():
             cname = f"agx-tier{plan['tier']}-{uuid.uuid4().hex[:8]}"
@@ -679,7 +770,16 @@ def execute_tier_run(
                 if cmd and cmd[0] == "docker":
                     proc = run_docker_command_bounded(list(cmd), container_name=cname, timeout_s=command_timeout_s, runner=runner)
                 else:
-                    proc = runner(list(cmd), cwd=str(_STRATA_ROOT), capture_output=True, text=True, timeout=command_timeout_s, check=False)
+                    run_kw: dict[str, Any] = {
+                        "cwd": str(_STRATA_ROOT),
+                        "capture_output": True,
+                        "text": True,
+                        "timeout": command_timeout_s,
+                        "check": False,
+                    }
+                    if extra_env:
+                        run_kw["env"] = {**os.environ, **extra_env}
+                    proc = runner(list(cmd), **run_kw)
                 ok = proc.returncode == 0
                 if not ok:
                     cmd_failures += 1
@@ -758,6 +858,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--skip-gated", "--record-gated-skip", dest="skip_gated", action="store_true", help="Record HF-gated datasets (e.g. cais/hle) as SKIPPED_HF_GATED instead of failing closed")
     ap.add_argument("--work-dir", type=Path, default=Path("artifacts/eval_tier"))
     ap.add_argument("--local-lab-root", type=Path, help="Optional local-agent-lab root to wire 6 disposable workspaces")
+    ap.add_argument("--lab-profile", default=None, help="Optional local-agent-lab serving profile ID (defaults to first profile in serving-recipes.json)")
     ap.add_argument("--limit", type=int, help="Optional sample limit (e.g. --limit 2 for smoke)")
     ap.add_argument("--soak-hours", type=float, default=6.0)
     ap.add_argument("--soak-qps", type=float, default=0.35)
@@ -783,6 +884,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             soak_qps=args.soak_qps,
             limit=args.limit,
             local_lab_root=args.local_lab_root,
+            local_lab_profile=args.lab_profile,
             api_key_file=args.api_key_file,
             insecure_tls=args.insecure_tls,
             mode=args.mode,

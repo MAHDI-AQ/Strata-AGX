@@ -29,7 +29,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import http.client
 import json
+import ssl
+import urllib.parse
 import math
 import os
 import re
@@ -1019,6 +1022,293 @@ def run_suite_a_plusplus_live(
     )
 
 
+
+
+def _synthesize_base_root(nonce: str, target_tokens: int) -> str:
+    vocab = (
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+        "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+    )
+    chunk = " ".join(vocab) + " "
+    header = f"BaseCloneRoot [{nonce}]: "
+    body_tokens = max(16, int(target_tokens) - 8)
+    full_chunks, rem = divmod(body_tokens, 16)
+    return header + (chunk * full_chunks) + " ".join(vocab[:rem])
+
+
+def _send_base_clone_request(
+    base_url: str,
+    model: str,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    session_id: str,
+    api_key: str = "",
+    ca_cert_path: Path | None = None,
+    insecure_tls: bool = False,
+    stall_timeout_s: float = 180.0,
+    total_timeout_s: float = 300.0,
+) -> dict[str, Any]:
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    parsed = urllib.parse.urlsplit(url)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    resolved_ca = ca_cert_path
+    if resolved_ca is None and os.environ.get("AGX_GATEWAY_CA_CERT", "").strip():
+        resolved_ca = Path(os.environ["AGX_GATEWAY_CA_CERT"].strip())
+
+    ctx: ssl.SSLContext | None = None
+    if parsed.scheme == "https":
+        if insecure_tls:
+            ctx = ssl._create_unverified_context()
+        elif resolved_ca is not None:
+            ctx = ssl.create_default_context(cafile=str(resolved_ca))
+        else:
+            ctx = ssl.create_default_context()
+
+    body = {
+        "model": model,
+        "messages": list(messages),
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "seed": 42,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "X-Session-ID": session_id,
+        "Connection": "close",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    t0 = time.monotonic()
+    conn = (
+        http.client.HTTPSConnection(parsed.hostname, port, timeout=min(30.0, stall_timeout_s), context=ctx)
+        if parsed.scheme == "https"
+        else http.client.HTTPConnection(parsed.hostname, port, timeout=min(30.0, stall_timeout_s))
+    )
+    try:
+        conn.request("POST", parsed.path, body=json.dumps(body).encode("utf-8"), headers=headers)
+        if conn.sock is not None:
+            conn.sock.settimeout(stall_timeout_s)
+        resp = conn.getresponse()
+        if resp.status >= 400:
+            err = resp.read().decode("utf-8", errors="replace")[:300]
+            return {
+                "status_code": resp.status,
+                "text": "",
+                "ttft_ms": None,
+                "total_ms": (time.monotonic() - t0) * 1000.0,
+                "cached_tokens": 0,
+                "prompt_tokens": 0,
+                "error": err,
+            }
+        ttft_ms: float | None = None
+        parts: list[str] = []
+        cached_tokens = 0
+        prompt_tokens = 0
+        while True:
+            if (time.monotonic() - t0) > total_timeout_s:
+                return {
+                    "status_code": 504,
+                    "text": "".join(parts),
+                    "ttft_ms": ttft_ms,
+                    "total_ms": (time.monotonic() - t0) * 1000.0,
+                    "cached_tokens": cached_tokens,
+                    "prompt_tokens": prompt_tokens,
+                    "error": "BASECLONE_TOTAL_TIMEOUT",
+                }
+            raw_ln = resp.readline()
+            if not raw_ln:
+                break
+            ln = raw_ln.decode("utf-8", errors="replace").strip()
+            if not ln.startswith("data:"):
+                continue
+            dstr = ln[5:].strip()
+            if dstr == "[DONE]":
+                break
+            try:
+                ev = json.loads(dstr)
+            except ValueError:
+                continue
+            usage = ev.get("usage") or {}
+            if usage:
+                prompt_tokens = int(usage.get("prompt_tokens", prompt_tokens) or prompt_tokens)
+                ptd = usage.get("prompt_tokens_details") or {}
+                if "cached_tokens" in ptd and ptd["cached_tokens"] is not None:
+                    cached_tokens = int(ptd["cached_tokens"])
+            for ch in ev.get("choices") or []:
+                delta = ch.get("delta") or {}
+                tok_txt = delta.get("content") or delta.get("reasoning_content") or ""
+                if tok_txt:
+                    if ttft_ms is None:
+                        ttft_ms = (time.monotonic() - t0) * 1000.0
+                    parts.append(tok_txt)
+        return {
+            "status_code": 200,
+            "text": "".join(parts),
+            "ttft_ms": ttft_ms if ttft_ms is not None else (time.monotonic() - t0) * 1000.0,
+            "total_ms": (time.monotonic() - t0) * 1000.0,
+            "cached_tokens": cached_tokens,
+            "prompt_tokens": prompt_tokens,
+            "error": None,
+        }
+    finally:
+        conn.close()
+
+
+def run_base_clone_probe(
+    *,
+    base_url: str,
+    model: str,
+    ways: int,
+    base_tokens: int,
+    api_key: str = "",
+    ca_cert_path: Path | None = None,
+    insecure_tls: bool = False,
+    git_sha: str = "0000000",
+    run_nonce: str = "",
+    request_fn: Callable[..., Mapping[str, Any]] | None = None,
+    collector_factory: Callable[[], TelemetryCollector] | None = None,
+) -> dict[str, Any]:
+    """Run 2-phase BaseClone fan-out probe: Phase 1 leader seed -> Phase 2 concurrent `ways` fan-out."""
+    clean_url = validate_gateway_base_url(base_url)
+    enforce_model_policy(model)
+    nonce = run_nonce or uuid.uuid4().hex[:8]
+    root_text = _synthesize_base_root(nonce, base_tokens)
+    leader_tag = f"TAG_CLONE_{nonce}_leader"
+    tags = [f"TAG_CLONE_{nonce}_{i}" for i in range(ways)]
+    all_tags = [leader_tag, *tags]
+    req_callable = request_fn or (
+        lambda msgs, sid: _send_base_clone_request(
+            clean_url,
+            model,
+            msgs,
+            session_id=sid,
+            api_key=api_key,
+            ca_cert_path=ca_cert_path,
+            insecure_tls=insecure_tls,
+        )
+    )
+
+    col = collector_factory() if collector_factory is not None else TelemetryCollector(poll_interval_s=20.0, require_9407=False)
+    col.start()
+    try:
+        # Phase 1: Leader session seeds shared system root
+        leader_msgs = [
+            {"role": "system", "content": root_text},
+            {"role": "user", "content": f"Remember tag {leader_tag}. Reply with only the exact tag {leader_tag}."},
+        ]
+        leader_res = dict(req_callable(leader_msgs, f"baseclone_{nonce}_leader"))
+        leader_txt = str(leader_res.get("text", ""))
+        leader_ok = (
+            int(leader_res.get("status_code", 0)) == 200
+            and not leader_res.get("error")
+            and leader_tag in leader_txt
+            and not any(t in leader_txt for t in tags)
+        )
+
+        # Phase 2: Concurrent `ways` distinct sessions sharing exact system root
+        def _run_follower(idx: int) -> dict[str, Any]:
+            msgs = [
+                {"role": "system", "content": root_text},
+                {"role": "user", "content": f"Remember tag {tags[idx]}. Reply with only the exact tag {tags[idx]}."},
+            ]
+            res = dict(req_callable(msgs, f"baseclone_{nonce}_w{idx}"))
+            txt = str(res.get("text", ""))
+            recalled = tags[idx] in txt
+            bleed = any(t in txt for t in all_tags if t != tags[idx])
+            return {
+                "way_index": idx,
+                "status_code": int(res.get("status_code", 0)),
+                "error": res.get("error"),
+                "ttft_ms": res.get("ttft_ms"),
+                "cached_tokens": int(res.get("cached_tokens", 0) or 0),
+                "recalled": recalled,
+                "bleed": bleed,
+            }
+
+        followers: list[dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=ways) as pool:
+            futs = [pool.submit(_run_follower, i) for i in range(ways)]
+            for fut in futs:
+                followers.append(fut.result(timeout=300.0))
+
+        hw_payload = col.stop()
+    except Exception:
+        col.stop()
+        raise
+
+    all_runs = [
+        {
+            "status_code": int(leader_res.get("status_code", 0)),
+            "error": leader_res.get("error"),
+            "recalled": leader_tag in leader_txt,
+            "bleed": any(t in leader_txt for t in tags),
+        },
+        *followers,
+    ]
+    all_http_200 = all(r["status_code"] == 200 and not r.get("error") for r in all_runs)
+    all_tag_recall = all(r["recalled"] for r in all_runs)
+    bleed_count = sum(1 for r in all_runs if r["bleed"])
+    hw_ok = bool(
+        hw_payload.get("collector_ok")
+        and hw_payload.get("pass")
+        and float(hw_payload.get("max_temp_c", 0.0)) > 0.0
+    )
+
+    follower_ttfts = sorted(float(f["ttft_ms"]) for f in followers if f.get("ttft_ms") is not None)
+    p50_ttft = follower_ttfts[len(follower_ttfts) // 2] if follower_ttfts else 0.0
+    p95_idx = min(len(follower_ttfts) - 1, int(0.95 * len(follower_ttfts))) if follower_ttfts else 0
+    p95_ttft = follower_ttfts[p95_idx] if follower_ttfts else 0.0
+    cached_mean = sum(float(f["cached_tokens"]) for f in followers) / max(1, len(followers))
+
+    checks = {
+        "all_http_200": all_http_200,
+        "all_tag_recall": all_tag_recall,
+        "zero_cross_session_bleed": bleed_count == 0,
+        "leader_ok": leader_ok,
+        "hardware_safety_pass": hw_ok,
+    }
+    verdict = "PASS" if all(checks.values()) else "FAIL"
+    return build_receipt_v1(
+        git_sha=git_sha,
+        binary_sha256="off_box_http",
+        config_sha256="off_box_http",
+        hardware_coord="4x_rtx4090_gateway",
+        regime={
+            "suite": f"base_clone_{ways}way",
+            "gateway_base_url": clean_url,
+            "model": model,
+            "ways": ways,
+            "base_tokens": base_tokens,
+            "concurrency": ways,
+            "prompt_len": base_tokens,
+            "ignore_eos": False,
+            "temp": 0.0,
+            "seed": 42,
+            "flags_active": [f"base_clone_{ways}way"],
+        },
+        metrics={
+            "checks": checks,
+            "ways": ways,
+            "base_tokens": base_tokens,
+            "leader_ttft_ms": float(leader_res.get("ttft_ms") or 0.0),
+            "follower_ttft_p50_ms": p50_ttft,
+            "follower_ttft_p95_ms": p95_ttft,
+            "follower_cached_tokens_mean": cached_mean,
+            "http_200_rate": sum(1 for r in all_runs if r["status_code"] == 200 and not r.get("error")) / len(all_runs),
+            "tag_recall_rate": sum(1 for r in all_runs if r["recalled"]) / len(all_runs),
+            "cross_session_bleed_count": bleed_count,
+        },
+        statistical_tests={},
+        hardware_safety=hw_payload,
+        verdict=verdict,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Tier 1 Suite A++, Batch 1v8, Nothink & EN/AR+CJK MTP Canary Gate")
     ap.add_argument("--mode", choices=("dry-plan", "live"), default="dry-plan")
@@ -1036,6 +1326,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--reference-json", type=Path, default=None, help="Load saved reference Suite A++ JSON instead of --ref-base-url")
     ap.add_argument("--positions-per-bucket", type=int, default=1000, help="Scored token positions per bucket (default: 1000; >=100 allowed)")
     ap.add_argument("--concurrency", type=int, default=1, help="Max concurrent tasks (default: 1 to avoid --prompt-cache 12 thrash under serialized max_tokens=1 logprobs)")
+    ap.add_argument("--base-clone-4way", action="store_true", help="Run 4-way 100K BaseClone fan-out probe")
+    ap.add_argument("--base-clone-8way", action="store_true", help="Run 8-way 64K BaseClone fan-out probe")
     ap.add_argument("--run-nonce", default="", help="Optional per-run session nonce (default: random 8-hex)")
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path, default=None)
@@ -1047,6 +1339,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         validate_gateway_base_url(args.ref_base_url)
     enforce_model_policy(args.model)
     catalog = build_suite_a_plusplus_catalog()
+
+    if args.base_clone_4way or args.base_clone_8way:
+        ways = 8 if args.base_clone_8way else 4
+        base_tokens = 65536 if args.base_clone_8way else 100000
+        if args.mode == "dry-plan":
+            plan = {
+                "mode": "dry-plan",
+                "suite": f"base_clone_{ways}way",
+                "gateway_base_url": clean_base,
+                "model": args.model,
+                "ways": ways,
+                "base_tokens": base_tokens,
+            }
+            print(json.dumps(plan, indent=2))
+            return 0
+        api_key = ""
+        if args.api_key_file and args.api_key_file.is_file():
+            api_key = args.api_key_file.read_text(encoding="utf-8").strip()
+        elif os.environ.get("AGX_GATEWAY_API_KEY"):
+            api_key = os.environ["AGX_GATEWAY_API_KEY"].strip()
+        receipt = run_base_clone_probe(
+            base_url=clean_base,
+            model=args.model,
+            ways=ways,
+            base_tokens=base_tokens,
+            api_key=api_key,
+            ca_cert_path=args.ca_cert,
+            insecure_tls=args.insecure_tls,
+            git_sha=args.git_sha,
+            run_nonce=args.run_nonce,
+        )
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+        print(json.dumps(receipt, indent=2))
+        return 0 if receipt["verdict"] == "PASS" else 1
 
     if args.mode == "dry-plan":
         plan = {

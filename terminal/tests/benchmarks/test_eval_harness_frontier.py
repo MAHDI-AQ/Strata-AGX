@@ -678,3 +678,100 @@ def test_vision_frontier_routing_and_skip_gated_hle(tmp_path: Path) -> None:
     joined_3b = " ".join(" ".join(c) for c in plan["commands"])
     assert "agx_hle_task" not in joined_3b
     assert "agx_supergpqa_task" in joined_3b
+
+    # 4. wave3a forwards --ca-cert, --api-key-file, and --insecure-tls to --base-clone-4way
+    ca_p = tmp_path / "ca.crt"
+    key_p = tmp_path / "gw.key"
+    p_3a = build_tier_execution_plan(
+        tier=3,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        suite="wave3a",
+        cache_dir=cache_root,
+        work_dir=tmp_path / "w_3a",
+        ca_cert_path=ca_p,
+        api_key_file=key_p,
+        insecure_tls=True,
+        verify_cache=True,
+    )
+    bc_cmds = [c for c in p_3a["commands"] if "--base-clone-4way" in c]
+    assert len(bc_cmds) == 1
+    assert "--mode" in bc_cmds[0] and bc_cmds[0][bc_cmds[0].index("--mode") + 1] == "dry-plan"
+    assert "--ca-cert" in bc_cmds[0] and str(ca_p) in bc_cmds[0]
+    assert "--api-key-file" in bc_cmds[0] and str(key_p) in bc_cmds[0]
+    assert "--insecure-tls" in bc_cmds[0]
+
+    # 5. CLI callee audit: run_agent_trial uses --server-url + --trial (not --base-url); tier1/tier4 forward TLS/key flags
+    lab_cmds = build_local_agent_lab_commands(
+        lab_root=tmp_path / "lab",
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+    )
+    trial_cmd = lab_cmds[2]
+    assert "--server-url" in trial_cmd and "--base-url" not in trial_cmd
+    assert "--trial" in trial_cmd
+    assert trial_cmd[trial_cmd.index("--profile") + 1] == "default"
+
+    # Profile resolution from serving-recipes.json + non-dry-run receipt materialization
+    lab_dir = tmp_path / "lab_with_recipes"
+    (lab_dir / "config").mkdir(parents=True)
+    (lab_dir / "config" / "serving-recipes.json").write_text(
+        json.dumps({"profiles": [{"id": "custom-frontier-profile"}]}),
+        encoding="utf-8",
+    )
+    lab_run_cmds = build_local_agent_lab_commands(
+        lab_root=lab_dir,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        dry_run=False,
+        work_dir=tmp_path / "lab_work",
+    )
+    run_trial_cmd = lab_run_cmds[2]
+    assert run_trial_cmd[run_trial_cmd.index("--profile") + 1] == "custom-frontier-profile"
+    assert "--dry-run" not in run_trial_cmd
+    assert "--preflight-json" in run_trial_cmd and "--launch-receipt-json" in run_trial_cmd and "--gpu-csv" in run_trial_cmd
+    assert (tmp_path / "lab_work" / "local_lab_receipts" / "preflight.json").is_file()
+
+    p_t1 = build_tier_execution_plan(
+        tier=1,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        cache_dir=cache_root,
+        work_dir=tmp_path / "w_t1",
+        ca_cert_path=ca_p,
+        api_key_file=key_p,
+        insecure_tls=True,
+        verify_cache=False,
+        mode="run",
+    )
+    p_3a_run = build_tier_execution_plan(
+        tier=3,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        suite="wave3a",
+        cache_dir=cache_root,
+        work_dir=tmp_path / "w_3a_run",
+        verify_cache=True,
+        mode="run",
+    )
+    bc_run_cmds = [c for c in p_3a_run["commands"] if "--base-clone-4way" in c]
+    assert bc_run_cmds[0][bc_run_cmds[0].index("--mode") + 1] == "live"
+
+    sweep_cmd = [c for c in p_t1["commands"] if "agx_stateful_goodput_sweep.py" in c[1]][0]
+    assert "--insecure-tls" in sweep_cmd and "--ca-cert" not in sweep_cmd
+
+    p_t4 = build_tier_execution_plan(
+        tier=4,
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        cache_dir=cache_root,
+        work_dir=tmp_path / "w_t4",
+        ca_cert_path=ca_p,
+        api_key_file=key_p,
+        insecure_tls=True,
+        verify_cache=False,
+        mode="plan",
+    )
+    soak_cmd = p_t4["commands"][0]
+    assert "--mode" in soak_cmd and soak_cmd[soak_cmd.index("--mode") + 1] == "dry-plan"
+    assert "--ca-cert" in soak_cmd and "--api-key-file" in soak_cmd and "--insecure-tls" in soak_cmd
