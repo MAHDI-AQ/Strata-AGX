@@ -42,6 +42,8 @@ import contextlib
 import collections
 import base64
 import hashlib
+from collections import OrderedDict
+from dataclasses import dataclass
 import hmac
 import codecs
 import ctypes
@@ -1566,6 +1568,48 @@ def _release_prep_guard(cancel, *, under_slot_cv: bool = False) -> bool:
     if isinstance(guard, AdmissionPrepGuard):
         return guard.release(under_slot_cv=under_slot_cv)
     return False
+
+
+@dataclass
+class Tier2ShadowEntry:
+    cached_len: int
+    prefix64_blake2b: bytes
+    chunk_crc_tuple: tuple[int, ...]
+    parked_mono_s: float
+    est_mib: float
+    engine_epoch: int
+
+
+def _tier2_delta_admit_on() -> bool:
+    return os.environ.get("STRATA_DELTA_ADMIT_TIER2", "0") == "1"
+
+
+def _tier2_delta_ttl_s() -> float:
+    try:
+        return max(1.0, float(os.environ.get("STRATA_DELTA_ADMIT_TIER2_TTL_S", "1800.0")))
+    except ValueError:
+        return 1800.0
+
+
+def _tier2_prefix64_blake2b(tokens) -> bytes:
+    n = min(64, len(tokens))
+    if n <= 0:
+        return b""
+    return hashlib.blake2b(array.array("i", tokens[:n]).tobytes(), digest_size=16).digest()
+
+
+def _tier2_chunk_hash64(block) -> int:
+    return int.from_bytes(
+        hashlib.blake2b(array.array("i", block).tobytes(), digest_size=8).digest(),
+        "little",
+    )
+
+
+def _tier2_chunk_crc_tuple(tokens, stride: int = 256) -> tuple[int, ...]:
+    n = len(tokens)
+    if n < stride:
+        return ()
+    return tuple(_tier2_chunk_hash64(tokens[i : i + stride]) for i in range(0, n - stride + 1, stride))
 
 
 class StrataEngine:
@@ -3728,6 +3772,143 @@ class StrataEngine:
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
+    def _tier2_shadow_state(self):
+        shadow = self.__dict__.get("_tier2_ram_shadow")
+        if shadow is None:
+            shadow = OrderedDict()
+            self.__dict__["_tier2_ram_shadow"] = shadow
+        lock = self.__dict__.get("_tier2_shadow_lock")
+        if lock is None:
+            lock = threading.RLock()
+            self.__dict__["_tier2_shadow_lock"] = lock
+        return shadow, lock
+
+    def _tier2_shadow_key(self, session_id_or_key: str | None) -> str:
+        if not session_id_or_key:
+            return ""
+        fn = globals().get("_normalize_nvme_key")
+        norm = fn(session_id_or_key) if callable(fn) else ""
+        return norm or str(session_id_or_key).strip()
+
+    def _tier2_shadow_limits(self) -> tuple[int, float]:
+        info = getattr(self, "info", None) or {}
+        try:
+            slots = max(1, int(info.get("conversation_cache_slots") or 24))
+        except (TypeError, ValueError):
+            slots = 24
+        try:
+            mib = max(64.0, float(info.get("conversation_cache_mib") or 40960.0))
+        except (TypeError, ValueError):
+            mib = 40960.0
+        return slots, mib
+
+    def _tier2_shadow_park(
+        self,
+        session_id_or_key: str | None,
+        tokens: list[int],
+        *,
+        est_mib: float | None = None,
+    ) -> None:
+        if not _tier2_delta_admit_on() or not tokens:
+            return
+        key = self._tier2_shadow_key(session_id_or_key)
+        if not key:
+            return
+        shadow, lock = self._tier2_shadow_state()
+        max_slots, max_mib = self._tier2_shadow_limits()
+        entry_mib = float(est_mib) if est_mib is not None else max(1.0, len(tokens) * 0.08)
+        entry = Tier2ShadowEntry(
+            cached_len=len(tokens),
+            prefix64_blake2b=_tier2_prefix64_blake2b(tokens),
+            chunk_crc_tuple=_tier2_chunk_crc_tuple(tokens, 256),
+            parked_mono_s=time.monotonic(),
+            est_mib=entry_mib,
+            engine_epoch=int(getattr(self, "gen", 0) or 0),
+        )
+        with lock:
+            if key in shadow:
+                shadow.pop(key, None)
+            shadow[key] = entry
+            shadow.move_to_end(key)
+            total_mib = sum(e.est_mib for e in shadow.values())
+            evicted = 0
+            while shadow and (len(shadow) > max_slots or total_mib > max_mib):
+                _, popped = shadow.popitem(last=False)
+                total_mib -= popped.est_mib
+                evicted += 1
+            if evicted:
+                self.__dict__["_tier2_explicit_evictions"] = self.__dict__.get("_tier2_explicit_evictions", 0) + evicted
+
+    def _tier2_shadow_delete(self, session_id_or_key: str | None) -> bool:
+        if not _tier2_delta_admit_on():
+            return False
+        key = self._tier2_shadow_key(session_id_or_key)
+        if not key:
+            return False
+        shadow, lock = self._tier2_shadow_state()
+        with lock:
+            return shadow.pop(key, None) is not None
+
+    def _tier2_shadow_reconcile_evictions(self, evictions_total: int) -> int:
+        if not _tier2_delta_admit_on():
+            return 0
+        shadow, lock = self._tier2_shadow_state()
+        with lock:
+            last_seen = int(self.__dict__.get("_tier2_last_evictions_total", 0))
+            if evictions_total < last_seen:
+                # Engine restarted: reset counter and clear stale entries.
+                self.__dict__["_tier2_last_evictions_total"] = evictions_total
+                self.__dict__["_tier2_explicit_evictions"] = 0
+                shadow.clear()
+                return 0
+            delta = evictions_total - last_seen
+            self.__dict__["_tier2_last_evictions_total"] = evictions_total
+            explicit = int(self.__dict__.get("_tier2_explicit_evictions", 0))
+            accounted = min(delta, explicit)
+            self.__dict__["_tier2_explicit_evictions"] = max(0, explicit - accounted)
+            unaccounted = delta - accounted
+            popped = 0
+            while unaccounted > 0 and shadow:
+                shadow.popitem(last=False)
+                unaccounted -= 1
+                popped += 1
+            return popped
+
+    def _tier2_shadow_lookup_lcp(self, session_id_or_key: str | None, prompt: list[int]) -> int:
+        if not _tier2_delta_admit_on() or not prompt:
+            return 0
+        key = self._tier2_shadow_key(session_id_or_key)
+        if not key:
+            return 0
+        shadow, lock = self._tier2_shadow_state()
+        cur_epoch = int(getattr(self, "gen", 0) or 0)
+        ttl_s = _tier2_delta_ttl_s()
+        now_mono = time.monotonic()
+        with lock:
+            entry = shadow.get(key)
+            if entry is None:
+                return 0
+            if entry.engine_epoch != cur_epoch or (now_mono - entry.parked_mono_s) > ttl_s:
+                shadow.pop(key, None)
+                return 0
+        plen = len(prompt)
+        if entry.cached_len < 64 and plen < 64:
+            return 0
+        if entry.cached_len >= 64:
+            if plen < 64 or _tier2_prefix64_blake2b(prompt[:64]) != entry.prefix64_blake2b:
+                return 0
+        lcp_tokens = 0
+        max_match = min(plen, entry.cached_len)
+        for idx, expected_h in enumerate(entry.chunk_crc_tuple):
+            start = idx * 256
+            end = start + 256
+            if end > max_match:
+                break
+            if _tier2_chunk_hash64(prompt[start:end]) != expected_h:
+                break
+            lcp_tokens = end
+        return min(lcp_tokens, plen - 1) if lcp_tokens > 0 else 0
+
     def _estimate_uncached_len(self, prompt: list[int], session_id: str | None = None) -> int:
         """Estimate uncached delta length against held slot prefixes so cached long-context turns
         do not lose short-first admission or yield to uncached requests."""
@@ -3792,6 +3973,10 @@ class StrataEngine:
                 k = held_prefix(b)
                 if k > best_k:
                     best_k = k
+        if _tier2_delta_admit_on() and session_id:
+            tier2_k = self._tier2_shadow_lookup_lcp(session_id, prompt)
+            if tier2_k > best_k:
+                best_k = tier2_k
         return max(1, plen - best_k)
 
     def _nvme_ipc(self, cmd: str, timeout: float = 30.0) -> str:
@@ -4279,6 +4464,10 @@ class StrataEngine:
                     cancel=cancel,
                     is_base_clone=is_base_clone,
                 )
+            if status == "HIT_RAM" and session_key and _tier2_delta_admit_on():
+                self._tier2_shadow_delete(session_key)
+            elif status != "HIT_RAM" and session_key and _tier2_delta_admit_on():
+                self._tier2_shadow_delete(session_key)
             if status in ("HIT_RAM", "READY") and toks > 0:
                 setattr(cancel, "_strata_nvme_hydrated_tokens", toks)
                 if reaper is not None:
@@ -4643,6 +4832,16 @@ class StrataEngine:
                         started = getattr(cancel, "_strata_queue_started", None)
                         if started is not None:
                             started()
+                        if _tier2_delta_admit_on() and held_snap:
+                            _prev_skeys = self.__dict__.get("_slot_last_session_key") or {}
+                            _prev_skey = _prev_skeys.get(slot)
+                            _cur_skey = self._tier2_shadow_key(getattr(cancel, "_strata_nvme_key", None) or session_id)
+                            if _prev_skey and _prev_skey != _cur_skey:
+                                self._tier2_shadow_park(_prev_skey, held_snap)
+                        if session_id or getattr(cancel, "_strata_nvme_key", None):
+                            _skey_now = self._tier2_shadow_key(getattr(cancel, "_strata_nvme_key", None) or session_id)
+                            if _skey_now:
+                                self.__dict__.setdefault("_slot_last_session_key", {})[slot] = _skey_now
                         self._set_slot_held(slot, [])           # the admission overwrites what the slot held
                         adm_from = len(out)                     # (the admission's own token comes after these)
                         admission_pending, admission_before = True, self.last
@@ -7778,7 +7977,12 @@ class Service:
         reaper_obj = getattr(self, "nvme_reaper", None)
         nvme_reaper_stats = dict(getattr(reaper_obj, "last_stats", {}) or {}) if reaper_obj is not None else {}
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
-                "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
+                "conversation_cache": (lambda _cc: (
+                    self.engine._tier2_shadow_reconcile_evictions(int(_cc.get("evictions", 0) or 0))
+                    if (_tier2_delta_admit_on() and getattr(self, "engine", None) is not None and hasattr(self.engine, "_tier2_shadow_reconcile_evictions"))
+                    else 0,
+                    _cc,
+                )[1])(conversation_cache_view(engine, hist, totals, parked)),
                 "nvme_reaper": nvme_reaper_stats,
                 "session_tiers": session_tiers,
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
@@ -9279,10 +9483,15 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
 
     lp = LogprobEntries(svc, allowed_ids(req), cancel) if top_logprobs(req) is not None else None
 
+    _lp_openai_compat = os.environ.get("STRATA_LOGPROBS_OPENAI_COMPAT", "0") == "1"
+
     def with_lp(c, key):
         got = lp.spell(svc.engine, c["choices"][0]["delta"][key]) if lp is not None else None
         if got:
-            c["choices"][0]["logprobs"] = {key: got}
+            if _lp_openai_compat and key == "reasoning_content":
+                c["choices"][0]["logprobs"] = {"content": got, "reasoning_content": got}
+            else:
+                c["choices"][0]["logprobs"] = {key: got}
         return c
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
