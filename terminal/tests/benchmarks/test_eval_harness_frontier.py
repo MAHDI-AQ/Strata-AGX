@@ -442,3 +442,23 @@ def test_vhf2_vhf3_vhf4_csv_json_wsl_and_schema_aliases(tmp_path: Path, monkeypa
     (nested_dir / "manifest_pin.json").write_text(json.dumps({"source_type": "huggingface", "repo_id": "THUDM/LongBench-v2", "revision": "2b48e494f2c7a2f0af81aae178e05c7e1dde0fe9"}), encoding="utf-8")
     (nested_dir / "sub" / "data.json").write_text(json.dumps([{"_id": "n1", "question": "q", "context": "c", "answer": "A"}]), encoding="utf-8")
     assert len(load_pinned_task_rows("thudm/longbench-v2", cache_root=tmp_path / "rjson1")) == 1
+def test_vhf5_vhf6_vhf7_streaming_bfcl_doc_and_global_mmlu_null(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_deep_context_samples, load_pinned_task_rows
+
+    # V-HF5: multi_turn_func_doc/*.json excluded
+    hf_home = tmp_path / "hf_v567"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    bf = hf_home / "hub" / "datasets--gorilla-llm--Berkeley-Function-Calling-Leaderboard" / "snapshots" / "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
+    (bf / "multi_turn_func_doc").mkdir(parents=True)
+    (bf / "multi_turn_func_doc" / "gorilla_file_system.json").write_text('{"name": "cd", "description": "doc"}\n', encoding="utf-8")
+    (bf / "BFCL_v3_multi_turn_base.json").write_text(json.dumps({"id": "b1", "question": [[{"role": "user", "content": "hi"}]], "involved_classes": ["GorillaFileSystem"]}) + "\n", encoding="utf-8")
+    assert len(load_pinned_task_rows("gorilla-llm/bfcl", cache_root=tmp_path / "empty")) == 1
+
+    # V-HF7: max_rows streaming stops early on JSONL
+    bo = hf_home / "hub" / "datasets--facebook--BigOBench" / "snapshots" / "4eaa570861b819eded824ac7f4e5e70f7a63c008"
+    bo.mkdir(parents=True)
+    (bo / "big.jsonl").write_text(
+        "\n".join(json.dumps({"problem_id": f"p{i}", "query_code": "pass", "time_complexity_inferred": "O(1)"}) for i in range(20)) + "\n",
+        encoding="utf-8",
+    )
+    assert len(load_deep_context_samples("facebook/bigobench", cache_root=tmp_path / "empty", limit=3)) == 3
