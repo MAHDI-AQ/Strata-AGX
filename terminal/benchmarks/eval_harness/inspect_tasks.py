@@ -313,7 +313,16 @@ def capture_rate_pending_offline_judge():
     def _metric(scores: list[Any]) -> float:
         if not scores:
             return 0.0
-        vals = [1.0 if getattr(getattr(s, "score", s), "value", None) == CORRECT else 0.0 for s in scores]
+        vals: list[float] = []
+        for s in scores:
+            sc = getattr(s, "score", s)
+            v = getattr(sc, "value", None)
+            if v == CORRECT or v is True:
+                vals.append(1.0)
+            elif isinstance(v, (int, float)):
+                vals.append(float(v))
+            else:
+                vals.append(0.0)
         return sum(vals) / len(vals)
 
     return _metric
