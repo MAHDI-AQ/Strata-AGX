@@ -758,6 +758,8 @@ def build_inspect_docker_command(
         "HF_DATASETS_OFFLINE=1",
         "-e",
         "PYTHONPATH=/workspace/terminal",
+        "-w",
+        "/workspace",
         "-v",
         f"{_REPO_ROOT.parent.resolve()}:/workspace:ro",
         "-v",
