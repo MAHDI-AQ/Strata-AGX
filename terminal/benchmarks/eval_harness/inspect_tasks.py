@@ -13,6 +13,7 @@ Enforces:
 """
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import json
@@ -1379,7 +1380,10 @@ def _make_vision_samples(rows: list[dict[str, Any]], *, id_key: str, q_key: str,
             try:
                 raw_opts = json.loads(raw_opts)
             except ValueError:
-                raw_opts = None
+                try:
+                    raw_opts = ast.literal_eval(raw_opts)
+                except (ValueError, SyntaxError):
+                    raw_opts = None
         if isinstance(raw_opts, list) and raw_opts:
             opts_lines = "\n".join(f"{chr(ord('A') + i)}) {opt}" for i, opt in enumerate(raw_opts))
             prompt_txt = f"{prompt_txt}\n\n{opts_lines}\n\nAnswer with the option letter."

@@ -1026,6 +1026,74 @@ def hydrate_track4_subset_caches(
         out_dirs[ds_key] = ds_dir
     return out_dirs
 
+def hydrate_polyglot_cache(
+    cache_root: Path,
+    *,
+    repo_dir: Path,
+    per_lang: int = 10,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+) -> Path:
+    """Index local `Aider-AI/polyglot-benchmark` clone into pinned offline cache (`60` exercises across 6 langs)."""
+    manifest = load_manifest_lock(manifest_path)
+    entry = manifest["datasets"].get("aider-ai/polyglot-benchmark")
+    if not isinstance(entry, Mapping):
+        raise KeyError(f"Dataset 'aider-ai/polyglot-benchmark' is not pinned in {manifest_path}")
+    revision = str(entry["revision"])
+    repo_id = str(entry["repo_id"])
+    source_type = str(entry["source_type"])
+    src = Path(repo_dir).expanduser()
+    if not src.is_dir():
+        raise FileNotFoundError(f"Polyglot benchmark clone not found: {src}")
+
+    langs = ("cpp", "go", "java", "javascript", "python", "rust")
+    test_cmds = {
+        "cpp": "ctest --output-on-failure",
+        "go": "go test ./...",
+        "java": "./gradlew test",
+        "javascript": "npm test",
+        "python": "pytest",
+        "rust": "cargo test",
+    }
+    rows_lines: list[str] = []
+    for lang in langs:
+        practice_dir = src / lang / "exercises" / "practice"
+        if not practice_dir.is_dir():
+            continue
+        for ex_dir in sorted(p for p in practice_dir.iterdir() if p.is_dir())[: int(per_lang)]:
+            inst_file = ex_dir / ".docs" / "instructions.md"
+            if not inst_file.is_file():
+                continue
+            prompt_txt = inst_file.read_text(encoding="utf-8", errors="replace").strip()
+            if not prompt_txt:
+                continue
+            rows_lines.append(
+                json.dumps(
+                    {
+                        "task_id": f"{lang}/{ex_dir.name}",
+                        "language": lang,
+                        "prompt": prompt_txt,
+                        "test_cmd": test_cmds[lang],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+    if not rows_lines:
+        raise DatasetCacheMissingError(f"Zero polyglot-benchmark exercises found under {src}")
+
+    ds_dir = _dataset_cache_subdir(Path(cache_root).expanduser(), "aider-ai/polyglot-benchmark", revision)
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    (ds_dir / "data.jsonl").write_text("\n".join(rows_lines) + "\n", encoding="utf-8")
+    pin_payload = {
+        "dataset": "aider-ai/polyglot-benchmark",
+        "repo_id": repo_id,
+        "revision": revision,
+        "source_type": source_type,
+        "split": "test",
+        "row_count": len(rows_lines),
+    }
+    (ds_dir / "manifest_pin.json").write_text(json.dumps(pin_payload, indent=2) + "\n", encoding="utf-8")
+    return ds_dir
+
 
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pinned offline eval dataset loader & hydrator.")
@@ -1046,6 +1114,12 @@ def _main(argv: list[str] | None = None) -> int:
         help="Root offline dataset cache directory.",
     )
     parser.add_argument(
+        "--hydrate-polyglot",
+        type=Path,
+        default=None,
+        help="Path to local Aider-AI/polyglot-benchmark clone to index into offline cache.",
+    )
+    parser.add_argument(
         "--tarball",
         type=Path,
         default=None,
@@ -1056,6 +1130,10 @@ def _main(argv: list[str] | None = None) -> int:
         ds_dir = hydrate_locodiff_cache(args.cache_dir, tarball_path=args.tarball)
         rows = load_pinned_task_rows("abanteai/locodiff-bench", cache_root=args.cache_dir)
         print(f"Hydrated {len(rows)} LoCoDiff-bench rows into {ds_dir}")
+        return 0
+    if args.hydrate_polyglot:
+        ds_dir = hydrate_polyglot_cache(args.cache_dir, repo_dir=args.hydrate_polyglot)
+        print(f"Hydrated aider-ai/polyglot-benchmark -> {ds_dir}")
         return 0
     if args.hydrate_track4_subsets:
         dirs = hydrate_track4_subset_caches(args.cache_dir)

@@ -489,3 +489,31 @@ def test_v_niah1_vis1_bfcl2_real_payloads(tmp_path: Path, monkeypatch: pytest.Mo
     (bf / "BFCL_v3_exec_simple.json").write_text('{"id": "exec_1", "question": [[{"role": "user", "content": "run"}]], "function": [{"name": "f", "parameters": {"type": "object"}}]}\n', encoding="utf-8")
     rows = load_pinned_task_rows("gorilla-llm/bfcl", cache_root=tmp_path / "empty")
     assert [r["task_id"] for r in rows] == ["exec_1"]
+def test_ast_literal_options_polyglot_hydrator_and_builtin_tau2(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.dataset_loader import hydrate_polyglot_cache, load_pinned_task_rows
+    from benchmarks.eval_harness.inspect_tasks import _make_vision_samples
+
+    # ast.literal_eval single-quoted Python list options (MMMU_Pro)
+    samples = _make_vision_samples(
+        [{"id": "p1", "question": "Q?", "options": "['opt1', 'opt2']", "answer": "A"}],
+        id_key="id",
+        q_key="question",
+        ans_key="answer",
+    )
+    assert "A) opt1" in samples[0].input[0]["content"][0]["text"]
+
+    # Polyglot local clone hydrator
+    repo = tmp_path / "polyglot-benchmark"
+    ex = repo / "python" / "exercises" / "practice" / "two-fer" / ".docs"
+    ex.mkdir(parents=True)
+    (ex / "instructions.md").write_text("Write two_fer.", encoding="utf-8")
+    c_dir = tmp_path / "cache"
+    hydrate_polyglot_cache(c_dir, repo_dir=repo, per_lang=5)
+    rows = load_pinned_task_rows("aider-ai/polyglot-benchmark", cache_root=c_dir)
+    assert rows[0]["task_id"] == "python/two-fer" and rows[0]["test_cmd"] == "pytest"
+
+    # Built-in inspect_evals/tau2_{airline,retail,telecom} & agentdojo in wave3a
+    p3a = build_tier_execution_plan(tier=3, suite="wave3a", base_url="https://127.0.0.1:18443/v1", model="default", verify_cache=False)
+    joined = " ".join(" ".join(c) for c in p3a["commands"])
+    for target in ("inspect_evals/tau2_airline", "inspect_evals/tau2_retail", "inspect_evals/tau2_telecom", "inspect_evals/agentdojo"):
+        assert target in joined
