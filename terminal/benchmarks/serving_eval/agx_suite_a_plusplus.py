@@ -428,16 +428,21 @@ def run_suite_a_plusplus_live(
     prompt_scale: float = 1.0,
     tokens_per_task: int = 512,
     alpha_telemetry: Mapping[str, Sequence[float]] | None = None,
+    save_reference: Path | None = None,
+    reference_json: Path | None = None,
     hardware_safety: Mapping[str, Any] | None = None,
     hardware_safety_fn: Any = None,
     stall_timeout_s: float = 90.0,
 ) -> dict[str, Any]:
     """Execute live Suite A++, `batch=1 vs 8`, dual `nothink`, and `EN/AR+CJK` MTP canary via `:18443/v1`."""
     clean_cand_url = validate_gateway_base_url(base_url)
+    ref_data: dict[str, Any] | None = None
+    if reference_json is not None:
+        ref_data = json.loads(Path(reference_json).read_text(encoding="utf-8"))
     if ref_base_url is None:
-        if not allow_small_n_mock:
+        if not allow_small_n_mock and save_reference is None and ref_data is None:
             raise ValueError(
-                "Explicit --ref-base-url is required in production mode to prevent vacuous self-comparison"
+                "Explicit --ref-base-url (or --reference-json / --save-reference) is required in production mode to prevent vacuous self-comparison"
             )
         clean_ref_url = clean_cand_url
     else:
@@ -446,7 +451,7 @@ def run_suite_a_plusplus_live(
             raise ValueError(
                 "ref_base_url must differ from candidate base_url in production mode to prevent self-comparison"
             )
-    if alpha_telemetry is None:
+    if alpha_telemetry is None and save_reference is None:
         raise ValueError(
             "Explicit alpha_telemetry (--alpha-telemetry-json) is required; synthetic MTP alpha defaults are banned"
         )
@@ -497,6 +502,7 @@ def run_suite_a_plusplus_live(
     bucket_pairs: dict[str, list[tuple[Mapping[str, Any], Mapping[str, Any]]]] = {
         f"{d}__{lb}": [] for d in DOMAINS for lb in LENGTH_BUCKETS
     }
+    captured_bucket_ref: dict[str, list[dict[str, Any]]] = {k: [] for k in bucket_pairs}
     tasks_by_bucket: dict[str, list[SuiteAPlusTask]] = {f"{d}__{lb}": [] for d in DOMAINS for lb in LENGTH_BUCKETS}
     for t in catalog:
         tasks_by_bucket[f"{t.domain}__{t.length_bucket}"].append(t)
@@ -504,6 +510,8 @@ def run_suite_a_plusplus_live(
     for b_key, b_tasks in tasks_by_bucket.items():
         target_n = max(1, tokens_per_task) if allow_small_n_mock else 1000
         per_task_goal = max(1, math.ceil(target_n / len(b_tasks)))
+        ref_rows = (ref_data.get("bucket_ref") or {}).get(b_key, []) if ref_data is not None else []
+        ref_cursor = 0
         for task_item in b_tasks:
             scaled_p = max(32, int(round(task_item.prompt_tokens * prompt_scale)))
             if solo_logprobs:
@@ -514,10 +522,23 @@ def run_suite_a_plusplus_live(
                     p_txt = synthesize_token_sized_text(
                         f"[{task_item.task_id}#r{rep}] ", scaled_p, f"\n{task_item.seed_instruction}"
                     )
-                    r_ref = _chat_request(clean_ref_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True})
-                    r_cand = _chat_request(clean_cand_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True})
-                    for idx in range(min(len(r_ref.logprobs_tokens), len(r_cand.logprobs_tokens))):
-                        bucket_pairs[b_key].append((r_ref.logprobs_tokens[idx], r_cand.logprobs_tokens[idx]))
+                    if save_reference is not None:
+                        r_ref = _chat_request(clean_ref_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True})
+                        for tok_lp in r_ref.logprobs_tokens:
+                            captured_bucket_ref[b_key].append({"lp": tok_lp, "text": r_ref.text})
+                            bucket_pairs[b_key].append((tok_lp, tok_lp))
+                    elif ref_data is not None:
+                        r_cand = _chat_request(clean_cand_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True})
+                        for tok_lp in r_cand.logprobs_tokens:
+                            if ref_cursor >= len(ref_rows):
+                                break
+                            bucket_pairs[b_key].append((ref_rows[ref_cursor]["lp"], tok_lp))
+                            ref_cursor += 1
+                    else:
+                        r_ref = _chat_request(clean_ref_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True})
+                        r_cand = _chat_request(clean_cand_url, p_txt, tokens_per_task, with_logprobs=True, extra={"ignore_eos": True})
+                        for idx in range(min(len(r_ref.logprobs_tokens), len(r_cand.logprobs_tokens))):
+                            bucket_pairs[b_key].append((r_ref.logprobs_tokens[idx], r_cand.logprobs_tokens[idx]))
             else:
                 # --batch 8 safe: rolling-prefix max_tokens=1 single-token logprob admissions
                 rolling_suffix = ""
@@ -529,11 +550,27 @@ def run_suite_a_plusplus_live(
                         scaled_p,
                         f"\n{task_item.seed_instruction}{rolling_suffix}",
                     )
-                    r_ref = _chat_request(clean_ref_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True})
-                    r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True})
-                    if r_ref.logprobs_tokens and r_cand.logprobs_tokens:
-                        bucket_pairs[b_key].append((r_ref.logprobs_tokens[0], r_cand.logprobs_tokens[0]))
-                        rolling_suffix += r_ref.text or " ."
+                    if save_reference is not None:
+                        r_ref = _chat_request(clean_ref_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True})
+                        if r_ref.logprobs_tokens:
+                            captured_bucket_ref[b_key].append({"lp": r_ref.logprobs_tokens[0], "text": r_ref.text})
+                            bucket_pairs[b_key].append((r_ref.logprobs_tokens[0], r_ref.logprobs_tokens[0]))
+                            rolling_suffix += r_ref.text or " ."
+                    elif ref_data is not None:
+                        if ref_cursor >= len(ref_rows):
+                            break
+                        ref_entry = ref_rows[ref_cursor]
+                        ref_cursor += 1
+                        r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True})
+                        if r_cand.logprobs_tokens:
+                            bucket_pairs[b_key].append((ref_entry["lp"], r_cand.logprobs_tokens[0]))
+                            rolling_suffix += str(ref_entry.get("text") or " .")
+                    else:
+                        r_ref = _chat_request(clean_ref_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True})
+                        r_cand = _chat_request(clean_cand_url, p_txt, 1, with_logprobs=True, extra={"ignore_eos": True})
+                        if r_ref.logprobs_tokens and r_cand.logprobs_tokens:
+                            bucket_pairs[b_key].append((r_ref.logprobs_tokens[0], r_cand.logprobs_tokens[0]))
+                            rolling_suffix += r_ref.text or " ."
 
     phase_b = evaluate_phase_b_bucket_logprobs(bucket_pairs, allow_small_n_mock=allow_small_n_mock)
 
@@ -675,15 +712,59 @@ def run_suite_a_plusplus_live(
     }
 
     script_pairs: dict[str, list[tuple[str, str]]] = {"en": [], "ar": [], "cjk": []}
+    captured_script_ref: dict[str, list[str]] = {"en": [], "ar": [], "cjk": []}
     for lang, plist in canary_prompts.items():
-        for p in plist:
-            r_m_ref = _chat_request(
-                clean_ref_url, p, 96, with_logprobs=False, extra={"chat_template_kwargs": {"enable_thinking": False}}
-            )
-            r_m_cand = _chat_request(
-                clean_cand_url, p, 96, with_logprobs=False, extra={"chat_template_kwargs": {"enable_thinking": False}}
-            )
-            script_pairs[lang].append((r_m_ref.text, r_m_cand.text))
+        saved_texts = (ref_data.get("script_ref_texts") or {}).get(lang, []) if ref_data is not None else []
+        for idx_p, p in enumerate(plist):
+            if save_reference is not None:
+                r_m_ref = _chat_request(
+                    clean_ref_url, p, 96, with_logprobs=False, extra={"chat_template_kwargs": {"enable_thinking": False}}
+                )
+                captured_script_ref[lang].append(r_m_ref.text)
+                script_pairs[lang].append((r_m_ref.text, r_m_ref.text))
+            elif ref_data is not None:
+                r_m_cand = _chat_request(
+                    clean_cand_url, p, 96, with_logprobs=False, extra={"chat_template_kwargs": {"enable_thinking": False}}
+                )
+                ref_txt = str(saved_texts[idx_p]) if idx_p < len(saved_texts) else ""
+                script_pairs[lang].append((ref_txt, r_m_cand.text))
+            else:
+                r_m_ref = _chat_request(
+                    clean_ref_url, p, 96, with_logprobs=False, extra={"chat_template_kwargs": {"enable_thinking": False}}
+                )
+                r_m_cand = _chat_request(
+                    clean_cand_url, p, 96, with_logprobs=False, extra={"chat_template_kwargs": {"enable_thinking": False}}
+                )
+                script_pairs[lang].append((r_m_ref.text, r_m_cand.text))
+
+    if save_reference is not None:
+        ref_out = Path(save_reference)
+        ref_out.parent.mkdir(parents=True, exist_ok=True)
+        ref_out.write_text(
+            json.dumps(
+                {
+                    "schema_version": "agx-suite-a-pp-ref/v1",
+                    "model": model,
+                    "top_logprobs": int(top_logprobs),
+                    "bucket_ref": captured_bucket_ref,
+                    "script_ref_texts": captured_script_ref,
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        hw_payload = hardware_safety_fn() if (hardware_safety is None and hardware_safety_fn is not None) else (dict(hardware_safety) if hardware_safety is not None else {"new_xids": 0, "min_vram_free_mib": 600, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0})
+        return build_receipt_v1(
+            git_sha="0000000",
+            binary_sha256="off_box_http",
+            config_sha256="off_box_http",
+            hardware_coord="4x_rtx4090_gpustack_gateway",
+            regime={"suite": "agx_suite_a_plusplus", "mode": "save-reference", "model": model, "top_logprobs": int(top_logprobs)},
+            metrics={"saved_reference": str(ref_out), "bucket_counts": {k: len(v) for k, v in captured_bucket_ref.items()}},
+            statistical_tests={},
+            hardware_safety=hw_payload,
+            verdict="CALIBRATION",
+        )
 
     mtp_eval = evaluate_mtp_multilingual_canary(
         en_pairs=script_pairs["en"],
@@ -791,6 +872,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--solo-logprobs", action="store_true", help="Use multi-token logprobs only against a --batch 1 reference server")
     ap.add_argument("--top-logprobs", type=int, default=20, help="top_logprobs count for single-step probes (default: 20)")
     ap.add_argument("--alpha-telemetry-json", type=Path, default=None, help="Optional JSON file with EN/AR/CJK alpha arrays")
+    ap.add_argument("--save-reference", type=Path, default=None, help="Capture reference Suite A++ logprobs/canary JSON and exit")
+    ap.add_argument("--reference-json", type=Path, default=None, help="Load saved reference Suite A++ JSON instead of --ref-base-url")
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path, default=None)
     args = ap.parse_args(argv)
@@ -848,6 +931,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             solo_logprobs=args.solo_logprobs,
             top_logprobs=args.top_logprobs,
             alpha_telemetry=alpha_telem,
+            save_reference=args.save_reference,
+            reference_json=args.reference_json,
             hardware_safety_fn=collector.stop,
         )
     except Exception:
