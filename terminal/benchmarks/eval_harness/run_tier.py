@@ -230,6 +230,9 @@ def build_tier_execution_plan(
     api_key_file: Path | None = None,
     insecure_tls: bool = False,
     mode: str = "plan",
+    reference_json: Path | None = None,
+    alpha_telemetry_json: Path | None = None,
+    positions_per_bucket: int | None = None,
 ) -> dict[str, Any]:
     """Validate gateway, model ban, and offline dataset pins, returning exact execution plan."""
     if tier not in TIER_SPECIFICATIONS:
@@ -273,7 +276,22 @@ def build_tier_execution_plan(
         sweep_mode = "knee-sweep" if mode == "run" else "dry-plan"
         commands.extend([
             [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_gateway_contract_gate.py"), "--mode", t1_mode, "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args],
-            [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"), "--mode", t1_mode, "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args],
+            [
+                sys.executable,
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"),
+                "--mode",
+                t1_mode,
+                "--base-url",
+                clean_url,
+                "--model",
+                clean_model,
+                *key_args,
+                *ca_args,
+                *tls_args,
+                *(["--reference-json", str(reference_json)] if reference_json is not None else []),
+                *(["--alpha-telemetry-json", str(alpha_telemetry_json)] if alpha_telemetry_json is not None else []),
+                *(["--positions-per-bucket", str(int(positions_per_bucket))] if positions_per_bucket is not None else []),
+            ],
             [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_stateful_goodput_sweep.py"), "--mode", sweep_mode, "--base-url", clean_url, "--model", clean_model, "--workload", "W4", *key_args],
         ])
     elif tier == 2:
@@ -647,6 +665,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--base-url", "--gateway-base-url", dest="base_url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
     ap.add_argument("--api-key-file", type=Path, help="Optional file containing gateway API key (never pass raw key in argv)")
     ap.add_argument("--insecure-tls", action="store_true", help="Forward --insecure-tls to Tier 1 serving gates")
+    ap.add_argument("--reference-json", type=Path, help="Optional Suite A++ reference JSON for Tier 1")
+    ap.add_argument("--alpha-telemetry-json", type=Path, help="Optional Suite A++ alpha telemetry JSON for Tier 1")
+    ap.add_argument("--positions-per-bucket", type=int, help="Optional Suite A++ positions-per-bucket override for Tier 1")
     ap.add_argument("--model", default="default")
     ap.add_argument("--cache-dir", type=Path)
     ap.add_argument("--ca-cert", type=Path, help="Optional Caddy internal CA cert for :18443 TLS verification")
@@ -681,6 +702,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             api_key_file=args.api_key_file,
             insecure_tls=args.insecure_tls,
             mode=args.mode,
+            reference_json=args.reference_json,
+            alpha_telemetry_json=args.alpha_telemetry_json,
+            positions_per_bucket=args.positions_per_bucket,
         )
     except DatasetCacheMissingError as exc:
         if args.mode == "run":
