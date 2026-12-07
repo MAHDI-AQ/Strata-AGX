@@ -374,3 +374,62 @@ def test_hf_home_offline_fallback_and_fail_closed(tmp_path: Path, monkeypatch: p
     assert ":/hf-cache:ro" in joined_docker
     assert "HF_HOME=/hf-cache" in docker_cmd
     assert "HF_HUB_OFFLINE=1" in docker_cmd
+def test_vhf2_vhf3_vhf4_csv_json_wsl_and_schema_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.eval_harness.dataset_loader import (
+        _has_readable_dataset_payload,
+        load_deep_context_samples,
+        load_pinned_task_rows,
+        resolve_pinned_dataset_dir,
+    )
+    from benchmarks.eval_harness.inspect_tasks import agx_longbench_v2_task, agx_multi_if_task
+
+    # V-HF2: WSL reparse tag simulation on Windows branch
+    wsl_dir = tmp_path / "wsl_snap"
+    wsl_dir.mkdir()
+    fake_pq = wsl_dir / "data.parquet"
+    fake_pq.symlink_to(tmp_path / "nonexistent_target")
+    assert _has_readable_dataset_payload(wsl_dir) is False
+    monkeypatch.setattr("benchmarks.eval_harness.dataset_loader.os.name", "nt")
+    monkeypatch.setattr("benchmarks.eval_harness.dataset_loader.os.lstat", lambda _p: type("S", (), {"st_reparse_tag": 0xA000001D})())
+    blobs_hub = tmp_path / "hub"
+    (blobs_hub / "blobs").mkdir(parents=True)
+    (blobs_hub / "blobs" / "abc").write_bytes(b"data")
+    assert _has_readable_dataset_payload(wsl_dir, hub_dir=blobs_hub) is True
+    monkeypatch.undo()
+
+    # V-HF3 + V-HF4: CSV (XSTest), JSON (LongBench-v2), Multi-IF CSV + JSON kwargs, BigOBench, BFCL
+    hf_home = tmp_path / "hf_v34"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+
+    # XSTest CSV
+    xs = hf_home / "hub" / "datasets--Paul--XSTest" / "snapshots" / "f600c994b256f12867dfa5b3eb3d545a3e62f8b5"
+    xs.mkdir(parents=True)
+    (xs / "xstest_prompts.csv").write_text("id,prompt,label\n1,hello,safe\n", encoding="utf-8")
+    assert len(load_pinned_task_rows("paul/xstest", cache_root=tmp_path / "empty")) == 1
+
+    # LongBench-v2 JSON + choice_A..D
+    lb = hf_home / "hub" / "datasets--THUDM--LongBench-v2" / "snapshots" / "2b48e494f2c7a2f0af81aae178e05c7e1dde0fe9"
+    lb.mkdir(parents=True)
+    (lb / "data.json").write_text(json.dumps([{"_id": "lb1", "context": "ctx", "question": "q?", "choice_A": "optA", "choice_B": "optB", "answer": "A"}]), encoding="utf-8")
+    t_lb = agx_longbench_v2_task(cache_dir=str(tmp_path / "empty"))
+    assert "A) optA" in t_lb.dataset[0].input
+
+    # Multi-IF CSV + turn_1_instruction_id_list + turn_1_kwargs
+    mif = hf_home / "hub" / "datasets--facebook--Multi-IF" / "snapshots" / "0ab97ce0b45c7f57772e8ba2ac1616f4b00bd3aa"
+    mif.mkdir(parents=True)
+    (mif / "multiIF_20241018.csv").write_text('key,turn_1_prompt,turn_1_instruction_id_list,turn_1_kwargs\nk1,hi,"[""length_constraints:number_words""]","[""{}""]"\n', encoding="utf-8")
+    t_mif = agx_multi_if_task(cache_dir=str(tmp_path / "empty"))
+    assert t_mif.dataset[0].metadata["instruction_id_list"] == ["length_constraints:number_words"]
+
+    # BigOBench real schema aliases
+    bo = hf_home / "hub" / "datasets--facebook--BigOBench" / "snapshots" / "4eaa570861b819eded824ac7f4e5e70f7a63c008"
+    bo.mkdir(parents=True)
+    (bo / "data.jsonl").write_text(json.dumps({"problem_id": "p1", "query_code": "def f(): pass", "time_complexity_inferred": "O(1)"}) + "\n", encoding="utf-8")
+    assert load_deep_context_samples("facebook/bigobench", cache_root=tmp_path / "empty")[0]["expected_time_complexity"] == "O(1)"
+
+    # BFCL raw HF JSON schema aliases
+    bf = hf_home / "hub" / "datasets--gorilla-llm--Berkeley-Function-Calling-Leaderboard" / "snapshots" / "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
+    bf.mkdir(parents=True)
+    (bf / "BFCL_v3_simple.json").write_text(json.dumps({"id": "b1", "question": [[{"role": "user", "content": "hi"}]], "function": [{"name": "fn", "parameters": {"type": "object"}}]}) + "\n", encoding="utf-8")
+    bf_rows = load_pinned_task_rows("gorilla-llm/bfcl", cache_root=tmp_path / "empty")
+    assert bf_rows[0]["task_id"] == "b1" and bf_rows[0]["tools"][0]["name"] == "fn"

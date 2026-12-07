@@ -12,6 +12,7 @@ Enforces:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -84,13 +85,38 @@ def _dataset_cache_subdir(cache_root: Path, dataset_key: str, revision: str) -> 
     return cache_root / safe_key / revision
 
 
-def _has_readable_dataset_payload(ds_dir: Path) -> bool:
+def _is_readable_or_wsl_symlink(p: Path, hub_dir: Path | None = None) -> bool:
+    """Handle regular files AND Windows WSL IO_REPARSE_TAG_LX_SYMLINK (0xA000001D) in HF_HOME."""
+    if p.is_file():
+        return True
+    if os.name == "nt":
+        try:
+            tag = getattr(os.lstat(p), "st_reparse_tag", 0)
+            if tag == 0xA000001D:
+                if hub_dir is None:
+                    return True
+                blobs = hub_dir / "blobs"
+                return blobs.is_dir() and any(b.is_file() and b.stat().st_size > 0 for b in blobs.iterdir())
+        except OSError:
+            return False
+    return False
+
+
+def _is_data_json_file(p: Path) -> bool:
+    return (
+        p.name not in ("manifest_pin.json", "dataset_info.json")
+        and "possible_answer" not in p.parts
+    )
+
+
+def _has_readable_dataset_payload(ds_dir: Path, hub_dir: Path | None = None) -> bool:
     """Return True iff `ds_dir` holds actual readable data files (never README-only gated stubs)."""
-    if (ds_dir / "dataset_info.json").is_file():
+    if _is_readable_or_wsl_symlink(ds_dir / "dataset_info.json", hub_dir):
         return True
-    if any(p.is_file() for p in ds_dir.rglob("*.jsonl")):
-        return True
-    if any(p.is_file() for p in ds_dir.rglob("*.parquet")):
+    for pattern in ("*.jsonl", "*.parquet", "*.csv"):
+        if any(_is_readable_or_wsl_symlink(p, hub_dir) for p in ds_dir.rglob(pattern)):
+            return True
+    if any(_is_data_json_file(p) and _is_readable_or_wsl_symlink(p, hub_dir) for p in ds_dir.rglob("*.json")):
         return True
     return False
 
@@ -102,7 +128,7 @@ def _resolve_hf_home_snapshot(repo_id: str, revision: str) -> Path | None:
         return None
     hub_dir = Path(hf_home).expanduser() / "hub" / f"datasets--{repo_id.replace('/', '--')}"
     snap_exact = hub_dir / "snapshots" / revision
-    if snap_exact.is_dir() and _has_readable_dataset_payload(snap_exact):
+    if snap_exact.is_dir() and _has_readable_dataset_payload(snap_exact, hub_dir=hub_dir):
         return snap_exact
     return None
 
@@ -166,11 +192,54 @@ def _read_cached_rows(ds_dir: Path) -> list[dict[str, Any]]:
     if parquet_files:
         import pyarrow.parquet as pq
 
+        arc_chal = [pf for pf in parquet_files if "ARC-Challenge" in pf.parts and "test" in pf.name]
+        if arc_chal:
+            parquet_files = arc_chal
+        else:
+            test_only = [pf for pf in parquet_files if pf.name.startswith("test")]
+            if test_only:
+                parquet_files = test_only
+
         out: list[dict[str, Any]] = []
         for pf in parquet_files:
             table = pq.read_table(pf)
-            out.extend(table.to_pylist())
+            parent_lang = pf.parent.name if len(pf.parent.name) == 2 and pf.parent != ds_dir else None
+            for row in table.to_pylist():
+                if parent_lang and "language" not in row:
+                    row["language"] = parent_lang
+                out.append(row)
         return out
+
+    csv_files = sorted(ds_dir.glob("*.csv")) or sorted(ds_dir.rglob("*.csv"))
+    if csv_files:
+        all_test = [cf for cf in csv_files if cf.parent.name == "All" and "test" in cf.name.lower()]
+        test_csvs = [cf for cf in csv_files if "test" in cf.name.lower()]
+        chosen_csvs = all_test or test_csvs or csv_files
+        out_csv: list[dict[str, Any]] = []
+        for cf in chosen_csvs:
+            with cf.open("r", encoding="utf-8", newline="") as f:
+                out_csv.extend(dict(row) for row in csv.DictReader(f))
+        return out_csv
+
+    json_files = [jf for jf in (sorted(ds_dir.glob("*.json")) or sorted(ds_dir.rglob("*.json"))) if _is_data_json_file(jf)]
+    if json_files:
+        out_json: list[dict[str, Any]] = []
+        for jf in json_files:
+            raw = jf.read_text(encoding="utf-8").strip()
+            if not raw:
+                continue
+            if raw.startswith("["):
+                arr = json.loads(raw)
+                if isinstance(arr, list):
+                    out_json.extend(dict(item) for item in arr if isinstance(item, Mapping))
+            else:
+                for ln in raw.splitlines():
+                    ln_s = ln.strip()
+                    if ln_s:
+                        parsed = json.loads(ln_s)
+                        if isinstance(parsed, Mapping):
+                            out_json.append(dict(parsed))
+        return out_json
 
     hf_disk_marker = ds_dir / "dataset_info.json"
     if hf_disk_marker.is_file():
@@ -179,7 +248,7 @@ def _read_cached_rows(ds_dir: Path) -> list[dict[str, Any]]:
         ds = hf_datasets.load_from_disk(str(ds_dir))
         return [dict(item) for item in ds]
 
-    raise DatasetCacheMissingError(f"No cached .jsonl, .parquet, or HF arrow files found in {ds_dir}")
+    raise DatasetCacheMissingError(f"No cached .jsonl, .parquet, .csv, .json, or HF arrow files found in {ds_dir}")
 
 
 def load_openai_mrcr_samples(
@@ -230,6 +299,42 @@ def load_openai_mrcr_samples(
     return samples
 
 
+def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize real HF/GH column aliases into canonical manifest fields without inventing data."""
+    row = dict(raw_row)
+    if dataset_key == "lukaemon/bbh":
+        if "input" not in row and "question" in row:
+            row["input"] = row["question"]
+    elif dataset_key == "facebook/bigobench":
+        if "problem_description" not in row:
+            for alt in ("query_code", "problem_name"):
+                if row.get(alt):
+                    row["problem_description"] = row[alt]
+                    break
+        if "expected_time_complexity" not in row and row.get("time_complexity_inferred") is not None:
+            row["expected_time_complexity"] = row["time_complexity_inferred"]
+    elif dataset_key == "facebook/multi-if":
+        if "instruction_id_list" not in row and "turn_1_instruction_id_list" in row:
+            val = row["turn_1_instruction_id_list"]
+            row["instruction_id_list"] = json.loads(val) if isinstance(val, str) else val
+        if "kwargs" not in row and "turn_1_kwargs" in row:
+            val = row["turn_1_kwargs"]
+            row["kwargs"] = json.loads(val) if isinstance(val, str) else val
+    elif dataset_key == "gorilla-llm/bfcl":
+        if "task_id" not in row and "id" in row:
+            row["task_id"] = row["id"]
+        if "messages" not in row and "question" in row:
+            q = row["question"]
+            row["messages"] = q[0] if isinstance(q, list) and q and isinstance(q[0], list) else q
+        if "tools" not in row and "function" in row:
+            row["tools"] = row["function"]
+        if "json_schema" not in row and isinstance(row.get("tools"), list):
+            tools = row["tools"]
+            first_params = tools[0].get("parameters") if tools and isinstance(tools[0], Mapping) else None
+            row["json_schema"] = dict(first_params) if isinstance(first_params, Mapping) else {"type": "object"}
+    return row
+
+
 def load_pinned_task_rows(
     dataset_key: str,
     *,
@@ -242,11 +347,14 @@ def load_pinned_task_rows(
     if not rows:
         raise DatasetCacheMissingError(f"Cached dataset {dataset_key} in {ds_dir} contains 0 rows")
     req_fields = [str(f) for f in entry.get("required_fields", [])]
-    for idx, row in enumerate(rows):
+    norm_rows: list[dict[str, Any]] = []
+    for idx, raw_row in enumerate(rows):
+        row = _normalize_known_dataset_row(dataset_key, raw_row)
         missing = [f for f in req_fields if f not in row or row[f] is None]
         if missing:
             raise ValueError(f"Dataset {dataset_key} row {idx} missing required fields: {missing}")
-    return rows
+        norm_rows.append(row)
+    return norm_rows
 
 
 def load_mmlu_pro_samples(
