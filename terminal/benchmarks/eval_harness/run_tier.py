@@ -505,6 +505,26 @@ def evaluate_run_fail_closed(
     return ("PASS", []) if not reasons else ("NO_GO", sorted(set(reasons)))
 
 
+def _extract_json_objects(text: str) -> list[dict[str, Any]]:
+    """Extract both single-line JSONL and pretty-printed multi-line JSON dicts from stdout."""
+    decoder = json.JSONDecoder()
+    objs: list[dict[str, Any]] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        pos = text.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict):
+                objs.append(obj)
+            idx = end
+        except ValueError:
+            idx = pos + 1
+    return objs
+
+
 def execute_tier_run(
     plan: Mapping[str, Any],
     *,
@@ -515,38 +535,54 @@ def execute_tier_run(
     cached_tokens_mismatch: int = 0,
     suite_stats_inputs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute planned commands boundedly, aggregate stats via `scorecard_stats`, and fail closed."""
+    """Execute planned commands boundedly with live TelemetryCollector spanning the run, and fail closed."""
     cmd_results: list[dict[str, Any]] = []
     cmd_failures = 0
     obs_cold_fallbacks = int(cold_prefill_fallbacks)
     obs_cached_mismatch = int(cached_tokens_mismatch)
-    for cmd in plan.get("commands") or ():
-        cname = f"agx-tier{plan['tier']}-{uuid.uuid4().hex[:8]}"
-        try:
-            if cmd and cmd[0] == "docker":
-                proc = run_docker_command_bounded(list(cmd), container_name=cname, timeout_s=command_timeout_s, runner=runner)
-            else:
-                proc = runner(list(cmd), capture_output=True, text=True, timeout=command_timeout_s, check=False)
-            ok = proc.returncode == 0
-            if not ok:
-                cmd_failures += 1
-            stdout_txt = getattr(proc, "stdout", "") or ""
-            for line in stdout_txt.splitlines():
-                line_s = line.strip()
-                if line_s.startswith("{") and line_s.endswith("}"):
-                    try:
-                        parsed = json.loads(line_s)
-                    except ValueError:
-                        continue
-                    if isinstance(parsed, Mapping):
-                        obs_cold_fallbacks += int(parsed.get("cold_prefill_fallbacks") or 0)
-                        obs_cached_mismatch += int(parsed.get("cached_tokens_mismatch") or 0)
-            cmd_results.append({"cmd": cmd[0], "returncode": proc.returncode, "ok": ok})
-        except Exception as exc:
-            cmd_failures += 1
-            cmd_results.append({"cmd": cmd[0] if cmd else "", "returncode": -1, "ok": False, "error": str(exc)})
 
-    hw_safety = collect_run_telemetry_safety(telemetry_fn=telemetry_fn)
+    live_collector: Any = None
+    collector_err: str | None = None
+    if telemetry_fn is None:
+        try:
+            from tools.eval_core.telemetry_collector import TelemetryCollector  # type: ignore[import-not-found]
+
+            live_collector = TelemetryCollector(poll_interval_s=20.0)
+            live_collector.start()
+        except Exception as exc:
+            collector_err = f"telemetry_collector_start_error:{exc}"
+            live_collector = None
+
+    try:
+        for cmd in plan.get("commands") or ():
+            cname = f"agx-tier{plan['tier']}-{uuid.uuid4().hex[:8]}"
+            try:
+                if cmd and cmd[0] == "docker":
+                    proc = run_docker_command_bounded(list(cmd), container_name=cname, timeout_s=command_timeout_s, runner=runner)
+                else:
+                    proc = runner(list(cmd), capture_output=True, text=True, timeout=command_timeout_s, check=False)
+                ok = proc.returncode == 0
+                if not ok:
+                    cmd_failures += 1
+                stdout_txt = getattr(proc, "stdout", "") or ""
+                for parsed in _extract_json_objects(stdout_txt):
+                    nested = parsed.get("metrics") if isinstance(parsed.get("metrics"), Mapping) else {}
+                    obs_cold_fallbacks += int(parsed.get("cold_prefill_fallbacks") or nested.get("cold_prefill_fallbacks") or 0)
+                    obs_cached_mismatch += int(parsed.get("cached_tokens_mismatch") or nested.get("cached_tokens_mismatch") or 0)
+                cmd_results.append({"cmd": cmd[0], "returncode": proc.returncode, "ok": ok})
+            except Exception as exc:
+                cmd_failures += 1
+                cmd_results.append({"cmd": cmd[0] if cmd else "", "returncode": -1, "ok": False, "error": str(exc)})
+    finally:
+        if telemetry_fn is not None:
+            hw_safety = collect_run_telemetry_safety(telemetry_fn=telemetry_fn)
+        elif live_collector is not None:
+            try:
+                hw_safety = _normalize_telemetry_safety(dict(live_collector.stop()))
+            except Exception as exc:
+                hw_safety = {"collector_ok": False, "pass": False, "fail_reasons": [f"telemetry_collector_stop_error:{exc}"], "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
+        else:
+            hw_safety = {"collector_ok": False, "pass": False, "fail_reasons": [collector_err or "telemetry_collector_unavailable"], "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0}
     verdict, fail_reasons = evaluate_run_fail_closed(
         telemetry_safety=hw_safety,
         command_failures=cmd_failures,
@@ -634,7 +670,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 metrics={"error": str(exc)},
                 statistical_tests={},
                 hardware_safety={"collector_ok": False, "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0},
-                verdict="NO_GO",
+                verdict="FAIL",
             )
             print(json.dumps(receipt, indent=2))
             return 1
@@ -656,7 +692,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             },
             metrics=plan,
             statistical_tests={},
-            hardware_safety={"new_xids": 0, "min_vram_free_mib": 600, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0},
+            hardware_safety={"new_xids": 0, "min_vram_free_mib": 0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0, "plan_only": True},
             verdict="CALIBRATION",
         )
         exit_code = 0
@@ -675,10 +711,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "seed": 42,
                 "flags_active": [f"tier={args.tier}", f"track={args.track}", f"suite={args.suite}", "mode=run"],
             },
-            metrics={**plan, "execution": run_out["execution"], "fail_reasons": run_out["fail_reasons"]},
+            metrics={**plan, "gate_decision": run_out["verdict"], "execution": run_out["execution"], "fail_reasons": run_out["fail_reasons"]},
             statistical_tests=run_out["statistical_tests"],
             hardware_safety=run_out["hardware_safety"],
-            verdict=run_out["verdict"],
+            verdict="PASS" if run_out["verdict"] == "PASS" else "FAIL",
         )
         exit_code = 0 if run_out["verdict"] == "PASS" else 1
 
