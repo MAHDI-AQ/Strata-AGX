@@ -1684,3 +1684,61 @@ def _main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(_main())
+
+
+def load_polyglot_exec_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int = 60,
+) -> list[dict[str, Any]]:
+    """Load Aider Polyglot Python + C++ exercises from offline repo (34 py + 26 cpp = 60)."""
+    root = Path(cache_root) if cache_root else Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
+    repo_dir = root / "repos" / "polyglot-benchmark"
+    out: list[dict[str, Any]] = []
+    if repo_dir.is_dir():
+        for lang in ("python", "cpp"):
+            practice_dir = repo_dir / lang / "exercises" / "practice"
+            if not practice_dir.is_dir():
+                continue
+            for ex_dir in sorted(p for p in practice_dir.iterdir() if p.is_dir()):
+                docs_md = ex_dir / ".docs" / "instructions.md"
+                if not docs_md.is_file():
+                    continue
+                instr = docs_md.read_text(encoding="utf-8", errors="replace").strip()
+                append_md = ex_dir / ".docs" / "instructions.append.md"
+                if append_md.is_file():
+                    instr += "\n\n" + append_md.read_text(encoding="utf-8", errors="replace").strip()
+                if lang == "python":
+                    stubs = [p for p in sorted(ex_dir.glob("*.py")) if not p.name.endswith("_test.py")]
+                    tests = sorted(ex_dir.glob("*_test.py"))
+                else:
+                    stubs = [p for p in sorted(ex_dir.glob("*.h")) + sorted(ex_dir.glob("*.cpp")) if not p.name.endswith("_test.cpp")]
+                    tests = sorted(ex_dir.glob("*_test.cpp"))
+                if not stubs or not tests:
+                    continue
+                stub_blobs = {p.name: p.read_text(encoding="utf-8", errors="replace") for p in stubs}
+                fence = "python" if lang == "python" else "cpp"
+                stub_txt = "\n\n".join(f"File `{name}`:\n```{fence}\n{code}\n```" for name, code in stub_blobs.items())
+                prompt = (
+                    f"{instr}\n\n{stub_txt}\n\n"
+                    f"Implement the complete {lang.upper()} solution matching the exact file/symbol signatures above. "
+                    f"Respond with the complete file(s) inside ```{fence} ... ``` code block(s)."
+                )
+                out.append({
+                    "task_id": f"polyglot_{lang}_{ex_dir.name}",
+                    "slug": ex_dir.name,
+                    "language": lang,
+                    "prompt": prompt,
+                    "exercise_dir": str(ex_dir),
+                    "stub_files": list(stub_blobs.keys()),
+                    "test_files": [p.name for p in tests],
+                })
+                if limit > 0 and len(out) >= limit:
+                    return out
+        if out:
+            return out
+
+    rows = load_deep_context_samples("aider-ai/polyglot-benchmark", cache_root=root, manifest_path=manifest_path, limit=max(limit * 4, 240))
+    filtered = [r for r in rows if str(r.get("language", "")).lower() in ("python", "cpp")]
+    return filtered[:limit] if limit > 0 else filtered

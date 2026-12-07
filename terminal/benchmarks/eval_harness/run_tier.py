@@ -359,7 +359,7 @@ def build_tier_execution_plan(
         raise ValueError(f"Unsupported tier {tier!r}; must be in {{0, 1, 2, 3, 4}}")
     if track not in ("text", "vision"):
         raise ValueError(f"Unsupported track {track!r}; must be 'text' or 'vision'")
-    if suite not in ("core", "aa", "wave2b", "wave3a", "wave3b", "frontier", "all"):
+    if suite not in ("core", "aa", "wave2b", "wave3a", "wave3b", "frontier", "vision", "all"):
         raise ValueError(f"Unsupported suite {suite!r}")
 
     clean_model = assert_no_banned_model_identifier(model)
@@ -380,8 +380,10 @@ def build_tier_execution_plan(
         ("agx_vision_hallusionbench_task", "inspect_vision_hallusionbench", "lmms-lab/hallusionbench"),
         ("agx_vision_mm_niah_task", "inspect_vision_mm_niah", "opengvlab/mm-niah"),
     )
+    if suite == "vision":
+        track = "vision"
     _use_legacy_vision = False
-    if track == "vision" and tier in (2, 3) and suite == "core":
+    if track == "vision" and tier in (2, 3) and suite in ("core", "vision"):
         if verify_cache:
             try:
                 resolve_pinned_dataset_dir("mmmu/vision", cache_root=resolved_cache)
@@ -442,13 +444,15 @@ def build_tier_execution_plan(
             [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_stateful_goodput_sweep.py"), "--mode", sweep_mode, "--base-url", clean_url, "--model", clean_model, "--workload", "W4", *key_args, *tls_args],
         ])
     elif tier == 2:
-        if suite in ("core", "all"):
-            tier2_tasks = [
-                ("agx_tier2_mrcr_task", "inspect_mrcr"),
-                ("agx_tier2_coding_and_schema_task", "inspect_coding"),
-                ("agx_tier2_bfcl_schema_task", "inspect_bfcl"),
-                ("agx_tier2_livebench_reasoning_task", "inspect_livebench"),
-            ]
+        if suite in ("core", "vision", "all"):
+            tier2_tasks: list[tuple[str, str]] = []
+            if suite != "vision":
+                tier2_tasks.extend([
+                    ("agx_tier2_mrcr_task", "inspect_mrcr"),
+                    ("agx_tier2_coding_and_schema_task", "inspect_coding"),
+                    ("agx_tier2_bfcl_schema_task", "inspect_bfcl"),
+                    ("agx_tier2_livebench_reasoning_task", "inspect_livebench"),
+                ])
             if track == "vision":
                 if _use_legacy_vision:
                     tier2_tasks.append(("agx_vision_track_task", "inspect_vision"))
@@ -467,7 +471,9 @@ def build_tier_execution_plan(
                         ca_cert_path=ca_cert_path,
                     )
                 )
-            if skip_harbor:
+            if suite == "vision":
+                pass
+            elif skip_harbor:
                 skipped_harbor_suites.append("terminal-bench-core==0.1.1")
             else:
                 commands.append(
@@ -961,7 +967,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Strata-AGX Unified Tier 0-4 Evaluation Orchestrator")
     ap.add_argument("--tier", type=int, choices=(0, 1, 2, 3, 4), required=True)
     ap.add_argument("--track", choices=("text", "vision"), default="text")
-    ap.add_argument("--suite", choices=("core", "aa", "wave2b", "wave3a", "wave3b", "frontier", "all"), default="core")
+    ap.add_argument("--suite", choices=("core", "aa", "wave2b", "wave3a", "wave3b", "frontier", "vision", "all"), default="core")
     ap.add_argument("--mode", choices=("plan", "run"), default="plan")
     ap.add_argument("--base-url", "--gateway-base-url", dest="base_url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
     ap.add_argument("--api-key-file", type=Path, help="Optional file containing gateway API key (never pass raw key in argv)")
