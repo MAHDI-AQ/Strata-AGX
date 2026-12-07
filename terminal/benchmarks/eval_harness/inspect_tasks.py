@@ -471,13 +471,20 @@ def deterministic_polyglot_exec_scorer():
                 cpp_stubs = [s for s in stub_files if s.endswith(".cpp")]
                 h_stubs = [s for s in stub_files if s.endswith(".h") or s.endswith(".hpp")]
                 if h_stubs and len(blocks) >= 2:
+                    b0, b1 = blocks[0][1], blocks[1][1]
+                    if cpp_stubs and (f'#include "{h_stubs[0]}"' in b0) and ("#pragma once" in b1 or "#ifndef" in b1):
+                        h_code, cpp_code = b1, b0
+                    else:
+                        h_code, cpp_code = b0, b1
+                    (work_ex / h_stubs[0]).write_text(h_code, encoding="utf-8")
+                    if cpp_stubs:
+                        (work_ex / cpp_stubs[0]).write_text(cpp_code, encoding="utf-8")
+                elif h_stubs and len(blocks) == 1:
                     (work_ex / h_stubs[0]).write_text(blocks[0][1], encoding="utf-8")
                     if cpp_stubs:
-                        (work_ex / cpp_stubs[0]).write_text(blocks[1][1], encoding="utf-8")
+                        (work_ex / cpp_stubs[0]).write_text(f'#include "{h_stubs[0]}"\n', encoding="utf-8")
                 elif cpp_stubs:
                     (work_ex / cpp_stubs[0]).write_text(blocks[-1][1], encoding="utf-8")
-                elif h_stubs:
-                    (work_ex / h_stubs[0]).write_text(blocks[-1][1], encoding="utf-8")
                 cpp_sources = [f for f in stub_files if f.endswith(".cpp")] + list(test_files) + ["test/tests-main.cpp"]
                 bin_path = work_ex / "test_bin"
                 c_proc = subprocess.run(
@@ -516,7 +523,12 @@ def deterministic_multiple_cpp_scorer():
         cand = re.sub(r"int\s+main\s*\([^)]*\)\s*\{.*", "", cand, flags=re.DOTALL).strip()
         stripped_tests = tests_code.lstrip()
         if cand.rstrip().endswith("}") and stripped_tests.startswith("}"):
-            full_src = cand + "\n" + stripped_tests[1:]
+            preamble_lines = [
+                ln for ln in prompt_prefix.splitlines()
+                if ln.lstrip().startswith(("#include", "using ")) and ln.strip() not in cand
+            ]
+            preamble = ("\n".join(preamble_lines) + "\n") if preamble_lines else ""
+            full_src = preamble + cand + "\n" + stripped_tests[1:]
         else:
             full_src = prompt_prefix + cand + "\n" + tests_code
 
