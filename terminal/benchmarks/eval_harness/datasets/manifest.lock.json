@@ -157,7 +157,7 @@
       "source_type": "huggingface",
       "repo_id": "TIGER-Lab/MMLU-Pro",
       "hf_repo_id": "TIGER-Lab/MMLU-Pro",
-      "revision": "b189ec765aa7ed75c8acfea42df31fdae71f97be",
+      "revision": "527feea0afed1de15a8c115abf7be4c912123315",
       "split": "test",
       "pillar": 3,
       "tier": 2,
