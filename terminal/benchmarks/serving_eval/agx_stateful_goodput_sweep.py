@@ -852,8 +852,12 @@ class SessionPrefixStore:
         st.epoch += 1
         scaled_ctx = max(48, int(round(req.context_tokens * self.prompt_scale)))
         scaled_max_out = max(8, int(round(req.max_tokens * self.prompt_scale)))
-        headroom = min(max(16, scaled_ctx // 4), max(32, int(round(4096 * self.prompt_scale))))
-        base_tokens = max(24, scaled_ctx - headroom - scaled_max_out)
+        max_seq_fence = max(96, int(round(406528 * self.prompt_scale)))
+        init_back_off = min(max(16, scaled_ctx // 4), max(32, int(round(4096 * self.prompt_scale))))
+        target_base = max(24, scaled_ctx - init_back_off - scaled_max_out)
+        desired_headroom = max(32, int(round(24576 * self.prompt_scale)))
+        base_tokens = max(24, min(target_base, max_seq_fence - desired_headroom - scaled_max_out))
+        headroom = max(init_back_off, min(desired_headroom, max_seq_fence - base_tokens - scaled_max_out))
         cold_base_user = synthesize_token_sized_text(
             f"Session {req.session_id} [{req.neutral_tag}] epoch={st.epoch} ctx={req.context_tokens}:",
             base_tokens,
@@ -870,7 +874,12 @@ class SessionPrefixStore:
             scaled_max_out = max(8, int(round(req.max_tokens * self.prompt_scale)))
             scaled_delta = max(12, int(round(req.delta_tokens * self.prompt_scale)))
 
-            if (not req.is_warm) or (not st.base_messages) or (st.context_tokens != req.context_tokens):
+            if (
+                (not req.is_warm)
+                or (not st.base_messages)
+                or (st.context_tokens != req.context_tokens)
+                or ((st.accumulated_delta_tokens + scaled_delta + scaled_max_out) > st.delta_headroom_tokens)
+            ):
                 cold_user_msg, headroom = self._build_cold_seed_msg_locked(st, req)
                 meta = {
                     "kind": "cold_seed",
@@ -879,11 +888,6 @@ class SessionPrefixStore:
                     "headroom": headroom,
                 }
                 return st, [cold_user_msg], meta, 0
-
-            if (st.accumulated_delta_tokens + scaled_delta + scaled_max_out) > st.delta_headroom_tokens:
-                # Rewind cumulative turns back to the exact cached [cold_base_user, assistant_reply_1] prefix
-                st.history_messages = list(st.base_messages)
-                st.accumulated_delta_tokens = 0
 
             delta_msg = {
                 "role": "user",
@@ -948,6 +952,7 @@ def _send_live_sse_request(
 
     store = session_store or SessionPrefixStore(prompt_scale=1.0)
     st, messages, delta_msg, turn_toks = store.acquire_turn_messages(req)
+    effective_is_warm = bool(req.is_warm and delta_msg.get("kind") != "cold_seed")
     assistant_completed: str | None = None
     try:
         body = {
@@ -985,7 +990,7 @@ def _send_live_sse_request(
                 return RequestOutcome(
                     req_id=req.req_id,
                     session_id=req.session_id,
-                    is_warm=req.is_warm,
+                    is_warm=effective_is_warm,
                     status_code=status,
                     ttft_ms=None,
                     itl_p95_ms=None,
@@ -1011,7 +1016,7 @@ def _send_live_sse_request(
                     return RequestOutcome(
                         req_id=req.req_id,
                         session_id=req.session_id,
-                        is_warm=req.is_warm,
+                        is_warm=effective_is_warm,
                         status_code=504,
                         ttft_ms=ttft_ms,
                         itl_p95_ms=_percentile(itls, 0.95) if itls else None,
@@ -1030,7 +1035,7 @@ def _send_live_sse_request(
                     return RequestOutcome(
                         req_id=req.req_id,
                         session_id=req.session_id,
-                        is_warm=req.is_warm,
+                        is_warm=effective_is_warm,
                         status_code=504,
                         ttft_ms=ttft_ms,
                         itl_p95_ms=_percentile(itls, 0.95) if itls else None,
@@ -1087,7 +1092,7 @@ def _send_live_sse_request(
             return RequestOutcome(
                 req_id=req.req_id,
                 session_id=req.session_id,
-                is_warm=req.is_warm,
+                is_warm=effective_is_warm,
                 status_code=200,
                 ttft_ms=ttft_ms or ((time.monotonic() - t0) * 1000.0),
                 itl_p95_ms=_percentile(itls, 0.95) if itls else 0.0,
