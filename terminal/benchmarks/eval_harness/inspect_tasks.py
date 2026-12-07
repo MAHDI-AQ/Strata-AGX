@@ -129,14 +129,18 @@ _RAW_MEMORY_DATASET = MemoryDataset
 def _ensure_unique_sample_ids(samples: list[Sample]) -> list[Sample]:
     """Disambiguate duplicate Sample.id values so Inspect AI never fails on repeated upstream IDs."""
     seen: set[str] = set()
+    counts: dict[str, int] = {}
     out: list[Sample] = []
     for idx, s in enumerate(samples):
-        raw_id = str(getattr(s, "id", "") or f"sample_{idx}")
-        sid = raw_id
-        if sid in seen:
-            sid = f"{raw_id}__{idx}"
-            while sid in seen:
-                sid = f"{sid}_x"
+        raw_val = getattr(s, "id", None)
+        base_id = str(raw_val).strip() if raw_val is not None and str(raw_val).strip() else f"sample_{idx}"
+        cnt = counts.get(base_id, 0)
+        counts[base_id] = cnt + 1
+        sid = base_id if cnt == 0 else f"{base_id}__dup{cnt}"
+        while sid in seen:
+            cnt += 1
+            counts[base_id] = cnt + 1
+            sid = f"{base_id}__dup{cnt}"
         seen.add(sid)
         if sid != getattr(s, "id", None):
             s = Sample(
