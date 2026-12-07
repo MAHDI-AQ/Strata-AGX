@@ -383,11 +383,16 @@ def _iter_mrcr_rows_lowmem(
                     del meta_tbl, meta_rows
                     if not wanted_indices:
                         continue
-                    full_tbl = pf_reader.read_row_group(rg_idx)
-                    full_rows = full_tbl.to_pylist()
-                    for r_i in wanted_indices:
-                        yield full_rows[r_i]
-                    del full_tbl, full_rows
+                    import pyarrow as pa
+
+                    sub_tbl = pf_reader.read_row_group(rg_idx).take(wanted_indices)
+                    sub_rows = sub_tbl.to_pylist()
+                    del sub_tbl
+                    pa.default_memory_pool().release_unused()
+                    gc.collect()
+                    for row in sub_rows:
+                        yield row
+                    del sub_rows
                     gc.collect()
                 else:
                     full_tbl = pf_reader.read_row_group(rg_idx)
@@ -408,7 +413,7 @@ def load_openai_mrcr_samples(
     rungs: tuple[int, ...] | None = None,
     needle_counts: tuple[int, ...] = (2, 4, 8),
     concurrency: int = 1,
-    max_per_bucket: int = 8,
+    max_per_bucket: int = 4,
 ) -> list[MRCRSample]:
     """Stream real cached `openai/mrcr` samples with bounded memory (<400 MiB); fail hard if missing."""
     ds_dir, entry = resolve_pinned_dataset_dir("openai/mrcr", cache_root=cache_root, manifest_path=manifest_path)
