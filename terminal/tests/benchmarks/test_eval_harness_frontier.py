@@ -1048,10 +1048,10 @@ def test_stratified_default_limits_and_fail_closed_resume(tmp_path: Path) -> Non
         verify_cache=False,
     )
     mmlu_cmd = [c for c in p_2b["commands"] if any("agx_aa_mmlu_pro_task" in a for a in c)][0]
-    assert mmlu_cmd[mmlu_cmd.index("--limit") + 1] == "600"
+    assert mmlu_cmd[mmlu_cmd.index("--limit") + 1] == "1000"
     assert mmlu_cmd[mmlu_cmd.index("--sample-shuffle") + 1] == "42"
     lcb_cmd = [c for c in p_2b["commands"] if any("agx_aa_livecodebench_task" in a for a in c)][0]
-    assert lcb_cmd[lcb_cmd.index("--limit") + 1] == "250"
+    assert lcb_cmd[lcb_cmd.index("--limit") + 1] == "400"
     assert lcb_cmd[lcb_cmd.index("--sample-shuffle") + 1] == "42"
 
     p_3a = build_tier_execution_plan(
@@ -1066,6 +1066,13 @@ def test_stratified_default_limits_and_fail_closed_resume(tmp_path: Path) -> Non
     dojo_cmd = [c for c in p_3a["commands"] if any("inspect_evals/agentdojo" in a for a in c)][0]
     assert dojo_cmd[dojo_cmd.index("--limit") + 1] == "200"
     assert dojo_cmd[dojo_cmd.index("--sample-shuffle") + 1] == "42"
+    assert "-T" in dojo_cmd and dojo_cmd[dojo_cmd.index("-T") + 1] == "with_sandbox_tasks=no"
+    tau_cmd = [c for c in p_3a["commands"] if any("inspect_evals/tau2_airline" in a for a in c)][0]
+    assert tau_cmd[tau_cmd.index("--limit") + 1] == "20"
+    assert tau_cmd[tau_cmd.index("--sample-shuffle") + 1] == "42"
+    assert "--model-role" in tau_cmd and tau_cmd[tau_cmd.index("--model-role") + 1] == "user=openai/m-f-ai-lab/qwen"
+    assert p_3a["subsample_specs"]["agentdojo"] == {"subsample_limit": 200, "shuffle_seed": 42}
+    assert p_3a["subsample_specs"]["tau2_bench"] == {"subsample_limit": 20, "shuffle_seed": 42}
 
     # Fail-closed --resume: skip status==success with scores, re-run error/partial
     ok_logs = tmp_path / "ok_logs"
