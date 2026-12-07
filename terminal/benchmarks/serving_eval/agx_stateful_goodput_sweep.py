@@ -1155,11 +1155,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     unloaded_n = int(args.unloaded_requests) if args.unloaded_requests is not None else min(int(args.steady_requests), 24)
     coarse_rates = tuple(float(x.strip()) for x in str(args.coarse_rates).split(",") if x.strip())
-    shared_session_store = SessionPrefixStore(prompt_scale=1.0)
-    seeded_once = False
 
     def _eval_one_rate(rate_qps: float, *, n_steady_override: int | None = None) -> dict[str, Any]:
-        nonlocal seeded_once
         warmup_count = max(args.warmup_requests, profile.session_pool_size)
         n_steady_target = int(n_steady_override) if n_steady_override is not None else int(args.steady_requests)
         sched = generate_poisson_schedule(
@@ -1170,32 +1167,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             ignore_eos=True,
             seed=args.seed,
         )
-        session_store = shared_session_store
+        session_store = SessionPrefixStore(prompt_scale=1.0)
         max_workers = max(1, min(32, profile.session_pool_size))
         warmup_items = sched[:warmup_count]
         steady_items = sched[warmup_count:]
         outcomes: list[RequestOutcome] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            if not seeded_once:
-                warm_futs = [
-                    (
-                        idx,
-                        pool.submit(
-                            _send_live_sse_request,
-                            base_url,
-                            args.model,
-                            api_key,
-                            item,
-                            session_store=session_store,
-                        ),
-                    )
-                    for idx, item in enumerate(warmup_items)
-                ]
-                for idx, fut in warm_futs:
-                    out = fut.result(timeout=240.0)
-                    out.is_warmup = True
-                    outcomes.append(out)
-                seeded_once = True
+            warm_futs = [
+                (
+                    idx,
+                    pool.submit(
+                        _send_live_sse_request,
+                        base_url,
+                        args.model,
+                        api_key,
+                        item,
+                        session_store=session_store,
+                    ),
+                )
+                for idx, item in enumerate(warmup_items)
+            ]
+            for idx, fut in warm_futs:
+                out = fut.result(timeout=240.0)
+                out.is_warmup = True
+                outcomes.append(out)
 
             if not wait_for_9407_drain(timeout_s=120.0, settle_s=2.0):
                 raise RuntimeError("Warmup-drain barrier on :9407 timed out after 120s")
