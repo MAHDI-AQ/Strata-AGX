@@ -247,7 +247,7 @@ def _read_cached_rows(
 
     top_jsons = [jf for jf in sorted(ds_dir.glob("*.json")) if _is_data_json_file(jf)]
     json_files = top_jsons or [jf for jf in sorted(ds_dir.rglob("*.json")) if _is_data_json_file(jf)]
-    bfcl_main = [jf for jf in json_files if jf.name.startswith("BFCL_v")]
+    bfcl_main = [jf for jf in json_files if jf.name.startswith("BFCL_v") and not jf.name.endswith("_chatable.json")]
     if bfcl_main:
         json_files = bfcl_main
     if json_files:
@@ -379,6 +379,8 @@ def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -
                 row["tools"] = row["function"]
             elif "involved_classes" in row:
                 row["tools"] = [{"name": str(c)} for c in (row.get("involved_classes") or [])]
+            else:
+                row["tools"] = []
         if "json_schema" not in row:
             tools = row.get("tools")
             first_params = tools[0].get("parameters") if isinstance(tools, list) and tools and isinstance(tools[0], Mapping) else None
@@ -691,7 +693,8 @@ def load_deep_context_samples(
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Load pinned deep-context suite (`openai/graphwalks`, `thudm/longbench-v2`, `rmt-team/babilong`, `adobe-research/nolima`)."""
-    rows = load_pinned_task_rows(dataset_key, cache_root=cache_root, manifest_path=manifest_path, max_rows=limit)
+    read_cap = (int(limit) * 3) if (limit is not None and int(limit) > 0 and dataset_key == "facebook/bigobench") else limit
+    rows = load_pinned_task_rows(dataset_key, cache_root=cache_root, manifest_path=manifest_path, max_rows=read_cap)
     if limit is not None and int(limit) > 0:
         rows = rows[: int(limit)]
     return [dict(r) for r in rows]
