@@ -517,3 +517,32 @@ def test_ast_literal_options_polyglot_hydrator_and_builtin_tau2(tmp_path: Path) 
     joined = " ".join(" ".join(c) for c in p3a["commands"])
     for target in ("inspect_evals/tau2_airline", "inspect_evals/tau2_retail", "inspect_evals/tau2_telecom", "inspect_evals/agentdojo"):
         assert target in joined
+def test_v_bbh1_bfcl3_lb1_mrcr1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.eval_harness.dataset_loader import _read_cached_rows, load_openai_mrcr_samples
+    from benchmarks.eval_harness.inspect_tasks import agx_bfcl_multiturn_task
+
+    # V-LB1: streaming JSON array in _read_cached_rows respects max_rows
+    arr_dir = tmp_path / "lb_arr"
+    arr_dir.mkdir()
+    (arr_dir / "data.json").write_text(json.dumps([{"id": i, "v": "x" * 100} for i in range(10)]), encoding="utf-8")
+    assert len(_read_cached_rows(arr_dir, max_rows=3)) == 3
+
+    # V-BFCL3: agx_bfcl_multiturn_task builds cleanly with deterministic_schema_scorer
+    hf_home = tmp_path / "hf_v3"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    bf = hf_home / "hub" / "datasets--gorilla-llm--Berkeley-Function-Calling-Leaderboard" / "snapshots" / "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
+    bf.mkdir(parents=True)
+    (bf / "BFCL_v3_exec_simple.json").write_text(json.dumps({"id": "mt1", "question": [[{"role": "user", "content": "hi"}]], "function": [{"name": "fn", "parameters": {"type": "object"}}]}) + "\n", encoding="utf-8")
+    t_bf = agx_bfcl_multiturn_task(cache_dir=str(tmp_path / "empty"))
+    assert len(t_bf.dataset) == 1 and t_bf.dataset[0].metadata["allowed_tools"] == ["fn"]
+
+    # V-MRCR1: n_chars rung snapping + JSON chat-array prompt parsing
+    mrcr_dir = hf_home / "hub" / "datasets--openai--mrcr" / "snapshots" / "f4c69fae7cf81f7ca26b9fee34b392a50f6b8a1d"
+    mrcr_dir.mkdir(parents=True)
+    (mrcr_dir / "part.jsonl").write_text(
+        json.dumps({"prompt": json.dumps([{"role": "user", "content": "find needle"}]), "answer": "abc", "random_string_to_prepend": "XYZ", "n_needles": 2, "n_chars": 80000}) + "\n",
+        encoding="utf-8",
+    )
+    samples = load_openai_mrcr_samples(cache_root=tmp_path / "empty")
+    assert samples[0].context_tokens_rung == 20000
+    assert isinstance(samples[0].prompt, list) and samples[0].prompt[0]["content"] == "find needle"
