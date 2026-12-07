@@ -237,6 +237,75 @@ class TestGoodputSchedulesAndScoring(unittest.TestCase):
 
 
 class TestQpsKneeAndAbaDrift(unittest.TestCase):
+
+    def test_conditioned_poisson_schedule_exact_span_and_stability(self) -> None:
+        for wname in ("W1", "W2", "W3", "W4"):
+            prof = WORKLOAD_PROFILES[wname]
+            sched = generate_poisson_schedule(prof, 0.05, n_steady_requests=100, n_warmup_requests=30, seed=42)
+            steady = sched[max(30, prof.session_pool_size):]
+            self.assertEqual(len(steady), 100)
+            span = steady[-1].arrival_offset_s - steady[0].arrival_offset_s
+            self.assertAlmostEqual(span, 99.0 / 0.05, places=6)
+
+        w1 = WORKLOAD_PROFILES["W1"]
+        ok_outcomes = [
+            RequestOutcome(
+                req_id=f"r{i}",
+                session_id="s0",
+                is_warm=True,
+                status_code=200,
+                ttft_ms=250.0,
+                itl_p95_ms=13.0,
+                total_ms=500.0,
+                completion_tokens=64,
+                recalled_tag=True,
+            )
+            for i in range(100)
+        ]
+        fast_pt = score_goodput_point(
+            w1,
+            offered_qps=0.05,
+            outcomes=ok_outcomes,
+            steady_window_s=1981.0,
+            arrival_span_s=1980.0,
+            departure_span_s=1980.2,
+        )
+        self.assertGreaterEqual(fast_pt["queue_stability_ratio"], 0.999)
+
+        backlogged_pt = score_goodput_point(
+            w1,
+            offered_qps=0.50,
+            outcomes=ok_outcomes,
+            steady_window_s=240.0,
+            arrival_span_s=198.0,
+            departure_span_s=235.0,
+        )
+        self.assertLess(backlogged_pt["queue_stability_ratio"], 0.98)
+
+        dropped = list(ok_outcomes)
+        for j in range(5):
+            dropped[j] = RequestOutcome(
+                req_id=f"r{j}",
+                session_id="s0",
+                is_warm=True,
+                status_code=503,
+                ttft_ms=None,
+                itl_p95_ms=None,
+                total_ms=100.0,
+                completion_tokens=0,
+                recalled_tag=False,
+                error="503",
+            )
+        dropped_pt = score_goodput_point(
+            w1,
+            offered_qps=0.50,
+            outcomes=dropped,
+            steady_window_s=198.0,
+            arrival_span_s=198.0,
+            departure_span_s=198.0,
+        )
+        self.assertLess(dropped_pt["queue_stability_ratio"], 0.98)
+
     def test_find_qps_knee_bisects_within_0_05_step(self) -> None:
         # True knee is at 0.62 QPS: above 0.62 QPS ITL exceeds 1.5x unloaded (20ms -> >30ms)
         def synth_eval(rate: float) -> dict[str, float | str | int]:

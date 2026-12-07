@@ -311,14 +311,23 @@ def generate_poisson_schedule(
     rng = random.Random(seed)
     effective_warmup = max(int(n_warmup_requests), profile.session_pool_size)
     total = effective_warmup + n_steady_requests
+    warmup_gaps = [0.0 if idx == 0 else rng.expovariate(offered_qps) for idx in range(effective_warmup)]
+    raw_steady_gaps = [rng.expovariate(offered_qps) for _ in range(n_steady_requests)]
+    if n_steady_requests >= 2:
+        steady_inter_sum = sum(raw_steady_gaps[1:])
+        target_span = (n_steady_requests - 1) / offered_qps
+        if steady_inter_sum > 0.0:
+            scale = target_span / steady_inter_sum
+            raw_steady_gaps = [raw_steady_gaps[0], *(g * scale for g in raw_steady_gaps[1:])]
+    all_gaps = warmup_gaps + raw_steady_gaps
+
     t_cur = 0.0
     schedule: list[ScheduledRequest] = []
     seeded_sessions: set[str] = set()
     n_rungs = len(profile.context_rungs_tokens)
 
     for idx in range(total):
-        if idx > 0:
-            t_cur += rng.expovariate(offered_qps)
+        t_cur += all_gaps[idx]
         sess_num = idx % profile.session_pool_size
         sid = f"{profile.name.lower()}_sess_{sess_num:03d}"
         tag = f"TAG_{profile.name}_{sess_num:03d}_{1000 + sess_num * 7}"
@@ -395,6 +404,8 @@ def score_goodput_point(
     outcomes: Sequence[RequestOutcome],
     *,
     steady_window_s: float | None = None,
+    arrival_span_s: float | None = None,
+    departure_span_s: float | None = None,
 ) -> dict[str, Any]:
     """Compute exact Goodput G(lambda), SLO attainment + Wilson CI, and latency percentiles."""
     steady = [o for o in outcomes if not o.is_warmup]
@@ -435,16 +446,32 @@ def score_goodput_point(
     n = len(steady)
     duration_s = steady_window_s if (steady_window_s and steady_window_s > 0.0) else (n / offered_qps)
     completed_ok = sum(1 for o in steady if o.status_code == 200 and o.error is None)
-    completed_qps = completed_ok / duration_s
+    if (
+        n >= 2
+        and arrival_span_s is not None
+        and arrival_span_s > 0.0
+        and departure_span_s is not None
+        and departure_span_s > 0.0
+    ):
+        actual_offered_qps = (n - 1) / arrival_span_s
+        completed_qps = (completed_ok / n) * ((n - 1) / departure_span_s)
+        queue_stability_ratio = (completed_ok / n) * min(1.0, arrival_span_s / departure_span_s)
+        goodput_qps = (passed_slo / n) * ((n - 1) / departure_span_s)
+    else:
+        actual_offered_qps = offered_qps
+        completed_qps = completed_ok / duration_s
+        queue_stability_ratio = completed_qps / offered_qps if offered_qps > 0 else 0.0
+        goodput_qps = passed_slo / duration_s
     attainment = passed_slo / n
-    goodput_qps = passed_slo / duration_s
     ci_lo, ci_hi, ci_hw = wilson_ci_95(passed_slo, n)
 
     return {
         "workload": profile.name,
         "offered_qps": offered_qps,
+        "nominal_offered_qps": offered_qps,
+        "actual_offered_qps": actual_offered_qps,
         "completed_qps": completed_qps,
-        "queue_stability_ratio": completed_qps / offered_qps if offered_qps > 0 else 0.0,
+        "queue_stability_ratio": queue_stability_ratio,
         "slo_attainment": attainment,
         "slo_wilson_ci_low": ci_lo,
         "slo_wilson_ci_high": ci_hi,
@@ -1056,8 +1083,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--model", default="default")
     ap.add_argument("--api-key-file", type=Path, help="Optional file containing gateway API key (never pass raw key on CLI)")
     ap.add_argument("--qps", type=float, default=0.50)
+    ap.add_argument("--unloaded-qps", type=float, default=0.05)
     ap.add_argument("--steady-requests", type=int, default=100)
+    ap.add_argument("--unloaded-requests", type=int, default=None, help="Steady requests for unloaded baseline (default min(steady_requests, 24))")
     ap.add_argument("--warmup-requests", type=int, default=30)
+    ap.add_argument("--insecure-tls", action="store_true", help="Disable TLS cert verification (default already unverified for internal gateway)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path, help="Output path for agx-eval-receipt/v1 JSON")
@@ -1090,12 +1120,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif os.environ.get("GPUSTACK_API_KEY"):
         api_key = os.environ["GPUSTACK_API_KEY"].strip()
 
-    def _eval_one_rate(rate_qps: float) -> dict[str, Any]:
+    unloaded_n = int(args.unloaded_requests) if args.unloaded_requests is not None else min(int(args.steady_requests), 24)
+
+    def _eval_one_rate(rate_qps: float, *, n_steady_override: int | None = None) -> dict[str, Any]:
         warmup_count = max(args.warmup_requests, profile.session_pool_size)
+        n_steady_target = int(n_steady_override) if n_steady_override is not None else int(args.steady_requests)
         sched = generate_poisson_schedule(
             profile,
             rate_qps,
-            n_steady_requests=args.steady_requests,
+            n_steady_requests=n_steady_target,
             n_warmup_requests=warmup_count,
             ignore_eos=True,
             seed=args.seed,
@@ -1130,6 +1163,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             t_bench0 = time.monotonic()
             steady_base_offset = steady_items[0].arrival_offset_s if steady_items else 0.0
+            steady_arrivals: list[float] = []
+            steady_departures: list[float] = []
+
+            def _run_and_stamp(req_item: ScheduledRequest) -> RequestOutcome:
+                res = _send_live_sse_request(
+                    base_url,
+                    args.model,
+                    api_key,
+                    req_item,
+                    session_store=session_store,
+                    verify_tls=False if args.insecure_tls else False,
+                )
+                steady_departures.append(time.monotonic() - t_bench0)
+                return res
+
             steady_futs: list[tuple[int, concurrent.futures.Future[RequestOutcome]]] = []
             for rel_idx, item in enumerate(steady_items):
                 rel_offset = max(0.0, item.arrival_offset_s - steady_base_offset)
@@ -1138,25 +1186,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if rem_s <= 0.0:
                         break
                     time.sleep(min(rem_s, 1.0))
-                steady_futs.append(
-                    (
-                        warmup_count + rel_idx,
-                        pool.submit(
-                            _send_live_sse_request,
-                            base_url,
-                            args.model,
-                            api_key,
-                            item,
-                            session_store=session_store,
-                        ),
-                    )
-                )
+                steady_arrivals.append(time.monotonic() - t_bench0)
+                steady_futs.append((warmup_count + rel_idx, pool.submit(_run_and_stamp, item)))
             for _idx, fut in steady_futs:
                 out = fut.result(timeout=240.0)
                 out.is_warmup = False
                 outcomes.append(out)
         steady_dur = max(1e-3, time.monotonic() - t_bench0)
-        return score_goodput_point(profile, rate_qps, outcomes, steady_window_s=steady_dur)
+        arr_span = max(1e-6, steady_arrivals[-1] - steady_arrivals[0]) if len(steady_arrivals) >= 2 else None
+        dep_span = max(1e-6, max(steady_departures) - min(steady_departures)) if len(steady_departures) >= 2 else None
+        return score_goodput_point(
+            profile,
+            rate_qps,
+            outcomes,
+            steady_window_s=steady_dur,
+            arrival_span_s=arr_span,
+            departure_span_s=dep_span,
+        )
 
     collector = TelemetryCollector(poll_interval_s=20.0, require_9407=True)
     collector.start()
@@ -1167,7 +1213,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             hw_ok = hw_safety.get("collector_ok") is True and hw_safety.get("pass") is True and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
             verdict = "PASS" if (metrics["slo_attainment"] >= 0.95 and hw_ok) else "FAIL"
         else:
-            metrics = find_qps_knee(_eval_one_rate)
+            def _knee_eval(rate: float) -> dict[str, Any]:
+                if abs(rate - float(args.unloaded_qps)) <= 1e-9:
+                    return _eval_one_rate(rate, n_steady_override=unloaded_n)
+                return _eval_one_rate(rate)
+
+            metrics = find_qps_knee(_knee_eval, unloaded_qps=float(args.unloaded_qps))
             hw_safety = collector.stop()
             hw_ok = hw_safety.get("collector_ok") is True and hw_safety.get("pass") is True and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
             verdict = "CALIBRATION" if (metrics["qps_knee"] > 0.0 and hw_ok) else "FAIL"
