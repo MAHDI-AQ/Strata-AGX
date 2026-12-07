@@ -216,6 +216,7 @@ class TestTier2ShadowAdmission(unittest.TestCase):
 
     def _bind_methods(self, eng: SimpleNamespace) -> None:
         for name in (
+            "_tier2_on_slot_overwrite",
             "_tier2_shadow_state",
             "_tier2_shadow_key",
             "_tier2_shadow_limits",
@@ -271,6 +272,34 @@ class TestTier2ShadowAdmission(unittest.TestCase):
             # Explicit delete on RESTORE_RAM / EVICT_RAM
             self.assertTrue(eng._tier2_shadow_delete("sess-newer"))
             self.assertEqual(eng._estimate_uncached_len(prompt_62k_delta, session_id="sess-newer"), len(prompt_62k_delta))
+
+
+
+    def test_badmit_slot_overwrite_and_anonymous_cleanup(self) -> None:
+        eng = self._fake_engine()
+        self._bind_methods(eng)
+        base_tokens = [200 + (i % 400) for i in range(4096)]
+        prompt_delta = base_tokens + [888] * 256
+
+        # flag=0 must not populate _slot_last_session_key or shadow
+        with patch.dict(os.environ, {"STRATA_DELTA_ADMIT_TIER2": "0"}):
+            eng._tier2_on_slot_overwrite(0, base_tokens, "sess-a")
+            self.assertNotIn("_slot_last_session_key", eng.__dict__)
+            self.assertNotIn("_tier2_ram_shadow", eng.__dict__)
+
+        # flag=1: BADMIT displaces sess-a -> parks sess-a; anonymous overwrite pops slot owner
+        with patch.dict(os.environ, {"STRATA_DELTA_ADMIT_TIER2": "1"}):
+            eng._tier2_on_slot_overwrite(0, [], "sess-a")
+            self.assertEqual(eng._slot_last_session_key[0], eng._tier2_shadow_key("sess-a"))
+            # Displaced by sess-b via BADMIT
+            eng._tier2_on_slot_overwrite(0, base_tokens, "sess-b")
+            self.assertEqual(eng._slot_last_session_key[0], eng._tier2_shadow_key("sess-b"))
+            self.assertLessEqual(eng._estimate_uncached_len(prompt_delta, session_id="sess-a"), 256)
+            # Zero cross-session bleed to sess-b
+            self.assertEqual(eng._estimate_uncached_len(prompt_delta, session_id="sess-b"), len(prompt_delta))
+            # Anonymous overwrite clears slot 0 owner so next eviction doesn't corrupt sess-b
+            eng._tier2_on_slot_overwrite(0, base_tokens, None)
+            self.assertNotIn(0, eng._slot_last_session_key)
 
 
 class TestGoodputAiPerfAndSoak(unittest.TestCase):
