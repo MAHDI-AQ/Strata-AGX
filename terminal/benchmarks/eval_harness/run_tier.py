@@ -110,6 +110,8 @@ def build_local_agent_lab_commands(
     base_url: str,
     model: str,
     profile_id: str = "stock-q3-s",
+    trial_id: str = "eval_harness_frontier",
+    dry_run: bool = False,
 ) -> list[list[str]]:
     """Wire `local-agent-lab` 6 disposable workspaces (`lab.py` / `run_agent_trial.py`) via gateway."""
     clean_url = validate_gateway_base_url(base_url)
@@ -125,10 +127,13 @@ def build_local_agent_lab_commands(
             "full",
             "--profile",
             profile_id,
-            "--base-url",
+            "--trial",
+            trial_id,
+            "--server-url",
             clean_url,
             "--model",
             clean_model,
+            *(["--dry-run"] if dry_run else []),
         ],
     ]
 
@@ -351,7 +356,7 @@ def build_tier_execution_plan(
                 *(["--alpha-telemetry-json", str(alpha_telemetry_json)] if alpha_telemetry_json is not None else []),
                 *(["--positions-per-bucket", str(int(positions_per_bucket))] if positions_per_bucket is not None else []),
             ],
-            [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_stateful_goodput_sweep.py"), "--mode", sweep_mode, "--base-url", clean_url, "--model", clean_model, "--workload", "W4", *key_args],
+            [sys.executable, str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_stateful_goodput_sweep.py"), "--mode", sweep_mode, "--base-url", clean_url, "--model", clean_model, "--workload", "W4", *key_args, *tls_args],
         ])
     elif tier == 2:
         if suite in ("core", "all"):
@@ -472,7 +477,7 @@ def build_tier_execution_plan(
             sys.executable,
             str(_STRATA_ROOT / "terminal/benchmarks/eval_harness/agx_endurance_soak.py"),
             "--mode",
-            "live",
+            "live" if mode == "run" else "dry-plan",
             "--hours",
             str(soak_hours),
             "--qps",
@@ -481,6 +486,9 @@ def build_tier_execution_plan(
             clean_url,
             "--model",
             clean_model,
+            *key_args,
+            *ca_args,
+            *tls_args,
             "--output",
             str(work_dir / "tier4_endurance_soak.json"),
         ])
