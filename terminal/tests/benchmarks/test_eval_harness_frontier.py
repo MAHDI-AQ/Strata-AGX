@@ -1,0 +1,292 @@
+"""Unit tests for Frontier Eval Harness, Statistical Rigor, Docker Hardening, and Fail-Closed `run_tier.py`."""
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+from benchmarks.eval_harness.dataset_loader import (
+    DatasetCacheMissingError,
+    load_arabic_mmlu_samples,
+    load_arc_challenge_samples,
+    load_bbh_samples,
+    load_bfcl_multiturn_samples,
+    load_cruxeval_samples,
+    load_global_mmlu_lite_samples,
+    load_gsm8k_samples,
+    load_hle_samples,
+    load_manifest_lock,
+    load_supergpqa_samples,
+)
+from benchmarks.eval_harness.harbor_runner import (
+    HARBOR_SUITE_SPECS,
+    build_harbor_docker_command,
+    build_harbor_suite_command,
+    run_harbor_suite,
+)
+from benchmarks.eval_harness.inspect_tasks import (
+    TRACK4_SUITE_SPECS,
+    build_inspect_docker_command,
+    build_sandbox_exec_docker_command,
+    enforce_deep_context_concurrency,
+    extract_hle_confidence,
+    run_docker_command_bounded,
+)
+from benchmarks.eval_harness.offline_tier3_judge import (
+    build_zero_nvml_judge_shell_script,
+    grade_rubric_responses_offline,
+    validate_non_qwen_judge_model,
+)
+from benchmarks.eval_harness.run_tier import (
+    build_local_agent_lab_commands,
+    build_tier_execution_plan,
+    evaluate_run_fail_closed,
+    execute_tier_run,
+    main as run_tier_main,
+)
+from benchmarks.eval_harness.scorecard_stats import (
+    benjamini_hochberg_fdr,
+    cluster_bootstrap_ci,
+    clustered_se_mean,
+    exact_mcnemar_two_sided,
+    paired_bootstrap_ci,
+    pass_at_k,
+    pass_hat_k,
+    rmsce,
+    wilson_ci,
+)
+
+
+def _good_telemetry() -> dict:
+    return {
+        "collector_ok": True,
+        "max_temp_c": 64.0,
+        "min_vram_free_mib": 2101.0,
+        "new_xids": 0,
+        "vm_swap_kb": 0,
+        "temps_c": {"max_gpu_core_c": 58.0, "max_vram_bar0_c": 64.0},
+        "vram_mib": {"min_fb_free_dcgm_mib": 2101},
+        "xid": {"journalctl_new_xids": 0},
+        "host_proc": {"pid_changed": False, "max_vm_swap_mib": 0.0, "cgroup_memory_high": "max"},
+        "sm89_disallowed_spills": 0,
+        "pass": True,
+        "fail_reasons": [],
+    }
+
+
+def test_scorecard_stats_extensions() -> None:
+    # Clustered SE accounts for intra-cluster correlation
+    vals = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+    cids = ["a", "a", "a", "b", "b", "b"]
+    cse = clustered_se_mean(vals, cids)
+    assert math.isclose(cse["mean"], 0.5)
+    assert cse["n_clusters"] == 2
+    assert cse["se"] > 0.4  # much larger than naive i.i.d. SE (~0.20)
+
+    cboot = cluster_bootstrap_ci(vals, cids, n_resamples=200, seed=7)
+    assert cboot["ci_low"] <= cboot["mean"] <= cboot["ci_high"]
+
+    # Pass^k and pass@k for tau2-bench n=4
+    assert math.isclose(pass_hat_k(4, 4, 1), 1.0)
+    assert math.isclose(pass_hat_k(2, 4, 2), 1.0 / 6.0)
+    assert pass_hat_k(2, 4, 4) == 0.0
+    assert math.isclose(pass_at_k(1, 4, 2), 0.5)
+    with pytest.raises(ValueError):
+        pass_hat_k(5, 4, 1)
+
+    # RMSCE calibration
+    cal_ok = rmsce([0.0, 1.0], [0, 1], n_bins=2)
+    assert math.isclose(cal_ok["rmsce"], 0.0)
+    cal_bad = rmsce([0.9, 0.9, 0.9, 0.9], [0, 0, 1, 0], n_bins=2)
+    assert cal_bad["rmsce"] > 0.5
+    with pytest.raises(ValueError):
+        rmsce([1.2], [1])
+
+    w = wilson_ci(8, 10)
+    assert 0.4 < w["ci_low"] < w["estimate"] < w["ci_high"] < 1.0
+    mc = exact_mcnemar_two_sided([True, True, False], [True, False, False])
+    assert mc["n10_cand_only"] == 1
+    pb = paired_bootstrap_ci([1.0, 2.0, 3.0], [1.0, 1.0, 2.0], n_resamples=100)
+    assert pb["estimate"] > 0.0
+    fdr = benjamini_hochberg_fdr({"a": 0.001, "b": 0.8}, q=0.05)
+    assert fdr["a"]["fdr_significant_regression"] is True
+    assert fdr["b"]["fdr_significant_regression"] is False
+
+
+def test_docker_hardening_and_anti_hang_enforcement(tmp_path: Path) -> None:
+    cmd = build_inspect_docker_command(
+        task_target="terminal/benchmarks/eval_harness/inspect_tasks.py@agx_bbh_task",
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        cache_dir=tmp_path,
+        log_dir=tmp_path,
+        max_connections=8,
+        context_tokens=256000,
+        timeout_s=300,
+        attempt_timeout_s=300,
+        max_retries=1,
+        max_tokens=2048,
+    )
+    joined = " ".join(cmd)
+    for flag in ("--pull=never", "--cap-drop ALL", "--security-opt no-new-privileges", "--memory 4g", "--memory-swap 4g", "--cpus 2", "--pids-limit 256", "--network bridge"):
+        assert flag in joined
+    assert "--max-connections 2" in joined  # capped at 2 for >=200K!
+    assert "--timeout 300" in joined
+    assert "--attempt-timeout 300" in joined
+    assert "--max-retries 1" in joined
+    assert "--max-tokens 2048" in joined
+    assert "--fail-on-error=0.05" in joined
+
+    assert enforce_deep_context_concurrency(8, 200000) == 2
+    assert enforce_deep_context_concurrency(8, 32768) == 8
+
+    with pytest.raises(ValueError):
+        build_inspect_docker_command(task_target="x", base_url="https://127.0.0.1:18443/v1", model="default", cache_dir=tmp_path, log_dir=tmp_path, timeout_s=600)
+
+    sbx = build_sandbox_exec_docker_command(exec_argv=["python3", "test.py"], work_dir=tmp_path, container_name="sbx-1")
+    assert "--network" in sbx and sbx[sbx.index("--network") + 1] == "none"
+
+    h_cmd = build_harbor_docker_command(dataset_or_path="terminal-bench-core==0.1.1", base_url="https://127.0.0.1:18443/v1", model="default", jobs_dir=tmp_path, network_none=True)
+    assert "--cap-drop" in h_cmd and "--network" in h_cmd and h_cmd[h_cmd.index("--network") + 1] == "none"
+    assert "--timeout-multiplier" in h_cmd and "--timeout" not in h_cmd and "--attempt-timeout" not in h_cmd
+
+    # Timeout triggers docker kill + rm -f
+    calls: list[list[str]] = []
+
+    def _fake_runner(argv, **_kwargs):
+        calls.append(list(argv))
+        if argv[0] == "docker" and argv[1] == "run":
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=1.0)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    with pytest.raises(TimeoutError, match="HARNESS_TIMEOUT"):
+        run_docker_command_bounded(["docker", "run", "img"], container_name="agx-test-kill", timeout_s=1.0, runner=_fake_runner)
+    assert any(c[:3] == ["docker", "kill", "agx-test-kill"] for c in calls)
+    assert any(c[:4] == ["docker", "rm", "-f", "agx-test-kill"] for c in calls)
+
+
+def test_run_tier_mode_run_fail_closed_and_aa_wiring(tmp_path: Path) -> None:
+    p_aa = build_tier_execution_plan(
+        tier=2,
+        suite="aa",
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        cache_dir=tmp_path,
+        work_dir=tmp_path,
+        verify_cache=False,
+    )
+    assert len(p_aa["commands"]) == 6
+    assert all("agx_aa_" in " ".join(c) for c in p_aa["commands"])
+
+    p_3b = build_tier_execution_plan(
+        tier=3,
+        suite="wave3b",
+        track="vision",
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        cache_dir=tmp_path,
+        work_dir=tmp_path,
+        verify_cache=False,
+        local_lab_root=tmp_path,
+    )
+    joined_3b = "\n".join(" ".join(c) for c in p_3b["commands"])
+    assert "agx_vision_mmmu_pro_task" in joined_3b
+    assert "terminal-bench-core==0.1.1" in joined_3b
+    assert "princeton-nlp/SWE-bench_Verified" in joined_3b
+    assert "run_agent_trial.py" in joined_3b
+
+    # Clean execution + clean telemetry -> PASS + stats populated
+    res_ok = execute_tier_run(
+        p_aa,
+        runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok", ""),
+        telemetry_fn=_good_telemetry,
+        suite_stats_inputs={
+            "tau2_trials": [(4, 4), (2, 4)],
+            "hle_calibration": {"confidences": [0.9, 0.1], "outcomes": [1, 0]},
+            "clustered_scores": {"values": [1.0, 0.0], "cluster_ids": ["t1", "t2"]},
+            "pvalues": {"s1": 0.5},
+            "wilson": {"successes": 9, "total": 10},
+        },
+    )
+    assert res_ok["verdict"] == "PASS"
+    assert "tau2_pass_hat" in res_ok["statistical_tests"]
+    assert "hle_rmsce" in res_ok["statistical_tests"]
+
+    v_clean, r_clean = evaluate_run_fail_closed(telemetry_safety=_good_telemetry())
+    assert v_clean == "PASS" and r_clean == []
+
+    # Fail-closed checks with exact reason assertions
+    for expected_reason, bad_kw in (
+        ("max_temp_c_invalid_le_zero", {"telemetry_safety": {**_good_telemetry(), "max_temp_c": 0.0}}),
+        ("new_xids_gt_zero", {"telemetry_safety": {**_good_telemetry(), "new_xids": 1}}),
+        ("min_vram_free_mib_lt_600", {"telemetry_safety": {**_good_telemetry(), "min_vram_free_mib": 512}}),
+        ("telemetry_collector_failed", {"telemetry_safety": {**_good_telemetry(), "collector_ok": False}}),
+        ("cgroup_memory_high_not_max", {"telemetry_safety": {**_good_telemetry(), "host_proc": {"pid_changed": False, "max_vm_swap_mib": 0, "cgroup_memory_high": "64G"}}}),
+        ("cold_prefill_fallbacks_gt_zero", {"telemetry_safety": _good_telemetry(), "cold_prefill_fallbacks": 1}),
+        ("cached_tokens_mismatch", {"telemetry_safety": _good_telemetry(), "cached_tokens_mismatch": 2}),
+        ("missing_datasets:openai/mrcr", {"telemetry_safety": _good_telemetry(), "missing_datasets": ["openai/mrcr"]}),
+    ):
+        v, reasons = evaluate_run_fail_closed(**bad_kw)  # type: ignore[arg-type]
+        assert v == "NO_GO" and expected_reason in reasons
+
+    # CLI --mode run fails closed when dataset cache is missing
+    rc = run_tier_main(["--tier", "2", "--mode", "run", "--base-url", "https://127.0.0.1:18443/v1", "--cache-dir", str(tmp_path / "missing")])
+    assert rc == 1
+
+
+def test_manifest_track4_loaders_fail_hard_and_offline_judge(tmp_path: Path) -> None:
+    manifest = load_manifest_lock()
+    assert len(manifest["datasets"]) >= 40
+    assert len(TRACK4_SUITE_SPECS) >= 34
+    assert "terminal_bench_2" in HARBOR_SUITE_SPECS
+    assert "swe_bench_verified" in HARBOR_SUITE_SPECS
+
+    for loader in (
+        load_bbh_samples,
+        load_gsm8k_samples,
+        load_arc_challenge_samples,
+        load_bfcl_multiturn_samples,
+        load_cruxeval_samples,
+        load_hle_samples,
+        load_supergpqa_samples,
+        load_global_mmlu_lite_samples,
+        load_arabic_mmlu_samples,
+    ):
+        with pytest.raises(DatasetCacheMissingError):
+            loader(cache_root=tmp_path / "empty")
+
+    assert math.isclose(extract_hle_confidence("Answer: 42\nConfidence: 85%"), 0.85)
+    assert extract_hle_confidence("no confidence") is None
+
+    # Offline Tier-3 non-Qwen judge validation & Zero-NVML teardown script
+    qwen_file = tmp_path / "Qwen3-32B.gguf"
+    qwen_file.write_bytes(b"test")
+    with pytest.raises(ValueError, match="non-Qwen"):
+        validate_non_qwen_judge_model(qwen_file)
+
+    glm_file = tmp_path / "GLM-4.7-Flash.gguf"
+    glm_file.write_bytes(b"weights")
+    info = validate_non_qwen_judge_model(glm_file)
+    assert len(info["sha256"]) == 64
+
+    script = build_zero_nvml_judge_shell_script(
+        judge_model_path=str(glm_file),
+        responses_jsonl="/tmp/r.jsonl",
+        output_json="/tmp/out.json",
+        cuda_device="2",
+    )
+    assert "CUDA_VISIBLE_DEVICES=2" in script
+    assert "while kill -0" in script
+    with pytest.raises(ValueError):
+        build_zero_nvml_judge_shell_script(judge_model_path="x", responses_jsonl="y", output_json="z", cuda_device="0")
+
+    graded = grade_rubric_responses_offline(
+        [{"task_id": "hle_1", "suite": "hle", "deterministic_pass": True}],
+        judge_info=info,
+    )
+    assert graded["passed"] == 1 and graded["temperature"] == 0.0
