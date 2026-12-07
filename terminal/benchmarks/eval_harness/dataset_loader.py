@@ -1365,15 +1365,17 @@ def hydrate_ruler_cache(
 
     niah_src = niah_file.read_text(encoding="utf-8", errors="replace")
     m_needle = re.search(r'needle\s*=\s*"([^"]+)"', niah_src)
-    m_noise = re.search(r'noise_sentence\s*=\s*"([^"]+)"', niah_src)
+    m_noise = re.search(r'(?:haystack|noise_sentence)\s*=\s*"([^"]+)"', niah_src)
     if not m_needle or not m_noise:
-        raise DatasetCacheMissingError(f"Unable to parse needle/noise_sentence from {niah_file}")
+        raise DatasetCacheMissingError(f"Unable to parse needle/haystack from {niah_file}")
     needle_fmt = m_needle.group(1)
     filler_unit = m_noise.group(1) + " "
 
     words_raw = json.loads(words_file.read_text(encoding="utf-8"))
     if isinstance(words_raw, Mapping):
-        word_keys = [str(k) for k in words_raw.keys() if isinstance(k, str) and k.strip()]
+        word_keys = [str(v) for v in words_raw.values() if isinstance(v, str) and v.strip()] or [
+            str(k) for k in words_raw.keys() if isinstance(k, str) and k.strip()
+        ]
     elif isinstance(words_raw, list):
         word_keys = [str(k) for k in words_raw if isinstance(k, str) and k.strip()]
     else:
@@ -1395,6 +1397,8 @@ def hydrate_ruler_cache(
         half = repeats // 2
         ctx = (filler_unit * (half // 2)) + f"\n{n1}\n" + (filler_unit * (half // 2)) + f"\n{n2}\n" + (filler_unit * half)
         prompt = niah_template.format(type_needle_v="numbers", context=ctx[:target_chars], query=k1)
+        if v1 not in prompt or v2 not in prompt:
+            raise ValueError(f"RULER generated prompt truncated needle values at idx={idx}, rung={rung}")
         rows_lines.append(
             json.dumps(
                 {

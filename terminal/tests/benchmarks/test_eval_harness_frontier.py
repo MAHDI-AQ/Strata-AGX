@@ -580,15 +580,16 @@ def test_nolima_ruler_seccodebench_hydrators(tmp_path: Path) -> None:
     with pytest.raises(DatasetCacheMissingError):
         hydrate_ruler_cache(c_dir, repo_dir=r_repo, n_samples=2, rungs=(1000,))
     (r_repo / "scripts" / "data" / "synthetic" / "niah.py").write_text(
-        'needle = "One of the special magic {type_needle_v} for {key} is: {value}."\nnoise_sentence = "The grass is green."\n',
+        'needle = "One of the special magic {type_needle_v} for {key} is: {value}."\nhaystack = "The grass is green."\n',
         encoding="utf-8",
     )
     (r_repo / "scripts" / "data" / "synthetic" / "json" / "english_words.json").write_text(
-        json.dumps(["apple", "banana", "cherry"]),
+        json.dumps({"0": "apple", "1": "banana", "2": "cherry"}),
         encoding="utf-8",
     )
     hydrate_ruler_cache(c_dir, repo_dir=r_repo, n_samples=2, rungs=(1000,))
-    assert len(load_pinned_task_rows("nvidia/ruler", cache_root=c_dir)) == 2
+    r_rows = load_pinned_task_rows("nvidia/ruler", cache_root=c_dir)
+    assert len(r_rows) == 2 and "apple" in r_rows[0]["prompt"]
 
     # SecCodeBench (.git extraction)
     sc_repo = tmp_path / "sec-code-bench"
