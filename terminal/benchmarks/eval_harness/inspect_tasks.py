@@ -327,6 +327,7 @@ def deterministic_schema_scorer():
             payload,
             expected_schema=meta.get("json_schema"),
             allowed_tool_names=meta.get("allowed_tools"),
+            tool_schemas=meta.get("tool_schemas"),
         )
         return Score(value=CORRECT if ok else INCORRECT, answer=raw_out[:256])
 
@@ -477,6 +478,7 @@ def agx_tier2_bfcl_schema_task(cache_dir: str | None = None) -> Task:
             target="strict_schema",
             metadata={
                 "json_schema": r["json_schema"],
+                "tool_schemas": r.get("tool_schemas") or {},
                 "allowed_tools": [
                     str(t["name"]) for t in (r.get("tools") or ()) if isinstance(t, Mapping) and t.get("name")
                 ],
@@ -1504,6 +1506,7 @@ def agx_bfcl_multiturn_task(cache_dir: str | None = None, limit: int = 150) -> T
             metadata={
                 "category": r["category"],
                 "json_schema": r["json_schema"],
+                "tool_schemas": r.get("tool_schemas") or {},
                 "allowed_tools": [str(t["name"]) for t in r["tools"] if isinstance(t, Mapping) and t.get("name")],
             },
         )

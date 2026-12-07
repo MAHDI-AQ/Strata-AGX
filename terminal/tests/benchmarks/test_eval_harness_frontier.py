@@ -1106,3 +1106,75 @@ def test_stratified_default_limits_and_fail_closed_resume(tmp_path: Path) -> Non
     assert res["verdict"] == "PASS"
     assert res["execution"][0].get("resumed") is True
     assert len(ran_cmds) == 1 and any("t@b" in a for a in ran_cmds[0])
+
+
+def test_bfcl_python_type_schema_normalization_and_multitool_lookup(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_bfcl_multiturn_samples, load_manifest_lock
+    from benchmarks.eval_harness.scorecard_stats import validate_strict_json_or_tool_call
+
+    manifest = load_manifest_lock()
+    b_entry = manifest["datasets"]["gorilla-llm/bfcl"]
+    c_dir = tmp_path / "cache"
+    b_dir = c_dir / "gorilla-llm___bfcl" / str(b_entry["revision"])
+    b_dir.mkdir(parents=True, exist_ok=True)
+    (b_dir / "manifest_pin.json").write_text(
+        json.dumps({
+            "dataset_key": "gorilla-llm/bfcl",
+            "repo_id": b_entry["repo_id"],
+            "revision": b_entry["revision"],
+            "source_type": b_entry["source_type"],
+        }),
+        encoding="utf-8",
+    )
+    (b_dir / "data.jsonl").write_text(
+        json.dumps({
+            "id": "exec_multiple_0",
+            "question": [[{"role": "user", "content": "Compute binomial(20, 5, 1/6)"}]],
+            "function": [
+                {
+                    "name": "get_weather_data",
+                    "parameters": {
+                        "type": "dict",
+                        "properties": {"coordinates": {"type": "tuple", "items": {"type": "float"}}},
+                        "required": ["coordinates"],
+                    },
+                },
+                {
+                    "name": "calc_binomial_probability",
+                    "parameters": {
+                        "type": "dict",
+                        "properties": {
+                            "n": {"type": "int"},
+                            "k": {"type": "int"},
+                            "p": {"type": "float"},
+                            "cumulative": {"type": "bool"},
+                        },
+                        "required": ["n", "k", "p"],
+                    },
+                },
+            ],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    rows = load_bfcl_multiturn_samples(cache_root=c_dir, limit=10)
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["json_schema"]["type"] == "object"
+    assert r["tool_schemas"]["calc_binomial_probability"]["properties"]["p"]["type"] == "number"
+    assert r["tool_schemas"]["calc_binomial_probability"]["properties"]["n"]["type"] == "integer"
+
+    ok = validate_strict_json_or_tool_call(
+        {
+            "content": "",
+            "tool_calls": [
+                {
+                    "name": "calc_binomial_probability",
+                    "arguments": json.dumps({"n": 20, "k": 5, "p": 0.16666666666666666}),
+                }
+            ],
+        },
+        expected_schema=r["json_schema"],
+        allowed_tool_names=["get_weather_data", "calc_binomial_probability"],
+        tool_schemas=r["tool_schemas"],
+    )
+    assert ok is True
