@@ -1238,6 +1238,7 @@ def test_vsc1_to_vsc8_scorers_and_suite_vision(tmp_path: Path) -> None:
         # V-SC5: BigO(Bench)
         bo = deterministic_bigobench_scorer()
         assert (await bo(_state("Final Answer: O(n log n)"), Target("O(nlogn)"))).value == CORRECT
+        assert (await bo(_state("Final Answer: O(n log(n))"), Target("O(nlogn)"))).value == CORRECT
         assert (await bo(_state("Final Answer: O(n^2)"), Target("O(n**2)"))).value == CORRECT
         assert (await bo(_state("Final Answer: O(m + n)"), Target("O(n+m)"))).value == CORRECT
 
@@ -1306,3 +1307,33 @@ def test_vcpp1_polyglot_test_suite_and_vcpp2_multiple_preamble(tmp_path: Path) -
         )
     )
     assert res.value == CORRECT
+
+    # Reversed 2-block Exercism C++ with #if !defined header
+    from benchmarks.eval_harness.inspect_tasks import deterministic_polyglot_exec_scorer
+    poly_dir = tmp_path / "poly_rev"
+    (poly_dir / "test").mkdir(parents=True)
+    (poly_dir / "add_one.h").write_text("#if !defined(ADD_ONE_H)\n#define ADD_ONE_H\n#endif", encoding="utf-8")
+    (poly_dir / "add_one.cpp").write_text('#include "add_one.h"\n', encoding="utf-8")
+    (poly_dir / "add_one_test.cpp").write_text('#include "add_one.h"\n#include <cassert>\nint main() { assert(add_one(2) == 3); return 0; }\n', encoding="utf-8")
+    (poly_dir / "test" / "tests-main.cpp").write_text("// empty main in add_one_test.cpp\n", encoding="utf-8")
+    sc_poly = deterministic_polyglot_exec_scorer()
+    rev_out = (
+        "```cpp\n#include \"add_one.h\"\nint add_one(int x) { return x + 1; }\n```\n"
+        "```cpp\n#if !defined(ADD_ONE_H)\n#define ADD_ONE_H\nint add_one(int x);\n#endif\n```"
+    )
+    res_poly = asyncio.run(
+        sc_poly(
+            SimpleNamespace(
+                output=SimpleNamespace(completion=rev_out),
+                metadata={
+                    "language": "cpp",
+                    "slug": "add-one",
+                    "exercise_dir": str(poly_dir),
+                    "stub_files": ["add_one.h", "add_one.cpp"],
+                    "test_files": ["add_one_test.cpp"],
+                },
+            ),
+            Target("polyglot_pass"),
+        )
+    )
+    assert res_poly.value == CORRECT

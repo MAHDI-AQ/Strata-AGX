@@ -420,12 +420,12 @@ def deterministic_bigobench_scorer():
         _, body, collapsed = extract_thinking_tokens_and_body(raw_out)
         if collapsed or not body.strip():
             return Score(value=INCORRECT, answer="")
-        matches = re.findall(r"O\([^\)\n]{1,64}\)", body, flags=re.IGNORECASE)
+        matches = re.findall(r"\bO\((?:[^()\n]|\([^()\n]*\)){1,64}\)", body, flags=re.IGNORECASE)
         if not matches:
             return Score(value=INCORRECT, answer=body[-120:])
         pred_canon = _canonicalize_bigo(matches[-1])
         tgt_raw = target.text if hasattr(target, "text") else str(target)
-        tgt_matches = re.findall(r"O\([^\)\n]{1,64}\)", tgt_raw, flags=re.IGNORECASE)
+        tgt_matches = re.findall(r"\bO\((?:[^()\n]|\([^()\n]*\)){1,64}\)", tgt_raw, flags=re.IGNORECASE)
         tgt_canon = _canonicalize_bigo(tgt_matches[-1] if tgt_matches else tgt_raw)
         return Score(value=CORRECT if pred_canon == tgt_canon else INCORRECT, answer=matches[-1])
 
@@ -472,7 +472,7 @@ def deterministic_polyglot_exec_scorer():
                 h_stubs = [s for s in stub_files if s.endswith(".h") or s.endswith(".hpp")]
                 if h_stubs and len(blocks) >= 2:
                     b0, b1 = blocks[0][1], blocks[1][1]
-                    if cpp_stubs and (f'#include "{h_stubs[0]}"' in b0) and ("#pragma once" in b1 or "#ifndef" in b1):
+                    if cpp_stubs and (f'#include "{h_stubs[0]}"' in b0) and (f'#include "{h_stubs[0]}"' not in b1):
                         h_code, cpp_code = b1, b0
                     else:
                         h_code, cpp_code = b0, b1
