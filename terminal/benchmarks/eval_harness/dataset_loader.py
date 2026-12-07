@@ -221,7 +221,8 @@ def _read_cached_rows(ds_dir: Path) -> list[dict[str, Any]]:
                 out_csv.extend(dict(row) for row in csv.DictReader(f))
         return out_csv
 
-    json_files = [jf for jf in (sorted(ds_dir.glob("*.json")) or sorted(ds_dir.rglob("*.json"))) if _is_data_json_file(jf)]
+    top_jsons = [jf for jf in sorted(ds_dir.glob("*.json")) if _is_data_json_file(jf)]
+    json_files = top_jsons or [jf for jf in sorted(ds_dir.rglob("*.json")) if _is_data_json_file(jf)]
     if json_files:
         out_json: list[dict[str, Any]] = []
         for jf in json_files:
@@ -326,11 +327,14 @@ def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -
         if "messages" not in row and "question" in row:
             q = row["question"]
             row["messages"] = q[0] if isinstance(q, list) and q and isinstance(q[0], list) else q
-        if "tools" not in row and "function" in row:
-            row["tools"] = row["function"]
-        if "json_schema" not in row and isinstance(row.get("tools"), list):
-            tools = row["tools"]
-            first_params = tools[0].get("parameters") if tools and isinstance(tools[0], Mapping) else None
+        if "tools" not in row:
+            if "function" in row:
+                row["tools"] = row["function"]
+            elif "involved_classes" in row:
+                row["tools"] = [{"name": str(c)} for c in (row.get("involved_classes") or [])]
+        if "json_schema" not in row:
+            tools = row.get("tools")
+            first_params = tools[0].get("parameters") if isinstance(tools, list) and tools and isinstance(tools[0], Mapping) else None
             row["json_schema"] = dict(first_params) if isinstance(first_params, Mapping) else {"type": "object"}
     return row
 
