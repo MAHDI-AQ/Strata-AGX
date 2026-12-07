@@ -181,10 +181,15 @@ def compare_greedy_outputs(
         else "FAIL"
     )
 
+    agx_sources = sorted(
+        {str(r.get("logprobs_source_field")) for r in agx_records if r.get("logprobs_source_field")}
+    )
+    logprobs_source_field = agx_sources[0] if len(agx_sources) == 1 else (",".join(agx_sources) if agx_sources else "content")
     return {
         "schema_version": "agx-native-parity-report/v1",
         "num_prompts": len(ref_records),
         "total_aligned_tokens": total_tokens,
+        "logprobs_source_field": logprobs_source_field,
         "nonfinite_count": nonfinite_count,
         "length_mismatch_count": length_mismatch_count,
         "top1_token_agreement": top1_agreement,
@@ -234,8 +239,17 @@ def _query_openai_greedy(
         payload = json.loads(resp.read().decode("utf-8"))
     choice = (payload.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
-    lps = ((choice.get("logprobs") or {}).get("content")) or []
-    return {"text": str(msg.get("content") or ""), "logprobs": lps}
+    lp_obj = choice.get("logprobs") or {}
+    if lp_obj.get("content"):
+        lps = lp_obj["content"]
+        lp_source = "content"
+    elif lp_obj.get("reasoning_content"):
+        lps = lp_obj["reasoning_content"]
+        lp_source = "reasoning_content"
+    else:
+        lps = []
+        lp_source = "none"
+    return {"text": str(msg.get("content") or ""), "logprobs": lps, "logprobs_source_field": lp_source}
 
 
 def build_parity_dry_plan(
