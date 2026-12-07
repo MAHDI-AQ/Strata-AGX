@@ -535,6 +535,7 @@ def find_qps_knee(
     unloaded_qps: float = 0.05,
     coarse_rates: Sequence[float] = (0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00),
     max_step_qps: float = 0.05,
+    on_point: Callable[[dict[str, Any], Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Coarse-to-fine bisection (step <= 0.05 QPS) locating exact QPS_knee."""
     if max_step_qps > 0.05 or max_step_qps <= 0.0:
@@ -543,6 +544,8 @@ def find_qps_knee(
     history: list[dict[str, Any]] = []
     unloaded = evaluate_rate_fn(unloaded_qps)
     history.append(unloaded)
+    if on_point is not None:
+        on_point(unloaded, {"unloaded": unloaded, "evaluated_points": list(history)})
     if not is_knee_admissible(unloaded, unloaded):
         return {
             "qps_knee": 0.0,
@@ -559,6 +562,8 @@ def find_qps_knee(
     for r in sorted(set(float(x) for x in coarse_rates if float(x) > unloaded_qps)):
         pt = evaluate_rate_fn(r)
         history.append(pt)
+        if on_point is not None:
+            on_point(pt, {"unloaded": unloaded, "evaluated_points": list(history)})
         if is_knee_admissible(pt, unloaded):
             low_pass = r
             best_pass = pt
@@ -573,6 +578,8 @@ def find_qps_knee(
                 break
             pt = evaluate_rate_fn(mid)
             history.append(pt)
+            if on_point is not None:
+                on_point(pt, {"unloaded": unloaded, "evaluated_points": list(history)})
             if is_knee_admissible(pt, unloaded):
                 low_pass = mid
                 best_pass = pt
@@ -1109,6 +1116,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--api-key-file", type=Path, help="Optional file containing gateway API key (never pass raw key on CLI)")
     ap.add_argument("--qps", type=float, default=0.50)
     ap.add_argument("--unloaded-qps", type=float, default=0.05)
+    ap.add_argument("--coarse-rates", default="0.10,0.25,0.50,0.75,1.00,1.50,2.00", help="Comma-separated coarse QPS grid")
     ap.add_argument("--steady-requests", type=int, default=100)
     ap.add_argument("--unloaded-requests", type=int, default=None, help="Steady requests for unloaded baseline (default min(steady_requests, 24))")
     ap.add_argument("--warmup-requests", type=int, default=30)
@@ -1146,6 +1154,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         api_key = os.environ["GPUSTACK_API_KEY"].strip()
 
     unloaded_n = int(args.unloaded_requests) if args.unloaded_requests is not None else min(int(args.steady_requests), 24)
+    coarse_rates = tuple(float(x.strip()) for x in str(args.coarse_rates).split(",") if x.strip())
 
     def _eval_one_rate(rate_qps: float, *, n_steady_override: int | None = None) -> dict[str, Any]:
         warmup_count = max(args.warmup_requests, profile.session_pool_size)
@@ -1239,7 +1248,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                     return _eval_one_rate(rate, n_steady_override=unloaded_n)
                 return _eval_one_rate(rate)
 
-            metrics = find_qps_knee(_knee_eval, unloaded_qps=float(args.unloaded_qps))
+            def _on_point(pt: dict[str, Any], state: Mapping[str, Any]) -> None:
+                adm = is_knee_admissible(pt, state["unloaded"])
+                print(
+                    f"[goodput] {profile.name} rate={pt['offered_qps']:.4f} "
+                    f"slo={pt['slo_attainment']:.3f} stab={pt['queue_stability_ratio']:.3f} "
+                    f"ttft_p95={pt['ttft_p95_ms']:.1f}ms itl_p95={pt['itl_p95_ms']:.1f}ms admissible={adm}",
+                    flush=True,
+                )
+                if args.output:
+                    partial_path = args.output.with_suffix(".partial.json")
+                    partial_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = partial_path.with_suffix(".partial.json.tmp")
+                    tmp_path.write_text(
+                        json.dumps({"workload": profile.name, **state}, indent=2),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_path, partial_path)
+
+            metrics = find_qps_knee(
+                _knee_eval,
+                unloaded_qps=float(args.unloaded_qps),
+                coarse_rates=coarse_rates,
+                on_point=_on_point,
+            )
             hw_safety = collector.stop()
             hw_ok = hw_safety.get("collector_ok") is True and hw_safety.get("pass") is True and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
             verdict = "CALIBRATION" if (metrics["qps_knee"] > 0.0 and hw_ok) else "FAIL"
