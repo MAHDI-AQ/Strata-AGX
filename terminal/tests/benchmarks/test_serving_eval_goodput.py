@@ -532,6 +532,25 @@ class TestStationarySoakAndVerdict(unittest.TestCase):
 
 
 
+
+    def test_w4_temporal_locality_h5_80_20_and_soak_bins(self) -> None:
+        w4 = WORKLOAD_PROFILES["W4"]
+        sched = generate_poisson_schedule(w4, 0.05, n_steady_requests=100, n_warmup_requests=30, seed=42, run_nonce="abc123")
+        warm_seeds = sched[:30]
+        steady = sched[30:]
+        self.assertEqual(len({r.session_id for r in warm_seeds}), 30)
+        self.assertTrue(all("w4_abc123_sess_" in r.session_id for r in sched))
+        self.assertTrue(all(r.neutral_tag.startswith("TAG_W4_") and "abc123" not in r.neutral_tag for r in sched))
+        hot_ids = {f"w4_abc123_sess_{k:03d}" for k in range(25, 30)}
+        hot_frac = sum(1 for r in steady if r.session_id in hot_ids) / len(steady)
+        self.assertGreaterEqual(hot_frac, 0.70)
+
+        soak = generate_stationary_soak_bins(0.06, n_bins=4, bin_seconds=300.0, seed=99, run_nonce="rk1")
+        b1 = [r for r in soak if r.bin_index == 1]
+        self.assertEqual(len(b1), 20)
+        self.assertTrue(all(300.0 <= r.arrival_offset_s < 600.0 for r in b1))
+        self.assertTrue(all("soak_rk1_sess_" in r.session_id for r in soak))
+
     def test_w3_cold_turns_target_32k_and_warmup_seeds_all_rungs(self) -> None:
         w3 = WORKLOAD_PROFILES["W3"]
         sched = generate_poisson_schedule(w3, 0.10, n_steady_requests=60, n_warmup_requests=12, seed=42)

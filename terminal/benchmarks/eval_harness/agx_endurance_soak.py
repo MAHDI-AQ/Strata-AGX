@@ -33,6 +33,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 import concurrent.futures
 import time
+import uuid
 from tools.eval_core.telemetry_collector import TelemetryCollector, query_exporter_9407
 from benchmarks.serving_eval.agx_stateful_goodput_sweep import (
     SessionPrefixStore,
@@ -255,7 +256,7 @@ def run_endurance_live(
 ) -> dict[str, Any]:
     """Run live concurrent W4 mixed-fleet endurance soak (`12` x 5m bins for `--hours 1`) with 20s telemetry."""
     clean_url = validate_gateway_base_url(base_url)
-    n_bins, sched = generate_endurance_schedule(qps, hours=hours, bin_seconds=bin_seconds, seed=seed)
+    n_bins, sched = generate_endurance_schedule(qps, hours=hours, bin_seconds=bin_seconds, seed=seed, run_nonce=uuid.uuid4().hex[:6])
     session_store = SessionPrefixStore(prompt_scale=1.0)
     max_workers = max(1, min(32, WORKLOAD_PROFILES["W4"].session_pool_size))
 
@@ -286,6 +287,8 @@ def run_endurance_live(
                         api_key,
                         item,
                         session_store=session_store,
+                        stall_timeout_s=90.0,
+                        total_timeout_s=240.0,
                         ca_cert_path=ca_cert_path,
                         insecure_tls=insecure_tls,
                     ),
