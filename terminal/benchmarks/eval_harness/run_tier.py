@@ -146,6 +146,8 @@ def _append_track4_wave_commands(
     ca_cert_path: Path | None,
     limit: int | None,
     local_lab_root: Path | None,
+    key_args: Sequence[str] = (),
+    tls_args: Sequence[str] = (),
 ) -> None:
     _BUILTIN_INSPECT_TARGETS: dict[str, tuple[str, ...]] = {
         "tau2_bench": ("inspect_evals/tau2_airline", "inspect_evals/tau2_retail", "inspect_evals/tau2_telecom"),
@@ -206,6 +208,7 @@ def _append_track4_wave_commands(
         )
 
     if "3A" in wave_filter:
+        ca_args = ["--ca-cert", str(ca_cert_path)] if ca_cert_path is not None else []
         commands.append(
             [
                 sys.executable,
@@ -215,6 +218,9 @@ def _append_track4_wave_commands(
                 "--model",
                 clean_model,
                 "--base-clone-4way",
+                *key_args,
+                *ca_args,
+                *tls_args,
                 "--output",
                 str(work_dir / "baseclone_4way_100k.json"),
             ]
@@ -412,6 +418,8 @@ def build_tier_execution_plan(
                 ca_cert_path=ca_cert_path,
                 limit=limit,
                 local_lab_root=local_lab_root,
+                key_args=key_args,
+                tls_args=tls_args,
             )
     elif tier == 3:
         if suite in ("core", "all"):
@@ -455,6 +463,8 @@ def build_tier_execution_plan(
                 ca_cert_path=ca_cert_path,
                 limit=limit,
                 local_lab_root=local_lab_root,
+                key_args=key_args,
+                tls_args=tls_args,
             )
     elif tier == 4:
         n_bins, sched = generate_endurance_schedule(soak_qps, hours=soak_hours)
