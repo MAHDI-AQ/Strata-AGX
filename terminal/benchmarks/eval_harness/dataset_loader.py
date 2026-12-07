@@ -84,23 +84,26 @@ def _dataset_cache_subdir(cache_root: Path, dataset_key: str, revision: str) -> 
     return cache_root / safe_key / revision
 
 
+def _has_readable_dataset_payload(ds_dir: Path) -> bool:
+    """Return True iff `ds_dir` holds actual readable data files (never README-only gated stubs)."""
+    if (ds_dir / "dataset_info.json").is_file():
+        return True
+    if any(p.is_file() for p in ds_dir.rglob("*.jsonl")):
+        return True
+    if any(p.is_file() for p in ds_dir.rglob("*.parquet")):
+        return True
+    return False
+
+
 def _resolve_hf_home_snapshot(repo_id: str, revision: str) -> Path | None:
-    """Resolve an existing offline HuggingFace hub snapshot under HF_HOME when cache_root lacks the dataset."""
+    """Resolve an exact-SHA offline HuggingFace hub snapshot under HF_HOME when cache_root lacks it."""
     hf_home = os.environ.get("HF_HOME", "").strip()
     if not hf_home or "/" not in repo_id:
         return None
     hub_dir = Path(hf_home).expanduser() / "hub" / f"datasets--{repo_id.replace('/', '--')}"
-    if not hub_dir.is_dir():
-        return None
     snap_exact = hub_dir / "snapshots" / revision
-    if snap_exact.is_dir() and any(snap_exact.rglob("*")):
+    if snap_exact.is_dir() and _has_readable_dataset_payload(snap_exact):
         return snap_exact
-    ref_main = hub_dir / "refs" / "main"
-    if ref_main.is_file():
-        ref_sha = ref_main.read_text(encoding="utf-8").strip()
-        snap_ref = hub_dir / "snapshots" / ref_sha
-        if snap_ref.is_dir() and any(snap_ref.rglob("*")):
-            return snap_ref
     return None
 
 

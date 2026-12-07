@@ -345,6 +345,20 @@ def test_hf_home_offline_fallback_and_fail_closed(tmp_path: Path, monkeypatch: p
     assert ds_dir == snap.parent
     assert entry["revision"] == rev
 
-    # Genuinely missing dataset still fails closed
+    # E1: README.md-only gated stub at exact SHA must fail closed
+    hle_rev = "5a81a4c7271a2a2a312b9a690f0c2fde837e4c29"
+    hle_stub = hf_home / "hub" / "datasets--cais--hle" / "snapshots" / hle_rev
+    hle_stub.mkdir(parents=True)
+    (hle_stub / "README.md").write_text("# gated", encoding="utf-8")
     with pytest.raises(DatasetCacheMissingError):
         resolve_pinned_dataset_dir("cais/hle", cache_root=tmp_path / "empty_cache")
+
+    # E2: Unpinned refs/main pointing to wrong SHA must fail closed
+    gsm_hub = hf_home / "hub" / "datasets--openai--gsm8k"
+    wrong_snap = gsm_hub / "snapshots" / ("deadbeef" * 5) / "data"
+    wrong_snap.mkdir(parents=True)
+    (wrong_snap / "test.parquet").write_bytes(b"PAR1")
+    (gsm_hub / "refs").mkdir(parents=True)
+    (gsm_hub / "refs" / "main").write_text("deadbeef" * 5, encoding="utf-8")
+    with pytest.raises(DatasetCacheMissingError):
+        resolve_pinned_dataset_dir("openai/gsm8k", cache_root=tmp_path / "empty_cache")
