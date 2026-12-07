@@ -122,6 +122,35 @@ except ImportError:  # pragma: no cover - host fallback when inspect_ai lives on
     INCORRECT = "I"
 
 
+
+_RAW_MEMORY_DATASET = MemoryDataset
+
+
+def _ensure_unique_sample_ids(samples: list[Sample]) -> list[Sample]:
+    """Disambiguate duplicate Sample.id values so Inspect AI never fails on repeated upstream IDs."""
+    seen: set[str] = set()
+    out: list[Sample] = []
+    for idx, s in enumerate(samples):
+        raw_id = str(getattr(s, "id", "") or f"sample_{idx}")
+        sid = raw_id
+        if sid in seen:
+            sid = f"{raw_id}__{idx}"
+            while sid in seen:
+                sid = f"{sid}_x"
+        seen.add(sid)
+        if sid != getattr(s, "id", None):
+            s = Sample(
+                id=sid,
+                input=s.input,
+                target=s.target,
+                metadata=dict(getattr(s, "metadata", None) or {}),
+            )
+        out.append(s)
+    return out
+
+
+def MemoryDataset(samples: list[Sample], name: str = "", **kwargs: Any) -> Any:  # type: ignore[no-redef]
+    return _RAW_MEMORY_DATASET(_ensure_unique_sample_ids(list(samples)), name=name, **kwargs)
 def _strip_markdown_fences(body: str) -> str:
     if "```" not in body:
         return body
