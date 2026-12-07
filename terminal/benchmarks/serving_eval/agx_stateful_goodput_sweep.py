@@ -32,6 +32,7 @@ import ssl
 import threading
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 import sys
@@ -296,6 +297,7 @@ def generate_poisson_schedule(
     n_warmup_requests: int = 30,
     ignore_eos: bool = True,
     seed: int = 42,
+    run_nonce: str = "",
 ) -> list[ScheduledRequest]:
     """Generate a deterministic, replayable Poisson schedule with pinned per-session rungs.
 
@@ -328,16 +330,32 @@ def generate_poisson_schedule(
     seeded_sessions: set[str] = set()
     n_rungs = len(profile.context_rungs_tokens)
 
+    hot_pool = list(range(max(0, profile.session_pool_size - 5), profile.session_pool_size))
+    cold_pool = list(range(0, max(0, profile.session_pool_size - 5)))
     for idx in range(total):
         t_cur += all_gaps[idx]
-        sess_num = idx % profile.session_pool_size
-        sid = f"{profile.name.lower()}_sess_{sess_num:03d}"
+        if idx >= effective_warmup and profile.session_pool_size >= 24 and cold_pool:
+            rel_i = idx - effective_warmup
+            if (rel_i % 5) != 4:
+                hot_step = rel_i - (rel_i // 5)
+                sess_num = hot_pool[hot_step % len(hot_pool)]
+            else:
+                sess_num = cold_pool[(rel_i // 5) % len(cold_pool)]
+        else:
+            sess_num = idx % profile.session_pool_size
+        sid = (
+            f"{profile.name.lower()}_{run_nonce}_sess_{sess_num:03d}"
+            if run_nonce
+            else f"{profile.name.lower()}_sess_{sess_num:03d}"
+        )
         tag = f"TAG_{profile.name}_{sess_num:03d}_{1000 + sess_num * 7}"
         ctx = profile.context_rungs_tokens[sess_num % n_rungs]
         delta = rng.randint(profile.delta_range_tokens[0], profile.delta_range_tokens[1])
         if sid not in seeded_sessions:
             is_warm = False
             seeded_sessions.add(sid)
+        elif idx >= effective_warmup and profile.session_pool_size >= 24 and cold_pool:
+            is_warm = ((idx - effective_warmup) % 5) != 4
         elif profile.cold_context_rungs_tokens:
             if ctx in profile.cold_context_rungs_tokens:
                 cold_rungs_count = sum(1 for r in profile.context_rungs_tokens if r in profile.cold_context_rungs_tokens)
@@ -611,42 +629,62 @@ def generate_stationary_soak_bins(
     n_bins: int = 12,
     bin_seconds: float = 300.0,
     seed: int = 20261202,
+    run_nonce: str = "",
 ) -> list[ScheduledRequest]:
     """Generate `n_bins` strictly stationary 5-min W4 bins with pinned per-session rungs.
 
-    - `W4.session_pool_size == 30 > 24` Tier 2 RAM slots forces continuous Tier 3 NVMe
-      eviction/hydration (`evictions_total > 0`), with `12/30 = 40% >= 30%` pinned `>320K`.
-    - Bin 0 (`min 0-5`) seeds all 30 sessions (`is_warm=False` on first appearance).
-    - Steady bins `1..n_bins-1` have 100% identical rung counts and 100% identical
-      `80% warm / 20% cold` mix across every bin, rotating cold turns across all 5 rungs.
+    - Bin 0 (`min 0-5`) seeds all 30 sessions (`sess_000..029`), ending with `H=5` hot set (`sess_025..029`).
+    - Steady bins `1..n_bins-1` size to `round(qps * bin_seconds)` (multiple of `n_rungs=5`), normalize
+      per-bin `Exp(qps)` offsets inside `[0, bin_seconds)` (zero tail stampede), and apply `80/20` `H=5`
+      temporal locality across all 5 rungs identically per bin.
     """
     if qps <= 0.0:
         raise ValueError("Soak qps must be > 0")
     w4 = WORKLOAD_PROFILES["W4"]
     pool_size = w4.session_pool_size
     n_rungs = len(w4.context_rungs_tokens)
-    raw_per_bin = max(pool_size, int(round(qps * bin_seconds)))
-    reqs_per_bin = ((raw_per_bin + n_rungs - 1) // n_rungs) * n_rungs
+    raw_steady = max(n_rungs, int(round(qps * bin_seconds)))
+    steady_per_bin = ((raw_steady + n_rungs - 1) // n_rungs) * n_rungs
+    hot_start = max(0, pool_size - n_rungs)
+    outer_count = max(n_rungs, ((max(1, int(round(0.20 * steady_per_bin))) + n_rungs - 1) // n_rungs) * n_rungs)
+    outer_count = min(steady_per_bin, outer_count) if steady_per_bin > n_rungs else 0
+    hot_count = steady_per_bin - outer_count
+
     all_reqs: list[ScheduledRequest] = []
     seeded_sessions: set[str] = set()
 
     for b_idx in range(n_bins):
         bin_rng = random.Random(seed + b_idx * 1009)
         t_offset = b_idx * bin_seconds
+        n_bin_reqs = steady_per_bin
+        gaps = [0.0 if j == 0 else bin_rng.expovariate(qps) for j in range(n_bin_reqs)]
+        gap_sum = sum(gaps)
+        max_span = max(0.5, bin_seconds - 1.0)
+        if gap_sum > max_span and gap_sum > 0.0:
+            scale = max_span / gap_sum
+            gaps = [g * scale for g in gaps]
         t_in_bin = 0.0
-        for j in range(reqs_per_bin):
-            if j > 0:
-                t_in_bin = min(bin_seconds - 0.01, t_in_bin + bin_rng.expovariate(qps))
-            sess_num = (b_idx * reqs_per_bin + j) % pool_size
-            sid = f"soak_sess_{sess_num:03d}"
+
+        for j in range(n_bin_reqs):
+            t_in_bin += gaps[j]
+            if b_idx == 0:
+                sess_num = (hot_start + j) % pool_size
+            elif (j % 5) != 4 or hot_start <= 0:
+                hot_idx = j - (j // 5)
+                sess_num = hot_start + (hot_idx % n_rungs)
+            else:
+                outer_idx = j // 5
+                hot_rem = (4 * (steady_per_bin // n_rungs)) % n_rungs
+                outer_base = (b_idx - 1) * n_rungs + hot_rem
+                sess_num = (outer_base + outer_idx) % hot_start
+            sid = f"soak_{run_nonce}_sess_{sess_num:03d}" if run_nonce else f"soak_sess_{sess_num:03d}"
             tag = f"NEUTRAL_TAG_{sess_num:03d}_{9100 + sess_num * 13}"
             rung = w4.context_rungs_tokens[sess_num % n_rungs]
             if sid not in seeded_sessions:
                 is_warm = False
                 seeded_sessions.add(sid)
             else:
-                # Stationary 80% warm / 20% cold across steady bins 1..n_bins-1, rotating cold across all 5 rungs
-                is_warm = ((j + (j // n_rungs)) % n_rungs) != 0
+                is_warm = (j % 5) != 4
             out_toks = bin_rng.choice((128, 256, 384, 512))
             delta = bin_rng.randint(w4.delta_range_tokens[0], w4.delta_range_tokens[1])
             all_reqs.append(
@@ -954,6 +992,8 @@ def _send_live_sse_request(
     stall_timeout_s: float = 45.0,
     total_timeout_s: float = 180.0,
     verify_tls: bool = False,
+    ca_cert_path: Path | None = None,
+    insecure_tls: bool = False,
 ) -> RequestOutcome:
     """Execute one bounded stateful SSE chat request via the GPUStack gateway."""
     url = f"{base_url}/chat/completions"
@@ -983,7 +1023,17 @@ def _send_live_sse_request(
             headers["Authorization"] = f"Bearer {api_key}"
 
         t0 = time.monotonic()
-        ctx = ssl._create_unverified_context() if (parsed.scheme == "https" and not verify_tls) else (ssl.create_default_context() if parsed.scheme == "https" else None)
+        resolved_ca = ca_cert_path
+        if resolved_ca is None and os.environ.get("AGX_GATEWAY_CA_CERT", "").strip():
+            resolved_ca = Path(os.environ["AGX_GATEWAY_CA_CERT"].strip())
+        ctx = None
+        if parsed.scheme == "https":
+            if insecure_tls or (not verify_tls and resolved_ca is None):
+                ctx = ssl._create_unverified_context()
+            elif resolved_ca is not None:
+                ctx = ssl.create_default_context(cafile=str(resolved_ca))
+            else:
+                ctx = ssl.create_default_context()
         conn = (
             http.client.HTTPSConnection(parsed.hostname, port, timeout=min(15.0, stall_timeout_s), context=ctx)
             if parsed.scheme == "https"
@@ -1181,6 +1231,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             n_warmup_requests=warmup_count,
             ignore_eos=True,
             seed=args.seed,
+            run_nonce=uuid.uuid4().hex[:6],
         )
         session_store = SessionPrefixStore(prompt_scale=1.0)
         max_workers = max(1, min(32, profile.session_pool_size))
@@ -1188,24 +1239,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         warmup_items = sched[:warmup_count]
         steady_items = sched[warmup_count:]
         outcomes: list[RequestOutcome] = []
+        flush_every = 8 if profile.session_pool_size >= 24 else 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=warmup_workers) as warm_pool:
-            warm_futs = [
-                (
-                    idx,
-                    warm_pool.submit(
-                        _send_live_sse_request,
-                        base_url,
-                        args.model,
-                        api_key,
-                        item,
-                        session_store=session_store,
-                        stall_timeout_s=90.0,
-                        total_timeout_s=240.0,
-                    ),
+            for idx, item in enumerate(warmup_items):
+                fut = warm_pool.submit(
+                    _send_live_sse_request,
+                    base_url,
+                    args.model,
+                    api_key,
+                    item,
+                    session_store=session_store,
+                    stall_timeout_s=90.0,
+                    total_timeout_s=240.0,
                 )
-                for idx, item in enumerate(warmup_items)
-            ]
-            for idx, fut in warm_futs:
                 out = fut.result(timeout=240.0)
                 if out.status_code != 200 or out.error is not None:
                     raise RuntimeError(
@@ -1214,6 +1260,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 out.is_warmup = True
                 outcomes.append(out)
+                if flush_every and (((idx + 1) % flush_every == 0) or (idx + 1 == len(warmup_items))):
+                    time.sleep(6.0)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
 
             if not wait_for_9407_drain(timeout_s=120.0, settle_s=2.0):
@@ -1230,6 +1278,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     api_key,
                     req_item,
                     session_store=session_store,
+                    stall_timeout_s=90.0,
+                    total_timeout_s=240.0,
                     verify_tls=False if args.insecure_tls else False,
                 )
                 steady_timings[rel_idx] = (t_arr_s, time.monotonic() - t_bench0)
