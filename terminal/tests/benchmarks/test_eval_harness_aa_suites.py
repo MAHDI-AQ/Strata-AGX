@@ -54,7 +54,7 @@ from benchmarks.eval_harness.parity_native_vs_agx import (
 )
 
 EXPECTED_AA_REVISIONS = {
-    "tiger-lab/mmlu-pro": ("huggingface", "TIGER-Lab/MMLU-Pro", "b189ec765aa7ed75c8acfea42df31fdae71f97be"),
+    "tiger-lab/mmlu-pro": ("huggingface", "TIGER-Lab/MMLU-Pro", "527feea0afed1de15a8c115abf7be4c912123315"),
     "huggingfaceh4/math-500": ("huggingface", "HuggingFaceH4/MATH-500", "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be"),
     "google/ifeval": ("huggingface", "google/IFEval", "966cd89545d6b6acfd7638bc708b98261ca58e84"),
     "evalplus/mbppplus": ("huggingface", "evalplus/mbppplus", "b2d74c91837c3f2a20c1299ae98133cbe7cfa077"),

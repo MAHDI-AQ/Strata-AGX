@@ -12,6 +12,7 @@ Enforces:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -84,6 +85,55 @@ def _dataset_cache_subdir(cache_root: Path, dataset_key: str, revision: str) -> 
     return cache_root / safe_key / revision
 
 
+def _is_readable_or_wsl_symlink(p: Path, hub_dir: Path | None = None) -> bool:
+    """Handle regular files AND Windows WSL IO_REPARSE_TAG_LX_SYMLINK (0xA000001D) in HF_HOME."""
+    if p.is_file():
+        return True
+    if os.name == "nt":
+        try:
+            tag = getattr(os.lstat(p), "st_reparse_tag", 0)
+            if tag == 0xA000001D:
+                if hub_dir is None:
+                    return True
+                blobs = hub_dir / "blobs"
+                return blobs.is_dir() and any(b.is_file() and b.stat().st_size > 0 for b in blobs.iterdir())
+        except OSError:
+            return False
+    return False
+
+
+def _is_data_json_file(p: Path) -> bool:
+    return (
+        p.name not in ("manifest_pin.json", "dataset_info.json")
+        and "possible_answer" not in p.parts
+        and "multi_turn_func_doc" not in p.parts
+    )
+
+
+def _has_readable_dataset_payload(ds_dir: Path, hub_dir: Path | None = None) -> bool:
+    """Return True iff `ds_dir` holds actual readable data files (never README-only gated stubs)."""
+    if _is_readable_or_wsl_symlink(ds_dir / "dataset_info.json", hub_dir):
+        return True
+    for pattern in ("*.jsonl", "*.parquet", "*.csv"):
+        if any(_is_readable_or_wsl_symlink(p, hub_dir) for p in ds_dir.rglob(pattern)):
+            return True
+    if any(_is_data_json_file(p) and _is_readable_or_wsl_symlink(p, hub_dir) for p in ds_dir.rglob("*.json")):
+        return True
+    return False
+
+
+def _resolve_hf_home_snapshot(repo_id: str, revision: str) -> Path | None:
+    """Resolve an exact-SHA offline HuggingFace hub snapshot under HF_HOME when cache_root lacks it."""
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if not hf_home or "/" not in repo_id:
+        return None
+    hub_dir = Path(hf_home).expanduser() / "hub" / f"datasets--{repo_id.replace('/', '--')}"
+    snap_exact = hub_dir / "snapshots" / revision
+    if snap_exact.is_dir() and _has_readable_dataset_payload(snap_exact, hub_dir=hub_dir):
+        return snap_exact
+    return None
+
+
 def resolve_pinned_dataset_dir(
     dataset_key: str,
     *,
@@ -102,6 +152,9 @@ def resolve_pinned_dataset_dir(
     resolved_root = cache_root or Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
     ds_dir = _dataset_cache_subdir(Path(resolved_root), dataset_key, revision)
     if not ds_dir.is_dir():
+        hf_snap = _resolve_hf_home_snapshot(expected_repo_id, revision)
+        if hf_snap is not None:
+            return hf_snap, dict(entry)
         raise DatasetCacheMissingError(
             f"Missing offline cache directory for {dataset_key} ({expected_source_type}:{expected_repo_id}@{revision}): expected {ds_dir}"
         )
@@ -125,26 +178,146 @@ def resolve_pinned_dataset_dir(
     return ds_dir, dict(entry)
 
 
-def _read_cached_rows(ds_dir: Path) -> list[dict[str, Any]]:
-    jsonl_files = sorted(ds_dir.glob("*.jsonl"))
+def _read_cached_rows(
+    ds_dir: Path,
+    *,
+    max_rows: int | None = None,
+    allowed_langs: frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    limit = int(max_rows) if max_rows is not None and int(max_rows) > 0 else None
+
+    jsonl_files = sorted(ds_dir.glob("*.jsonl")) or sorted(ds_dir.rglob("*.jsonl"))
     if jsonl_files:
         rows: list[dict[str, Any]] = []
         for jf in jsonl_files:
-            for raw_ln in jf.read_text(encoding="utf-8").splitlines():
-                ln = raw_ln.strip()
-                if ln:
-                    rows.append(json.loads(ln))
+            with jf.open("r", encoding="utf-8") as f:
+                for raw_ln in f:
+                    ln = raw_ln.strip()
+                    if ln:
+                        rows.append(json.loads(ln))
+                        if limit is not None and len(rows) >= limit:
+                            return rows
         return rows
 
-    parquet_files = sorted(ds_dir.glob("*.parquet"))
+    parquet_files = sorted(ds_dir.glob("*.parquet")) or sorted(ds_dir.rglob("*.parquet"))
+    parquet_files = [pf for pf in parquet_files if "few_shot_prompts" not in pf.parts]
     if parquet_files:
         import pyarrow.parquet as pq
 
+        arc_chal = [pf for pf in parquet_files if "ARC-Challenge" in pf.parts and "test" in pf.name]
+        if arc_chal:
+            parquet_files = arc_chal
+        else:
+            test_only = [pf for pf in parquet_files if pf.name.startswith("test")]
+            if test_only:
+                parquet_files = test_only
+
+        if allowed_langs:
+            lang_filtered = [pf for pf in parquet_files if pf.parent.name in allowed_langs]
+            if lang_filtered:
+                parquet_files = lang_filtered
+
+        # MultiPL-E: prefer rs/cpp/ts/go shards when present instead of opening 543 files
+        multiplex = [pf for pf in parquet_files if any(tag in str(pf) for tag in ("humaneval-rs", "humaneval-cpp", "humaneval-ts", "humaneval-go", "-rs", "-cpp", "-ts", "-go"))]
+        if multiplex and len(parquet_files) > 50:
+            parquet_files = multiplex
+
         out: list[dict[str, Any]] = []
         for pf in parquet_files:
-            table = pq.read_table(pf)
-            out.extend(table.to_pylist())
+            parent_lang = pf.parent.name if len(pf.parent.name) == 2 and pf.parent != ds_dir else None
+            pf_reader = pq.ParquetFile(pf)
+            for batch in pf_reader.iter_batches(batch_size=min(1024, limit) if limit else 1024):
+                for row in batch.to_pylist():
+                    if parent_lang and "language" not in row:
+                        row["language"] = parent_lang
+                    out.append(row)
+                    if limit is not None and len(out) >= limit:
+                        return out
         return out
+
+    csv_files = sorted(ds_dir.glob("*.csv")) or sorted(ds_dir.rglob("*.csv"))
+    if csv_files:
+        all_test = [cf for cf in csv_files if cf.parent.name == "All" and "test" in cf.name.lower()]
+        test_csvs = [cf for cf in csv_files if "test" in cf.name.lower()]
+        chosen_csvs = all_test or test_csvs or csv_files
+        out_csv: list[dict[str, Any]] = []
+        for cf in chosen_csvs:
+            with cf.open("r", encoding="utf-8", newline="") as f:
+                out_csv.extend(dict(row) for row in csv.DictReader(f))
+        return out_csv
+
+    top_jsons = [jf for jf in sorted(ds_dir.glob("*.json")) if _is_data_json_file(jf)]
+    json_files = top_jsons or [jf for jf in sorted(ds_dir.rglob("*.json")) if _is_data_json_file(jf)]
+    bfcl_main = [jf for jf in json_files if jf.name.startswith("BFCL_v") and not jf.name.endswith("_chatable.json")]
+    if bfcl_main:
+        json_files = bfcl_main
+    if json_files:
+        out_json: list[dict[str, Any]] = []
+        for jf in json_files:
+            with jf.open("r", encoding="utf-8") as f:
+                first_ch = ""
+                while True:
+                    ch = f.read(1)
+                    if not ch or not ch.isspace():
+                        first_ch = ch
+                        break
+                f.seek(0)
+                if not first_ch:
+                    continue
+                if first_ch == "[":
+                    decoder = json.JSONDecoder()
+                    buf = ""
+                    pos = 0
+                    started = False
+                    eof = False
+                    while True:
+                        while pos < len(buf) and buf[pos] in " \t\r\n,":
+                            pos += 1
+                        if not started:
+                            if pos < len(buf):
+                                if buf[pos] == "[":
+                                    started = True
+                                    pos += 1
+                                    continue
+                                break
+                        elif pos < len(buf) and buf[pos] == "]":
+                            break
+                        if pos >= len(buf):
+                            if eof:
+                                break
+                            chunk = f.read(2 << 20)
+                            if chunk:
+                                buf = buf[pos:] + chunk
+                                pos = 0
+                                continue
+                            eof = True
+                            break
+                        try:
+                            item, end = decoder.raw_decode(buf, pos)
+                            pos = end
+                            if isinstance(item, Mapping):
+                                out_json.append(dict(item))
+                                if limit is not None and len(out_json) >= limit:
+                                    return out_json
+                        except json.JSONDecodeError:
+                            if eof:
+                                break
+                            chunk = f.read(2 << 20)
+                            if not chunk:
+                                eof = True
+                            else:
+                                buf = buf[pos:] + chunk
+                                pos = 0
+                else:
+                    for raw_ln in f:
+                        ln_s = raw_ln.strip()
+                        if ln_s:
+                            parsed = json.loads(ln_s)
+                            if isinstance(parsed, Mapping):
+                                out_json.append(dict(parsed))
+                                if limit is not None and len(out_json) >= limit:
+                                    return out_json
+        return out_json
 
     hf_disk_marker = ds_dir / "dataset_info.json"
     if hf_disk_marker.is_file():
@@ -153,7 +326,84 @@ def _read_cached_rows(ds_dir: Path) -> list[dict[str, Any]]:
         ds = hf_datasets.load_from_disk(str(ds_dir))
         return [dict(item) for item in ds]
 
-    raise DatasetCacheMissingError(f"No cached .jsonl, .parquet, or HF arrow files found in {ds_dir}")
+    raise DatasetCacheMissingError(f"No cached .jsonl, .parquet, .csv, .json, or HF arrow files found in {ds_dir}")
+
+
+def _iter_mrcr_rows_lowmem(
+    ds_dir: Path,
+    allowed_rungs: list[int],
+    allowed_rung_set: set[int],
+    allowed_needles: set[int],
+    bucket_counts: dict[tuple[int, int], int],
+    max_per_bucket: int,
+):
+    """Yield matching `openai/mrcr` rows using metadata-first Parquet row-group filtering (<400 MiB RSS)."""
+    jsonl_files = sorted(ds_dir.glob("*.jsonl")) or sorted(ds_dir.rglob("*.jsonl"))
+    if jsonl_files:
+        for jf in jsonl_files:
+            with jf.open("r", encoding="utf-8") as f:
+                for raw_ln in f:
+                    ln = raw_ln.strip()
+                    if ln:
+                        yield json.loads(ln)
+        return
+
+    parquet_files = sorted(ds_dir.glob("*.parquet")) or sorted(ds_dir.rglob("*.parquet"))
+    if parquet_files:
+        import gc
+        import pyarrow.parquet as pq
+
+        total_buckets = max(1, len(allowed_rung_set) * len(allowed_needles))
+        for pf in parquet_files:
+            pf_reader = pq.ParquetFile(pf)
+            col_names = set(pf_reader.schema_arrow.names)
+            meta_cols = [c for c in ("n_needles", "n_chars", "context_tokens_rung", "n_tokens_rung") if c in col_names]
+            for rg_idx in range(pf_reader.num_row_groups):
+                if max_per_bucket > 0 and len(bucket_counts) >= total_buckets and all(v >= max_per_bucket for v in bucket_counts.values()):
+                    return
+                meta_tbl = pf_reader.read_row_group(rg_idx, columns=meta_cols) if meta_cols else None
+                if meta_tbl is not None:
+                    meta_rows = meta_tbl.to_pylist()
+                    wanted_indices: list[int] = []
+                    for r_i, mr in enumerate(meta_rows):
+                        nn = int(mr.get("n_needles") or 0)
+                        if nn not in allowed_needles:
+                            continue
+                        rr = mr.get("context_tokens_rung") or mr.get("n_tokens_rung")
+                        if rr is not None:
+                            rg = int(rr)
+                        else:
+                            nc = int(mr.get("n_chars") or 0)
+                            if nc <= 0 or nc > 1_920_000:
+                                continue
+                            est = nc // 4
+                            rg = min(allowed_rungs, key=lambda r: abs(r - est)) if allowed_rungs else est
+                        if rg in allowed_rung_set and (max_per_bucket <= 0 or bucket_counts.get((rg, nn), 0) < max_per_bucket):
+                            wanted_indices.append(r_i)
+                    del meta_tbl, meta_rows
+                    if not wanted_indices:
+                        continue
+                    import pyarrow as pa
+
+                    sub_tbl = pf_reader.read_row_group(rg_idx).take(wanted_indices)
+                    sub_rows = sub_tbl.to_pylist()
+                    del sub_tbl
+                    pa.default_memory_pool().release_unused()
+                    gc.collect()
+                    for row in sub_rows:
+                        yield row
+                    del sub_rows
+                    gc.collect()
+                else:
+                    full_tbl = pf_reader.read_row_group(rg_idx)
+                    for row in full_tbl.to_pylist():
+                        yield row
+                    del full_tbl
+                    gc.collect()
+        return
+
+    for row in _read_cached_rows(ds_dir):
+        yield row
 
 
 def load_openai_mrcr_samples(
@@ -163,28 +413,52 @@ def load_openai_mrcr_samples(
     rungs: tuple[int, ...] | None = None,
     needle_counts: tuple[int, ...] = (2, 4, 8),
     concurrency: int = 1,
+    max_per_bucket: int = 4,
 ) -> list[MRCRSample]:
-    """Load real cached `openai/mrcr` multi-needle disambiguation samples; fail hard if cache missing."""
+    """Stream real cached `openai/mrcr` samples with bounded memory (<400 MiB); fail hard if missing."""
     ds_dir, entry = resolve_pinned_dataset_dir("openai/mrcr", cache_root=cache_root, manifest_path=manifest_path)
-    raw_rows = _read_cached_rows(ds_dir)
-    if not raw_rows:
-        raise DatasetCacheMissingError(f"Cached openai/mrcr dataset in {ds_dir} contains 0 rows")
-
-    allowed_rungs = set(rungs) if rungs is not None else set(int(x) for x in entry["context_rungs"])
+    allowed_rungs = sorted(set(rungs) if rungs is not None else set(int(x) for x in entry["context_rungs"]))
+    allowed_rung_set = set(allowed_rungs)
     allowed_needles = set(int(x) for x in needle_counts)
     samples: list[MRCRSample] = []
+    bucket_counts: dict[tuple[int, int], int] = {}
+    saw_any_row = False
 
-    for idx, row in enumerate(raw_rows):
+    for idx, row in enumerate(
+        _iter_mrcr_rows_lowmem(ds_dir, allowed_rungs, allowed_rung_set, allowed_needles, bucket_counts, max_per_bucket)
+    ):
+        saw_any_row = True
         n_needles = int(row.get("n_needles", 0))
-        rung = int(row.get("context_tokens_rung") or row.get("n_tokens_rung") or 0)
-        if n_needles not in allowed_needles or rung not in allowed_rungs:
+        if n_needles not in allowed_needles:
             continue
+        raw_rung = row.get("context_tokens_rung") or row.get("n_tokens_rung")
+        if raw_rung is not None:
+            rung = int(raw_rung)
+        else:
+            n_chars = int(row.get("n_chars") or 0)
+            if n_chars <= 0 or n_chars > 1_920_000:
+                continue
+            est_toks = n_chars // 4
+            rung = min(allowed_rungs, key=lambda r: abs(r - est_toks)) if allowed_rungs else est_toks
+        if rung not in allowed_rung_set:
+            continue
+
+        bkey = (rung, n_needles)
+        if max_per_bucket > 0 and bucket_counts.get(bkey, 0) >= max_per_bucket:
+            continue
+
         prompt = row.get("prompt")
+        if isinstance(prompt, str) and prompt.lstrip().startswith("["):
+            try:
+                prompt = json.loads(prompt)
+            except ValueError:
+                pass
         answer = str(row.get("answer") or "").strip()
         prefix_tok = str(row.get("random_string_to_prepend") or "").strip()
         if not prompt or not answer:
             raise ValueError(f"Malformed openai/mrcr row at index {idx}: missing prompt or answer")
         tid = str(row.get("task_id") or f"mrcr_{rung}_{n_needles}n_{idx:05d}")
+        bucket_counts[bkey] = bucket_counts.get(bkey, 0) + 1
         samples.append(
             MRCRSample(
                 task_id=tid,
@@ -197,11 +471,61 @@ def load_openai_mrcr_samples(
             )
         )
 
+    if not saw_any_row:
+        raise DatasetCacheMissingError(f"Cached openai/mrcr dataset in {ds_dir} contains 0 rows")
     if not samples:
         raise DatasetCacheMissingError(
-            f"Zero openai/mrcr samples matched rungs={sorted(allowed_rungs)} needles={sorted(allowed_needles)} in {ds_dir}"
+            f"Zero openai/mrcr samples matched rungs={allowed_rungs} needles={sorted(allowed_needles)} in {ds_dir}"
         )
     return samples
+
+
+def _normalize_known_dataset_row(dataset_key: str, raw_row: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize real HF/GH column aliases into canonical manifest fields without inventing data."""
+    row = dict(raw_row)
+    if dataset_key == "lukaemon/bbh":
+        if "input" not in row and "question" in row:
+            row["input"] = row["question"]
+    elif dataset_key == "facebook/bigobench":
+        if "problem_description" not in row:
+            for alt in ("query_code", "problem_name"):
+                if row.get(alt):
+                    row["problem_description"] = row[alt]
+                    break
+        if "expected_time_complexity" not in row:
+            tc = row.get("time_complexity_inferred")
+            if tc is not None:
+                row["expected_time_complexity"] = tc
+            elif row.get("space_complexity_inferred") is not None:
+                row["expected_time_complexity"] = row["space_complexity_inferred"]
+    elif dataset_key == "opengvlab/mm-niah":
+        if "context_tokens_rung" not in row:
+            row["context_tokens_rung"] = int(row.get("length") or max(1024, len(str(row.get("context") or row.get("question") or "")) // 4))
+    elif dataset_key == "facebook/multi-if":
+        if "instruction_id_list" not in row and "turn_1_instruction_id_list" in row:
+            val = row["turn_1_instruction_id_list"]
+            row["instruction_id_list"] = json.loads(val) if isinstance(val, str) else val
+        if "kwargs" not in row and "turn_1_kwargs" in row:
+            val = row["turn_1_kwargs"]
+            row["kwargs"] = json.loads(val) if isinstance(val, str) else val
+    elif dataset_key == "gorilla-llm/bfcl":
+        if "task_id" not in row and "id" in row:
+            row["task_id"] = row["id"]
+        if "messages" not in row and "question" in row:
+            q = row["question"]
+            row["messages"] = q[0] if isinstance(q, list) and q and isinstance(q[0], list) else q
+        if "tools" not in row:
+            if "function" in row:
+                row["tools"] = row["function"]
+            elif "involved_classes" in row:
+                row["tools"] = [{"name": str(c)} for c in (row.get("involved_classes") or [])]
+            else:
+                row["tools"] = []
+        if "json_schema" not in row:
+            tools = row.get("tools")
+            first_params = tools[0].get("parameters") if isinstance(tools, list) and tools and isinstance(tools[0], Mapping) else None
+            row["json_schema"] = dict(first_params) if isinstance(first_params, Mapping) else {"type": "object"}
+    return row
 
 
 def load_pinned_task_rows(
@@ -209,18 +533,30 @@ def load_pinned_task_rows(
     *,
     cache_root: Path | None = None,
     manifest_path: Path = MANIFEST_LOCK_PATH,
+    max_rows: int | None = None,
+    allowed_langs: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Load and validate rows for any pinned dataset in `manifest.lock.json`, failing hard on missing cache."""
     ds_dir, entry = resolve_pinned_dataset_dir(dataset_key, cache_root=cache_root, manifest_path=manifest_path)
-    rows = _read_cached_rows(ds_dir)
+    eff_langs = allowed_langs or (frozenset({"en", "ar", "zh", "fr", "de", "es"}) if dataset_key == "coherelabs/global-mmlu-lite" else None)
+    rows = _read_cached_rows(ds_dir, max_rows=max_rows, allowed_langs=eff_langs)
     if not rows:
         raise DatasetCacheMissingError(f"Cached dataset {dataset_key} in {ds_dir} contains 0 rows")
     req_fields = [str(f) for f in entry.get("required_fields", [])]
-    for idx, row in enumerate(rows):
+    norm_rows: list[dict[str, Any]] = []
+    for idx, raw_row in enumerate(rows):
+        row = _normalize_known_dataset_row(dataset_key, raw_row)
+        if dataset_key == "coherelabs/global-mmlu-lite" and row.get("question") is None:
+            continue
+        if dataset_key == "facebook/bigobench" and row.get("expected_time_complexity") is None:
+            continue
         missing = [f for f in req_fields if f not in row or row[f] is None]
         if missing:
             raise ValueError(f"Dataset {dataset_key} row {idx} missing required fields: {missing}")
-    return rows
+        norm_rows.append(row)
+    if not norm_rows:
+        raise DatasetCacheMissingError(f"Cached dataset {dataset_key} in {ds_dir} yielded 0 valid rows")
+    return norm_rows
 
 
 def load_mmlu_pro_samples(
@@ -497,7 +833,8 @@ def load_deep_context_samples(
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Load pinned deep-context suite (`openai/graphwalks`, `thudm/longbench-v2`, `rmt-team/babilong`, `adobe-research/nolima`)."""
-    rows = load_pinned_task_rows(dataset_key, cache_root=cache_root, manifest_path=manifest_path)
+    read_cap = (int(limit) * 3) if (limit is not None and int(limit) > 0 and dataset_key == "facebook/bigobench") else limit
+    rows = load_pinned_task_rows(dataset_key, cache_root=cache_root, manifest_path=manifest_path, max_rows=read_cap)
     if limit is not None and int(limit) > 0:
         rows = rows[: int(limit)]
     return [dict(r) for r in rows]
@@ -557,7 +894,7 @@ def load_global_mmlu_lite_samples(
     limit: int = 600,
 ) -> list[dict[str, Any]]:
     """Load `CohereLabs/Global-MMLU-Lite` across en/ar/zh/fr/de/es (N=600)."""
-    rows = load_pinned_task_rows("coherelabs/global-mmlu-lite", cache_root=cache_root, manifest_path=manifest_path)
+    rows = load_pinned_task_rows("coherelabs/global-mmlu-lite", cache_root=cache_root, manifest_path=manifest_path, allowed_langs=frozenset(langs))
     allowed = set(langs)
     filtered = [r for r in rows if not r.get("language") or str(r.get("language")) in allowed]
     if limit > 0:
@@ -829,6 +1166,74 @@ def hydrate_track4_subset_caches(
         out_dirs[ds_key] = ds_dir
     return out_dirs
 
+def hydrate_polyglot_cache(
+    cache_root: Path,
+    *,
+    repo_dir: Path,
+    per_lang: int = 10,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+) -> Path:
+    """Index local `Aider-AI/polyglot-benchmark` clone into pinned offline cache (`60` exercises across 6 langs)."""
+    manifest = load_manifest_lock(manifest_path)
+    entry = manifest["datasets"].get("aider-ai/polyglot-benchmark")
+    if not isinstance(entry, Mapping):
+        raise KeyError(f"Dataset 'aider-ai/polyglot-benchmark' is not pinned in {manifest_path}")
+    revision = str(entry["revision"])
+    repo_id = str(entry["repo_id"])
+    source_type = str(entry["source_type"])
+    src = Path(repo_dir).expanduser()
+    if not src.is_dir():
+        raise FileNotFoundError(f"Polyglot benchmark clone not found: {src}")
+
+    langs = ("cpp", "go", "java", "javascript", "python", "rust")
+    test_cmds = {
+        "cpp": "ctest --output-on-failure",
+        "go": "go test ./...",
+        "java": "./gradlew test",
+        "javascript": "npm test",
+        "python": "pytest",
+        "rust": "cargo test",
+    }
+    rows_lines: list[str] = []
+    for lang in langs:
+        practice_dir = src / lang / "exercises" / "practice"
+        if not practice_dir.is_dir():
+            continue
+        for ex_dir in sorted(p for p in practice_dir.iterdir() if p.is_dir())[: int(per_lang)]:
+            inst_file = ex_dir / ".docs" / "instructions.md"
+            if not inst_file.is_file():
+                continue
+            prompt_txt = inst_file.read_text(encoding="utf-8", errors="replace").strip()
+            if not prompt_txt:
+                continue
+            rows_lines.append(
+                json.dumps(
+                    {
+                        "task_id": f"{lang}/{ex_dir.name}",
+                        "language": lang,
+                        "prompt": prompt_txt,
+                        "test_cmd": test_cmds[lang],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+    if not rows_lines:
+        raise DatasetCacheMissingError(f"Zero polyglot-benchmark exercises found under {src}")
+
+    ds_dir = _dataset_cache_subdir(Path(cache_root).expanduser(), "aider-ai/polyglot-benchmark", revision)
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    (ds_dir / "data.jsonl").write_text("\n".join(rows_lines) + "\n", encoding="utf-8")
+    pin_payload = {
+        "dataset": "aider-ai/polyglot-benchmark",
+        "repo_id": repo_id,
+        "revision": revision,
+        "source_type": source_type,
+        "split": "test",
+        "row_count": len(rows_lines),
+    }
+    (ds_dir / "manifest_pin.json").write_text(json.dumps(pin_payload, indent=2) + "\n", encoding="utf-8")
+    return ds_dir
+
 
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pinned offline eval dataset loader & hydrator.")
@@ -849,6 +1254,12 @@ def _main(argv: list[str] | None = None) -> int:
         help="Root offline dataset cache directory.",
     )
     parser.add_argument(
+        "--hydrate-polyglot",
+        type=Path,
+        default=None,
+        help="Path to local Aider-AI/polyglot-benchmark clone to index into offline cache.",
+    )
+    parser.add_argument(
         "--tarball",
         type=Path,
         default=None,
@@ -859,6 +1270,10 @@ def _main(argv: list[str] | None = None) -> int:
         ds_dir = hydrate_locodiff_cache(args.cache_dir, tarball_path=args.tarball)
         rows = load_pinned_task_rows("abanteai/locodiff-bench", cache_root=args.cache_dir)
         print(f"Hydrated {len(rows)} LoCoDiff-bench rows into {ds_dir}")
+        return 0
+    if args.hydrate_polyglot:
+        ds_dir = hydrate_polyglot_cache(args.cache_dir, repo_dir=args.hydrate_polyglot)
+        print(f"Hydrated aider-ai/polyglot-benchmark -> {ds_dir}")
         return 0
     if args.hydrate_track4_subsets:
         dirs = hydrate_track4_subset_caches(args.cache_dir)

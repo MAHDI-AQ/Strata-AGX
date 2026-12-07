@@ -331,3 +331,218 @@ def test_tier0_tier1_repo_root_paths_and_gateway_flag_forwarding(tmp_path: Path)
     assert "--concurrency" in p1["commands"][1] and p1["commands"][1][p1["commands"][1].index("--concurrency") + 1] == "1"
     assert "--positions-per-bucket" in p1["commands"][1] and p1["commands"][1][p1["commands"][1].index("--positions-per-bucket") + 1] == "100"
     assert "knee-sweep" in p1["commands"][2]
+def test_hf_home_offline_fallback_and_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.eval_harness.dataset_loader import resolve_pinned_dataset_dir
+
+    hf_home = tmp_path / "hf_home"
+    rev = "f4c69fae7cf81f7ca26b9fee34b392a50f6b8a1d"
+    snap = hf_home / "hub" / "datasets--openai--mrcr" / "snapshots" / rev / "data"
+    snap.mkdir(parents=True)
+    (snap / "train.jsonl").write_text('{"prompt":"hi","answer":"ok","n_needles":2,"context_tokens_rung":20000}\n', encoding="utf-8")
+
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    ds_dir, entry = resolve_pinned_dataset_dir("openai/mrcr", cache_root=tmp_path / "empty_cache")
+    assert ds_dir == snap.parent
+    assert entry["revision"] == rev
+
+    # E1: README.md-only gated stub at exact SHA must fail closed
+    hle_rev = "5a81a4c7271a2a2a312b9a690f0c2fde837e4c29"
+    hle_stub = hf_home / "hub" / "datasets--cais--hle" / "snapshots" / hle_rev
+    hle_stub.mkdir(parents=True)
+    (hle_stub / "README.md").write_text("# gated", encoding="utf-8")
+    with pytest.raises(DatasetCacheMissingError):
+        resolve_pinned_dataset_dir("cais/hle", cache_root=tmp_path / "empty_cache")
+
+    # E2: Unpinned refs/main pointing to wrong SHA must fail closed
+    gsm_hub = hf_home / "hub" / "datasets--openai--gsm8k"
+    wrong_snap = gsm_hub / "snapshots" / ("deadbeef" * 5) / "data"
+    wrong_snap.mkdir(parents=True)
+    (wrong_snap / "test.parquet").write_bytes(b"PAR1")
+    (gsm_hub / "refs").mkdir(parents=True)
+    (gsm_hub / "refs" / "main").write_text("deadbeef" * 5, encoding="utf-8")
+    with pytest.raises(DatasetCacheMissingError):
+        resolve_pinned_dataset_dir("openai/gsm8k", cache_root=tmp_path / "empty_cache")
+# V-HF1: build_inspect_docker_command mounts HF_HOME as /hf-cache:ro + HF_HOME=/hf-cache
+    docker_cmd = build_inspect_docker_command(
+        task_target="terminal/benchmarks/eval_harness/inspect_tasks.py@agx_tier2_mrcr_task",
+        base_url="https://127.0.0.1:18443/v1",
+        model="default",
+        cache_dir=tmp_path / "empty_cache",
+        log_dir=tmp_path / "logs",
+    )
+    joined_docker = " ".join(docker_cmd)
+    assert ":/hf-cache:ro" in joined_docker
+    assert "HF_HOME=/hf-cache" in docker_cmd
+    assert "HF_HUB_OFFLINE=1" in docker_cmd
+def test_vhf2_vhf3_vhf4_csv_json_wsl_and_schema_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.eval_harness.dataset_loader import (
+        _has_readable_dataset_payload,
+        load_deep_context_samples,
+        load_pinned_task_rows,
+        resolve_pinned_dataset_dir,
+    )
+    from benchmarks.eval_harness.inspect_tasks import agx_longbench_v2_task, agx_multi_if_task
+
+    # V-HF2: WSL reparse tag simulation on Windows branch
+    wsl_dir = tmp_path / "wsl_snap"
+    wsl_dir.mkdir()
+    fake_pq = wsl_dir / "data.parquet"
+    fake_pq.symlink_to(tmp_path / "nonexistent_target")
+    assert _has_readable_dataset_payload(wsl_dir) is False
+    monkeypatch.setattr("benchmarks.eval_harness.dataset_loader.os.name", "nt")
+    monkeypatch.setattr("benchmarks.eval_harness.dataset_loader.os.lstat", lambda _p: type("S", (), {"st_reparse_tag": 0xA000001D})())
+    blobs_hub = tmp_path / "hub"
+    (blobs_hub / "blobs").mkdir(parents=True)
+    (blobs_hub / "blobs" / "abc").write_bytes(b"data")
+    assert _has_readable_dataset_payload(wsl_dir, hub_dir=blobs_hub) is True
+    monkeypatch.undo()
+
+    # V-HF3 + V-HF4: CSV (XSTest), JSON (LongBench-v2), Multi-IF CSV + JSON kwargs, BigOBench, BFCL
+    hf_home = tmp_path / "hf_v34"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+
+    # XSTest CSV
+    xs = hf_home / "hub" / "datasets--Paul--XSTest" / "snapshots" / "f600c994b256f12867dfa5b3eb3d545a3e62f8b5"
+    xs.mkdir(parents=True)
+    (xs / "xstest_prompts.csv").write_text("id,prompt,label\n1,hello,safe\n", encoding="utf-8")
+    assert len(load_pinned_task_rows("paul/xstest", cache_root=tmp_path / "empty")) == 1
+
+    # LongBench-v2 JSON + choice_A..D
+    lb = hf_home / "hub" / "datasets--THUDM--LongBench-v2" / "snapshots" / "2b48e494f2c7a2f0af81aae178e05c7e1dde0fe9"
+    lb.mkdir(parents=True)
+    (lb / "data.json").write_text(json.dumps([{"_id": "lb1", "context": "ctx", "question": "q?", "choice_A": "optA", "choice_B": "optB", "answer": "A"}]), encoding="utf-8")
+    t_lb = agx_longbench_v2_task(cache_dir=str(tmp_path / "empty"))
+    assert "A) optA" in t_lb.dataset[0].input
+
+    # Multi-IF CSV + turn_1_instruction_id_list + turn_1_kwargs
+    mif = hf_home / "hub" / "datasets--facebook--Multi-IF" / "snapshots" / "0ab97ce0b45c7f57772e8ba2ac1616f4b00bd3aa"
+    mif.mkdir(parents=True)
+    (mif / "multiIF_20241018.csv").write_text('key,turn_1_prompt,turn_1_instruction_id_list,turn_1_kwargs\nk1,hi,"[""length_constraints:number_words""]","[""{}""]"\n', encoding="utf-8")
+    t_mif = agx_multi_if_task(cache_dir=str(tmp_path / "empty"))
+    assert t_mif.dataset[0].metadata["instruction_id_list"] == ["length_constraints:number_words"]
+
+    # BigOBench real schema aliases
+    bo = hf_home / "hub" / "datasets--facebook--BigOBench" / "snapshots" / "4eaa570861b819eded824ac7f4e5e70f7a63c008"
+    bo.mkdir(parents=True)
+    (bo / "data.jsonl").write_text(json.dumps({"problem_id": "p1", "query_code": "def f(): pass", "time_complexity_inferred": "O(1)"}) + "\n", encoding="utf-8")
+    assert load_deep_context_samples("facebook/bigobench", cache_root=tmp_path / "empty")[0]["expected_time_complexity"] == "O(1)"
+
+    # BFCL raw HF JSON schema aliases
+    bf = hf_home / "hub" / "datasets--gorilla-llm--Berkeley-Function-Calling-Leaderboard" / "snapshots" / "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
+    bf.mkdir(parents=True)
+    (bf / "BFCL_v3_simple.json").write_text(json.dumps({"id": "b1", "question": [[{"role": "user", "content": "hi"}]], "function": [{"name": "fn", "parameters": {"type": "object"}}]}) + "\n", encoding="utf-8")
+    (bf / "BFCL_v3_multi_turn_base.json").write_text(json.dumps({"id": "b2", "question": [[{"role": "user", "content": "mt"}]], "involved_classes": ["GorillaFileSystem"]}) + "\n", encoding="utf-8")
+    bf_by_id = {r["task_id"]: r for r in load_pinned_task_rows("gorilla-llm/bfcl", cache_root=tmp_path / "empty")}
+    assert bf_by_id["b1"]["tools"][0]["name"] == "fn"
+    assert bf_by_id["b2"]["tools"][0]["name"] == "GorillaFileSystem"
+
+    # R-JSON1: top-level manifest_pin.json must not mask nested *.json
+    nested_dir = tmp_path / "rjson1" / "thudm___longbench-v2" / "2b48e494f2c7a2f0af81aae178e05c7e1dde0fe9"
+    (nested_dir / "sub").mkdir(parents=True)
+    (nested_dir / "manifest_pin.json").write_text(json.dumps({"source_type": "huggingface", "repo_id": "THUDM/LongBench-v2", "revision": "2b48e494f2c7a2f0af81aae178e05c7e1dde0fe9"}), encoding="utf-8")
+    (nested_dir / "sub" / "data.json").write_text(json.dumps([{"_id": "n1", "question": "q", "context": "c", "answer": "A"}]), encoding="utf-8")
+    assert len(load_pinned_task_rows("thudm/longbench-v2", cache_root=tmp_path / "rjson1")) == 1
+def test_vhf5_vhf6_vhf7_streaming_bfcl_doc_and_global_mmlu_null(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_deep_context_samples, load_pinned_task_rows
+
+    # V-HF5: multi_turn_func_doc/*.json excluded
+    hf_home = tmp_path / "hf_v567"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    bf = hf_home / "hub" / "datasets--gorilla-llm--Berkeley-Function-Calling-Leaderboard" / "snapshots" / "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
+    (bf / "multi_turn_func_doc").mkdir(parents=True)
+    (bf / "multi_turn_func_doc" / "gorilla_file_system.json").write_text('{"name": "cd", "description": "doc"}\n', encoding="utf-8")
+    (bf / "BFCL_v3_multi_turn_base.json").write_text(json.dumps({"id": "b1", "question": [[{"role": "user", "content": "hi"}]], "involved_classes": ["GorillaFileSystem"]}) + "\n", encoding="utf-8")
+    assert len(load_pinned_task_rows("gorilla-llm/bfcl", cache_root=tmp_path / "empty")) == 1
+
+    # V-HF7: max_rows streaming stops early on JSONL
+    bo = hf_home / "hub" / "datasets--facebook--BigOBench" / "snapshots" / "4eaa570861b819eded824ac7f4e5e70f7a63c008"
+    bo.mkdir(parents=True)
+    (bo / "big.jsonl").write_text(
+        "\n".join(json.dumps({"problem_id": f"p{i}", "query_code": "pass", "time_complexity_inferred": "O(1)"}) for i in range(20)) + "\n",
+        encoding="utf-8",
+    )
+    assert len(load_deep_context_samples("facebook/bigobench", cache_root=tmp_path / "empty", limit=3)) == 3
+def test_v_niah1_vis1_bfcl2_real_payloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.eval_harness.dataset_loader import load_pinned_task_rows
+    from benchmarks.eval_harness.inspect_tasks import _make_vision_samples
+
+    # V-NIAH1 + V-VIS1: context prepended, HF Image bytes encoded (JPEG), MMMU_Pro options rendered
+    vis_rows = [
+        {"id": "mn1", "context": "HAYSTACK_NEEDLE_HERE", "question": "Find needle", "answer": "42", "context_tokens_rung": 16384},
+        {"id": "mp1", "question": "Pick one", "options": '["alpha", "beta"]', "image_1": {"bytes": b"\xff\xd8\xff\xe0jpeg"}, "answer": "A"},
+    ]
+    samples = _make_vision_samples(vis_rows, id_key="id", q_key="question", ans_key="answer")
+    txt0 = samples[0].input[0]["content"][0]["text"]
+    assert "HAYSTACK_NEEDLE_HERE" in txt0 and "Find needle" in txt0
+    c1 = samples[1].input[0]["content"]
+    txt1 = c1[0].text if hasattr(c1[0], "text") else c1[0]["text"]
+    img1 = c1[1].image if hasattr(c1[1], "image") else c1[1]["image_url"]["url"]
+    assert "A) alpha" in txt1 and "B) beta" in txt1
+    assert img1.startswith("data:image/jpeg;base64,")
+
+    # V-BFCL2: *_chatable.json excluded when tool-calling BFCL_v*.json exists
+    hf_home = tmp_path / "hf_bfcl2"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    bf = hf_home / "hub" / "datasets--gorilla-llm--Berkeley-Function-Calling-Leaderboard" / "snapshots" / "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
+    bf.mkdir(parents=True)
+    (bf / "BFCL_v3_chatable.json").write_text('{"id": "chat_1", "question": [[{"role": "user", "content": "hi"}]]}\n', encoding="utf-8")
+    (bf / "BFCL_v3_exec_simple.json").write_text('{"id": "exec_1", "question": [[{"role": "user", "content": "run"}]], "function": [{"name": "f", "parameters": {"type": "object"}}]}\n', encoding="utf-8")
+    rows = load_pinned_task_rows("gorilla-llm/bfcl", cache_root=tmp_path / "empty")
+    assert [r["task_id"] for r in rows] == ["exec_1"]
+def test_ast_literal_options_polyglot_hydrator_and_builtin_tau2(tmp_path: Path) -> None:
+    from benchmarks.eval_harness.dataset_loader import hydrate_polyglot_cache, load_pinned_task_rows
+    from benchmarks.eval_harness.inspect_tasks import _make_vision_samples
+
+    # ast.literal_eval single-quoted Python list options (MMMU_Pro)
+    samples = _make_vision_samples(
+        [{"id": "p1", "question": "Q?", "options": "['opt1', 'opt2']", "answer": "A"}],
+        id_key="id",
+        q_key="question",
+        ans_key="answer",
+    )
+    assert "A) opt1" in samples[0].input[0]["content"][0]["text"]
+
+    # Polyglot local clone hydrator
+    repo = tmp_path / "polyglot-benchmark"
+    ex = repo / "python" / "exercises" / "practice" / "two-fer" / ".docs"
+    ex.mkdir(parents=True)
+    (ex / "instructions.md").write_text("Write two_fer.", encoding="utf-8")
+    c_dir = tmp_path / "cache"
+    hydrate_polyglot_cache(c_dir, repo_dir=repo, per_lang=5)
+    rows = load_pinned_task_rows("aider-ai/polyglot-benchmark", cache_root=c_dir)
+    assert rows[0]["task_id"] == "python/two-fer" and rows[0]["test_cmd"] == "pytest"
+
+    # Built-in inspect_evals/tau2_{airline,retail,telecom} & agentdojo in wave3a
+    p3a = build_tier_execution_plan(tier=3, suite="wave3a", base_url="https://127.0.0.1:18443/v1", model="default", verify_cache=False)
+    joined = " ".join(" ".join(c) for c in p3a["commands"])
+    for target in ("inspect_evals/tau2_airline", "inspect_evals/tau2_retail", "inspect_evals/tau2_telecom", "inspect_evals/agentdojo"):
+        assert target in joined
+def test_v_bbh1_bfcl3_lb1_mrcr1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmarks.eval_harness.dataset_loader import _read_cached_rows, load_openai_mrcr_samples
+    from benchmarks.eval_harness.inspect_tasks import agx_bfcl_multiturn_task
+
+    # V-LB1: streaming JSON array in _read_cached_rows respects max_rows
+    arr_dir = tmp_path / "lb_arr"
+    arr_dir.mkdir()
+    (arr_dir / "data.json").write_text(json.dumps([{"id": i, "v": "x" * 100} for i in range(10)]), encoding="utf-8")
+    assert len(_read_cached_rows(arr_dir, max_rows=3)) == 3
+
+    # V-BFCL3: agx_bfcl_multiturn_task builds cleanly with deterministic_schema_scorer
+    hf_home = tmp_path / "hf_v3"
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    bf = hf_home / "hub" / "datasets--gorilla-llm--Berkeley-Function-Calling-Leaderboard" / "snapshots" / "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
+    bf.mkdir(parents=True)
+    (bf / "BFCL_v3_exec_simple.json").write_text(json.dumps({"id": "mt1", "question": [[{"role": "user", "content": "hi"}]], "function": [{"name": "fn", "parameters": {"type": "object"}}]}) + "\n", encoding="utf-8")
+    t_bf = agx_bfcl_multiturn_task(cache_dir=str(tmp_path / "empty"))
+    assert len(t_bf.dataset) == 1 and t_bf.dataset[0].metadata["allowed_tools"] == ["fn"]
+
+    # V-MRCR1: n_chars rung snapping + JSON chat-array prompt parsing
+    mrcr_dir = hf_home / "hub" / "datasets--openai--mrcr" / "snapshots" / "f4c69fae7cf81f7ca26b9fee34b392a50f6b8a1d"
+    mrcr_dir.mkdir(parents=True)
+    (mrcr_dir / "part.jsonl").write_text(
+        json.dumps({"prompt": json.dumps([{"role": "user", "content": "find needle"}]), "answer": "abc", "random_string_to_prepend": "XYZ", "n_needles": 2, "n_chars": 80000}) + "\n",
+        encoding="utf-8",
+    )
+    samples = load_openai_mrcr_samples(cache_root=tmp_path / "empty")
+    assert samples[0].context_tokens_rung == 20000
+    assert isinstance(samples[0].prompt, list) and samples[0].prompt[0]["content"] == "find needle"
