@@ -224,7 +224,7 @@ def _append_track4_wave_commands(
             }
         extra_args: list[str] = []
         if suite_name == "agentdojo":
-            extra_args = ["-T", "with_sandbox_tasks=no"]
+            extra_args = ["-T", "with_sandbox_tasks=no", "--sandbox", "local"]
         elif suite_name == "tau2_bench":
             user_model = clean_model if clean_model.startswith(("openai/", "openai-api/")) else f"openai/{clean_model}"
             extra_args = ["--model-role", f"user={user_model}"]

@@ -1067,6 +1067,7 @@ def test_stratified_default_limits_and_fail_closed_resume(tmp_path: Path) -> Non
     assert dojo_cmd[dojo_cmd.index("--limit") + 1] == "200"
     assert dojo_cmd[dojo_cmd.index("--sample-shuffle") + 1] == "42"
     assert "-T" in dojo_cmd and dojo_cmd[dojo_cmd.index("-T") + 1] == "with_sandbox_tasks=no"
+    assert "--sandbox" in dojo_cmd and dojo_cmd[dojo_cmd.index("--sandbox") + 1] == "local"
     tau_cmd = [c for c in p_3a["commands"] if any("inspect_evals/tau2_airline" in a for a in c)][0]
     assert tau_cmd[tau_cmd.index("--limit") + 1] == "20"
     assert tau_cmd[tau_cmd.index("--sample-shuffle") + 1] == "42"
