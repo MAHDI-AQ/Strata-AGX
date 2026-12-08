@@ -468,6 +468,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         beta += (size_t) f * h_v;
         z += (size_t) f * S * h_v;
         y += (size_t) f * S * h_v;
+        if constexpr (Q) xq += (size_t) f * (size_t) (S * h_v / 32);
         T = meta->run_ntok[gi];
     } else if (grp.n > 0) {   // group blockIdx.y - its slot's state and its rows of the window's buffers
         const int gi = blockIdx.y;
@@ -477,7 +478,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         beta += (size_t) f * h_v;
         z += (size_t) f * S * h_v;
         y += (size_t) f * S * h_v;
-        if constexpr (ALL_OUT && Q) xq += (size_t) f * (size_t) (S * h_v / 32);
+        if constexpr (Q) xq += (size_t) f * (size_t) (S * h_v / 32);
         T = grp.ntok[gi];
         n_keep = grp.keep[gi];
     }
@@ -554,7 +555,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
             const float yv = __fmul_rn(oc * scale * gam, 1.0f / (1.0f + __expf(-zz)));
 #endif
             y[(size_t) t * value_dim + head * S + col] = yv;
-            if constexpr (Q) gdn_q8_1_store(xq, (size_t) (f + t - t_out_begin) * value_dim + head * S + col, yv);
+            if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
         }
     }
     if (!ALL_OUT && n_keep != nullptr && n > 0) {
