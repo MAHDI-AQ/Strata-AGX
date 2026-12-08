@@ -37,7 +37,7 @@ struct FusedGrArgs {
     bool q8_ieee = false;              ///< match quantize_q8_1_rows (IEEE a/b) instead of native_quantize_q8_1
     float* lo = nullptr;               ///< workspace, hc_lr floats
     float* rs = nullptr;               ///< workspace, hc floats
-    float* inject_out = nullptr;       ///< hc floats (when w_inject)
+    float* inject_out = nullptr;       ///< hc floats (when w_inject or q8_inject)
     float* mixed = nullptr;            ///< n_embd
     /// S23 experiment (STRATA_HC_Q8=1): the GGUF's Q8_0 projections (null: the BF16 ones above); fused_gr_read_multi
     /// only

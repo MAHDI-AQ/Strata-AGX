@@ -153,9 +153,9 @@ int main() {
     // Reference: GdnConvGroups + GdnGroups on active_S=5
     GdnConvGroups cg{};
     cg.n = 3;
-    cg.hist[0] = d_conv_ref + 2 * conv_floats; cg.first[0] = 0; cg.ntok[0] = 2;
-    cg.hist[1] = d_conv_ref + 0 * conv_floats; cg.first[1] = 2; cg.ntok[1] = 1;
-    cg.hist[2] = d_conv_ref + 3 * conv_floats; cg.first[2] = 3; cg.ntok[2] = 2;
+    cg.conv[0] = d_conv_ref + 2 * conv_floats; cg.first[0] = 0; cg.ntok[0] = 2;
+    cg.conv[1] = d_conv_ref + 0 * conv_floats; cg.first[1] = 2; cg.ntok[1] = 1;
+    cg.conv[2] = d_conv_ref + 3 * conv_floats; cg.first[2] = 3; cg.ntok[2] = 2;
     gdn_conv_l2_groups(cg, d_qkv, d_wc, d_h_ref, C, 2 * HK, 1e-6f, false, st);
 
     GdnGroups gg{};

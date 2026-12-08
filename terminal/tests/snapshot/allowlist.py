@@ -10,6 +10,7 @@ BY_DESIGN = {
     "port": "the app's engine listens on 18500, the Terminal's on 8080 (or --port)",
     "fit_max_tokens": "the app asks the engine to shorten a requested answer to the room left in the context (the agent asks for long answers)",
     "mcp": "the app keeps its tool-server settings in the run config",
+    "effort_position": "the app's Load writes \"end\" (the reasoning-effort override goes to the trailing turn, so changing the thinking effort mid-chat never flushes the cached conversation prefix; #458 / #7241); the Terminal keeps the engine's default \"start\" unless the config says otherwise (owner/app a0fb0aa89f)",
     "log": "the app writes the engine log into its install folder, the Terminal into the folder it was started in",
     "engine_ready_s": "how long the app waits for the engine to answer; the Terminal derives its own wait from the model's size",
     "args_derived": "launch's own bookkeeping stamp of the arguments it derived (a copy of args)",
@@ -28,5 +29,5 @@ MODELS_SCREEN = {
 #: The request-slot rule (CLEAN-1A item 1a.6, owner decision 11-07).  Not a difference to allow but a fact the golden files pin: with the plain Load following Auto, NVIDIA 72 GB
 #: runs DFlash2, which answers one request at a time, so the app writes no `parallel` and no `--batch ... --batch-mtp` there, exactly as the Models-screen Load always did.
 #: (On main the plain Load ran the MTP and wrote `parallel: 3`; that was a consequence of the missing drafter, not a policy.)  The app's own default of several request slots
-#: (apps/host/server/native-parallel.mjs) applies to a run that is not DFlash2; no cell of the matrix needs it.
+#: (app/host/server/native-parallel.mjs) applies to a run that is not DFlash2; no cell of the matrix needs it.
 REQUEST_SLOTS = "no cell writes `parallel` from either app entry point"

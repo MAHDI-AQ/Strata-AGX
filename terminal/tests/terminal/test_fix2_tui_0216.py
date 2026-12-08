@@ -300,7 +300,7 @@ class FakeDrafterRunner:
 
     def run(self) -> list[str]:
         want = {"data_dir": "D", "mode": "auto", "model_name": "m", "backend": "cuda", "archs": [], "family": "qwen", "klass": "other", "mtp_here": True, "args": []}
-        r = Runner(S.LaunchSettings(family="qwen", model="Q2_0"), catalog=catalog(HW_12), emit=lambda e: self.events.append(e.text))
+        r = Runner(S.LaunchSettings(family="qwen", model="Q2_0", drafting="dflash2"), catalog=catalog(HW_12), emit=lambda e: self.events.append(e.text))      # a named drafter: the explicit download these words are about (#7918: Auto only offers it)
         with mock.patch.object(runner, "read_config", return_value={}), mock.patch.object(Runner, "drafting_inputs", return_value=want), \
                 mock.patch.object(Runner, "drafting_signals", return_value={}), mock.patch.object(drafting, "needs_conversion", return_value=False), \
                 mock.patch.object(drafting, "needs_pack", return_value=self.stock_missing), mock.patch.object(drafting, "needs_tuned", return_value=self.tuned_missing), \
@@ -436,7 +436,7 @@ class S6Offline(Base):
             t = flat(app)
             self.assertIn("offline: nothing can be downloaded now. Missing:", t)
             self.assertIn("the model, 84 GB: put its files in a folder, then choose Use model files I already have", t)
-            self.assertIn("the DFlash2 drafter, 0.34 GB: copy both of its .pack files into the dflash2 folder of your data folder", t)
+            self.assertIn("the DFlash2 drafter, 0.34 GB: copy one of these files: qwen3.8-flash-next-dflash2.q4_0.pack", t)
             self.assertIn("the engine for your graphics card: install it from a file", t)
             self.assertNotIn("Strata downloads what is listed under Download first", t)
             self.assertIn("This computer is offline", t)
@@ -464,7 +464,7 @@ class S7OneTerm(unittest.TestCase):
 
     def test_a_failed_drafter_download_does_not_say_mtp(self):
         with Home():
-            r = Runner(S.LaunchSettings(family="qwen", model="Q2_0"), catalog=catalog(HW_12), emit=lambda e: None)
+            r = Runner(S.LaunchSettings(family="qwen", model="Q2_0", drafting="dflash2"), catalog=catalog(HW_12), emit=lambda e: None)
             want = {"data_dir": "D", "mode": "auto", "model_name": "m", "backend": "cuda", "archs": [], "family": "qwen", "klass": "other", "mtp_here": True, "args": []}
             with mock.patch.object(runner, "read_config", return_value={}), mock.patch.object(Runner, "drafting_inputs", return_value=want), \
                     mock.patch.object(Runner, "drafting_signals", return_value={}), mock.patch.object(drafting, "needs_conversion", return_value=False), \
@@ -523,15 +523,16 @@ class S9PlainStorage(Base):
             await goto(pilot, app, "save")
             lines = dict(app.screen.summary_lines())
             self.assertEqual(lines["Your files"], "/home/me/models/iq3 (used where they are)")
-            self.assertIn("(packs and the draft layer go here)", lines["Strata data"])
+            self.assertRegex(lines["Strata data"], r"\(packs and the (draft layer|DFlash2 drafter) go here\)")      # (0217 item 10: the drafter's own name)
             self.assertNotIn("Storage", lines)
         self.run_app(case)
 
-    def test_without_own_files_it_is_storage_as_before(self):
-        async def case(app, pilot, ctx):
+    def test_without_own_files_the_folder_has_the_same_name(self):
+        async def case(app, pilot, ctx):                  # (0217 item 8: it said "Storage" here and "Strata data" with own files)
             await goto(pilot, app, "save")
             lines = dict(app.screen.summary_lines())
-            self.assertIn("Storage", lines)
+            self.assertIn("Strata data", lines)
+            self.assertNotIn("Storage", lines)
             self.assertNotIn("Your files", lines)
         self.run_app(case)
 
