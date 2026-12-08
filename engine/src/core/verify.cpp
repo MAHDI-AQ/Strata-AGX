@@ -2926,6 +2926,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 if (brow_[tb + groups.group[j].first] == brow_[first]) ok = false;
                             if (!ok) break;
                             const auto& sx = slot_ss(first).qsa_states[qi];
+                            if (sx.idx_pooled_fp16) { ok = false; break; }
                             for (int j = 0; j < groups.ng; ++j) {
                                 const auto& prev = groups.group[j].buffers;
                                 if (prev.tail == sx.idx_tail || prev.dead == sx.idx_dead || prev.pooled == sx.idx_pooled ||
@@ -3186,7 +3187,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                if (batch_rec_ && !g_no_batch_kv && te - tb <= kKvAppendMaxGroups) {
+                if (batch_rec_ && !batch_meta_collapsed_ && !g_no_batch_kv && te - tb <= kKvAppendMaxGroups) {
                     KvAppendQ8Groups groups{};
                     bool ok = true;
                     for (int t = tb; t < te && ok;) {
@@ -3218,6 +3219,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 if (appended_q8_groups) {
                     // Already appended all slot runs in one launch.
+                } else if (batch_meta_collapsed_) {
+                    const int32_t* step_b = step_ + tb * kStepCount;
+                    const float* kc_b = kcur_ + tb * NKV * HD;
+                    const float* vc_b = vcur_ + tb * NKV * HD;
+                    if (st.kv_hybrid) {
+                        kv_append_q8_meta(d_batch_step_meta_, qsa_slot_row, step_b, kStepCount, kc_b, kc_b,
+                                          (int) (NKV * HD), n, true, s, cs);
+                        kv_append_q4_meta(d_batch_step_meta_, qsa_slot_row, step_b, kStepCount, n, true, vc_b, vc_b,
+                                          s, cs);
+                    } else if (st.kv_q4) {
+                        kv_append_q4_meta(d_batch_step_meta_, qsa_slot_row, step_b, kStepCount, n, false, kc_b, vc_b,
+                                          s, cs);
+                    } else if (st.kv_int8) {
+                        kv_append_q8_meta(d_batch_step_meta_, qsa_slot_row, step_b, kStepCount, kc_b, vc_b,
+                                          (int) (NKV * HD), n, false, s, cs);
+                    }
                 } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;

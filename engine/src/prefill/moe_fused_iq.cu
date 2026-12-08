@@ -4077,6 +4077,10 @@ bool staged_blobs_ok(const Batch& b, const NativeGeom& g) {
     } else {
         for (int e = b.e0; e < b.e1; ++e) {
             const uint8_t* p = b.blob[e - b.e0];
+            if (p == nullptr) {
+                std::fprintf(stderr, "prefill fused experts (native): null device blob for expert %d\n", e);
+                std::exit(1);
+            }
             cudaPointerAttributes pa{};
             ft::BlobMem m = ft::BlobMem::kUnknown;
             if (cudaPointerGetAttributes(&pa, p) != cudaSuccess) cudaGetLastError();   // (not a pointer the driver knows: the launch's own error says so)
@@ -4505,6 +4509,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     g_dm16_used = false;
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
+    for (int e = b.e0; e < b.e1; ++e) {
+        if (b.blob[e - b.e0] == nullptr) {
+            std::fprintf(stderr, "prefill fused experts (native): null device blob for expert %d\n", e);
+            std::exit(1);
+        }
+    }
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     const bool t75_missing = d.t75 && !t75_pair_ok(d, g.gu_type, g.d_type);   // (Turing: an instance that was not set up would fail to launch)
@@ -4868,6 +4878,12 @@ bool native_wide() { const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws;
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
     if (b.e1 <= b.e0 || n <= 0) return;
+    for (int e = b.e0; e < b.e1; ++e) {
+        if (b.blob[e - b.e0] == nullptr) {
+            std::fprintf(stderr, "prefill fused experts (native): null device blob for expert %d\n", e);
+            std::exit(1);
+        }
+    }
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)

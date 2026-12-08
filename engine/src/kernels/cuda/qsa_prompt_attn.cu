@@ -3849,10 +3849,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
                 return launch_fp16_v3<true, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, qf, o16, ld16);
             }
         }
-    } else {
-        (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream;
     }
-#else
     static const bool pf_fuse_gate = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
