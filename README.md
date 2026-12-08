@@ -31,49 +31,34 @@
 
 ## Welcome & Highlights
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/strata_agx_welcome_highlights_dark.png">
-  <img src="docs/assets/strata_agx_welcome_highlights_light.png" alt="Strata-AGX Welcome & Highlights: 18,252 tok/s Cold Prefill, 113.5x Off-Box W1 Goodput, 14.53 GiB Idle Host RAM, and 91.21% Paired Parity" width="100%">
-</picture>
+[![Strata-AGX Welcome & Highlights: 18,252 tok/s Cold Prefill, 113.5x Off-Box W1 Goodput, 14.53 GiB Idle Host RAM, and 91.21% Paired Parity](docs/assets/strata_agx_welcome_highlights_dark.png#gh-dark-mode-only)](docs/assets/strata_agx_welcome_highlights_dark.png?raw=true#gh-dark-mode-only)[![Strata-AGX Welcome & Highlights: 18,252 tok/s Cold Prefill, 113.5x Off-Box W1 Goodput, 14.53 GiB Idle Host RAM, and 91.21% Paired Parity](docs/assets/strata_agx_welcome_highlights_light.png#gh-light-mode-only)](docs/assets/strata_agx_welcome_highlights_light.png?raw=true#gh-light-mode-only)
 
 <sub>Measured on 4× NVIDIA RTX 4090 (<code>sm_89</code>, 96 GiB VRAM, PCIe Gen4) serving Qwen3.8-Flash-Next <code>IQ3_S</code> (512K max context, 8 concurrent slots) through the OpenAI-compatible TLS gateway.</sub><br>
-<sub>Click any graphic below to expand it full-screen in GitHub's image viewer.</sub>
+<sub>Click any graphic (including this banner) to open the full-resolution 2× chart in native browser zoom.</sub>
 
 ### Performance & Latency
 
 Strata-AGX sustains 7,937–18,252 tok/s across 4K–320K cold prefills (5.21×–6.48× faster than upstream Vanilla `58ee32277`), cutting 262K cold TTFT from 95.21 s to 14.84 s and interactive tail ITL p95 from 178.9 ms to 9.78 ms.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/serving_prefill_and_latency_dark.png">
-  <img src="docs/assets/serving_prefill_and_latency_light.png" alt="Cold Prefill Scaling and Tail Latency: Upstream Vanilla vs Strata-AGX" width="100%">
-</picture>
+[![Cold Prefill Scaling and Tail Latency: Upstream Vanilla vs Strata-AGX](docs/assets/serving_prefill_and_latency_dark.png#gh-dark-mode-only)](docs/assets/serving_prefill_and_latency_dark.png?raw=true#gh-dark-mode-only)[![Cold Prefill Scaling and Tail Latency: Upstream Vanilla vs Strata-AGX](docs/assets/serving_prefill_and_latency_light.png#gh-light-mode-only)](docs/assets/serving_prefill_and_latency_light.png?raw=true#gh-light-mode-only)
 
 ### Concurrency, Goodput & Memory Footprint
 
 Under sustained multi-user load, Strata-AGX delivers 113.5× higher off-box AIPerf W1 goodput (89% vs 1% SLO attainment) and completes W2–W4 and BaseClone fan-out cleanly where upstream saturates or times out, while cutting idle host RAM by 34.57 GiB.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/serving_goodput_and_footprint_dark.png">
-  <img src="docs/assets/serving_goodput_and_footprint_light.png" alt="Serving Goodput, Host VmRSS Footprint, Fairness, and BaseClone" width="100%">
-</picture>
+[![Serving Goodput, Host VmRSS Footprint, Fairness, and BaseClone](docs/assets/serving_goodput_and_footprint_dark.png#gh-dark-mode-only)](docs/assets/serving_goodput_and_footprint_dark.png?raw=true#gh-dark-mode-only)[![Serving Goodput, Host VmRSS Footprint, Fairness, and BaseClone](docs/assets/serving_goodput_and_footprint_light.png#gh-light-mode-only)](docs/assets/serving_goodput_and_footprint_light.png?raw=true#gh-light-mode-only)
 
 ### Quantization Reference Anchor & Paired Equivalence
 
 Across 9 deterministic paired suites (n = 1,160), Strata-AGX matches or exceeds upstream Vanilla (91.21% vs 90.17%, 0/9 Benjamini-Hochberg regressions), confirming the small gap to published BF16 is strictly `IQ3_S` weight quantization rather than engine drift.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quality_anchor_and_paired_forest_dark.png">
-  <img src="docs/assets/quality_anchor_and_paired_forest_light.png" alt="Cited Quantization Reference Anchor and 9-Suite Paired Engine Equivalence" width="100%">
-</picture>
+[![Cited Quantization Reference Anchor and 9-Suite Paired Engine Equivalence](docs/assets/quality_anchor_and_paired_forest_dark.png#gh-dark-mode-only)](docs/assets/quality_anchor_and_paired_forest_dark.png?raw=true#gh-dark-mode-only)[![Cited Quantization Reference Anchor and 9-Suite Paired Engine Equivalence](docs/assets/quality_anchor_and_paired_forest_light.png#gh-light-mode-only)](docs/assets/quality_anchor_and_paired_forest_light.png?raw=true#gh-light-mode-only)
 
 ### Multi-Domain Frontier Capability Dashboard
 
 Across 10,561 evaluated instances spanning multimodal vision, agentic tool use, 64K–400K long context, and sandboxed code execution, Strata-AGX clears 29/33 frontier tracks with zero sanitizer errors and zero `sm_89` register spills.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/frontier_capability_bento_dark.png">
-  <img src="docs/assets/frontier_capability_bento_light.png" alt="Strata-AGX Multi-Domain Frontier Capability Dashboard" width="100%">
-</picture>
+[![Strata-AGX Multi-Domain Frontier Capability Dashboard](docs/assets/frontier_capability_bento_dark.png#gh-dark-mode-only)](docs/assets/frontier_capability_bento_dark.png?raw=true#gh-dark-mode-only)[![Strata-AGX Multi-Domain Frontier Capability Dashboard](docs/assets/frontier_capability_bento_light.png#gh-light-mode-only)](docs/assets/frontier_capability_bento_light.png?raw=true#gh-light-mode-only)
 
 ---
 
