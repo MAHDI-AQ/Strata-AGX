@@ -32,7 +32,64 @@ PYTHONPATH=terminal python3 terminal/benchmarks/serving_eval/agx_gateway_contrac
 
 ---
 
-## 2026-12-06: Paired Full-Split Parity & Multi-Epoch `inspect_evals` Scorecard
+## 2026-12-08: 4-Way Quality Proof, Fair `Vanilla 58ee32277` Serving Showdown &amp; Frontier Scorecard
+
+Provenance manifests (`<5 KB` JSON `agx-provenance-manifest/v2`), `serving_summary.json`, and primary cited sources (`agx-cited-sources/v2`) live in [results/2026-12-08/manifests/](results/2026-12-08/manifests/), [results/2026-12-08/serving_summary.json](results/2026-12-08/serving_summary.json), and [results/2026-12-08/sources.json](results/2026-12-08/sources.json).
+
+![Serving Speed Tiers: Upstream Vanilla vs Strata-AGX](assets/serving_speed_tiers_vanilla_vs_agx.svg)
+
+![4-Way Quality Proof: Native BF16 vs ISTA-DASLab IQ3_S vs Vanilla vs Strata-AGX](assets/4way_quality_bf16_iq3s_vanilla_agx.svg)
+
+![Strata-AGX Multi-Domain Frontier Scorecard](assets/frontier_eval_scorecard_2026_12_08.svg)
+
+### 1. 4-Way Quality Table (`Native BF16` vs. `ISTA-DASLab IQ3_S` vs. `Vanilla 58ee32277` vs. `Strata-AGX`)
+
+Unpublished upstream scores are marked `N/A` (never interpolated). Measured arms report 95% Wilson CIs and paired McNemar exact `p` + Benjamini-Hochberg FDR `q`.
+
+*Conservative `max_tokens` &amp; truncation disclosure: On the 6 new paired suites (`gsm8k`, `bbh`, `bfcl_multiturn`, `multipl_e`, `longbench_v2`, `graphwalks`), `Strata-AGX` ran with tighter `TRACK4_SUITE_SPECS` `max_tokens` (`2048/3072/4096` @ `0.40` reserve) vs. Vanilla `16384` @ `0.25` (AGX/Vanilla reasoning-token ratio `0.359×–0.905×`), with **`0/768` (`0.00%`) `finish_reason == "length"` truncations on both arms** (`Rule A PASS`).*
+
+| Suite | Common `N` | `Native BF16` (Cited) | `ISTA-DASLab IQ3_S` (Cited) | `Vanilla 58ee32277` (`IQ3_S`) | `Strata-AGX` (`IQ3_S`) | McNemar `p` / BH-FDR `q` |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `GPQA-Diamond` (`12-06`, `0.25`) | `198` | `91.7%` | `92.93%` | `87.88%` `[82.6, 91.7]` | **`88.38%`** `[83.2, 92.1]` (`91.08%` `3-ep`) | `p=1.000` / `q=1.000` |
+| `AIME 2025` (`12-06`) | `30` | `N/A` | `100.0%` | `86.67%` `[70.3, 94.7]` | **`90.00%`** `[74.4, 96.5]` (`98.89%` `3-ep`) | `p=1.000` / `q=1.000` |
+| `HumanEval` (`12-06`) | `164` | `N/A` | `N/A` | `96.34%` `[92.3, 98.3]` | **`98.17%`** `[94.8, 99.4]` | `p=0.375` / `q=1.000` |
+| `GSM8K` (`12-08`) | `200` | `N/A` | `N/A` | `96.50%` `[93.0, 98.3]` | **`98.00%`** `[95.0, 99.2]` | `p=0.250` / `q=1.000` |
+| `BBH` (`12-08`) | `200` | `N/A` | `N/A` | `74.50%` `[68.0, 80.0]` | **`76.00%`** `[69.6, 81.4]` | `p=0.453` / `q=1.000` |
+| `BFCL MultiTurn` (`12-08`) | `150` | `N/A` | `N/A` | **`98.67%`** `[95.3, 99.6]` | `97.33%` `[93.3, 99.0]` | `p=0.500` / `q=1.000` |
+| `MultiPL-E C++17` (`12-08`) | `160` | `N/A` | `N/A` | `93.12%` `[88.1, 96.1]` | **`93.75%`** `[88.9, 96.6]` | `p=1.000` / `q=1.000` |
+| `LongBench v2` (`12-08`) | `18`* | `N/A` | `N/A` | `50.00%` (`18/60` timeout) | **`61.11%`** `[38.6, 79.7]` | `p=0.625` / `q=1.000` |
+| `GraphWalks` (`12-08`) | `40` | `N/A` | `N/A` | **`100.00%`** `[91.2, 100.0]` | **`100.00%`** `[91.2, 100.0]` | `p=1.000` / `q=1.000` |
+| **POOLED (All `9` Suites)** | **`1,160`** | — | — | **`90.17%`** (`1,046/1,160`) | **`91.21%`** (`1,058/1,160`) | **`p=0.073` · `0/9` reg.** |
+
+### 2. Fair Serving Showdown (`R1–R7`: `Vanilla 58ee32277` vs. `Strata-AGX`)
+
+*Unsupported-flag disclosure: Vanilla `58ee32277` does not implement `9/56` production CLI flags, `162/225` `STRATA_*` env levers, or configurable `answer_room_reserve_frac` (`0.25` hardcoded vs. `0.40` prod), and ran with `--kv-resident 294912 --conversation-cache-mib 16384` (`16` slots) vs. `Strata-AGX` `--kv-resident 327680 --conversation-cache-mib 40960` (`24` slots; `18432` for `BaseClone 8×65K`). Failing/saturated Vanilla rungs are recorded verbatim as `SLO_SATURATED` or `TIMEOUT_SATURATED`.*
+
+| Regime | Workload / Metric | Upstream Vanilla (`58ee32277`) | `Strata-AGX` | Delta / Status |
+| --- | --- | --- | --- | --- |
+| **R1** | Cold Prefill Scaling (`4K–320K`, `cached=0`) | `1,522.7–2,817.7 tok/s` (`679.0 s` wall) | **`7,937.1–18,252.3 tok/s`** (`118.7 s` wall) | **`5.21×–6.48×`** (`A1->A2 +1.40%`) |
+| **R2** | `AIPerf W1` Decode Tail (`ITL p50 / p95`) | `87.85 ms / 178.88 ms` (`34.48 tok/s`) | **`6.21 ms / 9.78 ms`** (`44.97 tok/s`) | **`14.15× / 18.29×`** lower ITL |
+| **R3** | Scheduler Fairness (`MPD`, `TTFT p95`, `Jain's`) | `TIMEOUT_SATURATED` (`>60s` stall on `196K`) | **`11/11 PASS`** (`MPD 285.27`, `p95 1,053ms`, `J=0.996`) | AGX `PASS` / Vanilla `TIMEOUT_SATURATED` |
+| **R4** | On-Box Goodput Knees (`W1 / W2 / W3 / W4`) | `0.0 / 0.0 / TIMEOUT / TIMEOUT` | **`0.7188 / 0.5312 / 0.2500 / 0.0300 QPS`** | **`251.5×`** `W2` goodput; `W3/W4` AGX-only |
+| **R5** | Off-Box `AIPerf W1–W4` (`80/20` W4 fix) | `W1: 0.0033 QPS (1%)`; `W2–W4: TIMEOUT` | **`W1: 0.3716 (89%)`** · **`W2: 0.422 (88%)`** · **`W4: 0.027 (92%)`** | **`113.5×`** `W1` goodput; **`130.7×`** `TTFT p95` |
+| **R6** | `BaseClone` Fan-Out (`8×65K` &amp; `4×100K`) | `TIMEOUT_SATURATED` (both, `~1×` no clone) | **`4.13×`** (`8×65K`) &amp; **`8.30×`** (`4×100K`, `0` bleed) | `PASS` (`1.0` recall) vs `TIMEOUT_SATURATED` |
+| **R7** | Cold Boot / Idle `VmRSS` / `VmSwap` / Xids | `107.92 s` / `49.10 GiB` / `0` / `0` | **`82.79 s`** / **`14.53 GiB`** / `0` / `0` | **`1.30×`** boot / **`-34.57 GiB`** RSS (`-70.4%`) |
+
+### 3. Multi-Domain Frontier &amp; Agentic Scorecard (`Strata-AGX`)
+
+| Domain | Suites | Score (95% Wilson CI) | Notes |
+| --- | --- | --- | --- |
+| **Vision-5** | `HallusionBench` (`96.0%`), `OCRBench-v2` (`84.67%`), `MM-NIAH` (`83.75%`), `MathVista` (`80.67%`), `MMMU-Pro` (`79.0%`) | **`85.40%`** micro (`538/630`, `[82.43%, 87.94%]`) · `84.82%` macro | Real HF images attached |
+| **Long-Context (`64K–400K`)** | `BABILong` (`2048` tok, `89/120`), `GraphWalks` (`40/40`), `LongBench v2` (`18/18`) | **`74.17%`** (`[65.67%, 81.16%]`) · **`100.0%`** · **`61.11%`** | `0` truncations on `BABILong` |
+| **Agentic &amp; Coding** | `Terminal-Bench 2.0` (`Harbor`), `CRUXEval` (`Docker exec`), `BigOBench` (`deduped`) | **`10/10` (`100%`)** · **`52.75%`** (`211/400`) · **`43.0%`** (`43/100`, `[33.73%, 52.78%]`) | `91.9%` Harbor cache hit |
+| **AA-5/6 &amp; Gated** | `HLE` (Humanity's Last Exam) | `SKIPPED_HF_GATED` | Explicitly disclosed |
+| **Sanitizers &amp; Spills** | 4-tool `compute-sanitizer` + `check_cuda_spills.py` | **`28/28` &amp; `68/68` PASS / `0` spills** | `0` errors/hazards |
+
+---
+
+## Prior Verified Snapshots
+
+### 2026-12-06: Paired Full-Split Parity & Multi-Epoch `inspect_evals` Scorecard
 
 Provenance manifests (`<5 KB` JSON extracted via `publish_scorecard.py`) and cited external baselines are archived at [results/2026-12-06/manifests/](results/2026-12-06/manifests/) and [results/2026-12-06/sources.json](results/2026-12-06/sources.json).
 

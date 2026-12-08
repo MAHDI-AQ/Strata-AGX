@@ -196,7 +196,7 @@ def test_run_tier_mode_run_fail_closed_and_aa_wiring(tmp_path: Path) -> None:
     )
     joined_3b = "\n".join(" ".join(c) for c in p_3b["commands"])
     assert "agx_vision_mmmu_pro_task" in joined_3b
-    assert "terminal-bench-core==0.1.1" in joined_3b
+    assert "terminal-bench@2.0" in joined_3b
     assert "princeton-nlp/SWE-bench_Verified" in joined_3b
     assert "run_agent_trial.py" in joined_3b
 
@@ -472,9 +472,10 @@ def test_v_niah1_vis1_bfcl2_real_payloads(tmp_path: Path, monkeypatch: pytest.Mo
         {"id": "mp1", "question": "Pick one", "options": '["alpha", "beta"]', "image_1": {"bytes": b"\xff\xd8\xff\xe0jpeg"}, "answer": "A"},
     ]
     samples = _make_vision_samples(vis_rows, id_key="id", q_key="question", ans_key="answer")
-    txt0 = samples[0].input[0]["content"][0]["text"]
+    c0 = samples[0].input[0].content if hasattr(samples[0].input[0], "content") else samples[0].input[0]["content"]
+    txt0 = c0[0].text if hasattr(c0[0], "text") else c0[0]["text"]
     assert "HAYSTACK_NEEDLE_HERE" in txt0 and "Find needle" in txt0
-    c1 = samples[1].input[0]["content"]
+    c1 = samples[1].input[0].content if hasattr(samples[1].input[0], "content") else samples[1].input[0]["content"]
     txt1 = c1[0].text if hasattr(c1[0], "text") else c1[0]["text"]
     img1 = c1[1].image if hasattr(c1[1], "image") else c1[1]["image_url"]["url"]
     assert "A) alpha" in txt1 and "B) beta" in txt1
@@ -500,7 +501,9 @@ def test_ast_literal_options_polyglot_hydrator_and_builtin_tau2(tmp_path: Path) 
         q_key="question",
         ans_key="answer",
     )
-    assert "A) opt1" in samples[0].input[0]["content"][0]["text"]
+    c_p1 = samples[0].input[0].content if hasattr(samples[0].input[0], "content") else samples[0].input[0]["content"]
+    txt_p1 = c_p1[0].text if hasattr(c_p1[0], "text") else c_p1[0]["text"]
+    assert "A) opt1" in txt_p1
 
     # Polyglot local clone hydrator
     repo = tmp_path / "polyglot-benchmark"

@@ -20,6 +20,7 @@ import random
 import re
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -182,26 +183,42 @@ def _read_cached_rows(
     ds_dir: Path,
     *,
     max_rows: int | None = None,
+    per_file_cap: int | None = None,
+    dedup_key: str | None = None,
     allowed_langs: frozenset[str] | None = None,
     strip_keys: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     limit = int(max_rows) if max_rows is not None and int(max_rows) > 0 else None
+    file_limit = int(per_file_cap) if per_file_cap is not None and int(per_file_cap) > 0 else None
+    seen_dedup: set[str] = set()
 
     jsonl_files = sorted(ds_dir.glob("*.jsonl")) or sorted(ds_dir.rglob("*.jsonl"))
     if jsonl_files:
         rows: list[dict[str, Any]] = []
         for jf in jsonl_files:
+            file_count = 0
             with jf.open("r", encoding="utf-8") as f:
                 for raw_ln in f:
                     ln = raw_ln.strip()
                     if ln:
                         obj = json.loads(ln)
+                        if dedup_key and isinstance(obj, dict):
+                            dv = obj.get(dedup_key)
+                            if dv is not None:
+                                ds = str(dv).strip()
+                                if ds:
+                                    if ds in seen_dedup:
+                                        continue
+                                    seen_dedup.add(ds)
                         if strip_keys and isinstance(obj, dict):
                             for sk in strip_keys:
                                 obj.pop(sk, None)
                         rows.append(obj)
+                        file_count += 1
                         if limit is not None and len(rows) >= limit:
                             return rows
+                        if file_limit is not None and file_count >= file_limit:
+                            break
         return rows
 
     parquet_files = sorted(ds_dir.glob("*.parquet")) or sorted(ds_dir.rglob("*.parquet"))
@@ -616,13 +633,22 @@ def load_pinned_task_rows(
     cache_root: Path | None = None,
     manifest_path: Path = MANIFEST_LOCK_PATH,
     max_rows: int | None = None,
+    per_file_cap: int | None = None,
+    dedup_key: str | None = None,
     allowed_langs: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Load and validate rows for any pinned dataset in `manifest.lock.json`, failing hard on missing cache."""
     ds_dir, entry = resolve_pinned_dataset_dir(dataset_key, cache_root=cache_root, manifest_path=manifest_path)
     eff_langs = allowed_langs or (frozenset({"en", "ar", "zh", "fr", "de", "es"}) if dataset_key == "coherelabs/global-mmlu-lite" else None)
     strip_keys = frozenset({"private_test_cases"}) if dataset_key == "livecodebench/code_generation_lite" else None
-    rows = _read_cached_rows(ds_dir, max_rows=max_rows, allowed_langs=eff_langs, strip_keys=strip_keys)
+    rows = _read_cached_rows(
+        ds_dir,
+        max_rows=max_rows,
+        per_file_cap=per_file_cap,
+        dedup_key=dedup_key,
+        allowed_langs=eff_langs,
+        strip_keys=strip_keys,
+    )
     if not rows:
         raise DatasetCacheMissingError(f"Cached dataset {dataset_key} in {ds_dir} contains 0 rows")
     req_fields = [str(f) for f in entry.get("required_fields", [])]
@@ -633,6 +659,8 @@ def load_pinned_task_rows(
             continue
         if dataset_key == "facebook/bigobench" and row.get("expected_time_complexity") is None:
             continue
+        if dataset_key == "opengvlab/mm-niah":
+            _resolve_mm_niah_image_paths(row, ds_dir)
         missing = [f for f in req_fields if f not in row or row[f] is None]
         if missing:
             raise ValueError(f"Dataset {dataset_key} row {idx} missing required fields: {missing}")
@@ -911,6 +939,66 @@ def load_cruxeval_samples(
     ]
 
 
+def _resolve_mm_niah_image_paths(row: dict[str, Any], ds_dir: Path) -> None:
+    """Resolve relative `images_list` / `image_paths` entries against `ds_dir` into `row['image_paths']`."""
+    candidates: list[str] = []
+    for key in ("image_paths", "images_list"):
+        raw = row.get(key)
+        if isinstance(raw, str) and raw.lstrip().startswith("["):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                pass
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item.strip())
+    if not candidates:
+        return
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw_p in candidates:
+        if raw_p.startswith("data:"):
+            if raw_p not in seen:
+                seen.add(raw_p)
+                resolved.append(raw_p)
+            continue
+        clean_rel = raw_p.lstrip("./")
+        p = Path(raw_p)
+        probes = [p] if p.is_absolute() else [
+            ds_dir / clean_rel,
+            ds_dir / "images" / clean_rel,
+            ds_dir / "images" / Path(clean_rel).name,
+            ds_dir / Path(clean_rel).name,
+        ]
+        for probe in probes:
+            try:
+                if probe.is_file():
+                    res_str = str(probe.resolve())
+                    if res_str not in seen:
+                        seen.add(res_str)
+                        resolved.append(res_str)
+                    break
+            except OSError:
+                continue
+    if resolved:
+        row["image_paths"] = resolved
+
+
+def _dedup_bigobench_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate BigO(Bench) rows by `problem_id` to eliminate M=2 clustering."""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        pid = str(r.get("problem_id") or "").strip()
+        if pid:
+            if pid in seen:
+                continue
+            seen.add(pid)
+        out.append(r)
+    return out
+
+
 def load_deep_context_samples(
     dataset_key: str,
     *,
@@ -919,8 +1007,41 @@ def load_deep_context_samples(
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Load pinned deep-context suite (`openai/graphwalks`, `thudm/longbench-v2`, `rmt-team/babilong`, `adobe-research/nolima`)."""
-    read_cap = (int(limit) * 3) if (limit is not None and int(limit) > 0 and dataset_key == "facebook/bigobench") else limit
-    rows = load_pinned_task_rows(dataset_key, cache_root=cache_root, manifest_path=manifest_path, max_rows=read_cap)
+    if dataset_key == "facebook/bigobench":
+        rows = load_pinned_task_rows(
+            dataset_key,
+            cache_root=cache_root,
+            manifest_path=manifest_path,
+            max_rows=None,
+            dedup_key="problem_id",
+        )
+        deduped = _dedup_bigobench_rows([dict(r) for r in rows])
+        return _shuffled_slice(deduped, limit=limit, seed=42)
+    if dataset_key == "opengvlab/mm-niah":
+        rows = load_pinned_task_rows(
+            dataset_key,
+            cache_root=cache_root,
+            manifest_path=manifest_path,
+            max_rows=None,
+            per_file_cap=500,
+        )
+        fully_resolved: list[dict[str, Any]] = []
+        partial_imgs: list[dict[str, Any]] = []
+        without_imgs: list[dict[str, Any]] = []
+        for raw_r in rows:
+            r = dict(raw_r)
+            img_paths = r.get("image_paths") or []
+            imgs_list = r.get("images_list")
+            has_inline = bool(r.get("image_base64") or r.get("decoded_image") or r.get("image"))
+            if has_inline or (img_paths and (not isinstance(imgs_list, list) or len(img_paths) >= len(imgs_list))):
+                fully_resolved.append(r)
+            elif img_paths:
+                partial_imgs.append(r)
+            else:
+                without_imgs.append(r)
+        rows = fully_resolved + partial_imgs + without_imgs
+    else:
+        rows = load_pinned_task_rows(dataset_key, cache_root=cache_root, manifest_path=manifest_path, max_rows=limit)
     if limit is not None and int(limit) > 0:
         rows = rows[: int(limit)]
     return [dict(r) for r in rows]
@@ -1192,10 +1313,86 @@ TRACK4_SUBSET_FILES: dict[str, tuple[str, ...]] = {
         "data/complexity_labels_full/complexity_labels_full_100-149.jsonl",
     ),
     "opengvlab/mm-niah": (
+        "mm_niah_test/annotations/retrieval-image.jsonl",
+        "mm_niah_test/annotations/counting-image.jsonl",
         "mm_niah_test/annotations/retrieval-text.jsonl",
-        "mm_niah_test/annotations/counting-text.jsonl",
     ),
 }
+
+
+def hydrate_mm_niah_images(
+    ds_dir: Path,
+    *,
+    repo_id: str = "OpenGVLab/MM-NIAH",
+    revision: str = "36ab1b884fe4b7f6160ecfd4484251026725a496",
+    max_images: int = 160,
+    timeout_s: float = 60.0,
+    tar_path: Path | None = None,
+) -> list[Path]:
+    """Extract needed `images_list` image files for `opengvlab/mm-niah` into `ds_dir / 'images'`."""
+    needed: set[str] = set()
+    for jf in sorted(ds_dir.glob("*.jsonl")):
+        with jf.open("r", encoding="utf-8") as f:
+            for raw_ln in f:
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                obj = json.loads(ln)
+                imgs = obj.get("images_list")
+                if isinstance(imgs, list):
+                    for item in imgs:
+                        if isinstance(item, str) and item.strip():
+                            rel_item = item.strip().lstrip("./")
+                            if rel_item.startswith("images/"):
+                                rel_item = rel_item[len("images/"):]
+                            needed.add(rel_item)
+                if len(needed) >= max_images:
+                    break
+        if len(needed) >= max_images:
+            break
+    if not needed:
+        return []
+
+    images_root = (ds_dir / "images").resolve()
+    images_root.mkdir(parents=True, exist_ok=True)
+    extracted: list[Path] = []
+    remaining = {n for n in needed if not (images_root / n).is_file()}
+    if not remaining:
+        return [images_root / n for n in sorted(needed) if (images_root / n).is_file()]
+
+    def _extract_stream(stream_obj: Any) -> None:
+        with tarfile.open(fileobj=stream_obj, mode="r|gz") as tf:
+            for member in tf:
+                if not member.isfile():
+                    continue
+                rel = member.name.lstrip("./")
+                if rel.startswith("images/"):
+                    rel = rel[len("images/"):]
+                if rel not in remaining:
+                    continue
+                dest = (images_root / rel).resolve()
+                if not dest.is_relative_to(images_root):
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                src_f = tf.extractfile(member)
+                if src_f is None:
+                    continue
+                with src_f, dest.open("wb") as out_f:
+                    out_f.write(src_f.read())
+                extracted.append(dest)
+                remaining.discard(rel)
+                if not remaining:
+                    break
+
+    if tar_path is not None:
+        with Path(tar_path).open("rb") as f_tar:
+            _extract_stream(f_tar)
+    else:
+        url = f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/mm_niah_test/images.tar.gz"
+        req = urllib.request.Request(url, headers={"User-Agent": "strata-eval-hydrator/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            _extract_stream(resp)
+    return extracted
 
 
 def hydrate_track4_subset_caches(
@@ -1233,6 +1430,17 @@ def hydrate_track4_subset_caches(
                 parsed = json.loads(raw_bytes.decode("utf-8"))
                 rows = parsed if isinstance(parsed, list) else parsed.get("data", [parsed])
                 dest.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+            elif ds_key == "opengvlab/mm-niah" and rel_path.endswith(".jsonl"):
+                kept_lines: list[str] = []
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    while len(kept_lines) < 100:
+                        raw_ln = resp.readline()
+                        if not raw_ln:
+                            break
+                        ln = raw_ln.decode("utf-8", errors="replace").strip()
+                        if ln:
+                            kept_lines.append(ln)
+                dest.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
             else:
                 with urllib.request.urlopen(req, timeout=timeout_s) as resp, dest.open("wb") as out_f:
                     while True:
@@ -1240,6 +1448,9 @@ def hydrate_track4_subset_caches(
                         if not chunk:
                             break
                         out_f.write(chunk)
+
+        if ds_key == "opengvlab/mm-niah":
+            hydrate_mm_niah_images(ds_dir, repo_id=repo_id, revision=revision, timeout_s=timeout_s)
 
         pin_payload = {
             "dataset": ds_key,

@@ -1,0 +1,108 @@
+{
+  "schema_version": "agx-serving-summary/v2",
+  "generated_at": "2026-12-08",
+  "hardware": "4x NVIDIA RTX 4090 (sm_89, 96 GiB VRAM, PCIe Gen4)",
+  "model": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S",
+  "vanilla_git_sha": "58ee3227720629ff2e41d640165ebe89c880dfef",
+  "agx_git_sha": "b97299e73dc46d0020150391d9821e8e001d3b1c",
+  "tp_rows": [
+    {
+      "label": "Cold Prefill 131K (c=1)",
+      "vanilla": 2817.7,
+      "agx": 18252.3,
+      "vanilla_text": "2,817.7 tok/s",
+      "agx_text": "18,252.3 tok/s",
+      "badge": "6.48x"
+    },
+    {
+      "label": "Cold Prefill 262K (c=1)",
+      "vanilla": 2754.8,
+      "agx": 17669.5,
+      "vanilla_text": "2,754.8 tok/s",
+      "agx_text": "17,669.5 tok/s",
+      "badge": "6.41x"
+    },
+    {
+      "label": "Mixed-Priority MPD (4D+4P)",
+      "vanilla": null,
+      "vanilla_status": "TIMEOUT_SATURATED",
+      "agx": 285.27,
+      "agx_text": "285.3 tok/s (11/11)",
+      "badge": "TIMEOUT_SATURATED"
+    },
+    {
+      "label": "On-Box Goodput W1 (QPS)",
+      "vanilla": 0.0,
+      "vanilla_status": "SLO_SATURATED",
+      "agx": 0.7188,
+      "agx_text": "0.7188 QPS",
+      "badge": "SLO_SATURATED"
+    },
+    {
+      "label": "Off-Box AIPerf W1 (QPS)",
+      "vanilla": 0.00327,
+      "agx": 0.3716,
+      "vanilla_text": "0.0033 QPS (1% SLO)",
+      "agx_text": "0.3716 QPS (89% SLO)",
+      "badge": "113.5x"
+    },
+    {
+      "label": "On-Box Goodput W4 (QPS)",
+      "vanilla": null,
+      "vanilla_status": "TIMEOUT_SATURATED",
+      "agx": 0.03,
+      "agx_text": "0.0300 QPS (95% SLO)",
+      "badge": "TIMEOUT_SATURATED"
+    }
+  ],
+  "lat_rows": [
+    {
+      "label": "Cold TTFT 262K (c=1)",
+      "vanilla": 95.21,
+      "agx": 14.84,
+      "vanilla_text": "95.21 s",
+      "agx_text": "14.84 s",
+      "badge": "-84.4%"
+    },
+    {
+      "label": "AIPerf W1 TTFT p95",
+      "vanilla": 135940.9,
+      "agx": 1039.8,
+      "vanilla_text": "135,941 ms",
+      "agx_text": "1,040 ms",
+      "badge": "-99.2%"
+    },
+    {
+      "label": "AIPerf W1 ITL p95",
+      "vanilla": 178.88,
+      "agx": 9.78,
+      "vanilla_text": "178.9 ms",
+      "agx_text": "9.78 ms",
+      "badge": "-94.5%"
+    },
+    {
+      "label": "BaseClone 4-Way 100K",
+      "vanilla": null,
+      "vanilla_status": "TIMEOUT_SATURATED",
+      "agx": 960.8,
+      "agx_text": "960.8 ms (8.30x)",
+      "badge": "TIMEOUT_SATURATED"
+    },
+    {
+      "label": "Idle Host VmRSS",
+      "vanilla": 49.10,
+      "agx": 14.53,
+      "vanilla_text": "49.10 GiB",
+      "agx_text": "14.53 GiB",
+      "badge": "-70.4%"
+    },
+    {
+      "label": "Cold Boot Time",
+      "vanilla": 107.92,
+      "agx": 82.79,
+      "vanilla_text": "107.9 s",
+      "agx_text": "82.8 s",
+      "badge": "-23.3%"
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "schema_version": "agx-frontier-summary/v2",
+  "generated_at": "2026-12-08",
+  "rows": [
+    {
+      "domain": "Paired-9",
+      "benchmark": "paired_9_pooled",
+      "label": "9-Suite Paired Mean (T=0.0)",
+      "score": 91.21,
+      "wilson_95_ci": [89.44, 92.70],
+      "detail": "1,058/1,160 · 0/9 BH-FDR reg."
+    },
+    {
+      "domain": "Vision-5",
+      "benchmark": "vision_5",
+      "label": "Vision-5 Composite (Micro)",
+      "score": 85.40,
+      "wilson_95_ci": [82.43, 87.94],
+      "detail": "538/630 imgs · 84.82% macro"
+    },
+    {
+      "domain": "Vision-5",
+      "benchmark": "mm_niah",
+      "label": "MM-NIAH (Real HF Images)",
+      "score": 83.75,
+      "wilson_95_ci": [74.16, 90.25],
+      "detail": "67/80 · 80/80 attached"
+    },
+    {
+      "domain": "Vision-5",
+      "benchmark": "mathvista",
+      "label": "MathVista (Norm Fix)",
+      "score": 80.67,
+      "wilson_95_ci": [73.61, 86.19],
+      "detail": "121/150 · 0 truncs"
+    },
+    {
+      "domain": "Long-Ctx",
+      "benchmark": "babilong",
+      "label": "BABILong (2048 tok)",
+      "score": 74.17,
+      "wilson_95_ci": [65.67, 81.16],
+      "detail": "89/120 · 0 truncs"
+    },
+    {
+      "domain": "Coding",
+      "benchmark": "cruxeval",
+      "label": "CRUXEval (Docker Exec)",
+      "score": 52.75,
+      "wilson_95_ci": [47.85, 57.59],
+      "detail": "211/400 · O=81.0% / I=24.5%"
+    },
+    {
+      "domain": "Agentic",
+      "benchmark": "terminal_bench_2",
+      "label": "Terminal-Bench 2.0 (Harbor)",
+      "score": 100.0,
+      "wilson_95_ci": [72.25, 100.0],
+      "detail": "10/10 trials · 91.9% cache hit"
+    },
+    {
+      "domain": "Coding",
+      "benchmark": "bigobench",
+      "label": "BigOBench (n=100 deduped)",
+      "score": 43.0,
+      "wilson_95_ci": [33.73, 52.78],
+      "detail": "43/100 · deduped"
+    },
+    {
+      "domain": "AA-5/6",
+      "benchmark": "hle",
+      "label": "HLE (Humanity's Last Exam)",
+      "score": null,
+      "status": "SKIPPED_HF_GATED",
+      "detail": "HF gated dataset"
+    },
+    {
+      "domain": "Sanitizers",
+      "benchmark": "compute_sanitizer",
+      "label": "4-Tool compute-sanitizer",
+      "score": 100.0,
+      "detail": "28/28 & 68/68 PASS · 0 spills"
+    }
+  ]
+}

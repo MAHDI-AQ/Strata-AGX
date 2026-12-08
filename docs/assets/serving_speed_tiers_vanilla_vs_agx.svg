@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="514" viewBox="0 0 1160 514">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="580.0" y="28" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="17" font-weight="700" fill="#0f172a">Serving Speed, Goodput &amp; Latency: Upstream Vanilla (58ee32277) vs. Strata-AGX</text>
+<rect x="385" y="42" width="12" height="12" rx="2" fill="#64748b"/>
+<text x="403" y="52" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">Upstream Vanilla (58ee32277)</text>
+<rect x="605" y="42" width="12" height="12" rx="2" fill="#0ea5e9"/>
+<text x="623" y="52" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">Strata-AGX</text>
+<rect x="725" y="42" width="12" height="12" rx="2" fill="#059669"/>
+<text x="743" y="52" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="11" fill="#334155">Speedup / Saturation</text>
+<rect x="20" y="68" width="550" height="400" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+<text x="36" y="92" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="13" font-weight="700" fill="#0f172a">Throughput &amp; Goodput &#8212; Higher is Better</text>
+<text x="157" y="134" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">Cold Prefill 131K (c=1)</text>
+<rect x="165" y="112" width="18.5" height="15" rx="2" fill="#64748b"/>
+<text x="187.5" y="123" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" fill="#475569">2,817.7 tok/s</text>
+<rect x="165" y="131" width="120.0" height="15" rx="2" fill="#0ea5e9"/>
+<text x="289.0" y="142" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">18,252.3 tok/s</text>
+<rect x="450" y="119" width="108" height="20" rx="4" fill="#d1fae5"/>
+<text x="504" y="133" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#059669">6.48x</text>
+<text x="157" y="192" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">Cold Prefill 262K (c=1)</text>
+<rect x="165" y="170" width="18.7" height="15" rx="2" fill="#64748b"/>
+<text x="187.7" y="181" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" fill="#475569">2,754.8 tok/s</text>
+<rect x="165" y="189" width="120.0" height="15" rx="2" fill="#0ea5e9"/>
+<text x="289.0" y="200" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">17,669.5 tok/s</text>
+<rect x="450" y="177" width="108" height="20" rx="4" fill="#d1fae5"/>
+<text x="504" y="191" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#059669">6.41x</text>
+<text x="157" y="250" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">Mixed-Priority MPD (4D+4P)</text>
+<rect x="165" y="228" width="120.0" height="15" rx="2" fill="#fee2e2" stroke="#fca5a5" stroke-dasharray="3,2"/>
+<text x="170" y="239" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#b91c1c">TIMEOUT_SATURATED</text>
+<rect x="165" y="247" width="120.0" height="15" rx="2" fill="#0ea5e9"/>
+<text x="289.0" y="258" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">285.3 tok/s (11/11)</text>
+<rect x="450" y="235" width="108" height="20" rx="4" fill="#fee2e2"/>
+<text x="504" y="249" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#b91c1c">TIMEOUT_SATURATED</text>
+<text x="157" y="308" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">On-Box Goodput W1 (QPS)</text>
+<rect x="165" y="286" width="120.0" height="15" rx="2" fill="#fee2e2" stroke="#fca5a5" stroke-dasharray="3,2"/>
+<text x="170" y="297" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#b91c1c">SLO_SATURATED</text>
+<rect x="165" y="305" width="120.0" height="15" rx="2" fill="#0ea5e9"/>
+<text x="289.0" y="316" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">0.7188 QPS</text>
+<rect x="450" y="293" width="108" height="20" rx="4" fill="#fee2e2"/>
+<text x="504" y="307" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#b91c1c">SLO_SATURATED</text>
+<text x="157" y="366" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">Off-Box AIPerf W1 (QPS)</text>
+<rect x="165" y="344" width="2.0" height="15" rx="2" fill="#64748b"/>
+<text x="171.0" y="355" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" fill="#475569">0.0033 QPS (1% SLO)</text>
+<rect x="165" y="363" width="120.0" height="15" rx="2" fill="#0ea5e9"/>
+<text x="289.0" y="374" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">0.3716 QPS (89% SLO)</text>
+<rect x="450" y="351" width="108" height="20" rx="4" fill="#d1fae5"/>
+<text x="504" y="365" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#059669">113.5x</text>
+<text x="157" y="424" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">On-Box Goodput W4 (QPS)</text>
+<rect x="165" y="402" width="120.0" height="15" rx="2" fill="#fee2e2" stroke="#fca5a5" stroke-dasharray="3,2"/>
+<text x="170" y="413" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#b91c1c">TIMEOUT_SATURATED</text>
+<rect x="165" y="421" width="120.0" height="15" rx="2" fill="#0ea5e9"/>
+<text x="289.0" y="432" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">0.0300 QPS (95% SLO)</text>
+<rect x="450" y="409" width="108" height="20" rx="4" fill="#fee2e2"/>
+<text x="504" y="423" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#b91c1c">TIMEOUT_SATURATED</text>
+<rect x="590" y="68" width="550" height="400" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+<text x="606" y="92" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="13" font-weight="700" fill="#0f172a">Latency &amp; Memory &#8212; Lower is Better (% of Vanilla)</text>
+<text x="727" y="134" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">Cold TTFT 262K (c=1)</text>
+<rect x="735" y="112" width="120.0" height="15" rx="2" fill="#64748b"/>
+<text x="859.0" y="123" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" fill="#475569">95.21 s</text>
+<rect x="735" y="131" width="18.7" height="15" rx="2" fill="#0ea5e9"/>
+<text x="757.7" y="142" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">14.84 s</text>
+<rect x="1020" y="119" width="108" height="20" rx="4" fill="#d1fae5"/>
+<text x="1074" y="133" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#059669">-84.4%</text>
+<text x="727" y="192" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">AIPerf W1 TTFT p95</text>
+<rect x="735" y="170" width="120.0" height="15" rx="2" fill="#64748b"/>
+<text x="859.0" y="181" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" fill="#475569">135,941 ms</text>
+<rect x="735" y="189" width="4.0" height="15" rx="2" fill="#0ea5e9"/>
+<text x="743.0" y="200" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">1,040 ms</text>
+<rect x="1020" y="177" width="108" height="20" rx="4" fill="#d1fae5"/>
+<text x="1074" y="191" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#059669">-99.2%</text>
+<text x="727" y="250" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">AIPerf W1 ITL p95</text>
+<rect x="735" y="228" width="120.0" height="15" rx="2" fill="#64748b"/>
+<text x="859.0" y="239" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" fill="#475569">178.9 ms</text>
+<rect x="735" y="247" width="6.6" height="15" rx="2" fill="#0ea5e9"/>
+<text x="745.6" y="258" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">9.78 ms</text>
+<rect x="1020" y="235" width="108" height="20" rx="4" fill="#d1fae5"/>
+<text x="1074" y="249" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#059669">-94.5%</text>
+<text x="727" y="308" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">BaseClone 4-Way 100K</text>
+<rect x="735" y="286" width="120.0" height="15" rx="2" fill="#fee2e2" stroke="#fca5a5" stroke-dasharray="3,2"/>
+<text x="740" y="297" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#b91c1c">TIMEOUT_SATURATED</text>
+<rect x="735" y="305" width="30.0" height="15" rx="2" fill="#0ea5e9"/>
+<text x="769.0" y="316" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">960.8 ms (8.30x)</text>
+<rect x="1020" y="293" width="108" height="20" rx="4" fill="#fee2e2"/>
+<text x="1074" y="307" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#b91c1c">TIMEOUT_SATURATED</text>
+<text x="727" y="366" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">Idle Host VmRSS</text>
+<rect x="735" y="344" width="120.0" height="15" rx="2" fill="#64748b"/>
+<text x="859.0" y="355" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" fill="#475569">49.10 GiB</text>
+<rect x="735" y="363" width="35.5" height="15" rx="2" fill="#0ea5e9"/>
+<text x="774.5" y="374" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">14.53 GiB</text>
+<rect x="1020" y="351" width="108" height="20" rx="4" fill="#d1fae5"/>
+<text x="1074" y="365" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#059669">-70.4%</text>
+<text x="727" y="424" text-anchor="end" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10" font-weight="600" fill="#1e293b">Cold Boot Time</text>
+<rect x="735" y="402" width="120.0" height="15" rx="2" fill="#64748b"/>
+<text x="859.0" y="413" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" fill="#475569">107.9 s</text>
+<rect x="735" y="421" width="92.1" height="15" rx="2" fill="#0ea5e9"/>
+<text x="831.1" y="432" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="9.5" font-weight="600" fill="#0284c7">82.8 s</text>
+<rect x="1020" y="409" width="108" height="20" rx="4" fill="#d1fae5"/>
+<text x="1074" y="423" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="8.5" font-weight="700" fill="#059669">-23.3%</text>
+<text x="580.0" y="498" text-anchor="middle" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="10.5" fill="#64748b">4&#215; RTX 4090 (sm_89, 96 GiB VRAM) &#183; Qwen3.8-Flash-Next IQ3_S &#183; Data-driven from serving_summary.json &#183; Explicit SATURATED / OOM disclosure.</text>
+</svg>

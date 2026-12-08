@@ -11,7 +11,7 @@
 <p align="center">
   <a href="#at-a-glance">At a Glance</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#key-engineering-optimizations">Optimizations</a> ·
+  <a href="#where-the-speedups-come-from">Where Speedups Come From</a> ·
   <a href="#quality-sanitizer--hardware-safety">Quality &amp; Safety</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="docs/BENCHMARKS.md">Full Benchmark Log</a> ·
@@ -30,82 +30,84 @@
 
 ## At a Glance (`4× RTX 4090`, `96 GiB` VRAM, `Qwen3.8-Flash-Next IQ3_S`)
 
-| Throughput | Latency &amp; Memory | Engine Parity | Verification |
+| Serving Speed &amp; Memory (`Vanilla 58ee32277` vs. `Strata-AGX`) | 4-Way Quality Proof (`BF16` / `ISTA IQ3_S` / `Vanilla` / `AGX`) | Frontier &amp; Agentic Coverage | Safety &amp; Sanitizers |
 | --- | --- | --- | --- |
-| **`745.1 tok/s`** `262K c=8` decode (`3.7×–4.4×` vs Vanilla) · **`9.95×`** (`burst65`) / **`111.7×`** (`burst196`) multi-turn burst | **`-84.6%`** / **`-92.3%`** `burst65` warm TTFT (`420 / 575 ms`) · **`-40.04 GiB`** (`-76.2%`) idle boot RSS · **`23%` faster** full `GPQA-198` eval | **`KL = 0.00000`** (`top-1 = 100.00%`, `5,500+` pos) · Full-split McNemar `p ∈ [0.375, 1.000]` · **`91.08%`** 3-ep GPQA vs `91.7%` Native BF16 | **`68/68`** 4-tool `compute-sanitizer` (`0` errors/hazards) · **`0`** disallowed `sm_89` spills (`467`-template baseline) · **`0`** Xids / **`0`** leaks |
+| **`5.21×–6.48×`** Cold Prefill (`4K–320K`, peak `18,252.3 tok/s`) · **`113.5×`** off-box `AIPerf W1` goodput (`130.7×` lower TTFT `p95`, `18.3×` lower ITL `p95`) · **`8.30×`** `BaseClone 4×100K` · **`-34.57 GiB`** idle `VmRSS` (`14.53` vs `49.10 GiB`) | **`91.21%`** vs **`90.17%`** pooled across `9` paired deterministic suites (`n=1,160`, `Δ=+1.03%`, `0/9` BH-FDR `q=0.05` regressions) · **`KL = 0.0012`** (`top-1 = 100.0%`) · `A1/B/A2` drift **`+1.40%`** | **`85.40%`** `Vision-5` micro (`538/630` imgs) · **`74.17%`** `BABILong` · **`52.75%`** `CRUXEval` (Docker exec) · **`10/10`** (`100%`) `Terminal-Bench 2.0` · **`43.0%`** (`43/100`) `BigOBench` | **`28/28`** &amp; **`68/68`** 4-tool `compute-sanitizer` (`0` errors/hazards) · **`0`** disallowed `sm_89` spills · **`0`** Xids / **`0`** leaks / `VmSwap = 0` |
 
-### Visual Proof Gallery
+### Visual Proof Gallery (`2026-12-08`)
 
-![Serving Throughput and Latency: Upstream Vanilla vs Strata-AGX](docs/assets/serving_throughput_latency.svg)
+![Serving Speed Tiers: Upstream Vanilla vs Strata-AGX](docs/assets/serving_speed_tiers_vanilla_vs_agx.svg)
 
-![3-Way Parity: Upstream Vanilla vs Strata-AGX vs Cited Native BF16](docs/assets/3way_parity_vanilla_vs_agx_vs_native.svg)
+![4-Way Quality Proof: Native BF16 vs ISTA-DASLab IQ3_S vs Vanilla vs Strata-AGX](docs/assets/4way_quality_bf16_iq3s_vanilla_agx.svg)
 
-![Multi-Epoch Inspect Evals Scorecard](docs/assets/inspect_evals_3epoch_scorecard.svg)
+![Strata-AGX Multi-Domain Frontier Scorecard](docs/assets/frontier_eval_scorecard_2026_12_08.svg)
 
 ---
 
 <a id="benchmarks"></a>
 
-## Benchmarks &amp; Reproducibility
+## Benchmarks &amp; Reproducibility (`2026-12-08` Campaign)
 
-### 1. Serving Speed &amp; Memory (`Upstream Vanilla 58ee32277` vs. `Strata-AGX`)
+### 1. Fair Serving Showdown (`Upstream Vanilla 58ee32277` vs. `Strata-AGX`, `4× RTX 4090`)
 
-Measured on `4× NVIDIA RTX 4090` (`sm_89`, PCIe Gen4, `96 GiB` total VRAM, `91 GiB` host RAM) running `Qwen3.8-Flash-Next IQ3_S` (`512K` max context, `8` concurrent slots).
+Measured through the OpenAI-compatible TLS gateway on identical `4× NVIDIA RTX 4090` (`sm_89`, PCIe Gen4, `96 GiB` total VRAM, `91.9 GiB` host DDR4, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, matched GPU clocks `2580/2610/2520/2565` SM / `11251` Mem MHz) running `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S` (`48` layers: `36` GDN + `12` QSA, `512K` max context, `8` concurrent slots).
 
-*Config transparency note: Lazy host KV staging cuts idle boot `VmRSS` by `40.04 GiB` (`52.57 -> 12.53 GiB`), allowing `Strata-AGX` to fit `--conversation-cache-mib 40960` (`24` parked slots) without swapping while Vanilla is capped at `16384` (`16` parked slots). Both capacity and kernel/scheduler gains contribute to the multi-turn burst deltas below; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for all 20 showdown rows and the `320K` resident pool (`745.07 tok/s` `c=8`) runs.*
+*Fairness &amp; unsupported-flag disclosure: Upstream Vanilla (`58ee32277`) does not implement `9/56` production CLI flags (`--batch-mtp-mode`, `--concurrent-prefill`, `--group-spread-mtp`, `--resident-experts-only`, `--prefill-slim-workspace`, `--skip-redundant-park`, `--share-batch-rope`, `--no-solo-buffers`, `--parallel-stage-checkpoints`), `162/225` `STRATA_*` environment levers, or configurable `answer_room_reserve_frac` (`0.25` hardcoded in Vanilla vs. `0.40` in production). Vanilla was run with `--kv-resident 294912 --conversation-cache-mib 16384` (`16` slots) vs. `Strata-AGX` `--kv-resident 327680 --conversation-cache-mib 40960` (`24` slots; `18432` for `BaseClone 8×65K`) so neither arm swapped. Where Vanilla hits VRAM/latency/SLO limits, exact failing rungs are reported verbatim as `SLO_SATURATED` or `TIMEOUT_SATURATED`.*
 
-| Workload / Metric | Upstream Vanilla (`58ee32277`) | `Strata-AGX` | Delta / Speedup |
+| Regime | Workload / Metric | Upstream Vanilla (`58ee32277`) | `Strata-AGX` | Delta / Status |
+| --- | --- | --- | --- | --- |
+| **R1** | Cold Prefill Scaling (`4K–320K`, `cached=0`) | `1,522.7–2,817.7 tok/s` (`679.0 s` wall) | **`7,937.1–18,252.3 tok/s`** (`118.7 s` wall) | **`5.21×–6.48×`** (`5.72×` wall) |
+| **R2** | `AIPerf W1` Decode Tail (`ITL p50 / p95`) | `87.85 ms / 178.88 ms` (`34.48 tok/s`) | **`6.21 ms / 9.78 ms`** (`44.97 tok/s`) | **`14.15× / 18.29×`** lower ITL |
+| **R3** | Scheduler Fairness (`MPD`, `TTFT p95`, `Jain's`) | `TIMEOUT_SATURATED` (`>60s` stall on `196K`) | **`11/11 PASS`** (`MPD 285.27`, `p95 1,053ms`, `J=0.996`) | AGX `PASS` / Vanilla `TIMEOUT_SATURATED` |
+| **R4** | On-Box Goodput Knees (`W1 / W2 / W3 / W4`) | `0.0 / 0.0 / TIMEOUT / TIMEOUT` | **`0.7188 / 0.5312 / 0.2500 / 0.0300 QPS`** | **`251.5×`** `W2` goodput; `W3/W4` AGX-only |
+| **R5** | Off-Box `AIPerf W1–W4` (`80/20` W4 fix) | `W1: 0.0033 QPS (1%)`; `W2–W4: TIMEOUT` | **`W1: 0.3716 (89%)`** · **`W2: 0.422 (88%)`** · **`W4: 0.027 (92%)`** | **`113.5×`** `W1` goodput; **`130.7×`** `TTFT p95` |
+| **R6** | `BaseClone` Fan-Out (`8×65K` &amp; `4×100K`) | `TIMEOUT_SATURATED` (both, `~1×` no clone) | **`4.13×`** (`8×65K`) &amp; **`8.30×`** (`4×100K`, `0` bleed) | `PASS` (`1.0` recall) vs `TIMEOUT_SATURATED` |
+| **R7** | Cold Boot / Idle `VmRSS` / `VmSwap` / Xids | `107.92 s` / `49.10 GiB` / `0` / `0` | **`82.79 s`** / **`14.53 GiB`** / `0` / `0` | **`1.30×`** boot / **`-34.57 GiB`** RSS (`-70.4%`) |
+
+### 2. 4-Way Quality Proof (`Native BF16` vs. `ISTA-DASLab IQ3_S` vs. `Vanilla 58ee32277` vs. `Strata-AGX`)
+
+Primary cited sources live in [docs/results/2026-12-08/sources.json](docs/results/2026-12-08/sources.json) (`agx-cited-sources/v2`) and `<5 KB` per-run manifests in [docs/results/2026-12-08/manifests/](docs/results/2026-12-08/manifests/). Unpublished upstream scores are marked `N/A` (never interpolated).
+
+*Conservative `max_tokens` &amp; truncation disclosure: On the 6 new paired suites (`gsm8k`, `bbh`, `bfcl_multiturn`, `multipl_e`, `longbench_v2`, `graphwalks`), `Strata-AGX` ran with tighter `TRACK4_SUITE_SPECS` `max_tokens` (`2048/3072/4096` @ `0.40` reserve) vs. Vanilla `16384` @ `0.25` (AGX/Vanilla reasoning-token ratio `0.359×–0.905×`), with **`0/768` (`0.00%`) `finish_reason == "length"` truncations on both arms** (`Rule A PASS`). `Strata-AGX` matched/exceeded Vanilla (`+1.03%` pooled) despite fewer reasoning tokens.*
+
+| Suite | Common `N` | `Native BF16` (Cited) | `ISTA-DASLab IQ3_S` (Cited) | `Vanilla 58ee32277` (`IQ3_S`) | `Strata-AGX` (`IQ3_S`) | McNemar `p` / BH-FDR `q` |
+| --- | ---: | --- | --- | --- | --- | --- |
+| `GPQA-Diamond` (`12-06`, `0.25`) | `198` | `91.7%` | `92.93%` | `87.88%` | **`88.38%`** (`91.08%` `3-ep`) | `p=1.000` / `q=1.000` |
+| `AIME 2025` (`12-06`) | `30` | `N/A` | `100.0%` | `86.67%` | **`90.00%`** (`98.89%` `3-ep`) | `p=1.000` / `q=1.000` |
+| `HumanEval` (`12-06`) | `164` | `N/A` | `N/A` | `96.34%` | **`98.17%`** | `p=0.375` / `q=1.000` |
+| `GSM8K` (`12-08`) | `200` | `N/A` | `N/A` | `96.50%` | **`98.00%`** | `p=0.250` / `q=1.000` |
+| `BBH` (`12-08`) | `200` | `N/A` | `N/A` | `74.50%` | **`76.00%`** | `p=0.453` / `q=1.000` |
+| `BFCL MultiTurn` (`12-08`) | `150` | `N/A` | `N/A` | **`98.67%`** | `97.33%` | `p=0.500` / `q=1.000` |
+| `MultiPL-E C++17` (`12-08`) | `160` | `N/A` | `N/A` | `93.12%` | **`93.75%`** | `p=1.000` / `q=1.000` |
+| `LongBench v2` (`12-08`) | `18`* | `N/A` | `N/A` | `50.00%` (`18/60` timeout) | **`61.11%`** | `p=0.625` / `q=1.000` |
+| `GraphWalks` (`12-08`) | `40` | `N/A` | `N/A` | **`100.00%`** | **`100.00%`** | `p=1.000` / `q=1.000` |
+| **POOLED (All `9` Suites)** | **`1,160`** | — | — | **`90.17%`** (`1,046/1,160`) | **`91.21%`** (`1,058/1,160`) | **`p=0.073` · `0/9` reg.** |
+
+*\*On `LongBench v2`, Vanilla hit `AttemptTimeoutError` (`300s`) after completing `18/60` samples (`TIMEOUT_SATURATED`); paired comparison uses exact `n=18` common support.*
+
+### 3. Multi-Domain Frontier &amp; Agentic Scorecard (`Strata-AGX`)
+
+| Domain | Suites Covered | Measured Score (95% Wilson CI) | Notes |
 | --- | --- | --- | --- |
-| **Idle Boot Footprint (`VmRSS` / `min_vram`)** | `52.57 GiB` / `1,340 MiB` | **`12.53 GiB`** / **`2,590 MiB`** | **`-40.04 GiB`** RSS (`-76.2%`), **`+1,250 MiB`** VRAM |
-| **`burst65` (`8×65K`, 6 turns): Throughput** | `39.81 turns/min` (`72.35 s`) | **`396.26 turns/min`** (`7.27 s`) | **`9.95×`** faster |
-| **`burst65` (`8×65K`): Warm TTFT (`p50` / `p95`)** | `2,723.1 ms` / `7,488.1 ms` | **`420.1 ms`** / **`575.1 ms`** | **`-84.6%`** p50 / **`-92.3%`** p95 |
-| **`burst196` (`8×196K`, 4 turns): Throughput &amp; TTFT** | `3.4 turns/min` (`115.9 s` p50) | **`379.9 turns/min`** (`521.7 ms` p50) | **`111.7×`** throughput / **`222.2×`** lower TTFT |
-| **`262K` Concurrent Decode (`c=4`)** | `135.89 tok/s` (`itl_p95 19.8 ms`) | **`530.18 tok/s`** (`itl_p95 18.7 ms`) | **`3.90×`** faster |
-| **`262K` Concurrent Decode (`c=8`, `288K` / `320K`)** | `168.25 tok/s` | **`625.41 tok/s`** (`288K`) / **`745.07 tok/s`** (`320K`) | **`3.72×`–`4.43×`** faster |
-| **`262K` Mixed Prefill+Decode (`4D+4P`)** | `99.74 tok/s` (`p_prefill 1,764`) | **`261.13 tok/s`** (`p_prefill 11,128`) | **`2.62×`** decode / **`6.31×`** prefill |
-| **`262K` Session Park `p50` / Needles** | `1,110.8 ms` / `8/8` (`0` leaks) | **`282.5 ms`** / **`8/8`** (`0` leaks) | **`3.93×`** faster park (`-74.6%`), parity |
-| **`400K` Deep Context Cold Prefill** | `150.10 s` (`1,222 MiB` min VRAM) | **`33.00 s`** (`1,418 MiB` min VRAM) | **`4.55×`** faster cold prefill |
-| **`GPQA-198` Full Deterministic Eval Wall Time** | `32m 34s` | **`25m 01s`** | **`23%` faster** (`-7m 33s`) |
+| **Vision-5** | `HallusionBench` (`96.0%`), `OCRBench-v2` (`84.67%`), `MM-NIAH` (`83.75%`), `MathVista` (`80.67%`), `MMMU-Pro` (`79.0%`) | **`85.40%`** micro (`538/630`, `[82.43%, 87.94%]`) · `84.82%` macro | Real HF images attached (`mmproj` BF16) |
+| **Long-Context (`64K–400K`)** | `BABILong` (`2048` tok, `89/120`), `GraphWalks` (`40/40`), `LongBench v2` (`18/18` common) | **`74.17%`** (`[65.67%, 81.16%]`) · **`100.0%`** · **`61.11%`** | `0` truncations on `BABILong` (`+46.67 pp` recovery) |
+| **Agentic &amp; Coding** | `Terminal-Bench 2.0` (`Harbor`), `CRUXEval` (`Docker exec`), `BigOBench` (`deduped`) | **`10/10` (`100%`)** · **`52.75%`** (`211/400`) · **`43.0%`** (`43/100`, `[33.73%, 52.78%]`) | `91.9%` Harbor prefix cache hit; `0` leaked containers |
+| **AA-5/6 &amp; Gated** | `HLE` (Humanity's Last Exam) | `SKIPPED_HF_GATED` | Explicitly disclosed; `0` silent drops |
 
-### 2. Paired Deterministic Engine Equivalence (`temp=0.0`, `epochs=1`, Full Splits)
-
-| Suite | Samples | Upstream Vanilla (`58ee32277`, `IQ3_S`) | `Strata-AGX` (`IQ3_S`) | Cited Native (`BF16`) | McNemar `p` / Notes |
-| --- | --- | --- | --- | --- | --- |
-| `aime2025` | `30` | `86.7%` | **`90.0%`** | — | `p=1.0000` (`+3.3` pts) |
-| `humaneval` | `164` | `96.3%` | **`98.2%`** | — | `p=0.3750` (`+1.9` pts) |
-| `gpqa_diamond` | `198` | `87.9%` (`32m34s`) | **`88.4%`** (`32m45s`) | **`91.7%`** | `p=1.0000` (**`+0.5` pts**, `0.25` reserve) |
-
-*Takeaway: All three full-split McNemar tests (`p ∈ [0.375, 1.000]`) confirm statistical parity with zero intelligence degradation relative to unmodified upstream `Strata` — `Strata-AGX` beats Vanilla on all three deterministic suites (`90.0%` vs `86.7%`, `98.2%` vs `96.3%`, `88.4%` vs `87.9%`). (When run under the live serving recipe's tighter `"answer_room_reserve_frac": 0.4` vs. Vanilla's default `0.25`, `Strata-AGX` closed `</think>` at ~60% of `16384` and scored `86.9%` in `25m01s`, `23%` faster; uncapped `epochs=3, temp=0.7` scored `91.08%`.)*
-
-### 3. Multi-Epoch Capability (`inspect_evals`, `epochs=3`, `temp=0.7`) &amp; Track Gates
-
-Full `<5 KB` JSON provenance manifests (with `.eval` SHA-256 hashes) and external citations live in [docs/results/2026-12-06/manifests/](docs/results/2026-12-06/manifests/) and [docs/results/2026-12-06/sources.json](docs/results/2026-12-06/sources.json).
-
-| Suite | Samples (`N×epochs`) | Accuracy | Stderr |
-| --- | --- | --- | --- |
-| `inspect_evals/aime2025` | `90` (`30×3`) | **`98.89%`** | `±1.11%` |
-| `inspect_evals/arc_challenge` | `1,500` (`500×3`) | **`98.20%`** | `±0.58%` |
-| `inspect_evals/gsm8k` | `1,500` (`500×3`) | **`98.00%`** | `±0.56%` |
-| `inspect_evals/mbpp` | `771` (`257×3`) | **`97.80%`** | `±0.71%` |
-| `inspect_evals/humaneval` | `492` (`164×3`) | **`97.76%`** | `±0.92%` |
-| `inspect_evals/gpqa_diamond` | `594` (`198×3`) | **`91.08%`** | `±1.84%` |
-| `inspect_evals/bbh` | `1,500` (`500×3`) | **`90.40%`** | `±1.18%` |
-| `inspect_evals/mmlu_pro` | `1,500` (`500×3`) | **`87.13%`** | `±1.36%` |
-| `agx_vision_track_task` (`MMMU`) | `10` (`10×1`) | **`90.0%`** | — |
-| `agx_tier3_locodiff_task` (`LoCoDiff`) | `20` (`20×1`) | **`80.0%`** | — |
+*Prior verified snapshots remain archived intact at [docs/results/2026-12-06/](docs/results/2026-12-06/) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).*
 
 ---
 
-<a id="key-engineering-optimizations"></a>
+<a id="where-the-speedups-come-from"></a>
 
-## Key Engineering Optimizations
+## Where the Speedups Come From (`sm_89` vs. Multi-Arch Vanilla)
 
-`Strata-AGX` keeps the unflagged default path **byte-identical** to upstream [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (`v0.2.16`, engine `0.1.62`, zero-GGML) and gates every optimization behind opt-in `STRATA_*` switches ([docs/SETTINGS.md](docs/SETTINGS.md)):
+Upstream Vanilla Strata (`58ee32277`) is a **portable multi-architecture inference engine** spanning NVIDIA Turing/Ampere/Ada/Blackwell (`sm_75;86;89;120`), AMD ROCm, and Apple Metal. `Strata-AGX` adds **four opt-in `sm_89` (RTX 4090) + NVMe mechanisms** (`+57,135 / -2,875` lines across `197` files, `0` disallowed `sm_89` register spills, default path kept byte-identical at `KL = 0.0`):
 
-1. **Zero-Sleep Cohort Admission &amp; Collapsed CUDA Graphs:** Groups concurrent agent turns into batched prefills and collapses batch graph keys with async `cudaEventQuery` retirement, eliminating per-turn serialization and `cudaGraphInstantiate` stalls.
-2. **VRAM-Resident Layer-Major Prefill &amp; XOR SMEM Swizzle:** Keeps interior pipeline residuals in VRAM with double-buffered BF16 cross-stage handoffs, XOR-swizzled shared memory in gated-residual kernels, and fused `sm_89` prompt-attention epilogues.
-3. **3-Tier Session Lease &amp; 4-GPU DMA Staging Ring (No Radix Trees):** Streams multi-hundred-thousand-token conversation states across all 4 GPUs through a host-pinned `2×32 MiB/GPU` DMA ring and lazy host KV pool (`-40.04 GiB` idle boot RSS, `3.93×–4.10×` faster park) with strict per-session isolation.
-4. **Pruned EN+AR MTP Speculative Decoding:** Pairs a pruned `49,281`-token Q4_0 draft head (`98.7 -> 67.7 MiB/step`) with fused `T>=2` draft kernels and epoch-stamped suffix drafting while keeping the main model's full `248,320`-token output distribution intact.
+1. **Ada `sm_89` FP8 Tensor Core Prefill &amp; Fused MMA Kernels (`STRATA_PF_W8_CACHE=1`, `STRATA_PF_FP8_PER_TOKEN=1`, `STRATA_PF_HCDOWN_CUDA=1`):** Caches large dense prefill projections (`>= 8 MiB`) directly in per-row FP8 E4M3 (`768 MiB/GPU` with a `1,400 MiB` free-VRAM safety floor), quantizes activations in a single pass for `cublasLtMatmul` FP8 Tensor Cores, replaces portable WMMA with hand-scheduled `mma.sync` double-buffered `cp.async` kernels, and keeps layer-major stage residuals in VRAM with BF16 pipeline handoffs (`PP=4`).
+2. **`72 MiB` Ada L2 Residency, Coalesced `Q4_0` Split-K Decode &amp; Wide `sm_89` MMVQ/MTP (`STRATA_L2_PERSIST=1`, `STRATA_QSA_ATTN_FAST=1`, `STRATA_MMVQ_IL_89_WIDE=1`, `STRATA_MTP_Q4_SHARED=1`):** Pins up to `44 MiB` of hot decode tensors (norms, routers, GDN state, QSA index projections) in the RTX 4090's `72 MiB` on-die L2 cache (`cudaLimitPersistingL2CacheSize`), vectorizes `Q4_0` KV loads into shared memory (`-51.4%` raw GPU 1 QSA attention time at `262K c=8`), adds `sm_89`-specific wide-MMVQ tables, and pairs a pruned `49,281`-token `Q4_0` MTP draft head (`98.7 -> 67.7 MiB/step`) with collapsed batch CUDA graphs.
+3. **Tail-TTFT-Protected Admission, Cohort Batching &amp; Prefill-Decode Interleaving (`STRATA_BATCH_ADMIT_WAKE=1`, `STRATA_ADMIT_SHORT_FIRST=2048`, `STRATA_BATCH_DECODE_SHARE=0.70`, `STRATA_BINARY_IPC=1`):** Replaces `250 ms` polling with zero-sleep `BADMIT` cohort wakes, isolates heavy `196K–344K` prefills from interactive `4K` turns with starvation-free aging (`<= 30 s`), slices background prefill into `512–1024`-token low-priority subchunks so decode CUDA graphs retain `70%` airtime, and removes Python GIL/IPC bottlenecks.
+4. **Zero-Radix In-Place Delta-Append Session Leases &amp; Direct `O_DIRECT` NVMe Streaming (`STRATA_PARALLEL_STAGE_PARK=1`, `STRATA_NVME_HYDRATE_PUSH=1`, `STRATA_BASE_PREFIX_CLONE=1`):** Hybrid GDN (recurrent SSM) + QSA (sparse indexed KV) models cannot be cleanly slice-shared in a paged radix tree. `Strata-AGX` permanently bans radix trees and paged KV in favor of a 3-tier contiguous lease hierarchy (`320K` VRAM -> `40 GiB` Host RAM `NO_MLOCK` -> `16 MiB` `O_DIRECT | O_NOATIME` NVMe checkpoints) plus `NVME_CLONE_BASE` for zero-bleed multi-agent `BaseClone` fan-out (`8.30×` follower TTFT speedup at `4×100K`).
 
 ---
 
@@ -113,10 +115,9 @@ Full `<5 KB` JSON provenance manifests (with `.eval` SHA-256 hashes) and externa
 
 ## Quality, Sanitizer &amp; Hardware Safety
 
-- **4-Tool NVIDIA `compute-sanitizer` (`68/68` PASS):** Verified `0` errors and `0` hazards across `memcheck`, `racecheck`, `initcheck`, and `synccheck` (including catching and fixing real upstream CUDA WAR data races in `gdn_chunk.cu` and `qsa_decode_attn.cu`).
-- **Default-Path Logit Equivalence:** Unflagged path matches unmodified upstream `58ee32277` (`16/16 PASS`, `100.00%` top-1 agreement, `KL_mean = 0.00000`, `ΔPPL = +0.000%`, `5,500+` positions; `lm_kernels_parity 5/5` with lossy FP8 handoff/head and tau-pruning disabled).
-- **Multilingual &amp; Long-Horizon Safety:** `QA-2` multilingual zero-drift (`3,996/3,996` across `zh/ja/es/fr`), `8/8` concurrent slot isolation (`0` leaks across `65K`/`196K`/`262K`/`400K`), and `0` disallowed `sm_89` register spills across the `467`-template baseline (`tools/check_cuda_spills.py`).
-- **Hardware Stability:** Verified minimum free VRAM headroom across all `4` GPUs (`>= 1,418 MiB` at `288K` resident KV; `>= 854–918 MiB` at `320K`), `0` new NVIDIA `Xid` faults, and `<= 58°C` peak GPU core temperature under load.
+- **4-Tool NVIDIA `compute-sanitizer` (`28/28` &amp; `68/68` PASS):** Verified `0` errors and `0` hazards across `memcheck`, `racecheck`, `initcheck`, and `synccheck`.
+- **Parity &amp; Temporal Stability:** `Q0a` `layer1_parity` `top1 = 1.0`, `exact_text = 1.0`, `mean_kl = 0.001215`; `Q0b` `Suite A++` `2,000/2,000 PASS` (`kl_mean = 0.0`, `b=1 vs b=8 = 1.0`, `0/16` BH-FDR bucket regressions; Vanilla timed out at `1,500/2,000`). `A1 -> A2` `65K` prefill drift **`+1.40%`** (`17,902.15 -> 18,152.80 tok/s`).
+- **Zero-Spill &amp; Hardware Headroom:** `0` disallowed `sm_89` register spills (`tools/check_cuda_spills.py`), `VmSwap = 0 kB`, `0` new NVIDIA `Xid` faults across the entire campaign, `>= 789 MiB` min free VRAM under peak load (`>= 600 MiB` floor), and `<= 65°C` core / `<= 58°C` BAR0 (`<= 75°C` cap).
 
 ---
 
@@ -165,7 +166,7 @@ export STRATA_MTP_T2_BATCH_KERNELS=1 STRATA_VERIFY_HETERO_BATCH=1 STRATA_SUFFIX_
   --mtp <MTP_DIR> --mtp-q4 all --mtp-draft-vocab <DRAFT_VOCAB>
 ```
 
-*(See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete sanitized `2026-12-01` env/CLI profile, and [docs/SETTINGS.md](docs/SETTINGS.md) for all opt-in switches.)*
+*(See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full benchmark history, and [docs/SETTINGS.md](docs/SETTINGS.md) for all opt-in switches.)*
 
 ### 3. Key Documentation
 

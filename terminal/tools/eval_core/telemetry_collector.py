@@ -93,7 +93,7 @@ def find_strata_host_pid() -> int | None:
             comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             continue
-        if comm == "strata-host":
+        if comm in ("strata-host", "strata"):
             pids.append(int(entry.name))
     return min(pids) if pids else None
 
@@ -181,7 +181,7 @@ if proc_root.is_dir():
         if not entry.name.isdigit():
             continue
         try:
-            if (entry / "comm").read_text(encoding="utf-8", errors="replace").strip() == "strata-host":
+            if (entry / "comm").read_text(encoding="utf-8", errors="replace").strip() in ("strata-host", "strata"):
                 pids.append(int(entry.name))
         except OSError:
             continue

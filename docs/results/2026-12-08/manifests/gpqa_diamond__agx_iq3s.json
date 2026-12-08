@@ -1,0 +1,21 @@
+{
+  "schema_version": "agx-provenance-manifest/v2",
+  "benchmark": "gpqa_diamond",
+  "arm_key": "agx_iq3s",
+  "engine_git_sha": "b97299e73dc46d0020150391d9821e8e001d3b1c",
+  "recipe_sha256": "ef5b39651862846bd463becd70eab69b690bca55fda385bb3eea0b9e240a8250",
+  "gateway_url": "https://gateway.local/v1",
+  "n": 198,
+  "epochs": 1,
+  "temperature": 0.0,
+  "score": 88.38,
+  "wilson_95_ci": [
+    83.17,
+    92.13
+  ],
+  "mcnemar_exact_p": 1.0,
+  "bh_fdr_q": 1.0,
+  "raw_output_sha256": "439f8877fb5a4daca7ef34a69ad970d376031ad82d9cedbe1f3afbb0c00d41e5",
+  "domain": "Paired-Deterministic",
+  "notes": "Rule B Aligned (both answer_room_reserve_frac=0.25, max_tokens=16384; prod 0.40 AGX=86.87% also disclosed); cohort=2026-12-06_anchor"
+}

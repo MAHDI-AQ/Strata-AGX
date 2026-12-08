@@ -59,6 +59,7 @@ from benchmarks.eval_harness.scorecard_stats import (
     extract_thinking_tokens_and_body,
     validate_strict_json_or_tool_call,
 )
+from tools.eval_core.sandbox_exec import run_python_snippet
 from benchmarks.serving_eval.agx_stateful_goodput_sweep import validate_gateway_base_url
 
 try:
@@ -699,6 +700,191 @@ def deterministic_exec_code_scorer():
     return _score
 
 
+def _extract_cruxeval_candidate(body: str) -> str:
+    """Extract predicted Python literal/args from a CruxEval-I/O completion."""
+    text = (body or "").strip()
+    m = re.search(r"```(?:python)?\s*\n?(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if m:
+        text = m.group(1).strip()
+    for pat in (r"\[ANSWER\]\s*(.*?)\s*\[/ANSWER\]", r"(?:final\s+answer|answer)\s*[:=]\s*(.+)"):
+        am = re.findall(pat, text, flags=re.IGNORECASE | re.DOTALL)
+        if am:
+            text = am[-1].strip()
+            break
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    cand = lines[-1] if lines else text
+    cand = re.sub(r"^(?:input|output)\s*[:=]\s*", "", cand, flags=re.IGNORECASE).strip()
+    call_m = re.match(r"^[A-Za-z_][A-Za-z0-9_]*\((.*)\)\s*(?:==.*)?$", cand)
+    if call_m:
+        cand = call_m.group(1).strip()
+    return cand
+
+
+def _build_cruxeval_input_check_script(code: str, pred_input: str, expected_output: str) -> str:
+    """Build isolated Python assertion script verifying `f(<pred_input>) == <expected_output>`."""
+    func_name = "f"
+    try:
+        tree = ast.parse(code)
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                func_name = node.name
+                break
+    except SyntaxError:
+        pass
+    return (
+        "import ast, sys\n"
+        f"{code}\n"
+        f"_fn = globals()[{func_name!r}]\n"
+        f"_actual = _fn({pred_input})\n"
+        f"_expected = ast.literal_eval({expected_output!r})\n"
+        "if _actual != _expected:\n"
+        "    sys.exit(1)\n"
+    )
+
+
+@scorer(metrics=[accuracy()])
+def deterministic_cruxeval_scorer(
+    *,
+    use_docker: bool | None = None,
+    docker_runner: Callable[..., Any] | None = None,
+):
+    """Grade CruxEval-O via normalized match and CruxEval-I via `--network none` sandbox execution."""
+
+    async def _score(state: Any, target: Target) -> Score:
+        raw_out = state.output.completion if hasattr(state, "output") and state.output else ""
+        r_toks, stripped, collapsed = extract_thinking_tokens_and_body(raw_out)
+        if collapsed or not stripped.strip():
+            return Score(value=INCORRECT, answer="", metadata={"reasoning_tokens": r_toks, "collapsed": collapsed})
+
+        meta = getattr(state, "metadata", None) or {}
+        mode = str(meta.get("mode") or "output").lower()
+        tgt_text = (target.text if hasattr(target, "text") else str(target)).strip()
+        cand = _extract_cruxeval_candidate(stripped)
+
+        if tgt_text.lower() in stripped.strip().lower() or cand == tgt_text:
+            return Score(value=CORRECT, answer=cand[:256], metadata={"reasoning_tokens": r_toks, "mode": mode})
+
+        if mode != "input":
+            return Score(value=INCORRECT, answer=cand[:256], metadata={"reasoning_tokens": r_toks, "mode": mode})
+
+        code = str(meta.get("code") or "").strip()
+        expected_output = str(meta.get("output") or "").strip()
+        if not code or not expected_output or not cand:
+            return Score(value=INCORRECT, answer=cand[:256], metadata={"reasoning_tokens": r_toks, "mode": mode})
+
+        script = _build_cruxeval_input_check_script(code, cand, expected_output)
+        try:
+            ast.parse(script)
+        except SyntaxError:
+            return Score(value=INCORRECT, answer=cand[:256], metadata={"reasoning_tokens": r_toks, "mode": mode, "syntax_error": True})
+
+        should_docker = True if use_docker is None else bool(use_docker)
+        if should_docker:
+            if not docker_runner and not shutil.which("docker"):
+                return Score(
+                    value=INCORRECT,
+                    answer=cand[:256],
+                    metadata={"reasoning_tokens": r_toks, "mode": mode, "sandbox": "docker_unavailable"},
+                )
+            tmp_work = Path(tempfile.mkdtemp(prefix="agx_crux_"))
+            try:
+                (tmp_work / "cruxeval_check.py").write_text(script, encoding="utf-8")
+                cname = f"agx-crux-{uuid.uuid4().hex[:8]}"
+                cmd = build_sandbox_exec_docker_command(
+                    exec_argv=["python3", "-I", "/sandbox/cruxeval_check.py"],
+                    work_dir=tmp_work,
+                    container_name=cname,
+                )
+                proc = run_docker_command_bounded(
+                    cmd,
+                    container_name=cname,
+                    timeout_s=15.0,
+                    runner=docker_runner or subprocess.run,
+                )
+                ok = proc.returncode == 0
+                return Score(
+                    value=CORRECT if ok else INCORRECT,
+                    answer=cand[:256],
+                    metadata={"reasoning_tokens": r_toks, "mode": mode, "sandbox": "docker_network_none"},
+                )
+            except Exception:
+                return Score(
+                    value=INCORRECT,
+                    answer=cand[:256],
+                    metadata={"reasoning_tokens": r_toks, "mode": mode, "sandbox": "docker_network_none"},
+                )
+            finally:
+                shutil.rmtree(tmp_work, ignore_errors=True)
+
+        sbx = run_python_snippet(script, timeout_s=10.0)
+        ok = (not sbx.timed_out) and sbx.exit_code == 0
+        return Score(value=CORRECT if ok else INCORRECT, answer=cand[:256], metadata={"reasoning_tokens": r_toks, "mode": mode, "sandbox": "subprocess"})
+
+    return _score
+
+
+@scorer(metrics=[accuracy()])
+def deterministic_mathvista_scorer():
+    """Normalize option-letter (A/B/C/...) vs option-text matching for MathVista."""
+
+    async def _score(state: Any, target: Target) -> Score:
+        raw_out = state.output.completion if hasattr(state, "output") and state.output else ""
+        r_toks, stripped, collapsed = extract_thinking_tokens_and_body(raw_out)
+        if collapsed or not stripped.strip():
+            return Score(value=INCORRECT, answer="", metadata={"reasoning_tokens": r_toks, "collapsed": collapsed})
+
+        meta = getattr(state, "metadata", None) or {}
+        options = [str(o).strip() for o in (meta.get("options") or []) if str(o).strip()]
+        tgt = (target.text if hasattr(target, "text") else str(target)).strip()
+
+        expected_letters: set[str] = set()
+        expected_texts: set[str] = set()
+        if options and tgt:
+            if len(tgt) == 1 and tgt.upper().isalpha():
+                idx = ord(tgt.upper()) - ord("A")
+                if 0 <= idx < len(options):
+                    expected_letters.add(tgt.upper())
+                    opt_txt = options[idx].lower()
+                    if len(opt_txt) > 1 or not opt_txt.isalpha():
+                        expected_texts.add(opt_txt)
+            else:
+                expected_texts.add(tgt.lower())
+                for idx, opt in enumerate(options):
+                    if opt.lower() == tgt.lower():
+                        expected_letters.add(chr(ord("A") + idx))
+        elif tgt:
+            if len(tgt) == 1 and tgt.isalpha():
+                expected_letters.add(tgt.upper())
+            else:
+                expected_texts.add(tgt.lower())
+
+        body = stripped.strip()
+        cand = body
+        box_m = re.findall(r"\\boxed\{([^{}]+)\}", body)
+        if box_m:
+            cand = box_m[-1].strip()
+        else:
+            fa_m = re.findall(r"(?:final\s+answer|answer)\s*[:=]\s*([^\n]+)", body, flags=re.IGNORECASE)
+            if fa_m:
+                cand = fa_m[-1].strip()
+
+        ok = any(
+            et and (et == cand.lower() or ((len(et) > 1 or not et.isalpha()) and et in body.lower()))
+            for et in expected_texts
+        )
+        if not ok and expected_letters:
+            let_m = re.match(r"^\(?([A-Za-z])\)?(?:[.)\s:]|$)", cand)
+            if let_m and let_m.group(1).upper() in expected_letters:
+                ok = True
+        return Score(
+            value=CORRECT if ok else INCORRECT,
+            answer=cand[:256],
+            metadata={"reasoning_tokens": r_toks, "expected_letters": sorted(expected_letters)},
+        )
+
+    return _score
+
+
 @scorer(metrics=[accuracy()])
 def deterministic_exact_answer_scorer():
     async def _score(state: Any, target: Target) -> Score:
@@ -1078,7 +1264,7 @@ def build_sandbox_exec_docker_command(
         "none",
         *(["--name", container_name] if container_name else []),
         "-v",
-        f"{work_dir.resolve()}:/sandbox:rw",
+        f"{work_dir.resolve().as_posix()}:/sandbox:rw",
         "-w",
         "/sandbox",
         docker_image,
@@ -1747,18 +1933,51 @@ def extract_hle_confidence(completion: str) -> float | None:
     return min(1.0, max(0.0, val / 100.0))
 
 
+def _image_bytes_to_data_uri(raw_bytes: bytes) -> str:
+    if raw_bytes[:2] == b"\xff\xd8":
+        mime = "image/jpeg"
+    elif raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        mime = "image/webp"
+    elif raw_bytes[:4] == b"GIF8":
+        mime = "image/gif"
+    else:
+        mime = "image/png"
+    return f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
+
+
 def _extract_image_data_uris(row: Mapping[str, Any]) -> list[str]:
-    """Extract data URIs from `image_base64` or HF Image struct dicts (`decoded_image`, `image`, `image_1..7`)."""
+    """Extract data URIs from `image_base64`, `image_paths`/`images_list`, or HF Image structs."""
     uris: list[str] = []
     b64 = str(row.get("image_base64") or "").strip()
     if b64:
         uris.append(b64 if b64.startswith("data:") else f"data:image/png;base64,{b64}")
     for key in ("decoded_image", "image", *(f"image_{i}" for i in range(1, 8))):
         val = row.get(key)
-        if isinstance(val, Mapping) and isinstance(val.get("bytes"), (bytes, bytearray)) and val["bytes"]:
-            raw_bytes = bytes(val["bytes"])
-            mime = "image/jpeg" if raw_bytes[:2] == b"\xff\xd8" else "image/png"
-            uris.append(f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}")
+        if isinstance(val, Mapping):
+            if isinstance(val.get("bytes"), (bytes, bytearray)) and val["bytes"]:
+                uris.append(_image_bytes_to_data_uri(bytes(val["bytes"])))
+            elif isinstance(val.get("path"), str) and val["path"].strip():
+                p = Path(val["path"].strip())
+                if p.is_file():
+                    uris.append(_image_bytes_to_data_uri(p.read_bytes()))
+    for list_key in ("image_paths", "images_list"):
+        raw_list = row.get(list_key)
+        if isinstance(raw_list, str) and raw_list.lstrip().startswith("["):
+            try:
+                raw_list = json.loads(raw_list)
+            except ValueError:
+                raw_list = None
+        if isinstance(raw_list, (list, tuple)):
+            for item in raw_list:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                s = item.strip()
+                if s.startswith("data:"):
+                    uris.append(s)
+                else:
+                    p = Path(s)
+                    if p.is_file():
+                        uris.append(_image_bytes_to_data_uri(p.read_bytes()))
     return uris
 
 
@@ -1816,7 +2035,12 @@ def _make_vision_samples(rows: list[dict[str, Any]], *, id_key: str, q_key: str,
                 id=str(r.get(id_key) or f"vis_{idx:04d}"),
                 input=msg_in,
                 target=ans,
-                metadata={"track": "vision", "context_tokens_rung": r.get("context_tokens_rung"), "answers": ans_list},
+                metadata={
+                    "track": "vision",
+                    "context_tokens_rung": r.get("context_tokens_rung"),
+                    "answers": ans_list,
+                    **({"options": [str(o) for o in raw_opts]} if isinstance(raw_opts, list) and raw_opts else {}),
+                },
             )
         )
     return samples
@@ -1882,11 +2106,11 @@ def agx_cruxeval_task(cache_dir: str | None = None, limit: int = 400) -> Task:
             id=r["task_id"],
             input=f"Code:\n```python\n{r['code']}\n```\nPredict the {'output for input ' + r['input'] if r['mode'] == 'output' else 'input producing output ' + r['output']}.",
             target=r["output"] if r["mode"] == "output" else r["input"],
-            metadata={"mode": r["mode"]},
+            metadata={"mode": r["mode"], "code": r["code"], "input": r["input"], "output": r["output"]},
         )
         for r in rows
     ]
-    return Task(dataset=MemoryDataset(samples, name="agx_cruxeval"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "cruxeval-org/cruxeval"})
+    return Task(dataset=MemoryDataset(samples, name="agx_cruxeval"), solver=[generate()], scorer=deterministic_cruxeval_scorer(), metadata={"tier": 2, "wave": "2B", "dataset": "cruxeval-org/cruxeval", "sandbox_network_none": True})
 
 
 @task
@@ -2118,7 +2342,7 @@ def agx_vision_mmmu_pro_task(cache_dir: str | None = None, limit: int = 100) -> 
 def agx_vision_mathvista_task(cache_dir: str | None = None, limit: int = 150) -> Task:
     """Vision Track: MathVista (`100-200`)."""
     rows = load_deep_context_samples("ai4math/mathvista", cache_root=Path(cache_dir) if cache_dir else None, limit=limit)
-    return Task(dataset=MemoryDataset(_make_vision_samples(rows, id_key="pid", q_key="question", ans_key="answer"), name="agx_mathvista"), solver=[generate()], scorer=deterministic_exact_answer_scorer(), metadata={"tier": 3, "track": "vision", "wave": "3B", "dataset": "ai4math/mathvista"})
+    return Task(dataset=MemoryDataset(_make_vision_samples(rows, id_key="pid", q_key="question", ans_key="answer"), name="agx_mathvista"), solver=[generate()], scorer=deterministic_mathvista_scorer(), metadata={"tier": 3, "track": "vision", "wave": "3B", "dataset": "ai4math/mathvista"})
 
 
 @task
@@ -2163,7 +2387,7 @@ TRACK4_SUITE_SPECS: dict[str, dict[str, Any]] = {
     "ruler": {"task_fn": "agx_tier3_ruler_task", "dataset": "nvidia/ruler", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
     "graphwalks": {"task_fn": "agx_graphwalks_task", "dataset": "openai/graphwalks", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 256000},
     "longbench_v2": {"task_fn": "agx_longbench_v2_task", "dataset": "thudm/longbench-v2", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 320000},
-    "babilong": {"task_fn": "agx_babilong_task", "dataset": "rmt-team/babilong", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 512, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
+    "babilong": {"task_fn": "agx_babilong_task", "dataset": "rmt-team/babilong", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
     "tau2_bench": {"task_fn": "agx_tau2_bench_task", "dataset": "sierra-research/tau2-bench", "wave": "3A", "tier": 2, "track": "text", "epochs": 4, "temperature": 0.6, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 65536, "default_limit": 20, "sample_shuffle": 42},
     "agentdojo": {"task_fn": "agx_agentdojo_task", "dataset": "ethz-spylab/agentdojo", "wave": "3A", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 65536, "default_limit": 200, "sample_shuffle": 42},
     "multi_if": {"task_fn": "agx_multi_if_task", "dataset": "facebook/multi-if", "wave": "3A", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 6, "timeout_s": 150, "context_tokens": 32768},

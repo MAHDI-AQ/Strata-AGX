@@ -1,0 +1,21 @@
+{
+  "schema_version": "agx-provenance-manifest/v2",
+  "benchmark": "longbench_v2",
+  "arm_key": "vanilla_iq3s",
+  "engine_git_sha": "58ee3227720629ff2e41d640165ebe89c880dfef",
+  "recipe_sha256": "e03b8d6cd269f6ffefe4c4b7514cbde8986f13898febf8cc6ddf404fd3355d58",
+  "gateway_url": "https://gateway.local/v1",
+  "n": 18,
+  "epochs": 1,
+  "temperature": 0.0,
+  "score": 50.0,
+  "wilson_95_ci": [
+    29.03,
+    70.97
+  ],
+  "mcnemar_exact_p": 0.625,
+  "bh_fdr_q": 1.0,
+  "raw_output_sha256": "03547c7be709e3d833e8a12cc7d762d08782597f4f972da8de91933a3609719e",
+  "domain": "Paired-Deterministic",
+  "notes": "Rule A PASS (non-binding: agx_trunc=0/18 [0.00%], van_trunc=0/18 [0.00%]); status=SATURATED_UPSTREAM_LIMIT:TIMEOUT_SATURATED (18/60 completed before 300s attempt timeout)"
+}
