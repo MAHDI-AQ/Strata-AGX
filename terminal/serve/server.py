@@ -13597,11 +13597,10 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
 
 
 def apply_vision_lazy_env(cfg: dict) -> dict:
-    """K21 Lever 4A (opt-in, default OFF): STRATA_VISION_LAZY=1 makes the image reader elastic with a long idle
-    (STRATA_VISION_IDLE_S, default 300 s) so a tool-image turn does not unload it on the next idle poll.  Unset or
-    anything but "1": cfg is returned untouched (the same object), so the default path stays byte-identical.  Runs
-    outside apply_vision_defaults so the chosen idle is the final word; the platform elastic/reserve defaults still
-    apply underneath it."""
+    """Opt-in (default OFF): STRATA_VISION_LAZY=1 makes the image reader elastic with a long idle
+    (STRATA_VISION_IDLE_S, default 300 s) so a tool-image turn does not unload it on the next idle poll.
+    When vision.gpu is True under STRATA_VISION_LAZY=1, pin strata-vision to Stage 2 (cuda_device=2) and
+    pass --vision-reserve-mib 1280 unless already overridden; when gpu is False, reserve stays untouched (0)."""
     if os.environ.get("STRATA_VISION_LAZY") != "1":
         return cfg
     try:
@@ -13609,7 +13608,14 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
     except (TypeError, ValueError):
         idle = 300.0
     v = cfg.get("vision") or {}
-    cfg["vision"] = {**v, "elastic": True, "elastic_idle_s": idle}
+    nv = {**v, "elastic": True, "elastic_idle_s": idle}
+    if nv.get("gpu") is True:
+        nv.setdefault("cuda_device", 2)
+        args = list(cfg.get("args") or [])
+        if "--vision-reserve-mib" not in args and not any(isinstance(a, str) and a.startswith("--vision-reserve-mib=") for a in args):
+            args += ["--vision-reserve-mib", "1280"]
+            cfg["args"] = args
+    cfg["vision"] = nv
     return cfg
 
 

@@ -84,8 +84,10 @@ int attn_kv_pool_specs_ext(const AttnShape& s, int max_ctx, KvPoolSpec out[5], b
 bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, AttnState& out);
 bool attn_state_assign_ext_ix(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, int init_cells, AttnState& out);
 // STRATA_HALO_Q4: paged-arena metadata only (reuses external shared KV pools + external slot page_table; paged = true)
+#if defined(__HIP_PLATFORM_AMD__)
 size_t attn_state_bytes_paged_meta(const AttnShape& s, int max_ctx);
 bool attn_state_assign_paged(const AttnShape& s, int max_ctx, void* meta_base, uint8_t* const* pools, int n_pools, int32_t* ext_page_table, AttnState& out);
+#endif
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
 
 // per-call scratch for up to max_n tokens

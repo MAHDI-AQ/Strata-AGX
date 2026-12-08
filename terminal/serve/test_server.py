@@ -7519,6 +7519,37 @@ class OpenAIChunksTerminal(unittest.TestCase):
 
 
 
+
+
+class ApplyVisionLazyEnvTests(unittest.TestCase):
+    def test_unset_returns_same_object(self):
+        from serve.server import apply_vision_lazy_env
+        cfg = {"vision": {"gpu": True}, "args": []}
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_VISION_LAZY", None)
+            out = apply_vision_lazy_env(cfg)
+            self.assertIs(out, cfg)
+
+    def test_gpu_true_pins_stage2_and_reserve(self):
+        from serve.server import apply_vision_lazy_env
+        cfg = {"vision": {"gpu": True}, "args": []}
+        with unittest.mock.patch.dict(os.environ, {"STRATA_VISION_LAZY": "1", "STRATA_VISION_IDLE_S": "300"}):
+            out = apply_vision_lazy_env(cfg)
+            self.assertTrue(out["vision"]["elastic"])
+            self.assertEqual(out["vision"]["elastic_idle_s"], 300.0)
+            self.assertEqual(out["vision"]["cuda_device"], 2)
+            self.assertEqual(out["args"][-2:], ["--vision-reserve-mib", "1280"])
+
+    def test_gpu_false_leaves_reserve_untouched(self):
+        from serve.server import apply_vision_lazy_env
+        cfg = {"vision": {"gpu": False}, "args": ["--vision-reserve-mib", "0"]}
+        with unittest.mock.patch.dict(os.environ, {"STRATA_VISION_LAZY": "1"}):
+            out = apply_vision_lazy_env(cfg)
+            self.assertTrue(out["vision"]["elastic"])
+            self.assertNotIn("cuda_device", out["vision"])
+            self.assertEqual(out["args"], ["--vision-reserve-mib", "0"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
