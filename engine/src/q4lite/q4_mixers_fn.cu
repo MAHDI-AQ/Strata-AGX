@@ -58,7 +58,11 @@ public:
         use_halo_ = halo_q4_on(opt.device);
         use_batched_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_BATCH_MIXERS", true);
         use_gdn_bf16_ = (S_ >= 2) && gdn_bf16_enabled();
+#if defined(__HIP_PLATFORM_AMD__)
         use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
+#else
+        use_radix_ = false;
+#endif
         int n_g = 0, n_a = 0;
         for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
         int kv_fmt = opt.kv_format;
@@ -92,8 +96,12 @@ public:
         device_ = opt.device;
         elastic_ix_ = (ke_ != nullptr) && bw::elastic_on(opt.device);
         const int kv_init_eff = std::min(opt.kv_init_cells, max_ctx_);
+#if defined(__HIP_PLATFORM_AMD__)
         const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_)
                                             : (ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_));
+#else
+        const size_t attn_st_b = ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_);
+#endif
         size_t per_attn = al(attn_st_b) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_, max_ver_n_));
         int x_g = 0, x_a = 0;   // the Loop's extra slots
         for (int p = 1; p < T_; ++p)
