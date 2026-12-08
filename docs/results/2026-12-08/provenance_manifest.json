@@ -1,0 +1,35 @@
+{
+  "schema_version": "agx-provenance-index/v2",
+  "generated_at": "2026-12-08",
+  "pooled_paired_summary": {
+    "n_suites": 9,
+    "n_common_pairs": 1160,
+    "agx_pct": 91.21,
+    "vanilla_pct": 90.17,
+    "delta_pct": 1.03,
+    "mcnemar_two_sided_p": 0.073,
+    "bh_fdr_regressions": 0
+  },
+  "manifests_count": 19,
+  "manifest_files": [
+    "aime2025__agx_iq3s.json",
+    "aime2025__vanilla_iq3s.json",
+    "bbh__agx_iq3s.json",
+    "bbh__vanilla_iq3s.json",
+    "bfcl_multiturn__agx_iq3s.json",
+    "bfcl_multiturn__vanilla_iq3s.json",
+    "bigobench__agx_iq3s.json",
+    "gpqa_diamond__agx_iq3s.json",
+    "gpqa_diamond__vanilla_iq3s.json",
+    "graphwalks__agx_iq3s.json",
+    "graphwalks__vanilla_iq3s.json",
+    "gsm8k__agx_iq3s.json",
+    "gsm8k__vanilla_iq3s.json",
+    "humaneval__agx_iq3s.json",
+    "humaneval__vanilla_iq3s.json",
+    "longbench_v2__agx_iq3s.json",
+    "longbench_v2__vanilla_iq3s.json",
+    "multipl_e__agx_iq3s.json",
+    "multipl_e__vanilla_iq3s.json"
+  ]
+}

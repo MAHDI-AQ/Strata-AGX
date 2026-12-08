@@ -90,56 +90,109 @@ def write_aiperf_jsonl_dataset(
     )
     output_jsonl.parent.mkdir(parents=True, exist_ok=True)
     conversations: list[dict[str, Any]] = []
-    active_by_sid: dict[str, tuple[int, int, float, list[dict[str, Any]]]] = {}
-    epoch_counter = 0
+    warm_turns = 0
+    cold_turns = 0
+    deep_gt_320k = 0
 
-    for item in sched:
-        scaled_ctx = max(48, int(round(item.context_tokens * prompt_scale)))
-        scaled_max_out = max(8, int(round(item.max_tokens * prompt_scale)))
-        scaled_delta = max(12, int(round(item.delta_tokens * prompt_scale)))
-        headroom = min(max(16, scaled_ctx // 4), max(32, int(round(4096 * prompt_scale))))
-
-        cur = active_by_sid.get(item.session_id)
-        need_new_conv = (cur is None) or (not item.is_warm) or (cur[0] != item.context_tokens)
-        if need_new_conv:
-            epoch_counter += 1
-            conv_sid = f"{item.session_id}_e{epoch_counter:03d}" if not item.is_warm else item.session_id
+    if profile.name == "W4":
+        horizon = 5
+        n_rungs = len(profile.context_rungs_tokens)
+        for conv_idx, start in enumerate(range(0, len(sched), horizon)):
+            chunk = sched[start : start + horizon]
+            conv_ctx = profile.context_rungs_tokens[conv_idx % n_rungs]
+            conv_sid = f"{profile.name.lower()}_sess_{conv_idx:03d}"
+            scaled_ctx = max(48, int(round(conv_ctx * prompt_scale)))
+            first_item = chunk[0]
+            scaled_max_out = max(8, int(round(first_item.max_tokens * prompt_scale)))
+            headroom = min(max(16, scaled_ctx // 4), max(32, int(round(4096 * prompt_scale))))
             seed_tokens = max(24, scaled_ctx - headroom - scaled_max_out)
             seed_text = synthesize_token_sized_text(
-                f"Session {conv_sid} [{item.neutral_tag}] req={item.req_id} ctx={item.context_tokens}:",
+                f"Session {conv_sid} [{first_item.neutral_tag}] req={first_item.req_id} ctx={conv_ctx}:",
                 seed_tokens,
-                f"\nEcho {item.neutral_tag} and continue.",
+                f"\nEcho {first_item.neutral_tag} and continue.",
             )
             turns: list[dict[str, Any]] = [
                 {
                     "text": seed_text,
                     "delay": 0,
-                    "max_tokens": item.max_tokens,
+                    "max_tokens": first_item.max_tokens,
                 }
             ]
-            conv_obj = {"session_id": conv_sid, "turns": turns}
-            conversations.append(conv_obj)
-            active_by_sid[item.session_id] = (item.context_tokens, epoch_counter, item.arrival_offset_s, turns)
-        else:
-            prev_ctx, prev_ep, prev_t, turns = cur
-            delay_ms = max(0, int(round((item.arrival_offset_s - prev_t) * 1000.0)))
-            delta_text = synthesize_token_sized_text(
-                f"DeltaTurn {item.req_id} session={item.session_id} [{item.neutral_tag}]:",
-                scaled_delta,
-                f"\nEcho {item.neutral_tag} and continue.",
-            )
-            turns.append(
-                {
-                    "text": delta_text,
-                    "delay": delay_ms,
-                    "max_tokens": item.max_tokens,
-                }
-            )
-            active_by_sid[item.session_id] = (prev_ctx, prev_ep, item.arrival_offset_s, turns)
+            cold_turns += 1
+            prev_t = first_item.arrival_offset_s
+            for item in chunk[1:]:
+                delay_ms = max(0, int(round((item.arrival_offset_s - prev_t) * 1000.0)))
+                scaled_delta = max(12, int(round(item.delta_tokens * prompt_scale)))
+                delta_text = synthesize_token_sized_text(
+                    f"DeltaTurn {item.req_id} session={conv_sid} [{item.neutral_tag}]:",
+                    scaled_delta,
+                    f"\nEcho {item.neutral_tag} and continue.",
+                )
+                turns.append(
+                    {
+                        "text": delta_text,
+                        "delay": delay_ms,
+                        "max_tokens": item.max_tokens,
+                    }
+                )
+                warm_turns += 1
+                prev_t = item.arrival_offset_s
+            if conv_ctx > 327680:
+                deep_gt_320k += len(chunk)
+            conversations.append({"session_id": conv_sid, "turns": turns})
+    else:
+        active_by_sid: dict[str, tuple[int, int, float, list[dict[str, Any]]]] = {}
+        epoch_counter = 0
+
+        for item in sched:
+            scaled_ctx = max(48, int(round(item.context_tokens * prompt_scale)))
+            scaled_max_out = max(8, int(round(item.max_tokens * prompt_scale)))
+            scaled_delta = max(12, int(round(item.delta_tokens * prompt_scale)))
+            headroom = min(max(16, scaled_ctx // 4), max(32, int(round(4096 * prompt_scale))))
+
+            cur = active_by_sid.get(item.session_id)
+            need_new_conv = (cur is None) or (not item.is_warm) or (cur[0] != item.context_tokens)
+            if need_new_conv:
+                epoch_counter += 1
+                conv_sid = f"{item.session_id}_e{epoch_counter:03d}" if not item.is_warm else item.session_id
+                seed_tokens = max(24, scaled_ctx - headroom - scaled_max_out)
+                seed_text = synthesize_token_sized_text(
+                    f"Session {conv_sid} [{item.neutral_tag}] req={item.req_id} ctx={item.context_tokens}:",
+                    seed_tokens,
+                    f"\nEcho {item.neutral_tag} and continue.",
+                )
+                turns = [
+                    {
+                        "text": seed_text,
+                        "delay": 0,
+                        "max_tokens": item.max_tokens,
+                    }
+                ]
+                conv_obj = {"session_id": conv_sid, "turns": turns}
+                conversations.append(conv_obj)
+                active_by_sid[item.session_id] = (item.context_tokens, epoch_counter, item.arrival_offset_s, turns)
+                cold_turns += 1
+            else:
+                prev_ctx, prev_ep, prev_t, turns = cur
+                delay_ms = max(0, int(round((item.arrival_offset_s - prev_t) * 1000.0)))
+                delta_text = synthesize_token_sized_text(
+                    f"DeltaTurn {item.req_id} session={item.session_id} [{item.neutral_tag}]:",
+                    scaled_delta,
+                    f"\nEcho {item.neutral_tag} and continue.",
+                )
+                turns.append(
+                    {
+                        "text": delta_text,
+                        "delay": delay_ms,
+                        "max_tokens": item.max_tokens,
+                    }
+                )
+                active_by_sid[item.session_id] = (prev_ctx, prev_ep, item.arrival_offset_s, turns)
+                warm_turns += 1
+        deep_gt_320k = sum(1 for r in sched if r.context_tokens > 327680)
 
     lines = [json.dumps(c, sort_keys=True, separators=(",", ":")) for c in conversations]
     output_jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    deep_gt_320k = sum(1 for r in sched if r.context_tokens > 327680)
     return {
         "dataset_path": str(output_jsonl),
         "workload": profile.name,
@@ -147,6 +200,9 @@ def write_aiperf_jsonl_dataset(
         "total_conversations": len(conversations),
         "warmup_requests": max(int(n_warmup_requests), profile.session_pool_size),
         "steady_requests": n_steady_requests,
+        "warm_turns": warm_turns,
+        "cold_turns": cold_turns,
+        "warm_fraction": round(warm_turns / max(1, warm_turns + cold_turns), 4),
         "deep_gt_320k_records": deep_gt_320k,
         "deep_gt_320k_fraction": round(deep_gt_320k / max(1, len(sched)), 4),
     }

@@ -1,0 +1,21 @@
+{
+  "schema_version": "agx-provenance-manifest/v2",
+  "benchmark": "bigobench",
+  "arm_key": "agx_iq3s",
+  "engine_git_sha": "b97299e73dc46d0020150391d9821e8e001d3b1c",
+  "recipe_sha256": "ef5b39651862846bd463becd70eab69b690bca55fda385bb3eea0b9e240a8250",
+  "gateway_url": "https://gateway.local/v1",
+  "n": 100,
+  "epochs": 1,
+  "temperature": 0.0,
+  "score": 43.0,
+  "wilson_95_ci": [
+    33.73,
+    52.78
+  ],
+  "mcnemar_exact_p": null,
+  "bh_fdr_q": null,
+  "raw_output_sha256": "8ea3c7122422a2a0cc6e778cdef86ad4adfa427e73ba7325d31fdfd3d9bea72e",
+  "domain": "Coding",
+  "notes": "Streaming JSONL deduped facebook/bigobench limit=100"
+}

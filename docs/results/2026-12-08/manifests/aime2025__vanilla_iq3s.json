@@ -1,0 +1,21 @@
+{
+  "schema_version": "agx-provenance-manifest/v2",
+  "benchmark": "aime2025",
+  "arm_key": "vanilla_iq3s",
+  "engine_git_sha": "58ee3227720629ff2e41d640165ebe89c880dfef",
+  "recipe_sha256": "e03b8d6cd269f6ffefe4c4b7514cbde8986f13898febf8cc6ddf404fd3355d58",
+  "gateway_url": "https://gateway.local/v1",
+  "n": 30,
+  "epochs": 1,
+  "temperature": 0.0,
+  "score": 86.67,
+  "wilson_95_ci": [
+    70.32,
+    94.69
+  ],
+  "mcnemar_exact_p": 1.0,
+  "bh_fdr_q": 1.0,
+  "raw_output_sha256": "72d3ba69ee10ea9a9f0c8c735727c40d9f22e564ac4e1b4801562c4df0265166",
+  "domain": "Paired-Deterministic",
+  "notes": "Aligned (max_tokens=16384); status=PASS"
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": "agx-provenance-manifest/v2",
+  "benchmark": "graphwalks",
+  "arm_key": "agx_iq3s",
+  "engine_git_sha": "b97299e73dc46d0020150391d9821e8e001d3b1c",
+  "recipe_sha256": "ef5b39651862846bd463becd70eab69b690bca55fda385bb3eea0b9e240a8250",
+  "gateway_url": "https://gateway.local/v1",
+  "n": 40,
+  "epochs": 1,
+  "temperature": 0.0,
+  "score": 100.0,
+  "wilson_95_ci": [
+    91.24,
+    100.0
+  ],
+  "mcnemar_exact_p": 1.0,
+  "bh_fdr_q": 1.0,
+  "raw_output_sha256": "e7f4d9b42cf6c26d1b5ad51fe57956e413a9547ffad224bac1c30527f2bd1a8e",
+  "domain": "Paired-Deterministic",
+  "notes": "Rule A PASS (non-binding: agx_trunc=0/40 [0.00%], van_trunc=0/40 [0.00%]); cohort=2026-12-08_addendum"
+}
