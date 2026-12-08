@@ -1935,7 +1935,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int bside_mode = (batch_rec_ && batch_meta_collapsed_) ? batch_side_mixer_mode() : 0;
     const bool side_mixer = side_mixer_mode >= 1;
     const bool batch_side = batch_rec_ && batch_side_mixer_on();
-    const bool side_proj = ((!batch_rec_ && side_mixer_mode >= 2) || (batch_rec_ && (bside_mode >= 2 || batch_side))) &&
+    const bool side_proj = ((!batch_rec_ && side_mixer_mode >= 2) || (batch_rec_ && (bside_mode >= 2 || (side_mixer_mode >= 2 && batch_side)))) &&
                            side2_ != nullptr && pfork_ != nullptr && pjoin_ != nullptr;
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
@@ -8267,6 +8267,15 @@ bool Verifier::commit_slot_prefixes_wait(std::string& err) {
         const bool need_sync = batch_commit_need_sync_;
         batch_commit_pending_ = false;
         batch_commit_need_sync_ = false;
+        if (commit_pending_) {
+            commit_pending_ = false;
+            const cudaError_t se = cudaEventSynchronize(commit_done_);
+            if (se != cudaSuccess) {
+                err = std::string("verify: batch commit: ") + cudaGetErrorString(se);
+                if (next_ != nullptr) { std::string ign; (void) next_->commit_slot_prefixes_wait(ign); }
+                return false;
+            }
+        }
         if (need_sync) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) {

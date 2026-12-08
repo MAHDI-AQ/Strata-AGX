@@ -28779,7 +28779,7 @@ int main(int argc, char** argv) {
                         if (ckpt_pool.on()) {   // a copy into a dropped checkpoint's vectors (their pages are in)
                             ConvCheckpoint c = ckpt_pool.take();
                             pool_topup();
-                            c = *best;
+                            c = src_c;
                             sl.checks.push_back(std::move(c));
                         } else {
                             sl.checks.push_back(src_c);

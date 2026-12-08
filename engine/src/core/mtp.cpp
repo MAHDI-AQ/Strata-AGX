@@ -2644,10 +2644,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
-                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
             for (int j = 1; j < max_steps; ++j) {
                 if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
                     err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
