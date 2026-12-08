@@ -235,6 +235,129 @@ class TestNvmePersistAndPreAdmit(unittest.TestCase):
                 self.assertEqual(reg.get_lease("s1")["tier"], "nvme")
                 self.assertEqual(os.listdir(tmp), [])
 
+    def test_512k_and_1m_token_header_roundtrip_without_elision(self) -> None:
+        self.assertEqual(nvme_session_streamer.HEADER_SIZE, 8 * 1024 * 1024)
+        self.assertEqual(nvme_session_streamer.HEADER_SIZE % nvme_session_streamer.ALIGNMENT, 0)
+
+        tokens_512k = [100000 + (i % 51936) for i in range(524288)]
+        tokens_1m = [100000 + (i % 51936) for i in range(1048576)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) 512K pack_header / unpack_header round-trip
+            hdr_512k = nvme_session_streamer.pack_header(
+                "s512k", 2 * 1024 * 1024, num_tokens=len(tokens_512k), token_ids=tokens_512k
+            )
+            self.assertEqual(len(hdr_512k), 8 * 1024 * 1024)
+            p512 = os.path.join(tmp, "s512k.bin")
+            with open(p512, "wb") as f:
+                f.write(hdr_512k)
+            meta_512 = nvme_session_streamer.unpack_header(p512)
+            self.assertIsNotNone(meta_512)
+            self.assertFalse(meta_512.get("token_ids_elided"))
+            self.assertEqual(meta_512.get("header_size"), 8 * 1024 * 1024)
+            self.assertEqual(meta_512.get("token_ids"), tokens_512k)
+
+            # 2) 1M pack_header / unpack_header round-trip
+            hdr_1m = nvme_session_streamer.pack_header(
+                "s1m", 2 * 1024 * 1024, num_tokens=len(tokens_1m), token_ids=tokens_1m
+            )
+            self.assertEqual(len(hdr_1m), 8 * 1024 * 1024)
+            p1m = os.path.join(tmp, "s1m.bin")
+            with open(p1m, "wb") as f:
+                f.write(hdr_1m)
+            meta_1m = nvme_session_streamer.unpack_header(p1m)
+            self.assertIsNotNone(meta_1m)
+            self.assertFalse(meta_1m.get("token_ids_elided"))
+            self.assertEqual(len(meta_1m.get("token_ids") or []), 1048576)
+
+            # 3) Full write_session_checkpoint -> read_session_checkpoint round-trip (portable across tmpfs)
+            real_open = os.open
+            direct_mask = getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0)
+            real_lib = nvme_session_streamer._lib
+
+            def portable_open(path, flags, *args, **kwargs):
+                return real_open(path, flags & ~direct_mask, *args, **kwargs)
+
+            class _PortableLib:
+                def nvme_alloc_aligned(self, size):
+                    return real_lib.nvme_alloc_aligned(size)
+
+                def nvme_free_aligned(self, ptr):
+                    return real_lib.nvme_free_aligned(ptr)
+
+                def nvme_stream_write_direct(self, path_b, ptr, size, _threads):
+                    with open(path_b.decode("utf-8"), "wb") as f:
+                        f.write(b"\x00" * size)
+                    return 0.001
+
+                def nvme_stream_read_direct(self, path_b, _ptr, _size, _threads):
+                    with open(path_b.decode("utf-8"), "rb") as f:
+                        f.read(4096)
+                    return 0.001
+
+            lib_patch = _PortableLib() if real_lib is not None else None
+            with mock.patch.object(nvme_session_streamer, "SESSIONS_DIR", tmp), \
+                 mock.patch.object(nvme_session_streamer, "_KNOWN_SESSIONS", None), \
+                 mock.patch.object(nvme_session_streamer, "_lib", lib_patch), \
+                 mock.patch("serve.nvme_session_streamer.os.open", side_effect=portable_open):
+                wres = nvme_session_streamer.write_session_checkpoint(
+                    "s512k-rt",
+                    payload_buf=None,
+                    payload_size=2 * 1024 * 1024,
+                    num_tokens=len(tokens_512k),
+                    token_ids=tokens_512k,
+                )
+                self.assertEqual(wres["status"], "ok")
+                self.assertEqual(wres["bytes_written"], 10 * 1024 * 1024)
+                rres = nvme_session_streamer.read_session_checkpoint("s512k-rt")
+                self.assertEqual(rres["status"], "ok")
+                rmeta = rres["metadata"]
+                self.assertFalse(rmeta.get("token_ids_elided"))
+                self.assertEqual(rmeta.get("token_ids"), tokens_512k)
+
+    def test_legacy_2mib_header_backward_compatibility(self) -> None:
+        import array
+        import hashlib
+        import struct
+
+        legacy_hdr_size = 2 * 1024 * 1024
+        legacy_payload = 2 * 1024 * 1024
+        tids = [11, 22, 33, 44]
+        arr = array.array("i", tids)
+        raw_tr = arr.tobytes()
+        meta = {
+            "session_id": "legacy-2m",
+            "model": "test",
+            "tokens": 4,
+            "gdn_bytes": 117669888,
+            "qsa_bytes": 0,
+            "payload_size": legacy_payload,
+            "total_file_size": legacy_hdr_size + legacy_payload + 2 * 1024 * 1024,
+            "format": "strata_v2_direct_nvme",
+            "token_trailer_offset": legacy_hdr_size + legacy_payload,
+            "token_trailer_count": len(tids),
+            "token_trailer_dtype": "int32",
+            "token_trailer_aligned_bytes": 2 * 1024 * 1024,
+            "token_trailer_sha256": hashlib.sha256(raw_tr).hexdigest(),
+        }
+        meta_json = json.dumps(meta).encode("utf-8")
+        buf = bytearray(legacy_hdr_size + legacy_payload + 2 * 1024 * 1024)
+        buf[:len(nvme_session_streamer.MAGIC)] = nvme_session_streamer.MAGIC
+        buf[12:16] = struct.pack("<I", 1)
+        buf[16:20] = struct.pack("<I", len(meta_json))
+        buf[20:20 + len(meta_json)] = meta_json
+        off = legacy_hdr_size + legacy_payload
+        buf[off:off + len(raw_tr)] = raw_tr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "legacy.bin")
+            with open(p, "wb") as f:
+                f.write(buf)
+            unpacked = nvme_session_streamer.unpack_header(p)
+            self.assertIsNotNone(unpacked)
+            self.assertEqual(unpacked.get("token_ids"), tids)
+            self.assertEqual(nvme_session_streamer._effective_header_size(unpacked), legacy_hdr_size)
+
     def test_pump_routes_nvme_replies_and_two_phase_pre_admit_outside_ctl(self) -> None:
         eng = StrataEngine.__new__(StrataEngine)
         eng.batch = 2
