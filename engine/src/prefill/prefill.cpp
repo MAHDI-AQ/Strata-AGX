@@ -5387,7 +5387,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const char* v = std::getenv("STRATA_PF_RESIDENT_SMALL_T");
             return v != nullptr ? std::atoll(v) : 0;
         }();
-        const bool known_all = stream_all || (res_only && (int64_t) T >= (resident_small_t > 0 ? std::min<int64_t>(stream_all_min(), resident_small_t) : stream_all_min()));
+        bool res_only_ok = res_only && m.host_res != nullptr && m.cache != nullptr;
+        if (res_only_ok) {
+            for (int64_t l = LB; l < LE && res_only_ok; ++l) {
+                for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                    if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;
+                    if (m.host_res[(size_t) l * m.g->n_expert + e] < 0) {
+                        res_only_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        const bool known_all = stream_all || (res_only_ok && (int64_t) T >= (resident_small_t > 0 ? std::min<int64_t>(stream_all_min(), resident_small_t) : stream_all_min()));
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
         // of the chunk, after the last layer's CPU thread is joined)
         struct PoolHold {
@@ -6848,7 +6860,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                                     ++k;
                                 } else {                  // not streamed: resident (the walk streams all others)
-                                    blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                                    const int32_t slot = m.host_res ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
+                                    if (slot < 0 || !m.cache) {
+                                        err = "prefill: resident expert missing from device cache (layer " + std::to_string(l) +
+                                              " expert " + std::to_string(e) + ")";
+                                        return false;
+                                    }
+                                    blob[e - b.e0] = m.cache->device_slot(slot);
                                     // counted whether routed or not (the routing stays on the GPU): at a streamed
                                     // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
                                     ++stats_.experts_resident;

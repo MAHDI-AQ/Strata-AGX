@@ -14083,13 +14083,15 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_SPLIT_OWN_BUFFERS");
                     return v == nullptr || v[0] != '0';
                 }();
-                if (pf_parts.size() > 1 && own_ok) {
+                const bool res_only = strata::prefill::Prefill::resident_experts_only();
+                const uint64_t own_reserve = res_only ? (1ull << 29) : (3ull << 29);
+                if (own_ok && (pf_parts.size() > 1 || res_only)) {
                     for (PfPart& p : pf_parts) {
                         const strata::core::OnDevice on(p.dev);
                         size_t fb = 0, tb = 0;
                         if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
                         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, chunk, srcp != nullptr);
-                        if ((uint64_t) fb >= need + (3ull << 29)) {
+                        if ((uint64_t) fb >= need + own_reserve) {
                             std::fprintf(stderr, "strata serve:   CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                                  "%.2f GiB free): no loan\n", p.dev < 0 ? 0 : p.dev,
                                          (double) need / 1073741824.0, (double) fb / 1073741824.0);
@@ -14227,6 +14229,11 @@ int main(int argc, char** argv) {
             }
             std::fprintf(stderr, "strata serve: STRATA_EXPERT_NIBBLE: prompt chunk %lld, no loan; free after the prompt "
                                  "buffers: %s\n", (long long) o.prefill_chunk, room.c_str());
+        }
+        if (any_loan && strata::prefill::Prefill::resident_experts_only()) {
+            std::fprintf(stderr, "strata serve: --resident-experts-only refuses the start: the prompt path would "
+                                 "borrow expert-cache slots and evict resident experts (lower --prefill or free VRAM)\n");
+            return 1;
         }
         if (any_loan) {
             if (borrow != nullptr)

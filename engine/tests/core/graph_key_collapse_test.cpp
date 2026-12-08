@@ -378,6 +378,99 @@ int main() {
         cudaFree(d_step); cudaFree(d_ids);
     }
 
+    // 6. Collapsed graph capture (slot 0) + replay (slot 1): kv_append_q4_meta must write slot 1 without touching slot 0.
+    {
+        QsaShapes qs{};
+        qs.n_head = 8; qs.n_head_kv = 2; qs.head_dim = 64;
+        qs.page_size = 4; qs.idx_block = 4; qs.idx_n_head = 4; qs.idx_dim = 128;
+        const int n_blocks = 8;
+        const size_t q4_row_bytes = (size_t) qs.n_head_kv * (size_t) qs.page_size * ((size_t) qs.head_dim / QK4_0) * sizeof(block_q4_0);
+        const size_t pool_bytes = (size_t) n_blocks * q4_row_bytes;
+
+        uint8_t *d_k0 = nullptr, *d_v0 = nullptr, *d_k1 = nullptr, *d_v1 = nullptr;
+        int32_t *d_pt0 = nullptr, *d_pt1 = nullptr, *d_step = nullptr;
+        float *d_k = nullptr, *d_v = nullptr;
+        BatchStepMeta* d_qmeta = nullptr;
+        SlotQsaPtrs* d_slot_qsa = nullptr;
+
+        CHECK_CUDA(cudaMalloc(&d_k0, pool_bytes));
+        CHECK_CUDA(cudaMalloc(&d_v0, pool_bytes));
+        CHECK_CUDA(cudaMalloc(&d_k1, pool_bytes));
+        CHECK_CUDA(cudaMalloc(&d_v1, pool_bytes));
+        CHECK_CUDA(cudaMemset(d_k0, 0, pool_bytes));
+        CHECK_CUDA(cudaMemset(d_v0, 0, pool_bytes));
+        CHECK_CUDA(cudaMemset(d_k1, 0, pool_bytes));
+        CHECK_CUDA(cudaMemset(d_v1, 0, pool_bytes));
+
+        CHECK_CUDA(cudaMalloc(&d_pt0, n_blocks * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_pt1, n_blocks * sizeof(int32_t)));
+        std::vector<int32_t> h_pt(n_blocks);
+        for (int i = 0; i < n_blocks; ++i) h_pt[i] = i;
+        CHECK_CUDA(cudaMemcpy(d_pt0, h_pt.data(), n_blocks * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_pt1, h_pt.data(), n_blocks * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        const int kv_floats = (int) (qs.n_head_kv * qs.head_dim);
+        std::vector<float> h_k(kv_floats, 1.25f), h_v(kv_floats, -0.75f);
+        CHECK_CUDA(cudaMalloc(&d_k, kv_floats * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_v, kv_floats * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_k, h_k.data(), kv_floats * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_v, h_v.data(), kv_floats * sizeof(float), cudaMemcpyHostToDevice));
+
+        int32_t h_step[kStepCount] = {};
+        h_step[kStepPos] = 1;
+        h_step[kStepWidth] = 1;
+        h_step[kStepNKv] = 2;
+        CHECK_CUDA(cudaMalloc(&d_step, kStepCount * sizeof(int32_t)));
+        CHECK_CUDA(cudaMemcpy(d_step, h_step, kStepCount * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        std::vector<SlotQsaPtrs> h_sq(2);
+        h_sq[0].attn_pools.page_table = d_pt0; h_sq[0].attn_pools.k_q4 = d_k0; h_sq[0].attn_pools.v_q4 = d_v0; h_sq[0].kv_mode = 1;
+        h_sq[1].attn_pools.page_table = d_pt1; h_sq[1].attn_pools.k_q4 = d_k1; h_sq[1].attn_pools.v_q4 = d_v1; h_sq[1].kv_mode = 1;
+        CHECK_CUDA(cudaMalloc(&d_slot_qsa, 2 * sizeof(SlotQsaPtrs)));
+        CHECK_CUDA(cudaMemcpy(d_slot_qsa, h_sq.data(), 2 * sizeof(SlotQsaPtrs), cudaMemcpyHostToDevice));
+
+        BatchStepMeta qmeta{};
+        qmeta.active_S = 1; qmeta.cap_S = 1; qmeta.n_runs = 1;
+        qmeta.row_slot[0] = 0; qmeta.run_slot[0] = 0; qmeta.run_first[0] = 0; qmeta.run_ntok[0] = 1;
+        qmeta.row_is_run_head[0] = 1;
+        CHECK_CUDA(cudaMalloc(&d_qmeta, sizeof(BatchStepMeta)));
+        CHECK_CUDA(cudaMemcpy(d_qmeta, &qmeta, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+        kv_append_q4_meta(d_qmeta, d_slot_qsa, d_step, kStepCount, 1, false, d_k, d_v, qs, st);
+        CHECK_CUDA(cudaStreamEndCapture(st, &graph));
+        CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+        // Replay with meta pointing to slot 1 (slot 0 must stay untouched).
+        qmeta.row_slot[0] = 1; qmeta.run_slot[0] = 1;
+        CHECK_CUDA(cudaMemcpy(d_qmeta, &qmeta, sizeof(BatchStepMeta), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaGraphLaunch(exec, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        std::vector<uint8_t> h_k0(pool_bytes), h_v0(pool_bytes), h_k1(pool_bytes), h_v1(pool_bytes);
+        CHECK_CUDA(cudaMemcpy(h_k0.data(), d_k0, pool_bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_v0.data(), d_v0, pool_bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_k1.data(), d_k1, pool_bytes, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_v1.data(), d_v1, pool_bytes, cudaMemcpyDeviceToHost));
+
+        auto any_nonzero = [](const std::vector<uint8_t>& buf) {
+            for (uint8_t b : buf) if (b != 0) return true;
+            return false;
+        };
+        if (check_cond(!any_nonzero(h_k0) && !any_nonzero(h_v0), "collapsed replay on slot 1 must not clobber slot 0 k_q4/v_q4"))
+            return 1;
+        if (check_cond(any_nonzero(h_k1) && any_nonzero(h_v1), "collapsed replay on slot 1 must write slot 1 k_q4/v_q4"))
+            return 1;
+
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        cudaFree(d_k0); cudaFree(d_v0); cudaFree(d_k1); cudaFree(d_v1);
+        cudaFree(d_pt0); cudaFree(d_pt1); cudaFree(d_step);
+        cudaFree(d_k); cudaFree(d_v); cudaFree(d_qmeta); cudaFree(d_slot_qsa);
+    }
+
     cudaStreamDestroy(st);
     std::printf("PASS: graph_key_collapse_test\n");
     return 0;
