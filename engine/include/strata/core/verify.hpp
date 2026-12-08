@@ -751,6 +751,7 @@ private:
                                      cudaGraphExec_t& exec_out, cudaGraphExec_t& commit_out,
                                      std::string& err) const;
     bool evict_batch_graph(const BatchKey& keep, bool& evicted, std::string& err);
+    bool evict_commit_graph(const BatchKey& keep, bool& evicted, std::string& err);
     friend struct VerifierCollapseTestPeer;
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits, and then (a
     /// single-request window, `keep_t` > 0) the graphs of the other window sizes, largest first (#3702): a window size

@@ -143,8 +143,19 @@ struct VerifierCollapseTestPeer {
 
         bool evicted = false;
         std::string err;
-        bool ok = v.evict_batch_graph(lkey2, evicted, err);
-        ok = ok && evicted && v.commit_bm_.size() == 1 && v.commit_bm_.find(lkey0) == v.commit_bm_.end();
+        bool ok = v.evict_commit_graph(lkey2, evicted, err);
+        ok = ok && evicted && v.commit_bm_.size() == 1 && v.commit_bm_.find(lkey0) == v.commit_bm_.end() &&
+             v.exec_bm_.size() == 1 && v.exec_bm_.find(ckey) != v.exec_bm_.end();
+
+        // Pinning exec_bm_[ckey] protects it during evict_batch_graph(lkey2) OOM eviction as well.
+        v.commit_bm_[lkey0] = make_empty_exec();
+        v.commit_bm_used_[lkey0] = 4;
+        v.pin_batch_key(ckey);
+        evicted = false;
+        ok = ok && v.evict_batch_graph(lkey2, evicted, err) && evicted &&
+             v.commit_bm_.size() == 1 && v.commit_bm_.find(lkey1) == v.commit_bm_.end() &&
+             v.exec_bm_.size() == 1 && v.exec_bm_.find(ckey) != v.exec_bm_.end();
+        v.unpin_batch_key(ckey);
 
         std::string drain_err;
         (void) v.drain_retired_graphs(true, drain_err);
