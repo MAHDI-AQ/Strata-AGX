@@ -934,6 +934,7 @@ void Verifier::invalidate_graphs() {
     for (auto& kv : commit_bm_)
         destroy_graph_exec_ptr_tracked(kv.second);
     commit_bm_.clear();
+    commit_bm_used_.clear();
     for (auto* m : {&save_bm_, &dcommit_bm_}) {
         for (auto& kv : *m)
             destroy_graph_exec_ptr_tracked(kv.second);
@@ -6708,7 +6709,14 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
     const auto key = legacy_bkey(rows, S, hbase);
     const auto cached = commit_bm_.find(key);
-    if (cached != commit_bm_.end() && cached->second != nullptr) return true;
+    if (cached != commit_bm_.end() && cached->second != nullptr) {
+        commit_bm_used_[key] = ++bm_tick_;
+        return true;
+    }
+    if (batch_graph_limit_ > 0 && commit_bm_.size() >= batch_graph_limit_) {
+        bool evicted = false;
+        if (!evict_batch_graph(key, evicted, err)) return false;
+    }
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
@@ -6829,6 +6837,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     if (!made) return false;
     if (!upload_evicting(tmp, key, "verify: batch commit upload: ", err)) return false;
     commit_bm_[key] = tmp;
+    commit_bm_used_[key] = ++bm_tick_;
     return true;
 }
 
@@ -7330,19 +7339,39 @@ bool Verifier::evict_batch_graph(const BatchKey& keep, bool& evicted, std::strin
         if (it->first == keep || bm_pinned_.find(it->first) != bm_pinned_.end()) continue;
         if (it->second < oldest) { oldest = it->second; old_u = it; }
     }
-    if (old_u == bm_used_.end()) return true;
+    const bool exec_covers_commit =
+        old_u != bm_used_.end() && commit_bm_.find(old_u->first) != commit_bm_.end();
+    auto old_cu = commit_bm_.end();
+    if (!exec_covers_commit &&
+        (old_u == bm_used_.end() || (batch_graph_limit_ > 0 && commit_bm_.size() >= batch_graph_limit_))) {
+        uint64_t oldest_c = UINT64_MAX;
+        for (auto it = commit_bm_.begin(); it != commit_bm_.end(); ++it) {
+            if (it->first == keep || bm_pinned_.find(it->first) != bm_pinned_.end()) continue;
+            const auto uit = commit_bm_used_.find(it->first);
+            const uint64_t tick = uit != commit_bm_used_.end() ? uit->second : 0;
+            if (tick < oldest_c) { oldest_c = tick; old_cu = it; }
+        }
+    }
+    if (old_u == bm_used_.end() && old_cu == commit_bm_.end()) return true;
     if (!async_retire && cudaDeviceSynchronize() != cudaSuccess) {
         err = "verify: synchronizing before batch graph eviction failed";
         return false;
     }
-    const auto old_key = old_u->first;
-    std::string rows_str;
-    const int n_rows = std::max(0, old_key.len - 2);
-    for (int i = 0; i < n_rows; ++i) rows_str += (i ? "," : "") + std::to_string(old_key.data[(size_t) (i + 1)]);
-    std::fprintf(stderr, "strata verify: evicting batch graph (device=%d hbase=%d S=%d rows=%s exec=%zu long=%zu pinned=%zu)\n",
-                 device_, old_key.len > 0 ? old_key.data[0] : -1, n_rows, rows_str.c_str(),
-                 exec_bm_.size(), exec_bm_long_.size(), bm_pinned_.size());
-    bm_used_.erase(old_u);
+    const bool has_old_exec = old_u != bm_used_.end();
+    BatchKey old_key{};
+    if (has_old_exec) {
+        old_key = old_u->first;
+        std::string rows_str;
+        const int n_rows = std::max(0, old_key.len - 2);
+        for (int i = 0; i < n_rows; ++i) rows_str += (i ? "," : "") + std::to_string(old_key.data[(size_t) (i + 1)]);
+        std::fprintf(stderr, "strata verify: evicting batch graph (device=%d hbase=%d S=%d rows=%s exec=%zu long=%zu commit=%zu pinned=%zu)\n",
+                     device_, old_key.len > 0 ? old_key.data[0] : -1, n_rows, rows_str.c_str(),
+                     exec_bm_.size(), exec_bm_long_.size(), commit_bm_.size(), bm_pinned_.size());
+        bm_used_.erase(old_u);
+    } else {
+        std::fprintf(stderr, "strata verify: evicting commit graph (device=%d commit=%zu pinned=%zu)\n",
+                     device_, commit_bm_.size(), bm_pinned_.size());
+    }
     if (async_retire) {
         cudaEvent_t ev = nullptr;
         if (!retire_event_pool_.empty()) {
@@ -7360,12 +7389,20 @@ bool Verifier::evict_batch_graph(const BatchKey& keep, bool& evicted, std::strin
         RetiredGraph rg{};
         rg.done = ev;
         int n = 0;
-        for (auto* em : {&exec_bm_, &exec_bm_long_, &commit_bm_}) {
-            auto eit = em->find(old_key);
-            if (eit != em->end()) {
-                if (eit->second) rg.exec[n++] = eit->second;
-                em->erase(eit);
+        if (has_old_exec) {
+            for (auto* em : {&exec_bm_, &exec_bm_long_, &commit_bm_}) {
+                auto eit = em->find(old_key);
+                if (eit != em->end()) {
+                    if (eit->second) rg.exec[n++] = eit->second;
+                    if (em == &commit_bm_) commit_bm_used_.erase(old_key);
+                    em->erase(eit);
+                }
             }
+        }
+        if (old_cu != commit_bm_.end() && n < 3) {
+            if (old_cu->second) rg.exec[n++] = old_cu->second;
+            commit_bm_used_.erase(old_cu->first);
+            commit_bm_.erase(old_cu);
         }
         if (n > 0) retired_graphs_.push_back(rg);
         else retire_event_pool_.push_back(ev);
@@ -7373,24 +7410,32 @@ bool Verifier::evict_batch_graph(const BatchKey& keep, bool& evicted, std::strin
         evicted = true;
         return true;
     }
-    for (auto* em : {&exec_bm_, &exec_bm_long_}) {
-        auto eit = em->find(old_key);
-        if (eit != em->end()) {
-            destroy_graph_exec_ptr_tracked(eit->second);
-            em->erase(eit);
+    if (has_old_exec) {
+        for (auto* em : {&exec_bm_, &exec_bm_long_}) {
+            auto eit = em->find(old_key);
+            if (eit != em->end()) {
+                destroy_graph_exec_ptr_tracked(eit->second);
+                em->erase(eit);
+            }
+        }
+        auto commit_old = commit_bm_.find(old_key);
+        if (commit_old != commit_bm_.end()) {
+            destroy_graph_exec_ptr_tracked(commit_old->second);
+            commit_bm_used_.erase(old_key);
+            commit_bm_.erase(commit_old);
+        }
+        for (auto* dm : {&save_bm_, &dcommit_bm_}) {
+            auto dit = dm->find(old_key);
+            if (dit != dm->end()) {
+                destroy_graph_exec_ptr_tracked(dit->second);
+                dm->erase(dit);
+            }
         }
     }
-    auto commit_old = commit_bm_.find(old_key);
-    if (commit_old != commit_bm_.end()) {
-        destroy_graph_exec_ptr_tracked(commit_old->second);
-        commit_bm_.erase(commit_old);
-    }
-    for (auto* dm : {&save_bm_, &dcommit_bm_}) {
-        auto dit = dm->find(old_key);
-        if (dit != dm->end()) {
-            destroy_graph_exec_ptr_tracked(dit->second);
-            dm->erase(dit);
-        }
+    if (old_cu != commit_bm_.end()) {
+        destroy_graph_exec_ptr_tracked(old_cu->second);
+        commit_bm_used_.erase(old_cu->first);
+        commit_bm_.erase(old_cu);
     }
     evicted = true;
     return true;
@@ -8663,6 +8708,31 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
 #endif
 }
 
+bool Verifier::resolve_batch_launch_graphs(const int* rows, int S, int base, bool use_long,
+                                           cudaGraphExec_t& exec_out, cudaGraphExec_t& commit_out,
+                                           std::string& err) const {
+    exec_out = nullptr;
+    commit_out = nullptr;
+    const auto key = bkey(rows, S, base);
+    const auto& exec_map = use_long ? exec_bm_long_ : exec_bm_;
+    const auto exec_it = exec_map.find(key);
+    if (exec_it == exec_map.end() || exec_it->second == nullptr) {
+        err = "verify: batch_launch without captured window graph";
+        return false;
+    }
+    if (!batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
+        const auto ckey = legacy_bkey(rows, S, base);
+        const auto commit_it = commit_bm_.find(ckey);
+        if (commit_it == commit_bm_.end() || commit_it->second == nullptr) {
+            err = "verify: batch_launch without captured commit graph";
+            return false;
+        }
+        commit_out = commit_it->second;
+    }
+    exec_out = exec_it->second;
+    return true;
+}
+
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
@@ -8672,21 +8742,13 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < strata::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
-    const auto key = bkey(rows, S, base);
-    auto& exec_map = last_batch_sel_long_ ? exec_bm_long_ : exec_bm_;
-    const auto exec_it = exec_map.find(key);
-    if (exec_it == exec_map.end() || exec_it->second == nullptr) {
-        err = "verify: batch_launch without captured window graph";
+    cudaGraphExec_t exec_graph = nullptr, commit_graph = nullptr;
+    if (!resolve_batch_launch_graphs(rows, S, base, last_batch_sel_long_, exec_graph, commit_graph, err)) {
         return false;
     }
-    cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
-    if (le == cudaSuccess && !batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
-        const auto commit_it = commit_bm_.find(key);
-        if (commit_it == commit_bm_.end() || commit_it->second == nullptr) {
-            err = "verify: batch_launch without captured commit graph";
-            return false;
-        }
-        le = cudaGraphLaunch(commit_it->second, cs_);   // right behind it: every row is kept
+    cudaError_t le = cudaGraphLaunch(exec_graph, cs_);
+    if (le == cudaSuccess && commit_graph != nullptr) {   // (else the window has kept its rows itself)
+        le = cudaGraphLaunch(commit_graph, cs_);   // right behind it: every row is kept
     }
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     #ifdef _WIN32

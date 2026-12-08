@@ -576,7 +576,8 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
                 print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     loop_file = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     loop_on = qwen4_family.loop_drops_mtp(build, cfg.get("backend"), loop_file and Path(str(loop_file)).is_file() and loop_file)
-    want_df2 = str(cfg.get("drafting") or "").strip().lower() == "dflash2" and not draft_layer_off(cfg)
+    from strata_control import drafting as _df
+    want_df2 = (str(cfg.get("drafting") or "").strip().lower() == "dflash2" or _df.q4_lite_draft_mode(cfg) == "dflash2") and not draft_layer_off(cfg)
     df2_on = False
     if want_df2:
         from strata_control import drafting
