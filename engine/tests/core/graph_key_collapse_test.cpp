@@ -48,13 +48,8 @@ int check_cond(bool ok, const char* msg) {
 namespace strata::core {
 struct VerifierCollapseTestPeer {
     static int run_cpu_checks() {
-        const char* prev = std::getenv("STRATA_GRAPH_KEY_COLLAPSE");
-        std::string prev_val = prev ? prev : "";
-#ifdef _WIN32
-        _putenv_s("STRATA_GRAPH_KEY_COLLAPSE", "1");
-#else
-        setenv("STRATA_GRAPH_KEY_COLLAPSE", "1", 1);
-#endif
+        const int prev_override = Verifier::graph_key_collapse_test_override_;
+        Verifier::graph_key_collapse_test_override_ = 1;
         Verifier v;
         SessionState ss{};
         SessionState s0{}, s1{};
@@ -93,23 +88,13 @@ struct VerifierCollapseTestPeer {
         v.slots_.clear();
         v.ss_ = nullptr;
 
-#ifdef _WIN32
-        _putenv_s("STRATA_GRAPH_KEY_COLLAPSE", prev ? prev_val.c_str() : "");
-#else
-        if (prev) setenv("STRATA_GRAPH_KEY_COLLAPSE", prev_val.c_str(), 1);
-        else unsetenv("STRATA_GRAPH_KEY_COLLAPSE");
-#endif
+        Verifier::graph_key_collapse_test_override_ = prev_override;
         return ok ? 0 : 1;
     }
 
     static int run_cuda_evict_check(cudaStream_t st) {
-        const char* prev = std::getenv("STRATA_GRAPH_KEY_COLLAPSE");
-        std::string prev_val = prev ? prev : "";
-#ifdef _WIN32
-        _putenv_s("STRATA_GRAPH_KEY_COLLAPSE", "1");
-#else
-        setenv("STRATA_GRAPH_KEY_COLLAPSE", "1", 1);
-#endif
+        const int prev_override = Verifier::graph_key_collapse_test_override_;
+        Verifier::graph_key_collapse_test_override_ = 1;
         auto make_empty_exec = []() -> cudaGraphExec_t {
             cudaGraph_t g = nullptr;
             cudaGraphExec_t e = nullptr;
@@ -172,12 +157,7 @@ struct VerifierCollapseTestPeer {
         v.ss_ = nullptr;
         v.cs_ = nullptr;
 
-#ifdef _WIN32
-        _putenv_s("STRATA_GRAPH_KEY_COLLAPSE", prev ? prev_val.c_str() : "");
-#else
-        if (prev) setenv("STRATA_GRAPH_KEY_COLLAPSE", prev_val.c_str(), 1);
-        else unsetenv("STRATA_GRAPH_KEY_COLLAPSE");
-#endif
+        Verifier::graph_key_collapse_test_override_ = prev_override;
         return ok ? 0 : 1;
     }
 };
