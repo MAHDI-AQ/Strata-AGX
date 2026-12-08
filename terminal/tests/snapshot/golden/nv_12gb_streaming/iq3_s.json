@@ -100,7 +100,8 @@
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
-     "MALLOC_ARENA_MAX": "2"
+     "MALLOC_ARENA_MAX": "2",
+     "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": []
    },
@@ -154,7 +155,8 @@
      "--kv",
      "int8",
      "--kv-resident",
-     "32768"
+     "32768",
+     "--prompt-cache-spread"
     ],
     "cwd": "<REPO>",
     "tokenizer": "<ROOT>/data/packs/iq3_s/tokenizer",
@@ -194,11 +196,13 @@
      "--kv",
      "int8",
      "--kv-resident",
-     "32768"
+     "32768",
+     "--prompt-cache-spread"
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
-     "MALLOC_ARENA_MAX": "2"
+     "MALLOC_ARENA_MAX": "2",
+     "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": []
    }
@@ -257,7 +261,8 @@
      "--kv",
      "int8",
      "--kv-resident",
-     "32768"
+     "32768",
+     "--prompt-cache-spread"
     ],
     "cwd": "<REPO>",
     "tokenizer": "<ROOT>/data/packs/iq3_s/tokenizer",
@@ -269,6 +274,7 @@
     "open_browser": false,
     "mcp": {},
     "fit_max_tokens": true,
+    "effort_position": "end",
     "aliases": [
      "iq3_s"
     ],
@@ -301,11 +307,13 @@
      "--kv",
      "int8",
      "--kv-resident",
-     "32768"
+     "32768",
+     "--prompt-cache-spread"
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
-     "MALLOC_ARENA_MAX": "2"
+     "MALLOC_ARENA_MAX": "2",
+     "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": []
    }
@@ -364,7 +372,8 @@
      "--kv",
      "int8",
      "--kv-resident",
-     "32768"
+     "32768",
+     "--prompt-cache-spread"
     ],
     "cwd": "<REPO>",
     "tokenizer": "<ROOT>/data/packs/iq3_s/tokenizer",
@@ -377,6 +386,7 @@
     "drafting": "auto",
     "mcp": {},
     "fit_max_tokens": true,
+    "effort_position": "end",
     "aliases": [
      "iq3_s"
     ],
@@ -409,11 +419,13 @@
      "--kv",
      "int8",
      "--kv-resident",
-     "32768"
+     "32768",
+     "--prompt-cache-spread"
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
-     "MALLOC_ARENA_MAX": "2"
+     "MALLOC_ARENA_MAX": "2",
+     "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": []
    }

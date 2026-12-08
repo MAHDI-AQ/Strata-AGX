@@ -79,6 +79,10 @@ ALLOWED = {
     "strata::kernels::{anonymous}::attn_chunk_kernel_pre75": {"sm_86": (8, 0)},
     # float qr[G][8] (G = 12): the thread's query rows (no spill; sm_120 keeps them in registers)
     "strata::kernels::{anonymous}::attn_chunk_slots_kernel": {"sm_86": (384, 0)},
+    # same attn_chunk_body qr[G][8] (256 B on q4_lite G=8, 384 B on flash_next G=12; 400 B on sm_75<1>; 0 on sm_120)
+    "strata::kernels::{anonymous}::attn_chunk_slots64_kernel": {"sm_75": (400, 0), "sm_86": (384, 0)},
+    # pre75 64-slot mirror of attn_chunk_kernel_pre75 (8 B stack on sm_75<3,2,false>, 0 on sm_86/89/120)
+    "strata::kernels::{anonymous}::attn_chunk_slots64_pre75_kernel": {"sm_75": (8, 0)},
     # spill 4 / 4 at 80 registers under __launch_bounds__(SCORE_WARPS * 32 = 256); its qr[NQ][IDX_HEADS] /
     # qv[IDX_HEADS][8] stay in registers
     "strata::kernels::{anonymous}::block_scores_rows_kernel": {"sm_120": (8, 0)},
@@ -131,6 +135,9 @@ ALLOWED = {
     "strata::kernels::{anonymous}::gr_up_q8_fast_kernel": {"sm_86": (8, 0)},
     # spill 4 / 4 at 40 registers under __launch_bounds__(THREADS = 256), no local array
     "strata::kernels::{anonymous}::gr_up_v3_kernel": {"sm_120": (8, 0)},
+    # i8_kernel<23, true, 4, true, false> on sm_86: an 8-byte stack frame, no spill and no local memory (the sm_89 entry further down carries the same 8 bytes); a CUDA
+    # build for sm_86 failed this check until this line (0.2.17, owner's decision)
+    "strata::kernels::{anonymous}::i8_kernel": {"sm_86": (8, 0)},
     # spill 4 / 4 at 48 registers under __launch_bounds__(256), no local array
     "strata::kernels::{anonymous}::native_down_kernel": {"sm_86": (8, 0)},
     # int off[GRP_NC] / float s[GRP_NC] (GRP_NC = 4): per-entry token offsets and partial sums, plus spill 16 / 16
@@ -297,6 +304,7 @@ _SM89_ALLOWED = {
     "strata::kernels::{anonymous}::attn_chunk_kernel": {"sm_89": (384, 0)},
     "strata::kernels::{anonymous}::attn_chunk_kernel_pre75": {"sm_89": (8, 0)},
     "strata::kernels::{anonymous}::attn_chunk_slots_kernel": {"sm_89": (384, 0)},
+    "strata::kernels::{anonymous}::attn_chunk_slots64_kernel": {"sm_89": (384, 0)},
     "strata::kernels::{anonymous}::block_scores_simt_kernel": {"sm_89": (8, 0)},
     "strata::kernels::{anonymous}::block_topk_reg_kernel": {"sm_89": (96, 0)},
     "strata::kernels::{anonymous}::copy_kernel": {"sm_89": (88, 0)},
@@ -410,6 +418,29 @@ ALLOWED['strata::kernels::{anonymous}::native_gu_swiglu_kernel']['sm_89'] = (16,
 ALLOWED['strata::kernels::{anonymous}::i8_kernel']['sm_86'] = (8, 0)
 ALLOWED['strata::kernels::{anonymous}::s26_gu_l_kernel']['sm_89'] = (32, 0)
 ALLOWED['strata::kernels::{anonymous}::s27_gu_kernel']['sm_89'] = (32, 0)
+# Measured CUDA 12.4 sm_86 / sm_89 allowances for v0.2.29 / q4_lite kernels (all LOCAL 0)
+ALLOWED.setdefault('strata::kernels::{anonymous}::copy_groups_kernel', {})['sm_86'] = (88, 0)
+ALLOWED['strata::kernels::{anonymous}::copy_groups_kernel']['sm_89'] = (88, 0)
+ALLOWED.setdefault('strata::kernels::{anonymous}::block_scores_slot_groups_multi_kernel', {})['sm_86'] = (136, 0)
+ALLOWED['strata::kernels::{anonymous}::block_scores_slot_groups_multi_kernel']['sm_89'] = (136, 0)
+ALLOWED.setdefault('strata::kernels::{anonymous}::gdn_deferred_kernel', {})['sm_86'] = (32, 0)
+ALLOWED['strata::kernels::{anonymous}::gdn_deferred_kernel']['sm_89'] = (32, 0)
+ALLOWED['strata::kernels::{anonymous}::native_gu_kernel']['sm_86'] = (16, 0)
+ALLOWED['strata::kernels::{anonymous}::native_gu_kernel']['sm_89'] = (16, 0)
+ALLOWED.setdefault('strata::kernels::{anonymous}::sm86_down_iq4nl_clean_kernel', {})['sm_86'] = (8, 0)
+ALLOWED['strata::kernels::{anonymous}::sm86_down_iq4nl_clean_kernel']['sm_89'] = (8, 0)
+ALLOWED.setdefault('strata::kernels::{anonymous}::attn_chunk_q4_fast_kernel', {})['sm_86'] = (8, 0)
+ALLOWED['strata::kernels::{anonymous}::attn_chunk_q4_fast_kernel']['sm_89'] = (8, 0)
+ALLOWED.setdefault('strata::kernels::{anonymous}::attn_chunk_rows_q4_fast_kernel', {})['sm_86'] = (8, 0)
+ALLOWED['strata::kernels::{anonymous}::attn_chunk_rows_q4_fast_kernel']['sm_89'] = (8, 0)
+ALLOWED.setdefault('strata::kernels::{anonymous}::attn_chunk_slots_q4_fast_kernel', {})['sm_86'] = (8, 0)
+ALLOWED['strata::kernels::{anonymous}::attn_chunk_slots_q4_fast_kernel']['sm_89'] = (8, 0)
+ALLOWED.setdefault('strata::kernels::{anonymous}::prompt_attn_i8v3_kernel', {})['sm_86'] = (48, 0)
+ALLOWED['strata::kernels::{anonymous}::prompt_attn_i8v3_kernel']['sm_89'] = (48, 0)
+ALLOWED.setdefault('strata::kernels::{anonymous}::gr_down_q8_kernel', {})['sm_86'] = (40, 0)
+ALLOWED['strata::kernels::{anonymous}::gr_down_q8_kernel']['sm_89'] = (40, 0)
+ALLOWED.setdefault('strata::kernels::{anonymous}::gr_down_q8_fast_kernel', {})['sm_86'] = (40, 0)
+ALLOWED['strata::kernels::{anonymous}::gr_down_q8_fast_kernel']['sm_89'] = (40, 0)
 
 
 def vendored(key):

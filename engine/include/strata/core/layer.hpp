@@ -45,6 +45,7 @@
 
 #include "strata/core/vmm.hpp"
 #include <cstdlib>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -247,6 +248,11 @@ struct QsaState {
     uint8_t* host_base = nullptr;
     uint64_t host_bytes = 0;
     bool host_registered = false;
+    // The device aliases in `host` are not necessarily CPU addresses.  These
+    // bounds identify the allocation from which those aliases were carved.
+    uint8_t* host_cpu_base = nullptr;
+    uint8_t* host_device_base = nullptr;
+    size_t host_allocation_bytes = 0;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
@@ -254,6 +260,8 @@ struct QsaState {
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     bool idx_pooled_fp16 = false;    ///< STRATA_QSA_IDX_FP16=1: idx_pooled holds __half (2 B/elem)
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled_allocation = nullptr;
+    size_t idx_pooled_allocation_bytes = 0;
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
