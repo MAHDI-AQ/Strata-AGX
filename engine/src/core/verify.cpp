@@ -6715,7 +6715,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     }
     if (batch_graph_limit_ > 0 && commit_bm_.size() >= batch_graph_limit_) {
         bool evicted = false;
-        if (!evict_batch_graph(key, evicted, err)) return false;
+        if (!evict_commit_graph(key, evicted, err)) return false;
     }
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -6831,11 +6831,20 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         err = std::string("verify: batch commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    const BatchKey exec_key = bkey(rows, S, hbase);
+    pin_batch_key(exec_key);
     cudaGraphExec_t tmp = nullptr;
     const bool made = instantiate_evicting(tmp, graph, key, "verify: batch commit instantiate: ", err);
     cudaGraphDestroy(graph);
-    if (!made) return false;
-    if (!upload_evicting(tmp, key, "verify: batch commit upload: ", err)) return false;
+    if (!made) {
+        unpin_batch_key(exec_key);
+        return false;
+    }
+    if (!upload_evicting(tmp, key, "verify: batch commit upload: ", err)) {
+        unpin_batch_key(exec_key);
+        return false;
+    }
+    unpin_batch_key(exec_key);
     commit_bm_[key] = tmp;
     commit_bm_used_[key] = ++bm_tick_;
     return true;
@@ -7437,6 +7446,57 @@ bool Verifier::evict_batch_graph(const BatchKey& keep, bool& evicted, std::strin
         commit_bm_used_.erase(old_cu->first);
         commit_bm_.erase(old_cu);
     }
+    evicted = true;
+    return true;
+}
+
+bool Verifier::evict_commit_graph(const BatchKey& keep, bool& evicted, std::string& err) {
+    const OnDevice on_device(device_);
+    evicted = false;
+    const bool async_retire = graph_key_collapse_on();
+    if (async_retire && !drain_retired_graphs(false, err)) return false;
+    auto old_cu = commit_bm_.end();
+    uint64_t oldest_c = UINT64_MAX;
+    for (auto it = commit_bm_.begin(); it != commit_bm_.end(); ++it) {
+        if (it->first == keep || bm_pinned_.find(it->first) != bm_pinned_.end()) continue;
+        const auto uit = commit_bm_used_.find(it->first);
+        const uint64_t tick = uit != commit_bm_used_.end() ? uit->second : 0;
+        if (tick < oldest_c) { oldest_c = tick; old_cu = it; }
+    }
+    if (old_cu == commit_bm_.end()) return true;
+    if (!async_retire && cudaDeviceSynchronize() != cudaSuccess) {
+        err = "verify: synchronizing before commit graph eviction failed";
+        return false;
+    }
+    std::fprintf(stderr, "strata verify: evicting commit graph (device=%d commit=%zu pinned=%zu)\n",
+                 device_, commit_bm_.size(), bm_pinned_.size());
+    if (async_retire) {
+        cudaEvent_t ev = nullptr;
+        if (!retire_event_pool_.empty()) {
+            ev = retire_event_pool_.back();
+            retire_event_pool_.pop_back();
+        } else if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            err = "verify: creating retire event failed";
+            return false;
+        }
+        if (cudaEventRecord(ev, cs_) != cudaSuccess) {
+            retire_event_pool_.push_back(ev);
+            err = "verify: recording retire event failed";
+            return false;
+        }
+        RetiredGraph rg{};
+        rg.done = ev;
+        if (old_cu->second) rg.exec[0] = old_cu->second;
+        commit_bm_used_.erase(old_cu->first);
+        commit_bm_.erase(old_cu);
+        if (rg.exec[0]) retired_graphs_.push_back(rg);
+        else retire_event_pool_.push_back(ev);
+        evicted = true;
+        return true;
+    }
+    destroy_graph_exec_ptr_tracked(old_cu->second);
+    commit_bm_used_.erase(old_cu->first);
+    commit_bm_.erase(old_cu);
     evicted = true;
     return true;
 }
