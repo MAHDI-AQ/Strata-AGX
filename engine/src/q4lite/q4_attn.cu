@@ -459,6 +459,7 @@ bool attn_state_assign_ext_ix(const AttnShape& s, int max_ctx, void* base, uint8
     return cudaMemcpy(o.page_table, tab.data(), pg * 4, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
 size_t attn_state_bytes_paged_meta(const AttnShape& s, int max_ctx) {
     const size_t pages = (size_t) max_ctx / 4;
     return al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16 + halo_ix_extra_bytes(pages);
@@ -497,6 +498,7 @@ bool attn_state_assign_paged(const AttnShape& s, int max_ctx, void* meta_base, u
     return true;
 }
 
+#endif
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream) {
     const size_t pages = st.ix_elastic ? (size_t) st.ix_init_pages : (size_t) st.max_ctx / 4;
     cudaMemsetAsync(st.ix_tail, 0, (size_t) kTail * s.ixd * 4, stream);

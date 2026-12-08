@@ -1134,7 +1134,7 @@ bool session_ensure_host(SessionState& ss, const ModelGeometry& g, int64_t upto,
             return false;
         }
         g_kv_host_bytes.fetch_add(bytes);
-        st.host_base = h; st.host_bytes = bytes; st.host_registered = reg;   // K21: tracked for the idle trim
+        st.host_base = h; st.host_cpu_base = h; st.host_device_base = d; st.host_bytes = bytes; st.host_allocation_bytes = (size_t) bytes; st.host_registered = reg;   // K21: tracked for the idle trim
         Cursor hc{d};
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
@@ -1226,7 +1226,7 @@ bool session_release_host(SessionState& ss, const ModelGeometry& g, std::string&
                 (void) cudaFreeHost(st.host_base);
             }
             g_kv_host_bytes.fetch_sub(st.host_bytes);
-            st.host_base = nullptr; st.host_bytes = 0; st.host_registered = false;
+            st.host_base = nullptr; st.host_cpu_base = nullptr; st.host_device_base = nullptr; st.host_bytes = 0; st.host_allocation_bytes = 0; st.host_registered = false;
             freed = true;
         }
     }

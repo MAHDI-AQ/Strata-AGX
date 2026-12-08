@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (694)
+## Switches you can turn on (695)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -52,6 +52,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_BATCH_MTP_FUSED` | number | NVIDIA and AMD | - |
 | `STRATA_BATCH_MTP_MODE` | text | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
 | `STRATA_BATCH_MTP_WIDE` | on / off | NVIDIA and AMD | - |
+| `STRATA_BATCH_PLE_OVERLAP` | on / off | NVIDIA and AMD | - |
 | `STRATA_BATCH_QSA_STREAM_OPT` | on / off | NVIDIA and AMD | - |
 | `STRATA_BATCH_SIDE_MIXER` | on / off | NVIDIA and AMD | - |
 | `STRATA_BATCH_WIDE_DF2` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -1048,8 +1049,6 @@ The engine flags named here are provisional until the engine's own list is final
 | `--effort off/low/high/xhigh (setup)` | setup's thinking effort of Qwen4-35B-A3B: written to the run config key `effort` (and the plain `thinking` switch beside it); the launcher's --effort is the same setting | setup-flag | default |
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
-
-
 ## Serve-side image reader switches (Terminal)
 
 These two are read by the Terminal's serve loop (`terminal/serve/server.py`), not the C++ engine, so they are not in the

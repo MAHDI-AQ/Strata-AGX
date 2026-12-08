@@ -3988,15 +3988,23 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     static strata::core::PerDeviceFlag<> ok_dev;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    static const bool swz = [] {
+        const char* v = std::getenv("STRATA_GR_SMEM_SWIZZLE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
     const bool ok = ok_dev.get(dev, [](int d) {
         int major = 0;
-        cudaFuncAttributes fa{};
+        cudaFuncAttributes fa0{}, fa1{};
         const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                           strata::cc_major_of(major) >= 8 &&
-                          cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<false>) == cudaSuccess &&
-                          fa.binaryVersion >= 80;
+                          cudaFuncGetAttributes(&fa0, gr_upmix_cuda_kernel<false>) == cudaSuccess &&
+                          cudaFuncGetAttributes(&fa1, gr_upmix_cuda_kernel<true>) == cudaSuccess &&
+                          fa0.binaryVersion >= 80 && fa1.binaryVersion >= 80;
         if (good) {
             cudaFuncSetAttribute(gr_upmix_cuda_kernel<false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(gr_upmix_cuda_kernel<true>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
         }
@@ -4004,8 +4012,13 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return good;
     });
     if (!ok || d_block_max != nullptr) return false;
-    gr_upmix_cuda_kernel<false><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, d_block_max);
+    if (swz) {
+        gr_upmix_cuda_kernel<true><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, d_block_max);
+    } else {
+        gr_upmix_cuda_kernel<false><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, d_block_max);
+    }
     check("gr_upmix");
     if ((d_amax != nullptr && d_block_max != nullptr))
         reduce_block_max(d_block_max, (int) ((N / UC_BD) * ((T + UC_BM - 1) / UC_BM)), d_amax, stream);

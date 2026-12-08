@@ -7898,7 +7898,12 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
                 ngram_rows(&ztok, zprev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
             }
         }
-        if (!ss_->ple.table->gather_batch(ple_rows, (size_t) cap_S, h_ple_, err)) return false;
+        static const bool overlap = env_on("STRATA_BATCH_PLE_OVERLAP");
+        if (overlap && allow_ple_overlap && ar_on() && lb_ == 0 && le_ >= g.n_layers && next_ == nullptr &&
+            (peer_ == nullptr || !peer_->valid()) && !peer_autonomous_ && early_ple_flag_mode() == 0) {
+            batch_ple_rows_.assign(ple_rows, ple_rows + (size_t) cap_S * PLE_N_HEADS);
+            batch_ple_pending_ = true;
+        } else if (!ss_->ple.table->gather_batch(ple_rows, (size_t) cap_S, h_ple_, err)) return false;
     }
     if (collapsed) {
         if (n_qsa_stage_ > 0 && d_slot_qsa_table_ != nullptr && !h_slot_qsa_table_.empty()) {
