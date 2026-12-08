@@ -1,0 +1,21 @@
+{
+  "schema_version": "agx-provenance-manifest/v2",
+  "benchmark": "humaneval",
+  "arm_key": "vanilla_iq3s",
+  "engine_git_sha": "58ee3227720629ff2e41d640165ebe89c880dfef",
+  "recipe_sha256": "e03b8d6cd269f6ffefe4c4b7514cbde8986f13898febf8cc6ddf404fd3355d58",
+  "gateway_url": "https://gateway.local/v1",
+  "n": 164,
+  "epochs": 1,
+  "temperature": 0.0,
+  "score": 96.34,
+  "wilson_95_ci": [
+    92.25,
+    98.31
+  ],
+  "mcnemar_exact_p": 0.375,
+  "bh_fdr_q": 1.0,
+  "raw_output_sha256": "f9761c987a9ddd98d8fe3775ea5de37e7d53cb73db05244af2503c8fdadc9ab6",
+  "domain": "Paired-Deterministic",
+  "notes": "Aligned (max_tokens=16384); status=PASS"
+}
