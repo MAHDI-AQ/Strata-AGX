@@ -2172,6 +2172,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
 
     int64_t gdn0_stage = 0, qsa0_stage = 0;
+    for (int64_t l = 0; l < lb_; ++l) {
+        if (is_qsa_layer(g, l)) ++qsa0_stage;
+        else ++gdn0_stage;
+    }
 #ifdef STRATA_WITH_LOOP
     // execution schedule (0..n_layers-1 when loop adapter is off or bypassed; expands core passes when on)
     const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_);
@@ -2181,7 +2185,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     {
         int64_t qi = 0, gi = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            if (l == lb_) { gdn0_stage = gi; qsa0_stage = qi; }
             if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
             else gdn_idx[(size_t) l] = gi++;
         }
@@ -2585,6 +2588,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 stamp(l, 2, grp);
                 const int64_t local_gi = gi - gdn0_stage;
+                if (batch_meta_collapsed_ && (local_gi < 0 || local_gi >= n_gdn_stage_)) return false;
                 const int cap_runs = std::min<int>(te - tb, strata::kernels::kBatchMaxRuns);
                 if (batch_meta_collapsed_) {
                     gdn_conv_l2_meta(d_batch_step_meta_, d_slot_gdn_table_ + (size_t) local_gi * n_slots_table_,
@@ -2805,6 +2809,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const int64_t qi = qsa_idx[(size_t) l];
 #endif
                 const int64_t local_qi = qi - qsa0_stage;
+                if (batch_meta_collapsed_ && (local_qi < 0 || local_qi >= n_qsa_stage_)) return false;
                 const QsaState& st = (batch_meta_collapsed_ && !slots_.empty()) ? slots_[0]->qsa_states[qi] : ss.qsa_states[qi];
                 const strata::kernels::SlotQsaPtrs* qsa_slot_row =
                     batch_meta_collapsed_ ? (d_slot_qsa_table_ + (size_t) local_qi * n_slots_table_) : nullptr;
@@ -6625,6 +6630,9 @@ bool Verifier::use_collapsed_batch_key(const int* rows, int S) const noexcept {
     if (!graph_key_collapse_on() || d_batch_step_meta_ == nullptr || S < 1 ||
         S > strata::kernels::kBatchMaxRows || slots_.empty() || g_batch_self_commit || batch_handoff_on())
         return false;
+#ifdef STRATA_WITH_LOOP
+    if (strata::kernels::loop_adapter().loaded() && !bypass_loaded_) return false;
+#endif
     if (ss_->ple.ready() && ple_stage()) {
         const bool ple_batch_kv = ss_->ple.w.key_bf16 != nullptr && ss_->ple.w.value_bf16 != nullptr &&
                                   strata::kernels::ple_native_bf16_enabled() &&
