@@ -1100,6 +1100,10 @@ def _send_base_clone_request(
             return {
                 "status_code": resp.status,
                 "text": "",
+                "content_text": "",
+                "reasoning_text": "",
+                "finish_reason": None,
+                "empty_content": False,
                 "ttft_ms": None,
                 "total_ms": (time.monotonic() - t0) * 1000.0,
                 "cached_tokens": 0,
@@ -1107,14 +1111,21 @@ def _send_base_clone_request(
                 "error": err,
             }
         ttft_ms: float | None = None
-        parts: list[str] = []
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        finish_reason: str | None = None
         cached_tokens = 0
         prompt_tokens = 0
         while True:
             if (time.monotonic() - t0) > total_timeout_s:
+                c_txt = "".join(content_parts)
                 return {
                     "status_code": 504,
-                    "text": "".join(parts),
+                    "text": c_txt,
+                    "content_text": c_txt,
+                    "reasoning_text": "".join(reasoning_parts),
+                    "finish_reason": finish_reason,
+                    "empty_content": False,
                     "ttft_ms": ttft_ms,
                     "total_ms": (time.monotonic() - t0) * 1000.0,
                     "cached_tokens": cached_tokens,
@@ -1141,15 +1152,29 @@ def _send_base_clone_request(
                 if "cached_tokens" in ptd and ptd["cached_tokens"] is not None:
                     cached_tokens = int(ptd["cached_tokens"])
             for ch in ev.get("choices") or []:
+                if ch.get("finish_reason") is not None:
+                    finish_reason = str(ch["finish_reason"])
                 delta = ch.get("delta") or {}
-                tok_txt = delta.get("content") or delta.get("reasoning_content") or ""
-                if tok_txt:
+                c_tok = delta.get("content") or ""
+                r_tok = delta.get("reasoning_content") or ""
+                if c_tok:
                     if ttft_ms is None:
                         ttft_ms = (time.monotonic() - t0) * 1000.0
-                    parts.append(tok_txt)
+                    content_parts.append(c_tok)
+                if r_tok:
+                    if ttft_ms is None:
+                        ttft_ms = (time.monotonic() - t0) * 1000.0
+                    reasoning_parts.append(r_tok)
+        content_text = "".join(content_parts)
+        reasoning_text = "".join(reasoning_parts)
+        empty_content = (finish_reason == "stop" and not content_text.strip())
         return {
             "status_code": 200,
-            "text": "".join(parts),
+            "text": content_text,
+            "content_text": content_text,
+            "reasoning_text": reasoning_text,
+            "finish_reason": finish_reason,
+            "empty_content": empty_content,
             "ttft_ms": ttft_ms if ttft_ms is not None else (time.monotonic() - t0) * 1000.0,
             "total_ms": (time.monotonic() - t0) * 1000.0,
             "cached_tokens": cached_tokens,
@@ -1203,12 +1228,16 @@ def run_base_clone_probe(
             {"role": "user", "content": f"Remember tag {leader_tag}. Reply with only the exact tag {leader_tag}."},
         ]
         leader_res = dict(req_callable(leader_msgs, f"baseclone_{nonce}_leader"))
-        leader_txt = str(leader_res.get("text", ""))
+        leader_txt = str(leader_res.get("content_text", leader_res.get("text", "")))
+        leader_empty = bool(leader_res.get("empty_content")) or (
+            leader_res.get("finish_reason") == "stop" and not leader_txt.strip()
+        )
         leader_ok = (
             int(leader_res.get("status_code", 0)) == 200
             and not leader_res.get("error")
+            and not leader_empty
             and leader_tag in leader_txt
-            and not any(t in leader_txt for t in tags)
+            and not any(re.search(rf"\b{re.escape(t)}\b", leader_txt) for t in tags)
         )
 
         # Phase 2: Concurrent `ways` distinct sessions sharing exact system root
@@ -1218,9 +1247,12 @@ def run_base_clone_probe(
                 {"role": "user", "content": f"Remember tag {tags[idx]}. Reply with only the exact tag {tags[idx]}."},
             ]
             res = dict(req_callable(msgs, f"baseclone_{nonce}_w{idx}"))
-            txt = str(res.get("text", ""))
+            txt = str(res.get("content_text", res.get("text", "")))
+            empty_content = bool(res.get("empty_content")) or (
+                res.get("finish_reason") == "stop" and not txt.strip()
+            )
             recalled = tags[idx] in txt
-            bleed = any(t in txt for t in all_tags if t != tags[idx])
+            bleed = any(re.search(rf"\b{re.escape(t)}\b", txt) for t in all_tags if t != tags[idx])
             return {
                 "way_index": idx,
                 "status_code": int(res.get("status_code", 0)),
@@ -1229,6 +1261,7 @@ def run_base_clone_probe(
                 "cached_tokens": int(res.get("cached_tokens", 0) or 0),
                 "recalled": recalled,
                 "bleed": bleed,
+                "empty_content": empty_content,
             }
 
         followers: list[dict[str, Any]] = []
@@ -1247,13 +1280,15 @@ def run_base_clone_probe(
             "status_code": int(leader_res.get("status_code", 0)),
             "error": leader_res.get("error"),
             "recalled": leader_tag in leader_txt,
-            "bleed": any(t in leader_txt for t in tags),
+            "bleed": any(re.search(rf"\b{re.escape(t)}\b", leader_txt) for t in tags),
+            "empty_content": leader_empty,
         },
         *followers,
     ]
     all_http_200 = all(r["status_code"] == 200 and not r.get("error") for r in all_runs)
     all_tag_recall = all(r["recalled"] for r in all_runs)
     bleed_count = sum(1 for r in all_runs if r["bleed"])
+    empty_content_count = sum(1 for r in all_runs if r.get("empty_content"))
     hw_ok = bool(
         hw_payload.get("collector_ok")
         and hw_payload.get("pass")
@@ -1270,6 +1305,7 @@ def run_base_clone_probe(
         "all_http_200": all_http_200,
         "all_tag_recall": all_tag_recall,
         "zero_cross_session_bleed": bleed_count == 0,
+        "zero_empty_content": empty_content_count == 0,
         "leader_ok": leader_ok,
         "hardware_safety_pass": hw_ok,
     }
@@ -1303,6 +1339,7 @@ def run_base_clone_probe(
             "http_200_rate": sum(1 for r in all_runs if r["status_code"] == 200 and not r.get("error")) / len(all_runs),
             "tag_recall_rate": sum(1 for r in all_runs if r["recalled"]) / len(all_runs),
             "cross_session_bleed_count": bleed_count,
+            "empty_content_count": empty_content_count,
         },
         statistical_tests={},
         hardware_safety=hw_payload,
@@ -1329,6 +1366,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--concurrency", type=int, default=1, help="Max concurrent tasks (default: 1 to avoid --prompt-cache 12 thrash under serialized max_tokens=1 logprobs)")
     ap.add_argument("--base-clone-4way", action="store_true", help="Run 4-way 100K BaseClone fan-out probe")
     ap.add_argument("--base-clone-8way", action="store_true", help="Run 8-way 64K BaseClone fan-out probe")
+    ap.add_argument("--base-clone-ways", type=int, default=None, help="Run N-way BaseClone fan-out probe (e.g. 32)")
+    ap.add_argument("--base-clone-tokens", type=int, default=None, help="Override BaseClone system prompt token count (e.g. 358400, 512000)")
     ap.add_argument("--run-nonce", default="", help="Optional per-run session nonce (default: random 8-hex)")
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path, default=None)
@@ -1341,9 +1380,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     enforce_model_policy(args.model)
     catalog = build_suite_a_plusplus_catalog()
 
-    if args.base_clone_4way or args.base_clone_8way:
-        ways = 8 if args.base_clone_8way else 4
-        base_tokens = 65536 if args.base_clone_8way else 100000
+    if args.base_clone_ways is not None or args.base_clone_4way or args.base_clone_8way:
+        ways = int(args.base_clone_ways) if args.base_clone_ways is not None else (8 if args.base_clone_8way else 4)
+        default_tokens = 65536 if ways == 8 else 100000
+        base_tokens = int(args.base_clone_tokens) if args.base_clone_tokens is not None else default_tokens
         if args.mode == "dry-plan":
             plan = {
                 "mode": "dry-plan",

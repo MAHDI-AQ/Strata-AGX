@@ -94,7 +94,7 @@ def write_aiperf_jsonl_dataset(
     cold_turns = 0
     deep_gt_320k = 0
 
-    if profile.name == "W4":
+    if profile.name in ("W4", "W4_512K"):
         horizon = 5
         n_rungs = len(profile.context_rungs_tokens)
         for conv_idx, start in enumerate(range(0, len(sched), horizon)):
@@ -297,11 +297,33 @@ def parse_aiperf_export_jsonl(jsonl_path: Path) -> list[dict[str, Any]]:
         has_err = bool(rec.get("error") or meta.get("was_cancelled") or meta.get("context_overflow_skip"))
         status_code = int(rec.get("status_code") or (500 if has_err else 200))
 
+        choices = rec.get("choices") if isinstance(rec.get("choices"), list) else (resp.get("choices") if isinstance(resp.get("choices"), list) else [])
+        finish_reason = rec.get("finish_reason") or resp.get("finish_reason")
+        content_text = rec.get("content") if rec.get("content") is not None else resp.get("content")
+        if content_text is None:
+            content_text = rec.get("output_text")
+        if choices and isinstance(choices[0], Mapping):
+            ch0 = choices[0]
+            if finish_reason is None:
+                finish_reason = ch0.get("finish_reason")
+            if content_text is None:
+                msg = ch0.get("message") if isinstance(ch0.get("message"), Mapping) else {}
+                delta = ch0.get("delta") if isinstance(ch0.get("delta"), Mapping) else {}
+                content_text = msg.get("content") if msg.get("content") is not None else delta.get("content")
+        empty_content = bool(rec.get("empty_content")) or (
+            str(finish_reason or "").strip() == "stop"
+            and (
+                (content_text is not None and not str(content_text).strip())
+                or (content_text is None and int(usage.get("completion_tokens") or 0) == 0)
+            )
+        )
+
         row: dict[str, Any] = {
             "status_code": status_code,
             "cached_tokens": cached_tokens,
             "prompt_tokens": prompt_tokens,
             "is_warm": cached_tokens > 0,
+            "empty_content": empty_content,
             "ttft_ms": float(ttft_val) if ttft_val is not None else 1e9,
             "itl_p95_ms": float(itl_val) if itl_val is not None else 1e9,
         }
@@ -353,6 +375,7 @@ def parse_aiperf_export_json(
         n_steady = len(raw_per_req)
         non_err = sum(1 for r in raw_per_req if int(r.get("status_code", 200)) == 200)
         n_errors = max(n_errors, n_steady - non_err)
+        empty_content_count = sum(1 for r in raw_per_req if r.get("empty_content"))
         passed = 0
         for r in raw_per_req:
             if "cached_tokens" in r and r.get("cached_tokens") is not None:
@@ -362,18 +385,20 @@ def parse_aiperf_export_json(
             p_toks = int(r.get("prompt_tokens") or 0)
             if is_warm:
                 cap = profile.slo_ttft_warm_ms
-            elif profile.name == "W4" and p_toks > 0:
+            elif profile.name in ("W4", "W4_512K") and p_toks > 0:
                 cap = 2000.0 + (float(p_toks) / 11.0)
             else:
                 cap = profile.slo_ttft_cold_ms
             ok = (
                 int(r.get("status_code", 200)) == 200
+                and not r.get("empty_content")
                 and float(r.get("ttft_ms", 1e9)) <= cap
                 and float(r.get("itl_p95_ms", 1e9)) <= profile.slo_itl_p95_ms
             )
             if ok:
                 passed += 1
     else:
+        empty_content_count = 0
         non_err = max(0, n_steady - n_errors)
         if ttft_p99 <= blended_ttft_cap and itl_p99 <= profile.slo_itl_p95_ms:
             passed = int(round(0.99 * non_err))
@@ -406,6 +431,7 @@ def parse_aiperf_export_json(
     goodput_qps = (completed_qps * (passed / non_err)) if non_err > 0 else 0.0
     out_dict: dict[str, Any] = {
         "workload": profile.name,
+        "empty_content_count": empty_content_count,
         "offered_qps": offered_qps,
         "completed_qps": completed_qps,
         "output_tok_s": output_tok_s,
@@ -447,6 +473,7 @@ def build_aiperf_docker_command(
     container_name: str | None = None,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
     tokenizer: str = DEFAULT_TOKENIZER,
+    concurrency: int | None = None,
 ) -> list[str]:
     """Construct bounded off-box `docker run` invocation for `aiperf profile` (zero secrets in argv)."""
     clean_url = validate_gateway_base_url(base_url)
@@ -497,6 +524,7 @@ def build_aiperf_docker_command(
         "--model",
         model,
         *(["--tokenizer", tokenizer] if tokenizer else []),
+        *(["--concurrency", str(int(concurrency))] if (concurrency is not None and int(concurrency) > 0) else []),
         "--endpoint-type",
         "chat",
         "--url",
@@ -544,6 +572,7 @@ def run_aiperf_profile(
     insecure_tls: bool = False,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
     tokenizer: str = DEFAULT_TOKENIZER,
+    concurrency: int | None = None,
     timeout_s: float = 600.0,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
@@ -606,6 +635,7 @@ def run_aiperf_profile(
             container_name=container_name,
             docker_image=docker_image,
             tokenizer=tokenizer,
+            concurrency=concurrency,
         )
         env = dict(os.environ)
         env["MSYS_NO_PATHCONV"] = "1"
@@ -674,6 +704,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--ssh-host", default=None, help="Optional SSH host for remote telemetry (or AGX_TELEMETRY_SSH_HOST)")
     ap.add_argument("--docker-image", default=DEFAULT_OFFBOX_IMAGE)
     ap.add_argument("--tokenizer", default=DEFAULT_TOKENIZER, help="HF tokenizer ID, local path, or 'builtin' for offline AIPerf")
+    ap.add_argument("--concurrency", type=int, default=None, help="Override AIPerf --concurrency (e.g. 1, 4, 16, 32)")
     ap.add_argument("--timeout-s", type=float, default=600.0)
     ap.add_argument("--git-sha", default="0000000")
     ap.add_argument("--output", type=Path, help="Output path for agx-eval-receipt/v1 JSON")
@@ -702,6 +733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mount_dir=args.work_dir,
             docker_image=args.docker_image,
             tokenizer=args.tokenizer,
+            concurrency=args.concurrency,
         )
         print(json.dumps({"mode": "dry-plan", "gateway_base_url": clean_url, "dataset": ds_meta, "docker_cmd": cmd}, indent=2))
         return 0
@@ -746,6 +778,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 insecure_tls=args.insecure_tls,
                 docker_image=args.docker_image,
                 tokenizer=args.tokenizer,
+                concurrency=args.concurrency,
                 timeout_s=args.timeout_s,
             )
             hw_safety = collector.stop()
@@ -784,6 +817,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         float(metrics["slo_attainment"]) >= 0.95
         and float(metrics["queue_stability_ratio"]) >= 0.98
         and int(metrics["http_5xx"]) == 0
+        and int(metrics.get("empty_content_count", 0)) == 0
     )
     if has_live_hw:
         hw_ok = (
@@ -801,7 +835,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         config_sha256="off_box_http",
         hardware_coord="4x_rtx4090_gpustack_gateway",
         regime={
-            "concurrency": profile.session_pool_size,
+            "concurrency": int(args.concurrency) if args.concurrency is not None else profile.session_pool_size,
             "prompt_len": max(profile.context_rungs_tokens),
             "ignore_eos": True,
             "temp": 0.0,
