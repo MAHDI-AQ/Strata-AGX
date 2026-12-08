@@ -34,6 +34,7 @@ try:
         render_quality_anchor_and_paired_forest_html,
         render_serving_goodput_and_footprint_html,
         render_serving_prefill_and_latency_html,
+        render_welcome_highlights_banner_html,
     )
 except ImportError:
     from showcase_charts import (  # type: ignore[no-redef]
@@ -45,6 +46,7 @@ except ImportError:
         render_quality_anchor_and_paired_forest_html,
         render_serving_goodput_and_footprint_html,
         render_serving_prefill_and_latency_html,
+        render_welcome_highlights_banner_html,
     )
 
 SCHEMA_VERSION = "agx-provenance-manifest/v1"

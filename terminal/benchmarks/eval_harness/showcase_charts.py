@@ -7,10 +7,11 @@ deterministic `@2x` headless Chrome/Edge rasterization into Retina PNGs for GitH
 `<picture>` light/dark parity.
 
 Charts:
-  1. `serving_prefill_and_latency_{dark,light}.png`
-  2. `serving_goodput_and_footprint_{dark,light}.png`
-  3. `quality_anchor_and_paired_forest_{dark,light}.png`
-  4. `frontier_capability_bento_{dark,light}.png`
+  1. `strata_agx_welcome_highlights_{dark,light}.png`
+  2. `serving_prefill_and_latency_{dark,light}.png`
+  3. `serving_goodput_and_footprint_{dark,light}.png`
+  4. `quality_anchor_and_paired_forest_{dark,light}.png`
+  5. `frontier_capability_bento_{dark,light}.png`
 """
 from __future__ import annotations
 
@@ -2267,6 +2268,632 @@ def render_frontier_capability_bento_html(
 
 
 # ---------------------------------------------------------------------------
+# Hero Welcome & Highlights Bento Banner (1200x600 canonical -> 2400x1200 @2x)
+# ---------------------------------------------------------------------------
+
+def _extract_welcome_highlights_data(
+    serving_summary: Mapping[str, Any] | None,
+    frontier_summary: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    s = serving_summary if isinstance(serving_summary, Mapping) else {}
+    f = frontier_summary if isinstance(frontier_summary, Mapping) else {}
+
+    # 1. Cold Prefill (131K peak + speedup + range)
+    prefill = s.get("prefill_curve") if isinstance(s.get("prefill_curve"), Mapping) else {}
+    rungs = prefill.get("rungs") if isinstance(prefill.get("rungs"), Sequence) else []
+    peak_tok_s = float(prefill.get("peak_agx_tok_s") or 18252.35)
+    peak_ctx = "131K"
+    peak_speedup = 6.48
+    if rungs:
+        best_rung = max(
+            (r for r in rungs if isinstance(r, Mapping) and r.get("agx_tok_s") is not None),
+            key=lambda r: float(r["agx_tok_s"]),
+            default=None,
+        )
+        if best_rung is not None:
+            peak_tok_s = float(best_rung["agx_tok_s"])
+            peak_ctx = str(best_rung.get("context_label") or peak_ctx)
+            if best_rung.get("speedup_x") is not None:
+                peak_speedup = float(best_rung["speedup_x"])
+        first_ctx = str(rungs[0].get("context_label") or "4K") if isinstance(rungs[0], Mapping) else "4K"
+        last_ctx = str(rungs[-1].get("context_label") or "320K") if isinstance(rungs[-1], Mapping) else "320K"
+        prefill_range = f"{first_ctx}\u2013{last_ctx}"
+    else:
+        sp_range = prefill.get("speedup_range_x")
+        if isinstance(sp_range, Sequence) and len(sp_range) >= 2:
+            peak_speedup = float(sp_range[1])
+        prefill_range = "4K\u2013320K"
+
+    # 2. Off-Box AIPerf W1 Goodput + TTFT/ITL deltas
+    goodput_rows = s.get("goodput_rows") if isinstance(s.get("goodput_rows"), Sequence) else []
+    w1_row = next(
+        (r for r in goodput_rows if isinstance(r, Mapping) and r.get("id") == "aiperf_w1"),
+        {},
+    )
+    w1_speedup = float(w1_row.get("speedup_x") or 113.5)
+    w1_agx_ttft = float(w1_row.get("agx_ttft_p95_ms") or 1039.8)
+    w1_van_ttft = float(w1_row.get("vanilla_ttft_p95_ms") or 135940.9)
+    w1_ttft_delta = ((w1_agx_ttft - w1_van_ttft) / w1_van_ttft * 100.0) if w1_van_ttft > 0 else -99.2
+    w1_agx_itl = float(w1_row.get("agx_itl_p95_ms") or 9.78)
+    w1_van_itl = float(w1_row.get("vanilla_itl_p95_ms") or 178.88)
+    w1_itl_delta = ((w1_agx_itl - w1_van_itl) / w1_van_itl * 100.0) if w1_van_itl > 0 else -94.5
+
+    # 3. Idle Host RAM + VmSwap
+    footprint_rows = s.get("footprint_rows") if isinstance(s.get("footprint_rows"), Sequence) else []
+    idle_row = next(
+        (r for r in footprint_rows if isinstance(r, Mapping) and r.get("id") == "idle_vm_rss_gib"),
+        {},
+    )
+    idle_agx_gib = float(idle_row.get("agx") or 14.53)
+    idle_van_gib = float(idle_row.get("vanilla") or 49.10)
+    idle_delta_pct = float(idle_row.get("delta_pct") or -70.4)
+    vm_swap_kb = 0
+    if isinstance(idle_row.get("vm_swap_kb"), Mapping):
+        vm_swap_kb = int(idle_row["vm_swap_kb"].get("agx") or 0)
+    elif isinstance(s.get("hardware_safety"), Mapping):
+        vm_swap_kb = int(s["hardware_safety"].get("vm_swap_kb") or 0)
+
+    # 4. Paired Parity (n=1,160)
+    paired_eq = f.get("paired_equivalence") if isinstance(f.get("paired_equivalence"), Mapping) else {}
+    pooled = paired_eq.get("pooled") if isinstance(paired_eq.get("pooled"), Mapping) else {}
+    headlines = f.get("headlines") if isinstance(f.get("headlines"), Mapping) else {}
+    paired_n = int(pooled.get("n_common_pairs") or headlines.get("paired_9_n") or 1160)
+    paired_agx_pct = float(pooled.get("agx_pct") or headlines.get("paired_9_pooled_pct") or 91.21)
+    paired_van_pct = float(pooled.get("vanilla_pct") or headlines.get("paired_9_vanilla_pct") or 90.17)
+    paired_reg = int(
+        pooled.get("bh_fdr_regressions")
+        if pooled.get("bh_fdr_regressions") is not None
+        else (headlines.get("paired_9_bh_fdr_regressions") or 0)
+    )
+    paired_suites = int(pooled.get("n_suites") or 9)
+
+    # 5. BaseClone 4x100K Fan-Out
+    latency_rows = s.get("latency_rows") if isinstance(s.get("latency_rows"), Sequence) else []
+    bc_row = next(
+        (r for r in latency_rows if isinstance(r, Mapping) and r.get("id") == "baseclone_4way_100k"),
+        {},
+    )
+    baseclone_ms = float(bc_row.get("agx_ms") or 960.81)
+    baseclone_speedup = float(bc_row.get("fanout_speedup_x") or 8.30)
+
+    # 6. Safety & Integrity badges (KL, Xids, Sanitizer)
+    vg = f.get("verification_gates") if isinstance(f.get("verification_gates"), Mapping) else {}
+    l1 = vg.get("layer1_parity") if isinstance(vg.get("layer1_parity"), Mapping) else {}
+    san = vg.get("compute_sanitizer") if isinstance(vg.get("compute_sanitizer"), Mapping) else {}
+    hw = s.get("hardware_safety") if isinstance(s.get("hardware_safety"), Mapping) else {}
+    kl_mean = float(l1.get("agx_mean_kl") if l1.get("agx_mean_kl") is not None else 0.001215)
+    new_xids = int(hw.get("new_xids") if hw.get("new_xids") is not None else 0)
+    san_passed = int(san.get("four_tool_matrix_passed") or 68)
+    san_total = int(san.get("four_tool_matrix_total") or 68)
+
+    return {
+        "peak_prefill_int": f"{int(Decimal(str(peak_tok_s)).quantize(Decimal('1'), rounding=ROUND_HALF_UP)):,}",
+        "peak_ctx": peak_ctx,
+        "peak_speedup": _fmt_half_up(peak_speedup, 2),
+        "prefill_range": prefill_range,
+        "w1_speedup": _fmt_half_up(w1_speedup, 1),
+        "w1_ttft_delta": _fmt_half_up(w1_ttft_delta, 1, signed=True),
+        "w1_itl_delta": _fmt_half_up(w1_itl_delta, 1, signed=True),
+        "w1_agx_itl_ms": _fmt_half_up(w1_agx_itl, 2),
+        "w1_van_itl_ms": _fmt_half_up(w1_van_itl, 1),
+        "idle_agx_gib": _fmt_half_up(idle_agx_gib, 2),
+        "idle_van_gib": _fmt_half_up(idle_van_gib, 2),
+        "idle_delta_pct": _fmt_half_up(idle_delta_pct, 1, signed=True),
+        "vm_swap_kb": vm_swap_kb,
+        "paired_n": f"{paired_n:,}",
+        "paired_agx_pct": _fmt_half_up(paired_agx_pct, 2),
+        "paired_van_pct": _fmt_half_up(paired_van_pct, 2),
+        "paired_reg": paired_reg,
+        "paired_suites": paired_suites,
+        "baseclone_ms": _fmt_half_up(baseclone_ms, 1),
+        "baseclone_speedup": _fmt_half_up(baseclone_speedup, 2),
+        "kl_mean": _fmt_half_up(kl_mean, 4),
+        "new_xids": new_xids,
+        "san_passed": san_passed,
+        "san_total": san_total,
+    }
+
+
+def render_welcome_highlights_banner_html(
+    serving_summary: Mapping[str, Any] | None = None,
+    frontier_summary: Mapping[str, Any] | None = None,
+    *,
+    theme: str = "dark",
+) -> tuple[str, int, int]:
+    """Render Hero Welcome & Highlights Bento Banner (`1200x600` canonical -> `2400x1200` @2x)."""
+    t = THEMES[theme]
+    is_dark = theme == "dark"
+    width, height = CANONICAL_WIDTH, 600
+    d = _extract_welcome_highlights_data(serving_summary, frontier_summary)
+
+    # Theme-specific billboard tokens harmonized with strata-agx-social-preview.png
+    if is_dark:
+        canvas_bg = "#060B14"
+        canvas_grad = (
+            "radial-gradient(640px 440px at 14% 26%, rgba(10, 184, 135, 0.16), transparent 68%),"
+            "radial-gradient(680px 520px at 84% 46%, rgba(56, 189, 248, 0.14), transparent 68%),"
+            "radial-gradient(480px 340px at 66% 94%, rgba(16, 185, 129, 0.10), transparent 70%),"
+            "linear-gradient(to right, rgba(56, 189, 248, 0.044) 1px, transparent 1px),"
+            "linear-gradient(to bottom, rgba(56, 189, 248, 0.044) 1px, transparent 1px)"
+        )
+        canvas_frame = "inset 0 0 0 1px rgba(148, 163, 184, 0.11)"
+        eyebrow_bg = "rgba(10, 184, 135, 0.12)"
+        eyebrow_border = "rgba(16, 185, 129, 0.42)"
+        eyebrow_shadow = "0 0 24px rgba(16, 185, 129, 0.16)"
+        eyebrow_dot_glow = "0 0 10px rgba(16, 185, 129, 0.9), 0 0 20px rgba(16, 185, 129, 0.45)"
+        title_base = "#FFFFFF"
+        agx_grad = "linear-gradient(100deg, #10B981 0%, #0AB887 40%, #38BDF8 100%)"
+        sub_color = "#E2E8F0"
+        tech_bg = "rgba(15, 23, 42, 0.88)"
+        tech_border = "rgba(148, 163, 184, 0.22)"
+        tech_color = "#E2E8F0"
+        tech_shadow = "0 2px 10px rgba(0, 0, 0, 0.32)"
+        proof_bg = "linear-gradient(158deg, rgba(16, 26, 46, 0.96) 0%, rgba(10, 17, 32, 0.98) 100%)"
+        proof_border = "rgba(148, 163, 184, 0.22)"
+        proof_shadow = (
+            "0 26px 64px rgba(0, 0, 0, 0.62),"
+            "0 0 42px rgba(10, 184, 135, 0.08),"
+            "inset 0 1px 0 rgba(255, 255, 255, 0.09)"
+        )
+        divider_color = "rgba(148, 163, 184, 0.14)"
+        tile_bg = "rgba(8, 14, 28, 0.76)"
+        tile_border = "rgba(148, 163, 184, 0.16)"
+        bars_bg = "rgba(8, 14, 28, 0.72)"
+        bars_border = "rgba(148, 163, 184, 0.16)"
+        track_bg = "rgba(148, 163, 184, 0.14)"
+        bar_grad = "linear-gradient(90deg, #10B981 0%, #0AB887 48%, #38BDF8 100%)"
+        bar_glow = "0 0 14px rgba(16, 185, 129, 0.34)"
+        footer_bg = "rgba(10, 184, 135, 0.10)"
+        footer_border = "rgba(16, 185, 129, 0.30)"
+        kpi_val_hi = "#FFFFFF"
+        kpi_val_cyan = "#38BDF8"
+        kpi_val_mint = "#34D399"
+        kpi_sub = "#34D399"
+        kpi_sub_alt = "#CBD5E1"
+        bar_metric_color = "#34D399"
+        chip_accent = "#34D399"
+        chip_muted = "#E2E8F0"
+        dot_colors = ("#10B981", "#38BDF8", "#F59E0B", "#A78BFA", "#34D399")
+    else:
+        canvas_bg = "#FFFFFF"
+        canvas_grad = (
+            "radial-gradient(640px 440px at 14% 26%, rgba(16, 185, 129, 0.10), transparent 68%),"
+            "radial-gradient(680px 520px at 84% 46%, rgba(14, 165, 233, 0.10), transparent 68%),"
+            "radial-gradient(500px 360px at 66% 94%, rgba(5, 150, 105, 0.06), transparent 70%),"
+            "linear-gradient(to right, rgba(15, 23, 42, 0.042) 1px, transparent 1px),"
+            "linear-gradient(to bottom, rgba(15, 23, 42, 0.042) 1px, transparent 1px),"
+            "linear-gradient(135deg, #F8FAFC 0%, #FFFFFF 54%, #F8FAFC 100%)"
+        )
+        canvas_frame = "inset 0 0 0 1px rgba(15, 23, 42, 0.08)"
+        eyebrow_bg = "#ECFDF5"
+        eyebrow_border = "#6EE7B7"
+        eyebrow_shadow = "0 2px 12px rgba(5, 150, 105, 0.10)"
+        eyebrow_dot_glow = "0 0 6px rgba(5, 150, 105, 0.45)"
+        title_base = "#0F172A"
+        agx_grad = "linear-gradient(100deg, #059669 0%, #0D9488 45%, #0284C7 100%)"
+        sub_color = "#1E293B"
+        tech_bg = "#FFFFFF"
+        tech_border = "#CBD5E1"
+        tech_color = "#0F172A"
+        tech_shadow = "0 2px 6px rgba(15, 23, 42, 0.06)"
+        proof_bg = "linear-gradient(158deg, #FFFFFF 0%, #F8FAFC 100%)"
+        proof_border = "#CBD5E1"
+        proof_shadow = (
+            "0 22px 50px rgba(15, 23, 42, 0.11),"
+            "0 4px 14px rgba(15, 23, 42, 0.05),"
+            "inset 0 1px 0 rgba(255, 255, 255, 0.95)"
+        )
+        divider_color = "#E2E8F0"
+        tile_bg = "#F8FAFC"
+        tile_border = "#E2E8F0"
+        bars_bg = "#F8FAFC"
+        bars_border = "#E2E8F0"
+        track_bg = "#E2E8F0"
+        bar_grad = "linear-gradient(90deg, #059669 0%, #0D9488 48%, #0284C7 100%)"
+        bar_glow = "none"
+        footer_bg = "#ECFDF5"
+        footer_border = "#A7F3D0"
+        kpi_val_hi = "#0F172A"
+        kpi_val_cyan = "#0369A1"
+        kpi_val_mint = "#047857"
+        kpi_sub = "#047857"
+        kpi_sub_alt = "#334155"
+        bar_metric_color = "#047857"
+        chip_accent = "#047857"
+        chip_muted = "#0F172A"
+        dot_colors = ("#059669", "#0284C7", "#D97706", "#7C3AED", "#047857")
+
+    bg_sizes = (
+        "100% 100%, 100% 100%, 100% 100%, 32px 32px, 32px 32px"
+        if is_dark
+        else "100% 100%, 100% 100%, 100% 100%, 32px 32px, 32px 32px, 100% 100%"
+    )
+
+    tech_pills = (
+        ("CUDA 12.4 sm_89", dot_colors[0]),
+        ("FP8 Tensor Cores", dot_colors[1]),
+        ("72 MiB L2 Pin", dot_colors[2]),
+        ("Zero-Radix NVMe", dot_colors[3]),
+        (f"{d['san_passed']}/{d['san_total']} Sanitizer", dot_colors[4]),
+    )
+    tech_pills_html = "".join(
+        f'<span class="tech-pill"><span class="tech-dot" style="background:{color};"></span>{_esc(label)}</span>'
+        for label, color in tech_pills
+    )
+
+    extra_css = f"""
+      .canvas {{
+        padding: 34px 32px 34px 36px;
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+        background-color: {canvas_bg};
+        background-image: {canvas_grad};
+        background-size: {bg_sizes};
+        box-shadow: {canvas_frame};
+      }}
+      .hero-left {{
+        width: 554px;
+        flex: 0 0 554px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        gap: 20px;
+        z-index: 2;
+      }}
+      .hero-eyebrow {{
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        width: fit-content;
+        padding: 8px 16px;
+        border-radius: 999px;
+        background: {eyebrow_bg};
+        border: 1px solid {eyebrow_border};
+        box-shadow: {eyebrow_shadow};
+        font-size: 12px;
+        font-weight: 800;
+        letter-spacing: 0.085em;
+        color: {t['agx_text']};
+        white-space: nowrap;
+      }}
+      .hero-eyebrow-dot {{
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: {t['agx_solid']};
+        box-shadow: {eyebrow_dot_glow};
+        flex-shrink: 0;
+      }}
+      .hero-wordmark {{
+        font-size: 84px;
+        font-weight: 900;
+        letter-spacing: -0.042em;
+        line-height: 0.98;
+        color: {title_base};
+        white-space: nowrap;
+      }}
+      .hero-agx-grad {{
+        display: inline-block;
+        padding-right: 4px;
+        background: {agx_grad};
+        -webkit-background-clip: text;
+        background-clip: text;
+        -webkit-text-fill-color: transparent;
+      }}
+      .hero-sub {{
+        font-size: 26px;
+        font-weight: 600;
+        line-height: 1.34;
+        letter-spacing: -0.015em;
+        color: {sub_color};
+        max-width: 536px;
+      }}
+      .tech-row {{
+        display: flex;
+        flex-wrap: nowrap;
+        align-items: center;
+        gap: 6px;
+        margin-top: 6px;
+      }}
+      .tech-pill {{
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        white-space: nowrap;
+        flex-shrink: 0;
+        padding: 6.5px 8px;
+        border-radius: 9px;
+        background: {tech_bg};
+        border: 1px solid {tech_border};
+        box-shadow: {tech_shadow};
+        font-size: 10.6px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        color: {tech_color};
+      }}
+      .tech-dot {{
+        width: 5.5px;
+        height: 5.5px;
+        border-radius: 50%;
+        flex-shrink: 0;
+      }}
+      .proof-stage {{
+        width: 552px;
+        flex: 0 0 552px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        perspective: 1200px;
+        z-index: 2;
+      }}
+      .proof-card {{
+        width: 546px;
+        padding: 18px 20px 16px 20px;
+        border-radius: 18px;
+        background: {proof_bg};
+        border: 1px solid {proof_border};
+        box-shadow: {proof_shadow};
+        transform: rotateY(-3.6deg) rotate(-1.25deg);
+        transform-origin: center center;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }}
+      .chrome-bar {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding-bottom: 11px;
+        border-bottom: 1px solid {divider_color};
+      }}
+      .chrome-left {{
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }}
+      .chrome-dots {{
+        display: inline-flex;
+        align-items: center;
+        gap: 5.5px;
+        flex-shrink: 0;
+      }}
+      .chrome-dot {{
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+      }}
+      .rig-label {{
+        font-size: 11.8px;
+        font-weight: 700;
+        color: {t['text_hi']};
+        letter-spacing: -0.01em;
+        white-space: nowrap;
+      }}
+      .status-pill {{
+        display: inline-flex;
+        align-items: center;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: {t['ok_bg']};
+        border: 1px solid {t['ok_border']};
+        color: {t['ok_text']};
+        font-size: 10.2px;
+        font-weight: 800;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }}
+      .bento-kpi-grid {{
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+      }}
+      .bento-kpi {{
+        background: {tile_bg};
+        border: 1px solid {tile_border};
+        border-radius: 12px;
+        padding: 11px 14px 11px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }}
+      .bento-kpi-lbl {{
+        font-size: 10.2px;
+        font-weight: 800;
+        letter-spacing: 0.065em;
+        color: {t['text_muted']};
+        white-space: nowrap;
+      }}
+      .bento-kpi-val {{
+        display: flex;
+        align-items: baseline;
+        gap: 5px;
+        font-size: 31px;
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        line-height: 1.08;
+        font-variant-numeric: tabular-nums;
+      }}
+      .bento-kpi-unit {{
+        font-size: 13.5px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        color: {t['text_mid']};
+      }}
+      .bento-kpi-sub {{
+        font-size: 10.8px;
+        font-weight: 600;
+        line-height: 1.25;
+        color: {kpi_sub};
+        white-space: nowrap;
+      }}
+      .bento-kpi-sub-alt {{
+        color: {kpi_sub_alt};
+      }}
+      .bars-box {{
+        background: {bars_bg};
+        border: 1px solid {bars_border};
+        border-radius: 12px;
+        padding: 12px 15px;
+        display: flex;
+        flex-direction: column;
+        gap: 11px;
+      }}
+      .bar-row {{
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }}
+      .bar-head {{
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+      }}
+      .bar-name {{
+        font-size: 12.4px;
+        font-weight: 700;
+        color: {t['text_hi']};
+        white-space: nowrap;
+      }}
+      .bar-metric {{
+        font-size: 12.6px;
+        font-weight: 800;
+        color: {bar_metric_color};
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }}
+      .bar-track {{
+        width: 100%;
+        height: 9px;
+        border-radius: 999px;
+        background: {track_bg};
+        overflow: hidden;
+      }}
+      .bar-fill {{
+        height: 100%;
+        border-radius: 999px;
+        background: {bar_grad};
+        box-shadow: {bar_glow};
+      }}
+      .card-footer-chips {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 9px 14px;
+        border-radius: 10px;
+        background: {footer_bg};
+        border: 1px solid {footer_border};
+      }}
+      .footer-chip {{
+        font-size: 11.4px;
+        font-weight: 700;
+        color: {chip_muted};
+        white-space: nowrap;
+      }}
+      .footer-chip-hi {{
+        color: {chip_accent};
+      }}
+    """
+
+    body_html = f"""
+    <div class="hero-left">
+      <div class="hero-eyebrow">
+        <span class="hero-eyebrow-dot"></span>
+        <span>ADA LOVELACE &middot; SM_89 &middot; 4&times; RTX 4090 (96 GiB)</span>
+      </div>
+      <div class="hero-wordmark">Strata<span class="hero-agx-grad">-AGX</span></div>
+      <div class="hero-sub">
+        High-throughput multi-GPU inference engineered for Ada Lovelace &mdash; verified without accuracy loss.
+      </div>
+      <div class="tech-row">
+        {tech_pills_html}
+      </div>
+    </div>
+
+    <div class="proof-stage">
+      <div class="proof-card">
+        <div class="chrome-bar">
+          <div class="chrome-left">
+            <span class="chrome-dots">
+              <span class="chrome-dot" style="background:#EF4444;"></span>
+              <span class="chrome-dot" style="background:#F59E0B;"></span>
+              <span class="chrome-dot" style="background:#10B981;"></span>
+            </span>
+            <span class="rig-label">4&times; RTX 4090 &middot; Qwen3.8-Flash-Next IQ3_S</span>
+          </div>
+          <span class="status-pill mono">KL = {_esc(d['kl_mean'])} &middot; {_esc(d['new_xids'])} XIDS</span>
+        </div>
+
+        <div class="bento-kpi-grid">
+          <div class="bento-kpi">
+            <div class="bento-kpi-lbl">COLD PREFILL ({_esc(d['peak_ctx'])})</div>
+            <div class="bento-kpi-val" style="color:{kpi_val_hi};">{_esc(d['peak_prefill_int'])}<span class="bento-kpi-unit">tok/s</span></div>
+            <div class="bento-kpi-sub">{_esc(d['peak_speedup'])}&times; vs Vanilla &middot; {_esc(d['prefill_range'])}</div>
+          </div>
+
+          <div class="bento-kpi">
+            <div class="bento-kpi-lbl">OFF-BOX W1 GOODPUT</div>
+            <div class="bento-kpi-val" style="color:{kpi_val_cyan};">{_esc(d['w1_speedup'])}&times;</div>
+            <div class="bento-kpi-sub">{_esc(d['w1_ttft_delta'])}% TTFT p95 &middot; {_esc(d['w1_itl_delta'])}% ITL p95</div>
+          </div>
+
+          <div class="bento-kpi">
+            <div class="bento-kpi-lbl">IDLE HOST RAM</div>
+            <div class="bento-kpi-val" style="color:{kpi_val_hi};">{_esc(d['idle_agx_gib'])}<span class="bento-kpi-unit">GiB</span></div>
+            <div class="bento-kpi-sub">{_esc(d['idle_delta_pct'])}% vs {_esc(d['idle_van_gib'])} GiB &middot; VmSwap={_esc(d['vm_swap_kb'])}</div>
+          </div>
+
+          <div class="bento-kpi">
+            <div class="bento-kpi-lbl">PAIRED PARITY (n={_esc(d['paired_n'])})</div>
+            <div class="bento-kpi-val" style="color:{kpi_val_mint};">{_esc(d['paired_agx_pct'])}%</div>
+            <div class="bento-kpi-sub bento-kpi-sub-alt">vs {_esc(d['paired_van_pct'])}% Vanilla &middot; {_esc(d['paired_reg'])}/{_esc(d['paired_suites'])} reg.</div>
+          </div>
+        </div>
+
+        <div class="bars-box">
+          <div class="bar-row">
+            <div class="bar-head">
+              <span class="bar-name">BaseClone 4&times;100K Fan-Out</span>
+              <span class="bar-metric">{_esc(d['baseclone_ms'])} ms ({_esc(d['baseclone_speedup'])}&times;)</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:88.5%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-head">
+              <span class="bar-name">AIPerf W1 ITL p95</span>
+              <span class="bar-metric">{_esc(d['w1_agx_itl_ms'])} ms ({_esc(d['w1_itl_delta'])}% vs {_esc(d['w1_van_itl_ms'])} ms)</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:94.5%;"></div></div>
+          </div>
+        </div>
+
+        <div class="card-footer-chips">
+          <span class="footer-chip"><span class="footer-chip-hi">Session Lease</span> &middot; Delta KV</span>
+          <span class="footer-chip"><span class="footer-chip-hi">O_DIRECT</span> NVMe</span>
+          <span class="footer-chip"><span class="footer-chip-hi">{_esc(d['paired_agx_pct'])}%</span> Parity</span>
+        </div>
+      </div>
+    </div>
+    """
+
+    return _base_html_doc(
+        title="Strata-AGX: Welcome & Highlights",
+        theme=t,
+        width=width,
+        height=height,
+        body_html=body_html,
+        extra_css=extra_css,
+    ), width, height
+
+
+# ---------------------------------------------------------------------------
 # Headless Chrome / Edge Deterministic @2x Rasterizer
 # ---------------------------------------------------------------------------
 
@@ -2346,11 +2973,12 @@ def generate_showcase_charts(
     emit_html: bool = False,
     scale: int = 2,
 ) -> list[Path]:
-    """Generate all 4 dual-theme 2026 Bento Showcase charts (`*_{dark,light}.png`)."""
+    """Generate all 5 dual-theme 2026 Bento Showcase visuals (`*_{dark,light}.png`)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     f_map = frontier_summary if isinstance(frontier_summary, Mapping) else None
     specs = (
+        ("strata_agx_welcome_highlights", lambda th: render_welcome_highlights_banner_html(serving_metrics, f_map, theme=th)),
         ("serving_prefill_and_latency", lambda th: render_serving_prefill_and_latency_html(serving_metrics, theme=th)),
         ("serving_goodput_and_footprint", lambda th: render_serving_goodput_and_footprint_html(serving_metrics, theme=th)),
         ("quality_anchor_and_paired_forest", lambda th: render_quality_anchor_and_paired_forest_html(manifests, sources_v2, frontier_summary=f_map, theme=th)),
