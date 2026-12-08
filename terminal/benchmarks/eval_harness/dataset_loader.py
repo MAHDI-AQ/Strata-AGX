@@ -712,6 +712,23 @@ def load_math500_samples(
     ]
 
 
+def load_aime2025_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+) -> list[dict[str, Any]]:
+    """Load pinned `math-ai/aime25` (AIME 2025, n=30) rows."""
+    rows = load_pinned_task_rows("math-ai/aime25", cache_root=cache_root, manifest_path=manifest_path)
+    return [
+        {
+            "task_id": f"aime2025_{r['id']}",
+            "prompt": f"{str(r['problem']).strip()}\n\nPut your final answer inside \\boxed{{...}}.",
+            "answer": str(r["answer"]).strip(),
+        }
+        for r in rows
+    ]
+
+
 def load_ifeval_samples(
     *,
     cache_root: Path | None = None,

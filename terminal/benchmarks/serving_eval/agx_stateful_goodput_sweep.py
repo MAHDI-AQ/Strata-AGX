@@ -33,7 +33,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import sys
 from typing import Any, Callable, Mapping, Sequence
@@ -133,6 +133,18 @@ WORKLOAD_PROFILES: dict[str, WorkloadProfile] = {
         slo_itl_p95_ms=60.0,
         session_pool_size=30,
     ),
+    "W4_512K": WorkloadProfile(
+        name="W4_512K",
+        description="Production 3-Tier Frontier 512K (65K-512K, 32-session >24 Tier-2/3 rotation)",
+        context_rungs_tokens=(65536, 196608, 262144, 358400, 512000),
+        delta_range_tokens=(256, 1024),
+        warm_fraction=0.80,
+        output_tokens=256,
+        slo_ttft_warm_ms=4000.0,
+        slo_ttft_cold_ms=15000.0,
+        slo_itl_p95_ms=60.0,
+        session_pool_size=32,
+    ),
 }
 
 
@@ -168,6 +180,7 @@ class RequestOutcome:
     itl_samples_ms: tuple[float, ...] = ()
     prompt_tokens: int | None = None
     cached_tokens: int | None = None
+    empty_content: bool = False
 
 
 def validate_gateway_base_url(base_url: str, *, allow_isolated_test_port: bool = False) -> str:
@@ -444,10 +457,13 @@ def score_goodput_point(
     fallback_itls: list[float] = []
     pooled_token_itls: list[float] = []
     http_5xx = 0
+    empty_content_count = 0
 
     for o in steady:
         if o.status_code >= 500:
             http_5xx += 1
+        if o.empty_content:
+            empty_content_count += 1
         eff_warm = (o.cached_tokens > 0) if o.cached_tokens is not None else o.is_warm
         ttft_cap = slo_ttft_cap_ms(profile, is_warm=eff_warm, prompt_tokens=o.prompt_tokens)
         ok = (
@@ -459,6 +475,7 @@ def score_goodput_point(
             and o.itl_p95_ms <= profile.slo_itl_p95_ms
             and o.recalled_tag
             and not o.cross_agent_leak
+            and not o.empty_content
         )
         if ok:
             passed_slo += 1
@@ -533,6 +550,7 @@ def score_goodput_point(
         "n_steady": n,
         "n_passed_slo": passed_slo,
         "http_5xx": http_5xx,
+        "empty_content_count": empty_content_count,
         "ttft_p50_ms": _percentile(ttfts, 0.50),
         "ttft_p95_ms": _percentile(ttfts, 0.95),
         "ttft_p99_ms": _percentile(ttfts, 0.99),
@@ -544,6 +562,8 @@ def score_goodput_point(
 
 def is_knee_admissible(point: Mapping[str, Any], unloaded_point: Mapping[str, Any]) -> bool:
     """True when all 3 QPS_knee(W4) criteria hold: attainment >= 0.95, completion >= 0.98, knee caps."""
+    if int(point.get("empty_content_count", 0) or 0) > 0:
+        return False
     if float(point["slo_attainment"]) < 0.95:
         return False
     if float(point["queue_stability_ratio"]) < 0.98:
@@ -1065,6 +1085,7 @@ def _send_live_sse_request(
             last_tok_t: float | None = None
             itls: list[float] = []
             text_buf: list[str] = []
+            finish_reason: str | None = None
             comp_tokens = 0
             obs_prompt_tokens: int | None = None
             obs_cached_tokens: int | None = None
@@ -1122,7 +1143,10 @@ def _send_live_sse_request(
                     continue
                 choices = evt.get("choices") or []
                 if choices:
-                    delta = (choices[0] or {}).get("delta") or {}
+                    ch0 = choices[0] or {}
+                    if ch0.get("finish_reason") is not None:
+                        finish_reason = str(ch0["finish_reason"])
+                    delta = ch0.get("delta") or {}
                     c_txt = delta.get("content") or ""
                     r_txt = delta.get("reasoning_content") or ""
                     if c_txt or r_txt:
@@ -1145,6 +1169,7 @@ def _send_live_sse_request(
                         obs_cached_tokens = details["cached_tokens"]
 
             joined = "".join(text_buf)
+            empty_content = (finish_reason == "stop" and not joined.strip())
             assistant_completed = joined or f"ACK {req.neutral_tag}"
             found_tags = set(re.findall(r"\b(?:NEUTRAL_TAG_[0-9]+_[0-9]+|TAG_W[1-4]_[0-9]+_[0-9]+)\b", joined))
             has_foreign_tag = any(t != req.neutral_tag for t in found_tags)
@@ -1165,6 +1190,7 @@ def _send_live_sse_request(
                 itl_samples_ms=tuple(itls),
                 prompt_tokens=obs_prompt_tokens if obs_prompt_tokens is not None else req.context_tokens,
                 cached_tokens=obs_cached_tokens,
+                empty_content=empty_content,
             )
         finally:
             conn.close()
@@ -1176,6 +1202,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Strata-AGX Stateful Goodput W1-W4, QPS_knee(W4), Paired A/B & 1h Soak")
     ap.add_argument("--mode", choices=("dry-plan", "single-rate", "knee-sweep"), default="dry-plan")
     ap.add_argument("--workload", choices=tuple(WORKLOAD_PROFILES), default="W4")
+    ap.add_argument("--session-pool-size", type=int, default=None, help="Override workload session_pool_size (e.g. 32)")
+    ap.add_argument("--context-rungs", default=None, help="Comma-separated context rungs override (e.g. 65536,196608,262144,358400,512000)")
     ap.add_argument("--base-url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
     ap.add_argument("--model", default="default")
     ap.add_argument("--api-key-file", type=Path, help="Optional file containing gateway API key (never pass raw key on CLI)")
@@ -1193,6 +1221,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     base_url = validate_gateway_base_url(args.base_url)
     profile = WORKLOAD_PROFILES[args.workload]
+    if args.session_pool_size is not None:
+        profile = replace(profile, session_pool_size=int(args.session_pool_size))
+    if args.context_rungs:
+        rungs = tuple(int(x.strip()) for x in str(args.context_rungs).split(",") if x.strip())
+        if not rungs:
+            raise ValueError("--context-rungs must contain at least one integer")
+        profile = replace(profile, context_rungs_tokens=rungs)
 
     if args.mode == "dry-plan":
         sched = generate_poisson_schedule(
@@ -1315,7 +1350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             metrics = _eval_one_rate(args.qps)
             hw_safety = collector.stop()
             hw_ok = hw_safety.get("collector_ok") is True and hw_safety.get("pass") is True and float(hw_safety.get("max_temp_c", 0.0)) > 0.0
-            verdict = "PASS" if (metrics["slo_attainment"] >= 0.95 and hw_ok) else "FAIL"
+            verdict = "PASS" if (metrics["slo_attainment"] >= 0.95 and metrics.get("empty_content_count", 0) == 0 and hw_ok) else "FAIL"
         else:
             def _knee_eval(rate: float) -> dict[str, Any]:
                 if abs(rate - float(args.unloaded_qps)) <= 1e-9:

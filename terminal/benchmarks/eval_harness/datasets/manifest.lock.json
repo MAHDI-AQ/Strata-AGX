@@ -32,8 +32,10 @@
         200000,
         260000,
         300000,
+        358400,
         400000,
-        480000
+        480000,
+        512000
       ],
       "needle_counts": [
         2,
@@ -60,8 +62,10 @@
         100000,
         200000,
         260000,
+        358400,
         400000,
-        480000
+        480000,
+        512000
       ]
     },
     "adobe-research/nolima": {
@@ -390,6 +394,14 @@
         "input",
         "question",
         "target"
+      ],
+      "context_rungs": [
+        65536,
+        131072,
+        262144,
+        358400,
+        400000,
+        512000
       ]
     },
     "facebook/multi-if": {
@@ -637,6 +649,20 @@
         "task_id",
         "suite",
         "prompt"
+      ]
+    },
+    "math-ai/aime25": {
+      "source_type": "huggingface",
+      "repo_id": "math-ai/aime25",
+      "hf_repo_id": "math-ai/aime25",
+      "revision": "563bb8404243c5f09de6ec262f2db674fe5bce9b",
+      "split": "test",
+      "pillar": 3,
+      "tier": 2,
+      "required_fields": [
+        "problem",
+        "answer",
+        "id"
       ]
     }
   }
