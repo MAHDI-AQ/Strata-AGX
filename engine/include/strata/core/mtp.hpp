@@ -24,6 +24,7 @@
 #include "strata/kernels/batch_meta.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -50,9 +51,16 @@ public:
     MtpDrafter& operator=(const MtpDrafter&) = delete;
 
     /// Loads `rt_dir` (from tools/mtp_rt.py) and allocates the layer's K/V and buffers for up to `max_t` rows.
-    /// Call before the VRAM expert tier is sized: this takes ~0.9 GB.
+    /// Call before the VRAM expert tier is sized: this takes ~0.9 GB (Q2_0) or ~1.6 GB (Q4_0 / IQ4_NL).
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
+    /// Estimated VRAM reserve (MiB) for the layer split search before `load()` runs: `base_mib` (1000 MiB) assumes
+    /// Flash-Next's 512 S2 experts (~675 MiB) plus dense/KV overhead, and scales up only when `experts.bin` exceeds
+    /// that baseline (so smaller 256-expert q4_lite packs are not over-reserved).
+    static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
+    bool native_experts() const { return native_experts_; }
+    int expert_gu_type() const { return expert_layout_.gu_type; }
+    int expert_d_type() const { return expert_layout_.d_type; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, opt-in, changes the output): the draft layer's router is biased like
@@ -69,7 +77,8 @@ public:
     bool hnorm_per_stream() const { return hnorm_stream_; }
     /// --mtp-q4 (opt-in; before load): the draft layer's Q8_0 projections and its draft head run from 4-bit (Q4_0)
     /// copies made at load/bind - fewer bytes per draft step; drafts only, the verify window decides every token.
-    /// (The prompt path's batched K/V pass keeps the Q8_0 originals.)
+    /// (The prompt path's batched K/V pass keeps the Q8_0 originals.)  head/all need the draft head's subset;
+    /// bind() says so when there is none, instead of silently drafting over the full head.
     void set_q4(bool proj, bool head) { q4_ = proj; q4_head_ = head; }
     /// --mtp-draft-vocab FILE (opt-in; before bind): the draft head's token subset from FILE instead of
     /// rt/draft_vocab.bin (e.g. data/draft_vocab_en.bin, 40K tokens)
@@ -329,6 +338,7 @@ private:
     // STRATA_BATCH_MTP_FUSED=1: 8-row front staging for tier-2 pipelined pair chains + multi-slot draft_slots()
     bool ensure_pair8_front_buffers(std::string& err);
     bool record_front_pair8(int T_cap, int T0_split, const QsaState* st1, cudaStream_t cs, std::string& err);
+    // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
                             const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err);
@@ -352,6 +362,8 @@ private:
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
+    int select_j_ = -1;
+    bool fused_select_done_ = false;
     strata::kernels::SamplerParams *h_cparams_ = nullptr, *m_cparams_ = nullptr, *cparams_ = nullptr;
     int32_t *h_chist_ = nullptr, *m_chist_ = nullptr, *cring_ = nullptr, *dinv_ = nullptr;
     int32_t *h_q_ = nullptr, *m_q_ = nullptr;   ///< STRATA_SPEC_PROB: the drafts' q lists (mapped, max_t_ rows)
@@ -411,6 +423,9 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+    bool native_experts_ = false;
+    strata::kernels::NativeExpertLayout expert_layout_{};
+    uint64_t expert_blob_bytes_ = 0;
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
     // (the block itself stays where it is - see experts_lend)
     void* experts_host_ = nullptr;
@@ -493,7 +508,7 @@ private:
     float *bm_sh_gate_ = nullptr, *bm_sh_up_ = nullptr, *bm_sh_g_ = nullptr;
     uint16_t* bm_x_bf16_ = nullptr;
     float* bm_dummy_inj_ = nullptr;
-    float* bm_attn_scratch_ = nullptr;
+    float* bm_attn_scratch_ = nullptr;   // optional (<= 32 MiB or STRATA_BATCH_MTP_ATTN_SLOTS=1)
     int32_t *h_bm_tok_ = nullptr, *m_bm_tok_ = nullptr;
     int32_t *h_bm_step_ = nullptr, *m_bm_step_ = nullptr;
     int32_t *h_bm_pos_ = nullptr, *m_bm_pos_ = nullptr;

@@ -22,6 +22,7 @@
 #include "strata/kernels/batch_meta.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/kernels/qsa_batch_check.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_fp16.h>
@@ -141,6 +142,18 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
     append_body<TAB, FP16>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
                      theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 }
+#if !defined(__HIPCC__)
+template <bool TAB>
+__global__ void append_groups(const float* raw, const int32_t* pos, int pos_stride, const float* gamma, float epsilon,
+                              QsaIndexerAppendGroups groups, float theta_scale, float freq_scale, float corr_low,
+                              float corr_high, float ext_factor, float mscale, const int32_t* mtab, RopeTab rt) {
+    const auto& g = groups.group[blockIdx.x];
+    append_body<TAB>(raw + (size_t) g.first * D, pos + (size_t) g.first * pos_stride, pos_stride, g.ntok,
+                     0, gamma, epsilon, g.buffers.tail, g.buffers.dead, g.buffers.pooled, g.buffers.block_pos,
+                     (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+}
+#endif  // !__HIPCC__
+
 // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
 // first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
 template <bool TAB, bool FP16 = false>
@@ -477,6 +490,41 @@ void native_qsa_indexer_append_pair_ctrl(const PairChainCtrl* ctrl, int slot_mod
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+#if !defined(__HIPCC__)
+void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int pos_stride,
+                                      const float* gamma, float epsilon, const QsaIndexerAppendGroups& groups,
+                                      const QsaShapes& s, const RopeScaling& scaling, void* stream) {
+    if (groups.ng < 1) return;
+    if (!stream || groups.ng > QsaIndexerAppendGroups::kMax || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
+        !std::isfinite(epsilon) || epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
+        throw std::invalid_argument("native QSA indexer (groups): bad geometry, group count or parameters");
+    for (int i = 0; i < groups.ng; ++i) {
+        const auto& g = groups.group[i];
+        if (g.first < 0 || g.ntok < 1 || g.max_cells < 1 || g.max_cells > INT32_MAX)
+            throw std::invalid_argument("native QSA indexer (groups): bad row range or capacity");
+        const Span spans[] = {{raw + (size_t) g.first * D, (size_t) g.ntok * D * 4},
+            {pos + (size_t) g.first * pos_stride, (size_t(g.ntok - 1) * pos_stride + 1) * 4},
+            {gamma, D * 4}, {g.buffers.tail, (R - 1) * D * 4}, {g.buffers.dead, D * 4},
+            {g.buffers.pooled, size_t(g.max_cells / R + 1) * D * 4}, {g.buffers.block_pos, 4}};
+        for (const auto& span : spans) validate(span);
+        for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
+            if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
+    const RopeTab rt = rope_table_for(scaling);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (rt.cos != nullptr)
+        append_groups<true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    else
+        append_groups<false><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#endif  // !__HIPCC__
+
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& s,
@@ -527,10 +575,16 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
                                      const RopeScaling& scaling, void* stream) {
     if (n <= 0) return;
-    if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT || p0 < 0 || p0 + n > max_cells ||
-        max_cells > INT32_MAX || pos_base < 0 || pos_base % R || int64_t(pos_base) + max_cells > INT32_MAX ||
-        !std::isfinite(epsilon) || epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
-        throw std::invalid_argument("native QSA indexer (batch): bad geometry, positions, parameters or scaling");
+    {   // #5822: the failed predicate and its values, not one text for seven causes (qsa_batch_check.hpp)
+        QsaBatchArgs ca;
+        ca.has_stream = stream != nullptr;
+        ca.idx_dim = s.idx_dim; ca.idx_block = s.idx_block; ca.n_rot = s.n_rot;
+        ca.want_dim = D; ca.want_block = R; ca.want_rot = ROT;
+        ca.n = n; ca.p0 = p0; ca.max_cells = max_cells; ca.pos_base = pos_base; ca.epsilon = epsilon;
+        ca.rope_problem = rope_scaling_invalid(scaling);
+        const std::string why = qsa_batch_problem(ca);
+        if (!why.empty()) throw std::invalid_argument(why);
+    }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const float fsf = k.freq_scale, cl = k.corr_low, ch = k.corr_high, ef = k.ext_factor, ms = k.attn_factor;

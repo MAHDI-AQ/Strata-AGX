@@ -158,7 +158,7 @@ __host__ __device__ __forceinline__ float philox_uniform(uint64_t seed, uint64_t
  * Completely eliminates VRAM logit writeback when out_logits == nullptr.
  * Launch bounds (128, 2): 2 blocks per SM = 73,824 bytes shared memory <= 102,400 bytes limit on Ada SM89.
  */
-__global__ void __launch_bounds__(128, 2) fused_lm_head_gemv_online_softmax_kernel(
+static __global__ void __launch_bounds__(128, 2) fused_lm_head_gemv_online_softmax_kernel(
     const uint8_t* __restrict__ W_head,
     const uint8_t* __restrict__ X_act,
     SoftmaxArgmaxTuple* __restrict__ L2_scratchpad,
@@ -410,7 +410,7 @@ __global__ void __launch_bounds__(128, 2) fused_lm_head_gemv_online_softmax_kern
  * L2 Scratchpad Epilogue Reduction Kernel
  * Merges block partials for each token row in L2 cache (< 2 us latency)
  */
-__global__ void __launch_bounds__(256, 1) l2_scratchpad_epilogue_reduction_kernel(
+static __global__ void __launch_bounds__(256, 1) l2_scratchpad_epilogue_reduction_kernel(
     const SoftmaxArgmaxTuple* __restrict__ L2_scratchpad,
     int32_t* __restrict__ d_out_tokens,
     float* __restrict__ d_out_normalizers,
@@ -457,7 +457,7 @@ __global__ void __launch_bounds__(256, 1) l2_scratchpad_epilogue_reduction_kerne
  * K25b Opt-In Fast Non-Gumbel LM Head FP8 GEMV + Parallel Argmax Kernel
  * XOR-swizzled smem_W/smem_X (zero SMEM bank conflicts) + single-barrier parallel argmax epilogue.
  */
-__global__ void __launch_bounds__(128, 2) fused_lm_head_gemv_fast_argmax_kernel(
+static __global__ void __launch_bounds__(128, 2) fused_lm_head_gemv_fast_argmax_kernel(
     const uint8_t* __restrict__ W_head,
     const uint8_t* __restrict__ X_act,
     SoftmaxArgmaxTuple* __restrict__ L2_scratchpad,

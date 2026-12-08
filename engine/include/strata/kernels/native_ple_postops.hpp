@@ -46,4 +46,11 @@ void native_ple_postops_meta(const float* projected_key, const float* hidden, co
                              int row_t, const BatchStepMeta* meta, float* const* slot_hists,
                              const PleWeights& weights, const NativePlePostopsBuffers& buffers, void* stream);
 
+/// Batch rows by history pointer; repeated pointers advance serially in row order. Distinct histories must not
+/// overlap. `histories` is a host array of T device-accessible pointers (T <= kWindowMaxT), copied into launch arguments;
+/// `snap` may be null when no snapshots are needed.
+void native_ple_postops_slot_batch(float* key, float* hidden, const float* value, float* const* histories,
+                                   const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
+                                   float* snap, void* stream);
+
 } // namespace strata::kernels
