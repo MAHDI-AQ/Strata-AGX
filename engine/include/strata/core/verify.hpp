@@ -111,6 +111,7 @@ public:
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
     static bool graph_key_collapse_on() noexcept {
+        if (graph_key_collapse_test_override_ >= 0) return graph_key_collapse_test_override_ != 0;
         static const bool on = [] {
             const char* v = std::getenv("STRATA_GRAPH_KEY_COLLAPSE");
             return v != nullptr && std::atoi(v) != 0;
@@ -753,6 +754,7 @@ private:
     bool evict_batch_graph(const BatchKey& keep, bool& evicted, std::string& err);
     bool evict_commit_graph(const BatchKey& keep, bool& evicted, std::string& err);
     friend struct VerifierCollapseTestPeer;
+    static inline int graph_key_collapse_test_override_ = -1;
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits, and then (a
     /// single-request window, `keep_t` > 0) the graphs of the other window sizes, largest first (#3702): a window size
     /// whose graph does not fit used to end the engine ("verify: instantiate: out of memory"); a freed size is captured
