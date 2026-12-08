@@ -38,6 +38,7 @@ from benchmarks.eval_harness.dataset_loader import (
     load_gpqa_diamond_samples,
     load_ifeval_samples,
     load_livecodebench_samples,
+    load_aime2025_samples,
     load_math500_samples,
     load_mbppplus_samples,
     load_mmlu_pro_samples,
@@ -929,7 +930,7 @@ def deterministic_locodiff_scorer():
 @task
 def agx_tier2_mrcr_task(
     cache_dir: str | None = None,
-    rungs: tuple[int, ...] = (20000, 50000, 100000, 200000, 260000, 400000),
+    rungs: tuple[int, ...] = (20000, 50000, 100000, 200000, 260000, 358400, 400000, 512000),
     concurrency: int = 1,
 ) -> Task:
     """Inspect AI Tier 2 Long-Context `openai/mrcr` Task."""
@@ -2053,6 +2054,27 @@ def agx_math_e3_task(cache_dir: str | None = None) -> Task:
 
 
 @task
+def agx_aime2025_task(cache_dir: str | None = None) -> Task:
+    """AIME 2025 (`math-ai/aime25`, n=30) deterministic/sampled math task."""
+    root = Path(cache_dir) if cache_dir else None
+    rows = load_aime2025_samples(cache_root=root)
+    samples = [
+        Sample(
+            id=r["task_id"],
+            input=r["prompt"],
+            target=r["answer"],
+        )
+        for r in rows
+    ]
+    return Task(
+        dataset=MemoryDataset(samples, name="agx_aime2025"),
+        solver=[generate()],
+        scorer=deterministic_math500_scorer(),
+        metadata={"tier": 2, "pillar": 3, "dataset": "math-ai/aime25"},
+    )
+
+
+@task
 def agx_bbh_task(cache_dir: str | None = None, limit: int = 500, seed: int = 42) -> Task:
     """Wave 2B: Shuffled BBH across 27 subtasks (`N=500`)."""
     rows = load_bbh_samples(cache_root=Path(cache_dir) if cache_dir else None, limit=limit, seed=seed)
@@ -2369,6 +2391,8 @@ def agx_vision_mm_niah_task(cache_dir: str | None = None, limit: int = 80) -> Ta
 
 TRACK4_SUITE_SPECS: dict[str, dict[str, Any]] = {
     "math_e3": {"task_fn": "agx_math_e3_task", "dataset": "huggingfaceh4/math-500", "wave": "2B", "tier": 2, "track": "text", "epochs": 3, "temperature": 0.7, "max_tokens": 6144, "max_connections": 8, "timeout_s": 180, "context_tokens": 8192},
+    "aime2025": {"task_fn": "agx_aime2025_task", "dataset": "math-ai/aime25", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 16384, "max_connections": 8, "timeout_s": 300, "context_tokens": 32768},
+    "aime2025_e3": {"task_fn": "agx_aime2025_task", "dataset": "math-ai/aime25", "wave": "2B", "tier": 2, "track": "text", "epochs": 3, "temperature": 0.7, "max_tokens": 16384, "max_connections": 8, "timeout_s": 300, "context_tokens": 32768},
     "bbh": {"task_fn": "agx_bbh_task", "dataset": "lukaemon/bbh", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 3072, "max_connections": 8, "timeout_s": 150, "context_tokens": 8192},
     "gsm8k": {"task_fn": "agx_gsm8k_task", "dataset": "openai/gsm8k", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 4096},
     "arc_challenge": {"task_fn": "agx_arc_challenge_task", "dataset": "allenai/ai2_arc", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 4096},
@@ -2382,12 +2406,12 @@ TRACK4_SUITE_SPECS: dict[str, dict[str, Any]] = {
     "aa_mbppplus": {"task_fn": "agx_aa_mbppplus_task", "dataset": "evalplus/mbppplus", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 8, "timeout_s": 150, "context_tokens": 8192},
     "aa_gpqa_diamond": {"task_fn": "agx_aa_gpqa_diamond_task", "dataset": "fingertap/gpqa-diamond", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 8, "timeout_s": 180, "context_tokens": 8192},
     "aa_livecodebench": {"task_fn": "agx_aa_livecodebench_task", "dataset": "livecodebench/code_generation_lite", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 6144, "max_connections": 8, "timeout_s": 180, "context_tokens": 16384, "default_limit": 400, "sample_shuffle": 42},
-    "mrcr_deep": {"task_fn": "agx_tier2_mrcr_task", "dataset": "openai/mrcr", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
+    "mrcr_deep": {"task_fn": "agx_tier2_mrcr_task", "dataset": "openai/mrcr", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 524288},
     "nolima": {"task_fn": "agx_tier3_deep_audit_task", "dataset": "adobe-research/nolima", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
-    "ruler": {"task_fn": "agx_tier3_ruler_task", "dataset": "nvidia/ruler", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
+    "ruler": {"task_fn": "agx_tier3_ruler_task", "dataset": "nvidia/ruler", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 524288},
     "graphwalks": {"task_fn": "agx_graphwalks_task", "dataset": "openai/graphwalks", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 256000},
     "longbench_v2": {"task_fn": "agx_longbench_v2_task", "dataset": "thudm/longbench-v2", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 320000},
-    "babilong": {"task_fn": "agx_babilong_task", "dataset": "rmt-team/babilong", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
+    "babilong": {"task_fn": "agx_babilong_task", "dataset": "rmt-team/babilong", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 524288},
     "tau2_bench": {"task_fn": "agx_tau2_bench_task", "dataset": "sierra-research/tau2-bench", "wave": "3A", "tier": 2, "track": "text", "epochs": 4, "temperature": 0.6, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 65536, "default_limit": 20, "sample_shuffle": 42},
     "agentdojo": {"task_fn": "agx_agentdojo_task", "dataset": "ethz-spylab/agentdojo", "wave": "3A", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 65536, "default_limit": 200, "sample_shuffle": 42},
     "multi_if": {"task_fn": "agx_multi_if_task", "dataset": "facebook/multi-if", "wave": "3A", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 6, "timeout_s": 150, "context_tokens": 32768},
