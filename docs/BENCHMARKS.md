@@ -36,13 +36,13 @@ PYTHONPATH=terminal python3 terminal/benchmarks/serving_eval/agx_gateway_contrac
 
 Provenance manifests (`<5 KB` JSON `agx-provenance-manifest/v2`), `serving_summary.json`, `frontier_summary.json`, and primary cited sources (`agx-cited-sources/v2`) live in [results/2026-12-08/manifests/](results/2026-12-08/manifests/), [results/2026-12-08/serving_summary.json](results/2026-12-08/serving_summary.json), [results/2026-12-08/frontier_summary.json](results/2026-12-08/frontier_summary.json), and [results/2026-12-08/sources.json](results/2026-12-08/sources.json).
 
-![Cold Prefill Scaling and Tail Latency: Upstream Vanilla vs Strata-AGX](assets/serving_prefill_and_latency_dark.png#gh-dark-mode-only)![Cold Prefill Scaling and Tail Latency: Upstream Vanilla vs Strata-AGX](assets/serving_prefill_and_latency_light.png#gh-light-mode-only)
+[![Cold Prefill Scaling and Tail Latency: Upstream Vanilla vs Strata-AGX](assets/serving_prefill_and_latency_dark.png#gh-dark-mode-only)](assets/serving_prefill_and_latency_dark.png?raw=true#gh-dark-mode-only)[![Cold Prefill Scaling and Tail Latency: Upstream Vanilla vs Strata-AGX](assets/serving_prefill_and_latency_light.png#gh-light-mode-only)](assets/serving_prefill_and_latency_light.png?raw=true#gh-light-mode-only)
 
-![Serving Goodput, Host VmRSS Footprint, Fairness, and BaseClone](assets/serving_goodput_and_footprint_dark.png#gh-dark-mode-only)![Serving Goodput, Host VmRSS Footprint, Fairness, and BaseClone](assets/serving_goodput_and_footprint_light.png#gh-light-mode-only)
+[![Serving Goodput, Host VmRSS Footprint, Fairness, and BaseClone](assets/serving_goodput_and_footprint_dark.png#gh-dark-mode-only)](assets/serving_goodput_and_footprint_dark.png?raw=true#gh-dark-mode-only)[![Serving Goodput, Host VmRSS Footprint, Fairness, and BaseClone](assets/serving_goodput_and_footprint_light.png#gh-light-mode-only)](assets/serving_goodput_and_footprint_light.png?raw=true#gh-light-mode-only)
 
-![Cited Quantization Reference Anchor and 9-Suite Paired Engine Equivalence](assets/quality_anchor_and_paired_forest_dark.png#gh-dark-mode-only)![Cited Quantization Reference Anchor and 9-Suite Paired Engine Equivalence](assets/quality_anchor_and_paired_forest_light.png#gh-light-mode-only)
+[![Cited Quantization Reference Anchor and 9-Suite Paired Engine Equivalence](assets/quality_anchor_and_paired_forest_dark.png#gh-dark-mode-only)](assets/quality_anchor_and_paired_forest_dark.png?raw=true#gh-dark-mode-only)[![Cited Quantization Reference Anchor and 9-Suite Paired Engine Equivalence](assets/quality_anchor_and_paired_forest_light.png#gh-light-mode-only)](assets/quality_anchor_and_paired_forest_light.png?raw=true#gh-light-mode-only)
 
-![Strata-AGX Multi-Domain Frontier Capability Dashboard](assets/frontier_capability_bento_dark.png#gh-dark-mode-only)![Strata-AGX Multi-Domain Frontier Capability Dashboard](assets/frontier_capability_bento_light.png#gh-light-mode-only)
+[![Strata-AGX Multi-Domain Frontier Capability Dashboard](assets/frontier_capability_bento_dark.png#gh-dark-mode-only)](assets/frontier_capability_bento_dark.png?raw=true#gh-dark-mode-only)[![Strata-AGX Multi-Domain Frontier Capability Dashboard](assets/frontier_capability_bento_light.png#gh-light-mode-only)](assets/frontier_capability_bento_light.png?raw=true#gh-light-mode-only)
 
 ### 1. Serving Showdown (`Upstream Vanilla 58ee32277` vs. `Strata-AGX`)
 
