@@ -17,13 +17,20 @@ if str(_TERMINAL_DIR) not in sys.path:
     sys.path.insert(0, str(_TERMINAL_DIR))
 
 from benchmarks.eval_harness.publish_scorecard import (  # noqa: E402
+    CANONICAL_WIDTH,
     SCHEMA_VERSION,
     SCHEMA_VERSION_V2,
+    _parse_svg_dimensions,
     build_v2_manifest,
     extract_eval_manifest,
     generate_charts,
     load_cited_baselines,
     load_sources_v2,
+    rasterize_svg_to_png,
+    render_frontier_capability_bento_html,
+    render_quality_anchor_and_paired_forest_html,
+    render_serving_goodput_and_footprint_html,
+    render_serving_prefill_and_latency_html,
     wilson_95_ci,
     write_provenance_manifests,
 )
@@ -223,6 +230,113 @@ class TestPublishScorecard(unittest.TestCase):
                  patch("benchmarks.eval_harness.publish_scorecard.importlib.import_module", side_effect=ImportError("no cairosvg")):
                 with self.assertRaisesRegex(RuntimeError, "No deterministic SVG->PNG rasterizer"):
                     generate_charts(manifests, [], out_dir, sources_v2=sources_v2, emit_png=True)
+
+    def test_svg_width_capped_at_canonical_1200_and_exact_dimensions_passed_to_rasterizer(self) -> None:
+        res_dir = _REPO_ROOT / "docs" / "results" / "2026-12-08"
+        manifests = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((res_dir / "manifests").glob("*.json"))]
+        sources_v2 = load_sources_v2(res_dir / "sources.json")
+        serving = json.loads((res_dir / "serving_summary.json").read_text(encoding="utf-8"))
+        frontier = json.loads((res_dir / "frontier_summary.json").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "assets"
+            written = generate_charts(
+                manifests, [], out_dir,
+                serving_metrics=serving,
+                sources_v2=sources_v2,
+                frontier_summary=frontier["rows"],
+            )
+            for svg_p in written:
+                w, h = _parse_svg_dimensions(svg_p)
+                self.assertLessEqual(w, CANONICAL_WIDTH, f"{svg_p.name} exceeded {CANONICAL_WIDTH}px: {w}")
+                self.assertGreater(h, 200)
+
+            svg_sample = out_dir / "4way_quality_bf16_iq3s_vanilla_agx.svg"
+            w, h = _parse_svg_dimensions(svg_sample)
+            png_out = out_dir / "4way.png"
+            captured_cmds: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **kwargs: object) -> None:
+                captured_cmds.append(list(cmd))
+
+            with patch("benchmarks.eval_harness.publish_scorecard.shutil.which", side_effect=lambda b: "/usr/bin/chrome" if b == "chrome" else None), \
+                 patch("benchmarks.eval_harness.publish_scorecard.Path.is_file", return_value=True), \
+                 patch("benchmarks.eval_harness.publish_scorecard.subprocess.run", side_effect=_fake_run), \
+                 patch("benchmarks.eval_harness.publish_scorecard.importlib.import_module", side_effect=ImportError("no cairosvg")):
+                rasterize_svg_to_png(svg_sample, png_out, scale=2)
+
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertIn(f"--window-size={w},{h}", captured_cmds[0])
+            self.assertIn("--force-device-scale-factor=2", captured_cmds[0])
+            self.assertNotIn("--window-size=1280,720", captured_cmds[0])
+
+    def test_2026_showcase_bento_dark_and_light_renderers(self) -> None:
+        res_dir = _REPO_ROOT / "docs" / "results" / "2026-12-08"
+        manifests = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((res_dir / "manifests").glob("*.json"))]
+        sources_v2 = load_sources_v2(res_dir / "sources.json")
+        serving = json.loads((res_dir / "serving_summary.json").read_text(encoding="utf-8"))
+        frontier = json.loads((res_dir / "frontier_summary.json").read_text(encoding="utf-8"))
+
+        for theme in ("dark", "light"):
+            bg_hex = "#060B14" if theme == "dark" else "#FFFFFF"
+
+            h1, w1, _ = render_serving_prefill_and_latency_html(serving, theme=theme)
+            self.assertLessEqual(w1, CANONICAL_WIDTH)
+            self.assertIn(bg_hex, h1)
+            for rung in ("4K", "16K", "65K", "131K", "262K", "320K"):
+                self.assertIn(f">{rung}<", h1)
+            self.assertIn("18,252", h1)
+            self.assertIn("+1.40%", h1)
+            self.assertIn("9.78", h1)
+            self.assertIn("1,040", h1)
+
+            h2, w2, _ = render_serving_goodput_and_footprint_html(serving, theme=theme)
+            self.assertLessEqual(w2, CANONICAL_WIDTH)
+            self.assertIn(bg_hex, h2)
+            self.assertIn("0.0033 QPS (1% SLO)", h2)
+            self.assertNotIn("0.0033 QPS (100% SLO)", h2)
+            self.assertIn("0.422 QPS", h2)
+            self.assertIn("14.53 GiB", h2)
+            self.assertIn("49.10 GiB", h2)
+            self.assertIn("J = 0.996", h2)
+            self.assertIn("11/11 PASS", h2)
+            self.assertNotIn("TIMEOUT_SATURATED", h2)
+            self.assertNotIn("SLO_SATURATED", h2)
+
+            h3, w3, _ = render_quality_anchor_and_paired_forest_html(manifests, sources_v2, frontier_summary=frontier, theme=theme)
+            self.assertLessEqual(w3, CANONICAL_WIDTH)
+            self.assertIn(bg_hex, h3)
+            self.assertNotIn(">N/A<", h3)
+            self.assertIn("GPQA-Diamond", h3)
+            self.assertIn("AIME 2025", h3)
+            self.assertIn("LiveCodeBench", h3)
+            self.assertIn("POOLED (9 Paired Suites)", h3)
+            self.assertIn("90.17%", h3)
+            self.assertIn("91.21%", h3)
+            self.assertIn("0/9 BH-FDR reg.", h3)
+            self.assertIn("120/200 = 60.0%", h3)
+            self.assertNotIn("60/60 at 60.0%", h3)
+            self.assertIn("-1.33 pp", h3)
+            self.assertIn("+0.62 pp", h3)
+            self.assertIn("+0.51 pp", h3)
+
+            h4, w4, _ = render_frontier_capability_bento_html(frontier, manifests, theme=theme)
+            self.assertLessEqual(w4, CANONICAL_WIDTH)
+            self.assertIn(bg_hex, h4)
+            for axis in ("Reasoning", "Vision", "Agentic", "Long-Context", "Code Exec"):
+                self.assertIn(axis, h4)
+            self.assertIn("Vision-5", h4)
+            self.assertIn("Agentic &amp; Judge", h4)
+            self.assertIn("Long-Context", h4)
+            self.assertIn("Code Execution", h4)
+            self.assertIn("28/28 &amp; 68/68 PASS", h4)
+            self.assertIn("sm_89 spills: 0", h4)
+            self.assertIn("HLE: HF-Gated (disclosed)", h4)
+            self.assertIn("MM-NIAH (80 imgs)", h4)
+            self.assertNotIn("MM-NIAH (80/80)", h4)
+            self.assertIn("6 Suites (incl. HumanEval/C++)", h4)
+            self.assertIn("5 standalone", h4)
+            self.assertIn("88.4%", h4)
 
 
 if __name__ == "__main__":
