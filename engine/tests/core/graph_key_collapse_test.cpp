@@ -381,7 +381,7 @@ int main() {
     // 6. Collapsed graph capture (slot 0) + replay (slot 1): kv_append_q4_meta must write slot 1 without touching slot 0.
     {
         QsaShapes qs{};
-        qs.n_head = 8; qs.n_head_kv = 2; qs.head_dim = 64;
+        qs.n_head = 8; qs.n_head_kv = 2; qs.head_dim = 256;
         qs.page_size = 4; qs.idx_block = 4; qs.idx_n_head = 4; qs.idx_dim = 128;
         const int n_blocks = 8;
         const size_t q4_row_bytes = (size_t) qs.n_head_kv * (size_t) qs.page_size * ((size_t) qs.head_dim / QK4_0) * sizeof(block_q4_0);
