@@ -5021,6 +5021,7 @@ class StrataEngine:
         #                                                 of the old process must never read (or answer on) the new ones
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
+        adm_from, delta_prev_len, delta_prev_crc, same = 0, 0, None, False
         if in_cohort:                                   # slot already claimed by the cohort leader
             slot = admit_ticket.slot
         pre = getattr(cancel, "_strata_preslot", None)
@@ -5524,6 +5525,7 @@ class StrataEngine:
             bdone_nonfinite = False
             pending_bd = next((x for x in pending_lines if isinstance(x, str) and x.startswith("BDONE ")), None)
             pending_dead = any(x is None for x in pending_lines)
+            same = (self.gen == born)
             if phase == "slot" and slot is not None and pending_bd is not None and same:
                 f = pending_bd.split()
                 self._apply_bdone(f)
