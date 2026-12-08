@@ -31,9 +31,11 @@ from benchmarks.eval_harness.publish_scorecard import (  # noqa: E402
     render_quality_anchor_and_paired_forest_html,
     render_serving_goodput_and_footprint_html,
     render_serving_prefill_and_latency_html,
+    render_welcome_highlights_banner_html,
     wilson_95_ci,
     write_provenance_manifests,
 )
+from benchmarks.eval_harness.showcase_charts import generate_showcase_charts  # noqa: E402
 
 
 def _write_synthetic_eval(path: Path, *, task: str = "inspect_evals/gpqa_diamond", acc: float = 0.72, stderr: float = 0.03) -> str:
@@ -337,6 +339,78 @@ class TestPublishScorecard(unittest.TestCase):
             self.assertIn("6 Suites (incl. HumanEval/C++)", h4)
             self.assertIn("5 standalone", h4)
             self.assertIn("88.4%", h4)
+
+            hw, ww, hh = render_welcome_highlights_banner_html(serving, frontier, theme=theme)
+            self.assertEqual((ww, hh), (CANONICAL_WIDTH, 600))
+            self.assertIn(bg_hex, hw)
+            if theme == "light":
+                self.assertIn("#F8FAFC", hw)
+            self.assertIn("ADA LOVELACE", hw)
+            self.assertIn("Strata<span class=\"hero-agx-grad\">-AGX</span>", hw)
+            self.assertIn("High-throughput multi-GPU inference engineered for Ada Lovelace", hw)
+            for pill in (
+                "CUDA 12.4 sm_89",
+                "FP8 Tensor Cores",
+                "72 MiB L2 Pin",
+                "Zero-Radix NVMe",
+                "68/68 Sanitizer",
+            ):
+                self.assertIn(pill, hw)
+            for token in (
+                "Qwen3.8-Flash-Next IQ3_S",
+                "KL = 0.0012",
+                "0 XIDS",
+                "COLD PREFILL (131K)",
+                "18,252",
+                "6.48",
+                "OFF-BOX W1 GOODPUT",
+                "113.5",
+                "-99.2% TTFT p95",
+                "-94.5% ITL p95",
+                "IDLE HOST RAM",
+                "14.53",
+                "-70.4% vs 49.10 GiB",
+                "VmSwap=0",
+                "PAIRED PARITY (n=1,160)",
+                "91.21%",
+                "vs 90.17% Vanilla",
+                "0/9 reg.",
+                "BaseClone 4&times;100K Fan-Out",
+                "960.8 ms (8.30&times;)",
+                "AIPerf W1 ITL p95",
+                "9.78 ms (-94.5% vs 178.9 ms)",
+                "Session Lease",
+                "O_DIRECT",
+            ):
+                self.assertIn(token, hw)
+            for forbidden in ("GSQ-RCO", "TIMEOUT_SATURATED", "SLO_SATURATED", ">N/A<"):
+                self.assertNotIn(forbidden, hw)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "showcase_html"
+            written = generate_showcase_charts(
+                manifests,
+                out_dir,
+                serving_metrics=serving,
+                sources_v2=sources_v2,
+                frontier_summary=frontier,
+                themes=("dark", "light"),
+                emit_png=False,
+                emit_html=True,
+            )
+            names = {p.name for p in written}
+            self.assertIn("strata_agx_welcome_highlights_dark.html", names)
+            self.assertIn("strata_agx_welcome_highlights_light.html", names)
+            self.assertEqual(len(names), 10)
+
+        import struct
+
+        for th in ("dark", "light"):
+            png_path = _REPO_ROOT / "docs" / "assets" / f"strata_agx_welcome_highlights_{th}.png"
+            self.assertTrue(png_path.is_file(), f"Missing rendered welcome banner: {png_path}")
+            raw = png_path.read_bytes()
+            self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(struct.unpack(">II", raw[16:24]), (2400, 1200))
 
 
 if __name__ == "__main__":

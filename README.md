@@ -29,13 +29,15 @@
 
 <a id="highlights"></a>
 
-## Highlights
+## Welcome & Highlights
 
-| Peak Cold Prefill | Off-Box W1 Goodput | Idle Host RAM | Paired Parity (n = 1,160) |
-| :---: | :---: | :---: | :---: |
-| **5.2×–6.5×**<br><sub>18,252 tok/s peak at 131K (4K–320K cold)</sub> | **113.5×**<br><sub>130.7× lower TTFT p95 · 18.3× lower ITL p95</sub> | **-70.4%**<br><sub>14.53 vs 49.10 GiB <code>VmRSS</code> · <code>VmSwap=0</code></sub> | **91.21% vs 90.17%**<br><sub>9 deterministic suites · 0/9 BH-FDR regressions</sub> |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/strata_agx_welcome_highlights_dark.png">
+  <img src="docs/assets/strata_agx_welcome_highlights_light.png" alt="Strata-AGX Welcome & Highlights: 18,252 tok/s Cold Prefill, 113.5x Off-Box W1 Goodput, 14.53 GiB Idle Host RAM, and 91.21% Paired Parity" width="100%">
+</picture>
 
-<sub>Measured on 4× NVIDIA RTX 4090 (<code>sm_89</code>, 96 GiB VRAM, PCIe Gen4) serving Qwen3.8-Flash-Next <code>IQ3_S</code> (512K max context, 8 concurrent slots) through the OpenAI-compatible TLS gateway.</sub>
+<sub>Measured on 4× NVIDIA RTX 4090 (<code>sm_89</code>, 96 GiB VRAM, PCIe Gen4) serving Qwen3.8-Flash-Next <code>IQ3_S</code> (512K max context, 8 concurrent slots) through the OpenAI-compatible TLS gateway.</sub><br>
+<sub>Click any graphic below to expand it full-screen in GitHub's image viewer.</sub>
 
 ### Performance & Latency
 
