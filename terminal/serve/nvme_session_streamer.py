@@ -21,7 +21,7 @@ logger = logging.getLogger("strata.nvme_streamer")
 
 SESSIONS_DIR = os.environ.get("STRATA_CONVERSATION_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "strata", "conversation_cache"))
 MAGIC = b"STRATASLOT\r\n\x01"
-HEADER_SIZE = 2 * 1024 * 1024  # 2 MiB aligned header
+HEADER_SIZE = 8 * 1024 * 1024  # 8 MiB aligned header (4 x 2 MiB O_DIRECT alignment)
 ALIGNMENT = 2 * 1024 * 1024    # 2 MiB block alignment
 
 SO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libnvme_streamer.so")
@@ -126,7 +126,7 @@ def pack_header(session_id: str, total_payload_size: int, num_tokens: int = 0,
                 model_name: str = "Qwen3.8-Flash-Next-IQ3_S-Stock",
                 token_ids: list = None,
                 trailer_meta: dict | None = None) -> bytes:
-    """Pack 2MiB aligned binary header."""
+    """Pack 8MiB aligned binary header."""
     version = 2 if trailer_meta else 1
     meta = {
         "session_id": session_id,
@@ -134,18 +134,19 @@ def pack_header(session_id: str, total_payload_size: int, num_tokens: int = 0,
         "tokens": num_tokens,
         "gdn_bytes": gdn_bytes,
         "qsa_bytes": qsa_bytes,
+        "header_size": HEADER_SIZE,
         "payload_size": total_payload_size,
         "total_file_size": total_payload_size + HEADER_SIZE,
         "timestamp": time.time(),
         "format": "strata_v2_direct_nvme" if trailer_meta else "strata_v1_direct_nvme",
+        "token_ids_elided": False,
     }
     if trailer_meta:
         meta.update(trailer_meta)
         meta["total_file_size"] = total_payload_size + HEADER_SIZE + int(trailer_meta.get("token_trailer_aligned_bytes", 0))
-        meta["token_ids_elided"] = False
     else:
         meta["token_ids"] = list(token_ids or [])
-    meta_json = json.dumps(meta).encode("utf-8")
+    meta_json = json.dumps(meta, separators=(",", ":")).encode("utf-8")
     # The on-disk layout is fixed: the payload begins at HEADER_SIZE and readers
     # index raw_ptr + HEADER_SIZE. A long token list must never grow this block --
     # writing a larger buffer past the 2 MiB alignment corrupts the heap.
@@ -170,6 +171,21 @@ def pack_header(session_id: str, total_payload_size: int, num_tokens: int = 0,
     return bytes(hdr)
 
 
+
+def _effective_header_size(meta: dict) -> int:
+    """Return header size in bytes, supporting both 8 MiB and legacy 2 MiB snapshots."""
+    hdr_sz = meta.get("header_size")
+    if hdr_sz:
+        return int(hdr_sz)
+    total = int(meta.get("total_file_size") or 0)
+    payload = int(meta.get("payload_size") or 0)
+    trailer = int(meta.get("token_trailer_aligned_bytes") or 0)
+    inferred = total - payload - trailer
+    if inferred >= ALIGNMENT and inferred % ALIGNMENT == 0:
+        return inferred
+    return HEADER_SIZE
+
+
 def unpack_header(path: str, load_tokens: bool = True) -> dict | None:
     """Read and unpack header from .slot file using buffered I/O."""
     if not os.path.exists(path):
@@ -181,6 +197,8 @@ def unpack_header(path: str, load_tokens: bool = True) -> dict | None:
                 return None
             _version = struct.unpack("<I", hdr[12:16])[0]
             json_len = struct.unpack("<I", hdr[16:20])[0]
+            if json_len == 0 or json_len > HEADER_SIZE - 20:
+                return None
             meta_bytes = f.read(json_len)
             if len(meta_bytes) < json_len:
                 return None
@@ -188,7 +206,7 @@ def unpack_header(path: str, load_tokens: bool = True) -> dict | None:
             if load_tokens and "token_ids" not in meta:
                 cnt = int(meta.get("token_trailer_count") or 0)
                 off = int(meta.get("token_trailer_offset") or 0)
-                if cnt > 0 and off >= HEADER_SIZE:
+                if cnt > 0 and off >= ALIGNMENT:
                     f.seek(off)
                     raw = f.read(cnt * 4)
                     if len(raw) != cnt * 4:
@@ -337,7 +355,7 @@ def write_session_checkpoint(session_id: str,
             t1 = time.time()
             dur = t1 - t0
 
-        # Overwrite first 2MiB with valid header
+        # Overwrite first 8MiB (HEADER_SIZE) with valid header
         fd_hdr = os.open(path, os.O_RDWR | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0))
         hdr_aligned = alloc_aligned(HEADER_SIZE)
         ctypes.memmove(hdr_aligned, hdr_bytes, len(hdr_bytes))
@@ -428,7 +446,7 @@ def read_session_checkpoint(session_id: str,
     if out_buf is not None:
         hdr_meta = unpack_header(path, load_tokens=False)
         if hdr_meta and hdr_meta.get("token_trailer_aligned_bytes"):
-            max_payload_bytes = HEADER_SIZE + int(hdr_meta.get("payload_size") or 0)
+            max_payload_bytes = _effective_header_size(hdr_meta) + int(hdr_meta.get("payload_size") or 0)
             direct_size = min(direct_size, (max_payload_bytes // 4096) * 4096)
 
     if out_buf is None:
