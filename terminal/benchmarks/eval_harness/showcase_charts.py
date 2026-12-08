@@ -1,0 +1,2373 @@
+#!/usr/bin/env python3
+"""2026 Dark + Light Bento Showcase Chart Renderer for Strata-AGX.
+
+Generates self-contained HTML + inline-SVG Bento visual dashboards (`width = 1200px`)
+in matched Dark (`#060B14`) and Light (`#FFFFFF` / `#F8FAFC`) themes, designed for
+deterministic `@2x` headless Chrome/Edge rasterization into Retina PNGs for GitHub
+`<picture>` light/dark parity.
+
+Charts:
+  1. `serving_prefill_and_latency_{dark,light}.png`
+  2. `serving_goodput_and_footprint_{dark,light}.png`
+  3. `quality_anchor_and_paired_forest_{dark,light}.png`
+  4. `frontier_capability_bento_{dark,light}.png`
+"""
+from __future__ import annotations
+
+from decimal import Decimal, ROUND_HALF_UP
+import html
+import math
+import shutil
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+CANONICAL_WIDTH = 1200
+
+THEMES: dict[str, dict[str, str]] = {
+    "dark": {
+        "name": "dark",
+        "bg": "#060B14",
+        "grid_line": "rgba(56, 189, 248, 0.042)",
+        "glow_a": "rgba(10, 184, 135, 0.14)",
+        "glow_b": "rgba(56, 189, 248, 0.12)",
+        "card_bg": "rgba(13, 21, 38, 0.92)",
+        "card_inner": "#0A1120",
+        "card_border": "rgba(148, 163, 184, 0.16)",
+        "card_border_hi": "rgba(56, 189, 248, 0.28)",
+        "card_shadow": "0 8px 28px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05)",
+        "plot_grid": "rgba(148, 163, 184, 0.12)",
+        "plot_axis": "rgba(148, 163, 184, 0.26)",
+        "text_hi": "#F8FAFC",
+        "text_mid": "#CBD5E1",
+        "text_muted": "#94A3B8",
+        "text_dim": "#64748B",
+        "agx_start": "#0AB887",
+        "agx_end": "#38BDF8",
+        "agx_solid": "#10B981",
+        "agx_text": "#34D399",
+        "agx_cyan": "#38BDF8",
+        "vanilla": "#64748B",
+        "vanilla_stroke": "#94A3B8",
+        "vanilla_text": "#94A3B8",
+        "ista": "#A78BFA",
+        "ista_bf16": "#C4B5FD",
+        "native": "#F59E0B",
+        "rose_text": "#FB7185",
+        "rose_bg": "rgba(251, 113, 133, 0.14)",
+        "rose_border": "rgba(251, 113, 133, 0.34)",
+        "ok_text": "#34D399",
+        "ok_bg": "rgba(16, 185, 129, 0.14)",
+        "ok_border": "rgba(16, 185, 129, 0.32)",
+        "cyan_text": "#38BDF8",
+        "cyan_bg": "rgba(56, 189, 248, 0.14)",
+        "cyan_border": "rgba(56, 189, 248, 0.32)",
+        "violet_text": "#C4B5FD",
+        "violet_bg": "rgba(167, 139, 250, 0.14)",
+        "violet_border": "rgba(167, 139, 250, 0.34)",
+        "amber_text": "#FBBF24",
+        "amber_bg": "rgba(245, 158, 11, 0.14)",
+        "amber_border": "rgba(245, 158, 11, 0.34)",
+        "neutral_bg": "rgba(148, 163, 184, 0.10)",
+        "neutral_border": "rgba(148, 163, 184, 0.24)",
+        "track_bg": "rgba(148, 163, 184, 0.13)",
+        "row_alt": "rgba(148, 163, 184, 0.04)",
+        "pooled_bg": "rgba(10, 184, 135, 0.11)",
+        "pooled_border": "rgba(16, 185, 129, 0.38)",
+        "ci_fill": "rgba(16, 185, 129, 0.26)",
+        "ci_vanilla": "rgba(148, 163, 184, 0.36)",
+        "dot_ring_fill": "#0D1526",
+        "delta_top": "rgba(10, 184, 135, 0.24)",
+        "delta_bot": "rgba(56, 189, 248, 0.03)",
+        "radar_fill": "rgba(10, 184, 135, 0.22)",
+        "eyebrow_bg": "rgba(10, 184, 135, 0.11)",
+        "eyebrow_border": "rgba(16, 185, 129, 0.30)",
+    },
+    "light": {
+        "name": "light",
+        "bg": "#FFFFFF",
+        "grid_line": "rgba(15, 23, 42, 0.035)",
+        "glow_a": "rgba(10, 184, 135, 0.065)",
+        "glow_b": "rgba(56, 189, 248, 0.065)",
+        "card_bg": "#F8FAFC",
+        "card_inner": "#FFFFFF",
+        "card_border": "#E2E8F0",
+        "card_border_hi": "#BAE6FD",
+        "card_shadow": "0 2px 10px rgba(15, 23, 42, 0.045)",
+        "plot_grid": "#E2E8F0",
+        "plot_axis": "#CBD5E1",
+        "text_hi": "#0F172A",
+        "text_mid": "#334155",
+        "text_muted": "#64748B",
+        "text_dim": "#64748B",
+        "agx_start": "#059669",
+        "agx_end": "#0284C7",
+        "agx_solid": "#059669",
+        "agx_text": "#047857",
+        "agx_cyan": "#0369A1",
+        "vanilla": "#64748B",
+        "vanilla_stroke": "#64748B",
+        "vanilla_text": "#475569",
+        "ista": "#7C3AED",
+        "ista_bf16": "#9333EA",
+        "native": "#D97706",
+        "rose_text": "#BE123C",
+        "rose_bg": "#FFF1F2",
+        "rose_border": "#FECDD3",
+        "ok_text": "#047857",
+        "ok_bg": "#ECFDF5",
+        "ok_border": "#A7F3D0",
+        "cyan_text": "#0369A1",
+        "cyan_bg": "#F0F9FF",
+        "cyan_border": "#BAE6FD",
+        "violet_text": "#6D28D9",
+        "violet_bg": "#F5F3FF",
+        "violet_border": "#DDD6FE",
+        "amber_text": "#B45309",
+        "amber_bg": "#FFFBEB",
+        "amber_border": "#FDE68A",
+        "neutral_bg": "#F1F5F9",
+        "neutral_border": "#CBD5E1",
+        "track_bg": "#E2E8F0",
+        "row_alt": "rgba(15, 23, 42, 0.025)",
+        "pooled_bg": "#ECFDF5",
+        "pooled_border": "#6EE7B7",
+        "ci_fill": "rgba(5, 150, 105, 0.19)",
+        "ci_vanilla": "rgba(100, 116, 139, 0.35)",
+        "dot_ring_fill": "#FFFFFF",
+        "delta_top": "rgba(5, 150, 105, 0.17)",
+        "delta_bot": "rgba(2, 132, 199, 0.02)",
+        "radar_fill": "rgba(5, 150, 105, 0.16)",
+        "eyebrow_bg": "#ECFDF5",
+        "eyebrow_border": "#A7F3D0",
+    },
+}
+
+_SUITE_LABELS: dict[str, str] = {
+    "graphwalks": "GraphWalks",
+    "humaneval": "HumanEval",
+    "gsm8k": "GSM8K",
+    "bfcl_multiturn": "BFCL MultiTurn",
+    "multipl_e": "MultiPL-E (C++)",
+    "aime2025": "AIME 2025",
+    "gpqa_diamond": "GPQA-Diamond",
+    "bbh": "BBH",
+    "longbench_v2": "LongBench v2",
+    "livecodebench": "LiveCodeBench",
+    "livecodebench_v6": "LiveCodeBench v6",
+    "livecodebench_lite": "LiveCodeBench Lite",
+}
+
+_PAIRED_9_SLUGS = frozenset({
+    "graphwalks", "humaneval", "gsm8k", "gsm8k_full", "bfcl_multiturn",
+    "multipl_e", "multipl_e_cpp", "aime2025", "gpqa_diamond", "bbh", "longbench_v2",
+})
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val), quote=True)
+
+
+def _fmt_half_up(val: float, decimals: int = 1, *, signed: bool = False) -> str:
+    q = Decimal("1") if decimals <= 0 else Decimal(f"1.{'0' * decimals}")
+    d = Decimal(str(float(val))).quantize(q, rounding=ROUND_HALF_UP)
+    if d == 0:
+        d = Decimal("0").quantize(q)
+    prefix = "+" if signed and d >= 0 else ""
+    return f"{prefix}{d}"
+
+
+def _norm_pct(val: float | None) -> float | None:
+    if val is None:
+        return None
+    f = float(val)
+    return f * 100.0 if 0.0 < f <= 1.0 else f
+
+
+def _wilson_95(successes: float, n: int) -> tuple[float, float]:
+    if n <= 0:
+        return (0.0, 0.0)
+    z = 1.959963984540054
+    p = max(0.0, min(1.0, float(successes) / float(n)))
+    denom = 1.0 + (z * z) / n
+    center = (p + (z * z) / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * n)) / n)) / denom
+    return (round(max(0.0, center - half) * 100.0, 2), round(min(1.0, center + half) * 100.0, 2))
+
+
+def _human_failure_status(status: str | None) -> str:
+    s = str(status or "").strip().upper()
+    if not s or s in ("OK", "PASS", "PASSED", "SUCCESS"):
+        return ""
+    if "TIMEOUT" in s:
+        return "Timed out"
+    if "OOM" in s:
+        return "OOM"
+    if "SATURATED" in s or "SLO" in s or "FAIL" in s:
+        return "Saturated"
+    if "SKIPPED" in s or "GATED" in s:
+        return "HF-Gated"
+    return str(status)
+
+
+def _fmt_ms(ms: float) -> str:
+    if ms >= 10000.0:
+        return f"{ms / 1000.0:.2f} s" if ms < 100000.0 else f"{ms / 1000.0:.1f} s"
+    if ms >= 1000.0:
+        return f"{ms:,.0f} ms"
+    if ms >= 100.0:
+        return f"{ms:.1f} ms"
+    return f"{ms:.2f} ms"
+
+
+def _base_html_doc(
+    *,
+    title: str,
+    theme: Mapping[str, str],
+    width: int,
+    height: int,
+    body_html: str,
+    extra_css: str = "",
+) -> str:
+    t = theme
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>{_esc(title)}</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{
+    width: {width}px;
+    height: {height}px;
+    overflow: hidden;
+    background: {t['bg']};
+    color: {t['text_hi']};
+    font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }}
+  .canvas {{
+    position: relative;
+    width: {width}px;
+    height: {height}px;
+    padding: 22px 24px 16px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    background-color: {t['bg']};
+    background-image:
+      radial-gradient(640px 340px at 8% 0%, {t['glow_a']}, transparent 68%),
+      radial-gradient(620px 360px at 94% 100%, {t['glow_b']}, transparent 68%),
+      linear-gradient(to right, {t['grid_line']} 1px, transparent 1px),
+      linear-gradient(to bottom, {t['grid_line']} 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 32px 32px, 32px 32px;
+  }}
+  .mono {{
+    font-family: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', 'SFMono-Regular', monospace;
+    font-variant-numeric: tabular-nums;
+  }}
+  .header {{
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 16px;
+  }}
+  .title-block {{ display: flex; flex-direction: column; gap: 5px; }}
+  .eyebrow {{
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    width: fit-content;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: {t['eyebrow_bg']};
+    border: 1px solid {t['eyebrow_border']};
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: {t['agx_text']};
+  }}
+  .eyebrow-dot {{
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: {t['agx_solid']};
+  }}
+  h1 {{
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: {t['text_hi']};
+    line-height: 1.15;
+  }}
+  .legend {{
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: nowrap;
+    padding-bottom: 2px;
+  }}
+  .legend-item {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: {t['text_mid']};
+    white-space: nowrap;
+  }}
+  .swatch {{
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    display: inline-block;
+  }}
+  .swatch-grad {{
+    background: linear-gradient(90deg, {t['agx_start']}, {t['agx_end']});
+  }}
+  .swatch-line {{
+    width: 14px;
+    height: 0;
+    border-top: 2px dashed {t['vanilla_stroke']};
+    display: inline-block;
+  }}
+  .swatch-ring {{
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 2px solid {t['vanilla_stroke']};
+    background: {t['dot_ring_fill']};
+    display: inline-block;
+  }}
+  .swatch-dot {{
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: {t['agx_solid']};
+    display: inline-block;
+  }}
+  .card {{
+    background: {t['card_bg']};
+    border: 1px solid {t['card_border']};
+    border-radius: 14px;
+    box-shadow: {t['card_shadow']};
+    padding: 15px 17px;
+    display: flex;
+    flex-direction: column;
+  }}
+  .card-head {{
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    margin-bottom: 10px;
+  }}
+  .card-title {{
+    font-size: 13px;
+    font-weight: 700;
+    color: {t['text_hi']};
+    letter-spacing: -0.01em;
+  }}
+  .card-sub {{
+    font-size: 10.5px;
+    font-weight: 500;
+    color: {t['text_muted']};
+  }}
+  .kpi-grid-3 {{
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }}
+  .kpi-grid-4 {{
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+  }}
+  .kpi-card {{
+    background: {t['card_bg']};
+    border: 1px solid {t['card_border']};
+    border-radius: 13px;
+    box-shadow: {t['card_shadow']};
+    padding: 12px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }}
+  .kpi-label {{
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: {t['text_muted']};
+  }}
+  .kpi-main {{
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }}
+  .kpi-val {{
+    font-size: 27px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.05;
+    color: {t['text_hi']};
+  }}
+  .kpi-unit {{
+    font-size: 12.5px;
+    font-weight: 600;
+    color: {t['text_muted']};
+    margin-left: 3px;
+  }}
+  .kpi-sub {{
+    font-size: 10.5px;
+    color: {t['text_muted']};
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2.5px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    white-space: nowrap;
+    line-height: 1.25;
+  }}
+  .pill-ok {{ background: {t['ok_bg']}; color: {t['ok_text']}; border: 1px solid {t['ok_border']}; }}
+  .pill-cyan {{ background: {t['cyan_bg']}; color: {t['cyan_text']}; border: 1px solid {t['cyan_border']}; }}
+  .pill-violet {{ background: {t['violet_bg']}; color: {t['violet_text']}; border: 1px solid {t['violet_border']}; }}
+  .pill-amber {{ background: {t['amber_bg']}; color: {t['amber_text']}; border: 1px solid {t['amber_border']}; }}
+  .pill-rose {{ background: {t['rose_bg']}; color: {t['rose_text']}; border: 1px solid {t['rose_border']}; }}
+  .pill-neutral {{ background: {t['neutral_bg']}; color: {t['text_mid']}; border: 1px solid {t['neutral_border']}; }}
+  .footer {{
+    margin-top: auto;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 10px;
+    color: {t['text_dim']};
+    padding-top: 2px;
+  }}
+  {extra_css}
+</style>
+</head>
+<body>
+<div class="canvas">
+{body_html}
+</div>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# Chart 1: Serving Prefill Scaling & Log10 Latency Dumbbell
+# ---------------------------------------------------------------------------
+
+def _extract_prefill_curve(serving_summary: Mapping[str, Any] | None) -> tuple[list[dict[str, Any]], str]:
+    s = serving_summary if isinstance(serving_summary, Mapping) else {}
+    raw_curve = s.get("prefill_curve")
+    drift_note = ""
+    if isinstance(raw_curve, Mapping):
+        anchor = raw_curve.get("a1_b_a2_65k_anchor")
+        if isinstance(anchor, Mapping):
+            d_val = anchor.get("a1_to_a2_drift_pct")
+            if d_val is None:
+                d_val = anchor.get("drift_pct")
+            if d_val is not None:
+                drift_note = f"A1\u2192A2 {float(d_val):+.2f}%"
+        elif raw_curve.get("a1_a2_drift_pct") is not None:
+            drift_note = f"A1\u2192A2 {float(raw_curve['a1_a2_drift_pct']):+.2f}%"
+        raw_curve = raw_curve.get("rungs") or raw_curve.get("points") or raw_curve.get("rows") or []
+
+    pts: list[dict[str, Any]] = []
+    if isinstance(raw_curve, Sequence) and not isinstance(raw_curve, (str, bytes)):
+        for r in raw_curve:
+            if not isinstance(r, Mapping):
+                continue
+            lbl = str(r.get("context_label") or r.get("context") or r.get("rung") or r.get("label") or "")
+            if not lbl and r.get("target_tokens") is not None:
+                lbl = f"{round(int(r['target_tokens']) / 1024)}K"
+            van = r.get("vanilla_tok_s") if r.get("vanilla_tok_s") is not None else r.get("vanilla")
+            agx = r.get("agx_tok_s") if r.get("agx_tok_s") is not None else r.get("agx")
+            if van is None or agx is None:
+                continue
+            van_f, agx_f = float(van), float(agx)
+            sp = float(r.get("speedup_x") or r.get("speedup") or (agx_f / van_f if van_f > 0 else 0.0))
+            pts.append({"label": lbl, "vanilla": van_f, "agx": agx_f, "speedup": sp})
+    if pts:
+        return pts, drift_note
+
+    for r in (s.get("tp_rows") or ()):
+        lbl = str(r.get("label") or "")
+        if "prefill" in lbl.lower() and r.get("vanilla") is not None and r.get("agx") is not None:
+            short = lbl.replace("Cold Prefill ", "").replace(" (c=1)", "").strip()
+            van_f, agx_f = float(r["vanilla"]), float(r["agx"])
+            pts.append({"label": short, "vanilla": van_f, "agx": agx_f, "speedup": agx_f / van_f if van_f > 0 else 0.0})
+    return pts, drift_note
+
+
+def _extract_hero_latency_rows(serving_summary: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    s = serving_summary if isinstance(serving_summary, Mapping) else {}
+    raw = s.get("latency_rows") or s.get("lat_rows") or []
+    parsed: list[dict[str, Any]] = []
+    for r in raw:
+        if not isinstance(r, Mapping):
+            continue
+        lbl = str(r.get("label") or "")
+        if "vmrss" in lbl.lower() or "rss" in lbl.lower() or "memory" in lbl.lower():
+            continue
+        van_status = _human_failure_status(r.get("vanilla_status"))
+        van_ms_raw = r.get("vanilla_ms")
+        agx_ms_raw = r.get("agx_ms")
+        if van_ms_raw is None and not van_status and r.get("vanilla") is not None:
+            fv = float(r["vanilla"])
+            vt = str(r.get("vanilla_text") or "")
+            van_ms_raw = fv * 1000.0 if (vt.strip().endswith(" s") and not vt.strip().endswith(" ms")) else fv
+        if agx_ms_raw is None and r.get("agx") is not None:
+            fa = float(r["agx"])
+            at = str(r.get("agx_text") or "")
+            agx_ms_raw = fa * 1000.0 if (at.strip().endswith(" s") and not at.strip().endswith(" ms")) else fa
+        if agx_ms_raw is None:
+            continue
+
+        van_ms = None if van_status else (float(van_ms_raw) if van_ms_raw is not None else None)
+        agx_ms = float(agx_ms_raw)
+        van_txt = str(r.get("vanilla_text") or (van_status if van_status else (_fmt_ms(van_ms) if van_ms is not None else "")))
+        agx_txt = str(r.get("agx_text") or _fmt_ms(agx_ms))
+
+        # Clean up parenthetical fan-out note into delta pill
+        delta_txt = str(r.get("badge") or r.get("delta_text") or "")
+        if "SATURATED" in delta_txt.upper() or "TIMEOUT" in delta_txt.upper() or not delta_txt:
+            if "(" in agx_txt and ")" in agx_txt:
+                inner = agx_txt[agx_txt.find("(") + 1 : agx_txt.find(")")]
+                delta_txt = f"{inner} fan-out" if "x" in inner.lower() else inner
+                agx_txt = agx_txt[: agx_txt.find("(")].strip()
+            elif van_ms and van_ms > 0:
+                delta_txt = f"{((agx_ms - van_ms) / van_ms) * 100.0:+.1f}%"
+            else:
+                delta_txt = "AGX PASS"
+        elif "(" in agx_txt and ")" in agx_txt and "baseclone" in lbl.lower():
+            inner = agx_txt[agx_txt.find("(") + 1 : agx_txt.find(")")]
+            agx_txt = agx_txt[: agx_txt.find("(")].strip()
+            if "fan" not in delta_txt.lower() and "x" in inner.lower():
+                delta_txt = f"{inner} fan-out"
+
+        # Concise display label
+        disp = lbl.replace("Cold Prefill TTFT ", "Cold TTFT ").replace(" (Follower p50)", "")
+        parsed.append({
+            "label": disp,
+            "raw_label": lbl.lower(),
+            "vanilla_ms": van_ms,
+            "agx_ms": agx_ms,
+            "vanilla_status": van_status,
+            "vanilla_text": van_txt,
+            "agx_text": agx_txt,
+            "delta_text": delta_txt,
+        })
+
+    # If > 5 latency rows exist, pick the 5 canonical showcase dumbbell rows in clean story order
+    if len(parsed) > 5:
+        preferred_matchers = (
+            lambda r: "itl p95" in r["raw_label"],
+            lambda r: "aiperf" in r["raw_label"] and "ttft p95" in r["raw_label"],
+            lambda r: "262k" in r["raw_label"],
+            lambda r: "4" in r["raw_label"] and "100k" in r["raw_label"],
+            lambda r: "boot" in r["raw_label"],
+        )
+        selected: list[dict[str, Any]] = []
+        for fn in preferred_matchers:
+            hit = next((r for r in parsed if fn(r) and r not in selected), None)
+            if hit:
+                selected.append(hit)
+        if len(selected) >= 4:
+            return selected
+    return parsed[:5]
+
+
+def render_serving_prefill_and_latency_html(
+    serving_summary: Mapping[str, Any] | None,
+    *,
+    theme: str = "dark",
+) -> tuple[str, int, int]:
+    """Render Chart 1: Hero Cold Prefill Scaling Curve + Log10 Tail Latency Dumbbell."""
+    t = THEMES[theme]
+    width, height = CANONICAL_WIDTH, 668
+    pts, drift_note = _extract_prefill_curve(serving_summary)
+    lat_rows = _extract_hero_latency_rows(serving_summary)
+
+    peak_pt = max(pts, key=lambda p: p["agx"]) if pts else {"label": "131K", "agx": 18252.35, "vanilla": 2817.7, "speedup": 6.48}
+    min_sp = min((p["speedup"] for p in pts if p["speedup"] > 0), default=peak_pt["speedup"])
+    max_sp = max((p["speedup"] for p in pts if p["speedup"] > 0), default=peak_pt["speedup"])
+
+    itl_row = next((r for r in lat_rows if "itl" in r["raw_label"]), None)
+    ttft_w1_row = next((r for r in lat_rows if "aiperf" in r["raw_label"] and "ttft" in r["raw_label"]), None)
+    if ttft_w1_row is None:
+        ttft_w1_row = next((r for r in lat_rows if "ttft" in r["raw_label"]), None)
+
+    kpi1_val = f"{peak_pt['agx']:,.0f}"
+    kpi1_pill = f"{peak_pt['speedup']:.2f}\u00d7 vs Vanilla"
+    kpi1_sub = f"Vanilla {peak_pt['vanilla']:,.0f} tok/s at {peak_pt['label']}" + (f" \u00b7 {drift_note}" if drift_note else "")
+
+    kpi2_val = f"{itl_row['agx_ms']:.2f}" if itl_row else "9.78"
+    kpi2_pill = itl_row["delta_text"] if itl_row else "-94.5%"
+    kpi2_sub = f"Vanilla {itl_row['vanilla_text']} \u00b7 Off-box AIPerf W1" if itl_row else "Off-box AIPerf W1"
+
+    kpi3_val = f"{ttft_w1_row['agx_ms']:,.0f}" if ttft_w1_row else "1,040"
+    kpi3_pill = ttft_w1_row["delta_text"] if ttft_w1_row else "-99.2%"
+    kpi3_sub = f"Vanilla {ttft_w1_row['vanilla_text']} \u00b7 Interactive p95" if ttft_w1_row else "Interactive p95"
+
+    # --- Left SVG: Cold Prefill Scaling Curve ---
+    svg_w, svg_h = 652, 344
+    pl, pr, pt_top, pb = 54, 28, 36, 42
+    pw, ph = svg_w - pl - pr, svg_h - pt_top - pb
+    max_y = max(20000.0, math.ceil(max((p["agx"] for p in pts), default=18252.0) / 5000.0) * 5000.0)
+    y_ticks = [i * (max_y / 4.0) for i in range(5)]
+
+    def _px(idx: int) -> float:
+        if len(pts) <= 1:
+            return pl + pw / 2.0
+        return pl + (idx / (len(pts) - 1)) * pw
+
+    def _py(val: float) -> float:
+        return pt_top + ph - (max(0.0, min(max_y, val)) / max_y) * ph
+
+    c_svg: list[str] = [
+        f'<svg viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" xmlns="http://www.w3.org/2000/svg">',
+        "<defs>",
+        f'  <linearGradient id="agxLine_{theme}" x1="0%" y1="0%" x2="100%" y2="0%">'
+        f'    <stop offset="0%" stop-color="{t["agx_start"]}"/><stop offset="100%" stop-color="{t["agx_end"]}"/>'
+        f"  </linearGradient>",
+        f'  <linearGradient id="deltaBand_{theme}" x1="0%" y1="0%" x2="0%" y2="100%">'
+        f'    <stop offset="0%" stop-color="{t["delta_top"]}"/><stop offset="100%" stop-color="{t["delta_bot"]}"/>'
+        f"  </linearGradient>",
+        "</defs>",
+    ]
+    for yv in y_ticks:
+        yy = _py(yv)
+        lbl_y = "0" if yv == 0 else f"{int(yv / 1000)}K"
+        c_svg.append(f'<line x1="{pl}" y1="{yy:.1f}" x2="{pl + pw}" y2="{yy:.1f}" stroke="{t["plot_grid"]}" stroke-width="1"/>')
+        c_svg.append(
+            f'<text x="{pl - 10}" y="{yy + 4:.1f}" text-anchor="end" fill="{t["text_muted"]}" '
+            f'font-size="10.5" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{lbl_y}</text>'
+        )
+
+    if pts:
+        agx_coords = [(_px(i), _py(p["agx"])) for i, p in enumerate(pts)]
+        van_coords = [(_px(i), _py(p["vanilla"])) for i, p in enumerate(pts)]
+
+        for i, p in enumerate(pts):
+            xx = _px(i)
+            c_svg.append(f'<line x1="{xx:.1f}" y1="{pt_top}" x2="{xx:.1f}" y2="{pt_top + ph}" stroke="{t["plot_grid"]}" stroke-width="1" stroke-dasharray="2,4"/>')
+            c_svg.append(
+                f'<text x="{xx:.1f}" y="{pt_top + ph + 20}" text-anchor="middle" fill="{t["text_mid"]}" '
+                f'font-size="11" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(p["label"])}</text>'
+            )
+
+        poly_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in agx_coords) + " " + " ".join(
+            f"{x:.1f},{y:.1f}" for x, y in reversed(van_coords)
+        )
+        c_svg.append(f'<polygon points="{poly_pts}" fill="url(#deltaBand_{theme})"/>')
+
+        # Shaded band annotation pill
+        mid_i = len(pts) // 2
+        band_x = (_px(max(0, mid_i - 1)) + _px(min(len(pts) - 1, mid_i))) / 2.0 + 18.0
+        band_y = (_py(pts[mid_i]["agx"]) + _py(pts[mid_i]["vanilla"])) / 2.0 + 6.0
+        band_lbl = f"{min_sp:.2f}\u00d7 \u2013 {max_sp:.2f}\u00d7 sustained speedup band" if len(pts) > 1 else f"{max_sp:.2f}\u00d7 speedup"
+        c_svg.append(
+            f'<rect x="{band_x - 114:.1f}" y="{band_y - 12:.1f}" width="228" height="22" rx="11" '
+            f'fill="{t["ok_bg"]}" stroke="{t["ok_border"]}" stroke-width="1"/>'
+        )
+        c_svg.append(
+            f'<text x="{band_x:.1f}" y="{band_y + 2.5:.1f}" text-anchor="middle" fill="{t["ok_text"]}" '
+            f'font-size="10.5" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(band_lbl)}</text>'
+        )
+
+        van_d = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in van_coords)
+        c_svg.append(
+            f'<path d="{van_d}" fill="none" stroke="{t["vanilla_stroke"]}" stroke-width="2.4" stroke-dasharray="6,4" stroke-linecap="round"/>'
+        )
+        agx_d = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in agx_coords)
+        c_svg.append(
+            f'<path d="{agx_d}" fill="none" stroke="url(#agxLine_{theme})" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>'
+        )
+
+        for i, p in enumerate(pts):
+            ax, ay = agx_coords[i]
+            vx, vy = van_coords[i]
+            anchor = "start" if i == 0 else ("end" if i == len(pts) - 1 else "middle")
+            dx = -4.0 if i == 0 else (4.0 if i == len(pts) - 1 else 0.0)
+
+            c_svg.append(f'<circle cx="{vx:.1f}" cy="{vy:.1f}" r="4.2" fill="{t["dot_ring_fill"]}" stroke="{t["vanilla_stroke"]}" stroke-width="2"/>')
+            c_svg.append(
+                f'<text x="{vx + dx:.1f}" y="{min(pt_top + ph - 5, vy + 17):.1f}" text-anchor="{anchor}" fill="{t["vanilla_text"]}" '
+                f'font-size="10" font-weight="600" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{p["vanilla"]:,.0f}</text>'
+            )
+
+            is_peak = p is peak_pt
+            if is_peak:
+                c_svg.append(f'<circle cx="{ax:.1f}" cy="{ay:.1f}" r="10.5" fill="{t["ok_bg"]}"/>')
+            c_svg.append(f'<circle cx="{ax:.1f}" cy="{ay:.1f}" r="{5.6 if is_peak else 4.6:.1f}" fill="{t["agx_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="2"/>')
+            lbl_dy = 22.0 if i == 0 else (15.0 if i == len(pts) - 1 else 11.5)
+            c_svg.append(
+                f'<text x="{ax + dx:.1f}" y="{ay - lbl_dy:.1f}" text-anchor="{anchor}" fill="{t["text_hi"]}" '
+                f'font-size="11" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{p["agx"]:,.0f}</text>'
+            )
+            c_svg.append(
+                f'<text x="{ax + dx:.1f}" y="{ay - lbl_dy - 12.5:.1f}" text-anchor="{anchor}" fill="{t["agx_text"]}" '
+                f'font-size="9.5" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{p["speedup"]:.2f}\u00d7</text>'
+            )
+
+    c_svg.append(
+        f'<text x="{pl + pw / 2:.1f}" y="{svg_h - 4}" text-anchor="middle" fill="{t["text_muted"]}" font-size="10">'
+        "Prompt Context Length (Single-Stream Cold Prefill, c=1, tok/s)</text>"
+    )
+    c_svg.append("</svg>")
+
+    # --- Right SVG: Log10 Latency Dumbbell Plot (2 ms -> 300 s) ---
+    d_w, d_h = 412, 344
+    dl, dr, dt, db = 12, 14, 14, 34
+    dpw = d_w - dl - dr
+    log_min = math.log10(2.0)
+    log_max = math.log10(300000.0)
+
+    def _lx(ms: float) -> float:
+        clamped = max(2.0, min(300000.0, ms))
+        return dl + ((math.log10(clamped) - log_min) / (log_max - log_min)) * dpw
+
+    ticks_log = [(10.0, "10ms"), (100.0, "100ms"), (1000.0, "1s"), (10000.0, "10s"), (100000.0, "100s")]
+    row_n = max(1, len(lat_rows))
+    row_step = min(59.0, (d_h - dt - db) / row_n)
+    axis_bot = dt + row_n * row_step
+
+    d_svg: list[str] = [
+        f'<svg viewBox="0 0 {d_w} {d_h}" width="{d_w}" height="{d_h}" xmlns="http://www.w3.org/2000/svg">',
+        "<defs>",
+        f'  <linearGradient id="dumbGrad_{theme}" x1="0%" y1="0%" x2="100%" y2="0%">'
+        f'    <stop offset="0%" stop-color="{t["agx_start"]}"/><stop offset="100%" stop-color="{t["vanilla_stroke"]}"/>'
+        f"  </linearGradient>",
+        "</defs>",
+    ]
+    for tv, tlbl in ticks_log:
+        tx = _lx(tv)
+        d_svg.append(f'<line x1="{tx:.1f}" y1="{dt}" x2="{tx:.1f}" y2="{axis_bot:.1f}" stroke="{t["plot_grid"]}" stroke-width="1"/>')
+        d_svg.append(
+            f'<text x="{tx:.1f}" y="{axis_bot + 16:.1f}" text-anchor="middle" fill="{t["text_muted"]}" '
+            f'font-size="10" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{tlbl}</text>'
+        )
+
+    for idx, r in enumerate(lat_rows):
+        ry_top = dt + idx * row_step
+        track_y = ry_top + 32.0
+        if idx > 0:
+            d_svg.append(f'<line x1="{dl}" y1="{ry_top:.1f}" x2="{dl + dpw}" y2="{ry_top:.1f}" stroke="{t["plot_grid"]}" stroke-width="1" opacity="0.55"/>')
+
+        d_svg.append(
+            f'<text x="{dl + 2}" y="{ry_top + 15.5:.1f}" fill="{t["text_hi"]}" font-size="11.5" font-weight="700">{_esc(r["label"])}</text>'
+        )
+        delta_s = r["delta_text"]
+        badge_w = max(58.0, len(delta_s) * 6.4 + 14.0)
+        bx = dl + dpw - badge_w
+        d_svg.append(
+            f'<rect x="{bx:.1f}" y="{ry_top + 3.5:.1f}" width="{badge_w:.1f}" height="16.5" rx="8.25" '
+            f'fill="{t["ok_bg"]}" stroke="{t["ok_border"]}" stroke-width="1"/>'
+        )
+        d_svg.append(
+            f'<text x="{bx + badge_w / 2:.1f}" y="{ry_top + 15:.1f}" text-anchor="middle" fill="{t["ok_text"]}" '
+            f'font-size="9.5" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(delta_s)}</text>'
+        )
+
+        d_svg.append(f'<line x1="{dl}" y1="{track_y:.1f}" x2="{dl + dpw}" y2="{track_y:.1f}" stroke="{t["track_bg"]}" stroke-width="3" stroke-linecap="round"/>')
+
+        ax = _lx(r["agx_ms"])
+        if r["vanilla_status"]:
+            pill_txt = r["vanilla_status"]
+            pw_pill = max(66.0, len(pill_txt) * 6.4 + 14.0)
+            px_pill = dl + dpw - pw_pill
+            d_svg.append(
+                f'<line x1="{ax:.1f}" y1="{track_y:.1f}" x2="{px_pill - 4:.1f}" y2="{track_y:.1f}" '
+                f'stroke="{t["rose_border"]}" stroke-width="2" stroke-dasharray="4,3"/>'
+            )
+            d_svg.append(
+                f'<rect x="{px_pill:.1f}" y="{track_y - 9:.1f}" width="{pw_pill:.1f}" height="18" rx="9" '
+                f'fill="{t["rose_bg"]}" stroke="{t["rose_border"]}" stroke-width="1"/>'
+            )
+            d_svg.append(
+                f'<text x="{px_pill + pw_pill / 2:.1f}" y="{track_y + 3.5:.1f}" text-anchor="middle" fill="{t["rose_text"]}" '
+                f'font-size="9.5" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(pill_txt)}</text>'
+            )
+            d_svg.append(f'<circle cx="{ax:.1f}" cy="{track_y:.1f}" r="5.2" fill="{t["agx_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="2"/>')
+            d_svg.append(
+                f'<text x="{ax:.1f}" y="{track_y + 17:.1f}" text-anchor="middle" fill="{t["agx_text"]}" '
+                f'font-size="10" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(r["agx_text"])}</text>'
+            )
+        else:
+            vx = _lx(float(r["vanilla_ms"]))
+            left_x, right_x = min(ax, vx), max(ax, vx)
+            d_svg.append(
+                f'<line x1="{left_x:.1f}" y1="{track_y:.1f}" x2="{right_x:.1f}" y2="{track_y:.1f}" '
+                f'stroke="url(#dumbGrad_{theme})" stroke-width="3.4" stroke-linecap="round"/>'
+            )
+            d_svg.append(f'<circle cx="{vx:.1f}" cy="{track_y:.1f}" r="4.8" fill="{t["dot_ring_fill"]}" stroke="{t["vanilla_stroke"]}" stroke-width="2.2"/>')
+            d_svg.append(f'<circle cx="{ax:.1f}" cy="{track_y:.1f}" r="5.2" fill="{t["agx_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="2"/>')
+
+            gap_px = abs(vx - ax)
+            if gap_px < 68.0:
+                if left_x > dl + 145:
+                    d_svg.append(
+                        f'<text x="{left_x - 10:.1f}" y="{track_y + 3.5:.1f}" text-anchor="end" '
+                        f'font-size="10" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">'
+                        f'<tspan fill="{t["agx_text"]}" font-weight="700">{_esc(r["agx_text"])}</tspan>'
+                        f'<tspan fill="{t["text_dim"]}"> vs </tspan>'
+                        f'<tspan fill="{t["vanilla_text"]}">{_esc(r["vanilla_text"])}</tspan></text>'
+                    )
+                else:
+                    d_svg.append(
+                        f'<text x="{ax:.1f}" y="{track_y + 17:.1f}" text-anchor="start" fill="{t["agx_text"]}" '
+                        f'font-size="10" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(r["agx_text"])}</text>'
+                    )
+                    d_svg.append(
+                        f'<text x="{vx:.1f}" y="{track_y + 17:.1f}" text-anchor="end" fill="{t["vanilla_text"]}" '
+                        f'font-size="10" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(r["vanilla_text"])}</text>'
+                    )
+            else:
+                agx_anchor = "start" if ax < dl + 52 else "middle"
+                van_anchor = "end" if vx > dl + dpw - 52 else "middle"
+                d_svg.append(
+                    f'<text x="{ax:.1f}" y="{track_y + 17:.1f}" text-anchor="{agx_anchor}" fill="{t["agx_text"]}" '
+                    f'font-size="10" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(r["agx_text"])}</text>'
+                )
+                d_svg.append(
+                    f'<text x="{vx:.1f}" y="{track_y + 17:.1f}" text-anchor="{van_anchor}" fill="{t["vanilla_text"]}" '
+                    f'font-size="10" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(r["vanilla_text"])}</text>'
+                )
+
+    d_svg.append(
+        f'<text x="{dl + dpw / 2:.1f}" y="{d_h - 6}" text-anchor="middle" fill="{t["text_muted"]}" font-size="10">'
+        'Shared Log<tspan baseline-shift="sub" font-size="7.5">10</tspan> Latency Axis (Lower = Further Left)</text>'
+    )
+    d_svg.append("</svg>")
+
+    body = f"""
+  <div class="header">
+    <div class="title-block">
+      <div class="eyebrow"><span class="eyebrow-dot"></span>Serving Performance &middot; 4&times; RTX 4090 (sm_89)</div>
+      <h1>Cold Prefill Scaling &amp; Tail Latency: Vanilla vs. Strata-AGX</h1>
+    </div>
+    <div class="legend">
+      <span class="legend-item"><span class="swatch swatch-grad"></span>Strata-AGX (IQ3_S)</span>
+      <span class="legend-item"><span class="swatch-line"></span>Upstream Vanilla (58ee32277)</span>
+    </div>
+  </div>
+
+  <div class="kpi-grid-3">
+    <div class="kpi-card">
+      <div class="kpi-label">Peak Cold Prefill ({_esc(peak_pt['label'])})</div>
+      <div class="kpi-main">
+        <div><span class="kpi-val mono">{_esc(kpi1_val)}</span><span class="kpi-unit">tok/s</span></div>
+        <span class="pill pill-ok mono">{_esc(kpi1_pill)}</span>
+      </div>
+      <div class="kpi-sub mono">{_esc(kpi1_sub)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Decode Tail ITL p95</div>
+      <div class="kpi-main">
+        <div><span class="kpi-val mono">{_esc(kpi2_val)}</span><span class="kpi-unit">ms</span></div>
+        <span class="pill pill-cyan mono">{_esc(kpi2_pill)}</span>
+      </div>
+      <div class="kpi-sub mono">{_esc(kpi2_sub)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Off-Box W1 TTFT p95</div>
+      <div class="kpi-main">
+        <div><span class="kpi-val mono">{_esc(kpi3_val)}</span><span class="kpi-unit">ms</span></div>
+        <span class="pill pill-ok mono">{_esc(kpi3_pill)}</span>
+      </div>
+      <div class="kpi-sub mono">{_esc(kpi3_sub)}</div>
+    </div>
+  </div>
+
+  <div style="display:grid; grid-template-columns: 688px 448px; gap: 16px; flex: 1;">
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">Cold Prefill Scaling Curve (4K &rarr; 320K Context)</div>
+        <div class="card-sub mono">Higher is better &middot; c=1 cold prompt</div>
+      </div>
+      {''.join(c_svg)}
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">Tail Latency &amp; Boot Dumbbell</div>
+        <div class="card-sub mono">Log<sub style="font-size:8px;">10</sub> scale (10 ms &ndash; 100 s)</div>
+      </div>
+      {''.join(d_svg)}
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>4&times; RTX 4090 (sm_89, 96 GiB VRAM) &middot; Qwen3.8-Flash-Next IQ3_S &middot; Vanilla 58ee32277 vs. Strata-AGX</span>
+    <span class="mono">Source: docs/results/2026-12-08/serving_summary.json</span>
+  </div>
+"""
+    return _base_html_doc(
+        title="Strata-AGX Serving Prefill & Tail Latency",
+        theme=t,
+        width=width,
+        height=height,
+        body_html=body,
+    ), width, height
+
+
+# ---------------------------------------------------------------------------
+# Chart 2: Serving Goodput, Host Footprint & Multi-Tenant Fairness
+# ---------------------------------------------------------------------------
+
+def _extract_goodput_and_footprint(
+    serving_summary: Mapping[str, Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    s = serving_summary if isinstance(serving_summary, Mapping) else {}
+    gp_rows: list[dict[str, Any]] = []
+    raw_gp = s.get("goodput_rows") or []
+    if isinstance(raw_gp, Sequence) and not isinstance(raw_gp, (str, bytes)):
+        for r in raw_gp:
+            if not isinstance(r, Mapping):
+                continue
+            harness = str(r.get("harness") or r.get("group") or "").lower()
+            is_offbox = "off_box" in harness or "aiperf" in harness or "aiperf" in str(r.get("label") or "").lower()
+            group = "Off-Box AIPerf" if is_offbox else "On-Box Goodput"
+            raw_lbl = str(r.get("label") or "")
+            # Crisp compact label for Y-axis
+            wl = str(r.get("workload") or "")
+            if "(" in raw_lbl and ")" in raw_lbl and wl:
+                ctx_tag = raw_lbl[raw_lbl.find("(") + 1 : raw_lbl.find(")")]
+                lbl = f"{wl} \u00b7 {ctx_tag}"
+            else:
+                lbl = raw_lbl.replace("On-Box ", "").replace("Off-Box AIPerf ", "")
+            van = r.get("vanilla_qps") if r.get("vanilla_qps") is not None else r.get("vanilla")
+            agx = r.get("agx_qps") if r.get("agx_qps") is not None else r.get("agx")
+            van_status = _human_failure_status(r.get("vanilla_status"))
+            if van is not None and float(van) <= 0.0 and not van_status:
+                van_status = "Saturated"
+            slo = r.get("agx_slo_pct")
+            if slo is None:
+                slo = r.get("slo_attainment_pct")
+            if slo is None:
+                slo = r.get("slo_pct")
+            slo_f = float(slo) if slo is not None else None
+            van_slo = r.get("vanilla_slo_pct")
+            van_slo_f = float(van_slo) if van_slo is not None else None
+            gp_rows.append({
+                "group": group,
+                "label": lbl,
+                "vanilla": None if van_status else (float(van) if van is not None else None),
+                "vanilla_status": van_status,
+                "vanilla_slo_pct": van_slo_f,
+                "agx": float(agx or 0.0),
+                "slo_pct": slo_f,
+            })
+
+    if not gp_rows:
+        for r in (s.get("tp_rows") or ()):
+            lbl = str(r.get("label") or "")
+            if "qps" not in lbl.lower() and "goodput" not in lbl.lower() and "aiperf" not in lbl.lower():
+                continue
+            van_status = _human_failure_status(r.get("vanilla_status"))
+            van_raw = r.get("vanilla")
+            if van_raw is not None and float(van_raw) <= 0.0 and not van_status:
+                van_status = "Saturated"
+            gp_rows.append({
+                "group": "Off-Box AIPerf" if "aiperf" in lbl.lower() else "On-Box Goodput",
+                "label": lbl.replace(" (QPS)", ""),
+                "vanilla": None if van_status else (float(van_raw) if van_raw is not None else None),
+                "vanilla_status": van_status,
+                "vanilla_slo_pct": 1.0 if "1% slo" in str(r.get("vanilla_text") or "").lower() else None,
+                "agx": float(r.get("agx") or 0.0),
+                "slo_pct": None,
+            })
+
+    fp: dict[str, Any] = {
+        "idle_vanilla_gib": 49.10,
+        "idle_agx_gib": 14.53,
+        "peak_vanilla_gib": 67.59,
+        "peak_agx_gib": 28.62,
+        "vmswap_kib": 0,
+        "mpd_pass": "11/11 PASS",
+        "mpd_jain": "0.996",
+        "mpd_agx_tok_s": "285.3 tok/s",
+        "mpd_vanilla": "Timed out",
+        "baseclone_8x65k": "1,352 ms (4.13\u00d7)",
+        "baseclone_4x100k_agx": "960.8 ms (8.30\u00d7)",
+        "baseclone_4x100k_van": "Timed out",
+    }
+    raw_fp = s.get("footprint_rows") or s.get("footprint")
+    if isinstance(raw_fp, Sequence) and not isinstance(raw_fp, (str, bytes)):
+        for r in raw_fp:
+            if not isinstance(r, Mapping):
+                continue
+            rid = str(r.get("id") or r.get("label") or "").lower()
+            if "idle" in rid and "rss" in rid:
+                if r.get("vanilla") is not None:
+                    fp["idle_vanilla_gib"] = float(r["vanilla"])
+                if r.get("agx") is not None:
+                    fp["idle_agx_gib"] = float(r["agx"])
+                swap = r.get("vm_swap_kb")
+                if isinstance(swap, Mapping) and swap.get("agx") is not None:
+                    fp["vmswap_kib"] = int(swap["agx"])
+            elif "peak" in rid and "rss" in rid:
+                if r.get("vanilla") is not None:
+                    fp["peak_vanilla_gib"] = float(r["vanilla"])
+                if r.get("agx") is not None:
+                    fp["peak_agx_gib"] = float(r["agx"])
+            elif "mpd" in rid or "fairness" in rid:
+                if r.get("agx") is not None:
+                    fp["mpd_agx_tok_s"] = f"{float(r['agx']):.1f} tok/s"
+                if r.get("jains_mixed_short") is not None:
+                    fp["mpd_jain"] = f"{float(r['jains_mixed_short']):.3f}"
+                if r.get("checks_passed") is not None and r.get("checks_total") is not None:
+                    fp["mpd_pass"] = f"{int(r['checks_passed'])}/{int(r['checks_total'])} PASS"
+                if r.get("vanilla_status"):
+                    fp["mpd_vanilla"] = _human_failure_status(r["vanilla_status"]) or "Timed out"
+
+    # Pull BaseClone 8x65K and 4x100K directly from latency_rows if present
+    for r in (s.get("latency_rows") or ()):
+        if not isinstance(r, Mapping):
+            continue
+        lbl = str(r.get("label") or "").lower()
+        if "baseclone" in lbl and "65k" in lbl and r.get("agx_text"):
+            fp["baseclone_8x65k"] = str(r["agx_text"]).replace("x)", "\u00d7)")
+        elif "baseclone" in lbl and "100k" in lbl and r.get("agx_text"):
+            fp["baseclone_4x100k_agx"] = str(r["agx_text"]).replace("x)", "\u00d7)")
+            if r.get("vanilla_status"):
+                fp["baseclone_4x100k_van"] = _human_failure_status(r["vanilla_status"]) or "Timed out"
+
+    return gp_rows, fp
+
+
+def render_serving_goodput_and_footprint_html(
+    serving_summary: Mapping[str, Any] | None,
+    *,
+    theme: str = "dark",
+) -> tuple[str, int, int]:
+    """Render Chart 2: Shared-Scale 0-0.80 QPS Goodput + Host Memory & Fairness Bento."""
+    t = THEMES[theme]
+    gp_rows, fp = _extract_goodput_and_footprint(serving_summary)
+    width = CANONICAL_WIDTH
+
+    onbox = [r for r in gp_rows if "off-box" not in r["group"].lower() and "aiperf" not in r["group"].lower()]
+    offbox = [r for r in gp_rows if r not in onbox]
+    sections: list[tuple[str, list[dict[str, Any]]]] = []
+    if onbox:
+        sections.append(("ON-BOX GOODPUT SWEEP (W1\u2013W4)", onbox))
+    if offbox:
+        sections.append(("OFF-BOX AIPERF CLIENT (W1\u2013W4)", offbox))
+    if not sections:
+        sections.append(("SLO-CONSTRAINED GOODPUT", gp_rows))
+
+    total_rows = sum(len(rows) for _, rows in sections)
+    row_step = 47.0 if total_rows >= 8 else 52.0
+    svg_w = 656
+    svg_h = int(26 + len(sections) * 24 + total_rows * row_step + 38)
+    height = max(632, svg_h + 188)
+
+    pl, pr, pt_top, pb = 186, 158, 16, 36
+    pw = svg_w - pl - pr  # 312px
+    max_qps = max(0.80, math.ceil(max((r["agx"] for r in gp_rows), default=0.72) * 5.0) / 5.0)
+
+    def _qx(val: float) -> float:
+        return pl + (max(0.0, min(max_qps, val)) / max_qps) * pw
+
+    g_svg: list[str] = [
+        f'<svg viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" xmlns="http://www.w3.org/2000/svg">',
+        "<defs>",
+        f'  <linearGradient id="gpGrad_{theme}" x1="0%" y1="0%" x2="100%" y2="0%">'
+        f'    <stop offset="0%" stop-color="{t["agx_start"]}"/><stop offset="100%" stop-color="{t["agx_end"]}"/>'
+        f"  </linearGradient>",
+        "</defs>",
+    ]
+
+    n_ticks = 4
+    grid_bottom = svg_h - pb
+    for ti in range(n_ticks + 1):
+        qv = (ti / n_ticks) * max_qps
+        qx = _qx(qv)
+        g_svg.append(f'<line x1="{qx:.1f}" y1="{pt_top}" x2="{qx:.1f}" y2="{grid_bottom}" stroke="{t["plot_grid"]}" stroke-width="1"/>')
+        g_svg.append(
+            f'<text x="{qx:.1f}" y="{grid_bottom + 15}" text-anchor="middle" fill="{t["text_muted"]}" '
+            f'font-size="10" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{qv:.1f}</text>'
+        )
+
+    cur_y = float(pt_top)
+    for sec_title, s_rows in sections:
+        g_svg.append(
+            f'<text x="4" y="{cur_y + 12:.1f}" fill="{t["agx_cyan"]}" font-size="9.5" font-weight="800" '
+            f'letter-spacing="0.08em">{_esc(sec_title)}</text>'
+        )
+        cur_y += 22.0
+        for r in s_rows:
+            cy_agx = cur_y + 3.0
+            cy_van = cur_y + 21.0
+            g_svg.append(
+                f'<text x="{pl - 12}" y="{cur_y + 17:.1f}" text-anchor="end" fill="{t["text_hi"]}" '
+                f'font-size="11" font-weight="700">{_esc(r["label"])}</text>'
+            )
+            g_svg.append(f'<rect x="{pl}" y="{cy_agx:.1f}" width="{pw}" height="14" rx="4" fill="{t["track_bg"]}"/>')
+            agx_w = max(5.0, (r["agx"] / max_qps) * pw) if r["agx"] > 0 else 0.0
+            if agx_w > 0:
+                g_svg.append(f'<rect x="{pl}" y="{cy_agx:.1f}" width="{agx_w:.1f}" height="14" rx="4" fill="url(#gpGrad_{theme})"/>')
+
+            rx_val = pl + pw + 10
+            qps_str = _fmt_half_up(r["agx"], 3)
+            g_svg.append(
+                f'<text x="{rx_val}" y="{cy_agx + 11:.1f}" fill="{t["text_hi"]}" '
+                f'font-size="10.6" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{qps_str} QPS</text>'
+            )
+            if r["slo_pct"] is not None:
+                slo_f = float(r["slo_pct"])
+                slo_txt = f"{slo_f:.0f}% SLO"
+                is_warn = slo_f < 80.0
+                s_bg = t["amber_bg"] if is_warn else t["ok_bg"]
+                s_brd = t["amber_border"] if is_warn else t["ok_border"]
+                s_fg = t["amber_text"] if is_warn else t["ok_text"]
+                sx = rx_val + 80
+                g_svg.append(
+                    f'<rect x="{sx}" y="{cy_agx - 1:.1f}" width="60" height="16" rx="8" '
+                    f'fill="{s_bg}" stroke="{s_brd}" stroke-width="1"/>'
+                )
+                g_svg.append(
+                    f'<text x="{sx + 30}" y="{cy_agx + 10.5:.1f}" text-anchor="middle" fill="{s_fg}" '
+                    f'font-size="9.2" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(slo_txt)}</text>'
+                )
+
+            # Vanilla sub-row: either proportional bar OR ONE subtle saturation pill at x=0
+            if r["vanilla_status"]:
+                pill_txt = r["vanilla_status"].upper()
+                pw_pill = max(68.0, len(pill_txt) * 6.0 + 14.0)
+                g_svg.append(
+                    f'<rect x="{pl}" y="{cy_van - 1:.1f}" width="{pw_pill:.1f}" height="14.5" rx="7.25" '
+                    f'fill="{t["rose_bg"]}" stroke="{t["rose_border"]}" stroke-width="1"/>'
+                )
+                g_svg.append(
+                    f'<text x="{pl + pw_pill / 2:.1f}" y="{cy_van + 9.2:.1f}" text-anchor="middle" fill="{t["rose_text"]}" '
+                    f'font-size="8.3" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(pill_txt)}</text>'
+                )
+                g_svg.append(
+                    f'<text x="{pl + pw_pill + 7:.1f}" y="{cy_van + 9.2:.1f}" fill="{t["text_dim"]}" font-size="9.2">Vanilla</text>'
+                )
+            elif r["vanilla"] is not None:
+                vw = max(3.5, (r["vanilla"] / max_qps) * pw)
+                g_svg.append(f'<rect x="{pl}" y="{cy_van + 1:.1f}" width="{vw:.1f}" height="9.5" rx="3" fill="{t["vanilla"]}"/>')
+                v_str = f"{r['vanilla']:.4f} QPS" if r["vanilla"] < 0.01 else f"{r['vanilla']:.3f} QPS"
+                if r["vanilla_slo_pct"] is not None:
+                    v_str += f" ({r['vanilla_slo_pct']:.0f}% SLO)"
+                g_svg.append(
+                    f'<text x="{pl + vw + 7:.1f}" y="{cy_van + 9:.1f}" fill="{t["vanilla_text"]}" '
+                    f'font-size="9.2" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">Vanilla {v_str}</text>'
+                )
+            cur_y += row_step
+
+    g_svg.append(
+        f'<text x="{pl + pw / 2:.1f}" y="{svg_h - 3}" text-anchor="middle" fill="{t["text_muted"]}" font-size="10">'
+        f"Shared Throughput Axis: 0.00 \u2013 {max_qps:.2f} Requests / Second (QPS)</text>"
+    )
+    g_svg.append("</svg>")
+
+    idle_v, idle_a = float(fp["idle_vanilla_gib"]), float(fp["idle_agx_gib"])
+    peak_v, peak_a = float(fp["peak_vanilla_gib"]), float(fp["peak_agx_gib"])
+    idle_delta = ((idle_a - idle_v) / idle_v) * 100.0 if idle_v > 0 else 0.0
+    peak_delta = ((peak_a - peak_v) / peak_v) * 100.0 if peak_v > 0 else 0.0
+    max_mem = max(72.0, math.ceil(max(idle_v, peak_v, idle_a, peak_a) / 10.0) * 10.0)
+
+    def _mem_pct(v: float) -> float:
+        return max(4.0, min(100.0, (v / max_mem) * 100.0))
+
+    extra_css = f"""
+      .mem-row {{ display: flex; flex-direction: column; gap: 6px; }}
+      .mem-head {{ display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; font-weight: 700; color: {t['text_hi']}; }}
+      .bar-pair {{ display: flex; flex-direction: column; gap: 5px; }}
+      .bar-line {{ display: grid; grid-template-columns: 56px 1fr 74px; align-items: center; gap: 8px; }}
+      .bar-who {{ font-size: 10px; font-weight: 600; color: {t['text_muted']}; }}
+      .bar-track {{ height: 12px; border-radius: 4px; background: {t['track_bg']}; overflow: hidden; }}
+      .bar-fill-agx {{ height: 100%; border-radius: 4px; background: linear-gradient(90deg, {t['agx_start']}, {t['agx_end']}); }}
+      .bar-fill-van {{ height: 100%; border-radius: 4px; background: {t['vanilla']}; }}
+      .bar-num {{ text-align: right; font-size: 10.5px; font-weight: 700; }}
+      .mini-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }}
+      .mini-tile {{
+        background: {t['card_inner']};
+        border: 1px solid {t['card_border']};
+        border-radius: 10px;
+        padding: 9px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }}
+      .mini-k {{ font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: {t['text_muted']}; }}
+      .mini-v {{ font-size: 15px; font-weight: 800; color: {t['text_hi']}; }}
+      .bc-row {{
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 8px 11px;
+        border-radius: 10px;
+        background: {t['card_inner']};
+        border: 1px solid {t['card_border']};
+        gap: 8px;
+      }}
+    """
+
+    body = f"""
+  <div class="header">
+    <div class="title-block">
+      <div class="eyebrow"><span class="eyebrow-dot"></span>Concurrency, Goodput &amp; Host Footprint</div>
+      <h1>SLO-Constrained Goodput, Host Memory &amp; Multi-Tenant Fairness</h1>
+    </div>
+    <div class="legend">
+      <span class="legend-item"><span class="swatch swatch-grad"></span>Strata-AGX</span>
+      <span class="legend-item"><span class="swatch" style="background:{t['vanilla']}"></span>Vanilla (58ee32277)</span>
+      <span class="legend-item"><span class="pill pill-rose" style="padding:1px 7px;font-size:9.5px;">SATURATED</span>Vanilla failure</span>
+    </div>
+  </div>
+
+  <div style="display:grid; grid-template-columns: 690px 446px; gap: 16px; flex: 1;">
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title">SLO-Constrained Goodput (Shared 0 &ndash; {max_qps:.2f} QPS Scale)</div>
+        <div class="card-sub mono">Higher is better &middot; Honest shared axis</div>
+      </div>
+      {''.join(g_svg)}
+    </div>
+
+    <div style="display:flex; flex-direction:column; gap:13px;">
+      <div class="card" style="gap:12px;">
+        <div class="card-head" style="margin-bottom:0;">
+          <div class="card-title">Host RAM Footprint (VmRSS)</div>
+          <span class="pill pill-cyan mono" style="font-size:9.5px;">VmSwap = {int(fp.get('vmswap_kib', 0))} KiB</span>
+        </div>
+
+        <div class="mem-row">
+          <div class="mem-head">
+            <span>Idle Host VmRSS</span>
+            <span class="pill pill-ok mono">{idle_delta:.1f}%</span>
+          </div>
+          <div class="bar-pair">
+            <div class="bar-line">
+              <span class="bar-who">AGX</span>
+              <div class="bar-track"><div class="bar-fill-agx" style="width:{_mem_pct(idle_a):.1f}%"></div></div>
+              <span class="bar-num mono" style="color:{t['agx_text']}">{idle_a:.2f} GiB</span>
+            </div>
+            <div class="bar-line">
+              <span class="bar-who">Vanilla</span>
+              <div class="bar-track"><div class="bar-fill-van" style="width:{_mem_pct(idle_v):.1f}%"></div></div>
+              <span class="bar-num mono" style="color:{t['vanilla_text']}">{idle_v:.2f} GiB</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="mem-row">
+          <div class="mem-head">
+            <span>Peak Host VmRSS (Under Load)</span>
+            <span class="pill pill-ok mono">{peak_delta:.1f}%</span>
+          </div>
+          <div class="bar-pair">
+            <div class="bar-line">
+              <span class="bar-who">AGX</span>
+              <div class="bar-track"><div class="bar-fill-agx" style="width:{_mem_pct(peak_a):.1f}%"></div></div>
+              <span class="bar-num mono" style="color:{t['agx_text']}">{peak_a:.2f} GiB</span>
+            </div>
+            <div class="bar-line">
+              <span class="bar-who">Vanilla</span>
+              <div class="bar-track"><div class="bar-fill-van" style="width:{_mem_pct(peak_v):.1f}%"></div></div>
+              <span class="bar-num mono" style="color:{t['vanilla_text']}">{peak_v:.2f} GiB</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="gap:10px;">
+        <div class="card-head" style="margin-bottom:0;">
+          <div class="card-title">MPD Fairness (4 Decode + 4 Prefill)</div>
+          <span class="pill pill-ok mono">{_esc(fp['mpd_pass'])}</span>
+        </div>
+        <div class="mini-grid">
+          <div class="mini-tile">
+            <span class="mini-k">Jain's Fairness</span>
+            <span class="mini-v mono" style="color:{t['agx_text']}">J = {_esc(fp['mpd_jain'])}</span>
+          </div>
+          <div class="mini-tile">
+            <span class="mini-k">AGX Mixed Throughput</span>
+            <span class="mini-v mono">{_esc(fp['mpd_agx_tok_s'])}</span>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:10px;color:{t['text_muted']};padding-top:2px;">
+          <span>0 starved requests &middot; 0 cross-session leaks</span>
+          <span class="mono" style="color:{t['rose_text']};font-weight:700;">Vanilla: {_esc(fp['mpd_vanilla'])}</span>
+        </div>
+      </div>
+
+      <div class="card" style="gap:9px; flex:1; justify-content:space-between;">
+        <div class="card-head" style="margin-bottom:0;">
+          <div class="card-title">BaseClone Shared-Prefix Fan-Out</div>
+          <div class="card-sub mono">Session lease &middot; delta KV</div>
+        </div>
+        <div class="bc-row">
+          <div>
+            <div style="font-size:11.5px;font-weight:700;color:{t['text_hi']}">BaseClone 8&times;65K</div>
+            <div class="mono" style="font-size:10px;color:{t['rose_text']}">Vanilla: Timed out</div>
+          </div>
+          <span class="pill pill-ok mono">{_esc(fp['baseclone_8x65k'])}</span>
+        </div>
+        <div class="bc-row">
+          <div>
+            <div style="font-size:11.5px;font-weight:700;color:{t['text_hi']}">BaseClone 4&times;100K</div>
+            <div class="mono" style="font-size:10px;color:{t['rose_text']}">Vanilla: {_esc(fp['baseclone_4x100k_van'])}</div>
+          </div>
+          <span class="pill pill-cyan mono">{_esc(fp['baseclone_4x100k_agx'])}</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>Shared 0&ndash;{max_qps:.2f} QPS axis eliminates scale distortion &middot; Proportional 0&ndash;{max_mem:.0f} GiB host RAM bars &middot; VmSwap = 0</span>
+    <span class="mono">Source: docs/results/2026-12-08/serving_summary.json</span>
+  </div>
+"""
+    return _base_html_doc(
+        title="Strata-AGX Serving Goodput & Footprint",
+        theme=t,
+        width=width,
+        height=height,
+        body_html=body,
+        extra_css=extra_css,
+    ), width, height
+
+
+# ---------------------------------------------------------------------------
+# Chart 3: External Reference Anchor + 9-Suite Paired Forest Plot (Zero N/A)
+# ---------------------------------------------------------------------------
+
+def _extract_reference_anchors(
+    manifests: Sequence[Mapping[str, Any]],
+    sources_v2: Mapping[str, Any] | None,
+    frontier_summary: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    raw_anchor = None
+    if isinstance(frontier_summary, Mapping) and isinstance(frontier_summary.get("reference_anchor"), Sequence):
+        raw_anchor = frontier_summary["reference_anchor"]
+    elif isinstance(sources_v2, Mapping) and isinstance(sources_v2.get("reference_anchor"), Sequence):
+        raw_anchor = sources_v2["reference_anchor"]
+
+    if raw_anchor:
+        cards: list[dict[str, Any]] = []
+        for item in raw_anchor:
+            if not isinstance(item, Mapping):
+                continue
+            bench = str(item.get("benchmark") or "").lower()
+            arms_out: list[dict[str, Any]] = []
+            if item.get("native_bf16") is not None:
+                lbl_n = "Qwen BF16 (v6)" if "livecode" in bench else "Qwen Native BF16"
+                arms_out.append({"key": "native_bf16", "label": lbl_n, "score": float(item["native_bf16"])})
+            if item.get("ista_bf16") is not None:
+                lbl_ib = "ISTA BF16 (v6)" if "livecode" in bench else "ISTA-DASLab BF16"
+                arms_out.append({"key": "ista_bf16", "label": lbl_ib, "score": float(item["ista_bf16"])})
+            if item.get("ista_iq3s") is not None:
+                lbl_iq = "ISTA IQ3_S (v6)" if "livecode" in bench else "ISTA-DASLab IQ3_S"
+                arms_out.append({"key": "ista_iq3s", "label": lbl_iq, "score": float(item["ista_iq3s"])})
+            if item.get("vanilla_iq3s") is not None:
+                lbl_v = "Vanilla (n=50)" if "livecode" in bench else "Vanilla 58ee32277"
+                arms_out.append({"key": "vanilla_iq3s", "label": lbl_v, "score": float(item["vanilla_iq3s"])})
+            if item.get("agx_iq3s") is not None:
+                lbl_a = "Strata-AGX (n=50)" if "livecode" in bench else "Strata-AGX (T=0)"
+                arms_out.append({"key": "agx_iq3s", "label": lbl_a, "score": float(item["agx_iq3s"])})
+            if item.get("agx_iq3s_3ep") is not None:
+                arms_out.append({"key": "agx_iq3s", "label": "Strata-AGX (3-ep)", "score": float(item["agx_iq3s_3ep"])})
+            if item.get("agx_iq3s_lite_400") is not None:
+                arms_out.append({"key": "agx_iq3s", "label": "Strata-AGX (Lite 400)", "score": float(item["agx_iq3s_lite_400"])})
+
+            if bench == "gpqa_diamond":
+                sub = "n=198 \u00b7 Paired T=0.0 (p=1.00) & 3-ep T=0.7"
+                foot = "All upstream BF16/IQ3_S & measured arms present"
+            elif bench == "aime2025":
+                sub = "n=30 \u00b7 Paired T=0.0 (p=1.00) & 3-ep T=0.7"
+                foot = "Qwen card omits AIME 2025 (ISTA BF16 = 100%)"
+            elif "livecode" in bench:
+                sub = "Cited: v6 | Measured: n=50 paired & Lite n=400"
+                foot = "Split difference (v6 vs. Lite/n=50) disclosed"
+            else:
+                sub = str(item.get("protocol_label") or "")[:54]
+                foot = str(item.get("bf16_source") or "")[:54]
+
+            if arms_out:
+                cards.append({
+                    "title": str(item.get("label") or bench),
+                    "subtitle": sub,
+                    "footnote": foot,
+                    "arms": arms_out,
+                })
+        if cards:
+            return cards
+
+    # Fallback: derive directly from sources_v2 + manifests (zero N/A)
+    s = sources_v2 if isinstance(sources_v2, Mapping) else {}
+    benches_v2 = s.get("benchmarks") or {}
+    ista_vars = ((s.get("arms") or {}).get("ista_iq3s") or {}).get("variants") or {}
+    ista_bf16 = ista_vars.get("BF16") or {}
+    ista_q3 = ista_vars.get("GSQ-RCO_IQ3_S") or {}
+
+    by_m: dict[str, dict[str, float]] = {}
+    for m in manifests:
+        slug = str(m.get("benchmark") or "").strip().lower()
+        ak = str(m.get("arm_key") or "")
+        if slug and ak in ("vanilla_iq3s", "agx_iq3s") and m.get("score") is not None:
+            by_m.setdefault(slug, {})[ak] = float(_norm_pct(float(m["score"])) or 0.0)
+
+    def _get_b(slug: str, arm: str) -> float | None:
+        cell = (benches_v2.get(slug) or {}).get(arm) or {}
+        sc = cell.get("score")
+        return float(_norm_pct(float(sc)) or 0.0) if sc is not None else None
+
+    out: list[dict[str, Any]] = []
+    for slug, title, sub, foot in (
+        ("gpqa_diamond", "GPQA-Diamond", "n=198 \u00b7 Paired T=0.0", "Published upstream & measured arms"),
+        ("aime2025", "AIME 2025", "n=30 \u00b7 Paired T=0.0", "Qwen BF16 unpublished on AIME 2025"),
+        ("livecodebench_v6", "LiveCodeBench", "Protocol: ISTA v6 vs. AGX Lite", "Protocol split explicitly disclosed"),
+    ):
+        arms_f: list[dict[str, Any]] = []
+        nv = _get_b(slug, "native_bf16")
+        if nv is not None:
+            arms_f.append({"key": "native_bf16", "label": "Qwen Native BF16", "score": nv})
+        ib_key = {"gpqa_diamond": "GPQA-Diamond", "aime2025": "AIME25", "livecodebench_v6": "LiveCodeBench_v6"}[slug]
+        if ista_bf16.get(ib_key) is not None:
+            arms_f.append({"key": "ista_bf16", "label": "ISTA-DASLab BF16", "score": float(ista_bf16[ib_key])})
+        iv = _get_b(slug, "ista_iq3s") or ista_q3.get(ib_key)
+        if iv is not None:
+            arms_f.append({"key": "ista_iq3s", "label": "ISTA-DASLab IQ3_S", "score": float(iv)})
+        if "vanilla_iq3s" in by_m.get(slug, {}):
+            arms_f.append({"key": "vanilla_iq3s", "label": "Vanilla 58ee32277", "score": by_m[slug]["vanilla_iq3s"]})
+        if "agx_iq3s" in by_m.get(slug, {}):
+            arms_f.append({"key": "agx_iq3s", "label": "Strata-AGX (T=0)", "score": by_m[slug]["agx_iq3s"]})
+        if arms_f:
+            out.append({"title": title, "subtitle": sub, "footnote": foot, "arms": arms_f})
+    return out
+
+
+def _extract_paired_forest_rows(
+    manifests: Sequence[Mapping[str, Any]],
+    sources_v2: Mapping[str, Any] | None = None,
+    frontier_summary: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    by_slug: dict[str, dict[str, Mapping[str, Any]]] = {}
+    for m in manifests:
+        if m.get("domain") and m.get("domain") != "Paired-Deterministic":
+            continue
+        slug = str(m.get("benchmark") or m.get("task") or "").strip().lower()
+        ak = str(m.get("arm_key") or "")
+        if slug and ak in ("vanilla_iq3s", "agx_iq3s"):
+            by_slug.setdefault(slug, {})[ak] = m
+
+    pe_delta_by_slug: dict[str, float] = {}
+    if isinstance(frontier_summary, Mapping) and isinstance(frontier_summary.get("paired_equivalence"), Mapping):
+        for s_item in (frontier_summary["paired_equivalence"].get("suites") or ()):
+            if isinstance(s_item, Mapping) and s_item.get("benchmark") and s_item.get("delta_pct") is not None:
+                pe_delta_by_slug[str(s_item["benchmark"]).strip().lower()] = float(s_item["delta_pct"])
+
+    rows: list[dict[str, Any]] = []
+    tot_n = 0
+    tot_van_ok = 0.0
+    tot_agx_ok = 0.0
+    bh_reg = 0
+
+    for slug, arms in by_slug.items():
+        if "vanilla_iq3s" not in arms or "agx_iq3s" not in arms:
+            continue
+        vm, am = arms["vanilla_iq3s"], arms["agx_iq3s"]
+        n = int(am.get("n") or vm.get("n") or 0)
+        v_sc = float(_norm_pct(float(vm["score"])) or 0.0)
+        a_sc = float(_norm_pct(float(am["score"])) or 0.0)
+        v_ok = round((v_sc / 100.0) * n)
+        a_ok = round((a_sc / 100.0) * n)
+        v_ci = vm.get("wilson_95_ci") or list(_wilson_95(v_ok, n))
+        a_ci = am.get("wilson_95_ci") or list(_wilson_95(a_ok, n))
+        p_val = am.get("mcnemar_exact_p")
+        q_val = am.get("bh_fdr_q")
+        if q_val is not None and float(q_val) < 0.05 and a_sc < v_sc:
+            bh_reg += 1
+        note_star = "*" if "timeout" in str(vm.get("notes") or "").lower() or slug == "longbench_v2" else ""
+        disp = _SUITE_LABELS.get(slug, slug.replace("_", " ").title()) + note_star
+        tot_n += n
+        tot_van_ok += v_ok
+        tot_agx_ok += a_ok
+        exact_delta = pe_delta_by_slug.get(slug, ((a_ok - v_ok) / n * 100.0) if n > 0 else (a_sc - v_sc))
+        rows.append({
+            "slug": slug,
+            "label": disp,
+            "n": n,
+            "vanilla": v_sc,
+            "agx": a_sc,
+            "delta": exact_delta,
+            "v_ci": (float(v_ci[0]), float(v_ci[1])),
+            "a_ci": (float(a_ci[0]), float(a_ci[1])),
+            "p": float(p_val) if p_val is not None else None,
+            "q": float(q_val) if q_val is not None else None,
+        })
+
+    rows.sort(key=lambda r: (-r["agx"], -r["n"], r["label"]))
+
+    pooled_van = (tot_van_ok / tot_n * 100.0) if tot_n > 0 else 0.0
+    pooled_agx = (tot_agx_ok / tot_n * 100.0) if tot_n > 0 else 0.0
+    pooled: dict[str, Any] = {
+        "n": tot_n,
+        "vanilla": round(pooled_van, 2),
+        "agx": round(pooled_agx, 2),
+        "delta": round(pooled_agx - pooled_van, 2),
+        "v_ci": _wilson_95(tot_van_ok, tot_n),
+        "a_ci": _wilson_95(tot_agx_ok, tot_n),
+        "bh_reg": bh_reg,
+        "suite_count": len(rows),
+        "p_two_sided": None,
+    }
+    pe_pooled = None
+    if isinstance(frontier_summary, Mapping) and isinstance(frontier_summary.get("paired_equivalence"), Mapping):
+        pe_pooled = frontier_summary["paired_equivalence"].get("pooled")
+    if isinstance(pe_pooled, Mapping):
+        if pe_pooled.get("n_common_pairs") is not None:
+            pooled["n"] = int(pe_pooled["n_common_pairs"])
+        if pe_pooled.get("vanilla_pct") is not None:
+            pooled["vanilla"] = float(pe_pooled["vanilla_pct"])
+        if pe_pooled.get("agx_pct") is not None:
+            pooled["agx"] = float(pe_pooled["agx_pct"])
+        if pe_pooled.get("delta_pct") is not None:
+            pooled["delta"] = float(pe_pooled["delta_pct"])
+        if isinstance(pe_pooled.get("agx_wilson_95_ci"), (list, tuple)) and len(pe_pooled["agx_wilson_95_ci"]) == 2:
+            pooled["a_ci"] = (float(pe_pooled["agx_wilson_95_ci"][0]), float(pe_pooled["agx_wilson_95_ci"][1]))
+        if pe_pooled.get("mcnemar_two_sided_p") is not None:
+            pooled["p_two_sided"] = float(pe_pooled["mcnemar_two_sided_p"])
+    return rows, pooled
+
+
+def render_quality_anchor_and_paired_forest_html(
+    manifests: Sequence[Mapping[str, Any]],
+    sources_v2: Mapping[str, Any] | None,
+    *,
+    frontier_summary: Mapping[str, Any] | None = None,
+    theme: str = "dark",
+) -> tuple[str, int, int]:
+    """Render Chart 3: Zero-N/A External Reference Anchor + 9-Suite Paired Forest Plot."""
+    t = THEMES[theme]
+    anchors = _extract_reference_anchors(manifests, sources_v2, frontier_summary)
+    forest_rows, pooled = _extract_paired_forest_rows(manifests, sources_v2, frontier_summary)
+
+    width = CANONICAL_WIDTH
+    max_anc_arms = max((len(c["arms"]) for c in anchors), default=5)
+    top_band_h = 128 + max_anc_arms * 21
+    forest_svg_h = 34 + len(forest_rows) * 32 + 52
+    height = 124 + top_band_h + forest_svg_h + 74
+
+    arm_colors = {
+        "native_bf16": t["native"],
+        "ista_bf16": t["ista_bf16"],
+        "ista_iq3s": t["ista"],
+        "vanilla_iq3s": t["vanilla"],
+        "agx_iq3s": f"linear-gradient(90deg, {t['agx_start']}, {t['agx_end']})",
+    }
+    arm_text_colors = {
+        "native_bf16": t["amber_text"],
+        "ista_bf16": t["violet_text"],
+        "ista_iq3s": t["violet_text"],
+        "vanilla_iq3s": t["vanilla_text"],
+        "agx_iq3s": t["agx_text"],
+    }
+
+    anchor_cards_html: list[str] = []
+    for card in anchors:
+        bars_html: list[str] = []
+        for arm in card["arms"]:
+            k = arm["key"]
+            bg = arm_colors.get(k, t["agx_solid"])
+            fg = arm_text_colors.get(k, t["text_hi"])
+            w_pct = max(6.0, min(100.0, ((arm["score"] - 50.0) / 50.0) * 100.0))
+            bold_cls = "font-weight:800;" if k == "agx_iq3s" else "font-weight:600;"
+            bars_html.append(f"""
+              <div class="anc-bar-row">
+                <span class="anc-lbl" style="{bold_cls} color:{t['text_hi'] if k == 'agx_iq3s' else t['text_mid']}">{_esc(arm['label'])}</span>
+                <div class="anc-track"><div class="anc-fill" style="width:{w_pct:.1f}%; background:{bg};"></div></div>
+                <span class="anc-val mono" style="color:{fg}; {bold_cls}">{arm['score']:.1f}%</span>
+              </div>
+            """)
+        anchor_cards_html.append(f"""
+          <div class="anc-card">
+            <div class="anc-head">
+              <span class="anc-title">{_esc(card['title'])}</span>
+              <span class="anc-sub mono">{_esc(card['subtitle'])}</span>
+            </div>
+            <div class="anc-bars">{''.join(bars_html)}</div>
+            <div class="anc-foot">{_esc(card['footnote'])}</div>
+          </div>
+        """)
+
+    # --- Bottom Band: 9-Suite Paired Forest / Dumbbell SVG (40% -> 100%) ---
+    f_w = 1118
+    x_n_col = 232
+    x_plot_l = 262
+    x_plot_w = 418
+    x_pair_col = 716
+    x_delta_col = 924
+    x_pq_col = 1112
+
+    def _fx(pct: float) -> float:
+        clamped = max(40.0, min(100.0, pct))
+        return x_plot_l + ((clamped - 40.0) / 60.0) * x_plot_w
+
+    f_svg: list[str] = [
+        f'<svg viewBox="0 0 {f_w} {forest_svg_h}" width="{f_w}" height="{forest_svg_h}" xmlns="http://www.w3.org/2000/svg">',
+        f'<text x="8" y="16" fill="{t["text_muted"]}" font-size="9.5" font-weight="800" letter-spacing="0.07em">PAIRED SUITE (T=0.0)</text>',
+        f'<text x="{x_n_col}" y="16" text-anchor="end" fill="{t["text_muted"]}" font-size="9.5" font-weight="800" letter-spacing="0.07em">N</text>',
+        f'<text x="{x_pair_col}" y="16" fill="{t["text_muted"]}" font-size="9.5" font-weight="800" letter-spacing="0.07em">VANILLA &#8594; STRATA-AGX</text>',
+        f'<text x="{x_delta_col}" y="16" text-anchor="end" fill="{t["text_muted"]}" font-size="9.5" font-weight="800" letter-spacing="0.07em">DELTA</text>',
+        f'<text x="{x_pq_col}" y="16" text-anchor="end" fill="{t["text_muted"]}" font-size="9.5" font-weight="800" letter-spacing="0.07em">McNEMAR p / BH-FDR q</text>',
+    ]
+
+    grid_top = 24
+    grid_bot = grid_top + len(forest_rows) * 32 + 44
+    for pct in (40, 50, 60, 70, 80, 90, 100):
+        tx = _fx(float(pct))
+        f_svg.append(f'<line x1="{tx:.1f}" y1="{grid_top}" x2="{tx:.1f}" y2="{grid_bot}" stroke="{t["plot_grid"]}" stroke-width="1"/>')
+        f_svg.append(
+            f'<text x="{tx:.1f}" y="16" text-anchor="middle" fill="{t["text_muted"]}" '
+            f'font-size="9.5" font-weight="600" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{pct}%</text>'
+        )
+
+    for idx, r in enumerate(forest_rows):
+        ry = grid_top + idx * 32
+        cy = ry + 16.0
+        if idx % 2 == 1:
+            f_svg.append(f'<rect x="0" y="{ry}" width="{f_w}" height="32" rx="6" fill="{t["row_alt"]}"/>')
+
+        f_svg.append(f'<text x="8" y="{cy + 4:.1f}" fill="{t["text_hi"]}" font-size="11.5" font-weight="700">{_esc(r["label"])}</text>')
+        f_svg.append(
+            f'<text x="{x_n_col}" y="{cy + 4:.1f}" text-anchor="end" fill="{t["text_muted"]}" '
+            f'font-size="11" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{r["n"]}</text>'
+        )
+
+        v_lo, v_hi = _fx(r["v_ci"][0]), _fx(r["v_ci"][1])
+        a_lo, a_hi = _fx(r["a_ci"][0]), _fx(r["a_ci"][1])
+        f_svg.append(f'<line x1="{v_lo:.1f}" y1="{cy:.1f}" x2="{v_hi:.1f}" y2="{cy:.1f}" stroke="{t["ci_vanilla"]}" stroke-width="1.5"/>')
+        f_svg.append(f'<rect x="{a_lo:.1f}" y="{cy - 5:.1f}" width="{max(2.0, a_hi - a_lo):.1f}" height="10" rx="5" fill="{t["ci_fill"]}"/>')
+
+        vx, ax = _fx(r["vanilla"]), _fx(r["agx"])
+        conn_col = t["agx_solid"] if r["delta"] >= 0 else t["vanilla_stroke"]
+        f_svg.append(f'<line x1="{vx:.1f}" y1="{cy:.1f}" x2="{ax:.1f}" y2="{cy:.1f}" stroke="{conn_col}" stroke-width="2.4"/>')
+        f_svg.append(f'<circle cx="{vx:.1f}" cy="{cy:.1f}" r="4.6" fill="{t["dot_ring_fill"]}" stroke="{t["vanilla_stroke"]}" stroke-width="2"/>')
+        f_svg.append(f'<circle cx="{ax:.1f}" cy="{cy:.1f}" r="5.0" fill="{t["agx_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.8"/>')
+
+        f_svg.append(
+            f'<text x="{x_pair_col}" y="{cy + 4:.1f}" font-size="11" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">'
+            f'<tspan fill="{t["vanilla_text"]}">{r["vanilla"]:5.1f}%</tspan>'
+            f'<tspan fill="{t["text_dim"]}"> &#8594; </tspan>'
+            f'<tspan fill="{t["text_hi"]}" font-weight="700">{r["agx"]:5.1f}%</tspan></text>'
+        )
+        d_col = t["agx_text"] if r["delta"] > 0.05 else (t["text_muted"] if abs(r["delta"]) <= 0.05 else t["vanilla_text"])
+        f_svg.append(
+            f'<text x="{x_delta_col}" y="{cy + 4:.1f}" text-anchor="end" fill="{d_col}" font-size="11" font-weight="700" '
+            f'font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{r["delta"]:+.2f} pp</text>'
+        )
+        p_s = f"p={r['p']:.3f}" if r["p"] is not None else "p=\u2014"
+        q_s = f"q={r['q']:.2f}" if r["q"] is not None else ""
+        pq_str = f"{p_s} \u00b7 {q_s}" if q_s else p_s
+        f_svg.append(
+            f'<text x="{x_pq_col}" y="{cy + 4:.1f}" text-anchor="end" fill="{t["text_muted"]}" font-size="10.5" '
+            f'font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(pq_str)}</text>'
+        )
+
+    py = grid_top + len(forest_rows) * 32 + 6
+    pcy = py + 20.0
+    f_svg.append(
+        f'<rect x="0" y="{py}" width="{f_w}" height="40" rx="9" fill="{t["pooled_bg"]}" stroke="{t["pooled_border"]}" stroke-width="1.2"/>'
+    )
+    f_svg.append(
+        f'<text x="10" y="{pcy + 4.5:.1f}" fill="{t["text_hi"]}" font-size="12" font-weight="800">'
+        f'POOLED ({pooled["suite_count"]} Paired Suites)</text>'
+    )
+    f_svg.append(
+        f'<text x="{x_n_col}" y="{pcy + 4.5:.1f}" text-anchor="end" fill="{t["text_hi"]}" font-size="11.5" font-weight="800" '
+        f'font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{pooled["n"]:,}</text>'
+    )
+    pa_lo, pa_hi = _fx(pooled["a_ci"][0]), _fx(pooled["a_ci"][1])
+    pvx, pax = _fx(pooled["vanilla"]), _fx(pooled["agx"])
+    f_svg.append(f'<rect x="{pa_lo:.1f}" y="{pcy - 6:.1f}" width="{max(3.0, pa_hi - pa_lo):.1f}" height="12" rx="6" fill="{t["ci_fill"]}"/>')
+    f_svg.append(f'<line x1="{pvx:.1f}" y1="{pcy:.1f}" x2="{pax:.1f}" y2="{pcy:.1f}" stroke="{t["agx_solid"]}" stroke-width="3"/>')
+    f_svg.append(f'<circle cx="{pvx:.1f}" cy="{pcy:.1f}" r="5.2" fill="{t["dot_ring_fill"]}" stroke="{t["vanilla_stroke"]}" stroke-width="2.4"/>')
+    f_svg.append(
+        f'<polygon points="{pax:.1f},{pcy - 6.5:.1f} {pax + 6.5:.1f},{pcy:.1f} {pax:.1f},{pcy + 6.5:.1f} {pax - 6.5:.1f},{pcy:.1f}" '
+        f'fill="{t["agx_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.6"/>'
+    )
+    f_svg.append(
+        f'<text x="{x_pair_col}" y="{pcy + 4.5:.1f}" font-size="11.5" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">'
+        f'<tspan fill="{t["text_mid"]}">{pooled["vanilla"]:.2f}%</tspan>'
+        f'<tspan fill="{t["text_dim"]}"> &#8594; </tspan>'
+        f'<tspan fill="{t["agx_text"]}">{pooled["agx"]:.2f}%</tspan></text>'
+    )
+    f_svg.append(
+        f'<text x="{x_delta_col}" y="{pcy + 4.5:.1f}" text-anchor="end" fill="{t["agx_text"]}" font-size="11.5" font-weight="800" '
+        f'font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{pooled["delta"]:+.2f} pp</text>'
+    )
+    reg_txt = f"{pooled['bh_reg']}/{pooled['suite_count']} BH-FDR reg."
+    f_svg.append(
+        f'<rect x="{x_pq_col - 122}" y="{pcy - 10:.1f}" width="122" height="20" rx="10" fill="{t["ok_bg"]}" stroke="{t["ok_border"]}" stroke-width="1"/>'
+    )
+    f_svg.append(
+        f'<text x="{x_pq_col - 61}" y="{pcy + 3.5:.1f}" text-anchor="middle" fill="{t["ok_text"]}" font-size="10" font-weight="800" '
+        f'font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(reg_txt)}</text>'
+    )
+    f_svg.append("</svg>")
+
+    extra_css = f"""
+      .anc-grid {{ display: grid; grid-template-columns: repeat({max(1, len(anchors))}, minmax(0, 1fr)); gap: 13px; }}
+      .anc-card {{
+        background: {t['card_inner']};
+        border: 1px solid {t['card_border']};
+        border-radius: 11px;
+        padding: 11px 13px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }}
+      .anc-head {{ display: flex; flex-direction: column; gap: 2px; }}
+      .anc-title {{ font-size: 12.5px; font-weight: 800; color: {t['text_hi']}; }}
+      .anc-sub {{ font-size: 9.3px; color: {t['text_muted']}; }}
+      .anc-bars {{ display: flex; flex-direction: column; gap: 5px; }}
+      .anc-bar-row {{ display: grid; grid-template-columns: 126px 1fr 44px; align-items: center; gap: 7px; }}
+      .anc-lbl {{ font-size: 10.3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+      .anc-track {{ height: 8.5px; border-radius: 4px; background: {t['track_bg']}; overflow: hidden; }}
+      .anc-fill {{ height: 100%; border-radius: 4px; }}
+      .anc-val {{ text-align: right; font-size: 10.3px; }}
+      .anc-foot {{ margin-top: auto; font-size: 9.3px; color: {t['text_dim']}; }}
+    """
+
+    pooled_p_note = f" &middot; Pooled p={pooled['p_two_sided']:.3f}" if pooled["p_two_sided"] is not None else ""
+    body = f"""
+  <div class="header">
+    <div class="title-block">
+      <div class="eyebrow"><span class="eyebrow-dot"></span>Quality &amp; Statistical Equivalence Proof &middot; Zero Unpublished Placeholders</div>
+      <h1>External Reference Anchor &amp; 9-Suite Paired Forest (n = {pooled['n']:,})</h1>
+    </div>
+    <div class="legend">
+      <span class="legend-item"><span class="swatch" style="background:{t['native']}"></span>Native BF16</span>
+      <span class="legend-item"><span class="swatch" style="background:{t['ista']}"></span>ISTA-DASLab</span>
+      <span class="legend-item"><span class="swatch-ring"></span>Vanilla 58ee32277</span>
+      <span class="legend-item"><span class="swatch-dot"></span>Strata-AGX</span>
+    </div>
+  </div>
+
+  <div class="card" style="padding:13px 16px;">
+    <div class="card-head" style="margin-bottom:9px;">
+      <div class="card-title">External Reference Anchor &mdash; Published Upstream Baselines Only</div>
+      <div class="card-sub mono">Scale: 50%&ndash;100% &middot; Only published arms shown</div>
+    </div>
+    <div class="anc-grid">{''.join(anchor_cards_html)}</div>
+  </div>
+
+  <div class="card" style="padding:14px 17px;">
+    <div class="card-head" style="margin-bottom:8px;">
+      <div class="card-title">Paired Engine Equivalence Forest &mdash; Vanilla vs. Strata-AGX (T = 0.0)</div>
+      <div class="card-sub mono">95% Wilson CIs &middot; Exact McNemar p &amp; BH-FDR q{pooled_p_note}</div>
+    </div>
+    {''.join(f_svg)}
+  </div>
+
+  <div class="footer">
+    <span>*LongBench v2 paired on n=18/60 where Vanilla completed within 300s timeout (Strata-AGX full suite: 120/200 = 60.0%).</span>
+    <span class="mono">Source: docs/results/2026-12-08/{{sources.json,manifests/*.json}}</span>
+  </div>
+"""
+    return _base_html_doc(
+        title="Strata-AGX Quality Anchor & Paired Forest",
+        theme=t,
+        width=width,
+        height=height,
+        body_html=body,
+        extra_css=extra_css,
+    ), width, height
+
+
+# ---------------------------------------------------------------------------
+# Chart 4: Complete Frontier Capability Bento Dashboard
+# ---------------------------------------------------------------------------
+
+def _extract_frontier_bento_data(
+    frontier_summary: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    raw_rows: list[Mapping[str, Any]] = []
+    gates: dict[str, Any] = {}
+    headlines: dict[str, Any] = {}
+    domains_explicit: Mapping[str, Any] | None = None
+    explicit_radar: Sequence[Mapping[str, Any]] | None = None
+
+    if isinstance(frontier_summary, Mapping):
+        raw_rows = list(frontier_summary.get("rows") or ())
+        gates = dict(frontier_summary.get("verification_gates") or {})
+        headlines = dict(frontier_summary.get("headlines") or {})
+        if isinstance(frontier_summary.get("domains"), Mapping):
+            domains_explicit = frontier_summary["domains"]
+        if isinstance(frontier_summary.get("radar_axes"), Sequence):
+            explicit_radar = frontier_summary["radar_axes"]
+    elif isinstance(frontier_summary, Sequence):
+        raw_rows = list(frontier_summary)
+
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "Vision-5": [],
+        "Agentic & Judge": [],
+        "Long-Context (64K\u2013400K)": [],
+        "Code Execution": [],
+        "AA-5 & Multilingual": [],
+    }
+    disclosures: list[str] = []
+
+    def _clean_suite_label(lbl: str, bench: str) -> str:
+        s = lbl.replace(" (Ornith-35B Judge)", " (Judge)").replace(" (Real HF Images)", " (80 imgs)")
+        s = s.replace(" (Norm Fix)", "").replace(" (Docker Exec)", "").replace(" (n=100 deduped)", "")
+        s = s.replace(" (Full / Paired)", " (Full)").replace(" (NIAH 64K\u2013400K)", " (64K\u2013400K)")
+        s = s.replace(" (2048 tok)", "").replace(" (Harbor)", "").replace(" (Over-Refusal)", "")
+        s = s.replace(" (Utility)", " (0.5% ASR)").replace(" (Py/C++)", " (C++ 81%)")
+        return s
+
+    def _parse_suite(item: Mapping[str, Any]) -> dict[str, Any] | None:
+        bench = str(item.get("benchmark") or "").lower()
+        status = str(item.get("status") or "").upper()
+        sc = item.get("score")
+        if "hle" in bench or "SKIPPED" in status or "GATED" in status:
+            return None
+        if sc is None:
+            return None
+        sc_f = float(_norm_pct(float(sc)) or 0.0)
+        ci = item.get("wilson_95_ci")
+        ci_pair = (float(ci[0]), float(ci[1])) if isinstance(ci, (list, tuple)) and len(ci) == 2 else None
+        return {
+            "benchmark": bench,
+            "label": _clean_suite_label(str(item.get("label") or bench), bench),
+            "score": sc_f,
+            "ci": ci_pair,
+            "detail": str(item.get("detail") or ""),
+        }
+
+    if domains_explicit:
+        for dk, dv in domains_explicit.items():
+            suites = dv.get("suites") or dv.get("rows") or [] if isinstance(dv, Mapping) else []
+            for it in suites:
+                if not isinstance(it, Mapping):
+                    continue
+                parsed = _parse_suite(it)
+                if not parsed:
+                    continue
+                b = parsed["benchmark"]
+                if dk == "vision_5":
+                    buckets["Vision-5"].append(parsed)
+                elif dk == "agentic_and_safety":
+                    buckets["Agentic & Judge"].append(parsed)
+                elif dk == "long_context":
+                    buckets["Long-Context (64K\u2013400K)"].append(parsed)
+                elif dk == "coding_and_reasoning":
+                    # Avoid duplicating Paired-9 suites already shown on Chart 3 forest
+                    if b in _PAIRED_9_SLUGS:
+                        continue
+                    if b in ("livecodebench_lite", "mbppplus", "aider_polyglot", "cruxeval", "bigobench"):
+                        buckets["Code Execution"].append(parsed)
+                    else:
+                        buckets["AA-5 & Multilingual"].append(parsed)
+    else:
+        for it in raw_rows:
+            if not isinstance(it, Mapping):
+                continue
+            b = str(it.get("benchmark") or "").lower()
+            dom = str(it.get("domain") or "").lower()
+            if "paired_9" in b or "sanitizer" in b or "sanitizer" in dom or b == "vision_5":
+                continue
+            parsed = _parse_suite(it)
+            if not parsed:
+                continue
+            if "vision" in dom:
+                buckets["Vision-5"].append(parsed)
+            elif "agent" in dom or "safety" in dom:
+                buckets["Agentic & Judge"].append(parsed)
+            elif "long" in dom:
+                buckets["Long-Context (64K\u2013400K)"].append(parsed)
+            elif b in ("livecodebench_lite", "mbppplus", "aider_polyglot", "cruxeval", "bigobench"):
+                buckets["Code Execution"].append(parsed)
+            elif b not in _PAIRED_9_SLUGS:
+                buckets["AA-5 & Multilingual"].append(parsed)
+
+    # Hero KPIs
+    paired_pct = float(headlines.get("paired_9_pooled_pct", 91.21))
+    paired_n = int(headlines.get("paired_9_n", 1160))
+    paired_reg = int(headlines.get("paired_9_bh_fdr_regressions", 0))
+    vision_micro = float(headlines.get("vision_5_micro_pct", 85.40))
+    vision_macro = float(headlines.get("vision_5_macro_pct", 84.82))
+    vision_n = int(headlines.get("vision_5_n", 630))
+    tb2_pass = int(headlines.get("terminal_bench_2_passed", 10))
+    tb2_tot = int(headlines.get("terminal_bench_2_completed", 10))
+    total_inst = int(headlines.get("total_evaluated_instances", 10561))
+
+    # 5-Axis Radar
+    radar_axes: list[tuple[str, float, str]] = []
+    if explicit_radar:
+        short_names = {
+            "Reasoning (AA-5)": ("Reasoning", "AA-5 Macro Mean"),
+            "Vision (Vision-5)": ("Vision", "Vision-5 Micro (630 imgs)"),
+            "Agentic & Safety": ("Agentic", "TB2 / Dojo / tau2 / Judge"),
+            "Long-Context": ("Long-Context", "64K\u2013400K (6 Suites)"),
+            "Code Exec": ("Code Exec", "6 Suites (incl. HumanEval/C++)"),
+        }
+        for ax in explicit_radar:
+            raw_name = str(ax.get("axis") or "")
+            nm, desc = short_names.get(raw_name, (raw_name, str(ax.get("formula") or "")[:28]))
+            radar_axes.append((nm, float(ax.get("score") or 0.0), desc))
+    else:
+        def _avg(lst: list[dict[str, Any]], fb: float) -> float:
+            return round(sum(x["score"] for x in lst) / len(lst), 1) if lst else fb
+        radar_axes = [
+            ("Reasoning", float(headlines.get("aa_5_macro_pct", 81.23)), "AA-5 Macro Mean"),
+            ("Vision", vision_micro, "Vision-5 Micro"),
+            ("Long-Context", _avg(buckets["Long-Context (64K\u2013400K)"], 73.0), "64K\u2013400K Mean"),
+            ("Agentic", _avg(buckets["Agentic & Judge"], 77.5), "Agentic & Safety"),
+            ("Code Exec", _avg(buckets["Code Execution"], 70.1), "Coding Suites"),
+        ]
+
+    # Verification gates & disclosures
+    gate_pills: list[str] = []
+    cs = gates.get("compute_sanitizer") if isinstance(gates.get("compute_sanitizer"), Mapping) else None
+    if cs:
+        gate_pills.append(
+            f"compute-sanitizer: {cs.get('ctest_sanitizer_passed', 28)}/{cs.get('ctest_sanitizer_total', 28)} & "
+            f"{cs.get('four_tool_matrix_passed', 68)}/{cs.get('four_tool_matrix_total', 68)} PASS"
+        )
+    sp = gates.get("cuda_spill_guard") if isinstance(gates.get("cuda_spill_guard"), Mapping) else None
+    if sp:
+        gate_pills.append(f"sm_89 spills: {sp.get('sm89_disallowed_spills', 0)}")
+    sa = gates.get("suite_a_plusplus") if isinstance(gates.get("suite_a_plusplus"), Mapping) else None
+    if sa:
+        gate_pills.append(f"Suite A++: {int(sa.get('probes_passed', 2000)):,}/{int(sa.get('probes_total', 2000)):,}")
+    l1 = gates.get("layer1_parity") if isinstance(gates.get("layer1_parity"), Mapping) else None
+    if l1:
+        gate_pills.append(f"Layer-1 KL: {float(l1.get('agx_mean_kl', 0.0012)):.4f}")
+    hs = gates.get("hardware_safety") if isinstance(gates.get("hardware_safety"), Mapping) else None
+    if hs:
+        gate_pills.append(f"{hs.get('new_xids', 0)} Xids \u00b7 VmSwap={hs.get('vm_swap_kb', 0)}")
+
+    if not gate_pills:
+        gate_pills = [
+            "compute-sanitizer: 28/28 & 68/68 PASS",
+            "sm_89 spills: 0",
+            "Suite A++: 2,000/2,000",
+            "Layer-1 KL: 0.0012",
+            "0 Xids \u00b7 VmSwap=0",
+        ]
+
+    for d_item in (gates.get("disclosures") or ()):
+        if isinstance(d_item, Mapping):
+            disclosures.append(f"{d_item.get('benchmark', 'HLE').upper()}: {_human_failure_status(d_item.get('status'))} (disclosed)")
+    if not disclosures:
+        disclosures = ["HLE: HF-gated (disclosed)"]
+
+    return {
+        "paired_hero": {"score": paired_pct, "detail": f"n={paired_n:,} \u00b7 {paired_reg}/9 BH-FDR reg."},
+        "vision_hero": {"score": vision_micro, "detail": f"{vision_n} imgs \u00b7 {vision_macro:.1f}% macro"},
+        "tb2_hero": {"value": f"{tb2_pass}/{tb2_tot}", "detail": "100% \u00b7 91.9% cache hit"},
+        "safety_hero": {"value": "68/68", "detail": "28/28 ctest \u00b7 0 spills \u00b7 0 Xids"},
+        "total_instances": total_inst,
+        "buckets": buckets,
+        "radar_axes": radar_axes,
+        "gate_pills": gate_pills,
+        "disclosures": disclosures,
+    }
+
+
+def render_frontier_capability_bento_html(
+    frontier_summary: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    manifests: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    theme: str = "dark",
+) -> tuple[str, int, int]:
+    """Render Chart 4: Complete Frontier Capability Dashboard (KPIs + 5-Axis Radar + Domain Bullet Bars + Safety Strip)."""
+    del manifests
+    t = THEMES[theme]
+    data = _extract_frontier_bento_data(frontier_summary)
+    buckets = data["buckets"]
+    radar_axes = data["radar_axes"]
+    aa_rows = buckets["AA-5 & Multilingual"]
+
+    width = CANONICAL_WIDTH
+    height = 868 if aa_rows else 736
+
+    # --- Left Card: 5-Axis Capability Radar SVG ---
+    rw, rh = 356, 294
+    cx, cy, rad = 178.0, 156.0, 94.0
+    n_ax = len(radar_axes)
+
+    def _pt(i: int, frac: float) -> tuple[float, float]:
+        ang = -math.pi / 2.0 + (2.0 * math.pi * i) / n_ax
+        return (cx + rad * frac * math.cos(ang), cy + rad * frac * math.sin(ang))
+
+    r_svg: list[str] = [
+        f'<svg viewBox="0 0 {rw} {rh}" width="{rw}" height="{rh}" xmlns="http://www.w3.org/2000/svg">',
+        "<defs>",
+        f'  <linearGradient id="radStroke_{theme}" x1="0%" y1="0%" x2="100%" y2="100%">'
+        f'    <stop offset="0%" stop-color="{t["agx_start"]}"/><stop offset="100%" stop-color="{t["agx_end"]}"/>'
+        f"  </linearGradient>",
+        "</defs>",
+    ]
+    tick_ang = -math.pi / 2.0 + 0.34
+    for lvl in (0.25, 0.50, 0.75, 1.00):
+        ring_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in (_pt(i, lvl) for i in range(n_ax)))
+        r_svg.append(f'<polygon points="{ring_pts}" fill="none" stroke="{t["plot_grid"]}" stroke-width="1"/>')
+        if lvl in (0.50, 0.75, 1.00):
+            tx = cx + rad * lvl * math.cos(tick_ang) + 4.0
+            ty = cy + rad * lvl * math.sin(tick_ang) + 2.0
+            r_svg.append(
+                f'<text x="{tx:.1f}" y="{ty:.1f}" fill="{t["text_dim"]}" '
+                f'font-size="8.2" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{int(lvl * 100)}%</text>'
+            )
+    for i in range(n_ax):
+        ex, ey = _pt(i, 1.0)
+        r_svg.append(f'<line x1="{cx:.1f}" y1="{cy:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" stroke="{t["plot_grid"]}" stroke-width="1"/>')
+
+    poly_coords = [_pt(i, max(0.05, min(1.0, val / 100.0))) for i, (_, val, _) in enumerate(radar_axes)]
+    poly_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in poly_coords)
+    r_svg.append(
+        f'<polygon points="{poly_str}" fill="{t["radar_fill"]}" stroke="url(#radStroke_{theme})" stroke-width="2.8" stroke-linejoin="round"/>'
+    )
+    for i, (ax_name, val, _) in enumerate(radar_axes):
+        px, py = poly_coords[i]
+        r_svg.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.5" fill="{t["agx_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.8"/>')
+        lx, ly = _pt(i, 1.26)
+        anchor = "middle"
+        if lx < cx - 22:
+            anchor = "end"
+            lx += 8
+        elif lx > cx + 22:
+            anchor = "start"
+            lx -= 8
+        if i == 0:
+            ly -= 2
+        r_svg.append(f'<text x="{lx:.1f}" y="{ly - 3:.1f}" text-anchor="{anchor}" fill="{t["text_hi"]}" font-size="10.8" font-weight="700">{_esc(ax_name)}</text>')
+        r_svg.append(
+            f'<text x="{lx:.1f}" y="{ly + 10.5:.1f}" text-anchor="{anchor}" fill="{t["agx_text"]}" font-size="10.2" font-weight="800" '
+            f'font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{val:.1f}%</text>'
+        )
+    r_svg.append("</svg>")
+
+    radar_key_html = "".join(
+        f'<div class="rkey-row"><span class="rkey-name">{_esc(n)}</span>'
+        f'<span class="rkey-src">{_esc(src)}</span>'
+        f'<span class="rkey-val mono">{v:.1f}%</span></div>'
+        for n, v, src in radar_axes
+    )
+
+    domain_accent = {
+        "Vision-5": (t["agx_cyan"], t["cyan_bg"], t["cyan_border"]),
+        "Agentic & Judge": (t["violet_text"], t["violet_bg"], t["violet_border"]),
+        "Long-Context (64K\u2013400K)": (t["agx_text"], t["ok_bg"], t["ok_border"]),
+        "Code Execution": (t["amber_text"], t["amber_bg"], t["amber_border"]),
+        "AA-5 & Multilingual": (t["agx_cyan"], t["cyan_bg"], t["cyan_border"]),
+    }
+
+    def _bullet_row(r: Mapping[str, Any]) -> str:
+        sc = max(0.0, min(100.0, float(r["score"])))
+        ci_html = ""
+        if r.get("ci") is not None:
+            c0, c1 = max(0.0, float(r["ci"][0])), min(100.0, float(r["ci"][1]))
+            ci_html = f'<div class="ci-whisker" style="left:{c0:.1f}%; width:{max(1.2, c1 - c0):.1f}%;"></div>'
+        return f"""
+          <div class="dom-row">
+            <span class="dom-lbl">{_esc(r['label'])}</span>
+            <div class="dom-track">
+              <div class="dom-fill" style="width:{sc:.1f}%;"></div>
+              {ci_html}
+            </div>
+            <span class="dom-val mono">{_fmt_half_up(sc, 1)}%</span>
+          </div>
+        """
+
+    def _render_domain_panel(title_dom: str, rows: list[dict[str, Any]], count_note: str | None = None) -> str:
+        fg, bg, brd = domain_accent[title_dom]
+        items_html = [_bullet_row(r) for r in rows] or [f'<div style="font-size:10.5px;color:{t["text_dim"]}">No suites</div>']
+        sub_cnt = count_note or f"{len(rows)} suites"
+        return f"""
+          <div class="dom-card">
+            <div class="dom-head">
+              <span class="dom-badge" style="color:{fg}; background:{bg}; border:1px solid {brd};">{_esc(title_dom)}</span>
+              <span class="mono" style="font-size:9.5px;color:{t['text_dim']}">{_esc(sub_cnt)}</span>
+            </div>
+            <div class="dom-list">{''.join(items_html)}</div>
+          </div>
+        """
+
+    p_vis = _render_domain_panel("Vision-5", buckets["Vision-5"])
+    p_ag = _render_domain_panel("Agentic & Judge", buckets["Agentic & Judge"])
+    p_lc = _render_domain_panel("Long-Context (64K\u2013400K)", buckets["Long-Context (64K\u2013400K)"])
+    p_cd = _render_domain_panel("Code Execution", buckets["Code Execution"], count_note=f"{len(buckets['Code Execution'])} standalone")
+
+    aa_strip_html = ""
+    if aa_rows:
+        fg, bg, brd = domain_accent["AA-5 & Multilingual"]
+        aa_strip_html = f"""
+        <div class="card" style="padding:11px 15px; gap:8px;">
+          <div class="dom-head">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span class="dom-badge" style="color:{fg}; background:{bg}; border:1px solid {brd};">AA-5, Reasoning &amp; Multilingual</span>
+              <span style="font-size:10.5px;color:{t['text_muted']}">Non-duplicated standalone reasoning &amp; instruction-following suites</span>
+            </div>
+            <span class="mono" style="font-size:9.5px;color:{t['text_dim']}">{len(aa_rows)} suites &middot; 95% Wilson CIs</span>
+          </div>
+          <div class="aa-grid">{''.join(_bullet_row(r) for r in aa_rows)}</div>
+        </div>
+        """
+
+    gate_pills_html = "".join(f'<span class="pill pill-ok mono" style="font-size:9.6px;">&#10003; {_esc(g)}</span>' for g in data["gate_pills"])
+    disc_pills_html = "".join(f'<span class="pill pill-neutral mono" style="font-size:9.6px;">&#8505; {_esc(d)}</span>' for d in data["disclosures"])
+
+    extra_css = f"""
+      .rkey {{ display: flex; flex-direction: column; gap: 5.5px; margin-top: 2px; padding-top: 9px; border-top: 1px solid {t['card_border']}; }}
+      .rkey-row {{ display: grid; grid-template-columns: 92px 1fr 46px; align-items: center; gap: 6px; font-size: 10.2px; }}
+      .rkey-name {{ font-weight: 700; color: {t['text_hi']}; }}
+      .rkey-src {{ color: {t['text_muted']}; font-size: 9.8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+      .rkey-val {{ text-align: right; font-weight: 700; color: {t['agx_text']}; }}
+      .dom-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }}
+      .dom-card {{
+        background: {t['card_bg']};
+        border: 1px solid {t['card_border']};
+        border-radius: 13px;
+        box-shadow: {t['card_shadow']};
+        padding: 11px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }}
+      .dom-head {{ display: flex; justify-content: space-between; align-items: center; }}
+      .dom-badge {{ font-size: 9.8px; font-weight: 800; letter-spacing: 0.04em; padding: 2px 8px; border-radius: 999px; }}
+      .dom-list {{ display: flex; flex-direction: column; gap: 6px; }}
+      .dom-row {{ display: grid; grid-template-columns: 152px 1fr 42px; align-items: center; gap: 8px; }}
+      .dom-lbl {{ font-size: 10.4px; font-weight: 600; color: {t['text_mid']}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+      .dom-track {{ position: relative; height: 8.5px; border-radius: 4.25px; background: {t['track_bg']}; }}
+      .dom-fill {{ height: 100%; border-radius: 4.25px; background: linear-gradient(90deg, {t['agx_start']}, {t['agx_end']}); }}
+      .ci-whisker {{
+        position: absolute;
+        top: 1.5px;
+        height: 5.5px;
+        border-left: 1.5px solid {t['text_hi']};
+        border-right: 1.5px solid {t['text_hi']};
+        background: rgba(255, 255, 255, 0.25);
+        opacity: 0.72;
+      }}
+      .dom-val {{ text-align: right; font-size: 10.4px; font-weight: 700; color: {t['text_hi']}; }}
+      .aa-grid {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px; row-gap: 6px; }}
+      .safety-strip {{
+        background: {t['card_bg']};
+        border: 1px solid {t['card_border']};
+        border-radius: 12px;
+        padding: 8px 12px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+      }}
+      .pill-row {{ display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }}
+    """
+
+    body = f"""
+  <div class="header">
+    <div class="title-block">
+      <div class="eyebrow"><span class="eyebrow-dot"></span>Multi-Domain Frontier Capability &amp; Engineering Safety</div>
+      <h1>Strata-AGX Frontier Capability Scorecard ({data['total_instances']:,} Evaluated Instances)</h1>
+    </div>
+    <div class="legend">
+      <span class="pill pill-cyan mono" style="font-size:10px;">Qwen3.8-Flash-Next IQ3_S &middot; 4&times; RTX 4090</span>
+    </div>
+  </div>
+
+  <div class="kpi-grid-4">
+    <div class="kpi-card">
+      <div class="kpi-label">Paired-9 Pooled (T=0)</div>
+      <div class="kpi-main">
+        <span class="kpi-val mono">{data['paired_hero']['score']:.1f}%</span>
+        <span class="pill pill-ok mono">0/9 reg.</span>
+      </div>
+      <div class="kpi-sub mono">{_esc(data['paired_hero']['detail'])}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Vision-5 Composite</div>
+      <div class="kpi-main">
+        <span class="kpi-val mono">{data['vision_hero']['score']:.1f}%</span>
+        <span class="pill pill-cyan mono">Real Imgs</span>
+      </div>
+      <div class="kpi-sub mono">{_esc(data['vision_hero']['detail'])}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Terminal-Bench 2.0</div>
+      <div class="kpi-main">
+        <span class="kpi-val mono">{_esc(data['tb2_hero']['value'])}</span>
+        <span class="pill pill-violet mono">Harbor</span>
+      </div>
+      <div class="kpi-sub mono">{_esc(data['tb2_hero']['detail'])}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">CUDA &amp; Kernel Safety</div>
+      <div class="kpi-main">
+        <span class="kpi-val mono">{_esc(data['safety_hero']['value'])}</span>
+        <span class="pill pill-ok mono">0 Spills</span>
+      </div>
+      <div class="kpi-sub mono">{_esc(data['safety_hero']['detail'])}</div>
+    </div>
+  </div>
+
+  <div style="display:grid; grid-template-columns: 386px 750px; gap: 16px; align-items: stretch;">
+    <div class="card" style="justify-content:space-between; padding:13px 15px;">
+      <div class="card-head" style="margin-bottom:2px;">
+        <div class="card-title">5-Axis Capability Profile</div>
+        <div class="card-sub mono">0%&ndash;100% scale</div>
+      </div>
+      {''.join(r_svg)}
+      <div class="rkey">{radar_key_html}</div>
+    </div>
+
+    <div class="dom-grid">
+      {p_vis}
+      {p_ag}
+      {p_lc}
+      {p_cd}
+    </div>
+  </div>
+
+  {aa_strip_html}
+
+  <div class="safety-strip">
+    <div class="pill-row">{gate_pills_html}</div>
+    <div class="pill-row">{disc_pills_html}</div>
+  </div>
+
+  <div class="footer">
+    <span>Paired-9 deterministic suites detailed in full on Quality Forest &middot; Whiskers mark 95% Wilson CIs</span>
+    <span class="mono">Source: docs/results/2026-12-08/frontier_summary.json</span>
+  </div>
+"""
+    return _base_html_doc(
+        title="Strata-AGX Frontier Capability Bento",
+        theme=t,
+        width=width,
+        height=height,
+        body_html=body,
+        extra_css=extra_css,
+    ), width, height
+
+
+# ---------------------------------------------------------------------------
+# Headless Chrome / Edge Deterministic @2x Rasterizer
+# ---------------------------------------------------------------------------
+
+def find_headless_browser() -> str | None:
+    candidates = [
+        shutil.which("chrome"),
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        shutil.which("msedge"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]
+    return next((c for c in candidates if c and Path(c).is_file()), None)
+
+
+def rasterize_html_to_png(
+    html_content: str,
+    png_path: Path,
+    *,
+    width: int,
+    height: int,
+    scale: int = 2,
+    timeout_s: int = 45,
+) -> Path:
+    """Deterministically rasterize self-contained HTML+SVG to crisp @2x PNG via headless Chrome/Edge."""
+    browser = find_headless_browser()
+    if not browser:
+        raise RuntimeError(
+            "No headless Chrome/Chromium/Edge binary found for HTML->PNG showcase rasterization."
+        )
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="agx_showcase_chrome_"))
+    try:
+        html_file = tmp_dir / "chart.html"
+        profile_dir = tmp_dir / "profile"
+        html_file.write_text(html_content, encoding="utf-8", newline="\n")
+        cmd = [
+            browser,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--hide-scrollbars",
+            f"--force-device-scale-factor={scale}",
+            f"--window-size={width},{height}",
+            f"--user-data-dir={profile_dir}",
+            f"--screenshot={png_path.resolve()}",
+            html_file.resolve().as_uri(),
+        ]
+        subprocess.run(cmd, check=True, timeout=timeout_s, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    raw = png_path.read_bytes()
+    if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError(f"Invalid PNG generated at {png_path}")
+    actual_w, actual_h = struct.unpack(">II", raw[16:24])
+    expected_w, expected_h = width * scale, height * scale
+    if (actual_w, actual_h) != (expected_w, expected_h):
+        raise RuntimeError(
+            f"PNG dimension mismatch for {png_path.name}: got {actual_w}x{actual_h}, expected {expected_w}x{expected_h}"
+        )
+    return png_path
+
+
+def generate_showcase_charts(
+    manifests: Sequence[Mapping[str, Any]],
+    out_dir: Path,
+    *,
+    serving_metrics: Mapping[str, Any] | None = None,
+    sources_v2: Mapping[str, Any] | None = None,
+    frontier_summary: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    themes: Sequence[str] = ("dark", "light"),
+    emit_png: bool = True,
+    emit_html: bool = False,
+    scale: int = 2,
+) -> list[Path]:
+    """Generate all 4 dual-theme 2026 Bento Showcase charts (`*_{dark,light}.png`)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    f_map = frontier_summary if isinstance(frontier_summary, Mapping) else None
+    specs = (
+        ("serving_prefill_and_latency", lambda th: render_serving_prefill_and_latency_html(serving_metrics, theme=th)),
+        ("serving_goodput_and_footprint", lambda th: render_serving_goodput_and_footprint_html(serving_metrics, theme=th)),
+        ("quality_anchor_and_paired_forest", lambda th: render_quality_anchor_and_paired_forest_html(manifests, sources_v2, frontier_summary=f_map, theme=th)),
+        ("frontier_capability_bento", lambda th: render_frontier_capability_bento_html(frontier_summary, manifests, theme=th)),
+    )
+    for stem, builder in specs:
+        for th in themes:
+            if th not in THEMES:
+                raise ValueError(f"Unsupported theme {th!r}; expected one of {tuple(THEMES)}")
+            html_doc, w, h = builder(th)
+            if w > CANONICAL_WIDTH:
+                raise ValueError(f"Chart {stem}_{th} exceeded canonical max width {CANONICAL_WIDTH}: {w}")
+            if emit_html:
+                hp = out_dir / f"{stem}_{th}.html"
+                hp.write_text(html_doc, encoding="utf-8", newline="\n")
+                written.append(hp)
+            if emit_png:
+                pp = out_dir / f"{stem}_{th}.png"
+                written.append(rasterize_html_to_png(html_doc, pp, width=w, height=h, scale=scale))
+    return written

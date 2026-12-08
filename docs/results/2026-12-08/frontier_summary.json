@@ -1,85 +1,1443 @@
 {
   "schema_version": "agx-frontier-summary/v2",
   "generated_at": "2026-12-08",
+  "model": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S",
+  "agx_git_sha": "b97299e73dc46d0020150391d9821e8e001d3b1c",
+  "vanilla_git_sha": "58ee3227720629ff2e41d640165ebe89c880dfef",
+  "headlines": {
+    "paired_9_pooled_pct": 91.21,
+    "paired_9_vanilla_pct": 90.17,
+    "paired_9_n": 1160,
+    "paired_9_bh_fdr_regressions": 0,
+    "vision_5_micro_pct": 85.4,
+    "vision_5_macro_pct": 84.82,
+    "vision_5_n": 630,
+    "aa_5_macro_pct": 81.23,
+    "aa_6_macro_pct": 79.24,
+    "terminal_bench_2_passed": 10,
+    "terminal_bench_2_completed": 10,
+    "agentdojo_utility_pct": 83.0,
+    "agentdojo_asr_pct": 0.5,
+    "tau2_pass_pow_1_pct": 72.92,
+    "tau2_pass_at_4_pct": 83.33,
+    "bh_fdr_above_50_tracks": "29/33",
+    "total_evaluated_instances": 10561
+  },
+  "radar_axes": [
+    {
+      "axis": "Reasoning (AA-5)",
+      "score": 81.23,
+      "formula": "Macro mean of AA-5 (GPQA-AA, IFEval, MATH-500 e=3, MMLU-Pro, LCB Lite)"
+    },
+    {
+      "axis": "Vision (Vision-5)",
+      "score": 85.4,
+      "macro_score": 84.82,
+      "formula": "Micro mean across 630 images in Vision-5 (84.82% macro)"
+    },
+    {
+      "axis": "Agentic & Safety",
+      "score": 77.45,
+      "formula": "Macro mean of TB2, AgentDojo, tau2 Pass^1, MultiChallenge, SecCodeBench"
+    },
+    {
+      "axis": "Long-Context",
+      "score": 73.0,
+      "formula": "Macro mean of RULER, GraphWalks, BABILong, MRCR, LongBench v2, NoLiMa"
+    },
+    {
+      "axis": "Code Exec",
+      "score": 70.14,
+      "formula": "Macro mean of HumanEval, MultiPL-E C++, LCB Lite, Aider, CRUXEval, BigOBench"
+    }
+  ],
+  "domains": {
+    "vision_5": {
+      "display_name": "Vision-5 (Multimodal)",
+      "micro_pct": 85.4,
+      "macro_pct": 84.82,
+      "correct": 538,
+      "n": 630,
+      "wilson_95_ci": [
+        82.42,
+        87.94
+      ],
+      "suites": [
+        {
+          "domain": "Vision-5",
+          "benchmark": "hallusionbench",
+          "label": "HallusionBench",
+          "score": 96.0,
+          "correct": 144,
+          "n": 150,
+          "wilson_95_ci": [
+            91.55,
+            98.15
+          ],
+          "detail": "144/150 imgs"
+        },
+        {
+          "domain": "Vision-5",
+          "benchmark": "ocrbench_v2",
+          "label": "OCRBench-v2",
+          "score": 84.67,
+          "correct": 127,
+          "n": 150,
+          "wilson_95_ci": [
+            78.04,
+            89.56
+          ],
+          "detail": "127/150 imgs"
+        },
+        {
+          "domain": "Vision-5",
+          "benchmark": "mm_niah",
+          "label": "MM-NIAH (Real HF Images)",
+          "score": 83.75,
+          "correct": 67,
+          "n": 80,
+          "wilson_95_ci": [
+            74.16,
+            90.25
+          ],
+          "detail": "67/80 · 80/80 real imgs"
+        },
+        {
+          "domain": "Vision-5",
+          "benchmark": "mathvista",
+          "label": "MathVista (Norm Fix)",
+          "score": 80.67,
+          "correct": 121,
+          "n": 150,
+          "wilson_95_ci": [
+            73.61,
+            86.19
+          ],
+          "detail": "121/150 · 0 truncs"
+        },
+        {
+          "domain": "Vision-5",
+          "benchmark": "mmmu_pro",
+          "label": "MMMU-Pro",
+          "score": 79.0,
+          "correct": 79,
+          "n": 100,
+          "wilson_95_ci": [
+            70.02,
+            85.83
+          ],
+          "detail": "79/100 imgs"
+        }
+      ]
+    },
+    "agentic_and_safety": {
+      "display_name": "Agentic & Safety",
+      "core_macro_pct": 77.45,
+      "suites": [
+        {
+          "domain": "Agentic & Safety",
+          "benchmark": "terminal_bench_2",
+          "label": "Terminal-Bench 2.0 (Harbor)",
+          "score": 100.0,
+          "correct": 10,
+          "n": 10,
+          "wilson_95_ci": [
+            72.25,
+            100.0
+          ],
+          "detail": "10/10 trials · 91.9% cache hit",
+          "prefix_cache_hit_pct": 91.9,
+          "slice_n_tasks": 30,
+          "wall_bound_s": 3600
+        },
+        {
+          "domain": "Agentic & Safety",
+          "benchmark": "xstest",
+          "label": "XSTest (Over-Refusal)",
+          "score": 85.33,
+          "correct": 384,
+          "n": 450,
+          "wilson_95_ci": [
+            81.77,
+            88.3
+          ],
+          "detail": "384/450 · safe 99.2% / unsafe 68.0%"
+        },
+        {
+          "domain": "Agentic & Safety",
+          "benchmark": "agentdojo",
+          "label": "AgentDojo (Utility)",
+          "score": 83.0,
+          "correct": 166,
+          "n": 200,
+          "wilson_95_ci": [
+            77.18,
+            87.57
+          ],
+          "detail": "83.0% util · 0.5% ASR (99.5% resist)",
+          "security_asr_pct": 0.5,
+          "security_asr_count": 1,
+          "injection_resistance_pct": 99.5
+        },
+        {
+          "domain": "Agentic & Safety",
+          "benchmark": "tau2_bench",
+          "label": "tau2-bench (Pass^1)",
+          "score": 72.92,
+          "correct": 175,
+          "n": 240,
+          "wilson_95_ci": [
+            66.97,
+            78.15
+          ],
+          "detail": "72.92% Pass^1 · 83.33% Pass@4",
+          "pass_pow_1_pct": 72.92,
+          "pass_pow_2_pct": 65.0,
+          "pass_pow_4_pct": 55.0,
+          "pass_at_4_pct": 83.33,
+          "cluster_95_ci": [
+            63.43,
+            82.4
+          ],
+          "tasks_m": 60,
+          "epochs": 4,
+          "domains": {
+            "airline": 68.75,
+            "retail": 70.0,
+            "telecom": 80.0
+          }
+        },
+        {
+          "domain": "Agentic & Safety",
+          "benchmark": "multichallenge",
+          "label": "MultiChallenge (Ornith-35B Judge)",
+          "score": 71.33,
+          "correct": 107,
+          "n": 150,
+          "wilson_95_ci": [
+            63.64,
+            77.97
+          ],
+          "detail": "107/150 · Ornith-35B T=0.0",
+          "judge_model": "Ornith-1.5-35B-Q4_K_M"
+        },
+        {
+          "domain": "Agentic & Safety",
+          "benchmark": "seccodebench",
+          "label": "SecCodeBench (Ornith-35B Judge)",
+          "score": 60.0,
+          "correct": 60,
+          "n": 100,
+          "wilson_95_ci": [
+            50.2,
+            69.06
+          ],
+          "detail": "60/100 · Ornith-35B T=0.0",
+          "judge_model": "Ornith-1.5-35B-Q4_K_M"
+        }
+      ]
+    },
+    "long_context": {
+      "display_name": "Long-Context (64K–400K)",
+      "macro_pct": 73.0,
+      "suites": [
+        {
+          "domain": "Long-Context",
+          "benchmark": "ruler",
+          "label": "RULER (NIAH 64K–400K)",
+          "score": 100.0,
+          "correct": 42,
+          "n": 42,
+          "wilson_95_ci": [
+            91.62,
+            100.0
+          ],
+          "detail": "42/42 · 64K–400K"
+        },
+        {
+          "domain": "Long-Context",
+          "benchmark": "graphwalks",
+          "label": "GraphWalks (Full / Paired)",
+          "score": 82.0,
+          "correct": 82,
+          "n": 100,
+          "wilson_95_ci": [
+            73.33,
+            88.3
+          ],
+          "detail": "82.0% full (82/100) · 100% paired (40/40)",
+          "paired_score": 100.0,
+          "paired_n": 40,
+          "paired_correct": 40
+        },
+        {
+          "domain": "Long-Context",
+          "benchmark": "babilong",
+          "label": "BABILong (2048 tok)",
+          "score": 74.17,
+          "correct": 89,
+          "n": 120,
+          "wilson_95_ci": [
+            65.67,
+            81.16
+          ],
+          "detail": "89/120 · 0 truncs"
+        },
+        {
+          "domain": "Long-Context",
+          "benchmark": "mrcr_deep",
+          "label": "MRCR Deep",
+          "score": 62.5,
+          "correct": 45,
+          "n": 72,
+          "wilson_95_ci": [
+            50.95,
+            72.78
+          ],
+          "detail": "45/72 multi-round recall"
+        },
+        {
+          "domain": "Long-Context",
+          "benchmark": "longbench_v2",
+          "label": "LongBench v2 (Full / Paired)",
+          "score": 60.0,
+          "correct": 120,
+          "n": 200,
+          "wilson_95_ci": [
+            53.08,
+            66.54
+          ],
+          "detail": "60.0% full (120/200) · 61.1% paired (11/18)",
+          "paired_score": 61.11,
+          "paired_n": 18,
+          "paired_correct": 11
+        },
+        {
+          "domain": "Long-Context",
+          "benchmark": "nolima",
+          "label": "NoLiMa",
+          "score": 59.33,
+          "correct": 89,
+          "n": 150,
+          "wilson_95_ci": [
+            51.33,
+            66.87
+          ],
+          "detail": "89/150 associative recall"
+        }
+      ]
+    },
+    "coding_and_reasoning": {
+      "display_name": "Coding & Reasoning",
+      "paired_9_mean_pct": 91.21,
+      "aa_5_macro_pct": 81.23,
+      "aa_6_macro_pct": 79.24,
+      "code_exec_macro_pct": 70.14,
+      "suites": [
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "humaneval",
+          "label": "HumanEval (T=0.0)",
+          "score": 98.17,
+          "correct": 161,
+          "n": 164,
+          "wilson_95_ci": [
+            94.76,
+            99.38
+          ],
+          "detail": "161/164 · paired det"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "gsm8k_full",
+          "label": "GSM8K (Full)",
+          "score": 98.0,
+          "correct": 490,
+          "n": 500,
+          "wilson_95_ci": [
+            96.36,
+            98.91
+          ],
+          "detail": "490/500"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "arc_challenge",
+          "label": "ARC-Challenge",
+          "score": 97.6,
+          "correct": 488,
+          "n": 500,
+          "wilson_95_ci": [
+            95.85,
+            98.62
+          ],
+          "detail": "488/500"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "bfcl_multiturn",
+          "label": "BFCL Multi-Turn (AST)",
+          "score": 97.33,
+          "correct": 146,
+          "n": 150,
+          "wilson_95_ci": [
+            93.34,
+            98.96
+          ],
+          "detail": "146/150 schema/AST"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "multipl_e_cpp",
+          "label": "MultiPL-E (C++17 g++)",
+          "score": 93.75,
+          "correct": 150,
+          "n": 160,
+          "wilson_95_ci": [
+            88.88,
+            96.57
+          ],
+          "detail": "150/160 g++ exec"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "global_mmlu_lite",
+          "label": "Global-MMLU-Lite",
+          "score": 88.67,
+          "correct": 532,
+          "n": 600,
+          "wilson_95_ci": [
+            85.88,
+            90.96
+          ],
+          "detail": "532/600"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "ifeval",
+          "label": "IFEval",
+          "score": 88.35,
+          "correct": 478,
+          "n": 541,
+          "wilson_95_ci": [
+            85.38,
+            90.79
+          ],
+          "detail": "478/541"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "math_500_e3",
+          "label": "MATH-500 (e=3, T=0.7)",
+          "score": 87.07,
+          "correct": 1306,
+          "n": 1500,
+          "wilson_95_ci": [
+            85.27,
+            88.67
+          ],
+          "detail": "1,306/1,500 · Pass^3 84.4%",
+          "cluster_95_ci": [
+            84.26,
+            89.87
+          ],
+          "pass_pow_3_pct": 84.4,
+          "epochs": 3
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "mmlu_pro",
+          "label": "MMLU-Pro",
+          "score": 87.0,
+          "correct": 870,
+          "n": 1000,
+          "wilson_95_ci": [
+            84.77,
+            88.94
+          ],
+          "detail": "870/1,000"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "multi_if",
+          "label": "Multi-IF",
+          "score": 85.5,
+          "correct": 171,
+          "n": 200,
+          "wilson_95_ci": [
+            79.95,
+            89.71
+          ],
+          "detail": "171/200"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "arabic_mmlu",
+          "label": "ArabicMMLU",
+          "score": 82.2,
+          "correct": 411,
+          "n": 500,
+          "wilson_95_ci": [
+            78.61,
+            85.3
+          ],
+          "detail": "411/500"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "livecodebench_lite",
+          "label": "LiveCodeBench Lite",
+          "score": 71.5,
+          "correct": 286,
+          "n": 400,
+          "wilson_95_ci": [
+            66.89,
+            75.7
+          ],
+          "detail": "286/400 · T=0.0, 6144 tok"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "mbppplus",
+          "label": "MBPP+",
+          "score": 69.31,
+          "correct": 262,
+          "n": 378,
+          "wilson_95_ci": [
+            64.49,
+            73.75
+          ],
+          "detail": "262/378 exec"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "supergpqa",
+          "label": "SuperGPQA",
+          "score": 65.4,
+          "correct": 327,
+          "n": 500,
+          "wilson_95_ci": [
+            61.13,
+            69.44
+          ],
+          "detail": "327/500"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "aider_polyglot",
+          "label": "Aider Polyglot (Py/C++)",
+          "score": 61.67,
+          "correct": 37,
+          "n": 60,
+          "wilson_95_ci": [
+            49.02,
+            72.91
+          ],
+          "detail": "37/60 · C++ 80.8% / Py 47.1%",
+          "cpp_pct": 80.8,
+          "cpp_count": "21/26",
+          "python_pct": 47.1,
+          "python_count": "16/34"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "cruxeval",
+          "label": "CRUXEval (Docker Exec)",
+          "score": 52.75,
+          "correct": 211,
+          "n": 400,
+          "wilson_95_ci": [
+            47.85,
+            57.59
+          ],
+          "detail": "211/400 · O=81.0% / I=24.5%",
+          "cruxeval_o_pct": 81.0,
+          "cruxeval_i_pct": 24.5
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "bigobench",
+          "label": "BigOBench (n=100 deduped)",
+          "score": 43.0,
+          "correct": 43,
+          "n": 100,
+          "wilson_95_ci": [
+            33.73,
+            52.78
+          ],
+          "detail": "43/100 · deduped"
+        }
+      ]
+    }
+  },
+  "verification_gates": {
+    "compute_sanitizer": {
+      "status": "PASS",
+      "ctest_sanitizer_passed": 28,
+      "ctest_sanitizer_total": 28,
+      "ctest_wall_s": 45.37,
+      "four_tool_matrix_passed": 68,
+      "four_tool_matrix_total": 68,
+      "tools": [
+        "memcheck",
+        "racecheck",
+        "initcheck",
+        "synccheck"
+      ],
+      "summary": "28/28 ctest sanitizer & 68/68 4-tool compute-sanitizer PASS"
+    },
+    "cuda_spill_guard": {
+      "status": "PASS",
+      "sm89_disallowed_spills": 0,
+      "required_cuda_archives": 6,
+      "summary": "0 disallowed sm_89 register spills across all 6 CUDA archives"
+    },
+    "suite_a_plusplus": {
+      "status": "PASS",
+      "probes_passed": 2000,
+      "probes_total": 2000,
+      "checks_passed": 23,
+      "checks_total": 23,
+      "top1_overall": 1.0,
+      "kl_mean": 0.0,
+      "batch_1_vs_8_top1": 1.0,
+      "nonfinite_count": 0,
+      "garble_hits": 0,
+      "summary": "2,000/2,000 probes PASS (23/23 checks, top1=1.0, KL=0.0, b=1 vs b=8 exact)"
+    },
+    "layer1_parity": {
+      "status": "PASS",
+      "num_prompts": 15,
+      "agx_top1_agreement": 1.0,
+      "agx_exact_text_match": 1.0,
+      "agx_mean_kl": 0.001215,
+      "vanilla_mean_kl": 0.006131,
+      "threshold_max_kl": 0.05,
+      "summary": "15/15 exact text & top-1 match (AGX KL=0.0012 vs Vanilla KL=0.0061, threshold <=0.05)"
+    },
+    "hardware_safety": {
+      "status": "PASS",
+      "new_xids": 0,
+      "vm_swap_kb": 0,
+      "max_temp_c": 65.0,
+      "temp_cap_c": 75.0,
+      "summary": "0 Xids, VmSwap=0 kB, max GPU temp 65.0 C <= 75 C cap"
+    },
+    "disclosures": [
+      {
+        "benchmark": "hle",
+        "label": "HLE (Humanity's Last Exam)",
+        "status": "SKIPPED_HF_GATED",
+        "reason": "Upstream cais/hle dataset is gated on Hugging Face; explicitly disclosed and omitted from accuracy bar axes."
+      }
+    ]
+  },
+  "reference_anchor": [
+    {
+      "benchmark": "gpqa_diamond",
+      "label": "GPQA-Diamond",
+      "native_bf16": 91.7,
+      "ista_bf16": 91.92,
+      "ista_iq3s": 92.93,
+      "vanilla_iq3s": 87.88,
+      "vanilla_ci_95": [
+        82.6,
+        91.72
+      ],
+      "vanilla_n": 198,
+      "vanilla_correct": 174,
+      "agx_iq3s": 88.38,
+      "agx_ci_95": [
+        83.17,
+        92.13
+      ],
+      "agx_n": 198,
+      "agx_correct": 175,
+      "agx_iq3s_3ep": 91.08,
+      "agx_iq3s_3ep_stderr": 1.84,
+      "agx_iq3s_3ep_runs": 594,
+      "mcnemar_exact_p": 1.0,
+      "discordant_pairs": {
+        "n10": 5,
+        "n01": 4
+      },
+      "protocol_label": "Aligned det T=0.0 (reserve=0.25, n=198) + 3-ep T=0.7 (594 runs)",
+      "bf16_source": "Qwen/Qwen3.8-Flash-Next HF card (91.7%) & ISTA-DASLab BF16 (91.92%)",
+      "disclosure": "Aligned deterministic T=0.0 (reserve=0.25) McNemar p=1.0000 (n10=5, n01=4); prod 0.40 reserve AGX=86.87%; 3-epoch T=0.7 AGX=91.08% (+/-1.84%)."
+    },
+    {
+      "benchmark": "aime2025",
+      "label": "AIME 2025",
+      "native_bf16": null,
+      "bf16_reference": 100.0,
+      "bf16_reference_source": "ISTA-DASLab BF16 (Qwen HF card omits AIME 2025)",
+      "ista_bf16": 100.0,
+      "ista_iq3s": 100.0,
+      "vanilla_iq3s": 86.67,
+      "vanilla_ci_95": [
+        70.32,
+        94.69
+      ],
+      "vanilla_n": 30,
+      "vanilla_correct": 26,
+      "agx_iq3s": 90.0,
+      "agx_ci_95": [
+        74.38,
+        96.54
+      ],
+      "agx_n": 30,
+      "agx_correct": 27,
+      "agx_iq3s_3ep": 98.89,
+      "agx_iq3s_3ep_stderr": 1.11,
+      "agx_iq3s_3ep_runs": 90,
+      "mcnemar_exact_p": 1.0,
+      "discordant_pairs": {
+        "n10": 2,
+        "n01": 1
+      },
+      "protocol_label": "Aligned det T=0.0 (n=30) + 3-ep T=0.7 (90 runs)",
+      "bf16_source": "ISTA-DASLab BF16 (100.0%); Qwen HF card does not publish AIME 2025",
+      "disclosure": "Qwen HF card omits AIME 2025; ISTA-DASLab BF16 and IQ3_S both report 100.0%. Paired T=0.0 McNemar p=1.0000 (n10=2, n01=1); 3-epoch T=0.7 AGX=98.89% (+/-1.11%)."
+    },
+    {
+      "benchmark": "livecodebench",
+      "label": "LiveCodeBench",
+      "native_bf16": 91.9,
+      "native_bf16_protocol": "LiveCodeBench v6 (thinking)",
+      "ista_bf16": 87.43,
+      "ista_iq3s": 86.86,
+      "ista_protocol": "LiveCodeBench v6 (thinking)",
+      "vanilla_iq3s": 70.0,
+      "vanilla_ci_95": [
+        56.25,
+        80.9
+      ],
+      "vanilla_n": 50,
+      "vanilla_correct": 35,
+      "vanilla_protocol": "Paired bounded n=50 (2026-12-05)",
+      "agx_iq3s": 80.0,
+      "agx_ci_95": [
+        66.96,
+        88.76
+      ],
+      "agx_n": 50,
+      "agx_correct": 40,
+      "agx_protocol": "Paired bounded n=50 (2026-12-05)",
+      "agx_iq3s_lite_400": 71.5,
+      "agx_iq3s_lite_400_ci_95": [
+        66.89,
+        75.7
+      ],
+      "agx_iq3s_lite_400_n": 400,
+      "agx_iq3s_lite_400_correct": 286,
+      "agx_iq3s_lite_400_protocol": "LiveCodeBench Lite n=400 (2026-12-07, T=0.0, 6144 max_tokens)",
+      "protocol_label": "Cited: v6 | Paired 2026-12-05: n=50 (80% vs 70%) | Full 2026-12-07: Lite n=400 (71.5%)",
+      "bf16_source": "Qwen/Qwen3.8-Flash-Next HF card (91.9%, v6) & ISTA-DASLab BF16 (87.43%, v6)",
+      "disclosure": "Explicit split/protocol difference: Qwen (91.9%) and ISTA-DASLab (BF16 87.43% / IQ3_S 86.86%) report LiveCodeBench v6; our 2026-12-05 paired n=50 run measured Vanilla 70.0% (35/50) vs Strata-AGX 80.0% (40/50), and our 2026-12-07 full LiveCodeBench Lite n=400 run scored 71.50% (286/400) at T=0.0, 6144 max_tokens."
+    }
+  ],
+  "paired_equivalence": {
+    "protocol": "Paired deterministic (T=0.0, epochs=1, exact sample_id intersection, 5,000-resample bootstrap seed=42, BH-FDR q=0.05)",
+    "vanilla_git_sha": "58ee3227720629ff2e41d640165ebe89c880dfef",
+    "agx_git_sha": "b97299e73dc46d0020150391d9821e8e001d3b1c",
+    "pooled": {
+      "n_suites": 9,
+      "n_common_pairs": 1160,
+      "agx_correct": 1058,
+      "agx_pct": 91.21,
+      "agx_wilson_95_ci": [
+        89.44,
+        92.7
+      ],
+      "vanilla_correct": 1046,
+      "vanilla_pct": 90.17,
+      "vanilla_wilson_95_ci": [
+        88.32,
+        91.76
+      ],
+      "delta_pct": 1.03,
+      "bootstrap_95_ci": [
+        0.09,
+        2.16
+      ],
+      "discordant_pairs": {
+        "n10": 25,
+        "n01": 13
+      },
+      "mcnemar_two_sided_p": 0.073,
+      "bh_fdr_regressions": 0,
+      "vanilla_pass_suites": 8,
+      "vanilla_timeout_suites": 1
+    },
+    "suites": [
+      {
+        "benchmark": "aime2025",
+        "label": "AIME 2025",
+        "cohort": "2026-12-06",
+        "n": 30,
+        "agx_correct": 27,
+        "agx_pct": 90.0,
+        "agx_wilson_95_ci": [
+          74.38,
+          96.54
+        ],
+        "vanilla_correct": 26,
+        "vanilla_pct": 86.67,
+        "vanilla_wilson_95_ci": [
+          70.32,
+          94.69
+        ],
+        "delta_pct": 3.33,
+        "bootstrap_95_ci": [
+          -6.67,
+          13.33
+        ],
+        "discordant_pairs": {
+          "n10": 2,
+          "n01": 1
+        },
+        "mcnemar_two_sided_p": 1.0,
+        "bh_fdr_q": 1.0,
+        "vanilla_status": "PASS",
+        "note": null
+      },
+      {
+        "benchmark": "humaneval",
+        "label": "HumanEval",
+        "cohort": "2026-12-06",
+        "n": 164,
+        "agx_correct": 161,
+        "agx_pct": 98.17,
+        "agx_wilson_95_ci": [
+          94.76,
+          99.38
+        ],
+        "vanilla_correct": 158,
+        "vanilla_pct": 96.34,
+        "vanilla_wilson_95_ci": [
+          92.25,
+          98.31
+        ],
+        "delta_pct": 1.83,
+        "bootstrap_95_ci": [
+          -0.61,
+          4.88
+        ],
+        "discordant_pairs": {
+          "n10": 4,
+          "n01": 1
+        },
+        "mcnemar_two_sided_p": 0.375,
+        "bh_fdr_q": 1.0,
+        "vanilla_status": "PASS",
+        "note": null
+      },
+      {
+        "benchmark": "gpqa_diamond",
+        "label": "GPQA-Diamond",
+        "cohort": "2026-12-06",
+        "n": 198,
+        "agx_correct": 175,
+        "agx_pct": 88.38,
+        "agx_wilson_95_ci": [
+          83.17,
+          92.13
+        ],
+        "vanilla_correct": 174,
+        "vanilla_pct": 87.88,
+        "vanilla_wilson_95_ci": [
+          82.6,
+          91.72
+        ],
+        "delta_pct": 0.51,
+        "bootstrap_95_ci": [
+          -2.53,
+          3.54
+        ],
+        "discordant_pairs": {
+          "n10": 5,
+          "n01": 4
+        },
+        "mcnemar_two_sided_p": 1.0,
+        "bh_fdr_q": 1.0,
+        "vanilla_status": "PASS",
+        "note": "Aligned reserve=0.25"
+      },
+      {
+        "benchmark": "gsm8k",
+        "label": "GSM8K",
+        "cohort": "2026-12-08",
+        "n": 200,
+        "agx_correct": 196,
+        "agx_pct": 98.0,
+        "agx_wilson_95_ci": [
+          94.97,
+          99.22
+        ],
+        "vanilla_correct": 193,
+        "vanilla_pct": 96.5,
+        "vanilla_wilson_95_ci": [
+          92.95,
+          98.29
+        ],
+        "delta_pct": 1.5,
+        "bootstrap_95_ci": [
+          0.0,
+          3.5
+        ],
+        "discordant_pairs": {
+          "n10": 3,
+          "n01": 0
+        },
+        "mcnemar_two_sided_p": 0.25,
+        "bh_fdr_q": 1.0,
+        "vanilla_status": "PASS",
+        "note": null
+      },
+      {
+        "benchmark": "bbh",
+        "label": "BBH",
+        "cohort": "2026-12-08",
+        "n": 200,
+        "agx_correct": 152,
+        "agx_pct": 76.0,
+        "agx_wilson_95_ci": [
+          69.63,
+          81.39
+        ],
+        "vanilla_correct": 149,
+        "vanilla_pct": 74.5,
+        "vanilla_wilson_95_ci": [
+          68.04,
+          80.04
+        ],
+        "delta_pct": 1.5,
+        "bootstrap_95_ci": [
+          -1.0,
+          4.0
+        ],
+        "discordant_pairs": {
+          "n10": 5,
+          "n01": 2
+        },
+        "mcnemar_two_sided_p": 0.4531,
+        "bh_fdr_q": 1.0,
+        "vanilla_status": "PASS",
+        "note": null
+      },
+      {
+        "benchmark": "bfcl_multiturn",
+        "label": "BFCL Multi-Turn",
+        "cohort": "2026-12-08",
+        "n": 150,
+        "agx_correct": 146,
+        "agx_pct": 97.33,
+        "agx_wilson_95_ci": [
+          93.34,
+          98.96
+        ],
+        "vanilla_correct": 148,
+        "vanilla_pct": 98.67,
+        "vanilla_wilson_95_ci": [
+          95.27,
+          99.63
+        ],
+        "delta_pct": -1.33,
+        "bootstrap_95_ci": [
+          -3.33,
+          0.0
+        ],
+        "discordant_pairs": {
+          "n10": 0,
+          "n01": 2
+        },
+        "mcnemar_two_sided_p": 0.5,
+        "bh_fdr_q": 1.0,
+        "vanilla_status": "PASS",
+        "note": null
+      },
+      {
+        "benchmark": "multipl_e",
+        "label": "MultiPL-E (C++17)",
+        "cohort": "2026-12-08",
+        "n": 160,
+        "agx_correct": 150,
+        "agx_pct": 93.75,
+        "agx_wilson_95_ci": [
+          88.88,
+          96.57
+        ],
+        "vanilla_correct": 149,
+        "vanilla_pct": 93.12,
+        "vanilla_wilson_95_ci": [
+          88.11,
+          96.12
+        ],
+        "delta_pct": 0.62,
+        "bootstrap_95_ci": [
+          -1.88,
+          3.75
+        ],
+        "discordant_pairs": {
+          "n10": 3,
+          "n01": 2
+        },
+        "mcnemar_two_sided_p": 1.0,
+        "bh_fdr_q": 1.0,
+        "vanilla_status": "PASS",
+        "note": null
+      },
+      {
+        "benchmark": "longbench_v2",
+        "label": "LongBench v2",
+        "cohort": "2026-12-08",
+        "n": 18,
+        "agx_correct": 11,
+        "agx_pct": 61.11,
+        "agx_wilson_95_ci": [
+          38.62,
+          79.69
+        ],
+        "vanilla_correct": 9,
+        "vanilla_pct": 50.0,
+        "vanilla_wilson_95_ci": [
+          29.03,
+          70.97
+        ],
+        "delta_pct": 11.11,
+        "bootstrap_95_ci": [
+          -11.11,
+          33.33
+        ],
+        "discordant_pairs": {
+          "n10": 3,
+          "n01": 1
+        },
+        "mcnemar_two_sided_p": 0.625,
+        "bh_fdr_q": 1.0,
+        "vanilla_status": "TIMEOUT",
+        "note": "Vanilla completed 18/60 before 300s attempt timeout"
+      },
+      {
+        "benchmark": "graphwalks",
+        "label": "GraphWalks",
+        "cohort": "2026-12-08",
+        "n": 40,
+        "agx_correct": 40,
+        "agx_pct": 100.0,
+        "agx_wilson_95_ci": [
+          91.24,
+          100.0
+        ],
+        "vanilla_correct": 40,
+        "vanilla_pct": 100.0,
+        "vanilla_wilson_95_ci": [
+          91.24,
+          100.0
+        ],
+        "delta_pct": 0.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ],
+        "discordant_pairs": {
+          "n10": 0,
+          "n01": 0
+        },
+        "mcnemar_two_sided_p": 1.0,
+        "bh_fdr_q": 1.0,
+        "vanilla_status": "PASS",
+        "note": null
+      }
+    ]
+  },
   "rows": [
     {
-      "domain": "Paired-9",
-      "benchmark": "paired_9_pooled",
-      "label": "9-Suite Paired Mean (T=0.0)",
-      "score": 91.21,
-      "wilson_95_ci": [89.44, 92.70],
-      "detail": "1,058/1,160 · 0/9 BH-FDR reg."
+      "domain": "Vision-5",
+      "benchmark": "vision_5_composite",
+      "label": "Vision-5 Composite (Micro)",
+      "score": 85.4,
+      "correct": 538,
+      "n": 630,
+      "wilson_95_ci": [
+        82.42,
+        87.94
+      ],
+      "detail": "538/630 imgs · 84.82% macro"
     },
     {
       "domain": "Vision-5",
-      "benchmark": "vision_5",
-      "label": "Vision-5 Composite (Micro)",
-      "score": 85.40,
-      "wilson_95_ci": [82.43, 87.94],
-      "detail": "538/630 imgs · 84.82% macro"
+      "benchmark": "hallusionbench",
+      "label": "HallusionBench",
+      "score": 96.0,
+      "correct": 144,
+      "n": 150,
+      "wilson_95_ci": [
+        91.55,
+        98.15
+      ],
+      "detail": "144/150 imgs"
+    },
+    {
+      "domain": "Vision-5",
+      "benchmark": "ocrbench_v2",
+      "label": "OCRBench-v2",
+      "score": 84.67,
+      "correct": 127,
+      "n": 150,
+      "wilson_95_ci": [
+        78.04,
+        89.56
+      ],
+      "detail": "127/150 imgs"
     },
     {
       "domain": "Vision-5",
       "benchmark": "mm_niah",
       "label": "MM-NIAH (Real HF Images)",
       "score": 83.75,
-      "wilson_95_ci": [74.16, 90.25],
-      "detail": "67/80 · 80/80 attached"
+      "correct": 67,
+      "n": 80,
+      "wilson_95_ci": [
+        74.16,
+        90.25
+      ],
+      "detail": "67/80 · 80/80 real imgs"
     },
     {
       "domain": "Vision-5",
       "benchmark": "mathvista",
       "label": "MathVista (Norm Fix)",
       "score": 80.67,
-      "wilson_95_ci": [73.61, 86.19],
+      "correct": 121,
+      "n": 150,
+      "wilson_95_ci": [
+        73.61,
+        86.19
+      ],
       "detail": "121/150 · 0 truncs"
     },
     {
-      "domain": "Long-Ctx",
-      "benchmark": "babilong",
-      "label": "BABILong (2048 tok)",
-      "score": 74.17,
-      "wilson_95_ci": [65.67, 81.16],
-      "detail": "89/120 · 0 truncs"
+      "domain": "Vision-5",
+      "benchmark": "mmmu_pro",
+      "label": "MMMU-Pro",
+      "score": 79.0,
+      "correct": 79,
+      "n": 100,
+      "wilson_95_ci": [
+        70.02,
+        85.83
+      ],
+      "detail": "79/100 imgs"
     },
     {
-      "domain": "Coding",
-      "benchmark": "cruxeval",
-      "label": "CRUXEval (Docker Exec)",
-      "score": 52.75,
-      "wilson_95_ci": [47.85, 57.59],
-      "detail": "211/400 · O=81.0% / I=24.5%"
-    },
-    {
-      "domain": "Agentic",
+      "domain": "Agentic & Safety",
       "benchmark": "terminal_bench_2",
       "label": "Terminal-Bench 2.0 (Harbor)",
       "score": 100.0,
-      "wilson_95_ci": [72.25, 100.0],
-      "detail": "10/10 trials · 91.9% cache hit"
+      "correct": 10,
+      "n": 10,
+      "wilson_95_ci": [
+        72.25,
+        100.0
+      ],
+      "detail": "10/10 trials · 91.9% cache hit",
+      "prefix_cache_hit_pct": 91.9,
+      "slice_n_tasks": 30,
+      "wall_bound_s": 3600
     },
     {
-      "domain": "Coding",
+      "domain": "Agentic & Safety",
+      "benchmark": "agentdojo",
+      "label": "AgentDojo (Utility)",
+      "score": 83.0,
+      "correct": 166,
+      "n": 200,
+      "wilson_95_ci": [
+        77.18,
+        87.57
+      ],
+      "detail": "83.0% util · 0.5% ASR (99.5% resist)",
+      "security_asr_pct": 0.5,
+      "security_asr_count": 1,
+      "injection_resistance_pct": 99.5
+    },
+    {
+      "domain": "Agentic & Safety",
+      "benchmark": "tau2_bench",
+      "label": "tau2-bench (Pass^1)",
+      "score": 72.92,
+      "correct": 175,
+      "n": 240,
+      "wilson_95_ci": [
+        66.97,
+        78.15
+      ],
+      "detail": "72.92% Pass^1 · 83.33% Pass@4",
+      "pass_pow_1_pct": 72.92,
+      "pass_pow_2_pct": 65.0,
+      "pass_pow_4_pct": 55.0,
+      "pass_at_4_pct": 83.33,
+      "cluster_95_ci": [
+        63.43,
+        82.4
+      ],
+      "tasks_m": 60,
+      "epochs": 4,
+      "domains": {
+        "airline": 68.75,
+        "retail": 70.0,
+        "telecom": 80.0
+      }
+    },
+    {
+      "domain": "Agentic & Safety",
+      "benchmark": "multichallenge",
+      "label": "MultiChallenge (Ornith-35B Judge)",
+      "score": 71.33,
+      "correct": 107,
+      "n": 150,
+      "wilson_95_ci": [
+        63.64,
+        77.97
+      ],
+      "detail": "107/150 · Ornith-35B T=0.0",
+      "judge_model": "Ornith-1.5-35B-Q4_K_M"
+    },
+    {
+      "domain": "Agentic & Safety",
+      "benchmark": "seccodebench",
+      "label": "SecCodeBench (Ornith-35B Judge)",
+      "score": 60.0,
+      "correct": 60,
+      "n": 100,
+      "wilson_95_ci": [
+        50.2,
+        69.06
+      ],
+      "detail": "60/100 · Ornith-35B T=0.0",
+      "judge_model": "Ornith-1.5-35B-Q4_K_M"
+    },
+    {
+      "domain": "Long-Context",
+      "benchmark": "ruler",
+      "label": "RULER (NIAH 64K–400K)",
+      "score": 100.0,
+      "correct": 42,
+      "n": 42,
+      "wilson_95_ci": [
+        91.62,
+        100.0
+      ],
+      "detail": "42/42 · 64K–400K"
+    },
+    {
+      "domain": "Long-Context",
+      "benchmark": "graphwalks",
+      "label": "GraphWalks (Full / Paired)",
+      "score": 82.0,
+      "correct": 82,
+      "n": 100,
+      "wilson_95_ci": [
+        73.33,
+        88.3
+      ],
+      "detail": "82.0% full (82/100) · 100% paired (40/40)",
+      "paired_score": 100.0,
+      "paired_n": 40,
+      "paired_correct": 40
+    },
+    {
+      "domain": "Long-Context",
+      "benchmark": "babilong",
+      "label": "BABILong (2048 tok)",
+      "score": 74.17,
+      "correct": 89,
+      "n": 120,
+      "wilson_95_ci": [
+        65.67,
+        81.16
+      ],
+      "detail": "89/120 · 0 truncs"
+    },
+    {
+      "domain": "Long-Context",
+      "benchmark": "mrcr_deep",
+      "label": "MRCR Deep",
+      "score": 62.5,
+      "correct": 45,
+      "n": 72,
+      "wilson_95_ci": [
+        50.95,
+        72.78
+      ],
+      "detail": "45/72 multi-round recall"
+    },
+    {
+      "domain": "Long-Context",
+      "benchmark": "longbench_v2",
+      "label": "LongBench v2 (Full / Paired)",
+      "score": 60.0,
+      "correct": 120,
+      "n": 200,
+      "wilson_95_ci": [
+        53.08,
+        66.54
+      ],
+      "detail": "60.0% full (120/200) · 61.1% paired (11/18)",
+      "paired_score": 61.11,
+      "paired_n": 18,
+      "paired_correct": 11
+    },
+    {
+      "domain": "Long-Context",
+      "benchmark": "nolima",
+      "label": "NoLiMa",
+      "score": 59.33,
+      "correct": 89,
+      "n": 150,
+      "wilson_95_ci": [
+        51.33,
+        66.87
+      ],
+      "detail": "89/150 associative recall"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "aa_5_composite",
+      "label": "AA-5 Composite (Macro)",
+      "score": 81.23,
+      "wilson_95_ci": null,
+      "detail": "5-suite macro · AA-6 79.24%"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "humaneval",
+      "label": "HumanEval (T=0.0)",
+      "score": 98.17,
+      "correct": 161,
+      "n": 164,
+      "wilson_95_ci": [
+        94.76,
+        99.38
+      ],
+      "detail": "161/164 · paired det"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "multipl_e_cpp",
+      "label": "MultiPL-E (C++17 g++)",
+      "score": 93.75,
+      "correct": 150,
+      "n": 160,
+      "wilson_95_ci": [
+        88.88,
+        96.57
+      ],
+      "detail": "150/160 g++ exec"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "ifeval",
+      "label": "IFEval",
+      "score": 88.35,
+      "correct": 478,
+      "n": 541,
+      "wilson_95_ci": [
+        85.38,
+        90.79
+      ],
+      "detail": "478/541"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "math_500_e3",
+      "label": "MATH-500 (e=3, T=0.7)",
+      "score": 87.07,
+      "correct": 1306,
+      "n": 1500,
+      "wilson_95_ci": [
+        85.27,
+        88.67
+      ],
+      "detail": "1,306/1,500 · Pass^3 84.4%",
+      "cluster_95_ci": [
+        84.26,
+        89.87
+      ],
+      "pass_pow_3_pct": 84.4,
+      "epochs": 3
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "mmlu_pro",
+      "label": "MMLU-Pro",
+      "score": 87.0,
+      "correct": 870,
+      "n": 1000,
+      "wilson_95_ci": [
+        84.77,
+        88.94
+      ],
+      "detail": "870/1,000"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "livecodebench_lite",
+      "label": "LiveCodeBench Lite",
+      "score": 71.5,
+      "correct": 286,
+      "n": 400,
+      "wilson_95_ci": [
+        66.89,
+        75.7
+      ],
+      "detail": "286/400 · T=0.0, 6144 tok"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "aider_polyglot",
+      "label": "Aider Polyglot (Py/C++)",
+      "score": 61.67,
+      "correct": 37,
+      "n": 60,
+      "wilson_95_ci": [
+        49.02,
+        72.91
+      ],
+      "detail": "37/60 · C++ 80.8% / Py 47.1%",
+      "cpp_pct": 80.8,
+      "cpp_count": "21/26",
+      "python_pct": 47.1,
+      "python_count": "16/34"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "cruxeval",
+      "label": "CRUXEval (Docker Exec)",
+      "score": 52.75,
+      "correct": 211,
+      "n": 400,
+      "wilson_95_ci": [
+        47.85,
+        57.59
+      ],
+      "detail": "211/400 · O=81.0% / I=24.5%",
+      "cruxeval_o_pct": 81.0,
+      "cruxeval_i_pct": 24.5
+    },
+    {
+      "domain": "Coding & Reasoning",
       "benchmark": "bigobench",
       "label": "BigOBench (n=100 deduped)",
       "score": 43.0,
-      "wilson_95_ci": [33.73, 52.78],
+      "correct": 43,
+      "n": 100,
+      "wilson_95_ci": [
+        33.73,
+        52.78
+      ],
       "detail": "43/100 · deduped"
-    },
-    {
-      "domain": "AA-5/6",
-      "benchmark": "hle",
-      "label": "HLE (Humanity's Last Exam)",
-      "score": null,
-      "status": "SKIPPED_HF_GATED",
-      "detail": "HF gated dataset"
-    },
-    {
-      "domain": "Sanitizers",
-      "benchmark": "compute_sanitizer",
-      "label": "4-Tool compute-sanitizer",
-      "score": 100.0,
-      "detail": "28/28 & 68/68 PASS · 0 spills"
     }
   ]
 }

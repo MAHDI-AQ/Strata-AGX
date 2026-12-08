@@ -15,12 +15,37 @@ import html
 import importlib
 import json
 import math
+import re
 import shutil
 import subprocess
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlparse
+
+try:
+    from benchmarks.eval_harness.showcase_charts import (
+        CANONICAL_WIDTH,
+        THEMES as SHOWCASE_THEMES,
+        generate_showcase_charts,
+        rasterize_html_to_png,
+        render_frontier_capability_bento_html,
+        render_quality_anchor_and_paired_forest_html,
+        render_serving_goodput_and_footprint_html,
+        render_serving_prefill_and_latency_html,
+    )
+except ImportError:
+    from showcase_charts import (  # type: ignore[no-redef]
+        CANONICAL_WIDTH,
+        THEMES as SHOWCASE_THEMES,
+        generate_showcase_charts,
+        rasterize_html_to_png,
+        render_frontier_capability_bento_html,
+        render_quality_anchor_and_paired_forest_html,
+        render_serving_goodput_and_footprint_html,
+        render_serving_prefill_and_latency_html,
+    )
 
 SCHEMA_VERSION = "agx-provenance-manifest/v1"
 SCHEMA_VERSION_V2 = "agx-provenance-manifest/v2"
@@ -28,10 +53,10 @@ SOURCES_SCHEMA_V2 = "agx-cited-sources/v2"
 
 FOUR_WAY_ARMS: tuple[str, ...] = ("native_bf16", "ista_iq3s", "vanilla_iq3s", "agx_iq3s")
 FOUR_WAY_ARM_META: dict[str, tuple[str, str]] = {
-    "native_bf16": ("#10b981", "Native BF16"),
-    "ista_iq3s": ("#8b5cf6", "ISTA-DASLab IQ3_S"),
+    "native_bf16": ("#f59e0b", "Native BF16"),
+    "ista_iq3s": ("#a78bfa", "ISTA-DASLab IQ3_S"),
     "vanilla_iq3s": ("#64748b", "Vanilla Strata 58ee32277 (IQ3_S)"),
-    "agx_iq3s": ("#0ea5e9", "Strata-AGX (IQ3_S)"),
+    "agx_iq3s": ("#0ab887", "Strata-AGX (IQ3_S)"),
 }
 
 _BANNED_URL_FRAGMENTS = (
@@ -481,7 +506,7 @@ def _render_4way_quality_svg(
                 vals_for_scale.append(float(cell["ci"][0]))
 
     y_min, y_max = _compute_dynamic_y_range(vals_for_scale)
-    width = max(960, 140 + len(benches) * 165)
+    width = min(CANONICAL_WIDTH, max(960, 140 + len(benches) * 124))
     height = 470
     left, top, plot_w, plot_h = 68, 92, width - 104, 275
 
@@ -511,8 +536,8 @@ def _render_4way_quality_svg(
         )
 
     grp_w = plot_w / max(1, len(benches))
-    bar_w = min(32.0, max(18.0, (grp_w - 28.0) / 4.0))
-    gap = 6.0
+    gap = 4.0 if len(benches) > 6 else 6.0
+    bar_w = min(28.0, max(16.0, (grp_w - 22.0) / 4.0))
     total_grp_w = 4 * bar_w + 3 * gap
 
     for idx, bench in enumerate(benches):
@@ -1020,39 +1045,83 @@ def _render_serving_throughput_latency_svg(
     return "\n".join(lines) + "\n"
 
 
-def rasterize_svg_to_png(svg_path: Path, png_path: Path) -> Path:
-    """Deterministically rasterize an exact SVG to PNG; fails closed if no SVG rasterizer exists."""
+def _parse_svg_dimensions(svg_path: Path) -> tuple[int, int]:
+    """Extract exact integer (width, height) from an SVG's root tag or viewBox."""
+    text = svg_path.read_text(encoding="utf-8", errors="ignore")[:4096]
+    svg_tag_m = re.search(r"<svg\b[^>]*>", text, re.IGNORECASE | re.DOTALL)
+    tag = svg_tag_m.group(0) if svg_tag_m else text
+    w_m = re.search(r'\bwidth\s*=\s*["\']([0-9]+(?:\.[0-9]+)?)', tag)
+    h_m = re.search(r'\bheight\s*=\s*["\']([0-9]+(?:\.[0-9]+)?)', tag)
+    if w_m and h_m:
+        return max(1, int(round(float(w_m.group(1))))), max(1, int(round(float(h_m.group(1)))))
+    vb_m = re.search(
+        r'\bviewBox\s*=\s*["\']\s*[0-9.-]+[\s,]+[0-9.-]+[\s,]+([0-9]+(?:\.[0-9]+)?)[\s,]+([0-9]+(?:\.[0-9]+)?)',
+        tag,
+    )
+    if vb_m:
+        return max(1, int(round(float(vb_m.group(1))))), max(1, int(round(float(vb_m.group(2)))))
+    return CANONICAL_WIDTH, 680
+
+
+def rasterize_svg_to_png(svg_path: Path, png_path: Path, *, scale: int = 2) -> Path:
+    """Deterministically rasterize an exact SVG to PNG using exact SVG dimensions; fails closed if unavailable."""
     if not svg_path.is_file():
         raise FileNotFoundError(f"SVG not found for rasterization: {svg_path}")
 
+    svg_w, svg_h = _parse_svg_dimensions(svg_path)
+
     resvg_bin = shutil.which("resvg")
     if resvg_bin:
-        subprocess.run([resvg_bin, str(svg_path), str(png_path)], check=True)
+        subprocess.run([resvg_bin, "--zoom", str(scale), str(svg_path), str(png_path)], check=True)
         return png_path
 
     try:
         cairosvg = importlib.import_module("cairosvg")
-        cairosvg.svg2png(url=str(svg_path), write_to=str(png_path))
+        cairosvg.svg2png(url=str(svg_path), write_to=str(png_path), scale=scale)
         return png_path
     except ImportError:
         pass
 
-    edge_candidates = [
+    browser_candidates = [
+        shutil.which("chrome"),
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         shutil.which("msedge"),
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ]
-    edge_bin = next((c for c in edge_candidates if c and Path(c).is_file()), None)
-    if edge_bin:
+    browser_bin = next((c for c in browser_candidates if c and Path(c).is_file()), None)
+    if browser_bin:
         uri = svg_path.resolve().as_uri()
-        subprocess.run(
-            [edge_bin, "--headless", "--disable-gpu", f"--screenshot={png_path.resolve()}", "--window-size=1280,720", uri],
-            check=True,
-        )
+        tmp_profile = Path(tempfile.mkdtemp(prefix="agx_svg_raster_"))
+        try:
+            subprocess.run(
+                [
+                    browser_bin,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-sandbox",
+                    "--hide-scrollbars",
+                    f"--force-device-scale-factor={scale}",
+                    f"--window-size={svg_w},{svg_h}",
+                    f"--user-data-dir={tmp_profile}",
+                    f"--screenshot={png_path.resolve()}",
+                    uri,
+                ],
+                check=True,
+                timeout=45,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        finally:
+            shutil.rmtree(tmp_profile, ignore_errors=True)
         return png_path
 
     raise RuntimeError(
-        "No deterministic SVG->PNG rasterizer found (tried resvg, cairosvg, msedge). "
+        "No deterministic SVG->PNG rasterizer found (tried resvg, cairosvg, chrome, msedge). "
         "Failing closed instead of emitting a divergent fallback plot."
     )
 
@@ -1086,7 +1155,7 @@ def generate_charts(
 
     for fname, content in svg_specs:
         p = out_dir / fname
-        p.write_text(content, encoding="utf-8")
+        p.write_text(content, encoding="utf-8", newline="\n")
         written.append(p)
         if emit_png:
             png_path = out_dir / fname.replace(".svg", ".png")
@@ -1100,12 +1169,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--eval-dir", type=Path, default=None, help="Directory containing .eval zip archives")
     parser.add_argument("--manifests-in-dir", type=Path, default=None, help="Directory of pre-extracted JSON provenance manifests")
     parser.add_argument("--baselines", type=Path, default=None, help="JSON file of cited external baselines (v1 or v2)")
-    parser.add_argument("--serving-summary", type=Path, default=None, help="JSON file of parameterized tp_rows & lat_rows")
-    parser.add_argument("--frontier-summary", type=Path, default=None, help="Optional JSON file of multi-domain frontier rows")
+    parser.add_argument("--serving-summary", type=Path, default=None, help="JSON file of parameterized serving summary")
+    parser.add_argument("--frontier-summary", type=Path, default=None, help="Optional JSON file of multi-domain frontier summary")
     parser.add_argument("--out-dir", type=Path, default=Path("docs/assets"), help="Output directory for SVG/PNG charts")
     parser.add_argument("--manifest-out", type=Path, default=None, help="Optional combined JSON output path for manifests")
     parser.add_argument("--manifests-out-dir", type=Path, default=None, help="Optional directory to emit per-run <5 KB manifests")
     parser.add_argument("--emit-png", action="store_true", help="Deterministically rasterize generated SVGs to PNG (fails closed if unavailable)")
+    parser.add_argument("--showcase", action="store_true", help="Also generate 2026 Dark + Light Bento showcase @2x PNG charts")
+    parser.add_argument("--themes", default="dark,light", help="Comma-separated themes for --showcase (default: dark,light)")
     args = parser.parse_args(argv)
 
     manifests: list[dict[str, Any]] = []
@@ -1128,14 +1199,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.serving_summary is not None:
         serving_summary = json.loads(args.serving_summary.read_text(encoding="utf-8"))
 
-    frontier_summary: Any = None
+    frontier_raw: Any = None
+    frontier_rows: Any = None
     if args.frontier_summary is not None:
-        raw_f = json.loads(args.frontier_summary.read_text(encoding="utf-8"))
-        frontier_summary = raw_f.get("rows") if isinstance(raw_f, Mapping) else raw_f
+        frontier_raw = json.loads(args.frontier_summary.read_text(encoding="utf-8"))
+        frontier_rows = frontier_raw.get("rows") if isinstance(frontier_raw, Mapping) else frontier_raw
 
     if args.manifest_out is not None:
         args.manifest_out.parent.mkdir(parents=True, exist_ok=True)
-        args.manifest_out.write_text(json.dumps({"manifests": manifests}, indent=2) + "\n", encoding="utf-8")
+        args.manifest_out.write_text(json.dumps({"manifests": manifests}, indent=2) + "\n", encoding="utf-8", newline="\n")
     if args.manifests_out_dir is not None and manifests:
         write_provenance_manifests(manifests, args.manifests_out_dir)
 
@@ -1145,9 +1217,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.out_dir,
         serving_metrics=serving_summary,
         sources_v2=sources_v2,
-        frontier_summary=frontier_summary,
+        frontier_summary=frontier_rows,
         emit_png=args.emit_png,
     )
+    if args.showcase:
+        theme_list = [th.strip() for th in args.themes.split(",") if th.strip()]
+        written.extend(
+            generate_showcase_charts(
+                manifests,
+                args.out_dir,
+                serving_metrics=serving_summary if isinstance(serving_summary, Mapping) else None,
+                sources_v2=sources_v2,
+                frontier_summary=frontier_raw,
+                themes=theme_list,
+                emit_png=True,
+            )
+        )
     print(json.dumps({"manifests": len(manifests), "baselines": len(baselines), "charts": [str(p) for p in written]}, indent=2))
     return 0
 
