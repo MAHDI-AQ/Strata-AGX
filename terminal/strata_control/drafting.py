@@ -2258,15 +2258,20 @@ def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | 
         return _flag_value(mine, flag) or _flag_value(args, flag)
 
     mode = normalize(cfg.get("drafting"))
-    pack = option("--draft-model")
-    if not pack or (mode == "auto" and option("--draft") != "dflash2"):
+    cp = custom_pack(cfg)
+    pack = option("--draft-model") or (str(cp) if cp else None)
+    if not pack or (mode == "auto" and option("--draft") != "dflash2" and cp is None):
         return None
-    if mode == "auto":  # --draft dflash2 was given explicitly
+    if mode == "auto":  # --draft dflash2 or custom pack was given explicitly
         mode = "dflash2"
     if any(str(value or "").lower() in ("q4_lite", "qwen4exp_q4_lite") for value in
            (family, cfg.get("family"), cfg.get("geometry"), cfg.get("arch"), cfg.get("model_name"))):
         return mode
-    if cfg.get("exe") == "component:strata-q4-lite" or re.search(r"(?:^|/)qwen4-35b-a3b(?:$|[-_.])", str(cfg.get("model_name") or ""), re.I):
+    if is_qwen4_model(cfg.get("model_name"), family, args=args, cfg=cfg):
+        return mode
+    if (custom_tap(cfg) or option("--draft-tap")) == "block-input" and re.search(
+        r"(?:^|/|-)(?:qwen4-35b-a3b|qwen4)(?:$|[-_.])", str(cfg.get("model_name") or ""), re.I
+    ):
         return mode
     native = option("--native")
     directory = Path(cfg.get("cwd") or ".")
@@ -2319,7 +2324,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         if backend != "cuda" or form == FORM_NONE:
             cfg["args"] = strip_draft_flags(args)
             return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)
-        pack = _flag_value(args, "--draft-model")
+        pack = _flag_value(args, "--draft-model") or (str(cp) if (cp := custom_pack(cfg)) else None)
         head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
         vocab = None
         if not str(head).startswith("n") and not (_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp")):

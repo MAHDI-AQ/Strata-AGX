@@ -622,6 +622,7 @@ private:
     std::map<BatchKey, cudaGraphExec_t> exec_bm_, exec_bm_long_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     bool last_batch_sel_long_ = false;
     std::map<BatchKey, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
+    std::map<BatchKey, uint64_t> commit_bm_used_;   ///< last use of each captured commit graph (legacy_bkey LRU)
     std::map<BatchKey, int> bm_pinned_;      ///< in-flight pipelined group keys (launch -> deferred commit)
     bool batch_commit_pending_ = false;    ///< commit_slot_prefixes_async launched on cs_ awaiting wait
     bool batch_commit_need_sync_ = false;  ///< true when commit_bm_ was actually launched (not self-committed)
@@ -746,7 +747,11 @@ private:
         const auto it = bm_pinned_.find(k);
         if (it != bm_pinned_.end() && --it->second <= 0) bm_pinned_.erase(it);
     }
+    bool resolve_batch_launch_graphs(const int* rows, int S, int base, bool use_long,
+                                     cudaGraphExec_t& exec_out, cudaGraphExec_t& commit_out,
+                                     std::string& err) const;
     bool evict_batch_graph(const BatchKey& keep, bool& evicted, std::string& err);
+    friend struct VerifierCollapseTestPeer;
     /// cudaGraphInstantiate; out of VRAM, batch layouts other than `key` are evicted (LRU) until it fits, and then (a
     /// single-request window, `keep_t` > 0) the graphs of the other window sizes, largest first (#3702): a window size
     /// whose graph does not fit used to end the engine ("verify: instantiate: out of memory"); a freed size is captured

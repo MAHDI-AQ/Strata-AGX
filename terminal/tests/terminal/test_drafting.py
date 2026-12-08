@@ -1079,6 +1079,26 @@ class TheDownloadPlanListsIt(unittest.TestCase):
                 self.assertNotIn("dflash2", [p["kind"] for p in other.download_plan()["parts"]], "Auto on the Coder is the MTP: not offered")
 
 
+
+class Q4LiteExplicitDFlash2(unittest.TestCase):
+    def test_explicit_dflash2_for_q4_lite_with_block_input_tap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "q4_lite_dflash2.df2"
+            pack.write_bytes(b"DF2P\x01\x00\x00\x00\x00\x00\x00\x00")
+            cfg = {
+                "model_name": "qwen4-iq3xxs",
+                "drafting": "auto",
+                "args": ["--model", "qwen4-iq3xxs.strata", "--draft", "dflash2", "--draft-model", str(pack), "--draft-tap", "block-input"],
+            }
+            with mock.patch.object(drafting, "engine_form", return_value=drafting.FORM_FILE):
+                decision = drafting.apply(cfg, backend="cuda", data_dir=tmp)
+            self.assertEqual((decision.drafter, decision.note), ("dflash2", ""))
+            self.assertIn("--draft", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--draft") + 1], "dflash2")
+            self.assertIn("--draft-tap", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--draft-tap") + 1], "block-input")
+
+
 if __name__ == "__main__":
     unittest.main()
 

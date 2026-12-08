@@ -45,6 +45,133 @@ int check_cond(bool ok, const char* msg) {
 
 }  // namespace
 
+namespace strata::core {
+struct VerifierCollapseTestPeer {
+    static int run_cpu_checks() {
+        const char* prev = std::getenv("STRATA_GRAPH_KEY_COLLAPSE");
+        std::string prev_val = prev ? prev : "";
+#ifdef _WIN32
+        _putenv_s("STRATA_GRAPH_KEY_COLLAPSE", "1");
+#else
+        setenv("STRATA_GRAPH_KEY_COLLAPSE", "1", 1);
+#endif
+        Verifier v;
+        SessionState ss{};
+        SessionState s0{}, s1{};
+        v.ss_ = &ss;
+        v.slots_ = {&s0, &s1};
+        v.d_batch_step_meta_ = reinterpret_cast<strata::kernels::BatchStepMeta*>(0x1000);
+
+        const int rows[2] = {0, 1};
+        const int S = 2, base = 0;
+        const auto ckey = v.bkey(rows, S, base);
+        const auto lkey = v.legacy_bkey(rows, S, base);
+        bool ok = !(ckey == lkey);
+
+        auto* fake_exec = reinterpret_cast<cudaGraphExec_t>(0x2000);
+        auto* fake_commit = reinterpret_cast<cudaGraphExec_t>(0x3000);
+        v.exec_bm_[ckey] = fake_exec;
+
+        // Missing legacy_bkey in commit_bm_ (even if collapsed key is present) must fail pre-launch.
+        v.commit_bm_[ckey] = fake_commit;
+        cudaGraphExec_t out_exec = nullptr, out_commit = nullptr;
+        std::string err;
+        ok = ok && !v.resolve_batch_launch_graphs(rows, S, base, false, out_exec, out_commit, err);
+        ok = ok && (err == "verify: batch_launch without captured commit graph");
+        ok = ok && (out_exec == nullptr && out_commit == nullptr);
+
+        // Populating commit_bm_ with legacy_bkey resolves both exec and commit graphs cleanly.
+        v.commit_bm_.clear();
+        v.commit_bm_[lkey] = fake_commit;
+        err.clear();
+        ok = ok && v.resolve_batch_launch_graphs(rows, S, base, false, out_exec, out_commit, err);
+        ok = ok && (out_exec == fake_exec && out_commit == fake_commit);
+
+        v.exec_bm_.clear();
+        v.commit_bm_.clear();
+        v.d_batch_step_meta_ = nullptr;
+        v.slots_.clear();
+        v.ss_ = nullptr;
+
+#ifdef _WIN32
+        _putenv_s("STRATA_GRAPH_KEY_COLLAPSE", prev ? prev_val.c_str() : "");
+#else
+        if (prev) setenv("STRATA_GRAPH_KEY_COLLAPSE", prev_val.c_str(), 1);
+        else unsetenv("STRATA_GRAPH_KEY_COLLAPSE");
+#endif
+        return ok ? 0 : 1;
+    }
+
+    static int run_cuda_evict_check(cudaStream_t st) {
+        const char* prev = std::getenv("STRATA_GRAPH_KEY_COLLAPSE");
+        std::string prev_val = prev ? prev : "";
+#ifdef _WIN32
+        _putenv_s("STRATA_GRAPH_KEY_COLLAPSE", "1");
+#else
+        setenv("STRATA_GRAPH_KEY_COLLAPSE", "1", 1);
+#endif
+        auto make_empty_exec = []() -> cudaGraphExec_t {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t e = nullptr;
+            if (cudaGraphCreate(&g, 0) != cudaSuccess) return nullptr;
+            if (cudaGraphInstantiate(&e, g, nullptr, nullptr, 0) != cudaSuccess) e = nullptr;
+            cudaGraphDestroy(g);
+            return e;
+        };
+
+        Verifier v;
+        SessionState ss{};
+        SessionState s0{}, s1{};
+        v.ss_ = &ss;
+        v.slots_ = {&s0, &s1};
+        v.cs_ = st;
+        v.batch_graph_limit_ = 2;
+        v.d_batch_step_meta_ = reinterpret_cast<strata::kernels::BatchStepMeta*>(0x1000);
+
+        const int rows0[1] = {0}, rows1[1] = {1}, rows2[2] = {0, 1};
+        const auto ckey = v.bkey(rows0, 1, 0);
+        const auto lkey0 = v.legacy_bkey(rows0, 1, 0);
+        const auto lkey1 = v.legacy_bkey(rows1, 1, 1);
+        const auto lkey2 = v.legacy_bkey(rows2, 2, 0);
+
+        v.exec_bm_[ckey] = make_empty_exec();
+        v.bm_used_[ckey] = 1;
+        v.commit_bm_[lkey0] = make_empty_exec();
+        v.commit_bm_used_[lkey0] = 2;
+        v.commit_bm_[lkey1] = make_empty_exec();
+        v.commit_bm_used_[lkey1] = 3;
+
+        bool evicted = false;
+        std::string err;
+        bool ok = v.evict_batch_graph(lkey2, evicted, err);
+        ok = ok && evicted && v.commit_bm_.size() == 1 && v.commit_bm_.find(lkey0) == v.commit_bm_.end();
+
+        std::string drain_err;
+        (void) v.drain_retired_graphs(true, drain_err);
+        for (auto& kv : v.exec_bm_) if (kv.second) cudaGraphExecDestroy(kv.second);
+        for (auto& kv : v.commit_bm_) if (kv.second) cudaGraphExecDestroy(kv.second);
+        for (auto* ev : v.retire_event_pool_) if (ev) cudaEventDestroy(ev);
+        v.exec_bm_.clear();
+        v.commit_bm_.clear();
+        v.commit_bm_used_.clear();
+        v.bm_used_.clear();
+        v.retire_event_pool_.clear();
+        v.d_batch_step_meta_ = nullptr;
+        v.slots_.clear();
+        v.ss_ = nullptr;
+        v.cs_ = nullptr;
+
+#ifdef _WIN32
+        _putenv_s("STRATA_GRAPH_KEY_COLLAPSE", prev ? prev_val.c_str() : "");
+#else
+        if (prev) setenv("STRATA_GRAPH_KEY_COLLAPSE", prev_val.c_str(), 1);
+        else unsetenv("STRATA_GRAPH_KEY_COLLAPSE");
+#endif
+        return ok ? 0 : 1;
+    }
+};
+}  // namespace strata::core
+
 int main() {
     using namespace strata::kernels;
 
@@ -60,6 +187,9 @@ int main() {
     if (check_cond(strata::core::Verifier::batch_s_tier(16) == 16, "tier(16) == 16")) return 1;
     if (check_cond(alignof(BatchStepMeta) == 16 && alignof(BatchCommitMeta) == 16 &&
                        alignof(PairChainCtrl) == 16, "meta alignment"))
+        return 1;
+    if (check_cond(strata::core::VerifierCollapseTestPeer::run_cpu_checks() == 0,
+                   "batch_launch + STRATA_GRAPH_KEY_COLLAPSE=1 must resolve commit_bm_ via legacy_bkey"))
         return 1;
 
     int dev_count = 0;
@@ -470,6 +600,10 @@ int main() {
         cudaFree(d_pt0); cudaFree(d_pt1); cudaFree(d_step);
         cudaFree(d_k); cudaFree(d_v); cudaFree(d_qmeta); cudaFree(d_slot_qsa);
     }
+
+    if (check_cond(strata::core::VerifierCollapseTestPeer::run_cuda_evict_check(st) == 0,
+                   "evict_batch_graph must evict legacy_bkey commit_bm_ under STRATA_GRAPH_KEY_COLLAPSE=1"))
+        return 1;
 
     cudaStreamDestroy(st);
     std::printf("PASS: graph_key_collapse_test\n");
