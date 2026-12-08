@@ -8070,3 +8070,40 @@ class OpenAIModelOutputLimit(unittest.TestCase):
             self.assertEqual((m["limit"]["context"], m["limit"]["output"]), (8192, 8192 - CTX_SLACK))
         finally:
             self.svc.engine.max_context = CTX
+
+
+class GenerateBatchedEarlyCloseTest(unittest.TestCase):
+    """#137: gen.close() (GeneratorExit) in generate_batched during slot burst with pending BDONE must not raise UnboundLocalError on `same`."""
+
+    def test_early_close_with_pending_bdone_does_not_raise_unbound_local(self):
+        from serve.test_batch_admit import _make_engine
+        from serve.server import AdmitTicket
+
+        eng = _make_engine(batch=2)
+        eng.slot_busy[0] = True
+        eng.slot_q[0].put("BT 0 42")
+        eng.slot_q[0].put("BDONE 0 3 stop 10.0 20.0 0 0 0 0 0 0 0 0.0 0")
+
+        def fake_take_control(*args, **kwargs):
+            if False:
+                yield
+            return True
+
+        eng._take_control = fake_take_control
+
+        cancel = threading.Event()
+        ticket = AdmitTicket(None, cancel, [10, 11], 2, "", None, 8, eng.gen)
+        ticket.outcome = "cohort"
+        ticket.slot = 0
+        ticket.delta_prev_len = 0
+        ticket.delta_prev_crc = None
+        ticket.admit_done = None
+        cancel._strata_admit_ticket = ticket
+        cancel._strata_queue_deadline = None
+        cancel._strata_queue_started = None
+
+        gen = eng.generate_batched([10, 11], 8, {}, cancel)
+        tok = next(gen)
+        self.assertEqual(tok, 42)
+        gen.close()
+        self.assertFalse(eng.slot_busy[0])
