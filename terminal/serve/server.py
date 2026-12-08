@@ -13600,7 +13600,8 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
     """Opt-in (default OFF): STRATA_VISION_LAZY=1 makes the image reader elastic with a long idle
     (STRATA_VISION_IDLE_S, default 300 s) so a tool-image turn does not unload it on the next idle poll.
     When vision.gpu is True under STRATA_VISION_LAZY=1, pin strata-vision to Stage 2 (cuda_device=2) and
-    pass --vision-reserve-mib 1280 unless already overridden; when gpu is False, reserve stays untouched (0)."""
+    pass --vision-reserve-mib 1280 (strata-q4-lite) or --vram-reserve-mib 1280 (strata / strata-q4lite)
+    unless already overridden; when gpu is False, reserve stays untouched (0)."""
     if os.environ.get("STRATA_VISION_LAZY") != "1":
         return cfg
     try:
@@ -13611,9 +13612,10 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
     nv = {**v, "elastic": True, "elastic_idle_s": idle}
     if nv.get("gpu") is True:
         nv.setdefault("cuda_device", 2)
+        flag = "--vision-reserve-mib" if qwen4_kind.is_strata_build(cfg) else "--vram-reserve-mib"
         args = list(cfg.get("args") or [])
-        if "--vision-reserve-mib" not in args and not any(isinstance(a, str) and a.startswith("--vision-reserve-mib=") for a in args):
-            args += ["--vision-reserve-mib", "1280"]
+        if flag not in args and not any(isinstance(a, str) and a.startswith(f"{flag}=") for a in args):
+            args += [flag, "1280"]
             cfg["args"] = args
     cfg["vision"] = nv
     return cfg
