@@ -3864,7 +3864,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         bok = ok80 ? 1 : -1;
         v2_bin_ok[adev].store(bok, std::memory_order_release);
     }
-    if (bok > 0 && f16_sel == 3) {
+    if (bok > 0 && !pooled_fp16 && f16_sel == 3) {
         const int64_t per_v2 = (int64_t) TC_NB * TC2_ITER;
         const int64_t btiles_v2 = (reach + per_v2 - 1) / per_v2;
         if (btiles_v2 <= 65535 && (nq + TC_QT - 1) / TC_QT <= 65535) {
@@ -3885,7 +3885,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             return true;
         }
     }
-    if (bok > 0 && (f16_sel == 1 || f16_sel == 2)) {
+    if (bok > 0 && !pooled_fp16 && (f16_sel == 1 || f16_sel == 2)) {
         const int64_t per_f16 = (int64_t) TCF_NB * TCF_ITER;
         const int64_t btiles_f16 = (reach + per_f16 - 1) / per_f16;
         if (btiles_f16 <= 65535 && (nq + TCF_QT - 1) / TCF_QT <= 65535) {
@@ -3912,7 +3912,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     }
     const int64_t per_v2 = (int64_t) TC_NB * TC2_ITER;
     const int64_t btiles_v2 = (reach + per_v2 - 1) / per_v2;
-    if (bok > 0 && tc_v2_on && btiles_v2 <= 65535) {
+    if (bok > 0 && !pooled_fp16 && tc_v2_on && btiles_v2 <= 65535) {
         static std::atomic<bool> carve_v2[64];
         if (!carve_v2[adev].load(std::memory_order_acquire)) {
             cudaFuncSetAttribute(block_scores_tc_v2_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
