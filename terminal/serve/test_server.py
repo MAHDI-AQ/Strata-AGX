@@ -7538,7 +7538,24 @@ class ApplyVisionLazyEnvTests(unittest.TestCase):
             self.assertTrue(out["vision"]["elastic"])
             self.assertEqual(out["vision"]["elastic_idle_s"], 300.0)
             self.assertEqual(out["vision"]["cuda_device"], 2)
+            self.assertEqual(out["args"][-2:], ["--vram-reserve-mib", "1280"])
+
+    def test_gpu_true_q4_strata_uses_vision_reserve(self):
+        from serve.server import apply_vision_lazy_env
+        cfg = {"vision": {"gpu": True}, "args": []}
+        with unittest.mock.patch("serve.qwen4_kind.is_strata_build", return_value=True),              unittest.mock.patch.dict(os.environ, {"STRATA_VISION_LAZY": "1", "STRATA_VISION_IDLE_S": "300"}):
+            out = apply_vision_lazy_env(cfg)
+            self.assertEqual(out["vision"]["cuda_device"], 2)
             self.assertEqual(out["args"][-2:], ["--vision-reserve-mib", "1280"])
+
+    def test_gpu_true_respects_existing_reserve_flag(self):
+        from serve.server import apply_vision_lazy_env
+        for is_q4s, flag in ((False, "--vram-reserve-mib"), (True, "--vision-reserve-mib")):
+            for existing in ([flag, "512"], [f"{flag}=512"]):
+                cfg = {"vision": {"gpu": True}, "args": list(existing)}
+                with unittest.mock.patch("serve.qwen4_kind.is_strata_build", return_value=is_q4s),                      unittest.mock.patch.dict(os.environ, {"STRATA_VISION_LAZY": "1"}):
+                    out = apply_vision_lazy_env(cfg)
+                    self.assertEqual(out["args"], existing)
 
     def test_gpu_false_leaves_reserve_untouched(self):
         from serve.server import apply_vision_lazy_env

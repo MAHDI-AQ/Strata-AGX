@@ -145,12 +145,22 @@ class VisionLazySourceGuards(unittest.TestCase):
     def test_elastic_init_spawns_no_subprocess(self):
         at = [i for i, l in enumerate(self.lines) if l.strip() == "if not lazy and not self.elastic:"]
         self.assertTrue(at, "the elastic no-spawn guard is present")
-        self.assertTrue(any(self.lines[i + 1].strip() == "self._start()" for i in at),
-                        "_start() runs only when not lazy and not elastic")
+        self.assertTrue(
+            any(
+                any(self.lines[j].strip() == "self._start()" for j in range(i + 1, min(i + 4, len(self.lines))))
+                for i in at
+            ),
+            "_start() runs only when not lazy and not elastic",
+        )
 
     def test_health_reports_images_while_unloaded(self):
-        self.assertTrue(any('"images": self.vision is not None' in l for l in self.lines),
-                        "/health reports images from the reader's presence, not whether it is loaded")
+        self.assertTrue(any('"images": svc.has_vision()' in l for l in self.lines),
+                        "/health reports images via svc.has_vision()")
+        at = [i for i, l in enumerate(self.lines) if l.strip() == "def has_vision(self) -> bool:"]
+        self.assertTrue(at, "has_vision() is present")
+        body = "\n".join(self.lines[at[0]:at[0] + 6])
+        self.assertIn("if self.vision is not None:", body)
+        self.assertIn("return True", body)
 
     def test_lazy_env_is_wired_into_the_config(self):
         self.assertTrue(any("apply_vision_lazy_env(apply_vision_defaults(with_component_engine(cfg)))" in l
