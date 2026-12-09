@@ -5,6 +5,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/native_mmvq_il_v2.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/platform/memory.hpp"
@@ -481,7 +482,7 @@ void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_
         const bool il1 = use_il && strata::kernels::native_mmvq_il_supported(type_, HT, split_rows1_);
         if (il1) {
             if (HT >= 2) strata::kernels::native_q8_1_interleave(peer_xq_, peer_xil_, n_in_, HT, ps);
-            strata::kernels::native_mmvq_il(type_, peer_weights_, peer_xq_, peer_xil_, pl, n_in_, split_rows1_, HT, ps);
+            strata::kernels::native_mmvq_il_v2_dispatch(type_, peer_weights_, peer_xq_, peer_xil_, pl, n_in_, split_rows1_, HT, ps);
         } else {
             strata::kernels::native_mmvq(type_, peer_weights_, peer_xq_, pl, n_in_, split_rows1_, HT, ps);
         }
@@ -504,7 +505,7 @@ void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_
     const bool il0 = use_il && strata::kernels::native_mmvq_il_supported(type_, HT, split_rows0_);
     if (il0) {
         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq, xil, n_in_, HT, cs0);
-        strata::kernels::native_mmvq_il(type_, weights_, xq, xil, hl0, n_in_, split_rows0_, HT, cs0);
+        strata::kernels::native_mmvq_il_v2_dispatch(type_, weights_, xq, xil, hl0, n_in_, split_rows0_, HT, cs0);
     } else {
         strata::kernels::native_mmvq(type_, weights_, xq, hl0, n_in_, split_rows0_, HT, cs0);
     }
