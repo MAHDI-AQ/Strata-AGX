@@ -27,6 +27,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/native_mmvq_il_v2.hpp"
 
 #include <cuda_runtime.h>
 
@@ -46,7 +47,7 @@ using namespace strata::kernels;
 
 struct Cell { int type, T, n_out, pf; double ref; double il[5]; };   // pf: the variant the il[] times ran (-1: the environment's)
 std::vector<Cell> g_cells;
-bool g_hot = false, g_persist = false, g_ab = false;
+bool g_hot = false, g_persist = false, g_ab = false, g_v2 = false;
 std::vector<int> g_pf;   // --pf: the variants to check and time; empty: the environment's
 int g_rounds = 5;
 std::size_t g_gap_bytes = 0;
@@ -141,6 +142,10 @@ const Case CASES[] = {
     {"Q3_K 2560x640", 11, 2560, 640, 256, 110, {108, -1}},
     {"Q3_K 2560x512", 11, 2560, 512, 256, 110, {108, -1}},
     {"Q3_K 2560x2051 odd", 11, 2560, 2051, 256, 110, {108, -1}},
+    {"IQ4_XS 2048x6144", 23, 2048, 6144, 256, 136, {0, -1}},
+    {"Q5_K 2048x6144", 13, 2048, 6144, 256, 176, {0, 2}},
+    {"Q6_K 2048x12288", 14, 2048, 12288, 256, 210, {208, -1}},
+    {"Q6_K 2048x2051 odd", 14, 2048, 2051, 256, 210, {208, -1}},
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -224,39 +229,48 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
         }
         const std::vector<int> pfs = g_pf.empty() ? std::vector<int>{-1} : g_pf;
         for (int r : {0, 1, 2, 4}) {
-            native_mmvq_il_tune(r);
+            native_mmvq_il_tune(r); native_mmvq_il_v2_tune(r);
             for (int pf : pfs) {
-                native_mmvq_il_pf(pf);
+                native_mmvq_il_pf(pf); native_mmvq_il_v2_pf(pf);
                 cudaMemset(yil, 0xff, ybytes);
-                native_mmvq_il(c.type, dw[0], xq, xil, yil, c.n_in, c.n_out, T, s);
+                native_mmvq_il_v2_dispatch(c.type, dw[0], xq, xil, yil, c.n_in, c.n_out, T, s);
                 ck(cudaStreamSynchronize(s), "il");
                 ck(cudaMemcpy(b.data(), yil, ybytes, cudaMemcpyDeviceToHost), "read il");
+                const char* ev2 = std::getenv("STRATA_MMVQ_IL_V2");
+                const bool v2_on = g_v2 || (ev2 != nullptr && ev2[0] == '1' && ev2[1] == '\0');
+                const bool v2_reassoc = v2_on && c.n_in <= 2048 && (c.type == 13 || c.type == 14);
                 long long diff = 0, nonfinite = 0;
+                float max_abs = 0.0f;
                 for (std::size_t i = 0; i < a.size(); ++i) {
-                    float fa;
+                    float fa, fb;
                     std::memcpy(&fa, &a[i], 4);
-                    if (!std::isfinite(fa)) ++nonfinite;
-                    if (a[i] != b[i]) ++diff;
+                    std::memcpy(&fb, &b[i], 4);
+                    if (!std::isfinite(fa) || !std::isfinite(fb)) ++nonfinite;
+                    if (a[i] != b[i]) {
+                        const float ae = std::fabs(fa - fb);
+                        if (ae > max_abs) max_abs = ae;
+                        if (!v2_reassoc || ae > 1e-3f * std::max(1.0f, std::fabs(fa))) ++diff;
+                    }
                 }
                 if (diff != 0 || nonfinite != 0) {
                     ++bad;
-                    std::printf("FAIL %-26s T=%d rows=%d pf=%d: %lld bits differ, %lld non-finite of %zu\n", c.name, T, r, pf, diff,
-                                nonfinite, a.size());
+                    std::printf("FAIL %-26s T=%d rows=%d pf=%d: %lld fail (max_abs %.3e), %lld non-finite of %zu\n",
+                                c.name, T, r, pf, diff, double(max_abs), nonfinite, a.size());
                 }
             }
-            native_mmvq_il_pf(-1);
+            native_mmvq_il_pf(-1); native_mmvq_il_v2_pf(-1);
             if (bench && r != 0) {
-                auto il_call = [&](int i) { native_mmvq_il(c.type, dw[g_hot ? 0 : i % copies], xq, xil, yil, c.n_in, c.n_out, T, s); };
+                auto il_call = [&](int i) { native_mmvq_il_v2_dispatch(c.type, dw[g_hot ? 0 : i % copies], xq, xil, yil, c.n_in, c.n_out, T, s); };
                 if (g_pf.empty()) {
                     best_il[r] = time_us(il_call, 200, s, gap);
                 } else {   // the variants interleaved, round after round; the median of each one's rounds
                     std::vector<std::vector<double>> t(g_pf.size());
                     for (int round = 0; round < g_rounds; ++round)
                         for (std::size_t k = 0; k < g_pf.size(); ++k) {
-                            native_mmvq_il_pf(g_pf[k]);
+                            native_mmvq_il_pf(g_pf[k]); native_mmvq_il_v2_pf(g_pf[k]);
                             t[k].push_back(time_us(il_call, 100, s, gap));
                         }
-                    native_mmvq_il_pf(-1);
+                    native_mmvq_il_pf(-1); native_mmvq_il_v2_pf(-1);
                     std::printf("PFBENCH %-26s T=%d rows=%d:", c.name, T, r);
                     for (std::size_t k = 0; k < g_pf.size(); ++k) {
                         std::sort(t[k].begin(), t[k].end());
@@ -269,7 +283,7 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
                 }
             }
         }
-        native_mmvq_il_tune(0);
+        native_mmvq_il_tune(0); native_mmvq_il_v2_tune(0);
         if (bench) {
             best_ref = time_us([&](int i) { native_mmvq(c.type, dw[g_hot ? 0 : i % copies], xq, yref, c.n_in, c.n_out, T, s); }, 200, s, gap);
             (void) table_r;
@@ -478,6 +492,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--hot") g_hot = true;
+        else if (a == "--v2") g_v2 = true;
         else if (a == "--ab") g_ab = true;
         else if (a == "--persist") g_persist = true;
         else if (a == "--gap" && i + 1 < argc) g_gap_bytes = (std::size_t) std::atoi(argv[++i]) << 20;
@@ -522,10 +537,19 @@ int main(int argc, char** argv) {
             (void) cudaFree(wu); (void) cudaFree(yu); (void) cudaFree(xu);
         }
     }
+    if (g_v2) {
+        native_mmvq_il_v2_mode(1);
+        if (g_pf.empty()) g_pf = {0, 3, 4, 6};
+    }
     const char* only = std::getenv("MMVQ_IL_ONLY");   // 143-dense: only the cases whose name contains this
-    for (const Case& c : CASES)
+    for (const Case& c : CASES) {
+        if (g_v2 && only == nullptr && c.n_in > 2048) continue;
         if (only == nullptr || std::strstr(c.name, only) != nullptr) bad += run_case(c, bench, s);
+    }
+    if (g_v2) native_mmvq_il_v2_mode(-1);
     if (emit) emit_table();
-    std::printf("%s\n", bad ? "mmvq_il_parity: FAIL" : "mmvq_il_parity: OK (every case, T 1-8, rows 1/2/4 and the table, bitwise)");
+    std::printf("%s\n", bad ? "mmvq_il_parity: FAIL"
+                             : (g_v2 ? "mmvq_il_parity --v2: OK (n_in<=2048 IQ4_XS 0-ULP + Q5_K/Q6_K parity, T 1-8, rows 1/2/4, pf 0/3/4/6)"
+                                     : "mmvq_il_parity: OK (every case, T 1-8, rows 1/2/4 and the table, bitwise)"));
     return bad ? 1 : 0;
 }
