@@ -73707,6 +73707,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SH9_IQ3S",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/native_grouped_parity.cpp",
+     "line": 405,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/moe_sh9_q4.cuh",
+     "line": 422,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/native_grouped_parity.cpp",
+     "line": 408
+    },
+    {
+     "file": "engine/src/kernels/native_grouped_parity.cpp",
+     "line": 420
+    },
+    {
+     "file": "engine/src/kernels/native_grouped_parity.cpp",
+     "line": 425
+    },
+    {
+     "file": "engine/src/kernels/native_grouped_parity.cpp",
+     "line": 626
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in Lever C1: enable 9th-route Q8_0 shared expert folding (sh9) on sm_75+/sm_89 for IQ3_S (21) and IQ2_S (22) MoE layers (N=2048, FF=512, T<=8; default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SHARE_BATCH_ROPE",
    "backends": [
     "cuda-hip"
