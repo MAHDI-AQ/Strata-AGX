@@ -181,6 +181,54 @@ def _strip_markdown_fences(body: str) -> str:
     return "\n\n".join(blocks) if blocks else body
 
 
+def _extract_python_code_block(body: str, entry_point: str = "") -> str:
+    """Select the executable Python fenced block, avoiding trailing doctest/example fences."""
+    if "```" not in body:
+        return body
+    fenced: list[tuple[str, str]] = []
+    in_fence = False
+    cur_lang = ""
+    cur: list[str] = []
+    for ln in body.splitlines():
+        st = ln.strip()
+        if st.startswith("```"):
+            if in_fence:
+                fenced.append((cur_lang, "\n".join(cur)))
+                cur = []
+                cur_lang = ""
+                in_fence = False
+            else:
+                cur_lang = st[3:].strip().lower()
+                in_fence = True
+        elif in_fence:
+            cur.append(ln)
+    if not fenced:
+        return body
+    if entry_point:
+        ep_pat = re.compile(rf"(?m)^\s*(?:async\s+)?def\s+{re.escape(entry_point)}\s*\(")
+        ep_matches: list[str] = []
+        for _, blk in fenced:
+            if ep_pat.search(blk):
+                try:
+                    ast.parse(blk)
+                    ep_matches.append(blk)
+                except SyntaxError:
+                    pass
+        if ep_matches:
+            return ep_matches[-1]
+    py_valid: list[str] = []
+    for lang, blk in fenced:
+        if lang in ("", "python", "py") and blk.strip():
+            try:
+                ast.parse(blk)
+                py_valid.append(blk)
+            except SyntaxError:
+                pass
+    if py_valid:
+        return max(py_valid, key=len)
+    return _strip_markdown_fences(body)
+
+
 def score_mrcr_completion_deterministic(completion: str, expected_answer: str, required_prefix: str = "") -> bool:
     """Deterministic `openai/mrcr` exact/prefix-anchored disambiguation check (zero LLM judge)."""
     _, stripped, collapsed = extract_thinking_tokens_and_body(completion or "")
@@ -236,7 +284,7 @@ def score_python_code_pass_at_1(completion: str, test_harness_code: str, entry_p
     _, body, collapsed = extract_thinking_tokens_and_body(completion or "")
     if collapsed or not body:
         return False
-    code_text = _strip_markdown_fences(body)
+    code_text = _extract_python_code_block(body, entry_point=entry_point)
     script = f"{code_text}\n\n{test_harness_code}\n\nif 'check' in globals():\n    check({entry_point})\n"
 
     with tempfile.TemporaryDirectory(prefix="agx_exec_eval_") as tmp:
@@ -1708,7 +1756,7 @@ def score_livecodebench_stdin_stdout(
     _, body, collapsed = extract_thinking_tokens_and_body(completion or "")
     if collapsed or not body or not test_cases:
         return False
-    code_text = _strip_markdown_fences(body)
+    code_text = _extract_python_code_block(body)
     with tempfile.TemporaryDirectory(prefix="agx_lcb_eval_") as tmp:
         sol_file = Path(tmp) / "solution.py"
         sol_file.write_text(code_text, encoding="utf-8")

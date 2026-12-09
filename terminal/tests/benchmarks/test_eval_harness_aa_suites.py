@@ -233,6 +233,11 @@ class TestAAAndFrontierScorersAndTasks(unittest.TestCase):
         self.assertTrue(score_gpqa_diamond_choice("The spin is 0.", "0"))
 
         self.assertTrue(score_python_code_pass_at_1("```python\ndef square(n):\n    return n * n\n```", "def check(c):\n    assert c(4) == 16\n", "square"))
+        multi_block_sol = (
+            "## Solution\n\n```python\ndef square(n):\n    return n * n\n```\n\n"
+            "Example:\n```\n>>> square(4)\n16\n```\n"
+        )
+        self.assertTrue(score_python_code_pass_at_1(multi_block_sol, "def check(c):\n    assert c(4) == 16\n", "square"))
         self.assertTrue(score_livecodebench_stdin_stdout("```python\nn = int(input())\nprint(n + 1)\n```", [{"input": "5\n", "output": "6"}]))
         self.assertFalse(score_livecodebench_stdin_stdout("```python\nn = int(input())\nprint(n + 2)\n```", [{"input": "5\n", "output": "6"}]))
 
