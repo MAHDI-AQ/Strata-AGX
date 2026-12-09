@@ -402,8 +402,27 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
     };
     const char* prev_sh9 = std::getenv("STRATA_MOE_SH9");
     const std::string saved_sh9 = prev_sh9 ? prev_sh9 : "";
+    const char* prev_iq3s = std::getenv("STRATA_SH9_IQ3S");
+    const std::string saved_iq3s = prev_iq3s ? prev_iq3s : "";
+    set_env("STRATA_MOE_SH9", nullptr);
+    set_env("STRATA_SH9_IQ3S", "1");
+    if (!k::native_expert_sh9_enabled()) {
+        std::printf("  FAIL moe_sh9: native_expert_sh9_enabled() must be true when STRATA_SH9_IQ3S=1\n");
+        ++g_fail;
+    }
+    if (std::getenv("STRATA_EXP_MODE") == nullptr &&
+        (!k::native_expert_sh9_supported(21, 21, 2048, 512) || !k::native_expert_sh9_supported(22, 21, 2048, 512))) {
+        std::printf("  FAIL moe_sh9: 21/22 must be supported under STRATA_SH9_IQ3S=1 without STRATA_EXP_MODE\n");
+        ++g_fail;
+    }
     k::native_expert_set_mode(8, 0);
     set_env("STRATA_MOE_SH9", "1");
+    set_env("STRATA_SH9_IQ3S", "0");
+    if (k::native_expert_sh9_supported(21, 21, 2048, 512) || k::native_expert_sh9_supported(22, 22, 2048, 512)) {
+        std::printf("  FAIL moe_sh9: 21/22 must stay disabled when STRATA_SH9_IQ3S=0\n");
+        ++g_fail;
+    }
+    set_env("STRATA_SH9_IQ3S", "1");
 
     const std::pair<int, int> pairs[] = {
         {12, 13},
@@ -411,6 +430,7 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
         {13, 14}, {12, 14}, {14, 14},
 #endif
         {13, 13}, {8, 8},
+        {21, 21}, {22, 21}, {21, 22}, {22, 22},
     };
     const int n_embd = 2048, n_ff = 512, cap_groups = 64, cap_entries = 64;
     std::uniform_real_distribution<float> u(-0.5f, 0.5f);
@@ -603,6 +623,7 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
 
     k::native_expert_set_mode(-1, 0);
     set_env("STRATA_MOE_SH9", prev_sh9 ? saved_sh9.c_str() : nullptr);
+    set_env("STRATA_SH9_IQ3S", prev_iq3s ? saved_iq3s.c_str() : nullptr);
     cudaFree(d_xf); cudaFree(d_x); cudaFree(d_scratch); cudaFree(d_sh_hq);
     cudaFree(d_out0); cudaFree(d_out1); cudaFree(d_sh_out0); cudaFree(d_sh_out1);
     cudaFree(d_ref_gate); cudaFree(d_ref_up); cudaFree(d_ref_hq); cudaFree(d_sh_blob); cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);

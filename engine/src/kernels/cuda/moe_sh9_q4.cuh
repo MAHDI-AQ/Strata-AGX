@@ -418,12 +418,18 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
 #endif
 }
 
-inline bool moe_sh9_type_ok(int ty) {
+inline bool moe_sh9_iq3s_enabled() {
+    const char* v = std::getenv("STRATA_SH9_IQ3S");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+inline bool moe_sh9_type_ok(int ty, bool iq3s = false) {
     return ty == 12 || ty == 13
 #ifdef STRATA_Q6K_EXPERTS
         || ty == 14
 #endif
-        || ty == 8;
+        || ty == 8
+        || (iq3s && (ty == 21 || ty == 22));
 }
 
 }  // namespace
