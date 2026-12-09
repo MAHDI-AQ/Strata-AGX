@@ -9717,6 +9717,13 @@ bool lm_batch_dense_projs_on() {   // opt-in: batch dense projections & HC ops a
     }();
     return v;
 }
+bool lm_fused_fo_on() {   // opt-in: allow mp.fo[l] layers to use fused int8 kernels in layer-major walk even when mmq::built()
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_LM_FUSED_FO");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return v;
+}
 // VRAM left free while a prompt runs (the verify windows, the driver): 96 MiB when STRATA_PREFILL_LAYER_MAJOR=1 asked for the walk, 512 MiB when
 // it is on by default (a user who set nothing gets the wider margin)
 int64_t lm_margin_bytes(bool by_default) {
@@ -9747,9 +9754,9 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     const MmqPlan& mp = mmq_plan();
     // (a build without MMQ has no layer on MMQ: the layers the fused kernels cover are the plan's `fo` ones, which this walk takes the same way; a build with MMQ keeps
-    // its `fo` layers on the FP16 path in the walk as before)
+    // its `fo` layers on the FP16 path in the walk as before unless STRATA_LM_FUSED_FO=1 opts them into the fused int8 path)
     if (group_scratch || !lay.native || l < 0 || l >= (int64_t) mp.layer.size() || l >= (int64_t) lay.fmt.size()) return false;
-    if (!mp.layer[(size_t) l] && !(!mmq::built() && mp.any && mp.fo[(size_t) l])) return false;
+    if (!mp.layer[(size_t) l] && !((!mmq::built() || lm_fused_fo_on()) && mp.any && mp.fo[(size_t) l])) return false;
     const auto& f = lay.fmt[(size_t) l];
     if (f.had_gu || f.had_d || f.tail_off) return false;
     return fused::native_supported(f.gu_type, f.d_type);
@@ -9861,6 +9868,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
     bool fz = false;   // a layer's groups run on the fused kernels: the super-chunk's int8 rows (LmBufs::xa)
     for (int64_t l = 0; l < g.n_layers && !fz; ++l) fz = lm_fused_layer(l, m.group_cap > 0);
+    if (fz && !m.H) { why = "the fused MoE buffer is missing"; return 0; }
     const bool lm_bf16 = lm_handoff_bf16_enabled() && (next_ != nullptr || stage_lb_ > 0);
     const bool reuse_shared_bf16 = lm_bf16 && m.bf16_hand_dev != nullptr &&
                                    m.bf16_hand_dev_bytes >= (size_t) D * sizeof(uint16_t);
@@ -10585,7 +10593,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-        const bool fz_l = lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0);
+        const bool fz_l = lb.xa != nullptr && m.H != nullptr && m.GU != nullptr && m.Dm != nullptr && lm_fused_layer(l, m.group_cap > 0);
         // a layer MMQ does not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
