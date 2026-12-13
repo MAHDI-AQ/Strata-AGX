@@ -19444,6 +19444,89 @@ int main(int argc, char** argv) {
             return true;
         };
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
+#ifdef STRATA_Q4_OPT
+        struct StageLaunchPool {
+            int n_ = 0;
+            std::vector<std::thread> workers_;
+            std::mutex mu_;
+            std::condition_variable cv_work_;
+            std::condition_variable cv_done_;
+            bool stop_ = false;
+            uint64_t gen_ = 0;
+            int pending_ = 0;
+            int lo_ = 0;
+            int hi_ = 0;
+            std::function<bool(int, std::string&)> fn_;
+            std::vector<bool> ok_;
+            std::vector<std::string> errs_;
+
+            explicit StageLaunchPool(int n_stages) : n_(n_stages), ok_((size_t) n_stages, true), errs_((size_t) n_stages) {
+                workers_.reserve((size_t) n_);
+                for (int k = 0; k < n_; ++k) {
+                    workers_.emplace_back([this, k]() {
+                        uint64_t seen = 0;
+                        for (;;) {
+                            std::function<bool(int, std::string&)> fn;
+                            bool active = false;
+                            {
+                                std::unique_lock<std::mutex> lk(mu_);
+                                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen; });
+                                if (stop_) return;
+                                seen = gen_;
+                                active = k >= lo_ && k < hi_;
+                                if (active) fn = fn_;
+                            }
+                            if (active) {
+                                std::string e;
+                                const bool res = fn(k, e);
+                                std::lock_guard<std::mutex> lk(mu_);
+                                ok_[(size_t) k] = res;
+                                if (!res) errs_[(size_t) k] = std::move(e);
+                                if (--pending_ == 0) cv_done_.notify_one();
+                            }
+                        }
+                    });
+                }
+            }
+            ~StageLaunchPool() {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    stop_ = true;
+                }
+                cv_work_.notify_all();
+                for (auto& w : workers_) if (w.joinable()) w.join();
+            }
+            bool run(int lo, int hi, const std::function<bool(int, std::string&)>& fn, std::string& err) {
+                if (hi <= lo) return true;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    lo_ = lo;
+                    hi_ = hi;
+                    fn_ = fn;
+                    pending_ = hi - lo;
+                    for (int k = lo; k < hi; ++k) { ok_[(size_t) k] = true; errs_[(size_t) k].clear(); }
+                    ++gen_;
+                }
+                cv_work_.notify_all();
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_done_.wait(lk, [&]() { return pending_ == 0; });
+                    for (int k = lo; k < hi; ++k) {
+                        if (!ok_[(size_t) k]) { err = errs_[(size_t) k]; return false; }
+                    }
+                }
+                return true;
+            }
+        };
+        static const bool q4_par_launch_on = [] {
+            if (!strata::core::q4_opt_enabled()) return false;
+            const char* v = std::getenv("STRATA_Q4_GRAPH_PARALLEL_LAUNCH");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        std::unique_ptr<StageLaunchPool> q4_stage_pool;
+        const int q4_n_pipe = (int) stages.size() + 1;
+        if (q4_par_launch_on && q4_n_pipe > 1) q4_stage_pool = std::make_unique<StageLaunchPool>(q4_n_pipe);
+#endif
         // What an idle slot holds (the conversation it decoded last: its sessions, its draft K/V and its checkpoints)
         // goes to the parked conversations before an admission overwrites it.  The main session was parked with that
         // conversation's prompt only (the admission's copy), so the reply the slot decoded lives nowhere else: without
@@ -20758,6 +20841,16 @@ int main(int argc, char** argv) {
                 }
             }
             // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
+#ifdef STRATA_Q4_OPT
+            if (q4_stage_pool && !G.forced && n_pipe > 1) {
+                if (!q4_stage_pool->run(0, n_pipe, [&](int sk, std::string& serr) {
+                        return stage_verifier(sk).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, serr);
+                    }, err)) {
+                    serve_printf("ERR %s\n", err.c_str());
+                    return false;
+                }
+            } else
+#endif
             for (int k = 0; k < n_pipe && !G.forced; ++k)
                 if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
                     serve_printf("ERR %s\n", err.c_str());
@@ -21424,6 +21517,35 @@ int main(int argc, char** argv) {
                         idle_prev[(size_t) t] = {p[0], p[1]};
                     }
                 }
+#ifdef STRATA_Q4_OPT
+                int q4_end_nk = k + 1;
+                if (q4_stage_pool && pmtp && !G.fixed && !G.forced && batch_handoff && stage_verifier(k).publishes_handoff()) {
+                    while (q4_end_nk < n_pipe && stage_group[(size_t) q4_end_nk] < 0) ++q4_end_nk;
+                }
+                if (q4_end_nk - k > 1) {
+                    for (int nk = k + 1; nk < q4_end_nk; ++nk) {
+                        if (batch_telemetry_enabled) stage_in_flight.launch(nk, Clock::now());
+                    }
+                    if (!q4_stage_pool->run(k, q4_end_nk, [&](int sk, std::string& serr) {
+                            return stage_verifier(sk).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, serr);
+                        }, err)) {
+                        serve_printf("ERR %s\n", err.c_str());
+                        return false;
+                    }
+                    for (int nk = k; nk < q4_end_nk; ++nk) {
+                        p4.launched(nk, pick, p4_l0);
+                        stage_group[(size_t) nk] = pick;
+                        if (conc_serving) {
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            if (bell_waiting.load(std::memory_order_relaxed)) {
+                                std::lock_guard<std::mutex> lk(bell_mu);
+                                bell_cv.notify_one();
+                            }
+                        }
+                    }
+                    goto q4_after_parallel_launch;
+                }
+#endif
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
                     serve_printf("ERR %s\n", err.c_str());
@@ -21476,6 +21598,9 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+#ifdef STRATA_Q4_OPT
+                q4_after_parallel_launch:;
+#endif
             }
             if (drive.d.failed) { serve_printf("ERR %s\n", drive.d.fail ? drive.d.fail : "the expert pool failed"); return false; }
             // STRATA_SLOT_READ: the turn checkpoints the slots' own reads have reached, with nothing in flight - the
