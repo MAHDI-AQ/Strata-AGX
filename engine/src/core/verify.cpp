@@ -2706,7 +2706,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         d_batch_step_meta_, d_slot_gdn_table_ + (size_t) local_gi * n_slots_table_, hb, (int) C,
                         gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK, (int) HV,
                         keep_rows ? one_ : nullptr, cap_runs, cs,
+#ifdef STRATA_Q4_OPT
+                        (g_qfuse() && gdn_norm_qfuse_on) ? (void*) xq_ : nullptr, tb,
+                        strata::core::q4_gdn_inline_commit() && !keep_rows);
+#else
                         (g_qfuse() && gdn_norm_qfuse_on) ? (void*) xq_ : nullptr, tb);
+#endif
                 } else if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 &&
                     (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kVerifyMaxT : te - tb <= 8)) {
                     strata::kernels::GdnGroups gg;
@@ -6794,6 +6799,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         err = "verify: begin batch commit capture failed";
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    const bool inline_t1_done = strata::core::q4_gdn_inline_commit() && use_collapsed_batch_key(rows, S);
+#endif
     bool ok = true;
     try {
         for (int t = 0; t < S; ++t)
@@ -6829,6 +6837,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                     gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
                                     (int) C, keep, cs_);
+#ifdef STRATA_Q4_OPT
+                    if (inline_t1_done && (t - first) == 1) continue;
+#endif
                     if (grp_commit) {
                         gg.state[gg.n] = state;
                         gg.keep[gg.n] = keep;
@@ -7085,7 +7096,12 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                 if (ok && n_gdn_stage_ > 0) {
                     if (!gdn_commit_layers_meta(d_commit_meta_, d_slot_gdn_table_, n_slots_table_, n_gdn_stage_, gdn0,
                                                 R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
+#ifdef STRATA_Q4_OPT
+                                                (int) g.ssm_k_heads, (int) HV, cap_S, cap_runs, cs_,
+                                                strata::core::q4_gdn_inline_commit())) {
+#else
                                                 (int) g.ssm_k_heads, (int) HV, cap_S, cap_runs, cs_)) {
+#endif
                         err = "verify: collapsed deferred commit requires gdn_commit_layers_meta";
                         ok = false;
                     }
