@@ -84802,6 +84802,62 @@
       "note": "Upload raw Q8_0 PLE rows (8.5 MiB/chunk vs 32 MiB/chunk FP32, 3.76x smaller H2D) and dequantize bitwise-identically on device (KL=0.0), unlocking m.ple_copy side-stream overlap behind Layer 0 on Q8_0 PLE tables. Off (0) by default.",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_HANDOFF_Q8",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 824,
+          "backend": "cuda",
+          "fn": "env_exactly_1"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Opt-in Block-32 Q8_0 (34 B per 32 elems, fp16 scale + 32 int8 quants) inter-stage prefill activation handoff (q4_lite CUDA only, default 0), cutting PCIe bounce ~46.9% while keeping 4-piece event pipelining and side-stream D2H.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PF_DOUBLE_BUF",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 827,
+          "backend": "cuda",
+          "fn": "env_exactly_1"
+        }
+      ],
+      "parse": "string",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Opt-in double-buffered prefill handoff staging (q4_lite CUDA only, default 0): double-buffers layer-major lb.bf16_dev/lb.q8_dev slices across compute and copy streams and separates intermediate-stage chunk-major recv/send device buffers for full-duplex PCIe overlap.",
+      "retire_after": "",
+      "retired_in": ""
     }
   ],
   "launch_settings": [
