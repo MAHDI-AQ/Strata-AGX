@@ -11,6 +11,9 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/kernels/verify_kernels.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -178,7 +181,11 @@ int main() {
     }
 
     sk::QsaShapes s{};
+#ifdef STRATA_Q4_OPT
+    s.n_head = 16;
+#else
     s.n_head = 24;
+#endif
     s.n_head_kv = 2;
     s.head_dim = 256;
     s.page_size = 64;
@@ -437,6 +444,263 @@ int main() {
             ++failures;
         }
     }
+
+#ifdef STRATA_Q4_OPT
+    // 5) H1 (STRATA_QWEN4_MTP_QUAD_FAST): clamped pair_ctrl, 4-slot quad_ctrl (distinct KV pools & widths + graph),
+    //    kv_append_q4_quad_ctrl (slot_mode=0 catch-up & slot_mode=1 draft step), copy_rows_gather_quad, mtp_select_quad_ctrl
+    {
+        // 5a) Clamped pair_ctrl across active_cap tiers {2048, 4096, 8192, 16384} vs full cap=32768
+        std::vector<sk::PairChainCtrl> h_pctrl(1);
+        h_pctrl[0] = sk::PairChainCtrl{};
+        h_pctrl[0].st0_pools = make_pools(2);
+        h_pctrl[0].st1_pools = make_pools(2);
+        d_ctrl.up(h_pctrl);
+        const struct { int w0, w1; int64_t acap; } cl_cases[] = {
+            {128, 1600, 2048}, {1600, 2048, 2048}, {2049, 4096, 4096}, {4097, 8192, 8192}, {8195, 16000, 16384},
+        };
+        for (const auto& cc : cl_cases) {
+            std::vector<int32_t> h_st((size_t) n_q * sk::kStepCount, 0);
+            h_st[0 * sk::kStepCount + sk::kStepWidth] = cc.w0;
+            h_st[1 * sk::kStepCount + sk::kStepWidth] = cc.w1;
+            d_steps.up(h_st);
+            sk::qsa_decode_attn_pair_ctrl(d_q.p, d_ctrl.p, d_ids.p, d_steps.p, cap, 2, s,
+                                          d_scratch64.p, d_out64.p, st, false);
+            sk::qsa_decode_attn_pair_ctrl_clamped(d_q.p, d_ctrl.p, d_ids.p, d_steps.p, cap, cc.acap, 2, s,
+                                                  d_scratch256.p, d_out256.p, st, true);
+            ck(cudaStreamSynchronize(st), "sync pair_ctrl_clamped");
+            bool nf = false;
+            const float d = max_abs_diff(d_out64.down(), d_out256.down(), &nf);
+            if (nf || d > 3e-6f) {
+                std::printf("FAIL pair_ctrl_clamped w=(%d,%d) acap=%lld: diff=%g nf=%d\n",
+                            cc.w0, cc.w1, (long long) cc.acap, d, (int) nf);
+                ++failures;
+            }
+        }
+
+        // 5b) 4-slot quad_ctrl attention (4 distinct KV caches via 4 distinct page tables) vs 4x qsa_decode_attn_batch
+        constexpr int kQSlots = 4;
+        std::vector<float> h_qq((size_t) kQSlots * s.n_head * HD);
+        for (auto& v : h_qq) v = nd(rng);
+        std::vector<int32_t> h_qids((size_t) kQSlots * cap);
+        for (int q = 0; q < kQSlots; ++q)
+            for (int64_t i = 0; i < cap; ++i)
+                h_qids[(size_t) q * cap + i] = (i % 101 == 17) ? -1 : (int32_t) ((i + q * 31) % cap);
+        const int n_pages = (int) h_pt.size();
+        std::vector<int32_t> h_pt_q[kQSlots];
+        DevBuf<int32_t> d_pt_q[kQSlots];
+        for (int q = 0; q < kQSlots; ++q) {
+            h_pt_q[q].resize((size_t) n_pages);
+            for (int i = 0; i < n_pages; ++i) h_pt_q[q][(size_t) i] = (i == 17 + q) ? -1 : ((i * (3 + 2 * q) + 11 * q + 5) % n_pages_phys);
+            d_pt_q[q].alloc(h_pt_q[q].size());
+            d_pt_q[q].up(h_pt_q[q]);
+        }
+        DevBuf<float> d_qq, d_qscr, d_qout, d_qref;
+        DevBuf<int32_t> d_qids, d_qsteps;
+        DevBuf<sk::QuadChainCtrl> d_qctrl;
+        d_qq.alloc(h_qq.size()); d_qq.up(h_qq);
+        d_qids.alloc(h_qids.size()); d_qids.up(h_qids);
+        d_qsteps.alloc((size_t) kQSlots * sk::kStepCount);
+        const uint64_t q_rscr = sk::qsa_decode_attn_quad_scratch_floats(cap, s);
+        d_qscr.alloc((size_t) kQSlots * q_rscr);
+        d_qout.alloc((size_t) kQSlots * s.n_head * HD);
+        d_qref.alloc((size_t) kQSlots * s.n_head * HD);
+        d_qctrl.alloc(1);
+
+        for (int kv_mode : {1, 2}) {
+            std::vector<sk::QuadChainCtrl> h_qc(1);
+            std::memset(&h_qc[0], 0, sizeof(h_qc[0]));
+            for (int q = 0; q < kQSlots; ++q) {
+                h_qc[0].st_pools[q] = make_pools(kv_mode);
+                h_qc[0].st_pools[q].page_table = d_pt_q[q].p;
+            }
+            h_qc[0].n_slots = kQSlots;
+            d_qctrl.up(h_qc);
+            const struct { int w[4]; int64_t acap; } q_cases[] = {
+                {{64, 513, 1600, 2048}, 2048},
+                {{128, 2049, 3500, 4096}, 4096},
+                {{300, 4097, 6000, 8192}, 8192},
+                {{16, 1024, 16385, 32768}, 32768},
+            };
+            for (const auto& qc_case : q_cases) {
+                std::vector<int32_t> h_st((size_t) kQSlots * sk::kStepCount, 0);
+                for (int q = 0; q < kQSlots; ++q) h_st[(size_t) q * sk::kStepCount + sk::kStepWidth] = qc_case.w[q];
+                d_qsteps.up(h_st);
+                sk::qsa_decode_attn_quad_ctrl(d_qq.p, d_qctrl.p, d_qids.p, d_qsteps.p, cap, qc_case.acap, kv_mode, s,
+                                              d_qscr.p, d_qout.p, kQSlots, st, true);
+                for (int q = 0; q < kQSlots; ++q) {
+                    sk::qsa_decode_attn_batch(d_qq.p + (size_t) q * s.n_head * HD, h_qc[0].st_pools[q],
+                                              d_qids.p + (size_t) q * cap, d_qsteps.p + (size_t) q * sk::kStepCount,
+                                              cap, s, d_scratch64.p, d_qref.p + (size_t) q * s.n_head * HD, 1, st,
+                                              nullptr, nullptr, false, false, false);
+                }
+                ck(cudaStreamSynchronize(st), "sync quad_ctrl");
+                bool nf = false;
+                const float d = max_abs_diff(d_qref.down(), d_qout.down(), &nf);
+                if (nf || d > 3e-6f) {
+                    std::printf("FAIL quad_ctrl kv_mode=%d acap=%lld: diff=%g nf=%d\n",
+                                kv_mode, (long long) qc_case.acap, d, (int) nf);
+                    ++failures;
+                }
+            }
+            // CUDA Graph capture + replay for quad_ctrl (kv_mode=2, acap=2048)
+            if (kv_mode == 2) {
+                cudaGraph_t qgr = nullptr;
+                cudaGraphExec_t qex = nullptr;
+                ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "quad begin cap");
+                sk::qsa_decode_attn_quad_ctrl(d_qq.p, d_qctrl.p, d_qids.p, d_qsteps.p, cap, 2048, 2, s,
+                                              d_qscr.p, d_qout.p, kQSlots, st, true);
+                ck(cudaStreamEndCapture(st, &qgr), "quad end cap");
+                ck(cudaGraphInstantiate(&qex, qgr, nullptr, nullptr, 0), "quad inst");
+                std::vector<int32_t> h_st((size_t) kQSlots * sk::kStepCount, 0);
+                h_st[0 * sk::kStepCount + sk::kStepWidth] = 97;
+                h_st[1 * sk::kStepCount + sk::kStepWidth] = 1600;
+                h_st[2 * sk::kStepCount + sk::kStepWidth] = 2048;
+                h_st[3 * sk::kStepCount + sk::kStepWidth] = 512;
+                d_qsteps.up(h_st);
+                ck(cudaGraphLaunch(qex, st), "quad graph launch");
+                for (int q = 0; q < kQSlots; ++q) {
+                    sk::qsa_decode_attn_batch(d_qq.p + (size_t) q * s.n_head * HD, h_qc[0].st_pools[q],
+                                              d_qids.p + (size_t) q * cap, d_qsteps.p + (size_t) q * sk::kStepCount,
+                                              cap, s, d_scratch64.p, d_qref.p + (size_t) q * s.n_head * HD, 1, st,
+                                              nullptr, nullptr, false, false, false);
+                }
+                ck(cudaStreamSynchronize(st), "quad graph sync");
+                bool nf = false;
+                const float d = max_abs_diff(d_qref.down(), d_qout.down(), &nf);
+                if (nf || d > 3e-6f) {
+                    std::printf("FAIL quad_ctrl graph replay: diff=%g nf=%d\n", d, (int) nf);
+                    ++failures;
+                }
+                cudaGraphExecDestroy(qex);
+                cudaGraphDestroy(qgr);
+            }
+        }
+
+        // 5c) kv_append_q4_quad_ctrl (slot_mode=0 uneven lT={2,1,2,1} padded to 8 + slot_mode=1 4-slot step) bit-exact vs kv_append_q4_steps
+        {
+            const int small_pages = 8;
+            const size_t q4_sz = (size_t) small_pages * s.n_head_kv * s.page_size * (HD / 32) * 18;
+            DevBuf<uint8_t> dk_q[kQSlots], dv_q[kQSlots], dk_r[kQSlots], dv_r[kQSlots];
+            DevBuf<int32_t> d_spt[kQSlots];
+            std::vector<int32_t> h_spt(small_pages);
+            for (int i = 0; i < small_pages; ++i) h_spt[(size_t) i] = i;
+            for (int q = 0; q < kQSlots; ++q) {
+                dk_q[q].alloc(q4_sz); dv_q[q].alloc(q4_sz);
+                dk_r[q].alloc(q4_sz); dv_r[q].alloc(q4_sz);
+                ck(cudaMemset(dk_q[q].p, 0, q4_sz), "z"); ck(cudaMemset(dv_q[q].p, 0, q4_sz), "z");
+                ck(cudaMemset(dk_r[q].p, 0, q4_sz), "z"); ck(cudaMemset(dv_r[q].p, 0, q4_sz), "z");
+                d_spt[q].alloc(small_pages); d_spt[q].up(h_spt);
+            }
+            const int T_cap_test = 8;
+            std::vector<float> h_kc((size_t) T_cap_test * s.n_head_kv * HD);
+            std::vector<float> h_vc((size_t) T_cap_test * s.n_head_kv * HD);
+            for (auto& v : h_kc) v = nd(rng);
+            for (auto& v : h_vc) v = nd(rng);
+            DevBuf<float> d_kc, d_vc;
+            d_kc.alloc(h_kc.size()); d_kc.up(h_kc);
+            d_vc.alloc(h_vc.size()); d_vc.up(h_vc);
+            const int lT[4] = {2, 1, 2, 1};
+            const int off[4] = {0, 2, 3, 5};
+            std::vector<int32_t> h_ast((size_t) T_cap_test * 4, 0);
+            const int cells[6] = {10, 11, 25, 40, 41, 77};
+            for (int i = 0; i < 6; ++i) h_ast[(size_t) i * 4 + sk::kStepPos] = cells[i];
+            DevBuf<int32_t> d_ast;
+            d_ast.alloc(h_ast.size()); d_ast.up(h_ast);
+            std::vector<sk::QuadChainCtrl> h_qc(1);
+            std::memset(&h_qc[0], 0, sizeof(h_qc[0]));
+            for (int q = 0; q < kQSlots; ++q) {
+                h_qc[0].st_pools[q].k_q4 = dk_q[q].p;
+                h_qc[0].st_pools[q].v_q4 = dv_q[q].p;
+                h_qc[0].st_pools[q].page_table = d_spt[q].p;
+                h_qc[0].lT[q] = lT[q];
+                h_qc[0].off[q] = off[q];
+            }
+            h_qc[0].T_total = 6;
+            h_qc[0].n_slots = kQSlots;
+            d_qctrl.up(h_qc);
+            sk::kv_append_q4_quad_ctrl(d_qctrl.p, 0, d_ast.p, 4, T_cap_test, d_kc.p, d_vc.p, s, st);
+            for (int q = 0; q < kQSlots; ++q) {
+                sk::kv_append_q4_steps(dk_r[q].p, dv_r[q].p, d_spt[q].p, d_ast.p + off[q] * 4, 4, lT[q],
+                                       d_kc.p + (size_t) off[q] * s.n_head_kv * HD,
+                                       d_vc.p + (size_t) off[q] * s.n_head_kv * HD, s, st);
+            }
+            // Also test slot_mode=1 (draft step: 1 cell per slot at cells 12, 26, 42, 78)
+            std::vector<int32_t> h_ast1(4 * 4, 0);
+            const int cells1[4] = {12, 26, 42, 78};
+            for (int q = 0; q < kQSlots; ++q) h_ast1[(size_t) q * 4 + sk::kStepPos] = cells1[q];
+            DevBuf<int32_t> d_ast1;
+            d_ast1.alloc(h_ast1.size()); d_ast1.up(h_ast1);
+            sk::kv_append_q4_quad_ctrl(d_qctrl.p, 1, d_ast1.p, 4, 4, d_kc.p, d_vc.p, s, st);
+            for (int q = 0; q < kQSlots; ++q) {
+                sk::kv_append_q4_steps(dk_r[q].p, dv_r[q].p, d_spt[q].p, d_ast1.p + q * 4, 4, 1,
+                                       d_kc.p + (size_t) q * s.n_head_kv * HD,
+                                       d_vc.p + (size_t) q * s.n_head_kv * HD, s, st);
+            }
+            ck(cudaStreamSynchronize(st), "sync kv_append_q4_quad_ctrl");
+            for (int q = 0; q < kQSlots; ++q) {
+                if (dk_q[q].down() != dk_r[q].down() || dv_q[q].down() != dv_r[q].down()) {
+                    std::printf("FAIL kv_append_q4_quad_ctrl mismatch on slot %d\n", q);
+                    ++failures;
+                }
+            }
+        }
+
+        // 5d) copy_rows_gather_quad + mtp_select_quad_ctrl bit-exact check
+        {
+            const int64_t R_str = 128, I_str = 4, M_str = 64;
+            std::vector<float> h_Rs((size_t) 8 * R_str), h_Is((size_t) 8 * I_str), h_Ms((size_t) 8 * M_str);
+            for (size_t i = 0; i < h_Rs.size(); ++i) h_Rs[i] = (float) (i + 1) * 0.25f;
+            for (size_t i = 0; i < h_Is.size(); ++i) h_Is[i] = (float) (i + 1) * 0.5f;
+            for (size_t i = 0; i < h_Ms.size(); ++i) h_Ms[i] = (float) (i + 1) * 0.125f;
+            std::vector<int32_t> h_rows = {1, 2, 4, 5};
+            DevBuf<float> d_Rs, d_Rd, d_Is, d_Id, d_Ms, d_Md, d_Rin, d_pr;
+            DevBuf<int32_t> d_rows, d_oids, d_tok;
+            d_Rs.alloc(h_Rs.size()); d_Rs.up(h_Rs); d_Rd.alloc(4 * R_str);
+            d_Is.alloc(h_Is.size()); d_Is.up(h_Is); d_Id.alloc(4 * I_str);
+            d_Ms.alloc(h_Ms.size()); d_Ms.up(h_Ms); d_Md.alloc(4 * M_str);
+            d_rows.alloc(4); d_rows.up(h_rows);
+            sk::copy_rows_gather_quad(d_rows.p, 4, d_Rs.p, d_Rd.p, R_str, d_Is.p, d_Id.p, I_str, d_Ms.p, d_Md.p, M_str, st);
+
+            std::vector<int32_t> h_oids = {101, 202, 303, 404};
+            std::vector<float> h_pr = {0.91f, 0.82f, 0.73f, 0.64f};
+            d_oids.alloc(4); d_oids.up(h_oids);
+            d_pr.alloc(4); d_pr.up(h_pr);
+            d_Rin.alloc(4 * R_str);
+            d_tok.alloc(4);
+            DevBuf<int32_t> d_mout[4];
+            DevBuf<float> d_mpr[4];
+            std::vector<sk::QuadChainCtrl> h_qc(1);
+            std::memset(&h_qc[0], 0, sizeof(h_qc[0]));
+            for (int q = 0; q < 4; ++q) {
+                d_mout[q].alloc(4); d_mpr[q].alloc(4);
+                h_qc[0].m_out[q] = d_mout[q].p;
+                h_qc[0].m_prob[q] = d_mpr[q].p;
+            }
+            d_qctrl.up(h_qc);
+            sk::mtp_select_quad_ctrl(d_Rd.p, R_str, d_oids.p, d_Rin.p, d_tok.p, d_qctrl.p, 4, 2, st, d_pr.p);
+            ck(cudaStreamSynchronize(st), "sync gather+select quad");
+
+            const auto got_R = d_Rin.down();
+            const auto got_I = d_Id.down();
+            const auto got_M = d_Md.down();
+            const auto got_tok = d_tok.down();
+            for (int q = 0; q < 4; ++q) {
+                const int sr = h_rows[(size_t) q];
+                for (int64_t i = 0; i < R_str; ++i)
+                    if (got_R[(size_t) q * R_str + i] != h_Rs[(size_t) sr * R_str + i]) ++failures;
+                for (int64_t i = 0; i < I_str; ++i)
+                    if (got_I[(size_t) q * I_str + i] != h_Is[(size_t) sr * I_str + i]) ++failures;
+                for (int64_t i = 0; i < M_str; ++i)
+                    if (got_M[(size_t) q * M_str + i] != h_Ms[(size_t) sr * M_str + i]) ++failures;
+                if (got_tok[(size_t) q] != h_oids[(size_t) q]) ++failures;
+                if (d_mout[q].down()[2] != h_oids[(size_t) q]) ++failures;
+                if (d_mpr[q].down()[2] != h_pr[(size_t) q]) ++failures;
+            }
+        }
+        if (failures == 0)
+            std::printf("PASS H1 quad_chain + clamped_attn + kv_append_q4_quad_ctrl + gather/select parity\n");
+    }
+#endif
 
     cudaStreamDestroy(st);
     if (failures == 0) {

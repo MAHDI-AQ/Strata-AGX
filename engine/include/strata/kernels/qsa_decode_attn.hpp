@@ -24,6 +24,9 @@ namespace strata::kernels {
 struct BatchStepMeta;
 struct SlotQsaPtrs;
 struct PairChainCtrl;
+#ifdef STRATA_Q4_OPT
+struct QuadChainCtrl;
+#endif
 
 struct QsaAttnPools {
     const uint16_t* k_pool = nullptr;   ///< fp16 [page][kv_head][page_size][head_dim], or null when int8
@@ -113,6 +116,16 @@ void qsa_decode_attn_batch_meta(const float* q, const BatchStepMeta* meta, const
 void qsa_decode_attn_pair_ctrl(const float* q, const PairChainCtrl* ctrl, const int32_t* ids, const int32_t* steps,
                                int64_t cap, int kv_mode, const QsaShapes& s, float* scratch, float* attn, void* stream,
                                bool chunk256 = false);
+#ifdef STRATA_Q4_OPT
+void qsa_decode_attn_pair_ctrl_clamped(const float* q, const PairChainCtrl* ctrl, const int32_t* ids,
+                                       const int32_t* steps, int64_t cap, int64_t active_cap, int kv_mode,
+                                       const QsaShapes& s, float* scratch, float* attn, void* stream,
+                                       bool chunk256 = false);
+void qsa_decode_attn_quad_ctrl(const float* q, const QuadChainCtrl* ctrl, const int32_t* ids, const int32_t* steps,
+                               int64_t cap, int64_t active_cap, int kv_mode, const QsaShapes& s, float* scratch,
+                               float* attn, int n_slots, void* stream, bool chunk256 = false);
+uint64_t qsa_decode_attn_quad_scratch_floats(int64_t cap, const QsaShapes& s);
+#endif
 
 /// RX 6700 XT (gfx1031) single-pass LDS-grouped GQA prompt attention (`n_q >= 16`, fp16 or non-fp8 int8 KV).
 /// Returns false on other devices/modes so the caller keeps the standard decode fallback.

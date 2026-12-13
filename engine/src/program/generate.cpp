@@ -19468,42 +19468,70 @@ int main(int argc, char** argv) {
 #ifdef STRATA_Q4_OPT
         struct StageLaunchPool {
             int n_ = 0;
+            bool spin_mode_ = false;
             std::vector<std::thread> workers_;
             std::mutex mu_;
             std::condition_variable cv_work_;
             std::condition_variable cv_done_;
-            bool stop_ = false;
-            uint64_t gen_ = 0;
-            int pending_ = 0;
-            int lo_ = 0;
-            int hi_ = 0;
-            std::function<bool(int, std::string&)> fn_;
-            std::vector<bool> ok_;
+            std::atomic<bool> stop_{false};
+            std::atomic<uint64_t> gen_{0};
+            std::atomic<int> pending_{0};
+            std::atomic<uint32_t> mask_{0};
+            std::atomic<int> sleeping_{0};
+            const std::function<bool(int, std::string&)>* fn_ptr_ = nullptr;
+            std::vector<char> ok_;
             std::vector<std::string> errs_;
 
-            explicit StageLaunchPool(int n_stages) : n_(n_stages), ok_((size_t) n_stages, true), errs_((size_t) n_stages) {
+            static inline void spin_pause() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                asm volatile("yield");
+#else
+                std::this_thread::yield();
+#endif
+            }
+
+            explicit StageLaunchPool(int n_stages, bool spin_mode = false)
+                : n_(n_stages), spin_mode_(spin_mode), ok_((size_t) n_stages, 1), errs_((size_t) n_stages) {
                 workers_.reserve((size_t) n_);
                 for (int k = 0; k < n_; ++k) {
                     workers_.emplace_back([this, k]() {
                         uint64_t seen = 0;
                         for (;;) {
-                            std::function<bool(int, std::string&)> fn;
-                            bool active = false;
-                            {
-                                std::unique_lock<std::mutex> lk(mu_);
-                                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen; });
-                                if (stop_) return;
-                                seen = gen_;
-                                active = k >= lo_ && k < hi_;
-                                if (active) fn = fn_;
+                            if (spin_mode_) {
+                                int spins = 0;
+                                while (!stop_.load(std::memory_order_acquire) &&
+                                       gen_.load(std::memory_order_acquire) == seen && spins < 4096) {
+                                    spin_pause();
+                                    ++spins;
+                                }
                             }
+                            if (!stop_.load(std::memory_order_acquire) &&
+                                gen_.load(std::memory_order_acquire) == seen) {
+                                std::unique_lock<std::mutex> lk(mu_);
+                                sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                                cv_work_.wait(lk, [&]() {
+                                    return stop_.load(std::memory_order_seq_cst) ||
+                                           gen_.load(std::memory_order_seq_cst) != seen;
+                                });
+                                sleeping_.fetch_sub(1, std::memory_order_seq_cst);
+                            }
+                            if (stop_.load(std::memory_order_acquire)) return;
+                            seen = gen_.load(std::memory_order_acquire);
+                            const uint32_t m = mask_.load(std::memory_order_relaxed);
+                            const bool active = (k < 32) && ((m & (1u << k)) != 0u);
                             if (active) {
                                 std::string e;
-                                const bool res = fn(k, e);
-                                std::lock_guard<std::mutex> lk(mu_);
-                                ok_[(size_t) k] = res;
+                                const bool res = (*fn_ptr_)(k, e);
+                                ok_[(size_t) k] = res ? 1 : 0;
                                 if (!res) errs_[(size_t) k] = std::move(e);
-                                if (--pending_ == 0) cv_done_.notify_one();
+                                if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1 && !spin_mode_) {
+                                    std::lock_guard<std::mutex> lk(mu_);
+                                    cv_done_.notify_one();
+                                }
                             }
                         }
                     });
@@ -19512,31 +19540,67 @@ int main(int argc, char** argv) {
             ~StageLaunchPool() {
                 {
                     std::lock_guard<std::mutex> lk(mu_);
-                    stop_ = true;
+                    stop_.store(true, std::memory_order_release);
                 }
                 cv_work_.notify_all();
                 for (auto& w : workers_) if (w.joinable()) w.join();
             }
-            bool run(int lo, int hi, const std::function<bool(int, std::string&)>& fn, std::string& err) {
-                if (hi <= lo) return true;
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    lo_ = lo;
-                    hi_ = hi;
-                    fn_ = fn;
-                    pending_ = hi - lo;
-                    for (int k = lo; k < hi; ++k) { ok_[(size_t) k] = true; errs_[(size_t) k].clear(); }
-                    ++gen_;
+            bool run_mask(uint32_t mask, int caller_stage, const std::function<bool(int, std::string&)>& fn,
+                          std::string& err) {
+                if (mask == 0u) return true;
+                const bool caller_active = caller_stage >= 0 && caller_stage < 32 && ((mask & (1u << caller_stage)) != 0u);
+                const uint32_t wmask = caller_active ? (mask & ~(1u << caller_stage)) : mask;
+                int n_workers = 0;
+                for (int k = 0; k < n_ && k < 32; ++k) {
+                    if ((mask & (1u << k)) != 0u) { ok_[(size_t) k] = 1; errs_[(size_t) k].clear(); }
+                    if ((wmask & (1u << k)) != 0u) ++n_workers;
                 }
-                cv_work_.notify_all();
-                {
-                    std::unique_lock<std::mutex> lk(mu_);
-                    cv_done_.wait(lk, [&]() { return pending_ == 0; });
-                    for (int k = lo; k < hi; ++k) {
-                        if (!ok_[(size_t) k]) { err = errs_[(size_t) k]; return false; }
+                if (n_workers > 0) {
+                    fn_ptr_ = &fn;
+                    mask_.store(wmask, std::memory_order_relaxed);
+                    pending_.store(n_workers, std::memory_order_relaxed);
+                    if (spin_mode_) {
+                        gen_.fetch_add(1, std::memory_order_seq_cst);
+                        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            cv_work_.notify_all();
+                        }
+                    } else {
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            gen_.fetch_add(1, std::memory_order_acq_rel);
+                        }
+                        cv_work_.notify_all();
+                    }
+                }
+                if (caller_active) {
+                    std::string ce;
+                    const bool cres = fn(caller_stage, ce);
+                    ok_[(size_t) caller_stage] = cres ? 1 : 0;
+                    if (!cres) errs_[(size_t) caller_stage] = std::move(ce);
+                }
+                if (n_workers > 0) {
+                    if (spin_mode_) {
+                        while (pending_.load(std::memory_order_acquire) > 0) spin_pause();
+                    } else {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_done_.wait(lk, [&]() { return pending_.load(std::memory_order_acquire) == 0; });
+                    }
+                    fn_ptr_ = nullptr;
+                }
+                for (int k = 0; k < n_ && k < 32; ++k) {
+                    if ((mask & (1u << k)) != 0u && !ok_[(size_t) k]) {
+                        err = errs_[(size_t) k];
+                        return false;
                     }
                 }
                 return true;
+            }
+            bool run(int lo, int hi, const std::function<bool(int, std::string&)>& fn, std::string& err) {
+                if (hi <= lo) return true;
+                uint32_t m = 0u;
+                for (int k = lo; k < hi && k < 32; ++k) m |= (1u << k);
+                return run_mask(m, spin_mode_ ? lo : -1, fn, err);
             }
         };
         static const bool q4_par_launch_on = [] {
@@ -19544,9 +19608,11 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_Q4_GRAPH_PARALLEL_LAUNCH");
             return v != nullptr && std::atoi(v) != 0;
         }();
+        const bool q4_pmtp_lf_pool = strata::core::qwen4_pmtp_launch_first_enabled();
         std::unique_ptr<StageLaunchPool> q4_stage_pool;
         const int q4_n_pipe = (int) stages.size() + 1;
-        if (q4_par_launch_on && q4_n_pipe > 1) q4_stage_pool = std::make_unique<StageLaunchPool>(q4_n_pipe);
+        if ((q4_par_launch_on || q4_pmtp_lf_pool) && q4_n_pipe > 1)
+            q4_stage_pool = std::make_unique<StageLaunchPool>(q4_n_pipe, q4_pmtp_lf_pool);
 #endif
         // What an idle slot holds (the conversation it decoded last: its sessions, its draft K/V and its checkpoints)
         // goes to the parked conversations before an admission overwrites it.  The main session was parked with that
@@ -20783,7 +20849,12 @@ int main(int argc, char** argv) {
         struct PmtpBlk { int b = 0, f = 0, n = 0, keep = 1; };
         std::vector<PmtpBlk> pmtp_blks_buf;
         std::vector<int> pmtp_keep_buf;
+#ifdef STRATA_Q4_OPT
+        auto pmtp_verdict = [&](PGroup& G, strata::core::Verifier& vk, const int32_t* outb,
+                                bool pre_fast = false) -> bool {
+#else
         auto pmtp_verdict = [&](PGroup& G, strata::core::Verifier& vk, const int32_t* outb) -> bool {
+#endif
             auto is_eos = [&](int32_t y) {
                 return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
             };
@@ -20848,6 +20919,9 @@ int main(int argc, char** argv) {
             // stream, so its next window, which rewrites them, runs after the copy; and before the commits are queued
             // there, so the drafters' chains (below) wait for the copy only, not for the stage's commit.
             const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+#ifdef STRATA_Q4_OPT
+            if (!pre_fast)
+#endif
             for (const Blk& blk : blks) {
                 // (a lookup window may have started before the chain behind the window before it had landed; it has by
                 // now, and it is collected before the rows it read are written again)
@@ -20863,16 +20937,19 @@ int main(int argc, char** argv) {
             }
             // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
 #ifdef STRATA_Q4_OPT
-            if (q4_stage_pool && !G.forced && n_pipe > 1) {
-                if (!q4_stage_pool->run(0, n_pipe, [&](int sk, std::string& serr) {
+            const int commit_end = pre_fast ? (n_pipe - 1) : n_pipe;
+            if (q4_stage_pool && !G.forced && commit_end > 1) {
+                if (!q4_stage_pool->run(0, commit_end, [&](int sk, std::string& serr) {
                         return stage_verifier(sk).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, serr);
                     }, err)) {
                     serve_printf("ERR %s\n", err.c_str());
                     return false;
                 }
             } else
-#endif
+            for (int k = 0; k < commit_end && !G.forced; ++k)
+#else
             for (int k = 0; k < n_pipe && !G.forced; ++k)
+#endif
                 if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
                     serve_printf("ERR %s\n", err.c_str());
                     return false;
@@ -21010,7 +21087,12 @@ int main(int argc, char** argv) {
                     }
                 }
             std::vector<char> paired;
+#ifdef STRATA_Q4_OPT
+            const bool q4_quad_fast = strata::core::qwen4_mtp_quad_fast_enabled();
+            if ((pair_t2 || q4_quad_fast) && pm_drafts >= 1 && pm_drafts <= 8) {
+#else
             if (pair_t2 && pm_drafts >= 1 && pm_drafts <= 8) {
+#endif
                 paired.assign(blks.size(), 0);
                 std::vector<size_t> pair_idx;
                 pair_idx.reserve(blks.size());
@@ -21020,6 +21102,81 @@ int main(int argc, char** argv) {
                     if (sl.active && !sl.rd_on && blk.n <= slot_mtp[(size_t) blk.b]->max_t())
                         pair_idx.push_back(i);
                 }
+#ifdef STRATA_Q4_OPT
+                if (q4_quad_fast && pair_idx.size() >= 4) {
+                    static const bool catchup_all_env = [] {
+                        const char* v = std::getenv("STRATA_MTP_CATCHUP_ALL");
+                        return v != nullptr && std::atoi(v) != 0;
+                    }();
+                    for (size_t qk = 0; qk + 3 < pair_idx.size(); qk += 4) {
+                        const size_t iq[4] = {pair_idx[qk], pair_idx[qk + 1], pair_idx[qk + 2], pair_idx[qk + 3]};
+                        const Blk* bq[4] = {&blks[iq[0]], &blks[iq[1]], &blks[iq[2]], &blks[iq[3]]};
+                        strata::core::MtpDrafter* dq[4] = {
+                            slot_mtp[(size_t) bq[0]->b].get(), slot_mtp[(size_t) bq[1]->b].get(),
+                            slot_mtp[(size_t) bq[2]->b].get(), slot_mtp[(size_t) bq[3]->b].get()
+                        };
+                        const int sum_lT = catchup_all_env
+                            ? (bq[0]->n + bq[1]->n + bq[2]->n + bq[3]->n)
+                            : (bq[0]->keep + bq[1]->keep + bq[2]->keep + bq[3]->keep);
+                        if (pm_drafts > dq[0]->max_t() - 1 || sum_lT > 8 ||
+                            !dq[0]->can_quad_chain_with(*dq[1], *dq[2], *dq[3]))
+                            continue;
+                        const strata::core::OnDevice on_slot_mtp(dq[0]->device());
+                        int T_in[4] = {};
+                        int64_t p_in[4] = {};
+                        int a_in[4] = {};
+                        int32_t nxt_q[4][strata::kernels::kVerifyMaxT] = {};
+                        const int32_t* toks_q[4] = {};
+                        for (int s = 0; s < 4; ++s) {
+                            bs[(size_t) bq[s]->b].draft_ready = false;
+                            T_in[s] = bq[s]->n;
+                            p_in[s] = G.pos[bq[s]->f];
+                            a_in[s] = bq[s]->keep - 1;
+                            toks_q[s] = blk_toks(*bq[s], nxt_q[s]);
+                        }
+                        int quad_n_out = pm_drafts;
+                        if (adaptive_nout_on && pm_drafts > 1) {
+                            int active_slots = 0;
+                            for (const BSlot& ab : bs)
+                                if (ab.active && !ab.rd_on) ++active_slots;
+                            float a_max = 0.0f, a_sum = 0.0f;
+                            for (int s = 0; s < 4; ++s) {
+                                const float al = bs[(size_t) bq[s]->b].ema_alpha;
+                                if (al > a_max) a_max = al;
+                                a_sum += al;
+                            }
+                            const float a_mean = 0.25f * a_sum;
+                            if (active_slots >= 6) {
+                                if (a_max < 0.40f) quad_n_out = 1;
+                                else if (a_mean < 0.68f) quad_n_out = std::min(2, pm_drafts);
+                            } else if (active_slots >= 3) {
+                                if (a_max < 0.30f) quad_n_out = 1;
+                                else if (a_max < 0.50f) quad_n_out = std::min(2, pm_drafts);
+                            }
+                        }
+                        bool wait_ok = true;
+                        for (int s = 0; s < 4 && wait_ok; ++s)
+                            wait_ok = cudaStreamWaitEvent(dq[0]->stream(), pm_copied[(size_t) bq[s]->b], 0) == cudaSuccess;
+                        if (!wait_ok ||
+                            !dq[0]->chain_quad_launch(*dq[1], *dq[2], *dq[3], T_in, toks_q, p_in, a_in, quad_n_out, err)) {
+                            serve_printf("ERR batch MTP quad slots %d+%d+%d+%d: %s\n",
+                                         bq[0]->b, bq[1]->b, bq[2]->b, bq[3]->b,
+                                         err.empty() ? "the quad proposal chain did not start" : err.c_str());
+                            return false;
+                        }
+                        for (int s = 0; s < 4; ++s) {
+                            pm_drafting[(size_t) bq[s]->b] = 1;
+                            paired[iq[s]] = 1;
+                        }
+                    }
+                    std::vector<size_t> rem_idx;
+                    rem_idx.reserve(pair_idx.size());
+                    for (size_t idx : pair_idx)
+                        if (!paired[idx]) rem_idx.push_back(idx);
+                    pair_idx.swap(rem_idx);
+                }
+                if (pair_t2 || q4_quad_fast)
+#endif
                 for (size_t k = 0; k + 1 < pair_idx.size(); k += 2) {
                     const size_t i0 = pair_idx[k], i1 = pair_idx[k + 1];
                     const Blk& blk0 = blks[i0];
@@ -21143,8 +21300,14 @@ int main(int argc, char** argv) {
         // the one-row-per-slot, immediately committed path. Keep default scheduling unchanged.
         const char* launch_first_env = std::getenv("STRATA_PIPED_LAUNCH_FIRST");
         const bool launch_first = launch_first_env && std::strcmp(launch_first_env, "1") == 0 && !pmtp;
+#ifdef STRATA_Q4_OPT
+        const bool q4_pmtp_lf = strata::core::qwen4_pmtp_launch_first_enabled() && pmtp;
+        if (launch_first_env && std::strcmp(launch_first_env, "1") == 0 && pmtp && !q4_pmtp_lf)
+            std::fprintf(stderr, "strata generate: STRATA_PIPED_LAUNCH_FIRST is unavailable with piped MTP\n");
+#else
         if (launch_first_env && std::strcmp(launch_first_env, "1") == 0 && pmtp)
             std::fprintf(stderr, "strata generate: STRATA_PIPED_LAUNCH_FIRST is unavailable with piped MTP\n");
+#endif
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
             ++pipe_tick;
@@ -21178,6 +21341,9 @@ int main(int argc, char** argv) {
                 if (pc.on()) pc.begin(pc_ex(), (int) g.n_layers);
             }
             int done_g = -1;
+#ifdef STRATA_Q4_OPT
+            bool done_pmtp_fast = false;
+#endif
             std::array<int32_t, strata::kernels::kVerifyMaxT> done_out{};
             std::array<bool, strata::kernels::kVerifyMaxT> done_nonfinite{};
             auto finish_group = [&](int gi, bool deferred) -> bool {
@@ -21185,7 +21351,11 @@ int main(int argc, char** argv) {
                 strata::core::Verifier& vk = stage_verifier(n_pipe - 1);
                 // the last stage: the group's picks
                 const int32_t* outb = deferred ? done_out.data() : vk.batch_out();
+#ifdef STRATA_Q4_OPT
+                if (pmtp && !pmtp_verdict(G, vk, outb, deferred && done_pmtp_fast)) return false;
+#else
                 if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
+#endif
                 const strata::program::PipeProbe::VerdictScope p4_verdict(p4);
                 for (int t = 0; t < G.S && !pmtp; ++t) {
                     BSlot& sl = bs[(size_t) (gi * GS + t)];
@@ -21258,6 +21428,61 @@ int main(int argc, char** argv) {
                 stage_group[(size_t) k] = -1;
                 PGroup& G = pg[(size_t) gi];
                 if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
+#ifdef STRATA_Q4_OPT
+                if (q4_pmtp_lf && !G.forced && G.S > 0 && G.S <= strata::kernels::kVerifyMaxT && done_g < 0) {
+                    bool fast_ok = true;
+                    for (int t = 0; t < G.S; ++t) {
+                        if (vk.nonfinite_in(t) || bs[(size_t) G.rows[t]].rd_on) { fast_ok = false; break; }
+                    }
+                    if (fast_ok) {
+                        const int32_t* raw_out = vk.batch_out();
+                        for (int t = 0; t < G.S; ++t) {
+                            done_out[(size_t) t] = raw_out[t];
+                            done_nonfinite[(size_t) t] = false;
+                        }
+                        auto is_eos_lf = [&](int32_t y) {
+                            return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                        };
+                        pmtp_keep_buf.assign(bs.size(), 1);
+                        pmtp_blks_buf.clear();
+                        for (int t = 0; t < G.S;) {
+                            const int b = G.rows[t];
+                            const int f = t;
+                            while (t < G.S && G.rows[t] == b) ++t;
+                            const BSlot& sl = bs[(size_t) b];
+                            const int n = t - f;
+                            int kp = 1;
+                            while (kp < n && !sl.stop && done_out[(size_t) (f + kp - 1)] == G.tok[f + kp] &&
+                                   !is_eos_lf(done_out[(size_t) (f + kp - 1)]))
+                                ++kp;
+                            pmtp_keep_buf[(size_t) b] = kp;
+                            pmtp_blks_buf.push_back({b, f, n, kp});
+                        }
+                        const size_t r_stride = (size_t) g.hc * (size_t) g.n_embd;
+                        for (const PmtpBlk& blk : pmtp_blks_buf) {
+                            if (pmtp_poll_draft(blk.b, true) < 0) return false;
+                            const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
+                            const float* src = vk.final_R_all() + (size_t) blk.f * r_stride;
+                            if (cudaMemcpyAsync(slot_mtp_rows[(size_t) blk.b].get(), src,
+                                                (size_t) blk.n * r_stride * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, vk.stream()) != cudaSuccess ||
+                                cudaEventRecord(pm_copied[(size_t) blk.b], vk.stream()) != cudaSuccess) {
+                                serve_printf("ERR batch MTP slot %d: the copy of its rows did not start\n", blk.b);
+                                return false;
+                            }
+                        }
+                        if (!vk.batch_commit_rows(G.rows, G.S, G.hbase, pmtp_keep_buf.data(), G.tok, G.pos, err)) {
+                            serve_printf("ERR %s\n", err.c_str());
+                            return false;
+                        }
+                        done_g = gi;
+                        done_pmtp_fast = true;
+                        G.stage = -1;
+                    } else if (!finish_group(gi, false)) {
+                        return false;
+                    }
+                } else
+#endif
                 if (launch_first && G.S <= strata::kernels::kVerifyMaxT) {
                     // batch_launch reuses the last verifier's result buffers and row metadata.
                     // Snapshot its completed verdict before launching a different group.
@@ -21270,7 +21495,89 @@ int main(int argc, char** argv) {
                 } else if (!finish_group(gi, false)) return false;
             }
             // start waiting groups on free stages, the longest waiting first; a new step on stage 0 round-robin
+#ifdef STRATA_Q4_OPT
+            int q4_loop_start_k = n_pipe - 1;
+            if (q4_pmtp_lf && q4_stage_pool && n_pipe > 1) {
+                int pick_stage[32];
+                for (int k = 0; k < n_pipe && k < 32; ++k) pick_stage[k] = -1;
+                uint32_t ready_mask = 0u;
+                int n_ready = 0;
+                int top_stage = -1;
+                for (int k = n_pipe - 1; k >= 1; --k) {
+                    if (stage_group[(size_t) k] >= 0) continue;
+                    int pick = -1;
+                    for (int gi = 0; gi < (int) pg.size(); ++gi)
+                        if (pg[(size_t) gi].inflight && pg[(size_t) gi].stage == k &&
+                            (pick < 0 || pg[(size_t) gi].since < pg[(size_t) pick].since))
+                            pick = gi;
+                    if (pick < 0) continue;
+                    const PGroup& Gp = pg[(size_t) pick];
+                    if (Gp.fixed || Gp.forced) continue;
+                    pick_stage[k] = pick;
+                    ready_mask |= (1u << k);
+                    ++n_ready;
+                    if (top_stage < 0) top_stage = k;
+                }
+                if (batch_handoff) {
+                    for (int k = 1; k < n_pipe; ++k) {
+                        if (pick_stage[k] < 0) continue;
+                        if (!stage_verifier(k).publishes_handoff()) continue;
+                        for (int nk = k + 1; nk < n_pipe && stage_group[(size_t) nk] < 0 && pick_stage[nk] < 0; ++nk) {
+                            pick_stage[nk] = pick_stage[k];
+                            ready_mask |= (1u << nk);
+                            ++n_ready;
+                            if (nk > top_stage) top_stage = nk;
+                        }
+                    }
+                }
+                if (n_ready >= 1) {
+                    strata::core::progress().busy.store(true);
+                    const auto p4_l0 = p4.now();
+                    for (int k = 1; k < n_pipe; ++k) {
+                        if ((ready_mask & (1u << k)) != 0u && batch_telemetry_enabled)
+                            stage_in_flight.launch(k, Clock::now());
+                    }
+                    if (n_ready >= 2) {
+                        if (!q4_stage_pool->run_mask(ready_mask, top_stage, [&](int sk, std::string& serr) {
+                                const PGroup& Gs = pg[(size_t) pick_stage[sk]];
+                                return stage_verifier(sk).batch_launch_rows(Gs.rows, Gs.S, Gs.hbase, Gs.tok, Gs.pos, serr);
+                            }, err)) {
+                            serve_printf("ERR %s\n", err.c_str());
+                            return false;
+                        }
+                    } else {
+                        const PGroup& Gs = pg[(size_t) pick_stage[top_stage]];
+                        if (!stage_verifier(top_stage).batch_launch_rows(Gs.rows, Gs.S, Gs.hbase, Gs.tok, Gs.pos, err)) {
+                            serve_printf("ERR %s\n", err.c_str());
+                            return false;
+                        }
+                    }
+                    for (int k = 1; k < n_pipe; ++k) {
+                        if ((ready_mask & (1u << k)) == 0u) continue;
+                        p4.launched(k, pick_stage[k], p4_l0);
+                        stage_group[(size_t) k] = pick_stage[k];
+                        if (conc_serving) {
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            if (bell_waiting.load(std::memory_order_relaxed)) {
+                                std::lock_guard<std::mutex> lk(bell_mu);
+                                bell_cv.notify_one();
+                            }
+                        }
+                    }
+                }
+                // Any remaining fixed/forced stages >= 1 fall through the loop below; otherwise skip straight to k=0
+                bool any_special = false;
+                for (int k = 1; k < n_pipe; ++k) {
+                    if (stage_group[(size_t) k] >= 0) continue;
+                    for (int gi = 0; gi < (int) pg.size(); ++gi)
+                        if (pg[(size_t) gi].inflight && pg[(size_t) gi].stage == k) any_special = true;
+                }
+                if (!any_special) q4_loop_start_k = 0;
+            }
+            for (int k = q4_loop_start_k; k >= 0; --k) {
+#else
             for (int k = n_pipe - 1; k >= 0; --k) {
+#endif
                 // All later stages have had a chance to launch; finish before stage 0
                 // tests adaptive rounds, checkpoints, or starts the completed group.
                 if (k == 0 && done_g >= 0 && !finish_group(done_g, true)) return false;
@@ -21547,9 +21854,12 @@ int main(int argc, char** argv) {
                     for (int nk = k + 1; nk < q4_end_nk; ++nk) {
                         if (batch_telemetry_enabled) stage_in_flight.launch(nk, Clock::now());
                     }
-                    if (!q4_stage_pool->run(k, q4_end_nk, [&](int sk, std::string& serr) {
-                            return stage_verifier(sk).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, serr);
-                        }, err)) {
+                    uint32_t casc_mask = 0u;
+                    for (int nk = k; nk < q4_end_nk && nk < 32; ++nk) casc_mask |= (1u << nk);
+                    if (!q4_stage_pool->run_mask(casc_mask, q4_pmtp_lf ? (q4_end_nk - 1) : -1,
+                            [&](int sk, std::string& serr) {
+                                return stage_verifier(sk).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, serr);
+                            }, err)) {
                         serve_printf("ERR %s\n", err.c_str());
                         return false;
                     }

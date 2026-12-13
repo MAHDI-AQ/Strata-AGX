@@ -2447,6 +2447,64 @@ void mtp_select_indirect(const float* R_src, int64_t R_stride, const int32_t* id
     check("mtp_select_indirect");
 }
 
+#ifdef STRATA_Q4_OPT
+__global__ void copy_rows_gather_quad_kernel(const int32_t* __restrict__ row_dev,
+                                             const float* __restrict__ R_src, float* __restrict__ R_dst,
+                                             int64_t R_stride, const float* __restrict__ inj_src,
+                                             float* __restrict__ inj_dst, int64_t inj_stride,
+                                             const float* __restrict__ mix_src, float* __restrict__ mix_dst,
+                                             int64_t mix_stride) {
+    const int s = (int) blockIdx.x;
+    const int src_row = row_dev[s];
+    const float* rs = R_src + (size_t) src_row * (size_t) R_stride;
+    float* rd = R_dst + (size_t) s * (size_t) R_stride;
+    for (int64_t i = threadIdx.x; i < R_stride; i += blockDim.x) rd[i] = rs[i];
+    const float* is = inj_src + (size_t) src_row * (size_t) inj_stride;
+    float* id = inj_dst + (size_t) s * (size_t) inj_stride;
+    for (int64_t i = threadIdx.x; i < inj_stride; i += blockDim.x) id[i] = is[i];
+    const float* ms = mix_src + (size_t) src_row * (size_t) mix_stride;
+    float* md = mix_dst + (size_t) s * (size_t) mix_stride;
+    for (int64_t i = threadIdx.x; i < mix_stride; i += blockDim.x) md[i] = ms[i];
+}
+
+__global__ void mtp_select_quad_ctrl_kernel(const float* __restrict__ R_src, int64_t stride,
+                                            const int32_t* __restrict__ ids, float* __restrict__ R_dst,
+                                            int32_t* __restrict__ tok_dst, const QuadChainCtrl* __restrict__ ctrl,
+                                            int j, const float* __restrict__ probs) {
+    const int s = (int) blockIdx.x;
+    const float* rs = R_src + (size_t) s * (size_t) stride;
+    float* rd = R_dst + (size_t) s * (size_t) stride;
+    for (int64_t i = threadIdx.x; i < stride; i += blockDim.x) rd[i] = rs[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int32_t tok = ids[s];
+        tok_dst[s] = tok;
+        float* op = ctrl->m_prob[s];
+        int32_t* oo = ctrl->m_out[s];
+        if (probs != nullptr && op != nullptr) ((volatile float*) op)[j] = probs[s];
+        __threadfence_system();
+        if (oo != nullptr) ((volatile int32_t*) oo)[j] = tok;
+    }
+}
+
+void copy_rows_gather_quad(const int32_t* row_dev, int n_slots, const float* R_src, float* R_dst, int64_t R_stride,
+                           const float* inj_src, float* inj_dst, int64_t inj_stride, const float* mix_src,
+                           float* mix_dst, int64_t mix_stride, void* stream) {
+    if (n_slots < 1 || n_slots > 4) return;
+    copy_rows_gather_quad_kernel<<<(unsigned) n_slots, 256, 0, (cudaStream_t) stream>>>(
+        row_dev, R_src, R_dst, R_stride, inj_src, inj_dst, inj_stride, mix_src, mix_dst, mix_stride);
+    check("copy_rows_gather_quad");
+}
+
+void mtp_select_quad_ctrl(const float* R_src, int64_t R_stride, const int32_t* ids, float* R_dst, int32_t* tok_dst,
+                          const QuadChainCtrl* ctrl, int n_slots, int j, void* stream, const float* probs) {
+    if (n_slots < 1 || n_slots > 4 || !ctrl) return;
+    mtp_select_quad_ctrl_kernel<<<(unsigned) n_slots, 256, 0, (cudaStream_t) stream>>>(
+        R_src, R_stride, ids, R_dst, tok_dst, ctrl, j, probs);
+    check("mtp_select_quad_ctrl");
+}
+#endif
+
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
     dense_steps_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(cells, n, steps);
     check("dense_steps");

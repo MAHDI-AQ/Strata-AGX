@@ -248,6 +248,17 @@ public:
     }
     bool chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, int64_t p0, int a0,
                            int T1, const int32_t* tok1, int64_t p1, int a1, int n_out, std::string& err);
+#ifdef STRATA_Q4_OPT
+    /// STRATA_QWEN4_MTP_QUAD_FAST=1: 1x 4-slot quad-chain replacing 2x 2-slot pair-chains on the same GPU.
+    bool can_quad_chain_with(const MtpDrafter& d1, const MtpDrafter& d2, const MtpDrafter& d3) const {
+        return can_pair_chain_with(d1) && can_pair_chain_with(d2) && can_pair_chain_with(d3) &&
+               &d1 != &d2 && &d1 != &d3 && &d2 != &d3 &&
+               (st_.kv_q4 || st_.kv_int8) && !st_.kv_hybrid;
+    }
+    bool chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d3,
+                           const int T_in[4], const int32_t* const toks[4], const int64_t p_in[4],
+                           const int a_in[4], int n_out, std::string& err);
+#endif
     /// More outputs of the last chain, up to `n_out` in all: its next steps queued behind the ones already launched (a
     /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event.  The chain
     /// may still be running or have ended; nothing else may have run on the drafter since.  Needs the chain launched
@@ -325,8 +336,13 @@ private:
     std::vector<PairGraph> pair_exec_;
     bool capture_pair_chain(MtpDrafter& d1, int T0, int T1, int n_out, bool coupled, cudaGraphExec_t& out_exec,
                             std::string& err);
+#ifdef STRATA_Q4_OPT
+    struct PairChainGraph { const void* d1; const void* st1; const void* win_R1; int T0; int T1; int n_out;
+                            bool coupled; int front_tier; int attn_tier; cudaGraphExec_t exec; };
+#else
     struct PairChainGraph { const void* d1; const void* st1; const void* win_R1; int T0; int T1; int n_out;
                             bool coupled; int front_tier; cudaGraphExec_t exec; };
+#endif
     std::vector<PairChainGraph> pair_chain_exec_;
     strata::kernels::PairChainCtrl* d_pair_ctrl_ = nullptr;
     strata::kernels::PairChainCtrl* h_pair_ctrl_ring_ = nullptr;
@@ -335,6 +351,46 @@ private:
     int pair_ctrl_slot_mode_ = 0;
     const strata::kernels::PairChainCtrl* pair_ctrl_dev_ = nullptr;
     bool ensure_pair_ctrl(std::string& err);
+#ifdef STRATA_Q4_OPT
+    int64_t pair_ctrl_active_cap_ = 0;
+    struct QuadChainGraph { int front_tier; int attn_tier; int n_out; bool coupled; cudaGraphExec_t exec; };
+    std::vector<QuadChainGraph> quad_chain_exec_;
+    strata::kernels::QuadChainCtrl* d_quad_ctrl_ = nullptr;
+    strata::kernels::QuadChainCtrl* h_quad_ctrl_ring_ = nullptr;
+    int quad_ctrl_ring_idx_ = 0;
+    bool quad_ctrl_rec_ = false;
+    const strata::kernels::QuadChainCtrl* quad_ctrl_dev_ = nullptr;
+    bool q4_quad_ready_ = false;
+    void* q4_quad_arena_ = nullptr;
+    int32_t *h_q4_step_ = nullptr, *m_q4_step_ = nullptr;
+    int32_t *h_q4_pos_ = nullptr, *m_q4_pos_ = nullptr;
+    int32_t *h_q4_row_ = nullptr, *m_q4_row_ = nullptr;
+    int32_t *q4_step_ = nullptr, *q4_pos_ = nullptr, *q4_row_ = nullptr;
+    float* q4_attn_scratch_ = nullptr;
+    float *q4_sh_gate_ = nullptr, *q4_sh_up_ = nullptr, *q4_sh_g_ = nullptr;
+    uint16_t* q4_x_bf16_ = nullptr;
+    float* q4_dummy_inj_ = nullptr;
+    unsigned* q8_cnt_ = nullptr;
+    struct HcQ8Ptrs {
+        const uint8_t* attn_down = nullptr;
+        const uint8_t* attn_up = nullptr;
+        const uint8_t* attn_inject = nullptr;
+        const uint8_t* mlp_down = nullptr;
+        const uint8_t* mlp_up = nullptr;
+        const uint8_t* mlp_inject = nullptr;
+        const uint8_t* head_down = nullptr;
+        const uint8_t* head_up = nullptr;
+    };
+    uint8_t* hc_q8_buf_ = nullptr;
+    HcQ8Ptrs hc_q8_{};
+    bool make_hc_q8(std::string& err);
+    bool ensure_quad_buffers(std::string& err);
+    bool record_front_quad_step(int n_slots, const int32_t* step_d, const int32_t* pos_d, cudaStream_t cs, std::string& err);
+    bool record_rest_quad(int n_slots, int32_t* step_d, const int32_t* pos_d, int64_t active_cap, bool coupled, int j,
+                          cudaStream_t cs, std::string& err);
+    bool capture_quad_chain(int front_tier, int attn_tier, int64_t active_cap, int n_out, bool coupled,
+                            cudaGraphExec_t& out_exec, std::string& err);
+#endif
     // STRATA_BATCH_MTP_FUSED=1: 8-row front staging for tier-2 pipelined pair chains + multi-slot draft_slots()
     bool ensure_pair8_front_buffers(std::string& err);
     bool record_front_pair8(int T_cap, int T0_split, const QsaState* st1, cudaStream_t cs, std::string& err);
@@ -385,12 +441,6 @@ private:
     bool q4_ = false, q4_head_ = false;
     uint8_t* dense4_ = nullptr;              ///< --mtp-q4: Q4_0 copies of the Q8_0 tensors
     std::vector<std::pair<std::string, uint64_t>> q4_off_;
-#ifdef STRATA_Q4_OPT
-    uint8_t* hc_q8_ = nullptr;               ///< STRATA_QWEN4_MTP_HC_Q8=1: Q8_0 copies of BF16 hc down/up matrices
-    std::vector<std::pair<std::string, uint64_t>> hc_q8_off_;
-    const uint8_t* hc_q8(const char* name) const;
-    bool make_hc_q8_dense(std::string& err);
-#endif
     int dhead_type_ = -1;                    ///< the draft head subset's ggml type (the main head's, or Q4_0)
     std::string dvocab_path_;
     std::string vocab_file() const { return dvocab_path_.empty() ? rt_dir_ + "/draft_vocab.bin" : dvocab_path_; }

@@ -69888,6 +69888,62 @@
       "retired_in": "0.2.16"
     },
     {
+      "name": "STRATA_QWEN4_C1_ROUTE_PLAN",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 89,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "core",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): fuse 256x8 top-k routing and all-resident expert planning via route_and_plan_256x8_t1_kernel inside single-token moe_route (engine/src/core/layer.cpp) when an all-resident plan target is provided.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_DEDUP_QSA_PROJ",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 81,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): skip the redundant duplicate attn_v.weight and attn_q.weight GEMM launches in QSA prefill (engine/src/prefill/prefill.cpp), keeping the initial FP8-ticketed projections and eliminating 20 duplicate dense GEMMs per prefill chunk.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_FP8_FAST_ACCUM",
       "backends": [
         "cuda-hip"
@@ -69912,6 +69968,281 @@
       "status": "opt-in",
       "owner": "",
       "note": "Qwen4 (STRATA_Q4_OPT): set CUBLASLT_MATMUL_DESC_FAST_ACCUM=1 on FP8 E4M3 prefill matmuls (sm_89+)",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_GDN_STATE_BF16",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 89,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "q4lite",
+      "note": "q4_lite (STRATA_Q4_OPT): store GDN recurrent state as double-buffered (ping-pong) BF16 (2 x 1 MiB = 0 VRAM delta, FP32 accumulation inside step/commit kernels; skips state DRAM on full speculative acceptance; FP32 interop at prefill/checkpoint boundaries; default 0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_HANDOFF_Q8",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 824,
+          "backend": "cuda",
+          "fn": "env_exactly_1"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Opt-in Block-32 Q8_0 (34 B per 32 elems, fp16 scale + 32 int8 quants) inter-stage prefill activation handoff (q4_lite CUDA only, default 0), cutting PCIe bounce ~46.9% while keeping 4-piece event pipelining and side-stream D2H.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_MTP_HC_Q8",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 81,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "q4lite",
+      "note": "q4_lite (STRATA_Q4_OPT): quantize mtp-rt-blk40 BF16 hyper-connection down/up matrices to Q8_0 on device at load so fused_gr_read_multi dispatches gr_down_q8_fast + gr_up_q8_tc (default 0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_MTP_QUAD_FAST",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 81,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "d6116864cd",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "d6116864cd",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "core",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enable MTP T_cap=4 pair tier, clamped active-context attention chunks, Q8_0 MTP hyper-connection weights, and 1x 4-slot quad-chain drafting.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PF_DOUBLE_BUF",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 827,
+          "backend": "cuda",
+          "fn": "env_exactly_1"
+        }
+      ],
+      "parse": "string",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Opt-in double-buffered prefill handoff staging (q4_lite CUDA only, default 0): double-buffers layer-major lb.bf16_dev/lb.q8_dev slices across compute and copy streams and separates intermediate-stage chunk-major recv/send device buffers for full-duplex PCIe overlap.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PF_W8I8",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/gemm.cu",
+          "line": 3689,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": "0",
+      "engine_sets": [
+        {
+          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
+          "line": 156
+        },
+        {
+          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
+          "line": 173
+        },
+        {
+          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
+          "line": 178
+        },
+        {
+          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
+          "line": 270
+        },
+        {
+          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
+          "line": 275
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Zone-2 (fb <= total_bytes + 1,400 MiB, 800 MiB reserve) hybrid dense prefill weight cache for Qwen4: =1 caches RMSNorm-input N > K projections in per-row INT8 (CUBLAS_COMPUTE_32I) and K >= N output projections in exact FP16; =2 caches all eligible dense shapes in per-row INT8. Off (0) by default.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PLE_COMPACT_Q8",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 326,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Upload raw Q8_0 PLE rows (8.5 MiB/chunk vs 32 MiB/chunk FP32, 3.76x smaller H2D) and dequantize bitwise-identically on device (KL=0.0), unlocking m.ple_copy side-stream overlap behind Layer 0 on Q8_0 PLE tables. Off (0) by default.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PMTP_LAUNCH_FIRST",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 89,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "d6116864cd",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "d6116864cd",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "core",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enable launch-first scheduling under piped MTP with spin-barrier parallel stage launches so GPU 1 overlaps verify graphs and commits.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -84713,271 +85044,6 @@
       "status": "opt-in",
       "owner": "",
       "note": "",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_QWEN4_PF_W8I8",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/prefill/gemm.cu",
-          "line": 3689,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": "0",
-      "engine_sets": [
-        {
-          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
-          "line": 156
-        },
-        {
-          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
-          "line": 173
-        },
-        {
-          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
-          "line": 178
-        },
-        {
-          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
-          "line": 270
-        },
-        {
-          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
-          "line": 275
-        }
-      ],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": null,
-      "first_date": null,
-      "since": null,
-      "last_commit": null,
-      "last_date": null,
-      "status": "opt-in",
-      "owner": "",
-      "note": "Zone-2 (fb <= total_bytes + 1,400 MiB, 800 MiB reserve) hybrid dense prefill weight cache for Qwen4: =1 caches RMSNorm-input N > K projections in per-row INT8 (CUBLAS_COMPUTE_32I) and K >= N output projections in exact FP16; =2 caches all eligible dense shapes in per-row INT8. Off (0) by default.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_QWEN4_PLE_COMPACT_Q8",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 326,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "flag",
-      "default_state": "off",
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": null,
-      "first_date": null,
-      "since": null,
-      "last_commit": null,
-      "last_date": null,
-      "status": "opt-in",
-      "owner": "",
-      "note": "Upload raw Q8_0 PLE rows (8.5 MiB/chunk vs 32 MiB/chunk FP32, 3.76x smaller H2D) and dequantize bitwise-identically on device (KL=0.0), unlocking m.ple_copy side-stream overlap behind Layer 0 on Q8_0 PLE tables. Off (0) by default.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_QWEN4_HANDOFF_Q8",
-      "backends": [
-        "cuda"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 824,
-          "backend": "cuda",
-          "fn": "env_exactly_1"
-        }
-      ],
-      "parse": "flag",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "status": "opt-in",
-      "owner": "prefill",
-      "note": "Opt-in Block-32 Q8_0 (34 B per 32 elems, fp16 scale + 32 int8 quants) inter-stage prefill activation handoff (q4_lite CUDA only, default 0), cutting PCIe bounce ~46.9% while keeping 4-piece event pipelining and side-stream D2H.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_QWEN4_PF_DOUBLE_BUF",
-      "backends": [
-        "cuda"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 827,
-          "backend": "cuda",
-          "fn": "env_exactly_1"
-        }
-      ],
-      "parse": "string",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "status": "opt-in",
-      "owner": "prefill",
-      "note": "Opt-in double-buffered prefill handoff staging (q4_lite CUDA only, default 0): double-buffers layer-major lb.bf16_dev/lb.q8_dev slices across compute and copy streams and separates intermediate-stage chunk-major recv/send device buffers for full-duplex PCIe overlap.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_QWEN4_C1_ROUTE_PLAN",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/include/strata/core/q4_opt.hpp",
-          "line": 89,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "status": "opt-in",
-      "owner": "core",
-      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): fuse 256x8 top-k routing and all-resident expert planning via route_and_plan_256x8_t1_kernel inside single-token moe_route (engine/src/core/layer.cpp) when an all-resident plan target is provided.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_QWEN4_DEDUP_QSA_PROJ",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/include/strata/core/q4_opt.hpp",
-          "line": 81,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "status": "opt-in",
-      "owner": "prefill",
-      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): skip the redundant duplicate attn_v.weight and attn_q.weight GEMM launches in QSA prefill (engine/src/prefill/prefill.cpp), keeping the initial FP8-ticketed projections and eliminating 20 duplicate dense GEMMs per prefill chunk.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_QWEN4_GDN_STATE_BF16",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/include/strata/core/q4_opt.hpp",
-          "line": 89,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": null,
-      "first_date": null,
-      "since": null,
-      "last_commit": null,
-      "last_date": null,
-      "status": "opt-in",
-      "owner": "q4lite",
-      "note": "q4_lite (STRATA_Q4_OPT): store GDN recurrent state as double-buffered (ping-pong) BF16 (2 x 1 MiB = 0 VRAM delta, FP32 accumulation inside step/commit kernels; skips state DRAM on full speculative acceptance; FP32 interop at prefill/checkpoint boundaries; default 0).",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_QWEN4_MTP_HC_Q8",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/include/strata/core/q4_opt.hpp",
-          "line": 81,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": null,
-      "first_date": null,
-      "since": null,
-      "last_commit": null,
-      "last_date": null,
-      "status": "opt-in",
-      "owner": "q4lite",
-      "note": "q4_lite (STRATA_Q4_OPT): quantize mtp-rt-blk40 BF16 hyper-connection down/up matrices to Q8_0 on device at load so fused_gr_read_multi dispatches gr_down_q8_fast + gr_up_q8_tc (default 0).",
       "retire_after": "",
       "retired_in": ""
     }
