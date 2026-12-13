@@ -1745,7 +1745,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
 }
 
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-// Pure FP16-activation WideBatch fused MoE kernel (STRATA_Q4_PF_MOE_GROUPED=1):
+// Pure FP16-activation WideBatch fused MoE kernel (STRATA_QWEN4_PF_MOE_GROUPED=1):
 // Reads FP16 X (m.mixed_h / lb.mixed_h) directly, dequantizes IQ2/IQ3 weights to exact FP16 in SMEM
 // (matching iq_dequant_gu_f16 / iq_dequant_f16 precision with FP32 scale*code before FP16 round),
 // runs FP16->FP32 Tensor Core MMA (mma16h), writes FP16 SwiGLU H (zero INT8 activation quant loss),
@@ -4387,8 +4387,8 @@ struct DevInfo {
     int occ_kqd5 = 1, occ_kqd6 = 1;   // their blocks per multiprocessor (the Q5_K and the Q6_K down's own)
     int occ_iq_down = 0;  // minimum occupancy of both tile sizes across the signed IQ downs
 #ifdef STRATA_Q4_OPT
-    int occ_nt_iq_down = 0;  // blocks/SM for NT=256 WideBatch signed IQ down kernels (STRATA_Q4_PF_MOE_GROUPED=1)
-    int occ_f16a = 0;        // blocks/SM for pure FP16-activation WideBatch IQ kernels (STRATA_Q4_PF_MOE_GROUPED=1)
+    int occ_nt_iq_down = 0;  // blocks/SM for NT=256 WideBatch signed IQ down kernels (STRATA_QWEN4_PF_MOE_GROUPED=1)
+    int occ_f16a = 0;        // blocks/SM for pure FP16-activation WideBatch IQ kernels (STRATA_QWEN4_PF_MOE_GROUPED=1)
     int occ_f16a_opt = 0;    // min blocks/SM for swizzled F16A kernels (STRATA_QWEN4_PF_F16A_OPT=1)
     int occ_f16a_opt_type[64][2] = {}; // per-format [type][GU] blocks/SM so 2-CTA formats never throttle to 1
     int occ_f16a_fast = 0;   // min blocks/SM for 2-CTA/SM 0-ULP F16A fast kernels (STRATA_QWEN4_PF_F16A_FAST=1)
@@ -4555,7 +4555,7 @@ template <int T, bool GU> bool setup_nt(int& occ, DevInfo* d = nullptr) {
 #ifdef STRATA_Q4_OPT
 inline bool q4_pf_moe_grouped() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+        const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
         return v != nullptr && v[0] == '1';
     }();
     return on;

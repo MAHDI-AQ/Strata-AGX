@@ -262,7 +262,7 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
                                                           SessionState& session, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error);
 #ifdef STRATA_Q4_OPT
-// Opt-in (STRATA_Q4_PF_PREALLOC_HOST=1): pre-allocate the per-GPU pinned DMA staging ring at init so
+// Opt-in (STRATA_QWEN4_PF_PREALLOC_HOST=1): pre-allocate the per-GPU pinned DMA staging ring at init so
 // active prefill chunks do not stall on 2x 17ms cudaHostAlloc calls on the first checkpoint save.
 bool prealloc_device_dma_ring(int dev);
 #endif

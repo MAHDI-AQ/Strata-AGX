@@ -66272,39 +66272,6 @@
       "retired_in": ""
     },
     {
-      "name": "STRATA_Q4_GDN_INLINE_COMMIT",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/include/strata/core/q4_opt.hpp",
-          "line": 65,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "999dee7653",
-      "first_date": "2026-12-13",
-      "since": null,
-      "last_commit": "999dee7653",
-      "last_date": "2026-12-13",
-      "status": "opt-in",
-      "owner": "core",
-      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): commit T==1 GDN recurrent state in-place inside gdn_step_norm_multi_kernel and skip redundant T==1 GDN state replay in gdn_step_commit_layers_meta_kernel and capture_commit_batch; T>=2 speculative runs remain unchanged.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
       "name": "STRATA_Q4_GDN_TC_TILES",
       "backends": [
         "cuda-hip"
@@ -66413,72 +66380,6 @@
       "retired_in": ""
     },
     {
-      "name": "STRATA_Q4_GRAPH_COALESCE",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/core/verify.cpp",
-          "line": 6810,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "861593a819",
-      "first_date": "2026-12-13",
-      "since": null,
-      "last_commit": "861593a819",
-      "last_date": "2026-12-13",
-      "status": "opt-in",
-      "owner": "core",
-      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): coalesce the deferred batch save ops into the tail of the window CUDA graph during capture_batch, eliminating the second cudaGraphLaunch in batch_launch_rows.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_Q4_GRAPH_PARALLEL_LAUNCH",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/program/generate.cpp",
-          "line": 19625,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "decc115702",
-      "first_date": "2026-12-13",
-      "since": null,
-      "last_commit": "decc115702",
-      "last_date": "2026-12-13",
-      "status": "opt-in",
-      "owner": "program",
-      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): use a persistent n_pipe-thread pool to overlap batch_launch_rows and batch_commit_rows across GPU stages.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
       "name": "STRATA_Q4_HIP_NO_CHUNK",
       "backends": [
         "hip"
@@ -66580,39 +66481,6 @@
       "status": "rollback",
       "owner": "L32-SYCL",
       "note": "Intel Arc (SYCL), Battlemage: the grouped routed-expert XMX kernels run the 1-pass path when the prompt batch has at least 256 expert rows (P >= 256). STRATA_Q4_MOE_1PASS=0 uses the older 2-pass XMX path.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_Q4_MOE_NC8",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/include/strata/core/q4_opt.hpp",
-          "line": 73,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "999dee7653",
-      "first_date": "2026-12-13",
-      "since": null,
-      "last_commit": "999dee7653",
-      "last_date": "2026-12-13",
-      "status": "opt-in",
-      "owner": "kernels",
-      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): use NC=8 shared-memory activation-staged grouped MoE kernels for q4_lite (n_embd=2048, n_ff=512, had_block=0, non-nibble), bit-exact with baseline GRP_NC=4.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -67055,72 +66923,6 @@
       "retired_in": ""
     },
     {
-      "name": "STRATA_Q4_PA_FP16_TC",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-          "line": 2404,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "flag",
-      "default_state": "off",
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "0be96666f9",
-      "first_date": "2026-12-13",
-      "since": null,
-      "last_commit": "0be96666f9",
-      "last_date": "2026-12-13",
-      "status": "opt-in",
-      "owner": "",
-      "note": "Opt-in Q4_0 FP16 Tensor Core (m16n8k16, Ozaki hi/lo, exact q4_0 codes + FP32 scales) prompt attention kernel (G == 8, HD == 256, sm_80+, ungated + gated + rot_out fwht256) under STRATA_Q4_OPT; default 0 keeps launch<4> byte-identical.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_Q4_PA_FP16_TC_MIN_NQ",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-          "line": 2414,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "3748dfb899",
-      "first_date": "2026-12-13",
-      "since": null,
-      "last_commit": "3748dfb899",
-      "last_date": "2026-12-13",
-      "status": "opt-in",
-      "owner": "",
-      "note": "Minimum n_q threshold to dispatch STRATA_Q4_PA_FP16_TC=1 (default V3_MIN_Q=256 where V3_WARPS=4 saturates sm_89 SMs; n_q < min_nq stays on launch<4> for better small-batch occupancy and bitwise parity on short prompts; set 1 for parity testing).",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
       "name": "STRATA_Q4_PF_GDN_TC",
       "backends": [
         "cuda-hip",
@@ -67385,120 +67187,6 @@
       "status": "rollback",
       "owner": "q4lite",
       "note": "strata-q4-lite on HIP gfx11 / gfx12 with STRATA_Q4_PF_I8 on: 0 keeps the trunk projections of prompt batches (GDN in / out, attention, hyper-connection, PLE) on Ling's fp16 WMMA GEMM instead of the register-direct int8 kernel (default 1: the int8 kernel).",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_Q4_PF_MOE_GROUPED",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 2840,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        },
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 2888,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        },
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 3577,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        },
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 7441,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        },
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 8223,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        },
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 10816,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        },
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 10953,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        },
-        {
-          "file": "engine/src/prefill/prefill.cpp",
-          "line": 11854,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        },
-        {
-          "file": "engine/src/prefill/moe_fused_iq.cu",
-          "line": 3732,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "flag",
-      "default_state": "off",
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "e0c4e668f1",
-      "first_date": "2026-12-13",
-      "since": null,
-      "last_commit": "5d31d9ad55",
-      "last_date": "2026-12-13",
-      "status": "opt-in",
-      "owner": "prefill",
-      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enable fused INT8 tensor-core prefill MoE for signed IQ down formats (NT=256 WideBatch for IQ3_XXS/IQ3_S, NT=512 Batch for IQ2_*) even when STRATA_PF_FUSED_NT=256 is set, plus compact Xq/H/Hq sizing in STRATA_PF_OWN_ONLY builds.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_Q4_PF_PREALLOC_HOST",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/program/generate.cpp",
-          "line": 14375,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "flag",
-      "default_state": "off",
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "e0c4e668f1",
-      "first_date": "2026-12-13",
-      "since": null,
-      "last_commit": "e0c4e668f1",
-      "last_date": "2026-12-13",
-      "status": "opt-in",
-      "owner": "prefill",
-      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): pre-allocate per-GPU DeviceDmaRing pinned host buffers at serve init so active prefill chunks avoid 2x 17ms cudaHostAlloc stalls per GPU on the first checkpoint save.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -67878,72 +67566,6 @@
       "status": "rollback",
       "owner": "L32-SYCL",
       "note": "Intel Arc (SYCL), Battlemage only: a 1-pass block-FP16 Xe2 XMX GEMM for the packed trunk matrices when a batch has N >= 16 rows (prompt reading). STRATA_Q4_TRUNK_1PASS=0 goes back to the per-token dp4a GEMV path (slower prefill, same results within the band).",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_Q4_W8_RESERVE_MIB",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/prefill/gemm.cu",
-          "line": 3689,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "flag",
-      "default_state": null,
-      "code_default": null,
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "c338d7baee",
-      "first_date": "2026-12-13",
-      "since": null,
-      "last_commit": "c338d7baee",
-      "last_date": "2026-12-13",
-      "status": "opt-in",
-      "owner": "prefill",
-      "note": "Q4_OPT only (default 1400 MiB, or 800 MiB when STRATA_Q4_W8_SAFE>0; hard floor 600 MiB): overrides kW8AutoReserve free-VRAM safety floor for PF_W8_CACHE.",
-      "retire_after": "",
-      "retired_in": ""
-    },
-    {
-      "name": "STRATA_Q4_W8_SAFE",
-      "backends": [
-        "cuda-hip"
-      ],
-      "reads": [
-        {
-          "file": "engine/src/prefill/gemm.cu",
-          "line": 3682,
-          "backend": "cuda-hip",
-          "fn": "getenv"
-        }
-      ],
-      "parse": "int",
-      "default_state": null,
-      "code_default": "0",
-      "engine_sets": [],
-      "engine_defaults": [],
-      "launch_files": [],
-      "launch_sets": [],
-      "launch_reads": [],
-      "doc_mentions": [],
-      "first_commit": "c338d7baee",
-      "first_date": "2026-12-13",
-      "since": null,
-      "last_commit": "c338d7baee",
-      "last_date": "2026-12-13",
-      "status": "opt-in",
-      "owner": "prefill",
-      "note": "Q4_OPT only (default 0=off): Zone-2 (<1400 MiB reserve band) safe W8/W16 hybrid cache. 1=E4M3 on safe RMSNorm-input projections (N>K, !Q6_K/!Q8_0) for T>=min_t + exact FP16 W16_CACHE on residual-out (K>=N) / Q6_K / Q8_0; 2=same filter keeping pad_small_t; 3=pure exact FP16 W16_CACHE in Zone-2.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -70162,6 +69784,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_GDN_INLINE_COMMIT",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 65,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "999dee7653",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "999dee7653",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "core",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): commit T==1 GDN recurrent state in-place inside gdn_step_norm_multi_kernel and skip redundant T==1 GDN state replay in gdn_step_commit_layers_meta_kernel and capture_commit_batch; T>=2 speculative runs remain unchanged.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_GDN_STATE_BF16",
       "backends": [
         "cuda-hip"
@@ -70228,6 +69883,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_GRAPH_COALESCE",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/core/verify.cpp",
+          "line": 6810,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "861593a819",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "861593a819",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "core",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): coalesce the deferred batch save ops into the tail of the window CUDA graph during capture_batch, eliminating the second cudaGraphLaunch in batch_launch_rows.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_GRAPH_COLLAPSE",
       "backends": [
         "cuda-hip"
@@ -70257,6 +69945,39 @@
       "status": "opt-in",
       "owner": "",
       "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): collapse decode cudaGraphLaunch count by piggybacking collapsed deferred commits onto the head of the next batch window graph (with save coalescing) and caching per-(T, n_out) fused MTP chain graphs.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_GRAPH_PARALLEL_LAUNCH",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/program/generate.cpp",
+          "line": 19625,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "decc115702",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "decc115702",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "program",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): use a persistent n_pipe-thread pool to overlap batch_launch_rows and batch_commit_rows across GPU stages.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -70360,6 +70081,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_MOE_NC8",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 73,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "999dee7653",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "999dee7653",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "kernels",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): use NC=8 shared-memory activation-staged grouped MoE kernels for q4_lite (n_embd=2048, n_ff=512, had_block=0, non-nibble), bit-exact with baseline GRP_NC=4.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_MOE_NC8_DOWN_ONLY",
       "backends": [
         "cuda-hip"
@@ -70459,6 +70213,72 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_PA_FP16_TC",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+          "line": 2404,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "0be96666f9",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "0be96666f9",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in Q4_0 FP16 Tensor Core (m16n8k16, Ozaki hi/lo, exact q4_0 codes + FP32 scales) prompt attention kernel (G == 8, HD == 256, sm_80+, ungated + gated + rot_out fwht256) under STRATA_Q4_OPT; default 0 keeps launch<4> byte-identical.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PA_FP16_TC_MIN_NQ",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+          "line": 2414,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "3748dfb899",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "3748dfb899",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Minimum n_q threshold to dispatch STRATA_QWEN4_PA_FP16_TC=1 (default V3_MIN_Q=256 where V3_WARPS=4 saturates sm_89 SMs; n_q < min_nq stays on launch<4> for better small-batch occupancy and bitwise parity on short prompts; set 1 for parity testing).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_PF_ASYNC_PP4",
       "backends": [
         "cuda"
@@ -70520,7 +70340,7 @@
       "last_date": "2026-12-13",
       "status": "opt-in",
       "owner": "",
-      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): =1 enables 0-ULP fused moe_combine + gr_write_norm_rs (1-block-per-token gr_write_norm_rs_tok_kernel, fused next-half HC inject dot, and bf16_dot_rows shared gate) on sm_89+ by relocating xn16 inside the shared HC region disjoint from Dm/shared/sg under STRATA_Q4_PF_MOE_GROUPED=1; =2 also dispatches gr_upmix_xn16 reading BF16 xn16 instead of FP32 R.",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): =1 enables 0-ULP fused moe_combine + gr_write_norm_rs (1-block-per-token gr_write_norm_rs_tok_kernel, fused next-half HC inject dot, and bf16_dot_rows shared gate) on sm_89+ by relocating xn16 inside the shared HC region disjoint from Dm/shared/sg under STRATA_QWEN4_PF_MOE_GROUPED=1; =2 also dispatches gr_upmix_xn16 reading BF16 xn16 instead of FP32 R.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -70675,6 +70495,87 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_PF_MOE_GROUPED",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 2840,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 2888,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 3577,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 7441,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 8223,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 10816,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 10953,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 11854,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/prefill/moe_fused_iq.cu",
+          "line": 3732,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "e0c4e668f1",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "5d31d9ad55",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enable fused INT8 tensor-core prefill MoE for signed IQ down formats (NT=256 WideBatch for IQ3_XXS/IQ3_S, NT=512 Batch for IQ2_*) even when STRATA_PF_FUSED_NT=256 is set, plus compact Xq/H/Hq sizing in STRATA_PF_OWN_ONLY builds.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_PF_PIPELINE_OVERLAP",
       "backends": [
         "cuda"
@@ -70740,6 +70641,39 @@
       "status": "opt-in",
       "owner": "",
       "note": "Opt-in (q4_lite CUDA, default 0): PF-7 zero-barrier prefill pooling. Pre-creates h2d/fp8 side streams, handoff/chunk-cb events, and CopyHandlePool streams at Prefill::init() (0 B user VRAM delta before W8_CACHE freeze) and retires grown transient prefill/GEMM buffers (x8_, d_x_i8_, d_inv_scale_tok_, d_sx_i8_, y_tmp_, req8_scratch_, fr_xq, gdn_bf16_scratch) until teardown instead of calling cudaStreamSynchronize + cudaFree mid-prefill (0-ULP bitwise identical).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PF_PREALLOC_HOST",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/program/generate.cpp",
+          "line": 14375,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "e0c4e668f1",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "e0c4e668f1",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): pre-allocate per-GPU DeviceDmaRing pinned host buffers at serve init so active prefill chunks avoid 2x 17ms cudaHostAlloc stalls per GPU on the first checkpoint save.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -71011,6 +70945,72 @@
       "status": "opt-in",
       "owner": "q4lite",
       "note": "q4_lite (STRATA_Q4_OPT): non-P2P 50/50 split-head verify across primary and preceding stage GPU using portable pinned-host bounce and CUDA-graph-safe event/stream sync (0-ULP exact, default 0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_W8_RESERVE_MIB",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/gemm.cu",
+          "line": 3689,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "c338d7baee",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "c338d7baee",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Q4_OPT only (default 1400 MiB, or 800 MiB when STRATA_QWEN4_W8_SAFE>0; hard floor 600 MiB): overrides kW8AutoReserve free-VRAM safety floor for PF_W8_CACHE.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_W8_SAFE",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/gemm.cu",
+          "line": 3682,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": "0",
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "c338d7baee",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "c338d7baee",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Q4_OPT only (default 0=off): Zone-2 (<1400 MiB reserve band) safe W8/W16 hybrid cache. 1=E4M3 on safe RMSNorm-input projections (N>K, !Q6_K/!Q8_0) for T>=min_t + exact FP16 W16_CACHE on residual-out (K>=N) / Q6_K / Q8_0; 2=same filter keeping pad_small_t; 3=pure exact FP16 W16_CACHE in Zone-2.",
       "retire_after": "",
       "retired_in": ""
     },

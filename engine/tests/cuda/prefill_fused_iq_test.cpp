@@ -1092,7 +1092,7 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
         setenv(k, v, 1);
 #endif
     };
-    set_env_s("STRATA_Q4_PF_MOE_GROUPED", "1");
+    set_env_s("STRATA_QWEN4_PF_MOE_GROUPED", "1");
     set_env_s("STRATA_PF_FUSED_NT", "256");
     if (!fused::native_wide()) throw std::runtime_error("--f16a-fast requires native_wide()");
 

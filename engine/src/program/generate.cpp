@@ -14380,7 +14380,7 @@ int main(int argc, char** argv) {
 #ifdef STRATA_Q4_OPT
             {
                 static const bool q4_prealloc_host = [] {
-                    const char* v = std::getenv("STRATA_Q4_PF_PREALLOC_HOST");
+                    const char* v = std::getenv("STRATA_QWEN4_PF_PREALLOC_HOST");
                     return v != nullptr && v[0] == '1';
                 }();
                 if (q4_prealloc_host) {
@@ -14392,7 +14392,7 @@ int main(int argc, char** argv) {
                     static bool q4_prealloc_said = false;
                     if (!q4_prealloc_said) {
                         q4_prealloc_said = true;
-                        std::fprintf(stderr, "strata prefill: STRATA_Q4_PF_PREALLOC_HOST=1 pre-allocated pinned DMA rings on %d/%zu GPU(s)\n",
+                        std::fprintf(stderr, "strata prefill: STRATA_QWEN4_PF_PREALLOC_HOST=1 pre-allocated pinned DMA rings on %d/%zu GPU(s)\n",
                                      n_ok, stages.size() + 1);
                     }
                 }
@@ -19636,7 +19636,7 @@ int main(int argc, char** argv) {
         };
         static const bool q4_par_launch_on = [] {
             if (!strata::core::q4_opt_enabled()) return false;
-            const char* v = std::getenv("STRATA_Q4_GRAPH_PARALLEL_LAUNCH");
+            const char* v = std::getenv("STRATA_QWEN4_GRAPH_PARALLEL_LAUNCH");
             return v != nullptr && std::atoi(v) != 0;
         }();
         const bool q4_pmtp_lf_pool = strata::core::qwen4_pmtp_launch_first_enabled();

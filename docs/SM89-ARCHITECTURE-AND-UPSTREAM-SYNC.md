@@ -136,3 +136,12 @@ Core `4× sm_89` production flags (`8×512k` default):
 3. **QSA attention & value merge (`attn_chunk_kernel` `1,371.4 ms` + `attn_merge_v2` `428.7 ms` + `attn_chunk_rows` `380.0 ms`, `14.5%` GPU 1).**
 4. **In-place `Q6_K` body packing + MoE `native_down`/`gu` (`1,339.8 ms` GPU 1);** note `fused_lm_head_gemv_fast_argmax_kernel` (`1,196.6 ms`, `8.0%`) is already near the DRAM ceiling.
 5. **Multi-pass `block_topk_wide_kernel` (`567.4 ms` GPU 1 / `2,230.3 ms` 4-GPU)** at `>= 262k` context (noting L2 holds `~2 MiB` scores at `262k` on `72 MiB` L2 GPUs).
+
+## 8. Upstream & Community Attribution
+
+| Project | License | Role in Strata-AGX |
+|---|---|---|
+| [Niko1221/Strata](https://github.com/Niko1221/Strata) | MIT | Upstream engine core, `q4_lite` / `flash_next` runtime, and CUDA kernel foundation |
+| [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast) | Apache-2.0 | Qwen4 prefill/decode optimization and QSA indexer technique references |
+| [RadixArk/Qwen4-35B-A3B-Dflash2](https://github.com/RadixArk/Qwen4-35B-A3B-Dflash2) | Apache-2.0 | Qwen4 DFlash2 speculative drafting and MoE serving references |
+| [lxe/inference-optimization](https://github.com/lxe/inference-optimization) | CC0-1.0 | Public-domain LLM inference optimization technique corpus |
