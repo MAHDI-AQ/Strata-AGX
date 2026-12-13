@@ -2514,7 +2514,14 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
     // 3. cuBLASLt Tiered Memoization & Execution
     int64_t t_bucket = get_t_bucket(T_pad);
     const int64_t exact_t = pad_align16_env ? T_pad : 0;
+#ifdef STRATA_Q4_OPT
+    const char* q4_opt_v = std::getenv("STRATA_Q4_OPT");
+    const bool q4_opt_on = (q4_opt_v == nullptr || q4_opt_v[0] != '0');
+    const bool fast_accum = q4_opt_on && env_is_1("STRATA_QWEN4_FP8_FAST_ACCUM");
+    AlgoCacheKey key{N, K, c_ldy, t_bucket, exact_t, per_token, per_row_w, fast_accum};
+#else
     AlgoCacheKey key{N, K, c_ldy, t_bucket, exact_t, per_token, per_row_w};
+#endif
 
     cublasLtMatmulDescOpaque_t opDesc;
     cublasLtMatmulDescInit(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
@@ -2522,6 +2529,12 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
     cublasOperation_t opB = CUBLAS_OP_N;
     cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
     cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+#ifdef STRATA_Q4_OPT
+    if (fast_accum) {
+        const int8_t fast_acc = 1;
+        cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_acc, sizeof(fast_acc));
+    }
+#endif
     if (!per_row_w) {
         cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_inv_scale_w, sizeof(d_inv_scale_w));
     }
