@@ -58,6 +58,11 @@ namespace strata::prefill {
 /// library loads (about 2.5 s on an R9700); once per device, later calls wait for the first and return.  Safe to call from a
 /// thread before the expert arena loads.  STRATA_PREFILL_WARM=0 makes it a no-op.  Nothing on CUDA / SYCL.
 void warm_gemm_libraries(int device);
+#ifdef STRATA_Q4_OPT
+/// Opt-in (STRATA_QWEN4_BOOT_WARMUP=1, default 0): warm up cuBLAS/cuBLASLt (FP16/BF16/E4M3/I8) and prefill CUDA
+/// kernels during Prefill::init / serve startup so cuLibraryLoadData never fires inside the first prefill burst.
+bool qwen4_boot_warmup_on();
+#endif
 
 
 class Prefill {
@@ -87,6 +92,10 @@ public:
               core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
               void* stream, std::string& err, void* borrow = nullptr, uint64_t borrow_bytes = 0,
               bool borrow_spill = false);
+#ifdef STRATA_Q4_OPT
+    /// Opt-in (STRATA_QWEN4_BOOT_WARMUP=1): run tiny T=64/128 cuBLAS/cuBLASLt + prefill kernel warmup once per device.
+    bool warmup_boot();
+#endif
 
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).

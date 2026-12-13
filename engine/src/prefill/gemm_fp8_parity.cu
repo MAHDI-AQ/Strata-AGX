@@ -1332,6 +1332,22 @@ int main() {
         put_saved_var("STRATA_PF_W16_CACHE_MIB", orig_w16);
     }
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+    {
+        strata::prefill::Gemm g_warm;
+        std::string werr;
+        const bool init_ok = g_warm.init(st, 64 * 64, werr);
+        const bool warm_ok = init_ok && g_warm.warmup_boot();
+        const cudaError_t warm_err = cudaGetLastError();
+        if (!warm_ok || warm_err != cudaSuccess) {
+            printf("FAIL: Gemm::warmup_boot() init=%d ok=%d err=%s cudaErr=%d (%s)\n",
+                   (int) init_ok, (int) warm_ok, werr.c_str(), (int) warm_err, cudaGetErrorString(warm_err));
+            ++failed;
+        } else {
+            printf("PASS: Gemm::warmup_boot() (BF16/FP16/E4M3/I8 T=64,128)\n");
+        }
+    }
+#endif
     printf("========================================================================\n");
     printf("gemm_fp8_parity SUMMARY: %d checked | Fallback(T<128): %d PASS | FP8(T>=128): %d PASS | PF-1a fused amax: %d PASS | A1 amax_fix: %d PASS | A1 quant: %d PASS | A1 outlier: %d PASS | %d FAIL\n",
            total_checked, fallback_ok, fp8_ok, pf1a_ok, a1_amax_ok, a1_quant_ok, a1_outlier_ok, failed);

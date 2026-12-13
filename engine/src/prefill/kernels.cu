@@ -3834,6 +3834,196 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     }
 #endif
 }
+#ifdef STRATA_Q4_OPT
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void uc_pf_l2_u16(const uint16_t* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
+#endif
+__global__ void __launch_bounds__(256, 2) gr_upmix_xn16_cuda_kernel(const uint16_t* __restrict__ lo16,
+                                                                    const uint16_t* __restrict__ wu,
+                                                                    const uint16_t* __restrict__ xn16,
+                                                                    int64_t ldx,
+                                                                    float* __restrict__ mixed,
+                                                                    uint16_t* __restrict__ mixed16,
+                                                                    uint16_t* __restrict__ mixed_h,
+                                                                    int64_t T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_xn16_cuda_kernel geometry");
+    union UpXnSmem {
+        struct {
+            __align__(16) uint16_t sA[UC_BM][UC_LD];       // 10,240 B
+            __align__(16) uint16_t sB[HC * UC_BD][UC_LD];  // 10,240 B
+        } g[2];                                            // 40,960 B
+        struct {
+            __align__(16) uint16_t sX[UC_BM][UC_BD];       //  8,192 B (XOR-swizzled uint4: uc_swz_col4(r, q))
+            __align__(16) uint8_t pad_[20480 - sizeof(uint16_t) * UC_BM * UC_BD];
+        } ep[2];                                           // 40,960 B (each half matches g[buf])
+        struct {
+            __align__(16) float sF[UC_BM][UC_BD];          // 16,384 B
+            __align__(16) uint16_t sO[2][UC_BM][UC_BD];    // 16,384 B
+        } out;                                             // 32,768 B <= 40,960 B
+    };
+    static_assert(sizeof(UpXnSmem) == sizeof(uint16_t) * 2 * (UC_BM + HC * UC_BD) * UC_LD,
+                  "UpXnSmem ep/out must fit inside g[2] with zero extra SMEM");
+    __shared__ UpXnSmem sm;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
+    const int64_t t0 = (int64_t) blockIdx.y * UC_BM;
+    const int d0 = blockIdx.x * UC_BD;
+    for (int i = tid; i < UC_BM * HC; i += 256) {
+        const int64_t t = t0 + (i >> 2);
+        if (t < T) uc_pf_l2_u16(xn16 + t * ldx + (int64_t) (i & 3) * N + d0);
+    }
+    auto stage = [&](int kc, int buf) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i = tid + k * 256;
+            const int r = i >> 2, q = i & 3;
+            const int64_t t = t0 + r < T ? t0 + r : T - 1;
+            uc_cp16(&sm.g[buf].sA[r][q * 8], lo16 + t * LR + kc * UC_KC + q * 8);
+            uc_cp16(&sm.g[buf].sB[r][q * 8], wu + ((int64_t) (r >> 5) * N + d0 + (r & 31)) * LR + kc * UC_KC + q * 8);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    auto stage_X = [&](int c, int buf) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i = tid + k * 256;
+            const int r = i >> 2, q = i & 3;
+            const int64_t t = t0 + r < T ? t0 + r : T - 1;
+            uc_cp16(&sm.ep[buf].sX[r][uc_swz_col4(r, q) << 3], xn16 + t * ldx + (int64_t) c * N + d0 + (q << 3));
+        }
+    };
+    float acc[2][HC][2][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int c = 0; c < HC; ++c)
+#pragma unroll
+            for (int s = 0; s < 2; ++s)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[mt][c][s][i] = 0.0f;
+    constexpr int NK = LR / UC_KC;
+    constexpr int INIT_BUF = ((NK - 1) & 1) ^ 1;
+    stage(0, 0);
+    for (int kc = 0; kc < NK; ++kc) {
+        const int buf = kc & 1;
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        if (kc + 1 < NK) {
+            stage(kc + 1, buf ^ 1);
+        } else {
+            stage_X(0, buf ^ 1);
+            asm volatile("cp.async.commit_group;\n" ::);
+        }
+#pragma unroll
+        for (int ks = 0; ks < UC_KC / 16; ++ks) {
+            unsigned a[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) uc_ldm4(a[mt], &sm.g[buf].sA[wm * 32 + mt * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                unsigned b[4];
+                uc_ldm4(b, &sm.g[buf].sB[c * UC_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3)][ks * 16 + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    uc_mma(acc[mt][c][0], a[mt], b[0], b[1]);
+                    uc_mma(acc[mt][c][1], a[mt], b[2], b[3]);
+                }
+            }
+        }
+    }
+    float smv[2][2][2][2];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int s = 0; s < 2; ++s) { smv[mt][h][s][0] = 0.0f; smv[mt][h][s][1] = 0.0f; }
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const int rbuf = INIT_BUF ^ (c & 1);
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        if (c + 1 < HC) {
+            stage_X(c + 1, rbuf ^ 1);
+            asm volatile("cp.async.commit_group;\n" ::);
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = wm * 32 + mt * 16 + (lane >> 2) + h * 8;
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const int col = wn * 16 + s * 8 + (lane & 3) * 2;
+                    const int sw_col = (uc_swz_col4(r, col >> 3) << 3) | (col & 7);
+                    const uint32_t xb = *reinterpret_cast<const uint32_t*>(&sm.ep[rbuf].sX[r][sw_col]);
+                    const float x0 = __uint_as_float(xb << 16);
+                    const float x1 = __uint_as_float(xb & 0xffff0000u);
+                    smv[mt][h][s][0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), smv[mt][h][s][0]);
+                    smv[mt][h][s][1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), smv[mt][h][s][1]);
+                }
+            }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = wm * 32 + mt * 16 + (lane >> 2) + h * 8;
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int col = wn * 16 + s * 8 + (lane & 3) * 2;
+                const float v0 = smv[mt][h][s][0] / (float) HC;
+                const float v1 = smv[mt][h][s][1] / (float) HC;
+                if (mixed) {
+                    const int sw_f = (((col >> 2) ^ (r & 7)) << 2) | (col & 3);
+                    *reinterpret_cast<float2*>(&sm.out.sF[r][sw_f]) = make_float2(v0, v1);
+                }
+                if (mixed16) {
+                    const int sw_o = (((col >> 3) ^ (r & 3)) << 3) | (col & 7);
+                    *reinterpret_cast<uint32_t*>(&sm.out.sO[0][r][sw_o]) =
+                        (uint32_t) act16(v0) | ((uint32_t) act16(v1) << 16);
+                }
+                if (mixed_h) {
+                    const int sw_o = (((col >> 3) ^ (r & 3)) << 3) | (col & 7);
+                    *reinterpret_cast<uint32_t*>(&sm.out.sO[1][r][sw_o]) =
+                        (uint32_t) hf(v0) | ((uint32_t) hf(v1) << 16);
+                }
+            }
+        }
+    __syncthreads();
+    if (mixed) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * 256;
+            const int r = i >> 3, q = i & 7;
+            const int64_t t = t0 + r;
+            if (t < T) {
+                *reinterpret_cast<float4*>(mixed + t * N + d0 + (q << 2)) =
+                    *reinterpret_cast<const float4*>(&sm.out.sF[r][(q ^ (r & 7)) << 2]);
+            }
+        }
+    }
+    if (mixed16 || mixed_h) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i = tid + k * 256;
+            const int r = i >> 2, q = i & 3;
+            const int64_t t = t0 + r;
+            if (t < T) {
+                const int sw_o = (q ^ (r & 3)) << 3;
+                if (mixed16)
+                    *reinterpret_cast<uint4*>(mixed16 + t * N + d0 + (q << 3)) =
+                        *reinterpret_cast<const uint4*>(&sm.out.sO[0][r][sw_o]);
+                if (mixed_h)
+                    *reinterpret_cast<uint4*>(mixed_h + t * N + d0 + (q << 3)) =
+                        *reinterpret_cast<const uint4*>(&sm.out.sO[1][r][sw_o]);
+            }
+        }
+    }
+#endif
+}
+#endif
 __global__ void __launch_bounds__(256) bf16_dot_rows_kernel(const uint16_t* __restrict__ x16,
                                                             const uint16_t* __restrict__ w16,
                                                             float* __restrict__ y, int64_t T) {
@@ -4025,6 +4215,58 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     return true;
 #endif
 }
+#ifdef STRATA_Q4_OPT
+int qwen4_pf_combine_gr_fuse_mode() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_QWEN4_PF_COMBINE_GR_FUSE");
+        if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+        return v[0] == '2' ? 2 : 1;
+    }();
+    return mode;
+#endif
+}
+bool gr_upmix_xn16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, int64_t ldx,
+                   float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream,
+                   float* d_amax, float* d_block_max) {
+#if defined(__HIPCC__)
+    (void) lo16; (void) w_up; (void) xn16; (void) ldx; (void) mixed; (void) mixed16; (void) mixed_h;
+    (void) T; (void) stream; (void) d_amax; (void) d_block_max;
+    return false;
+#else
+    const int64_t eff_ldx = ldx > 0 ? ldx : D;
+    if (T <= 0 || d_amax != nullptr || d_block_max != nullptr || (eff_ldx & 7) != 0 ||
+        (((uintptr_t) lo16 | (uintptr_t) w_up | (uintptr_t) xn16 | (uintptr_t) mixed |
+          (uintptr_t) mixed16 | (uintptr_t) mixed_h) & 15u) != 0)
+        return false;
+    static strata::core::PerDeviceFlag<> ok_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    const bool ok = ok_dev.get(dev, [](int d) {
+        int major = 0;
+        cudaFuncAttributes fa{};
+        const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                          strata::cc_major_of(major) >= 8 &&
+                          cudaFuncGetAttributes(&fa, gr_upmix_xn16_cuda_kernel) == cudaSuccess &&
+                          fa.binaryVersion >= 80;
+        if (good) {
+            cudaFuncSetAttribute(gr_upmix_xn16_cuda_kernel,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+        }
+        cudaGetLastError();
+        return good;
+    });
+    if (!ok) return false;
+    gr_upmix_xn16_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
+        lo16, w_up, xn16, eff_ldx, mixed, mixed16, mixed_h, T);
+    check("gr_upmix_xn16");
+    return true;
+#endif
+}
+#endif
 bool pf_fuse_combine_write_on() {
 #if defined(__HIPCC__)
     return false;
@@ -4033,7 +4275,11 @@ bool pf_fuse_combine_write_on() {
         const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
         return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
     }();
+#ifdef STRATA_Q4_OPT
+    return env >= 0 ? (env != 0) : (qwen4_pf_combine_gr_fuse_mode() > 0 || is_desktop_sm120());
+#else
     return env >= 0 ? (env != 0) : is_desktop_sm120();
+#endif
 #endif
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,

@@ -43,6 +43,17 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE, desktop sm_120 default on / =0 opt-out): returns whether the 1-block-per-token
 /// fused write / MoE-combine+write path is enabled on the current CUDA device.
 bool pf_fuse_combine_write_on();
+#ifdef STRATA_Q4_OPT
+/// Opt-in (STRATA_QWEN4_PF_COMBINE_GR_FUSE, default 0):
+///   1 = enable 0-ULP fused moe_combine + gr_write_norm_rs (+ fused inject + sg dot) on sm_89+ with disjoint xn16
+///   2 = mode 1 + gr_upmix_xn16 reading BF16 xn16 instead of FP32 R (2x less upmix input DRAM)
+int qwen4_pf_combine_gr_fuse_mode();
+/// CUDA sm_80+ (STRATA_QWEN4_PF_COMBINE_GR_FUSE=2): fused HC up projection + mix reading BF16 xn16 [T, ldx]
+/// directly instead of FP32 R + rs + w_norm (cuts upmix input DRAM in half).
+bool gr_upmix_xn16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, int64_t ldx,
+                   float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream,
+                   float* d_amax = nullptr, float* d_block_max = nullptr);
+#endif
 /// CUDA (STRATA_PF_FUSE_INJECT): gr_write_norm_rs + fused next-half HC inject dot product into inj_next_out [T, HC].
 /// Deterministic 1-block-per-token (0 atomics, 0 memsets). Falls back cleanly if alignment / backend unsupported.
 bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
