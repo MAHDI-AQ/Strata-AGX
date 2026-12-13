@@ -155,6 +155,14 @@ inline bool qwen4_graph_collapse_enabled() {
     }();
     return q4_opt_enabled() && on;
 }
+
+inline bool qwen4_split_head_host_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_SPLIT_HEAD_HOST");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+}
 #endif
 
 }  // namespace strata::core

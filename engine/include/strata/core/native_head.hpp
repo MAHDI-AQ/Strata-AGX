@@ -47,6 +47,10 @@ public:
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
     /// 50/50 P2P output head split across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
     bool is_split() const { return peer_weights_ != nullptr; }
+#ifdef STRATA_Q4_OPT
+    /// True when the split head uses non-P2P pinned-host bounce (STRATA_QWEN4_SPLIT_HEAD_HOST=1).
+    bool is_host_bounce_split() const { return peer_host_bounce_; }
+#endif
     int peer_device() const { return peer_device_; }
     int split_rows0() const { return split_rows0_; }
     int split_rows1() const { return split_rows1_; }
@@ -79,6 +83,18 @@ private:
     float *max_val0_ = nullptr, *max_val1_ = nullptr, *peer_max_val_ = nullptr;
     int32_t *max_idx0_ = nullptr, *max_idx1_ = nullptr, *peer_max_idx_ = nullptr;
     uint32_t *nf1_ = nullptr, *peer_nf_ = nullptr;
+#ifdef STRATA_Q4_OPT
+    friend struct NativeHeadSplitTestPeer;
+    bool init_host_bounce_split_from_raw(int dev0, int peer_device, const uint8_t* raw, int type, int n_in, int n_out,
+                                         uint64_t bytes, bool allow_same_device = false);
+    bool peer_host_bounce_ = false;
+    uint8_t* h_xq_ = nullptr;
+    uint8_t* h_meta_buf_ = nullptr;
+    uint8_t* meta_buf0_ = nullptr;
+    uint8_t* peer_meta_buf_ = nullptr;
+    size_t meta_buf_bytes_ = 0;
+    float* h_peer_logits_ = nullptr;
+#endif
 };
 
 /// Plan v0.3 P6: `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row

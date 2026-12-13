@@ -629,6 +629,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PLE_COMPACT_Q8` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PMTP_LAUNCH_FIRST` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_QSA_IDX_Q32` | on / off | NVIDIA and AMD | - |
+| `STRATA_QWEN4_SPLIT_HEAD_HOST` | number | NVIDIA and AMD | - |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_RDNA23` | text | NVIDIA and AMD | [QWEN4_35B.md](QWEN4_35B.md), [AMD_HIP.md](AMD_HIP.md) |

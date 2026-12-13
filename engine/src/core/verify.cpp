@@ -4444,8 +4444,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= 16 && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
+#ifdef STRATA_Q4_OPT
+        const bool split_host_single = head_ != nullptr && head_->loaded() && head_->is_split() &&
+                                       head_->is_host_bounce_split() && T <= head_->max_split_t();
+        const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
+                                      (!(head_->is_split() && T <= head_->max_split_t()) || split_host_single);
+#else
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
+#endif
         const bool mix_q8_all = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
         const int h_step = (single_pass_head && mix_q8_all && T <= kFusedGrWideT) ? T : kFusedGrMaxT;
       for (int h0 = 0; h0 < T; h0 += h_step) {
@@ -4574,6 +4581,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (single_pass_head) {
             try {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
+#ifdef STRATA_Q4_OPT
+                if (split_host_single) {
+                    head_->run_verify_split(xq_, xil_, head_logits_, 0, T, g_mmvq_il(), arg_scratch_, m_out_, nf_dst, cs);
+                } else
+#endif
                 if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     head_bitplane_used_ = true;
@@ -5878,6 +5890,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         if (!spec_gumbel_fused) {
+#ifdef STRATA_Q4_OPT
+            ensure_full_logits(T, false);
+#endif
             SamplerParams sp = sampling_;
             sp.counter = (uint64_t) pos0;
             // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
@@ -9067,6 +9082,9 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
             } else {
                 sp0.penalty_last_n = 0;
             }
+#ifdef STRATA_Q4_OPT
+            ensure_full_logits(S, false);
+#endif
             strata::kernels::sample_tokens(head_logits_, S, (int) n_vocab_, pen ? slot_hist_d_ : nullptr, hlen,
                                            sp0, m_out_, cs_, d_counters_);
             if (!sync) {
@@ -9184,6 +9202,9 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
             err = "verify batch: counter copy failed";
             return false;
         }
+#ifdef STRATA_Q4_OPT
+        ensure_full_logits(S, false);
+#endif
         if (strata::kernels::sample_tokens_hetero(head_logits_, S, (int) n_vocab_, h_hetero_rows_, d_hetero_rows_,
                                                   d_counters_, m_out_, cs_)) {
             if (!sync) {
@@ -9859,6 +9880,9 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const bool spec_gumbel_fused = false;
 
     if (head_sampling_ && !spec_gumbel_fused && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {   // run()'s host-side sampling, Philox(seed, pos0 + t)
+#ifdef STRATA_Q4_OPT
+        ensure_full_logits(T, false);
+#endif
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;
         sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);

@@ -1156,6 +1156,13 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
             const int head_dev = head->device();
+#ifdef STRATA_Q4_OPT
+            if (head->is_split()) {
+                if (!head->gather_rows(dvocab_host_.data(), n_dvocab_, device_, dhead_, err)) {
+                    return false;
+                }
+            } else
+#endif
             if (head_dev >= 0 && head_dev != device_) {
                 // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
                 // gathered where the head is and the subset copied over once
@@ -1208,6 +1215,12 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
         }
     }
+#ifdef STRATA_Q4_OPT
+    if (dhead_ == nullptr && head->is_split()) {
+        err = "mtp: split output head requires a draft vocabulary subset (--mtp-draft-vocab)";
+        return false;
+    }
+#endif
     if (q4_head_ && dhead_ == nullptr) {
         // (#4333: a warning, not a refusal - the setup config of some machines passes --mtp-q4 all, and a pack without a subset
         // used to start; drafting then runs over the full head, as it always did)

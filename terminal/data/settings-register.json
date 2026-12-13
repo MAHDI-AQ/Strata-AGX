@@ -70771,6 +70771,41 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_SPLIT_HEAD_HOST",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 144,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [
+        "docs/SETTINGS.md"
+      ],
+      "first_commit": "HEAD",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "HEAD",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "q4lite",
+      "note": "q4_lite (STRATA_Q4_OPT): non-P2P 50/50 split-head verify across primary and preceding stage GPU using portable pinned-host bounce and CUDA-graph-safe event/stream sync (0-ULP exact, default 0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_RAM_ADAPT",
       "backends": [
         "cuda-hip"
