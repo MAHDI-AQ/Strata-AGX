@@ -412,6 +412,59 @@ class TestPublishScorecard(unittest.TestCase):
             self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
             self.assertEqual(struct.unpack(">II", raw[16:24]), (2400, 1200))
 
+    def test_phase5_dual_model_qwen4_showcase_renderers_and_pngs(self) -> None:
+        res08 = _REPO_ROOT / "docs" / "results" / "2026-12-08"
+        q4_path = _REPO_ROOT / "docs" / "results" / "2026-12-13" / "qwen4_summary.json"
+        manifests = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((res08 / "manifests").glob("*.json"))]
+        sources_v2 = load_sources_v2(res08 / "sources.json")
+        serving = json.loads((res08 / "serving_summary.json").read_text(encoding="utf-8"))
+        frontier = json.loads((res08 / "frontier_summary.json").read_text(encoding="utf-8"))
+        q4 = json.loads(q4_path.read_text(encoding="utf-8"))
+
+        for theme in ("dark", "light"):
+            hw, ww, hh = render_welcome_highlights_banner_html(serving, frontier, qwen4_summary=q4, theme=theme)
+            self.assertEqual((ww, hh), (CANONICAL_WIDTH, 600))
+            for tok in ("5.18", "83.33%", "18,252", "91.21%", "80.49%", "4.96 ms", "Pure c=16 512K"):
+                self.assertIn(tok, hw)
+            h1, w1, _ = render_serving_prefill_and_latency_html(serving, qwen4_summary=q4, theme=theme)
+            self.assertEqual(w1, CANONICAL_WIDTH)
+            self.assertIn("231.5 tok/s", h1)
+            self.assertIn("4.96 ms", h1)
+            h2, w2, _ = render_serving_goodput_and_footprint_html(serving, qwen4_summary=q4, theme=theme)
+            self.assertEqual(w2, CANONICAL_WIDTH)
+            self.assertIn("1.746", h2)
+            self.assertIn("14.53 GiB", h2)
+            h3, w3, _ = render_quality_anchor_and_paired_forest_html(manifests, sources_v2, frontier_summary=frontier, qwen4_summary=q4, theme=theme)
+            self.assertEqual(w3, CANONICAL_WIDTH)
+            self.assertIn("89.58%", h3)
+            self.assertIn("87.00%", h3)
+            self.assertIn("80.49%", h3)
+            self.assertNotIn(">N/A<", h3)
+            h4, w4, _ = render_frontier_capability_bento_html(frontier, manifests, qwen4_summary=q4, theme=theme)
+            self.assertEqual(w4, CANONICAL_WIDTH)
+            self.assertIn("83.33%", h4)
+            self.assertIn("83.97%", h4)
+            self.assertIn("82.36%", h4)
+
+        import struct
+
+        stems = (
+            "strata_agx_welcome_highlights",
+            "serving_prefill_and_latency",
+            "serving_goodput_and_footprint",
+            "quality_anchor_and_paired_forest",
+            "frontier_capability_bento",
+        )
+        for stem in stems:
+            for th in ("dark", "light"):
+                png_path = _REPO_ROOT / "docs" / "assets" / f"{stem}_{th}.png"
+                self.assertTrue(png_path.is_file(), f"Missing PNG: {png_path}")
+                raw = png_path.read_bytes()
+                self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
+                w, h = struct.unpack(">II", raw[16:24])
+                self.assertEqual(w, 2400, f"{png_path.name} width={w} != 2400")
+                self.assertGreaterEqual(h, 1200)
+
 
 if __name__ == "__main__":
     unittest.main()
