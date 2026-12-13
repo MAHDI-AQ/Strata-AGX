@@ -274,6 +274,10 @@ public:
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    /// STRATA_QWEN4_PF_PIPELINE_OVERLAP=1: synchronize this stage's compute stream before a periodic checkpoint save.
+    bool sync_compute_stream(std::string& err);
+#endif
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
@@ -451,6 +455,7 @@ private:
     const uint8_t* q8_hand_in_ = nullptr; ///< Path D: Block-32 Q8_0 handoff pinned host buffer
     const void* q8_hand_ev_ = nullptr;    ///< STRATA_QWEN4_HANDOFF_Q8=1: side-stream D2H completion event
     int hand_in_buf_ = -1;                ///< STRATA_QWEN4_PF_ASYNC_PP4=1: producer's hand_buf_ slot (0 or 1; -1 unset)
+    int hand_prefetched_slot_ = -1;       ///< STRATA_QWEN4_PF_PIPELINE_OVERLAP=1: >= 0 when producer prefetched H2D into recv slot
     bool hand_final_chunk_ = true;        ///< STRATA_QWEN4_PF_ASYNC_PP4=1: true on final chunk or single-stage run
     bool lm_final_super_ = true;          ///< STRATA_QWEN4_PF_ASYNC_PP4=1: true on final super-chunk in lm_run
 #endif

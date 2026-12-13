@@ -70614,6 +70614,40 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_PF_PIPELINE_OVERLAP",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 861,
+          "backend": "cuda",
+          "fn": "env_exactly_1"
+        },
+        {
+          "file": "engine/src/program/generate.cpp",
+          "line": 16723,
+          "backend": "cuda",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "string",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap \u2014 producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_PF_W8I8",
       "backends": [
         "cuda-hip"

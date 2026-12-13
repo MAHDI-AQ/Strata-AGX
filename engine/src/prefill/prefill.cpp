@@ -857,6 +857,9 @@ inline bool pf_double_buf_enabled() {
 inline bool pf_async_pp4_enabled() {
     return strata::core::q4_opt_enabled() && env_exactly_1("STRATA_QWEN4_PF_ASYNC_PP4");
 }
+inline bool pf_pipeline_overlap_enabled() {
+    return strata::core::q4_opt_enabled() && env_exactly_1("STRATA_QWEN4_PF_PIPELINE_OVERLAP");
+}
 #endif
 inline bool lm_handoff_bf16_enabled() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
@@ -1062,7 +1065,7 @@ static bool handoff_pipe_worker() {
     const bool bf16_async = handoff_bf16_enabled();
     const bool fp8_async = Prefill::slim_workspace() && handoff_fp8_enabled();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    const bool q8_async = handoff_q8_enabled() || pf_async_pp4_enabled();
+    const bool q8_async = handoff_q8_enabled() || pf_async_pp4_enabled() || pf_pipeline_overlap_enabled();
     return (handoff_pipe_pieces() > 0 || bf16_async || fp8_async || q8_async) && v;
 #else
     return (handoff_pipe_pieces() > 0 || bf16_async || fp8_async) && v;
@@ -2000,6 +2003,21 @@ struct Prefill::Impl {
     cudaEvent_t h2d_consumed[2] = {};
     bool h2d_unpack_pending = false;
     bool h2d_consumed_pending[2] = {};
+    // STRATA_QWEN4_PF_PIPELINE_OVERLAP=1: second recv staging slot + per-slot H2D/unpack events for producer-side
+    // H2D prefetch, plus double-buffered last-stage R snapshot & FIFO worker to overlap on_chunk (MTP prefill).
+    uint8_t* q8_hand_in_dev2 = nullptr;
+    bool q8_hand_in2_tried = false;
+    cudaEvent_t h2d_ready_slot[2] = {};
+    cudaEvent_t h2d_unpack_done_slot[2] = {};
+    bool h2d_unpack_pending_slot[2] = {};
+    float* chunk_cb_R[2] = {};
+    size_t chunk_cb_R_bytes = 0;
+    bool chunk_cb_tried = false;
+    cudaEvent_t chunk_cb_ev[2] = {};
+    std::unique_ptr<HandWorker> chunk_cb_worker;
+    std::future<bool> chunk_cb_run[2];
+    std::string chunk_cb_err[2];
+    int chunk_cb_slot = 0;
 #endif
 #ifdef STRATA_WITH_LOOP
     float* hand_mp[2] = {};               // a cyclic split: the m_prev rows relayed beside them (set_cyclic)
@@ -2228,6 +2246,14 @@ void Prefill::reset() {
 void Prefill::release() {
     if (!impl_) return;
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    for (int b = 0; b < 2; ++b) {
+        if (impl_->chunk_cb_run[b].valid()) (void) impl_->chunk_cb_run[b].get();
+        impl_->chunk_cb_err[b].clear();
+    }
+    impl_->chunk_cb_worker.reset();
+    impl_->chunk_cb_slot = 0;
+#endif
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
@@ -2277,9 +2303,16 @@ void Prefill::release() {
     if (impl_->h2d_unpack_done) { (void) cudaEventDestroy(impl_->h2d_unpack_done); impl_->h2d_unpack_done = nullptr; }
     for (int b = 0; b < 2; ++b) {
         if (impl_->h2d_consumed[b]) { (void) cudaEventDestroy(impl_->h2d_consumed[b]); impl_->h2d_consumed[b] = nullptr; }
+        if (impl_->h2d_ready_slot[b]) { (void) cudaEventDestroy(impl_->h2d_ready_slot[b]); impl_->h2d_ready_slot[b] = nullptr; }
+        if (impl_->h2d_unpack_done_slot[b]) { (void) cudaEventDestroy(impl_->h2d_unpack_done_slot[b]); impl_->h2d_unpack_done_slot[b] = nullptr; }
+        if (impl_->chunk_cb_ev[b]) { (void) cudaEventDestroy(impl_->chunk_cb_ev[b]); impl_->chunk_cb_ev[b] = nullptr; }
+        if (impl_->chunk_cb_R[b]) { (void) cudaFree(impl_->chunk_cb_R[b]); impl_->chunk_cb_R[b] = nullptr; }
         impl_->h2d_consumed_pending[b] = false;
+        impl_->h2d_unpack_pending_slot[b] = false;
     }
     impl_->h2d_unpack_pending = false;
+    impl_->chunk_cb_R_bytes = 0;
+    impl_->chunk_cb_tried = false;
 #endif
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
@@ -2290,6 +2323,8 @@ void Prefill::release() {
     if (impl_->q8_hand_dev_owned && impl_->q8_hand_dev) { (void) cudaFree(impl_->q8_hand_dev); }
     impl_->q8_hand_dev = nullptr;
     if (impl_->q8_hand_in_dev) { (void) cudaFree(impl_->q8_hand_in_dev); impl_->q8_hand_in_dev = nullptr; }
+    if (impl_->q8_hand_in_dev2) { (void) cudaFree(impl_->q8_hand_in_dev2); impl_->q8_hand_in_dev2 = nullptr; }
+    impl_->q8_hand_in2_tried = false;
 #endif
 #ifdef STRATA_Q4_OPT
     if (impl_->gdn_bf16_scratch) { (void) cudaFree(impl_->gdn_bf16_scratch); impl_->gdn_bf16_scratch = nullptr; impl_->gdn_bf16_scratch_elems = 0; }
@@ -5189,7 +5224,9 @@ bool Prefill::open_fp8_side(Prefill::Impl& m) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 bool Prefill::open_h2d_side(Prefill::Impl& m) {
     if (m.h2d_side != nullptr && m.h2d_ready != nullptr && m.h2d_unpack_done != nullptr &&
-        m.h2d_consumed[0] != nullptr && m.h2d_consumed[1] != nullptr)
+        m.h2d_consumed[0] != nullptr && m.h2d_consumed[1] != nullptr &&
+        m.h2d_ready_slot[0] != nullptr && m.h2d_ready_slot[1] != nullptr &&
+        m.h2d_unpack_done_slot[0] != nullptr && m.h2d_unpack_done_slot[1] != nullptr)
         return true;
     if (m.h2d_side == nullptr && create_prefill_stream(&m.h2d_side) != cudaSuccess) {
         m.h2d_side = nullptr;
@@ -5199,13 +5236,30 @@ bool Prefill::open_h2d_side(Prefill::Impl& m) {
     auto make = [](cudaEvent_t& e) {
         return e != nullptr || cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     };
-    if (!make(m.h2d_ready) || !make(m.h2d_unpack_done) || !make(m.h2d_consumed[0]) || !make(m.h2d_consumed[1])) {
+    if (!make(m.h2d_ready) || !make(m.h2d_unpack_done) || !make(m.h2d_consumed[0]) || !make(m.h2d_consumed[1]) ||
+        !make(m.h2d_ready_slot[0]) || !make(m.h2d_ready_slot[1]) ||
+        !make(m.h2d_unpack_done_slot[0]) || !make(m.h2d_unpack_done_slot[1])) {
         (void) cudaGetLastError();
         return false;
     }
     static std::atomic<bool> said{false};
     if (!said.exchange(true)) {
-        std::fprintf(stderr, "strata prefill: async PP4 chunk hand-off enabled (STRATA_QWEN4_PF_ASYNC_PP4=1)\n");
+        if (pf_pipeline_overlap_enabled()) {
+            std::fprintf(stderr, "strata prefill: PP4 pipeline overlap enabled (STRATA_QWEN4_PF_PIPELINE_OVERLAP=1)\n");
+        } else {
+            std::fprintf(stderr, "strata prefill: async PP4 chunk hand-off enabled (STRATA_QWEN4_PF_ASYNC_PP4=1)\n");
+        }
+    }
+    return true;
+}
+
+bool Prefill::sync_compute_stream(std::string& err) {
+    if (impl_ == nullptr || impl_->cs == nullptr) return true;
+    const core::OnDevice on_device(impl_->device);
+    const cudaError_t q = cudaStreamSynchronize(impl_->cs);
+    if (q != cudaSuccess) {
+        err = std::string("prefill: compute stream checkpoint sync: ") + cudaGetErrorString(q);
+        return false;
     }
     return true;
 }
@@ -5219,8 +5273,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool forced_single = force_single_, forced_planned = force_planned_;
     Impl& m = *impl_;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    const bool async_pp4 = pf_async_pp4_enabled();
+    const bool pipe_overlap = pf_pipeline_overlap_enabled();
+    const bool async_pp4 = pf_async_pp4_enabled() || pipe_overlap;
     const int in_hand_buf = is_first ? -1 : std::exchange(hand_in_buf_, -1);
+    const int in_prefetched_slot = is_first ? -1 : std::exchange(hand_prefetched_slot_, -1);
     const bool is_final_chunk = is_first ? true : std::exchange(hand_final_chunk_, true);
     const bool pack_async = handoff_pack_async_on() || async_pp4;
 #else
@@ -5486,6 +5542,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // previous stage handed on
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (q8_hand_in_ != nullptr && m.q8_hand_dev != nullptr) {
+            if (pipe_overlap && (in_prefetched_slot == 0 || in_prefetched_slot == 1) &&
+                m.h2d_ready_slot[in_prefetched_slot] != nullptr &&
+                m.h2d_unpack_done_slot[in_prefetched_slot] != nullptr) {
+                uint8_t* const recv_dev = (in_prefetched_slot == 0) ? m.q8_hand_in_dev : m.q8_hand_in_dev2;
+                if (recv_dev != nullptr) {
+                    if (cudaStreamWaitEvent(m.cs, m.h2d_ready_slot[in_prefetched_slot], 0) != cudaSuccess) {
+                        err = std::string("prefill: the layer split's Q8_0 prefetched wait: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    strata::kernels::cuda::unpack_activations_q8_0(recv_dev, m.R, (int64_t) T * D, m.cs);
+                    if (cudaEventRecord(m.h2d_unpack_done_slot[in_prefetched_slot], m.cs) != cudaSuccess) {
+                        err = std::string("prefill: the layer split's Q8_0 prefetched unpack event: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    m.h2d_unpack_pending_slot[in_prefetched_slot] = true;
+                } else {
+                    err = "prefill: Q8_0 prefetched recv slot was null";
+                    return false;
+                }
+            } else {
             if (((pf_double_buf_enabled() && T >= 1024) || (async_pp4 && T >= 512)) &&
                 next_ != nullptr && stage_lb_ > 0 &&
                 !m.q8_hand_in_dev && !m.q8_hand_in_tried && m.q8_hand_dev_bytes > 0) {
@@ -5565,6 +5643,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
                 m.h2d_unpack_pending = true;
+            }
             }
         } else if (bf16_hand_in_ != nullptr && m.bf16_hand_dev != nullptr) {
             if (((pf_double_buf_enabled() && T >= 1024) || (async_pp4 && T >= 512)) &&
@@ -9931,13 +10010,97 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = std::string("prefill: the layer split's Q8_0 hand-off: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+                const bool next_is_final = is_first ? (c0 + T >= n) : is_final_chunk;
+                // STRATA_QWEN4_PF_PIPELINE_OVERLAP=1: prefetch H2D into next_'s double-buffered recv slot
+                // BEFORE blocking on next_run_.get(), overlapping H2D with next_'s previous chunk compute.
+                int prefetched_slot = -1;
+                if (pipe_overlap && async_hand && next_->impl_ != nullptr && T >= 512 && T <= next_->impl_->T &&
+                    next_->impl_->q8_hand_dev_bytes >= (size_t) T * q8_row_b) {
+                    Impl& nm = *next_->impl_;
+                    const core::OnDevice next_on(nm.device);
+                    // Lazy one-time slot-0 setup when next_ is idle on CPU (!next_run_.valid()) -> zero race.
+                    // Slot-1 (q8_hand_in_dev2) is deferred until AFTER chunk 0 completes (post next_run_.get()) so
+                    // chunk 0 sees 0-byte VRAM delta before gemm.cu's W8_CACHE freeze threshold (preserves KL == 0.0).
+                    if (!next_run_.valid()) {
+                        if (open_h2d_side(nm)) {
+                            if (!nm.q8_hand_in_dev && !nm.q8_hand_in_tried) {
+                                nm.q8_hand_in_tried = true;
+                                size_t free_b = 0, total_b = 0;
+                                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                                    free_b >= nm.q8_hand_dev_bytes + (size_t(128) << 20)) {
+                                    if (cudaMalloc((void**) &nm.q8_hand_in_dev, nm.q8_hand_dev_bytes) != cudaSuccess) {
+                                        (void) cudaGetLastError();
+                                        nm.q8_hand_in_dev = nullptr;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (nm.h2d_side != nullptr && nm.q8_hand_in_dev != nullptr && nm.q8_hand_in_dev2 != nullptr &&
+                        nm.h2d_ready_slot[hand_buf_] != nullptr && nm.h2d_unpack_done_slot[hand_buf_] != nullptr &&
+                        nm.h2d_consumed[hand_buf_] != nullptr) {
+                        uint8_t* const dst_slot = (hand_buf_ == 0) ? nm.q8_hand_in_dev : nm.q8_hand_in_dev2;
+                        bool pf_ok = true;
+                        if (nm.h2d_unpack_pending_slot[hand_buf_]) {
+                            pf_ok = cudaStreamWaitEvent(nm.h2d_side, nm.h2d_unpack_done_slot[hand_buf_], 0) == cudaSuccess;
+                            if (pf_ok) nm.h2d_unpack_pending_slot[hand_buf_] = false;
+                        }
+                        if (pf_ok && hp > 0) {
+                            for (int i = 0; pf_ok && i < hp; ++i) {
+                                int64_t r0 = 0, nr = 0;
+                                handoff_piece(T, hp, i, r0, nr);
+                                pf_ok = cudaStreamWaitEvent(nm.h2d_side, m.hand_ev[hand_buf_][i], 0) == cudaSuccess;
+                                if (pf_ok && nr > 0) {
+                                    pf_ok = cudaMemcpyAsync(dst_slot + (size_t) r0 * q8_row_b,
+                                                            hq8 + (size_t) r0 * q8_row_b,
+                                                            (size_t) nr * q8_row_b,
+                                                            cudaMemcpyHostToDevice, nm.h2d_side) == cudaSuccess;
+                                }
+                            }
+                        } else if (pf_ok) {
+                            pf_ok = cudaStreamWaitEvent(nm.h2d_side, m.fp8_ready[hand_buf_], 0) == cudaSuccess &&
+                                    cudaMemcpyAsync(dst_slot, hq8, (size_t) T * q8_row_b,
+                                                    cudaMemcpyHostToDevice, nm.h2d_side) == cudaSuccess;
+                        }
+                        if (pf_ok) {
+                            pf_ok = cudaEventRecord(nm.h2d_ready_slot[hand_buf_], nm.h2d_side) == cudaSuccess &&
+                                    cudaEventRecord(nm.h2d_consumed[hand_buf_], nm.h2d_side) == cudaSuccess;
+                        }
+                        if (!pf_ok) {
+                            err = std::string("prefill: the layer split's Q8_0 prefetch H2D failed: ") +
+                                  cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                        nm.h2d_consumed_pending[hand_buf_] = true;
+                        prefetched_slot = hand_buf_;
+                    }
+                }
+                const bool defer_stage_cb = pipe_overlap && T >= 512 && !next_is_final;
+                if (!defer_stage_cb && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
                 if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+                // Allocate slot-1 recv buffer once after chunk 0 finishes on next_ (W8_CACHE already frozen).
+                if (pipe_overlap && async_hand && next_->impl_ != nullptr && T >= 512 && T <= next_->impl_->T &&
+                    next_->impl_->q8_hand_dev_bytes >= (size_t) T * q8_row_b &&
+                    next_->impl_->q8_hand_in_dev != nullptr &&
+                    !next_->impl_->q8_hand_in_dev2 && !next_->impl_->q8_hand_in2_tried) {
+                    Impl& nm = *next_->impl_;
+                    const core::OnDevice next_on(nm.device);
+                    nm.q8_hand_in2_tried = true;
+                    size_t free_b = 0, total_b = 0;
+                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                        free_b >= nm.q8_hand_dev_bytes + (size_t(128) << 20)) {
+                        if (cudaMalloc((void**) &nm.q8_hand_in_dev2, nm.q8_hand_dev_bytes) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            nm.q8_hand_in_dev2 = nullptr;
+                        }
+                    }
+                }
                 next_err_.clear();
                 next_->q8_hand_in_ = hq8;
                 next_->q8_hand_ev_ = async_hand ? static_cast<const void*>(m.fp8_ready[hand_buf_]) : nullptr;
                 next_->hand_in_buf_ = async_pp4 ? hand_buf_ : -1;
-                next_->hand_final_chunk_ = is_first ? (c0 + T >= n) : is_final_chunk;
+                next_->hand_prefetched_slot_ = prefetched_slot;
+                next_->hand_final_chunk_ = next_is_final;
                 next_->hand_ev_ = hp > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_]) : nullptr;
                 next_->hand_pieces_ = hp;
                 next_->hand_in_ = nullptr;
@@ -9961,6 +10124,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     });
                 }
                 hand_buf_ ^= 1;
+                if (defer_stage_cb && on_stage_chunk && !on_stage_chunk(p0 + T, err)) {
+                    if (next_run_.valid()) (void) next_run_.get();
+                    return false;
+                }
                 continue;
             }
 #endif
@@ -10045,14 +10212,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = std::string("prefill: the layer split's BF16 hand-off: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const bool next_is_final_bf16 = is_first ? (c0 + T >= n) : is_final_chunk;
+                const bool defer_stage_cb_bf16 = pipe_overlap && T >= 512 && !next_is_final_bf16;
+                if (!defer_stage_cb_bf16 && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+#else
                 if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+#endif
                 if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
                 next_err_.clear();
                 next_->bf16_hand_in_ = h16;
                 next_->bf16_hand_ev_ = async_hand ? static_cast<const void*>(m.fp8_ready[hand_buf_]) : nullptr;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 next_->hand_in_buf_ = async_pp4 ? hand_buf_ : -1;
-                next_->hand_final_chunk_ = is_first ? (c0 + T >= n) : is_final_chunk;
+                next_->hand_prefetched_slot_ = -1;
+                next_->hand_final_chunk_ = next_is_final_bf16;
 #endif
                 next_->hand_ev_ = hp > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_]) : nullptr;
                 next_->hand_pieces_ = hp;
@@ -10079,6 +10253,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     });
                 }
                 hand_buf_ ^= 1;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (defer_stage_cb_bf16 && on_stage_chunk && !on_stage_chunk(p0 + T, err)) {
+                    if (next_run_.valid()) (void) next_run_.get();
+                    return false;
+                }
+#endif
                 continue;
             }
             const bool use_fp8_handoff = handoff_fp8_enabled();
@@ -10155,7 +10335,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const bool next_is_final_fp8 = is_first ? (c0 + T >= n) : is_final_chunk;
+                const bool defer_stage_cb_fp8 = pipe_overlap && T >= 512 && !next_is_final_fp8;
+                if (!defer_stage_cb_fp8 && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+#else
                 if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+#endif
                 if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
                 next_err_.clear();
                 next_->fp8_hand_in_ = &m.fp8_hand[hand_buf_];
@@ -10168,7 +10354,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 next_->q8_hand_in_ = nullptr;
                 next_->q8_hand_ev_ = nullptr;
                 next_->hand_in_buf_ = -1;
-                next_->hand_final_chunk_ = is_first ? (c0 + T >= n) : is_final_chunk;
+                next_->hand_prefetched_slot_ = -1;
+                next_->hand_final_chunk_ = next_is_final_fp8;
 #endif
                 next_->hand_ev_ = nullptr;
                 next_->hand_pieces_ = 0;
@@ -10188,6 +10375,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     });
                 }
                 hand_buf_ ^= 1;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (defer_stage_cb_fp8 && on_stage_chunk && !on_stage_chunk(p0 + T, err)) {
+                    if (next_run_.valid()) (void) next_run_.get();
+                    return false;
+                }
+#endif
                 continue;
             }
             // The current hand-off slot was used two chunks ago.
@@ -10279,6 +10472,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             next_->q8_hand_in_ = nullptr;
             next_->q8_hand_ev_ = nullptr;
             next_->hand_in_buf_ = -1;
+            next_->hand_prefetched_slot_ = -1;
             next_->hand_final_chunk_ = is_first ? (c0 + T >= n) : is_final_chunk;
 #endif
             next_->single_chunk_ = single_chunk;
@@ -10363,7 +10557,79 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             const auto toc2 = Clock::now();
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            bool chunk_cb_offloaded = false;
+            if (pipe_overlap && on_chunk && next_ == nullptr && !is_first && !is_final_chunk && T > 0) {
+                const size_t need_b = (size_t) m.T * (size_t) D * sizeof(float);
+                if (!m.chunk_cb_tried && need_b > 0) {
+                    m.chunk_cb_tried = true;
+                    size_t free_b = 0, total_b = 0;
+                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                        free_b >= 2 * need_b + (size_t(512) << 20)) {
+                        if (cudaMalloc((void**) &m.chunk_cb_R[0], need_b) == cudaSuccess &&
+                            cudaMalloc((void**) &m.chunk_cb_R[1], need_b) == cudaSuccess &&
+                            cudaEventCreateWithFlags(&m.chunk_cb_ev[0], cudaEventDisableTiming) == cudaSuccess &&
+                            cudaEventCreateWithFlags(&m.chunk_cb_ev[1], cudaEventDisableTiming) == cudaSuccess) {
+                            m.chunk_cb_R_bytes = need_b;
+                        } else {
+                            (void) cudaGetLastError();
+                            for (int b = 0; b < 2; ++b) {
+                                if (m.chunk_cb_R[b]) { (void) cudaFree(m.chunk_cb_R[b]); m.chunk_cb_R[b] = nullptr; }
+                                if (m.chunk_cb_ev[b]) { (void) cudaEventDestroy(m.chunk_cb_ev[b]); m.chunk_cb_ev[b] = nullptr; }
+                            }
+                        }
+                    }
+                }
+                if (m.chunk_cb_R[0] != nullptr && m.chunk_cb_R[1] != nullptr &&
+                    (size_t) T * (size_t) D * sizeof(float) <= m.chunk_cb_R_bytes) {
+                    const int slot = m.chunk_cb_slot;
+                    if (m.chunk_cb_run[slot].valid() && !m.chunk_cb_run[slot].get()) {
+                        err = m.chunk_cb_err[slot];
+                        return false;
+                    }
+                    m.chunk_cb_err[slot].clear();
+                    const size_t copy_b = (size_t) T * (size_t) D * sizeof(float);
+                    if (cudaMemcpyAsync(m.chunk_cb_R[slot], m.R, copy_b, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess ||
+                        cudaEventRecord(m.chunk_cb_ev[slot], m.cs) != cudaSuccess) {
+                        err = std::string("prefill: async chunk callback snapshot: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    if (!m.chunk_cb_worker) m.chunk_cb_worker = std::make_unique<HandWorker>();
+                    float* const snap_R = m.chunk_cb_R[slot];
+                    cudaEvent_t const snap_ev = m.chunk_cb_ev[slot];
+                    const int dev = m.device;
+                    m.chunk_cb_run[slot] = m.chunk_cb_worker->submit(std::packaged_task<bool()>(
+                        [this, snap_R, snap_ev, dev, T, p0, slot] {
+                            const core::OnDevice on_dev(dev);
+                            if (cudaEventSynchronize(snap_ev) != cudaSuccess) {
+                                impl_->chunk_cb_err[slot] = std::string("prefill: async chunk callback sync: ") +
+                                                            cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
+                            const bool r = on_chunk(snap_R, T, p0, impl_->chunk_cb_err[slot]);
+                            (void) cudaGetLastError();
+                            return r;
+                        }));
+                    m.chunk_cb_slot ^= 1;
+                    chunk_cb_offloaded = true;
+                    if (kv_prefetches == 0) kv_drain.stream = nullptr;
+                    if (!ple_on) ple_drain.stream = nullptr;
+                }
+            }
+            if (!chunk_cb_offloaded && on_chunk) {
+                for (int k = 0; k < 2; ++k) {
+                    const int s_ord = (m.chunk_cb_slot + k) & 1;
+                    if (m.chunk_cb_run[s_ord].valid() && !m.chunk_cb_run[s_ord].get()) {
+                        err = m.chunk_cb_err[s_ord];
+                        return false;
+                    }
+                }
+                if (!on_chunk(m.R, T, p0, err)) return false;
+            }
+#else
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
+#endif
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
         }
@@ -10398,18 +10664,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::fprintf(stderr, "\n");
     }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const bool kv_idle = !kv_prefetch || (pipe_overlap && kv_prefetches == 0);
 #ifdef STRATA_WITH_LOOP
     const bool async_defer_drain = async_pp4 && !is_first && !is_final_chunk && next_ != nullptr &&
-                                   cyc_vis_ == nullptr && !ple_on && !kv_prefetch && m.stager == nullptr &&
+                                   cyc_vis_ == nullptr && !ple_on && kv_idle && m.stager == nullptr &&
                                    !on_chunk && !on_taps && std::getenv("STRATA_DBG_NAN") == nullptr;
+    const bool async_defer_last = pipe_overlap && !is_first && !is_final_chunk && next_ == nullptr &&
+                                  cyc_vis_ == nullptr && !ple_on && kv_idle && m.stager == nullptr &&
+                                  !on_taps && std::getenv("STRATA_DBG_NAN") == nullptr &&
+                                  (m.chunk_cb_run[0].valid() || m.chunk_cb_run[1].valid());
 #else
     const bool async_defer_drain = async_pp4 && !is_first && !is_final_chunk && next_ != nullptr &&
-                                   !ple_on && !kv_prefetch && m.stager == nullptr &&
+                                   !ple_on && kv_idle && m.stager == nullptr &&
                                    !on_chunk && !on_taps && std::getenv("STRATA_DBG_NAN") == nullptr;
+    const bool async_defer_last = pipe_overlap && !is_first && !is_final_chunk && next_ == nullptr &&
+                                  !ple_on && kv_idle && m.stager == nullptr &&
+                                  !on_taps && std::getenv("STRATA_DBG_NAN") == nullptr &&
+                                  (m.chunk_cb_run[0].valid() || m.chunk_cb_run[1].valid());
 #endif
     const bool async_defer_tp_stats = async_pp4 && !is_first && !is_final_chunk;
     if (async_defer_drain) {
+        if (pipe_overlap) {
+            if (kv_prefetches == 0) kv_drain.stream = nullptr;
+            if (!ple_on) ple_drain.stream = nullptr;
+        }
         if (!poll_fp8_pack(false)) return false;
+    } else if (async_defer_last) {
+        if (kv_prefetches == 0) kv_drain.stream = nullptr;
+        if (!ple_on) ple_drain.stream = nullptr;
     } else {
         // STRATA_HANDOFF_PACK_ASYNC: the final chunk's pack event is checked here, once per stage.
         if (!poll_fp8_pack(true)) return false;
@@ -11645,7 +11927,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     lm_hand_slot_ = 0;
     bool lm_h2d_signalled = false;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    const bool async_pp4 = pf_async_pp4_enabled();
+    const bool pipe_overlap = pf_pipeline_overlap_enabled();
+    const bool async_pp4 = pf_async_pp4_enabled() || pipe_overlap;
     const bool lm_is_final = (given_super == nullptr) ? true : std::exchange(lm_final_super_, true);
 #endif
     Impl& m = *impl_;
@@ -13888,6 +14171,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #else
             if (lm_bf16 && next_->impl_->lm.bf16_host[lm_out_slot] != nullptr) {
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const bool lm_next_final = (given_super == nullptr) ? (sci + 1 >= supers.size()) : lm_is_final;
+                const bool lm_defer_stage_cb = pipe_overlap && !lm_next_final;
+                if (!lm_defer_stage_cb && on_stage_chunk && last_seg0 >= 0) {
+                    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                        err = std::string("prefill (layer-major): the layer split's hand-off: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    if (!on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err))
+                        return false;
+                }
+#else
                 if (on_stage_chunk && last_seg0 >= 0) {
                     if (cudaStreamSynchronize(cs) != cudaSuccess) {
                         err = std::string("prefill (layer-major): the layer split's hand-off: ") +
@@ -13897,6 +14193,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (!on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err))
                         return false;
                 }
+#endif
                 if (next_run_.valid() && !next_run_.get()) {
                     err = next_err_;
                     return false;
@@ -13907,14 +14204,33 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 next_->lm_hand_slot_ = lm_out_slot;
                 next_->lm_hand_ev_ = static_cast<const void*>(lb.ev_bf16_out[lm_out_slot]);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                next_->lm_final_super_ = (given_super == nullptr) ? (sci + 1 >= supers.size()) : lm_is_final;
+                next_->lm_final_super_ = lm_next_final;
 #endif
                 next_err_.clear();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (pipe_overlap && handoff_pipe_worker()) {
+                    if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
+                    next_run_ = m.hand_worker->submit(std::packaged_task<bool()>([this, segs_c = std::make_shared<std::vector<Seg>>(segs), depth,
+                                                                                  sp_super = std::make_shared<std::vector<LmSub>>(supers[sci])] {
+                        const bool r = next_->lm_run(*segs_c, depth + 1, sp_super.get(), next_err_);
+                        (void) cudaGetLastError();
+                        return r;
+                    }));
+                } else
+#endif
                 next_run_ = std::async(std::launch::async, [this, segs_c = std::make_shared<std::vector<Seg>>(segs), depth,
                                                             sp_super = std::make_shared<std::vector<LmSub>>(supers[sci])] {
                     strata::aux_cpus::pin_current_thread();
                     return next_->lm_run(*segs_c, depth + 1, sp_super.get(), next_err_);
                 });
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (lm_defer_stage_cb && on_stage_chunk && last_seg0 >= 0) {
+                    if (!on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err)) {
+                        if (next_run_.valid()) (void) next_run_.get();
+                        return false;
+                    }
+                }
+#endif
             } else {
                 if (cudaStreamSynchronize(cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess) {
                     err = std::string("prefill (layer-major): the layer split's hand-off: ") +
@@ -13941,7 +14257,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     if (ple_next.valid()) ple_next.wait();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const bool lm_defer_drain = async_pp4 && given_super != nullptr && !lm_is_final && next_ != nullptr &&
-                                !any_seg_cb && !on_chunk && !on_stage_chunk && !ple_on && m.stager == nullptr &&
+                                !any_seg_cb && !on_chunk && (pipe_overlap || !on_stage_chunk) && !ple_on && m.stager == nullptr &&
 #if defined(STRATA_HAVE_DFLASH2)
                                 !tap_on &&
 #endif
@@ -14172,7 +14488,20 @@ bool Prefill::drain_pipeline(std::string& err) {
     }
 
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (pf_async_pp4_enabled() && impl_ != nullptr) {
+    if (impl_ != nullptr) {
+        Impl& m = *impl_;
+        for (int k = 0; k < 2; ++k) {
+            const int s_ord = (m.chunk_cb_slot + k) & 1;
+            if (m.chunk_cb_run[s_ord].valid()) {
+                if (!m.chunk_cb_run[s_ord].get() && ok) {
+                    err = m.chunk_cb_err[s_ord];
+                    ok = false;
+                }
+                m.chunk_cb_err[s_ord].clear();
+            }
+        }
+    }
+    if ((pf_async_pp4_enabled() || pf_pipeline_overlap_enabled()) && impl_ != nullptr) {
         Impl& m = *impl_;
         const core::OnDevice on_device(m.device);
         if (m.fp8_pack_pending && m.fp8_pack_done != nullptr) {
@@ -14197,6 +14526,7 @@ bool Prefill::drain_pipeline(std::string& err) {
         drain_st(m.fp8_side, "D2H stream");
         drain_st(m.kv_copy, "KV stream");
         m.h2d_unpack_pending = false;
+        m.h2d_unpack_pending_slot[0] = m.h2d_unpack_pending_slot[1] = false;
         m.h2d_consumed_pending[0] = m.h2d_consumed_pending[1] = false;
         m.lm.ev_bf16_in_recorded[0] = m.lm.ev_bf16_in_recorded[1] = false;
     }
