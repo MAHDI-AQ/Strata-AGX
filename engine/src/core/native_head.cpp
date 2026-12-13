@@ -117,6 +117,9 @@ void NativeHead::unload() {
     max_idx0_ = max_idx1_ = peer_max_idx_ = nullptr;
     nf1_ = peer_nf_ = nullptr;
 #ifdef STRATA_Q4_OPT
+    if (peer_host_bounce_ && peer_device_ >= 0 && peer_device_ != device_) {
+        qwen4_set_split_head_peer_vram_bytes(peer_device_, 0);
+    }
     if (h_xq_) cudaFreeHost(h_xq_);
     if (h_meta_buf_) cudaFreeHost(h_meta_buf_);
     if (h_peer_logits_) cudaFreeHost(h_peer_logits_);
@@ -155,6 +158,7 @@ bool NativeHead::init_host_bounce_split_from_raw(int dev0, int peer_device, cons
     const size_t off_nf = off_idx + up256((size_t) max_st * sizeof(int32_t));
     const size_t meta_b = off_nf + up256((size_t) max_st * strata::kernels::kNonfiniteBlocks * sizeof(uint32_t));
 
+    size_t peer_fb_before = 0;
     if (!allow_same_device) {
         ScopedDev on1(peer_device);
         size_t fb = 0, tb = 0;
@@ -163,6 +167,7 @@ bool NativeHead::init_host_bounce_split_from_raw(int dev0, int peer_device, cons
             (void) cudaGetLastError();
             return false;
         }
+        peer_fb_before = fb;
     }
 
     ScopedDev on0(dev0);
@@ -239,6 +244,17 @@ bool NativeHead::init_host_bounce_split_from_raw(int dev0, int peer_device, cons
         n_in_ = n_in;
         n_out_ = n_out;
         type_ = type;
+        if (!allow_same_device && peer_device != dev0) {
+            ScopedDev on1(peer_device);
+            size_t fb_after = 0, tb_after = 0;
+            uint64_t delta = bytes1 + peer_logits_bytes + (8ull << 20);
+            if (cudaMemGetInfo(&fb_after, &tb_after) == cudaSuccess && peer_fb_before > fb_after) {
+                delta = (uint64_t) (peer_fb_before - fb_after);
+            } else {
+                (void) cudaGetLastError();
+            }
+            qwen4_set_split_head_peer_vram_bytes(peer_device, delta);
+        }
         return true;
     }
     (void) cudaGetLastError();
