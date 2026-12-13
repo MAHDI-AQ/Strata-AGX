@@ -2,6 +2,9 @@
 #include "strata/kernels/cuda/handoff_bf16.cuh"
 
 #include <cuda_runtime.h>
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include <cuda_fp16.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -151,6 +154,302 @@ bool check_shape_and_offsets(
 
 }  // namespace
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+namespace {
+
+bool check_q8_shape(
+    int64_t rows,
+    int64_t D,
+    int dst_byte_offset,
+    int n_pieces,
+    int n_hops,
+    cudaStream_t st,
+    const char* label
+) {
+    const int64_t count = rows * D;
+    const size_t q8_row_b = strata::kernels::cuda::handoff_q8_row_bytes(D);
+    const size_t q8_bytes = (size_t) rows * q8_row_b;
+    const size_t pad_b = 64;
+
+    std::vector<float> h_src((size_t) count, 0.0f);
+    std::mt19937 rng(20261213u + (unsigned) count + (unsigned) dst_byte_offset * 31u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    // Disparate norms across 4 HC branches (0.1, 1.0, 10.0, 100.0) when D == 8192
+    const float branch_scale[4] = {0.1f, 1.0f, 10.0f, 100.0f};
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t c = 0; c < D; ++c) {
+            const float sc = (D == 8192) ? branch_scale[(c / 2048) & 3] : 3.5f;
+            h_src[(size_t) (r * D + c)] = nd(rng) * sc;
+        }
+    }
+    // Edge blocks: all-zero block, tiny subnormal block, outlier block
+    if (count >= 128) {
+        for (int i = 0; i < 32; ++i) h_src[i] = (i == 0) ? -0.0f : 0.0f;
+        for (int i = 32; i < 64; ++i) h_src[i] = 1e-9f * (float) (i - 48);
+        h_src[64] = 65504.0f;
+        h_src[65] = -32768.0f;
+        h_src[66] = 120.0f;
+    }
+
+    float* d_src = nullptr;
+    float* d_dst = nullptr;
+    uint8_t* d_q8_base = nullptr;
+    uint8_t* h_pinned = nullptr;
+    if (!ok(cudaMalloc((void**) &d_src, (size_t) count * sizeof(float)), "q8 src") ||
+        !ok(cudaMalloc((void**) &d_dst, (size_t) count * sizeof(float)), "q8 dst") ||
+        !ok(cudaMalloc((void**) &d_q8_base, q8_bytes + pad_b * 2), "q8 dev") ||
+        !ok(cudaHostAlloc((void**) &h_pinned, q8_bytes, cudaHostAllocMapped | cudaHostAllocPortable), "q8 pinned")) {
+        return false;
+    }
+
+    cudaMemsetAsync(d_dst, 0xA5, (size_t) count * sizeof(float), st);
+    cudaMemsetAsync(d_q8_base, 0x5A, q8_bytes + pad_b * 2, st);
+    cudaMemcpyAsync(d_src, h_src.data(), (size_t) count * sizeof(float), cudaMemcpyHostToDevice, st);
+
+    uint8_t* d_q8 = d_q8_base + dst_byte_offset;
+    float* d_cur = d_src;
+    for (int hop = 0; hop < n_hops; ++hop) {
+        strata::kernels::cuda::pack_activations_q8_0(d_cur, d_q8, count, st);
+        if (n_pieces > 0) {
+            const int64_t per = (rows + n_pieces - 1) / n_pieces;
+            for (int i = 0; i < n_pieces; ++i) {
+                const int64_t r0 = std::min<int64_t>(rows, (int64_t) i * per);
+                const int64_t nr = std::min<int64_t>(rows, r0 + per) - r0;
+                if (nr > 0) {
+                    cudaMemcpyAsync(h_pinned + (size_t) r0 * q8_row_b, d_q8 + (size_t) r0 * q8_row_b,
+                                    (size_t) nr * q8_row_b, cudaMemcpyDeviceToHost, st);
+                }
+            }
+            cudaMemsetAsync(d_q8, 0, q8_bytes, st);
+            for (int i = 0; i < n_pieces; ++i) {
+                const int64_t r0 = std::min<int64_t>(rows, (int64_t) i * per);
+                const int64_t nr = std::min<int64_t>(rows, r0 + per) - r0;
+                if (nr > 0) {
+                    cudaMemcpyAsync(d_q8 + (size_t) r0 * q8_row_b, h_pinned + (size_t) r0 * q8_row_b,
+                                    (size_t) nr * q8_row_b, cudaMemcpyHostToDevice, st);
+                }
+            }
+        }
+        strata::kernels::cuda::unpack_activations_q8_0(d_q8, d_dst, count, st);
+        d_cur = d_dst;
+    }
+
+    if (!ok(cudaStreamSynchronize(st), "q8 sync")) return false;
+
+    std::vector<float> h_dst((size_t) count);
+    std::vector<uint8_t> h_q8_full(q8_bytes + pad_b * 2);
+    cudaMemcpy(h_dst.data(), d_dst, (size_t) count * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_q8_full.data(), d_q8_base, q8_bytes + pad_b * 2, cudaMemcpyDeviceToHost);
+
+    bool sentinel_ok = true;
+    for (int i = 0; i < dst_byte_offset; ++i) {
+        if (h_q8_full[(size_t) i] != 0x5Au) { sentinel_ok = false; break; }
+    }
+    for (size_t i = (size_t) dst_byte_offset + q8_bytes; i < h_q8_full.size(); ++i) {
+        if (h_q8_full[i] != 0x5Au) { sentinel_ok = false; break; }
+    }
+
+    // Verify per-block scale parity and exact zero-block decoding on 1-hop runs
+    int scale_mismatch = 0;
+    int zero_mismatch = 0;
+    if (n_hops == 1) {
+        const int64_t n_blocks = count / 32;
+        for (int64_t blk = 0; blk < n_blocks; ++blk) {
+            float amax = 0.0f;
+            for (int lane = 0; lane < 32; ++lane) {
+                amax = std::fmax(amax, std::fabs(h_src[(size_t) (blk * 32 + lane)]));
+            }
+            const float d_raw = std::fmin(amax * (1.0f / 127.0f), 65504.0f);
+            const uint16_t exp_d = __half_as_ushort(__float2half_rn(d_raw));
+            const size_t off = (size_t) dst_byte_offset + (size_t) blk * 34u;
+            const uint16_t got_d = (uint16_t) h_q8_full[off] | ((uint16_t) h_q8_full[off + 1] << 8);
+            if (exp_d != got_d) ++scale_mismatch;
+        }
+        if (count >= 128) {
+            for (int i = 0; i < 32; ++i) {
+                if (h_dst[(size_t) i] != 0.0f) ++zero_mismatch;
+            }
+        }
+    }
+
+    // Compute per-branch (or global) relative RMS error
+    double worst_branch_rms = 0.0;
+    const int n_branches = (D == 8192) ? 4 : 1;
+    const int64_t b_dim = D / n_branches;
+    for (int br = 0; br < n_branches; ++br) {
+        double err2 = 0.0, ref2 = 0.0;
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t c = br * b_dim; c < (br + 1) * b_dim; ++c) {
+                const int64_t idx = r * D + c;
+                if (idx < 128 && count >= 128) continue; // skip synthetic edge blocks from RMS
+                const double diff = (double) h_dst[(size_t) idx] - (double) h_src[(size_t) idx];
+                err2 += diff * diff;
+                ref2 += (double) h_src[(size_t) idx] * (double) h_src[(size_t) idx];
+            }
+        }
+        const double rel_rms = (ref2 > 0.0) ? std::sqrt(err2 / ref2) : 0.0;
+        if (rel_rms > worst_branch_rms) worst_branch_rms = rel_rms;
+    }
+
+    cudaFreeHost(h_pinned);
+    cudaFree(d_src);
+    cudaFree(d_dst);
+    cudaFree(d_q8_base);
+
+    const double rms_limit = (n_hops == 1) ? 0.0055 : 0.0095;
+    const bool pass = sentinel_ok && scale_mismatch == 0 && zero_mismatch == 0 && worst_branch_rms <= rms_limit;
+    std::printf("%s: %-28s rows=%-4lld D=%-4lld hops=%d rel_rms=%.6f (scale_mm=%d zero_mm=%d sentinel=%d)\n",
+                pass ? "PASS" : "FAIL", label, (long long) rows, (long long) D, n_hops,
+                worst_branch_rms, scale_mismatch, zero_mismatch, sentinel_ok ? 1 : 0);
+    return pass;
+}
+
+bool check_double_buf_2stream_protocol(cudaStream_t cs, const char* label) {
+    // Exercise the exact 2-stream (cs + copy) double-buffered slice send + recv protocol for both BF16 and Q8_0
+    cudaStream_t copy = nullptr;
+    if (!ok(cudaStreamCreate(&copy), "db copy stream")) return false;
+    cudaEvent_t ev_pack[2] = {}, ev_d2h[2] = {}, ev_h2d[2] = {}, ev_unpack[2] = {};
+    for (int b = 0; b < 2; ++b) {
+        if (!ok(cudaEventCreateWithFlags(&ev_pack[b], cudaEventDisableTiming), "ev_pack") ||
+            !ok(cudaEventCreateWithFlags(&ev_d2h[b], cudaEventDisableTiming), "ev_d2h") ||
+            !ok(cudaEventCreateWithFlags(&ev_h2d[b], cudaEventDisableTiming), "ev_h2d") ||
+            !ok(cudaEventCreateWithFlags(&ev_unpack[b], cudaEventDisableTiming), "ev_unpack")) {
+            return false;
+        }
+    }
+
+    const int64_t rows = 256;
+    const int64_t D = 8192;
+    const int64_t step_cap = 32; // 8 slices exercising full double-buffer wraparound
+    const int64_t count = rows * D;
+    const size_t q8_row_b = strata::kernels::cuda::handoff_q8_row_bytes(D);
+
+    std::vector<float> h_src((size_t) count);
+    std::mt19937 rng(20261214u);
+    std::normal_distribution<float> nd(0.0f, 2.5f);
+    for (int64_t i = 0; i < count; ++i) h_src[(size_t) i] = nd(rng);
+
+    float *d_src = nullptr, *d_dst = nullptr;
+    uint16_t *d_bf16 = nullptr, *h_bf16 = nullptr;
+    uint8_t *d_q8 = nullptr, *h_q8 = nullptr;
+    if (!ok(cudaMalloc((void**) &d_src, (size_t) count * sizeof(float)), "db src") ||
+        !ok(cudaMalloc((void**) &d_dst, (size_t) count * sizeof(float)), "db dst") ||
+        !ok(cudaMalloc((void**) &d_bf16, (size_t) (2 * step_cap * D) * sizeof(uint16_t)), "db bf16") ||
+        !ok(cudaHostAlloc((void**) &h_bf16, (size_t) count * sizeof(uint16_t), cudaHostAllocPortable), "db h_bf16") ||
+        !ok(cudaMalloc((void**) &d_q8, (size_t) (2 * step_cap) * q8_row_b), "db q8") ||
+        !ok(cudaHostAlloc((void**) &h_q8, (size_t) rows * q8_row_b, cudaHostAllocPortable), "db h_q8")) {
+        return false;
+    }
+
+    cudaMemcpyAsync(d_src, h_src.data(), (size_t) count * sizeof(float), cudaMemcpyHostToDevice, cs);
+    uint16_t* bf16_db[2] = {d_bf16, d_bf16 + (size_t) step_cap * D};
+    uint8_t* q8_db[2] = {d_q8, d_q8 + (size_t) step_cap * q8_row_b};
+
+    int slot = 0;
+    bool d2h_pend[2] = {false, false}, unpack_pend[2] = {false, false};
+
+    // 1. BF16 double-buffered send then recv (testing send->recv transition too)
+    for (int64_t off = 0; off < rows; off += step_cap) {
+        const int64_t step = std::min(step_cap, rows - off);
+        const int b = slot; slot ^= 1;
+        if (d2h_pend[b]) { cudaStreamWaitEvent(cs, ev_d2h[b], 0); d2h_pend[b] = false; }
+        unpack_pend[b] = false;
+        strata::kernels::cuda::pack_activations_bf16(d_src + off * D, bf16_db[b], step * D, cs);
+        cudaEventRecord(ev_pack[b], cs);
+        cudaStreamWaitEvent(copy, ev_pack[b], 0);
+        cudaMemcpyAsync(h_bf16 + off * D, bf16_db[b], (size_t) step * D * sizeof(uint16_t), cudaMemcpyDeviceToHost, copy);
+        cudaEventRecord(ev_d2h[b], copy);
+        d2h_pend[b] = true;
+    }
+    for (int64_t off = 0; off < rows; off += step_cap) {
+        const int64_t step = std::min(step_cap, rows - off);
+        const int b = slot; slot ^= 1;
+        if (unpack_pend[b]) { cudaStreamWaitEvent(copy, ev_unpack[b], 0); unpack_pend[b] = false; }
+        d2h_pend[b] = false;
+        cudaMemcpyAsync(bf16_db[b], h_bf16 + off * D, (size_t) step * D * sizeof(uint16_t), cudaMemcpyHostToDevice, copy);
+        cudaEventRecord(ev_h2d[b], copy);
+        cudaStreamWaitEvent(cs, ev_h2d[b], 0);
+        strata::kernels::cuda::unpack_activations_bf16(bf16_db[b], d_dst + off * D, step * D, cs);
+        cudaEventRecord(ev_unpack[b], cs);
+        unpack_pend[b] = true;
+    }
+    cudaStreamSynchronize(cs);
+    cudaStreamSynchronize(copy);
+
+    std::vector<float> h_dst((size_t) count);
+    cudaMemcpy(h_dst.data(), d_dst, (size_t) count * sizeof(float), cudaMemcpyDeviceToHost);
+    int bf16_mm = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        const float exp_f = host_bf16_to_f32(host_f32_to_bf16_rn(h_src[(size_t) i]));
+        uint32_t eb = 0, gb = 0;
+        std::memcpy(&eb, &exp_f, 4);
+        std::memcpy(&gb, &h_dst[(size_t) i], 4);
+        if (eb != gb) ++bf16_mm;
+    }
+
+    // 2. Q8_0 double-buffered send then recv
+    d2h_pend[0] = d2h_pend[1] = unpack_pend[0] = unpack_pend[1] = false;
+    slot = 0;
+    for (int64_t off = 0; off < rows; off += step_cap) {
+        const int64_t step = std::min(step_cap, rows - off);
+        const int b = slot; slot ^= 1;
+        if (d2h_pend[b]) { cudaStreamWaitEvent(cs, ev_d2h[b], 0); d2h_pend[b] = false; }
+        unpack_pend[b] = false;
+        strata::kernels::cuda::pack_activations_q8_0(d_src + off * D, q8_db[b], step * D, cs);
+        cudaEventRecord(ev_pack[b], cs);
+        cudaStreamWaitEvent(copy, ev_pack[b], 0);
+        cudaMemcpyAsync(h_q8 + (size_t) off * q8_row_b, q8_db[b], (size_t) step * q8_row_b, cudaMemcpyDeviceToHost, copy);
+        cudaEventRecord(ev_d2h[b], copy);
+        d2h_pend[b] = true;
+    }
+    for (int64_t off = 0; off < rows; off += step_cap) {
+        const int64_t step = std::min(step_cap, rows - off);
+        const int b = slot; slot ^= 1;
+        if (unpack_pend[b]) { cudaStreamWaitEvent(copy, ev_unpack[b], 0); unpack_pend[b] = false; }
+        d2h_pend[b] = false;
+        cudaMemcpyAsync(q8_db[b], h_q8 + (size_t) off * q8_row_b, (size_t) step * q8_row_b, cudaMemcpyHostToDevice, copy);
+        cudaEventRecord(ev_h2d[b], copy);
+        cudaStreamWaitEvent(cs, ev_h2d[b], 0);
+        strata::kernels::cuda::unpack_activations_q8_0(q8_db[b], d_dst + off * D, step * D, cs);
+        cudaEventRecord(ev_unpack[b], cs);
+        unpack_pend[b] = true;
+    }
+    cudaStreamSynchronize(cs);
+    cudaStreamSynchronize(copy);
+    cudaMemcpy(h_dst.data(), d_dst, (size_t) count * sizeof(float), cudaMemcpyDeviceToHost);
+
+    double err2 = 0.0, ref2 = 0.0;
+    for (int64_t i = 0; i < count; ++i) {
+        const double diff = (double) h_dst[(size_t) i] - (double) h_src[(size_t) i];
+        err2 += diff * diff;
+        ref2 += (double) h_src[(size_t) i] * (double) h_src[(size_t) i];
+    }
+    const double q8_rms = std::sqrt(err2 / ref2);
+
+    for (int b = 0; b < 2; ++b) {
+        cudaEventDestroy(ev_pack[b]);
+        cudaEventDestroy(ev_d2h[b]);
+        cudaEventDestroy(ev_h2d[b]);
+        cudaEventDestroy(ev_unpack[b]);
+    }
+    cudaStreamDestroy(copy);
+    cudaFreeHost(h_bf16);
+    cudaFreeHost(h_q8);
+    cudaFree(d_src);
+    cudaFree(d_dst);
+    cudaFree(d_bf16);
+    cudaFree(d_q8);
+
+    const bool pass = (bf16_mm == 0) && (q8_rms <= 0.0055);
+    std::printf("%s: %-28s bf16_mm=%d q8_rel_rms=%.6f\n",
+                pass ? "PASS" : "FAIL", label, bf16_mm, q8_rms);
+    return pass;
+}
+
+}  // namespace
+#endif
+
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
@@ -168,6 +467,15 @@ int main() {
     all_ok &= check_shape_and_offsets(1, 0, 0, st, false, "tail_1");
     all_ok &= check_shape_and_offsets(10243, 1, 1, st, false, "unaligned_src1_dst1");
     all_ok &= check_shape_and_offsets(10243, 0, 1, st, false, "aligned_src0_dst1");
+
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    all_ok &= check_q8_shape(1, 8192, 0, 1, 1, st, "q8_T1_D8192_4hc_norms");
+    all_ok &= check_q8_shape(64, 8192, 0, 4, 1, st, "q8_T64_D8192_4piece");
+    all_ok &= check_q8_shape(32, 8192, 0, 4, 3, st, "q8_T32_D8192_3hop_chain");
+    all_ok &= check_q8_shape(1, 32, 0, 0, 1, st, "q8_single_block_32");
+    all_ok &= check_q8_shape(4, 8192, 1, 0, 1, st, "q8_unaligned_dst1");
+    all_ok &= check_double_buf_2stream_protocol(st, "double_buf_2stream_bf16_q8");
+#endif
 
     cudaStreamDestroy(st);
     std::printf("handoff_bf16_parity: %s\n", all_ok ? "OK" : "FAILED");
