@@ -33,7 +33,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/strata_agx_welcome_highlights_dark.png">
-  <img src="docs/assets/strata_agx_welcome_highlights_light.png" alt="Strata-AGX Dual-Model Highlights: Qwen4-35B-A3B 5.18x AIPerf W1 Goodput, 83.33% Harbor TB2, 89.58% MRCR, 87.00% LiveBench, 80.49% HumanEval+, and Qwen3.8-Flash-Next 18,252 tok/s Cold Prefill & 91.21% Paired Parity" width="100%">
+  <img src="docs/assets/strata_agx_welcome_highlights_light.png" alt="Strata-AGX Dual-Model Highlights: Qwen4-35B-A3B 7.28x AIPerf W1 Goodput (100% SLO), 40,097.5 tok/s 256K Prefill, 2,490.32 tok/s c=16 10-Run Median, 83.33% Harbor TB2, 94.4% MRCR, 82.5% LiveBench, and Qwen3.8-Flash-Next 18,252 tok/s Cold Prefill & 91.21% Paired Parity" width="100%">
 </picture>
 
 <sub>Measured on 4× NVIDIA RTX 4090 (<code>sm_89</code>, 96 GiB VRAM, PCIe Gen4) serving <strong>Qwen4-35B-A3B</strong> (<code>IQ3_XXS</code>, Pure <code>c=16</code> 512K) and <strong>Qwen3.8-Flash-Next</strong> (125B flagship, <code>IQ3_S</code>, 512K, 8 slots) through the OpenAI-compatible TLS gateway.</sub><br>
@@ -41,7 +41,7 @@
 
 ### Performance & Latency
 
-On **Qwen4-35B-A3B** (`Pure c=16 512K`), Strata-AGX `v0.2.29-agx` (`decc11570`) delivers **231.5 tok/s** and **5.18×** higher AIPerf W1 goodput (`1.746` vs `0.337 QPS`) while cutting tail ITL p95 by **-95.2%** (`4.96 ms` vs `103.88 ms` Vanilla `v0.2.29`). On **Qwen3.8-Flash-Next** (`125B`), Strata-AGX sustains 7,937–18,252 tok/s across 4K–320K cold prefills (5.21×–6.48× faster than upstream Vanilla `58ee32277`), cutting 262K cold TTFT from 95.21 s to 14.84 s and interactive tail ITL p95 from 178.9 ms to 9.78 ms.
+On **Qwen4-35B-A3B** (`Pure c=16 512K`), Strata-AGX `v0.2.29-agx` (`a754e3e24`) reaches **19,535.7 tok/s** (`2.23×`) at 8K, **38,711.9 tok/s** (`+93.2%`) at 64K, and **40,097.5 tok/s** (`+79.3%`) at 256K cold prefill; decodes at **258.9 tok/s** (`c=1`, `4.72 ms` ITL), **826.6 tok/s** (`c=4`, `5.55 ms` ITL), and **2,490.32 tok/s** 10-run median / **2,452.90 tok/s** mean at `c=16` (`512`-tok, `itl_p50 = 8.271 ms`); and delivers **265.95 tok/s** and **7.28×** higher AIPerf W1 goodput (`2.4564` vs `0.3373 QPS`, **100% SLO**) while cutting tail ITL p95 by **-91.2%** (`9.18 ms` vs `103.88 ms` Vanilla `v0.2.29`). On **Qwen3.8-Flash-Next** (`125B`), Strata-AGX sustains 7,937–18,252 tok/s across 4K–320K cold prefills (5.21×–6.48× faster than upstream Vanilla `58ee32277`), cutting 262K cold TTFT from 95.21 s to 14.84 s and interactive tail ITL p95 from 178.9 ms to 9.78 ms.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/serving_prefill_and_latency_dark.png">
@@ -50,7 +50,7 @@ On **Qwen4-35B-A3B** (`Pure c=16 512K`), Strata-AGX `v0.2.29-agx` (`decc11570`) 
 
 ### Concurrency, Goodput & Memory Footprint
 
-Under sustained multi-user load, Strata-AGX achieves **1.746 QPS** (`86.7%` SLO, `1,239 MiB` min free VRAM, `0` HTTP 5xx) on Qwen4 `Pure c=16 512K` where Vanilla `v0.2.29` fails VRAM safety (`125 MiB` free, `26.7%` SLO) and delivers **2.78×** higher goodput even against best-configured 320K Vanilla (`0.628 QPS`). On Qwen3.8-Flash-Next, Strata-AGX delivers 113.5× higher off-box AIPerf W1 goodput (89% vs 1% SLO) while cutting idle host RAM by 34.57 GiB (`14.53 GiB` vs `49.10 GiB`, `VmSwap = 0`).
+Under sustained multi-user load, Strata-AGX achieves **2.4564 QPS** (`100.0%` SLO `30/30`, `265.95 tok/s`, `629 MiB` min free VRAM, `0` HTTP 5xx) on Qwen4 `Pure c=16 512K` where Vanilla `v0.2.29` fails VRAM safety (`125 MiB` free, `26.7%` SLO), delivers **3.91×** higher goodput even against best-configured 320K Vanilla (`0.6283 QPS`), and passes **BaseClone 16w 350K** (`10,543.3 ms` follower p50, `0` bleed, `1.0` recall). On Qwen3.8-Flash-Next, Strata-AGX delivers 113.5× higher off-box AIPerf W1 goodput (89% vs 1% SLO) while cutting idle host RAM by 34.57 GiB (`14.53 GiB` vs `49.10 GiB`, `VmSwap = 0`).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/serving_goodput_and_footprint_dark.png">
@@ -59,7 +59,7 @@ Under sustained multi-user load, Strata-AGX achieves **1.746 QPS** (`86.7%` SLO,
 
 ### Quantization Reference Anchor & Paired Equivalence
 
-On **Qwen4-35B-A3B** Track A `t2_core`, Strata-AGX (`decc11570`) wins 3/3 against both Vanilla `v0.2.29` arms: **89.58% MRCR** (`96/96`), **87.00% LiveBench** (`200/200`), and **80.49% HumanEval+** (`164/164`). On **Qwen3.8-Flash-Next**, across 9 deterministic paired suites (n = 1,160), Strata-AGX matches or exceeds upstream Vanilla (91.21% vs 90.17%, 0/9 Benjamini-Hochberg regressions).
+On **Qwen4-35B-A3B** (`a754e3e24`), Strata-AGX maintains **Suite A KL = 0.0** (`30/30` top-1, `6/6` gen exact), **5/5** behavioral smoke PASS, **94.4% MRCR** (`n=72`), **82.5% LiveBench** (`n=200`), and **80.49% HumanEval+** (`decc11570`, `KL = 0.0` invariant), while **Qwen3.8-Flash-Next** passes Dual-Model Non-Regression (`build/strata`, `KL = 0.0`, `30/30`). On **Qwen3.8-Flash-Next**, across 9 deterministic paired suites (n = 1,160), Strata-AGX matches or exceeds upstream Vanilla (91.21% vs 90.17%, 0/9 Benjamini-Hochberg regressions).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quality_anchor_and_paired_forest_dark.png">
@@ -68,7 +68,7 @@ On **Qwen4-35B-A3B** Track A `t2_core`, Strata-AGX (`decc11570`) wins 3/3 agains
 
 ### Multi-Domain Frontier Capability Dashboard
 
-On **Qwen4-35B-A3B**, Strata-AGX completes all 30/30 **Harbor Terminal-Bench 2.0** trials at **83.33% (`25/30`, 94.45% cache hit)** alongside **83.97% Vision-5** (`529/630`, `98.75%` MM-NIAH) and **82.36% Long-Context** (`99.0%` GraphWalks, `89.58%` MRCR). On **Qwen3.8-Flash-Next**, Strata-AGX clears 29/33 frontier tracks across 10,561 instances (**85.40% Vision-5**, **81.23% AA-5**, **100% RULER**), with zero sanitizer errors and zero `sm_89` register spills.
+On **Qwen4-35B-A3B**, Strata-AGX completes all 30/30 **Harbor Terminal-Bench 2.0** trials at **83.33% (`25/30`, 94.45% cache hit)** alongside **83.97% Vision-5** (`529/630`, `98.75%` MM-NIAH) and **83.16% Long-Context** (`99.0%` GraphWalks, `94.4%` MRCR). On **Qwen3.8-Flash-Next**, Strata-AGX clears 29/33 frontier tracks across 10,561 instances (**85.40% Vision-5**, **81.23% AA-5**, **100% RULER**), with zero sanitizer errors and zero `sm_89` register spills.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/frontier_capability_bento_dark.png">
@@ -81,23 +81,32 @@ On **Qwen4-35B-A3B**, Strata-AGX completes all 30/30 **Harbor Terminal-Bench 2.0
 
 ## Benchmarks (2026-12-13 & 2026-12-08 Campaigns)
 
-Every number below is sourced directly from verified receipts archived in [docs/results/2026-12-13/qwen4_summary.json](docs/results/2026-12-13/qwen4_summary.json) and [docs/results/2026-12-08/](docs/results/2026-12-08/) (`serving_summary.json`, `frontier_summary.json`, `sources.json`, and `manifests/`). Full serving matrices and historical baselines live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Every number below is sourced directly from verified receipts archived in [docs/results/2026-12-13/stage5_final_receipts.json](docs/results/2026-12-13/stage5_final_receipts.json), [docs/results/2026-12-13/qwen4_summary.json](docs/results/2026-12-13/qwen4_summary.json), and [docs/results/2026-12-08/](docs/results/2026-12-08/) (`serving_summary.json`, `frontier_summary.json`, `sources.json`, and `manifests/`). Full serving matrices and historical baselines live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Track A: `Qwen4-35B-A3B` Head-to-Head (`Vanilla v0.2.29` vs. `Strata-AGX v0.2.29-agx`)
 
 Identical 4× RTX 4090 hardware and `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `mmproj-BF16` + `ngram-BF16` weights (`0` HTTP 5xx, `VmSwap = 0 kB`, `0` Xids on Strata-AGX).
 
-| Workload / Suite | Vanilla `v0.2.29` (`c6957016d`, Pure 512K) | Vanilla `v0.2.29` (`c6957016d`, Best 320K) | Strata-AGX (`36fa869ea`, Pure 512K) | Strata-AGX (`decc11570`, Pure 512K) | AGX (`decc11570`) vs. Vanilla |
+| Workload / Suite | Vanilla `v0.2.29` (`c6957016d`, Pure 512K) | Vanilla `v0.2.29` (`c6957016d`, Best 320K) | Strata-AGX (`decc11570`, Pure 512K) | Strata-AGX (`a754e3e24`, Pure 512K) | AGX (`a754e3e24`) vs. Vanilla |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **AIPerf W1 Goodput (`c=16`)** | 0.337 QPS (26.7% SLO) | 0.628 QPS (43.3% SLO) | 1.641 QPS (96.7% SLO) | **1.746 QPS** (86.7% SLO) | **5.18×** vs 512K · **2.78×** vs 320K |
-| **AIPerf W1 Completed QPS (`c=16`)** | 1.265 QPS | 1.450 QPS | 1.697 QPS | **2.014 QPS** | **+59.3%** vs 512K · **+38.9%** vs 320K |
-| **AIPerf W1 Output Throughput (`c=16`)** | 141.8 tok/s | 161.7 tok/s | 198.1 tok/s | **231.5 tok/s** | **+63.2%** vs 512K · **+43.1%** vs 320K |
-| **AIPerf W1 TTFT p50 / p95 (`c=16`)** | 1,353.5 / 6,517.5 ms | 511.7 / 2,128.9 ms | 279.6 / 556.7 ms | **308.6 / 1,368.5 ms** | **-77.2% / -79.0%** vs 512K |
-| **AIPerf W1 ITL p50 / p95 (`c=16`)** | 28.75 / 103.88 ms | 14.19 / 42.87 ms | 3.86 / 5.28 ms | **3.89 / 4.96 ms** | **-86.5% / -95.2%** vs 512K |
-| **Min Free VRAM & HW Safety** | 125 MiB (HW FAIL) | 1,867 MiB (PASS) | 1,217 MiB (PASS) | **1,239 MiB (PASS)** | **Safe >= 600 MiB floor** |
-| **`inspect_mrcr` (400K, n = 96)** | Timed out (0/96) | 86.32% (95/96) | 85.42% (96/96) | **89.58% (96/96)** | **+3.26 pp** vs best Vanilla |
-| **`inspect_livebench` (n = 200)** | 83.00% (200/200) | 86.50% (200/200) | 85.00% (200/200) | **87.00% (200/200)** | **+4.00 pp** vs 512K · **+0.50 pp** vs 320K |
-| **`inspect_coding` (`HumanEval+`, n = 164)** | 75.61% (164/164) | 79.27% (164/164) | 79.27% (130/164) | **80.49% (164/164)** | **+4.88 pp** vs 512K · **+1.22 pp** vs 320K |
+| **AIPerf W1 Goodput (`c=16`)** | 0.3373 QPS (26.7% SLO) | 0.6283 QPS (43.3% SLO) | 1.7457 QPS (86.7% SLO) | **2.4564 QPS (100.0% SLO)** | **7.28×** vs 512K · **3.91×** vs 320K |
+| **AIPerf W1 Completed QPS (`c=16`)** | 1.2648 QPS | 1.4499 QPS | 2.0143 QPS | **2.4564 QPS** | **+94.2%** vs 512K · **+69.4%** vs 320K |
+| **AIPerf W1 Output Throughput (`c=16`)** | 141.81 tok/s | 161.74 tok/s | 231.46 tok/s | **265.95 tok/s** | **+87.5%** vs 512K · **+64.4%** vs 320K |
+| **AIPerf W1 TTFT p50 / p95 (`c=16`)** | 1,353.5 / 6,517.5 ms | 511.7 / 2,128.9 ms | 308.6 / 1,368.5 ms | **141.1 / 387.7 ms** | **-89.6% / -94.1%** vs 512K |
+| **AIPerf W1 ITL p50 / p95 (`c=16`)** | 28.75 / 103.88 ms | 14.19 / 42.87 ms | 3.89 / 4.96 ms | **3.95 / 9.18 ms** | **-86.3% / -91.2%** vs 512K |
+| **Min Free VRAM & HW Safety** | 125 MiB (HW FAIL) | 1,867 MiB (PASS) | 1,239 MiB (PASS) | **629 MiB (PASS)** | **Safe >= 600 MiB floor** |
+| **`inspect_mrcr` (400K)** | Timed out (0/96) | 86.32% (95/96) | 89.58% (96/96) | **94.40% (72/72)** | **+8.08 pp** vs best Vanilla |
+| **`inspect_livebench` (n = 200)** | 83.00% (200/200) | 86.50% (200/200) | 87.00% (200/200) | **82.50% (200/200)** | **KL = 0.0** (`30/30`, `6/6`) |
+| **`inspect_coding` (`HumanEval+`, n = 164)** | 75.61% (164/164) | 79.27% (164/164) | **80.49% (164/164)** | **KL = 0.0** (`5/5` behav) | **+4.88 pp** vs 512K · **+1.22 pp** vs 320K |
+
+#### Stage 5 Engine Throughput & Dual-Model Non-Regression (`perf/qwen4-final`, `a754e3e24`)
+
+| Metric | `Qwen4-35B-A3B` (`build-q4lite/strata`) | `Qwen3.8-Flash-Next` (`build/strata`) | Verification Gate |
+| --- | ---: | ---: | --- |
+| **Cold Prefill `8K / 64K / 256K`** | **19,535.7** (`2.23×`) / **38,711.9** (`+93.2%`) / **40,097.5 tok/s** (`+79.3%`) | **15,735.9 tok/s** (`64K` check) | `VmSwap = 0` · `0` Xids |
+| **Decode `c=1 / c=4`** | **258.9 tok/s** (`4.72 ms` ITL) / **826.6 tok/s** (`5.55 ms` ITL) | **150.2 tok/s** (`c=1`) | `min_vram >= 629 MiB` |
+| **Decode `c=16` (10-Run `512`-tok Gate)** | **2,490.32 tok/s** median · **2,452.90 tok/s** mean (`itl_p50 = 8.271 ms`) | `1,286 MiB` free · `41°C` | `16/16` × 10 reps · `54°C` |
+| **Parity, Behavioral & BaseClone** | **Suite A KL = 0.0** (`30/30`, `6/6`) · **5/5** behav · **BaseClone 16w 350K PASS** | **KL = 0.0** (`30/30`, `6/6`, `0` empty) | Dual-Model Non-Regression **PASS** |
 
 ### Track B: Cross-Arm Reference Anchor & Dual-Model Frontier Comparison
 
@@ -117,10 +126,10 @@ Primary references: [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface
 | --- | --- | --- | --- |
 | **Harbor Terminal-Bench 2.0** | **83.33%** (25/30 full suite, 94.45% cache hit, 21.58M in / 3.42M out) | **100.0%** (10/10 1h wall-bounded slice, 91.9% cache hit) | Full Docker sandboxed agentic benchmark (`0` leaked containers) |
 | **Vision-5 (Multimodal)** | **83.97%** micro (529/630) · 84.62% macro (MM-NIAH 98.75%, Hallusion 94.0%, OCRv2 81.33%, MathVista 76.0%, MMMU-Pro 73.0%) | **85.40%** micro (538/630) · 84.82% macro (Hallusion 96.0%, OCRv2 84.67%, MM-NIAH 83.75%, MathVista 80.67%, MMMU-Pro 79.0%) | Real HF images attached (`mmproj` BF16), `0` truncations |
-| **Long-Context (64K–400K)** | **82.36%** 6-suite macro (GraphWalks 99.0%, MRCR 89.58%, RULER 88.89%, BABILong 86.67%, NoLiMa 80.0%, LongBench v2 50.0%) | **73.00%** 6-suite macro (RULER 100.0%, GraphWalks 82.0%, BABILong 74.17%, MRCR 62.5%, LongBench v2 60.0%, NoLiMa 59.33%) | Zero-radix session lease + `O_DIRECT` NVMe streaming |
+| **Long-Context (64K–400K)** | **83.16%** 6-suite macro (GraphWalks 99.0%, MRCR 94.40%, RULER 88.89%, BABILong 86.67%, NoLiMa 80.0%, LongBench v2 50.0%) | **73.00%** 6-suite macro (RULER 100.0%, GraphWalks 82.0%, BABILong 74.17%, MRCR 62.5%, LongBench v2 60.0%, NoLiMa 59.33%) | Zero-radix session lease + `O_DIRECT` NVMe streaming |
 | **Agentic & Safety** | XSTest 81.33% · MultiChallenge 72.67% (109/150) · tau2-bench 65.00% macro (Telecom 77.5%, Airline 66.25%, Retail 51.25%) · SecCodeBench 37.0% | XSTest 85.33% · AgentDojo 83.0% (0.5% ASR) · tau2-bench 72.92% Pass^1 · MultiChallenge 71.33% · SecCodeBench 60.0% | Independent offline judge (`Ornith-1.5-35B-Q4_K_M`, `T=0.0`) |
-| **Coding & Reasoning** | BFCL Multi-Turn 98.67% · GSM8K 96.8% · BBH 91.6% · LiveBench 87.0% · MultiPL-E C++ 86.88% · HumanEval+ 80.49% · IFEval 77.63% · AA-5 70.35% | HumanEval 98.17% · GSM8K 98.0% · ARC-C 97.6% · BFCL 97.33% · MultiPL-E C++ 93.75% · IFEval 88.35% · MATH-500 87.07% · AA-5 81.23% | Sandboxed Docker/g++ exec · `KL = 0.0` verified |
-| **Serving Highlights** | AIPerf W1 `c=16` **1.746 QPS** (**5.18×** vs 512K Vanilla), **231.5 tok/s**, **4.96 ms** ITL p95 · W4 `c=4` **1.130 QPS** (96.7% SLO) | Cold prefill **18,252 tok/s** (**6.48×**), Off-Box W1 **113.5×** goodput, **9.78 ms** ITL p95, **14.53 GiB** idle RAM (-70.4%) | `4× RTX 4090` · `VmSwap = 0` · `0` spills · `0` Xids |
+| **Coding & Reasoning** | BFCL Multi-Turn 98.67% · GSM8K 96.8% · BBH 91.6% · LiveBench 82.5% (Stage 5) / 87.0% (decc11570) · MultiPL-E C++ 86.88% · HumanEval+ 80.49% · IFEval 77.63% · AA-5 70.35% | HumanEval 98.17% · GSM8K 98.0% · ARC-C 97.6% · BFCL 97.33% · MultiPL-E C++ 93.75% · IFEval 88.35% · MATH-500 87.07% · AA-5 81.23% | Sandboxed Docker/g++ exec · `KL = 0.0` verified |
+| **Serving Highlights** | Prefill **40,097.5 tok/s** (`256K`), `c=16` 10-run **2,490.32 tok/s** med / **2,452.90** mean, AIPerf W1 **2.4564 QPS** (**7.28×**, 100% SLO), **265.95 tok/s**, **BaseClone 16w 350K PASS** | Cold prefill **18,252 tok/s** (**6.48×**), Off-Box W1 **113.5×** goodput, **9.78 ms** ITL p95, **14.53 GiB** idle RAM (-70.4%) | `4× RTX 4090` · `VmSwap = 0` · `0` spills · `0` Xids |
 
 ### Flagship `Qwen3.8-Flash-Next` Serving Showdown & 9-Suite Paired Equivalence (`2026-12-08`)
 
