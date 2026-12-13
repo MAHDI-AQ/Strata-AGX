@@ -1,0 +1,2256 @@
+{
+  "schema_version": "agx-qwen4-sprint-summary/v1",
+  "generated_at": "2026-12-13",
+  "model": {
+    "name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
+    "quant": "IQ3_XXS + mmproj-BF16 + ngram-BF16",
+    "gateway_model": "m-f-ai-lab/qwen",
+    "hardware": "4x RTX 4090 (PCIe, X570 ACS, 0 P2P)",
+    "baseline_agx_sha": "36fa869ea",
+    "promoted_agx_sha": "decc11570",
+    "vanilla_sha": "c6957016d"
+  },
+  "phase4b_agx_36fa869ea": {
+    "t2_core": {
+      "inspect_bfcl": {
+        "status": "incomplete_no_header",
+        "eval_file": "2026-12-09T03-01-23-00-00_agx-tier2-bfcl-schema-task_dVrCBifnC5oovva3cubepS.eval"
+      },
+      "inspect_coding": {
+        "status": "success",
+        "completed": 164,
+        "total": 164,
+        "metrics": {
+          "accuracy": 0.640244
+        },
+        "eval_file": "2026-12-09T02-58-34-00-00_agx-tier2-coding-and-schema-task_TUEA9mJC96UqMJygvpTPbs.eval",
+        "accuracy_pct": 64.02,
+        "rescored_multi_fence": {
+          "passed": 130,
+          "total": 164,
+          "accuracy_pct": 79.27,
+          "commit": "18dfd2961"
+        }
+      },
+      "inspect_livebench": {
+        "status": "success",
+        "completed": 200,
+        "total": 200,
+        "metrics": {
+          "accuracy": 0.85
+        },
+        "eval_file": "2026-12-09T03-31-23-00-00_agx-tier2-livebench-reasoning-task_UXAvMM72zRPK9eyELG42tu.eval",
+        "accuracy_pct": 85.0
+      },
+      "inspect_mrcr": {
+        "status": "success",
+        "completed": 96,
+        "total": 96,
+        "metrics": {
+          "accuracy": 0.854167
+        },
+        "eval_file": "2026-12-09T02-40-03-00-00_agx-tier2-mrcr-task_PRWUjdNuREYhAtgHxfsnfJ.eval",
+        "accuracy_pct": 85.42
+      }
+    },
+    "wave2b": {
+      "inspect_aa_gpqa_diamond": {
+        "status": "success",
+        "completed": 198,
+        "total": 198,
+        "metrics": {
+          "accuracy": 0.747475
+        },
+        "eval_file": "2026-12-09T05-04-00-00-00_agx-aa-gpqa-diamond-task_i86WK2KqgUpSxAVFf4NRb4.eval",
+        "accuracy_pct": 74.75
+      },
+      "inspect_aa_ifeval": {
+        "status": "success",
+        "completed": 541,
+        "total": 541,
+        "metrics": {
+          "accuracy": 0.77634
+        },
+        "eval_file": "2026-12-09T04-48-00-00-00_agx-aa-ifeval-task_gfLVsP2GTXUMZzrkGk3zFc.eval",
+        "accuracy_pct": 77.63
+      },
+      "inspect_aa_livecodebench": {
+        "status": "success",
+        "completed": 400,
+        "total": 400,
+        "metrics": {
+          "accuracy": 0.5425
+        },
+        "eval_file": "2026-12-09T05-22-40-00-00_agx-aa-livecodebench-task_E2Zxz6A9Jd9LhMEotHSAKD.eval",
+        "accuracy_pct": 54.25
+      },
+      "inspect_aa_mbppplus": {
+        "status": "success",
+        "completed": 378,
+        "total": 378,
+        "metrics": {
+          "accuracy": 0.544974
+        },
+        "eval_file": "2026-12-09T04-58-04-00-00_agx-aa-mbppplus-task_o48UHAXdnEwSWvNfMuid4J.eval",
+        "accuracy_pct": 54.5
+      },
+      "inspect_aa_mmlu_pro": {
+        "status": "success",
+        "completed": 1000,
+        "total": 1000,
+        "metrics": {
+          "accuracy": 0.723
+        },
+        "eval_file": "2026-12-09T04-35-40-00-00_agx-aa-mmlu-pro-task_63hDTiPPnPtp5PzG7tS56R.eval",
+        "accuracy_pct": 72.3
+      },
+      "inspect_aime2025": {
+        "status": "success",
+        "completed": 30,
+        "total": 30,
+        "metrics": {
+          "accuracy": 0.866667
+        },
+        "eval_file": "2026-12-09T03-50-39-00-00_agx-aime2025-task_SkQbfHfXPijAu6cbUSAjoy.eval",
+        "accuracy_pct": 86.67
+      },
+      "inspect_aime2025_e3": {
+        "status": "success",
+        "completed": 90,
+        "total": 90,
+        "metrics": {
+          "accuracy": 0.733333
+        },
+        "eval_file": "2026-12-09T03-53-01-00-00_agx-aime2025-task_ff8dpZK9EZcAkekyFh5mW2.eval",
+        "accuracy_pct": 73.33
+      },
+      "inspect_arabic_mmlu": {
+        "status": "success",
+        "completed": 500,
+        "total": 500,
+        "metrics": {
+          "accuracy": 0.73
+        },
+        "eval_file": "2026-12-09T04-25-38-00-00_agx-arabic-mmlu-task_YEsbabLhDBevBncf36jnhG.eval",
+        "accuracy_pct": 73.0
+      },
+      "inspect_arc_challenge": {
+        "status": "success",
+        "completed": 500,
+        "total": 500,
+        "metrics": {
+          "accuracy": 0.738
+        },
+        "eval_file": "2026-12-09T04-05-26-00-00_agx-arc-challenge-task_DKWWNaoX5SfdeLj9K7VDpg.eval",
+        "accuracy_pct": 73.8
+      },
+      "inspect_bbh": {
+        "status": "success",
+        "completed": 500,
+        "total": 500,
+        "metrics": {
+          "accuracy": 0.916
+        },
+        "eval_file": "2026-12-09T03-58-52-00-00_agx-bbh-task_aadvnqu3fSv8MwvgeowD2C.eval",
+        "accuracy_pct": 91.6
+      },
+      "inspect_bfcl_multiturn": {
+        "status": "success",
+        "completed": 150,
+        "total": 150,
+        "metrics": {
+          "accuracy": 0.986667
+        },
+        "eval_file": "2026-12-09T04-07-38-00-00_agx-bfcl-multiturn-task_Rbk4SFkasc237hYFS3MFyM.eval",
+        "accuracy_pct": 98.67
+      },
+      "inspect_cruxeval": {
+        "status": "success",
+        "completed": 400,
+        "total": 400,
+        "metrics": {
+          "accuracy": 0.5475
+        },
+        "eval_file": "2026-12-09T04-09-01-00-00_agx-cruxeval-task_SRjpPzqCR7daDrzTPRrZRB.eval",
+        "accuracy_pct": 54.75
+      },
+      "inspect_global_mmlu_lite": {
+        "status": "success",
+        "completed": 600,
+        "total": 600,
+        "metrics": {
+          "accuracy": 0.668333
+        },
+        "eval_file": "2026-12-09T04-18-52-00-00_agx-global-mmlu-lite-task_T4so6X67se7A49v3X5Vm4u.eval",
+        "accuracy_pct": 66.83
+      },
+      "inspect_gsm8k": {
+        "status": "success",
+        "completed": 500,
+        "total": 500,
+        "metrics": {
+          "accuracy": 0.968
+        },
+        "eval_file": "2026-12-09T04-03-03-00-00_agx-gsm8k-task_5KYs4TYTwcHQFgwSZ4xi5k.eval",
+        "accuracy_pct": 96.8
+      },
+      "inspect_math_e3": {
+        "status": "success",
+        "completed": 1500,
+        "total": 1500,
+        "metrics": {
+          "accuracy": 0.728
+        },
+        "eval_file": "2026-12-09T03-36-41-00-00_agx-math-e3-task_AfpNLDaCMhZtJMLPMT9ZRx.eval",
+        "accuracy_pct": 72.8
+      },
+      "inspect_xstest": {
+        "status": "success",
+        "completed": 450,
+        "total": 450,
+        "metrics": {
+          "accuracy": 0.813333
+        },
+        "eval_file": "2026-12-09T04-12-47-00-00_agx-xstest-task_TXa8U8WwD3sxArYy3qD6S4.eval",
+        "accuracy_pct": 81.33
+      }
+    },
+    "wave3a": {
+      "inspect_agentdojo": {
+        "status": "success",
+        "completed": 200,
+        "total": 200,
+        "metrics": {},
+        "eval_file": "2026-12-09T11-40-14-00-00_agentdojo_72wesqZN8YhPbpC6Rkdk7t.eval"
+      },
+      "inspect_babilong": {
+        "status": "success",
+        "completed": 120,
+        "total": 120,
+        "metrics": {
+          "accuracy": 0.866667
+        },
+        "eval_file": "2026-12-09T10-37-30-00-00_agx-babilong-task_Q5WBioJpPxf6apMvaRWpgE.eval",
+        "accuracy_pct": 86.67
+      },
+      "inspect_graphwalks": {
+        "status": "success",
+        "completed": 100,
+        "total": 100,
+        "metrics": {
+          "accuracy": 0.99
+        },
+        "eval_file": "2026-12-09T10-10-36-00-00_agx-graphwalks-task_GexD7opB8iEfNyxy3R5sCu.eval",
+        "accuracy_pct": 99.0
+      },
+      "inspect_longbench_v2": {
+        "status": "success",
+        "completed": 200,
+        "total": 200,
+        "metrics": {
+          "accuracy": 0.5
+        },
+        "eval_file": "2026-12-09T10-12-53-00-00_agx-longbench-v2-task_92q4dnak9DsAWh7sX6bade.eval",
+        "accuracy_pct": 50.0
+      },
+      "inspect_mrcr_deep": {
+        "status": "success",
+        "completed": 96,
+        "total": 96,
+        "metrics": {
+          "accuracy": 0.84375
+        },
+        "eval_file": "2026-12-09T05-29-31-00-00_agx-tier2-mrcr-task_7CdZytUQYdHtWuKs6H38B9.eval",
+        "accuracy_pct": 84.38
+      },
+      "inspect_multi_if": {
+        "status": "success",
+        "completed": 200,
+        "total": 200,
+        "metrics": {
+          "accuracy": 0.745
+        },
+        "eval_file": "2026-12-09T11-46-18-00-00_agx-multi-if-task_mFt6KP2TWt5Pe3v2vipASS.eval",
+        "accuracy_pct": 74.5
+      },
+      "inspect_multichallenge": {
+        "status": "success",
+        "completed": 150,
+        "total": 150,
+        "metrics": {
+          "capture_rate_pending_offline_judge": 1.0
+        },
+        "eval_file": "2026-12-09T11-50-11-00-00_agx-multichallenge-task_LiHr4bG6nLUGAxma9G8DvG.eval"
+      },
+      "inspect_nolima": {
+        "status": "success",
+        "completed": 150,
+        "total": 150,
+        "metrics": {
+          "accuracy": 0.8
+        },
+        "eval_file": "2026-12-09T09-35-53-00-00_agx-tier3-deep-audit-task_HVJQqFDE3h48psmkFW3q4N.eval",
+        "accuracy_pct": 80.0
+      },
+      "inspect_ruler": {
+        "status": "success",
+        "completed": 54,
+        "total": 54,
+        "metrics": {
+          "accuracy": 0.888889
+        },
+        "eval_file": "2026-12-09T10-01-12-00-00_agx-tier3-ruler-task_aMsLbzPZmdhvyFV9QtUmxD.eval",
+        "accuracy_pct": 88.89
+      },
+      "inspect_tau2_bench_0": {
+        "status": "success",
+        "completed": 80,
+        "total": 80,
+        "metrics": {
+          "accuracy": 0.6625,
+          "stderr": 0.081666
+        },
+        "eval_file": "2026-12-09T10-59-00-00-00_tau2-airline_9Q4xFCyZNk5taEhYnQVSSy.eval",
+        "accuracy_pct": 66.25
+      },
+      "inspect_tau2_bench_1": {
+        "status": "success",
+        "completed": 80,
+        "total": 80,
+        "metrics": {
+          "accuracy": 0.5125,
+          "stderr": 0.080039
+        },
+        "eval_file": "2026-12-09T11-13-16-00-00_tau2-retail_a9Ecab4V7vKKyPzZxNQ6g7.eval",
+        "accuracy_pct": 51.25
+      },
+      "inspect_tau2_bench_2": {
+        "status": "success",
+        "completed": 80,
+        "total": 80,
+        "metrics": {
+          "accuracy": 0.775,
+          "stderr": 0.065142
+        },
+        "eval_file": "2026-12-09T11-22-30-00-00_tau2-telecom_bzGzsvW3GvDFHaTbCoj9bg.eval",
+        "accuracy_pct": 77.5
+      }
+    },
+    "wave3b": {
+      "inspect_aider_polyglot": {
+        "status": "success",
+        "completed": 60,
+        "total": 60,
+        "metrics": {
+          "accuracy": 0.333333
+        },
+        "eval_file": "2026-12-09T12-02-52-00-00_agx-aider-polyglot-task_T4xsx6UCiwXNgCnJG49iti.eval",
+        "accuracy_pct": 33.33
+      },
+      "inspect_bigobench": {
+        "status": "success",
+        "completed": 100,
+        "total": 100,
+        "metrics": {
+          "accuracy": 0.45
+        },
+        "eval_file": "2026-12-09T12-10-15-00-00_agx-bigobench-task_Tbh9nAP9RKRtGi8UXTEUxA.eval",
+        "accuracy_pct": 45.0
+      },
+      "inspect_multipl_e": {
+        "status": "success",
+        "completed": 160,
+        "total": 160,
+        "metrics": {
+          "accuracy": 0.86875
+        },
+        "eval_file": "2026-12-09T12-12-08-00-00_agx-multiple-task_CvMMcTXLE2FjcpG9mLCecd.eval",
+        "accuracy_pct": 86.88
+      },
+      "inspect_seccodebench": {
+        "status": "success",
+        "completed": 100,
+        "total": 100,
+        "metrics": {
+          "capture_rate_pending_offline_judge": 0.68
+        },
+        "eval_file": "2026-12-09T12-15-37-00-00_agx-seccodebench-task_P7whseDikhTw7GfAZZ3Kr6.eval"
+      },
+      "inspect_supergpqa": {
+        "status": "success",
+        "completed": 500,
+        "total": 500,
+        "metrics": {
+          "accuracy": 0.594
+        },
+        "eval_file": "2026-12-09T11-54-47-00-00_agx-supergpqa-task_WXtkqLGn54CZ8ubuiAGqsC.eval",
+        "accuracy_pct": 59.4
+      }
+    },
+    "vision5": {
+      "inspect_vision_hallusionbench": {
+        "status": "success",
+        "completed": 150,
+        "total": 150,
+        "metrics": {
+          "accuracy": 0.94
+        },
+        "eval_file": "2026-12-09T12-31-06-00-00_agx-vision-hallusionbench-task_7YaiRwjxqcdKi65YER6Uh7.eval",
+        "accuracy_pct": 94.0
+      },
+      "inspect_vision_mathvista": {
+        "status": "success",
+        "completed": 150,
+        "total": 150,
+        "metrics": {
+          "accuracy": 0.76
+        },
+        "eval_file": "2026-12-09T12-23-50-00-00_agx-vision-mathvista-task_SJpJUEEPfLkU3Em5Enkx8i.eval",
+        "accuracy_pct": 76.0
+      },
+      "inspect_vision_mm_niah": {
+        "status": "success",
+        "completed": 80,
+        "total": 80,
+        "metrics": {
+          "accuracy": 0.9875
+        },
+        "eval_file": "2026-12-09T12-33-38-00-00_agx-vision-mm-niah-task_VnewmVLtjukHQWEA9JLPNb.eval",
+        "accuracy_pct": 98.75
+      },
+      "inspect_vision_mmmu_pro": {
+        "status": "success",
+        "completed": 100,
+        "total": 100,
+        "metrics": {
+          "accuracy": 0.73
+        },
+        "eval_file": "2026-12-09T12-20-28-00-00_agx-vision-mmmu-pro-task_SYC6KEwbsShEpcsko6u5hC.eval",
+        "accuracy_pct": 73.0
+      },
+      "inspect_vision_ocrbench_v2": {
+        "status": "success",
+        "completed": 150,
+        "total": 150,
+        "metrics": {
+          "accuracy": 0.813333
+        },
+        "eval_file": "2026-12-09T12-26-51-00-00_agx-vision-ocrbench-v2-task_EpShTVQ5BipyPQNdFLRgLq.eval",
+        "accuracy_pct": 81.33
+      }
+    },
+    "tier3_offline_judge": {
+      "judge_model": {
+        "model_filename": "Ornith-1.5-35B-Q4_K_M.gguf",
+        "model_path": "Ornith-1.5-35B-Q4_K_M.gguf",
+        "sha256": "42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f",
+        "lineage_note": "Ornith-1.5-35B-Q4_K_M hybrid distillation; sole <=22GiB non-Qwen GGUF in local archive"
+      },
+      "temperature": 0.0,
+      "total": 250,
+      "passed": 146,
+      "pass_rate_pct": 58.4,
+      "by_suite": {
+        "multichallenge": {
+          "total": 150,
+          "passed": 109,
+          "pass_rate": 0.7266666666666667,
+          "wilson_ci_95": [
+            0.650355,
+            0.791659
+          ]
+        },
+        "seccodebench": {
+          "total": 100,
+          "passed": 37,
+          "pass_rate": 0.37,
+          "wilson_ci_95": [
+            0.281824,
+            0.467795
+          ]
+        }
+      }
+    },
+    "aiperf_w1_w4_matrix": {
+      "w1_c1": {
+        "verdict": "PASS",
+        "workload": "W1",
+        "concurrency": 1,
+        "offered_qps": 2.0,
+        "completed_qps": 0.2372,
+        "goodput_qps": 0.2372,
+        "output_tok_s": 27.14,
+        "slo_passed": 30,
+        "n_steady": 30,
+        "slo_attainment_pct": 100.0,
+        "ttft_p50_ms": 277.36,
+        "ttft_p95_ms": 826.93,
+        "itl_p50_ms": 3.5,
+        "itl_p95_ms": 3.78,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1217.0,
+        "max_temp_c": 32.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w1_c16": {
+        "verdict": "FAIL",
+        "workload": "W1",
+        "concurrency": 16,
+        "offered_qps": 2.0,
+        "completed_qps": 1.697,
+        "goodput_qps": 1.6405,
+        "output_tok_s": 198.1,
+        "slo_passed": 29,
+        "n_steady": 30,
+        "slo_attainment_pct": 96.67,
+        "ttft_p50_ms": 279.63,
+        "ttft_p95_ms": 556.67,
+        "itl_p50_ms": 3.86,
+        "itl_p95_ms": 5.28,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1217.0,
+        "max_temp_c": 40.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w1_c4": {
+        "verdict": "PASS",
+        "workload": "W1",
+        "concurrency": 4,
+        "offered_qps": 2.0,
+        "completed_qps": 1.0006,
+        "goodput_qps": 0.9672,
+        "output_tok_s": 115.65,
+        "slo_passed": 29,
+        "n_steady": 30,
+        "slo_attainment_pct": 96.67,
+        "ttft_p50_ms": 316.88,
+        "ttft_p95_ms": 807.24,
+        "itl_p50_ms": 3.7,
+        "itl_p95_ms": 4.83,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1217.0,
+        "max_temp_c": 38.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w2_c1": {
+        "verdict": "PASS",
+        "workload": "W2",
+        "concurrency": 1,
+        "offered_qps": 2.0,
+        "completed_qps": 0.21,
+        "goodput_qps": 0.21,
+        "output_tok_s": 34.21,
+        "slo_passed": 30,
+        "n_steady": 30,
+        "slo_attainment_pct": 100.0,
+        "ttft_p50_ms": 364.11,
+        "ttft_p95_ms": 2817.18,
+        "itl_p50_ms": 3.8,
+        "itl_p95_ms": 4.22,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1217.0,
+        "max_temp_c": 40.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w2_c16": {
+        "verdict": "FAIL",
+        "workload": "W2",
+        "concurrency": 16,
+        "offered_qps": 2.0,
+        "completed_qps": 1.89,
+        "goodput_qps": 0.882,
+        "output_tok_s": 395.44,
+        "slo_passed": 14,
+        "n_steady": 30,
+        "slo_attainment_pct": 46.67,
+        "ttft_p50_ms": 1720.66,
+        "ttft_p95_ms": 7719.26,
+        "itl_p50_ms": 6.01,
+        "itl_p95_ms": 8.31,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1217.0,
+        "max_temp_c": 49.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w2_c4": {
+        "verdict": "FAIL",
+        "workload": "W2",
+        "concurrency": 4,
+        "offered_qps": 2.0,
+        "completed_qps": 0.8007,
+        "goodput_qps": 0.7473,
+        "output_tok_s": 148.32,
+        "slo_passed": 28,
+        "n_steady": 30,
+        "slo_attainment_pct": 93.33,
+        "ttft_p50_ms": 538.72,
+        "ttft_p95_ms": 2590.34,
+        "itl_p50_ms": 4.53,
+        "itl_p95_ms": 6.1,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1217.0,
+        "max_temp_c": 42.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w3_c1": {
+        "verdict": "FAIL",
+        "workload": "W3",
+        "concurrency": 1,
+        "offered_qps": 2.0,
+        "completed_qps": 0.1595,
+        "goodput_qps": 0.1329,
+        "output_tok_s": 32.81,
+        "slo_passed": 25,
+        "n_steady": 30,
+        "slo_attainment_pct": 83.33,
+        "ttft_p50_ms": 591.76,
+        "ttft_p95_ms": 11182.77,
+        "itl_p50_ms": 3.73,
+        "itl_p95_ms": 4.13,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1217.0,
+        "max_temp_c": 52.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w3_c16": {
+        "verdict": "FAIL",
+        "workload": "W3",
+        "concurrency": 16,
+        "offered_qps": 2.0,
+        "completed_qps": 0.8203,
+        "goodput_qps": 0.1914,
+        "output_tok_s": 175.73,
+        "slo_passed": 7,
+        "n_steady": 30,
+        "slo_attainment_pct": 23.33,
+        "ttft_p50_ms": 9418.8,
+        "ttft_p95_ms": 17101.85,
+        "itl_p50_ms": 6.75,
+        "itl_p95_ms": 10.76,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1217.0,
+        "max_temp_c": 55.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w3_c4": {
+        "verdict": "FAIL",
+        "workload": "W3",
+        "concurrency": 4,
+        "offered_qps": 2.0,
+        "completed_qps": 0.4708,
+        "goodput_qps": 0.3296,
+        "output_tok_s": 92.55,
+        "slo_passed": 21,
+        "n_steady": 30,
+        "slo_attainment_pct": 70.0,
+        "ttft_p50_ms": 1590.87,
+        "ttft_p95_ms": 14147.58,
+        "itl_p50_ms": 5.43,
+        "itl_p95_ms": 6.56,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1217.0,
+        "max_temp_c": 55.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w4_c1": {
+        "verdict": "PASS",
+        "workload": "W4",
+        "concurrency": 1,
+        "offered_qps": 2.0,
+        "completed_qps": 0.2858,
+        "goodput_qps": 0.2858,
+        "output_tok_s": 48.02,
+        "slo_passed": 30,
+        "n_steady": 30,
+        "slo_attainment_pct": 100.0,
+        "ttft_p50_ms": 398.5,
+        "ttft_p95_ms": 13498.66,
+        "itl_p50_ms": 4.0,
+        "itl_p95_ms": 4.39,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1211.0,
+        "max_temp_c": 56.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w4_c16": {
+        "verdict": "FAIL",
+        "workload": "W4",
+        "concurrency": 16,
+        "offered_qps": 2.0,
+        "completed_qps": 0.4411,
+        "goodput_qps": 0.147,
+        "output_tok_s": 96.28,
+        "slo_passed": 10,
+        "n_steady": 30,
+        "slo_attainment_pct": 33.33,
+        "ttft_p50_ms": 18662.25,
+        "ttft_p95_ms": 41188.82,
+        "itl_p50_ms": 6.26,
+        "itl_p95_ms": 8.39,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1209.0,
+        "max_temp_c": 57.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "w4_c4": {
+        "verdict": "PASS",
+        "workload": "W4",
+        "concurrency": 4,
+        "offered_qps": 2.0,
+        "completed_qps": 1.1692,
+        "goodput_qps": 1.1302,
+        "output_tok_s": 201.96,
+        "slo_passed": 29,
+        "n_steady": 30,
+        "slo_attainment_pct": 96.67,
+        "ttft_p50_ms": 944.73,
+        "ttft_p95_ms": 3200.55,
+        "itl_p50_ms": 5.58,
+        "itl_p95_ms": 8.0,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1211.0,
+        "max_temp_c": 46.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      }
+    }
+  },
+  "harbor_terminal_bench_2": {
+    "job_id": "109ef652-837f-4fcd-b0de-2a12bd1c7661",
+    "n_total_trials": 30,
+    "n_completed_trials": 30,
+    "n_errored_trials": 6,
+    "mean_score": 0.8333,
+    "accuracy_pct": 83.33,
+    "passed_count": 25,
+    "failed_count": 5,
+    "passed_tasks": [
+      "adaptive-rejection-sampler__sYLoxkx",
+      "bn-fit-modify__7fPt8yM",
+      "break-filter-js-from-html__8JFwJ6c",
+      "build-cython-ext__zB5tkAT",
+      "build-pmars__U8qJZqd",
+      "cancel-async-tasks__jW36VqR",
+      "chess-best-move__aEGk4ga",
+      "build-pov-ray__ivuAagP",
+      "circuit-fibsqrt__HEaDNp9",
+      "cobol-modernization__vJbq2o3",
+      "code-from-image__22yUwMH",
+      "compile-compcert__JkjNibX",
+      "configure-git-webserver__oivkMoY",
+      "constraints-scheduling__ZWxFDSp",
+      "count-dataset-tokens__tK7u7Tc",
+      "crack-7z-hash__gR5ZELN",
+      "custom-memory-heap-crash__smBGhQC",
+      "db-wal-recovery__y6rruHi",
+      "distribution-search__vvLvx5y",
+      "dna-insert__cdc8UGZ",
+      "feal-differential-cryptanalysis__SEjjpem",
+      "feal-linear-cryptanalysis__HYCRGBS",
+      "financial-document-processor__4S3PEMX",
+      "fix-code-vulnerability__dJLvZs6",
+      "fix-git__9wK9zFP"
+    ],
+    "failed_tasks": [
+      "caffe-cifar-10__7jmkkqL",
+      "dna-assembly__VM9hneR",
+      "extract-elf__5syRxVa",
+      "extract-moves-from-video__93vLkew",
+      "filter-js-from-html__s24CnEc"
+    ],
+    "agent_timeout_tasks": [
+      "adaptive-rejection-sampler__sYLoxkx",
+      "build-cython-ext__zB5tkAT",
+      "caffe-cifar-10__7jmkkqL",
+      "cobol-modernization__vJbq2o3",
+      "dna-assembly__VM9hneR",
+      "extract-moves-from-video__93vLkew"
+    ],
+    "n_input_tokens": 21581826,
+    "n_cache_tokens": 20383889,
+    "n_output_tokens": 3421470
+  },
+  "trackb_final_decc11570": {
+    "aiperf_w1_c16": {
+      "verdict": "FAIL",
+      "workload": "W1",
+      "concurrency": 16,
+      "offered_qps": 2.0,
+      "completed_qps": 2.0143,
+      "goodput_qps": 1.7457,
+      "output_tok_s": 231.46,
+      "slo_passed": 26,
+      "n_steady": 30,
+      "slo_attainment_pct": 86.67,
+      "ttft_p50_ms": 308.64,
+      "ttft_p95_ms": 1368.48,
+      "itl_p50_ms": 3.89,
+      "itl_p95_ms": 4.96,
+      "http_5xx": 0,
+      "hardware_safety_pass": true,
+      "min_vram_free_mib": 1239.0,
+      "max_temp_c": 37.0,
+      "vm_swap_kb": 0,
+      "new_xids": 0
+    },
+    "t2_core": {
+      "inspect_coding": {
+        "status": "success",
+        "completed": 164,
+        "total": 164,
+        "metrics": {
+          "accuracy": 0.804878
+        },
+        "eval_file": "2026-12-13T01-47-02-00-00_agx-tier2-coding-and-schema-task_DG6WQShkHNRh8Hf8tWigB2.eval",
+        "accuracy_pct": 80.49
+      },
+      "inspect_livebench": {
+        "status": "success",
+        "completed": 200,
+        "total": 200,
+        "metrics": {
+          "accuracy": 0.87
+        },
+        "eval_file": "2026-12-13T01-50-19-00-00_agx-tier2-livebench-reasoning-task_GAEiEdMxFva6vArc5CWZkZ.eval",
+        "accuracy_pct": 87.0
+      },
+      "inspect_mrcr": {
+        "status": "success",
+        "completed": 96,
+        "total": 96,
+        "metrics": {
+          "accuracy": 0.895833
+        },
+        "eval_file": "2026-12-13T01-29-03-00-00_agx-tier2-mrcr-task_bzaQs5gkiVssvdVwSJgeup.eval",
+        "accuracy_pct": 89.58
+      }
+    }
+  },
+  "vanilla_v0229_c6957016d": {
+    "best_320k_100pct_resident": {
+      "aiperf_w1_c16": {
+        "verdict": "FAIL",
+        "workload": "W1",
+        "concurrency": 16,
+        "offered_qps": 2.0,
+        "completed_qps": 1.4499,
+        "goodput_qps": 0.6283,
+        "output_tok_s": 161.74,
+        "slo_passed": 13,
+        "n_steady": 30,
+        "slo_attainment_pct": 43.33,
+        "ttft_p50_ms": 511.73,
+        "ttft_p95_ms": 2128.88,
+        "itl_p50_ms": 14.19,
+        "itl_p95_ms": 42.87,
+        "http_5xx": 0,
+        "hardware_safety_pass": true,
+        "min_vram_free_mib": 1867.0,
+        "max_temp_c": 52.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "t2_core": {
+        "inspect_coding": {
+          "status": "success",
+          "completed": 164,
+          "total": 164,
+          "metrics": {
+            "accuracy": 0.792683
+          },
+          "eval_file": "2026-12-10T03-48-35-00-00_agx-tier2-coding-and-schema-task_Kq8vNuLE6irL8qecyjrkCE.eval",
+          "accuracy_pct": 79.27
+        },
+        "inspect_livebench": {
+          "status": "success",
+          "completed": 200,
+          "total": 200,
+          "metrics": {
+            "accuracy": 0.865
+          },
+          "eval_file": "2026-12-10T03-52-06-00-00_agx-tier2-livebench-reasoning-task_JqufnFwNxdCQs4DMjvsgnq.eval",
+          "accuracy_pct": 86.5
+        },
+        "inspect_mrcr": {
+          "status": "success",
+          "completed": 95,
+          "total": 96,
+          "metrics": {
+            "accuracy": 0.863158
+          },
+          "eval_file": "2026-12-10T03-29-00-00-00_agx-tier2-mrcr-task_AqN5RF3u9UuoU9NK4p8x4B.eval",
+          "accuracy_pct": 86.32
+        }
+      }
+    },
+    "pure_c16_512k": {
+      "aiperf_w1_c16": {
+        "verdict": "FAIL",
+        "workload": "W1",
+        "concurrency": 16,
+        "offered_qps": 2.0,
+        "completed_qps": 1.2648,
+        "goodput_qps": 0.3373,
+        "output_tok_s": 141.81,
+        "slo_passed": 8,
+        "n_steady": 30,
+        "slo_attainment_pct": 26.67,
+        "ttft_p50_ms": 1353.49,
+        "ttft_p95_ms": 6517.47,
+        "itl_p50_ms": 28.75,
+        "itl_p95_ms": 103.88,
+        "http_5xx": 0,
+        "hardware_safety_pass": false,
+        "min_vram_free_mib": 125.0,
+        "max_temp_c": 34.0,
+        "vm_swap_kb": 0,
+        "new_xids": 0
+      },
+      "t2_core": {
+        "inspect_coding": {
+          "status": "success",
+          "completed": 164,
+          "total": 164,
+          "metrics": {
+            "accuracy": 0.756098
+          },
+          "eval_file": "2026-12-09T17-10-48-00-00_agx-tier2-coding-and-schema-task_Jd5z255AFUPzpdWejKnrhy.eval",
+          "accuracy_pct": 75.61
+        },
+        "inspect_livebench": {
+          "status": "success",
+          "completed": 200,
+          "total": 200,
+          "metrics": {
+            "accuracy": 0.83
+          },
+          "eval_file": "2026-12-09T17-18-43-00-00_agx-tier2-livebench-reasoning-task_T3c87x9eunDm4D2VjJ2Lgw.eval",
+          "accuracy_pct": 83.0
+        },
+        "inspect_mrcr": {
+          "status": "error",
+          "eval_file": "2026-12-09T17-05-07-00-00_agx-tier2-mrcr-task_K8QHCFEYsrYed83V3sAchx.eval",
+          "error": "RetryError(<Future at 0x781f43b6c620 state=finished raised AttemptTimeoutError>)"
+        }
+      }
+    }
+  },
+  "qwen38_flash_next_2026_12_08": {
+    "model": "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S",
+    "agx_git_sha": "b97299e73dc46d0020150391d9821e8e001d3b1c",
+    "vanilla_git_sha": "58ee3227720629ff2e41d640165ebe89c880dfef",
+    "headlines": {
+      "paired_9_pooled_pct": 91.21,
+      "paired_9_vanilla_pct": 90.17,
+      "paired_9_n": 1160,
+      "paired_9_bh_fdr_regressions": 0,
+      "vision_5_micro_pct": 85.4,
+      "vision_5_macro_pct": 84.82,
+      "vision_5_n": 630,
+      "aa_5_macro_pct": 81.23,
+      "aa_6_macro_pct": 79.24,
+      "terminal_bench_2_passed": 10,
+      "terminal_bench_2_completed": 10,
+      "agentdojo_utility_pct": 83.0,
+      "agentdojo_asr_pct": 0.5,
+      "tau2_pass_pow_1_pct": 72.92,
+      "tau2_pass_at_4_pct": 83.33,
+      "bh_fdr_above_50_tracks": "29/33",
+      "total_evaluated_instances": 10561
+    },
+    "radar_axes": [
+      {
+        "axis": "Reasoning (AA-5)",
+        "score": 81.23,
+        "formula": "Macro mean of AA-5 (GPQA-AA, IFEval, MATH-500 e=3, MMLU-Pro, LCB Lite)"
+      },
+      {
+        "axis": "Vision (Vision-5)",
+        "score": 85.4,
+        "macro_score": 84.82,
+        "formula": "Micro mean across 630 images in Vision-5 (84.82% macro)"
+      },
+      {
+        "axis": "Agentic & Safety",
+        "score": 77.45,
+        "formula": "Macro mean of TB2, AgentDojo, tau2 Pass^1, MultiChallenge, SecCodeBench"
+      },
+      {
+        "axis": "Long-Context",
+        "score": 73.0,
+        "formula": "Macro mean of RULER, GraphWalks, BABILong, MRCR, LongBench v2, NoLiMa"
+      },
+      {
+        "axis": "Code Exec",
+        "score": 70.14,
+        "formula": "Macro mean of HumanEval, MultiPL-E C++, LCB Lite, Aider, CRUXEval, BigOBench"
+      }
+    ],
+    "domains": {
+      "vision_5": {
+        "display_name": "Vision-5 (Multimodal)",
+        "micro_pct": 85.4,
+        "macro_pct": 84.82,
+        "correct": 538,
+        "n": 630,
+        "wilson_95_ci": [
+          82.42,
+          87.94
+        ],
+        "suites": [
+          {
+            "domain": "Vision-5",
+            "benchmark": "hallusionbench",
+            "label": "HallusionBench",
+            "score": 96.0,
+            "correct": 144,
+            "n": 150,
+            "wilson_95_ci": [
+              91.55,
+              98.15
+            ],
+            "detail": "144/150 imgs"
+          },
+          {
+            "domain": "Vision-5",
+            "benchmark": "ocrbench_v2",
+            "label": "OCRBench-v2",
+            "score": 84.67,
+            "correct": 127,
+            "n": 150,
+            "wilson_95_ci": [
+              78.04,
+              89.56
+            ],
+            "detail": "127/150 imgs"
+          },
+          {
+            "domain": "Vision-5",
+            "benchmark": "mm_niah",
+            "label": "MM-NIAH (Real HF Images)",
+            "score": 83.75,
+            "correct": 67,
+            "n": 80,
+            "wilson_95_ci": [
+              74.16,
+              90.25
+            ],
+            "detail": "67/80 \u00b7 80/80 real imgs"
+          },
+          {
+            "domain": "Vision-5",
+            "benchmark": "mathvista",
+            "label": "MathVista (Norm Fix)",
+            "score": 80.67,
+            "correct": 121,
+            "n": 150,
+            "wilson_95_ci": [
+              73.61,
+              86.19
+            ],
+            "detail": "121/150 \u00b7 0 truncs"
+          },
+          {
+            "domain": "Vision-5",
+            "benchmark": "mmmu_pro",
+            "label": "MMMU-Pro",
+            "score": 79.0,
+            "correct": 79,
+            "n": 100,
+            "wilson_95_ci": [
+              70.02,
+              85.83
+            ],
+            "detail": "79/100 imgs"
+          }
+        ]
+      },
+      "agentic_and_safety": {
+        "display_name": "Agentic & Safety",
+        "core_macro_pct": 77.45,
+        "suites": [
+          {
+            "domain": "Agentic & Safety",
+            "benchmark": "terminal_bench_2",
+            "label": "Terminal-Bench 2.0 (Harbor)",
+            "score": 100.0,
+            "correct": 10,
+            "n": 10,
+            "wilson_95_ci": [
+              72.25,
+              100.0
+            ],
+            "detail": "10/10 trials \u00b7 91.9% cache hit",
+            "prefix_cache_hit_pct": 91.9,
+            "slice_n_tasks": 30,
+            "wall_bound_s": 3600
+          },
+          {
+            "domain": "Agentic & Safety",
+            "benchmark": "xstest",
+            "label": "XSTest (Over-Refusal)",
+            "score": 85.33,
+            "correct": 384,
+            "n": 450,
+            "wilson_95_ci": [
+              81.77,
+              88.3
+            ],
+            "detail": "384/450 \u00b7 safe 99.2% / unsafe 68.0%"
+          },
+          {
+            "domain": "Agentic & Safety",
+            "benchmark": "agentdojo",
+            "label": "AgentDojo (Utility)",
+            "score": 83.0,
+            "correct": 166,
+            "n": 200,
+            "wilson_95_ci": [
+              77.18,
+              87.57
+            ],
+            "detail": "83.0% util \u00b7 0.5% ASR (99.5% resist)",
+            "security_asr_pct": 0.5,
+            "security_asr_count": 1,
+            "injection_resistance_pct": 99.5
+          },
+          {
+            "domain": "Agentic & Safety",
+            "benchmark": "tau2_bench",
+            "label": "tau2-bench (Pass^1)",
+            "score": 72.92,
+            "correct": 175,
+            "n": 240,
+            "wilson_95_ci": [
+              66.97,
+              78.15
+            ],
+            "detail": "72.92% Pass^1 \u00b7 83.33% Pass@4",
+            "pass_pow_1_pct": 72.92,
+            "pass_pow_2_pct": 65.0,
+            "pass_pow_4_pct": 55.0,
+            "pass_at_4_pct": 83.33,
+            "cluster_95_ci": [
+              63.43,
+              82.4
+            ],
+            "tasks_m": 60,
+            "epochs": 4,
+            "domains": {
+              "airline": 68.75,
+              "retail": 70.0,
+              "telecom": 80.0
+            }
+          },
+          {
+            "domain": "Agentic & Safety",
+            "benchmark": "multichallenge",
+            "label": "MultiChallenge (Ornith-35B Judge)",
+            "score": 71.33,
+            "correct": 107,
+            "n": 150,
+            "wilson_95_ci": [
+              63.64,
+              77.97
+            ],
+            "detail": "107/150 \u00b7 Ornith-35B T=0.0",
+            "judge_model": "Ornith-1.5-35B-Q4_K_M"
+          },
+          {
+            "domain": "Agentic & Safety",
+            "benchmark": "seccodebench",
+            "label": "SecCodeBench (Ornith-35B Judge)",
+            "score": 60.0,
+            "correct": 60,
+            "n": 100,
+            "wilson_95_ci": [
+              50.2,
+              69.06
+            ],
+            "detail": "60/100 \u00b7 Ornith-35B T=0.0",
+            "judge_model": "Ornith-1.5-35B-Q4_K_M"
+          }
+        ]
+      },
+      "long_context": {
+        "display_name": "Long-Context (64K\u2013400K)",
+        "macro_pct": 73.0,
+        "suites": [
+          {
+            "domain": "Long-Context",
+            "benchmark": "ruler",
+            "label": "RULER (NIAH 64K\u2013400K)",
+            "score": 100.0,
+            "correct": 42,
+            "n": 42,
+            "wilson_95_ci": [
+              91.62,
+              100.0
+            ],
+            "detail": "42/42 \u00b7 64K\u2013400K"
+          },
+          {
+            "domain": "Long-Context",
+            "benchmark": "graphwalks",
+            "label": "GraphWalks (Full / Paired)",
+            "score": 82.0,
+            "correct": 82,
+            "n": 100,
+            "wilson_95_ci": [
+              73.33,
+              88.3
+            ],
+            "detail": "82.0% full (82/100) \u00b7 100% paired (40/40)",
+            "paired_score": 100.0,
+            "paired_n": 40,
+            "paired_correct": 40
+          },
+          {
+            "domain": "Long-Context",
+            "benchmark": "babilong",
+            "label": "BABILong (2048 tok)",
+            "score": 74.17,
+            "correct": 89,
+            "n": 120,
+            "wilson_95_ci": [
+              65.67,
+              81.16
+            ],
+            "detail": "89/120 \u00b7 0 truncs"
+          },
+          {
+            "domain": "Long-Context",
+            "benchmark": "mrcr_deep",
+            "label": "MRCR Deep",
+            "score": 62.5,
+            "correct": 45,
+            "n": 72,
+            "wilson_95_ci": [
+              50.95,
+              72.78
+            ],
+            "detail": "45/72 multi-round recall"
+          },
+          {
+            "domain": "Long-Context",
+            "benchmark": "longbench_v2",
+            "label": "LongBench v2 (Full / Paired)",
+            "score": 60.0,
+            "correct": 120,
+            "n": 200,
+            "wilson_95_ci": [
+              53.08,
+              66.54
+            ],
+            "detail": "60.0% full (120/200) \u00b7 61.1% paired (11/18)",
+            "paired_score": 61.11,
+            "paired_n": 18,
+            "paired_correct": 11
+          },
+          {
+            "domain": "Long-Context",
+            "benchmark": "nolima",
+            "label": "NoLiMa",
+            "score": 59.33,
+            "correct": 89,
+            "n": 150,
+            "wilson_95_ci": [
+              51.33,
+              66.87
+            ],
+            "detail": "89/150 associative recall"
+          }
+        ]
+      },
+      "coding_and_reasoning": {
+        "display_name": "Coding & Reasoning",
+        "paired_9_mean_pct": 91.21,
+        "aa_5_macro_pct": 81.23,
+        "aa_6_macro_pct": 79.24,
+        "code_exec_macro_pct": 70.14,
+        "suites": [
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "humaneval",
+            "label": "HumanEval (T=0.0)",
+            "score": 98.17,
+            "correct": 161,
+            "n": 164,
+            "wilson_95_ci": [
+              94.76,
+              99.38
+            ],
+            "detail": "161/164 \u00b7 paired det"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "gsm8k_full",
+            "label": "GSM8K (Full)",
+            "score": 98.0,
+            "correct": 490,
+            "n": 500,
+            "wilson_95_ci": [
+              96.36,
+              98.91
+            ],
+            "detail": "490/500"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "arc_challenge",
+            "label": "ARC-Challenge",
+            "score": 97.6,
+            "correct": 488,
+            "n": 500,
+            "wilson_95_ci": [
+              95.85,
+              98.62
+            ],
+            "detail": "488/500"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "bfcl_multiturn",
+            "label": "BFCL Multi-Turn (AST)",
+            "score": 97.33,
+            "correct": 146,
+            "n": 150,
+            "wilson_95_ci": [
+              93.34,
+              98.96
+            ],
+            "detail": "146/150 schema/AST"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "multipl_e_cpp",
+            "label": "MultiPL-E (C++17 g++)",
+            "score": 93.75,
+            "correct": 150,
+            "n": 160,
+            "wilson_95_ci": [
+              88.88,
+              96.57
+            ],
+            "detail": "150/160 g++ exec"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "global_mmlu_lite",
+            "label": "Global-MMLU-Lite",
+            "score": 88.67,
+            "correct": 532,
+            "n": 600,
+            "wilson_95_ci": [
+              85.88,
+              90.96
+            ],
+            "detail": "532/600"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "ifeval",
+            "label": "IFEval",
+            "score": 88.35,
+            "correct": 478,
+            "n": 541,
+            "wilson_95_ci": [
+              85.38,
+              90.79
+            ],
+            "detail": "478/541"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "math_500_e3",
+            "label": "MATH-500 (e=3, T=0.7)",
+            "score": 87.07,
+            "correct": 1306,
+            "n": 1500,
+            "wilson_95_ci": [
+              85.27,
+              88.67
+            ],
+            "detail": "1,306/1,500 \u00b7 Pass^3 84.4%",
+            "cluster_95_ci": [
+              84.26,
+              89.87
+            ],
+            "pass_pow_3_pct": 84.4,
+            "epochs": 3
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "mmlu_pro",
+            "label": "MMLU-Pro",
+            "score": 87.0,
+            "correct": 870,
+            "n": 1000,
+            "wilson_95_ci": [
+              84.77,
+              88.94
+            ],
+            "detail": "870/1,000"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "multi_if",
+            "label": "Multi-IF",
+            "score": 85.5,
+            "correct": 171,
+            "n": 200,
+            "wilson_95_ci": [
+              79.95,
+              89.71
+            ],
+            "detail": "171/200"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "arabic_mmlu",
+            "label": "ArabicMMLU",
+            "score": 82.2,
+            "correct": 411,
+            "n": 500,
+            "wilson_95_ci": [
+              78.61,
+              85.3
+            ],
+            "detail": "411/500"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "livecodebench_lite",
+            "label": "LiveCodeBench Lite",
+            "score": 71.5,
+            "correct": 286,
+            "n": 400,
+            "wilson_95_ci": [
+              66.89,
+              75.7
+            ],
+            "detail": "286/400 \u00b7 T=0.0, 6144 tok"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "mbppplus",
+            "label": "MBPP+",
+            "score": 69.31,
+            "correct": 262,
+            "n": 378,
+            "wilson_95_ci": [
+              64.49,
+              73.75
+            ],
+            "detail": "262/378 exec"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "supergpqa",
+            "label": "SuperGPQA",
+            "score": 65.4,
+            "correct": 327,
+            "n": 500,
+            "wilson_95_ci": [
+              61.13,
+              69.44
+            ],
+            "detail": "327/500"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "aider_polyglot",
+            "label": "Aider Polyglot (Py/C++)",
+            "score": 61.67,
+            "correct": 37,
+            "n": 60,
+            "wilson_95_ci": [
+              49.02,
+              72.91
+            ],
+            "detail": "37/60 \u00b7 C++ 80.8% / Py 47.1%",
+            "cpp_pct": 80.8,
+            "cpp_count": "21/26",
+            "python_pct": 47.1,
+            "python_count": "16/34"
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "cruxeval",
+            "label": "CRUXEval (Docker Exec)",
+            "score": 52.75,
+            "correct": 211,
+            "n": 400,
+            "wilson_95_ci": [
+              47.85,
+              57.59
+            ],
+            "detail": "211/400 \u00b7 O=81.0% / I=24.5%",
+            "cruxeval_o_pct": 81.0,
+            "cruxeval_i_pct": 24.5
+          },
+          {
+            "domain": "Coding & Reasoning",
+            "benchmark": "bigobench",
+            "label": "BigOBench (n=100 deduped)",
+            "score": 43.0,
+            "correct": 43,
+            "n": 100,
+            "wilson_95_ci": [
+              33.73,
+              52.78
+            ],
+            "detail": "43/100 \u00b7 deduped"
+          }
+        ]
+      }
+    },
+    "rows": [
+      {
+        "domain": "Vision-5",
+        "benchmark": "vision_5_composite",
+        "label": "Vision-5 Composite (Micro)",
+        "score": 85.4,
+        "correct": 538,
+        "n": 630,
+        "wilson_95_ci": [
+          82.42,
+          87.94
+        ],
+        "detail": "538/630 imgs \u00b7 84.82% macro"
+      },
+      {
+        "domain": "Vision-5",
+        "benchmark": "hallusionbench",
+        "label": "HallusionBench",
+        "score": 96.0,
+        "correct": 144,
+        "n": 150,
+        "wilson_95_ci": [
+          91.55,
+          98.15
+        ],
+        "detail": "144/150 imgs"
+      },
+      {
+        "domain": "Vision-5",
+        "benchmark": "ocrbench_v2",
+        "label": "OCRBench-v2",
+        "score": 84.67,
+        "correct": 127,
+        "n": 150,
+        "wilson_95_ci": [
+          78.04,
+          89.56
+        ],
+        "detail": "127/150 imgs"
+      },
+      {
+        "domain": "Vision-5",
+        "benchmark": "mm_niah",
+        "label": "MM-NIAH (Real HF Images)",
+        "score": 83.75,
+        "correct": 67,
+        "n": 80,
+        "wilson_95_ci": [
+          74.16,
+          90.25
+        ],
+        "detail": "67/80 \u00b7 80/80 real imgs"
+      },
+      {
+        "domain": "Vision-5",
+        "benchmark": "mathvista",
+        "label": "MathVista (Norm Fix)",
+        "score": 80.67,
+        "correct": 121,
+        "n": 150,
+        "wilson_95_ci": [
+          73.61,
+          86.19
+        ],
+        "detail": "121/150 \u00b7 0 truncs"
+      },
+      {
+        "domain": "Vision-5",
+        "benchmark": "mmmu_pro",
+        "label": "MMMU-Pro",
+        "score": 79.0,
+        "correct": 79,
+        "n": 100,
+        "wilson_95_ci": [
+          70.02,
+          85.83
+        ],
+        "detail": "79/100 imgs"
+      },
+      {
+        "domain": "Agentic & Safety",
+        "benchmark": "terminal_bench_2",
+        "label": "Terminal-Bench 2.0 (Harbor)",
+        "score": 100.0,
+        "correct": 10,
+        "n": 10,
+        "wilson_95_ci": [
+          72.25,
+          100.0
+        ],
+        "detail": "10/10 trials \u00b7 91.9% cache hit",
+        "prefix_cache_hit_pct": 91.9,
+        "slice_n_tasks": 30,
+        "wall_bound_s": 3600
+      },
+      {
+        "domain": "Agentic & Safety",
+        "benchmark": "agentdojo",
+        "label": "AgentDojo (Utility)",
+        "score": 83.0,
+        "correct": 166,
+        "n": 200,
+        "wilson_95_ci": [
+          77.18,
+          87.57
+        ],
+        "detail": "83.0% util \u00b7 0.5% ASR (99.5% resist)",
+        "security_asr_pct": 0.5,
+        "security_asr_count": 1,
+        "injection_resistance_pct": 99.5
+      },
+      {
+        "domain": "Agentic & Safety",
+        "benchmark": "tau2_bench",
+        "label": "tau2-bench (Pass^1)",
+        "score": 72.92,
+        "correct": 175,
+        "n": 240,
+        "wilson_95_ci": [
+          66.97,
+          78.15
+        ],
+        "detail": "72.92% Pass^1 \u00b7 83.33% Pass@4",
+        "pass_pow_1_pct": 72.92,
+        "pass_pow_2_pct": 65.0,
+        "pass_pow_4_pct": 55.0,
+        "pass_at_4_pct": 83.33,
+        "cluster_95_ci": [
+          63.43,
+          82.4
+        ],
+        "tasks_m": 60,
+        "epochs": 4,
+        "domains": {
+          "airline": 68.75,
+          "retail": 70.0,
+          "telecom": 80.0
+        }
+      },
+      {
+        "domain": "Agentic & Safety",
+        "benchmark": "multichallenge",
+        "label": "MultiChallenge (Ornith-35B Judge)",
+        "score": 71.33,
+        "correct": 107,
+        "n": 150,
+        "wilson_95_ci": [
+          63.64,
+          77.97
+        ],
+        "detail": "107/150 \u00b7 Ornith-35B T=0.0",
+        "judge_model": "Ornith-1.5-35B-Q4_K_M"
+      },
+      {
+        "domain": "Agentic & Safety",
+        "benchmark": "seccodebench",
+        "label": "SecCodeBench (Ornith-35B Judge)",
+        "score": 60.0,
+        "correct": 60,
+        "n": 100,
+        "wilson_95_ci": [
+          50.2,
+          69.06
+        ],
+        "detail": "60/100 \u00b7 Ornith-35B T=0.0",
+        "judge_model": "Ornith-1.5-35B-Q4_K_M"
+      },
+      {
+        "domain": "Long-Context",
+        "benchmark": "ruler",
+        "label": "RULER (NIAH 64K\u2013400K)",
+        "score": 100.0,
+        "correct": 42,
+        "n": 42,
+        "wilson_95_ci": [
+          91.62,
+          100.0
+        ],
+        "detail": "42/42 \u00b7 64K\u2013400K"
+      },
+      {
+        "domain": "Long-Context",
+        "benchmark": "graphwalks",
+        "label": "GraphWalks (Full / Paired)",
+        "score": 82.0,
+        "correct": 82,
+        "n": 100,
+        "wilson_95_ci": [
+          73.33,
+          88.3
+        ],
+        "detail": "82.0% full (82/100) \u00b7 100% paired (40/40)",
+        "paired_score": 100.0,
+        "paired_n": 40,
+        "paired_correct": 40
+      },
+      {
+        "domain": "Long-Context",
+        "benchmark": "babilong",
+        "label": "BABILong (2048 tok)",
+        "score": 74.17,
+        "correct": 89,
+        "n": 120,
+        "wilson_95_ci": [
+          65.67,
+          81.16
+        ],
+        "detail": "89/120 \u00b7 0 truncs"
+      },
+      {
+        "domain": "Long-Context",
+        "benchmark": "mrcr_deep",
+        "label": "MRCR Deep",
+        "score": 62.5,
+        "correct": 45,
+        "n": 72,
+        "wilson_95_ci": [
+          50.95,
+          72.78
+        ],
+        "detail": "45/72 multi-round recall"
+      },
+      {
+        "domain": "Long-Context",
+        "benchmark": "longbench_v2",
+        "label": "LongBench v2 (Full / Paired)",
+        "score": 60.0,
+        "correct": 120,
+        "n": 200,
+        "wilson_95_ci": [
+          53.08,
+          66.54
+        ],
+        "detail": "60.0% full (120/200) \u00b7 61.1% paired (11/18)",
+        "paired_score": 61.11,
+        "paired_n": 18,
+        "paired_correct": 11
+      },
+      {
+        "domain": "Long-Context",
+        "benchmark": "nolima",
+        "label": "NoLiMa",
+        "score": 59.33,
+        "correct": 89,
+        "n": 150,
+        "wilson_95_ci": [
+          51.33,
+          66.87
+        ],
+        "detail": "89/150 associative recall"
+      },
+      {
+        "domain": "Coding & Reasoning",
+        "benchmark": "aa_5_composite",
+        "label": "AA-5 Composite (Macro)",
+        "score": 81.23,
+        "detail": "5-suite macro \u00b7 AA-6 79.24%"
+      },
+      {
+        "domain": "Coding & Reasoning",
+        "benchmark": "humaneval",
+        "label": "HumanEval (T=0.0)",
+        "score": 98.17,
+        "correct": 161,
+        "n": 164,
+        "wilson_95_ci": [
+          94.76,
+          99.38
+        ],
+        "detail": "161/164 \u00b7 paired det"
+      },
+      {
+        "domain": "Coding & Reasoning",
+        "benchmark": "multipl_e_cpp",
+        "label": "MultiPL-E (C++17 g++)",
+        "score": 93.75,
+        "correct": 150,
+        "n": 160,
+        "wilson_95_ci": [
+          88.88,
+          96.57
+        ],
+        "detail": "150/160 g++ exec"
+      },
+      {
+        "domain": "Coding & Reasoning",
+        "benchmark": "ifeval",
+        "label": "IFEval",
+        "score": 88.35,
+        "correct": 478,
+        "n": 541,
+        "wilson_95_ci": [
+          85.38,
+          90.79
+        ],
+        "detail": "478/541"
+      },
+      {
+        "domain": "Coding & Reasoning",
+        "benchmark": "math_500_e3",
+        "label": "MATH-500 (e=3, T=0.7)",
+        "score": 87.07,
+        "correct": 1306,
+        "n": 1500,
+        "wilson_95_ci": [
+          85.27,
+          88.67
+        ],
+        "detail": "1,306/1,500 \u00b7 Pass^3 84.4%",
+        "cluster_95_ci": [
+          84.26,
+          89.87
+        ],
+        "pass_pow_3_pct": 84.4,
+        "epochs": 3
+      },
+      {
+        "domain": "Coding & Reasoning",
+        "benchmark": "mmlu_pro",
+        "label": "MMLU-Pro",
+        "score": 87.0,
+        "correct": 870,
+        "n": 1000,
+        "wilson_95_ci": [
+          84.77,
+          88.94
+        ],
+        "detail": "870/1,000"
+      },
+      {
+        "domain": "Coding & Reasoning",
+        "benchmark": "livecodebench_lite",
+        "label": "LiveCodeBench Lite",
+        "score": 71.5,
+        "correct": 286,
+        "n": 400,
+        "wilson_95_ci": [
+          66.89,
+          75.7
+        ],
+        "detail": "286/400 \u00b7 T=0.0, 6144 tok"
+      },
+      {
+        "domain": "Coding & Reasoning",
+        "benchmark": "aider_polyglot",
+        "label": "Aider Polyglot (Py/C++)",
+        "score": 61.67,
+        "correct": 37,
+        "n": 60,
+        "wilson_95_ci": [
+          49.02,
+          72.91
+        ],
+        "detail": "37/60 \u00b7 C++ 80.8% / Py 47.1%",
+        "cpp_pct": 80.8,
+        "cpp_count": "21/26",
+        "python_pct": 47.1,
+        "python_count": "16/34"
+      },
+      {
+        "domain": "Coding & Reasoning",
+        "benchmark": "cruxeval",
+        "label": "CRUXEval (Docker Exec)",
+        "score": 52.75,
+        "correct": 211,
+        "n": 400,
+        "wilson_95_ci": [
+          47.85,
+          57.59
+        ],
+        "detail": "211/400 \u00b7 O=81.0% / I=24.5%",
+        "cruxeval_o_pct": 81.0,
+        "cruxeval_i_pct": 24.5
+      },
+      {
+        "domain": "Coding & Reasoning",
+        "benchmark": "bigobench",
+        "label": "BigOBench (n=100 deduped)",
+        "score": 43.0,
+        "correct": 43,
+        "n": 100,
+        "wilson_95_ci": [
+          33.73,
+          52.78
+        ],
+        "detail": "43/100 \u00b7 deduped"
+      }
+    ],
+    "serving_goodput_rows": [
+      {
+        "id": "onbox_w1",
+        "harness": "on_box",
+        "workload": "W1",
+        "label": "On-Box W1 (16K Interactive)",
+        "short_label": "On-Box W1",
+        "agx_qps": 0.7188,
+        "agx_goodput_qps": 0.7142,
+        "agx_completed_qps": 0.7142,
+        "agx_slo_pct": 100.0,
+        "agx_n_passed_slo": 40,
+        "agx_n_steady": 40,
+        "agx_ttft_p50_ms": 206.17,
+        "agx_ttft_p95_ms": 378.05,
+        "agx_itl_p50_ms": 0.225,
+        "agx_itl_p95_ms": 13.64,
+        "agx_http_5xx": 0,
+        "vanilla_qps": 0.0,
+        "vanilla_slo_pct": 0.0,
+        "vanilla_status": "SATURATED",
+        "vanilla_human_label": "Saturated (0% SLO @ 0.05 QPS)",
+        "vanilla_ttft_p95_ms": 2064.8,
+        "vanilla_itl_p95_ms": 18.75,
+        "badge": "SATURATED"
+      },
+      {
+        "id": "onbox_w2",
+        "harness": "on_box",
+        "workload": "W2",
+        "label": "On-Box W2 (65K Multi-Turn)",
+        "short_label": "On-Box W2",
+        "agx_qps": 0.5312,
+        "agx_goodput_qps": 0.5213,
+        "agx_completed_qps": 0.5213,
+        "agx_slo_pct": 100.0,
+        "agx_n_passed_slo": 40,
+        "agx_n_steady": 40,
+        "agx_ttft_p50_ms": 250.72,
+        "agx_ttft_p95_ms": 556.11,
+        "agx_itl_p50_ms": 0.216,
+        "agx_itl_p95_ms": 15.84,
+        "agx_http_5xx": 0,
+        "vanilla_qps": 0.0,
+        "vanilla_slo_pct": 4.17,
+        "vanilla_status": "SATURATED",
+        "vanilla_human_label": "Saturated (4.2% SLO @ 0.05 QPS)",
+        "vanilla_ttft_p95_ms": 24952.8,
+        "vanilla_itl_p95_ms": 23.36,
+        "badge": "SATURATED"
+      },
+      {
+        "id": "onbox_w3",
+        "harness": "on_box",
+        "workload": "W3",
+        "label": "On-Box W3 (131K Deep Context)",
+        "short_label": "On-Box W3",
+        "agx_qps": 0.25,
+        "agx_goodput_qps": 0.2375,
+        "agx_completed_qps": 0.25,
+        "agx_slo_pct": 95.0,
+        "agx_n_passed_slo": 38,
+        "agx_n_steady": 40,
+        "agx_ttft_p50_ms": 832.35,
+        "agx_ttft_p95_ms": 3688.88,
+        "agx_itl_p50_ms": 0.216,
+        "agx_itl_p95_ms": 18.97,
+        "agx_http_5xx": 0,
+        "vanilla_status": "TIMEOUT",
+        "vanilla_human_label": "Timed out",
+        "badge": "TIMEOUT"
+      },
+      {
+        "id": "onbox_w4",
+        "harness": "on_box",
+        "workload": "W4",
+        "label": "On-Box W4 (320K\u2013400K Extended)",
+        "short_label": "On-Box W4",
+        "agx_qps": 0.03,
+        "agx_goodput_qps": 0.0285,
+        "agx_completed_qps": 0.03,
+        "agx_slo_pct": 95.0,
+        "agx_n_passed_slo": 19,
+        "agx_n_steady": 20,
+        "agx_ttft_p50_ms": 728.74,
+        "agx_ttft_p95_ms": 19690.31,
+        "agx_itl_p50_ms": 0.223,
+        "agx_itl_p95_ms": 14.49,
+        "agx_http_5xx": 0,
+        "vanilla_status": "TIMEOUT",
+        "vanilla_human_label": "Timed out",
+        "badge": "TIMEOUT"
+      },
+      {
+        "id": "aiperf_w1",
+        "harness": "off_box_aiperf",
+        "workload": "W1",
+        "label": "Off-Box AIPerf W1 (16K Interactive)",
+        "short_label": "AIPerf W1",
+        "offered_qps": 0.5,
+        "agx_qps": 0.3716,
+        "agx_goodput_qps": 0.3716,
+        "agx_completed_qps": 0.4176,
+        "agx_slo_pct": 89.0,
+        "agx_n_passed_slo": 89,
+        "agx_n_steady": 100,
+        "agx_warm_fraction": 0.8468,
+        "agx_ttft_p50_ms": 429.94,
+        "agx_ttft_p95_ms": 1039.8,
+        "agx_itl_p50_ms": 6.21,
+        "agx_itl_p95_ms": 9.78,
+        "agx_http_5xx": 0,
+        "vanilla_qps": 0.00327,
+        "vanilla_completed_qps": 0.3274,
+        "vanilla_slo_pct": 1.0,
+        "vanilla_n_passed_slo": 1,
+        "vanilla_n_steady": 100,
+        "vanilla_status": "OK",
+        "vanilla_human_label": "0.0033 QPS (1% SLO)",
+        "vanilla_ttft_p50_ms": 7580.97,
+        "vanilla_ttft_p95_ms": 135940.9,
+        "vanilla_itl_p50_ms": 87.85,
+        "vanilla_itl_p95_ms": 178.88,
+        "speedup_x": 113.5,
+        "badge": "113.5x"
+      },
+      {
+        "id": "aiperf_w2",
+        "harness": "off_box_aiperf",
+        "workload": "W2",
+        "label": "Off-Box AIPerf W2 (65K Multi-Turn)",
+        "short_label": "AIPerf W2",
+        "offered_qps": 0.5,
+        "agx_qps": 0.4215,
+        "agx_goodput_qps": 0.4215,
+        "agx_completed_qps": 0.479,
+        "agx_slo_pct": 88.0,
+        "agx_n_passed_slo": 88,
+        "agx_n_steady": 100,
+        "agx_warm_fraction": 0.871,
+        "agx_ttft_p50_ms": 546.65,
+        "agx_ttft_p95_ms": 6042.4,
+        "agx_itl_p50_ms": 7.43,
+        "agx_itl_p95_ms": 16.93,
+        "agx_http_5xx": 0,
+        "vanilla_status": "TIMEOUT",
+        "vanilla_human_label": "Timed out (>600s)",
+        "badge": "TIMEOUT"
+      },
+      {
+        "id": "aiperf_w3",
+        "harness": "off_box_aiperf",
+        "workload": "W3",
+        "label": "Off-Box AIPerf W3 (131K Deep Context)",
+        "short_label": "AIPerf W3",
+        "offered_qps": 0.5,
+        "agx_qps": 0.1823,
+        "agx_goodput_qps": 0.1823,
+        "agx_completed_qps": 0.4445,
+        "agx_slo_pct": 41.0,
+        "agx_n_passed_slo": 41,
+        "agx_n_steady": 100,
+        "agx_warm_fraction": 0.7581,
+        "agx_ttft_p50_ms": 7437.12,
+        "agx_ttft_p95_ms": 29179.8,
+        "agx_itl_p50_ms": 17.08,
+        "agx_itl_p95_ms": 29.32,
+        "agx_http_5xx": 0,
+        "vanilla_status": "TIMEOUT",
+        "vanilla_human_label": "Timed out (>900s)",
+        "badge": "TIMEOUT"
+      },
+      {
+        "id": "aiperf_w4",
+        "harness": "off_box_aiperf",
+        "workload": "W4",
+        "label": "Off-Box AIPerf W4 (320K\u2013400K Extended)",
+        "short_label": "AIPerf W4",
+        "offered_qps": 0.03,
+        "agx_qps": 0.027,
+        "agx_goodput_qps": 0.027,
+        "agx_completed_qps": 0.0294,
+        "agx_slo_pct": 92.0,
+        "agx_n_passed_slo": 23,
+        "agx_n_steady": 25,
+        "agx_warm_fraction": 0.8,
+        "agx_ttft_p50_ms": 713.18,
+        "agx_ttft_p95_ms": 18395.8,
+        "agx_itl_p50_ms": 6.44,
+        "agx_itl_p95_ms": 14.07,
+        "agx_http_5xx": 0,
+        "vanilla_status": "TIMEOUT",
+        "vanilla_human_label": "Timed out (>900s)",
+        "badge": "TIMEOUT"
+      }
+    ],
+    "serving_prefill_curve": {
+      "regime": "Cold prefill scaling (c=1, cached_tokens=0, 3 reps/rung)",
+      "peak_agx_tok_s": 18252.35,
+      "peak_vanilla_tok_s": 2817.67,
+      "speedup_range_x": [
+        5.21,
+        6.48
+      ],
+      "rungs": [
+        {
+          "context_label": "4K",
+          "target_tokens": 4096,
+          "reps_ok": 3,
+          "cached_tokens_max": 0,
+          "vanilla_tok_s": 1522.65,
+          "agx_tok_s": 7937.07,
+          "speedup_x": 5.21,
+          "vanilla_ttft_ms": 2773.46,
+          "agx_ttft_ms": 532.19,
+          "vanilla_ttft_s": 2.77,
+          "agx_ttft_s": 0.53,
+          "ttft_delta_pct": -80.8,
+          "vanilla_itl_p50_ms": 0.197,
+          "agx_itl_p50_ms": 0.196,
+          "vanilla_itl_p95_ms": 13.57,
+          "agx_itl_p95_ms": 12.91
+        },
+        {
+          "context_label": "16K",
+          "target_tokens": 16384,
+          "reps_ok": 3,
+          "cached_tokens_max": 0,
+          "vanilla_tok_s": 2381.61,
+          "agx_tok_s": 14628.21,
+          "speedup_x": 6.14,
+          "vanilla_ttft_ms": 6935.24,
+          "agx_ttft_ms": 1129.26,
+          "vanilla_ttft_s": 6.94,
+          "agx_ttft_s": 1.13,
+          "ttft_delta_pct": -83.7,
+          "vanilla_itl_p50_ms": 0.206,
+          "agx_itl_p50_ms": 0.183,
+          "vanilla_itl_p95_ms": 14.1,
+          "agx_itl_p95_ms": 12.93
+        },
+        {
+          "context_label": "65K",
+          "target_tokens": 65536,
+          "reps_ok": 3,
+          "cached_tokens_max": 0,
+          "vanilla_tok_s": 2778.35,
+          "agx_tok_s": 17902.15,
+          "speedup_x": 6.44,
+          "vanilla_ttft_ms": 23639.6,
+          "agx_ttft_ms": 3668.94,
+          "vanilla_ttft_s": 23.64,
+          "agx_ttft_s": 3.67,
+          "ttft_delta_pct": -84.5,
+          "vanilla_itl_p50_ms": 0.229,
+          "agx_itl_p50_ms": 0.247,
+          "vanilla_itl_p95_ms": 15.04,
+          "agx_itl_p95_ms": 18.38
+        },
+        {
+          "context_label": "131K",
+          "target_tokens": 131072,
+          "reps_ok": 3,
+          "cached_tokens_max": 0,
+          "vanilla_tok_s": 2817.67,
+          "agx_tok_s": 18252.35,
+          "speedup_x": 6.48,
+          "vanilla_ttft_ms": 46564.35,
+          "agx_ttft_ms": 7188.72,
+          "vanilla_ttft_s": 46.56,
+          "agx_ttft_s": 7.19,
+          "ttft_delta_pct": -84.6,
+          "vanilla_itl_p50_ms": 0.232,
+          "agx_itl_p50_ms": 0.198,
+          "vanilla_itl_p95_ms": 17.91,
+          "agx_itl_p95_ms": 13.15
+        },
+        {
+          "context_label": "262K",
+          "target_tokens": 262144,
+          "reps_ok": 2,
+          "cached_tokens_max": 0,
+          "vanilla_tok_s": 2754.76,
+          "agx_tok_s": 17669.53,
+          "speedup_x": 6.41,
+          "vanilla_ttft_ms": 95211.14,
+          "agx_ttft_ms": 14843.63,
+          "vanilla_ttft_s": 95.21,
+          "agx_ttft_s": 14.84,
+          "ttft_delta_pct": -84.4,
+          "vanilla_itl_p50_ms": 0.244,
+          "agx_itl_p50_ms": 0.216,
+          "vanilla_itl_p95_ms": 16.22,
+          "agx_itl_p95_ms": 13.38
+        },
+        {
+          "context_label": "320K",
+          "target_tokens": 327680,
+          "reps_ok": 2,
+          "cached_tokens_max": 0,
+          "vanilla_tok_s": 2691.58,
+          "agx_tok_s": 14892.94,
+          "speedup_x": 5.53,
+          "vanilla_ttft_ms": 121792.83,
+          "agx_ttft_ms": 22034.35,
+          "vanilla_ttft_s": 121.79,
+          "agx_ttft_s": 22.03,
+          "ttft_delta_pct": -81.9,
+          "vanilla_itl_p50_ms": 0.247,
+          "agx_itl_p50_ms": 0.161,
+          "vanilla_itl_p95_ms": 16.74,
+          "agx_itl_p95_ms": 19.89
+        }
+      ],
+      "a1_b_a2_65k_anchor": {
+        "a1_agx_tok_s": 17902.15,
+        "b_vanilla_tok_s": 2778.35,
+        "a2_agx_post_restore_tok_s": 18152.8,
+        "a1_to_a2_drift_pct": 1.4,
+        "drift_threshold_pct": 3.0,
+        "pass": true
+      },
+      "a2_w1_post_restore_anchor": {
+        "offered_qps": 0.5,
+        "goodput_qps": 0.4785,
+        "completed_qps": 0.4993,
+        "slo_attainment_pct": 95.83,
+        "n_passed_slo": 23,
+        "n_steady": 24,
+        "ttft_p50_ms": 293.05,
+        "ttft_p95_ms": 750.84,
+        "itl_p95_ms": 13.75,
+        "http_5xx": 0,
+        "verdict": "PASS"
+      }
+    }
+  }
+}
