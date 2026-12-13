@@ -1,0 +1,223 @@
+{
+  "schema_version": "agx-stage5-qualification-receipt/v1",
+  "generated_at": "2026-12-13",
+  "stage5_final_a754e3e24": {
+    "git_sha": "a754e3e24",
+    "branch": "perf/qwen4-final",
+    "timestamp_utc": "2026-12-13T20:37:00Z",
+    "hardware": "4x RTX 4090 (sm_89, 96 GiB VRAM, PCIe Gen4, 0 P2P)",
+    "prefill": {
+      "8k": {
+        "ptok": 8246,
+        "ttft_ms": 422.1,
+        "tok_s": 19535.7,
+        "speedup_vs_baseline": "2.23x"
+      },
+      "64k": {
+        "ptok": 65646,
+        "ttft_ms": 1695.8,
+        "tok_s": 38711.9,
+        "gain_vs_baseline": "+93.2%"
+      },
+      "256k": {
+        "ptok": 262448,
+        "ttft_ms": 6545.2,
+        "tok_s": 40097.5,
+        "gain_vs_baseline": "+79.3%"
+      }
+    },
+    "decode_p3c": {
+      "c1": {
+        "ok": "1/1",
+        "wall_s": 0.49,
+        "total_ctok": 128,
+        "agg_tok_s": 258.9,
+        "ttft_p50_ms": 137.2,
+        "itl_p50_ms": 4.72
+      },
+      "c4": {
+        "ok": "4/4",
+        "wall_s": 0.62,
+        "total_ctok": 512,
+        "agg_tok_s": 826.6,
+        "ttft_p50_ms": 155.2,
+        "itl_p50_ms": 5.55
+      },
+      "c16_128tok_median_tok_s": 1575.8,
+      "c16_128tok_itl_median_ms": 8.3,
+      "hw": {
+        "vram_free_mib": [
+          6078,
+          4374,
+          748,
+          818
+        ],
+        "min_vram_free_mib": 748,
+        "max_temp_c": 48,
+        "vm_rss_mib": 41509,
+        "vm_swap_mib": 0
+      }
+    },
+    "decode_c16_10run_512tok": {
+      "n_runs": 10,
+      "concurrency": 16,
+      "max_tokens": 512,
+      "total_ctok_per_run": 8192,
+      "all_ok": true,
+      "agg_tok_s_runs": [
+        2519.18,
+        2557.61,
+        2544.0,
+        2193.88,
+        2380.46,
+        2567.68,
+        2523.03,
+        2461.47,
+        2409.41,
+        2372.27
+      ],
+      "itl_p50_ms_runs": [
+        8.299,
+        8.308,
+        8.286,
+        8.351,
+        7.888,
+        8.234,
+        8.321,
+        8.141,
+        8.173,
+        8.255
+      ],
+      "agg_tok_s_median": 2490.32,
+      "agg_tok_s_mean": 2452.9,
+      "itl_p50_ms_median": 8.271,
+      "itl_p50_ms_mean": 8.226,
+      "steady_tok_s_median": 1934.59,
+      "steady_tok_s_mean": 1945.15,
+      "min_vram_free_mib": 630.0,
+      "max_temp_c": 54.0,
+      "vm_swap_kb": 0,
+      "new_xids": 0
+    },
+    "suite_a_kl": {
+      "n_lp": 30,
+      "mean_kl": 0.0,
+      "max_kl": 0.0,
+      "top1_match": "30/30",
+      "top1_rate": 1.0,
+      "gen_exact": "6/6",
+      "cur_empty": 0,
+      "ref_empty": 0,
+      "pass": true
+    },
+    "behavioral_smoke": {
+      "all_pass": true,
+      "checks": {
+        "needle_4096": {
+          "pass": true,
+          "out": "Samarkand-4096"
+        },
+        "needle_8192": {
+          "pass": true,
+          "out": "Samarkand-8192"
+        },
+        "think_math": {
+          "pass": true,
+          "rc_len": 30,
+          "out": "**484**\n\n- 19 \u00d7 23 = 437\n- 437 + 47 = 484"
+        },
+        "code_exec": {
+          "pass": true,
+          "len": 293
+        },
+        "json_fmt": {
+          "pass": true,
+          "out": "{\"status\": \"ok\", \"count\": 42}"
+        }
+      }
+    },
+    "baseclone_16w_350k": {
+      "verdict": "PASS",
+      "ways": 16,
+      "base_tokens": 350000,
+      "leader_ttft_ms": 13550.6,
+      "follower_ttft_p50_ms": 10543.3,
+      "follower_ttft_p95_ms": 15308.5,
+      "http_200_rate": 1.0,
+      "tag_recall_rate": 1.0,
+      "cross_session_bleed_count": 0,
+      "empty_content_count": 0,
+      "min_vram_free_mib": 747.0,
+      "max_temp_c": 47.0,
+      "vm_swap_kb": 0,
+      "new_xids": 0
+    },
+    "aiperf_w1_c16": {
+      "verdict": "PASS",
+      "workload": "W1",
+      "concurrency": 16,
+      "offered_qps": 2.0,
+      "completed_qps": 2.4564,
+      "goodput_qps": 2.4564,
+      "output_tok_s": 265.95,
+      "slo_passed": 30,
+      "n_steady": 30,
+      "slo_attainment_pct": 100.0,
+      "ttft_p50_ms": 141.07,
+      "ttft_p95_ms": 387.72,
+      "ttft_p99_ms": 423.79,
+      "itl_p50_ms": 3.95,
+      "itl_p95_ms": 9.18,
+      "itl_p99_ms": 10.76,
+      "http_5xx": 0,
+      "hardware_safety_pass": true,
+      "min_vram_free_mib": 629.0,
+      "max_temp_c": 36.0,
+      "vm_swap_kb": 0,
+      "new_xids": 0
+    },
+    "t2_core": {
+      "inspect_mrcr": {
+        "status": "success",
+        "completed": 72,
+        "total": 72,
+        "accuracy_pct": 94.4
+      },
+      "inspect_livebench": {
+        "status": "success",
+        "completed": 200,
+        "total": 200,
+        "accuracy_pct": 82.5
+      }
+    },
+    "qwen38_dual_model_non_regression": {
+      "model": "Qwen3.8-Flash-Next-IQ3_S",
+      "binary": "build/strata",
+      "suite_a_kl": {
+        "n_lp": 30,
+        "mean_kl": 0.0,
+        "max_kl": 0.0,
+        "top1_match": "30/30",
+        "top1_rate": 1.0,
+        "gen_exact": "6/6",
+        "cur_empty": 0,
+        "ref_empty": 0,
+        "pass": true
+      },
+      "prefill_64k_tok_s": 15735.9,
+      "decode_c1_tok_s": 150.2,
+      "hw": {
+        "vram_free_mib": [
+          1416,
+          2774,
+          2136,
+          1286
+        ],
+        "min_vram_free_mib": 1286,
+        "max_temp_c": 41,
+        "vm_rss_mib": 16901,
+        "vm_swap_mib": 0
+      }
+    }
+  }
+}

@@ -424,27 +424,27 @@ class TestPublishScorecard(unittest.TestCase):
         for theme in ("dark", "light"):
             hw, ww, hh = render_welcome_highlights_banner_html(serving, frontier, qwen4_summary=q4, theme=theme)
             self.assertEqual((ww, hh), (CANONICAL_WIDTH, 600))
-            for tok in ("5.18", "83.33%", "18,252", "91.21%", "80.49%", "4.96 ms", "Pure c=16 512K"):
+            for tok in ("7.28", "83.33%", "18,252", "91.21%", "9.18 ms", "40.1K tok/s", "2,490 tok/s"):
                 self.assertIn(tok, hw)
             h1, w1, _ = render_serving_prefill_and_latency_html(serving, qwen4_summary=q4, theme=theme)
             self.assertEqual(w1, CANONICAL_WIDTH)
-            self.assertIn("231.5 tok/s", h1)
-            self.assertIn("4.96 ms", h1)
+            self.assertIn("266.0 tok/s", h1)
+            self.assertIn("9.18 ms", h1)
             h2, w2, _ = render_serving_goodput_and_footprint_html(serving, qwen4_summary=q4, theme=theme)
             self.assertEqual(w2, CANONICAL_WIDTH)
-            self.assertIn("1.746", h2)
+            self.assertIn("2.456", h2)
             self.assertIn("14.53 GiB", h2)
             h3, w3, _ = render_quality_anchor_and_paired_forest_html(manifests, sources_v2, frontier_summary=frontier, qwen4_summary=q4, theme=theme)
             self.assertEqual(w3, CANONICAL_WIDTH)
-            self.assertIn("89.58%", h3)
-            self.assertIn("87.00%", h3)
+            self.assertIn("94.40%", h3)
+            self.assertIn("82.50%", h3)
             self.assertIn("80.49%", h3)
             self.assertNotIn(">N/A<", h3)
             h4, w4, _ = render_frontier_capability_bento_html(frontier, manifests, qwen4_summary=q4, theme=theme)
             self.assertEqual(w4, CANONICAL_WIDTH)
             self.assertIn("83.33%", h4)
             self.assertIn("83.97%", h4)
-            self.assertIn("82.36%", h4)
+            self.assertIn("83.16%", h4)
 
         import struct
 
