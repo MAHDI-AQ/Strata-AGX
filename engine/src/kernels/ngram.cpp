@@ -952,6 +952,31 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
     return true;
 }
+#ifdef STRATA_Q4_OPT
+bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    const uint8_t* data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    constexpr size_t pf = 8;
+    for (size_t i = 0; i < n; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (i + pf < n && rows[i + pf] < n_rows)
+            __builtin_prefetch(data + (size_t) rows[i + pf] * PLE_ROW_BYTES_Q8_0, 0, 0);
+#endif
+        uint8_t* o = out + i * PLE_ROW_BYTES_Q8_0;
+        if (rows[i] >= n_rows) {
+            // d = +0.0h (0x0000) and qs[j] = 0 -> (float)0 * +0.0f = +0.0f (bitwise identical to gather_batch)
+            std::memset(o, 0, PLE_ROW_BYTES_Q8_0);
+        } else {
+            std::memcpy(o, data + (size_t) rows[i] * PLE_ROW_BYTES_Q8_0, PLE_ROW_BYTES_Q8_0);
+        }
+    }
+    impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_Q8_0;
+    return true;
+}
+#endif
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
 

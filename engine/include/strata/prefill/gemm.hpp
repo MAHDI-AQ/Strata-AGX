@@ -30,14 +30,31 @@ struct PrefillFp8Activation {
     bool per_token = false;
     uint64_t x8_gen = 0;
     bool valid = false;
+#ifdef STRATA_Q4_OPT
+    const uint16_t* i8_X = nullptr;
+    int64_t i8_T = 0;
+    int64_t i8_K = 0;
+    int64_t i8_ldx = 0;
+    uint64_t x_i8_gen = 0;
+    bool i8_valid = false;
+#endif
 
+#ifdef STRATA_Q4_OPT
+    void invalidate() noexcept { valid = false; i8_valid = false; }
+#else
     void invalidate() noexcept { valid = false; }
+#endif
 
     bool matches(const uint16_t* x, int64_t t, int64_t k, int64_t ld,
                  const float* amax, bool pt, uint64_t gen) const noexcept {
         return valid && X == x && T == t && K == k && ldx == ld &&
                act_amax == amax && per_token == pt && x8_gen == gen;
     }
+#ifdef STRATA_Q4_OPT
+    bool matches_i8(const uint16_t* x, int64_t t, int64_t k, int64_t ld, uint64_t gen) const noexcept {
+        return i8_valid && i8_X == x && i8_T == t && i8_K == k && i8_ldx == ld && x_i8_gen == gen;
+    }
+#endif
 };
 
 class Gemm {
@@ -84,6 +101,16 @@ public:
              int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0,
              const float* act_amax = nullptr, bool reuse_x8 = false,
              PrefillFp8Activation* act_ticket = nullptr, bool per_row_w = false);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+    /// STRATA_QWEN4_PF_W8I8: Y = X . W^T with W in per-row symmetric INT8 (CUDA_R_8I), X quantized per-token
+    /// to INT8 on the fly, accumulated in INT32 (CUBLAS_COMPUTE_32I), and scaled to FP32 in the epilogue.
+    bool int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_scale_w, float* Y,
+                      int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f,
+                      int64_t ldx = 0, PrefillFp8Activation* act_ticket = nullptr);
+    void set_w8i8_ignore_zone2_for_test(bool on) { w8i_ignore_zone2_ = on; }
+    size_t w8i_cache_count() const { return w8i_.size(); }
+    size_t w16_cache_count() const { return w16_.size(); }
+#endif
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).
@@ -251,6 +278,47 @@ private:
         bool tuned = false; // STRATA_PF_FP8_AUTOTUNE timed this entry; false is the single heuristic
     };
     std::unordered_map<AlgoCacheKey, AlgoCacheVal, AlgoCacheKeyHash> algo_cache_;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+    // STRATA_QWEN4_PF_W8I8: Zone-2 hybrid per-row INT8 (N > K) + exact FP16 (K >= N) dense prefill cache.
+    struct W8IEntry {
+        const void* p;
+        int type;
+        int64_t n, k;
+        int8_t* d;
+        float* scale_w;
+        int64_t total_bytes;
+    };
+    std::vector<W8IEntry> w8i_;
+    int64_t w8i_used_ = 0;
+    int w8i_mode_ = -1; // -1: unread, 0: off, 1: hybrid (N>K W8I8 + K>=N W16), 2: all W8I8
+    bool w8i_logged_ = false;
+    bool w8i_frozen_ = false;
+    bool w8i_ignore_zone2_ = false;
+    static constexpr int64_t kW8IReserve = 800ll << 20;
+    int8_t* d_x_i8_ = nullptr;
+    int64_t d_x_i8_bytes_ = 0;
+    float* d_sx_i8_ = nullptr;
+    size_t d_sx_i8_cap_ = 0;
+    uint64_t x_i8_gen_ = 0;
+    bool x_i8_padded_ = false;
+    struct I8AlgoKey {
+        int64_t n, k, ldy, t_pad;
+        bool operator==(const I8AlgoKey& o) const noexcept {
+            return n == o.n && k == o.k && ldy == o.ldy && t_pad == o.t_pad;
+        }
+    };
+    struct I8AlgoKeyHash {
+        size_t operator()(const I8AlgoKey& x) const noexcept {
+            uint64_t h = (uint64_t) x.n ^ ((uint64_t) x.k << 16) ^ ((uint64_t) x.ldy << 32) ^
+                         ((uint64_t) x.t_pad * 0x9ddfea08eb382d69ULL);
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            return (size_t) h;
+        }
+    };
+    std::unordered_map<I8AlgoKey, AlgoCacheVal, I8AlgoKeyHash> lt_i8_plans_;
+#endif
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state

@@ -960,6 +960,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME gemm_fp8_parity COMMAND gemm_fp8_parity)
     set_tests_properties(gemm_fp8_parity PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(gemm_w8i8_parity src/prefill/gemm_w8i8_parity.cu)
+    target_link_libraries(gemm_w8i8_parity PRIVATE strata_prefill CUDA::cublasLt)
+    add_test(NAME gemm_w8i8_parity COMMAND gemm_w8i8_parity)
+    set_tests_properties(gemm_w8i8_parity PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(handoff_fp8_parity tests/cuda/handoff_fp8_parity.cu)
     target_link_libraries(handoff_fp8_parity PRIVATE strata_prefill)
     add_test(NAME handoff_fp8_parity COMMAND handoff_fp8_parity)
@@ -1316,6 +1321,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(ple_iq4nl_dequant_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_iq4nl_dequant_test COMMAND ple_iq4nl_dequant_test)
   set_tests_properties(ple_iq4nl_dequant_test PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(ple_q8_0_dequant_test src/kernels/ple_q8_0_dequant_test.cpp)
+  target_include_directories(ple_q8_0_dequant_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(ple_q8_0_dequant_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME ple_q8_0_dequant_test COMMAND ple_q8_0_dequant_test)
+  set_tests_properties(ple_q8_0_dequant_test PROPERTIES SKIP_RETURN_CODE 77)
 
   # Plan v0.3 P7: INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
   add_executable(kv_q8_parity src/kernels/kv_q8_parity.cpp)
