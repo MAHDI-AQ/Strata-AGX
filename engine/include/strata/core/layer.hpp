@@ -168,10 +168,32 @@ bool moe_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 // `parts`.  **A per-layer CPU pool cannot be hidden behind a strictly serial residual chain**, which is why
 // Phase 3's VRAM expert cache is the answer to the CPU term and the doorbell is not.
 
+#ifdef STRATA_Q4_OPT
+/// Optional all-resident expert plan target for single-token `moe_route` (STRATA_QWEN4_C1_ROUTE_PLAN=1):
+/// when non-null and `route_and_plan_256x8_supported()`, `moe_route` fuses the 256x8 top-k router and
+/// `resident_plan` into a single `route_and_plan_256x8_t1_kernel` launch and sets `*fused = true`.
+struct RoutePlan256x8 {
+    const int32_t* res_layer = nullptr;
+    const uint8_t* cache_base = nullptr;
+    const unsigned long long* slot_off = nullptr;
+    long long blob = 0;
+    int32_t* plan = nullptr;
+    long long capx = 0;
+    uint32_t* plan_err = nullptr;
+    bool* fused = nullptr;
+};
+#endif
+
 /// The routing half: bf16 activation, the router GEMV, top-k, and the doorbell publish.  Ends with the ring
 /// rung, so a host that sees it knows `h_x_f`/`h_ids`/`h_weights` are in place.
+#ifdef STRATA_Q4_OPT
+bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
+               const float* x, void* stream, std::string& err, const Doorbell* db = nullptr,
+               const RoutePlan256x8* route_plan = nullptr);
+#else
 bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                const float* x, void* stream, std::string& err, const Doorbell* db = nullptr);
+#endif
 /// The verify window's n tokens routed at once (see layer.cpp); bitwise per token what `moe_route` gives.
 bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                       const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err);
