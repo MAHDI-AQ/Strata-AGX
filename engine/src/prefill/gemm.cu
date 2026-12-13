@@ -3813,14 +3813,14 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #ifdef STRATA_Q4_OPT
     static const int w8_safe_mode = [] {
         if (!strata::core::q4_opt_enabled()) return 0;
-        const char* s = std::getenv("STRATA_Q4_W8_SAFE");
+        const char* s = std::getenv("STRATA_QWEN4_W8_SAFE");
         if (s == nullptr || s[0] == '\0') return 0;
         const int v = std::atoi(s);
         return (v >= 0 && v <= 3) ? v : 0;
     }();
     static const int64_t w8_auto_reserve = []() -> int64_t {
         if (!strata::core::q4_opt_enabled()) return kW8AutoReserve;
-        const char* r = std::getenv("STRATA_Q4_W8_RESERVE_MIB");
+        const char* r = std::getenv("STRATA_QWEN4_W8_RESERVE_MIB");
         if (r == nullptr || r[0] == '\0') {
             return (w8_safe_mode > 0) ? (800ll << 20) : kW8AutoReserve;
         }

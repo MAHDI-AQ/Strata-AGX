@@ -2894,7 +2894,7 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
     if (!fused) {
         static const bool q4_moe_grp = [] {
-            const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+            const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
             return v != nullptr && v[0] == '1';
         }();
         if (q4_moe_grp && !mmq::built()) {
@@ -2942,7 +2942,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
     if (mp.any) {
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
         static const bool q4_moe_grp_s = [] {
-            const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+            const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
             return v != nullptr && v[0] == '1';
         }();
         const bool q4_alias = q4_moe_grp_s && !mmq::built() && !fused && fp16_bufs(mp) && Tf == T &&
@@ -3660,7 +3660,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (mp.any) {
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
             static const bool q4_moe_grp_c = [] {
-                const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+                const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
                 return v != nullptr && v[0] == '1';
             }();
             const bool q4_alias = q4_moe_grp_c && !mmq::built() && !fz && fp16_bufs(mp) && Tf == T &&
@@ -3704,7 +3704,7 @@ bool Prefill::carve(size_t T, void* alloc) {
                 m.xn16 = h.take<uint16_t>(xn16_elems, ok);
             }
 #ifdef STRATA_Q4_OPT
-            // When q4_alias (STRATA_Q4_PF_MOE_GROUPED=1) eliminates the post-m.sg Xq/H/Hq tail, placing xn16 at
+            // When q4_alias (STRATA_QWEN4_PF_MOE_GROUPED=1) eliminates the post-m.sg Xq/H/Hq tail, placing xn16 at
             // end_al - xn16_bytes overlaps Dm/shared/sg and forces combine_deferred=false. Relocate xn16 into the
             // dead post-MoE Xs/GU/Hh window (disjoint from lo/lo16/gated AND Dm/slot_dev/w/shared/sg, 0 extra VRAM).
             if (qwen4_pf_combine_gr_fuse_mode() > 0 && ok && !m.xn16_lo) {
@@ -7694,7 +7694,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool fp8_supported = lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(mmq_gt, mmq_dt);
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
                     static const bool q4_moe_grp_f128 = [] {
-                        const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+                        const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
                         return v != nullptr && v[0] == '1';
                     }();
 #endif
@@ -8476,7 +8476,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4 tails, Hadamard-folded or nibble layers.
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
                         static const bool q4_moe_grp_t128 = [] {
-                            const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+                            const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
                             return v != nullptr && v[0] == '1';
                         }();
 #endif
@@ -11343,7 +11343,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             own_bf16_rows(s) > 0 ? (uint64_t) own_bf16_rows(s) * (uint64_t) D * sizeof(uint16_t) + 256 : 0;
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
         static const bool q4_moe_grp_lm = [] {
-            const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+            const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
             return v != nullptr && v[0] == '1';
         }();
         const bool q4_xa_alias = q4_moe_grp_lm && !mmq::built() && fz && m.Xs != nullptr &&
@@ -11480,7 +11480,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.R2 = r_dev ? nullptr : (float*) carve_b((size_t) m.T * D * 4);
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
     static const bool q4_moe_grp_lb = [] {
-        const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+        const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
         return v != nullptr && v[0] == '1';
     }();
     if (q4_moe_grp_lb && !mmq::built() && fz && m.Xs != nullptr &&
@@ -12380,7 +12380,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const auto th0 = Clock::now();
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
         static const bool q4_moe_grp_lm_t128 = [] {
-            const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+            const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
             return v != nullptr && v[0] == '1';
         }();
         const bool q4_lm_t_ok = !q4_moe_grp_lm_t128 || Sn >= 128;

@@ -6835,7 +6835,7 @@ namespace {
 inline bool q4_graph_coalesce_enabled() {
     static const bool on = [] {
         if (!strata::core::q4_opt_enabled()) return false;
-        const char* v = std::getenv("STRATA_Q4_GRAPH_COALESCE");
+        const char* v = std::getenv("STRATA_QWEN4_GRAPH_COALESCE");
         return v != nullptr && std::atoi(v) != 0;
     }();
     return on;

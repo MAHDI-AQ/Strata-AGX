@@ -2921,7 +2921,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
 }
 
 #ifdef STRATA_Q4_OPT
-// Opt-in (STRATA_Q4_MOE_NC8=1): dedicated NC=8 grouped expert kernels for q4_lite (n_embd == 2048, n_ff == 512)
+// Opt-in (STRATA_QWEN4_MOE_NC8=1): dedicated NC=8 grouped expert kernels for q4_lite (n_embd == 2048, n_ff == 512)
 // so baseline GRP_NC=4 instantiations remain untouched and all new instantiations stay STACK=0, LOCAL=0 on sm_89.
 template<int TG, bool STAGE_GRID = kStageIqGrid<TG>>
 __global__ void __launch_bounds__(256) native_gu_multi_nc8_kernel(

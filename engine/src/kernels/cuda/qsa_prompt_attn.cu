@@ -2401,7 +2401,7 @@ struct SmemQ4F16Tc {
     static const bool on = [] {
         const char* q4 = std::getenv("STRATA_Q4_OPT");
         if (q4 != nullptr && q4[0] == '0') return false;
-        const char* v = std::getenv("STRATA_Q4_PA_FP16_TC");
+        const char* v = std::getenv("STRATA_QWEN4_PA_FP16_TC");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
@@ -2411,7 +2411,7 @@ struct SmemQ4F16Tc {
 // under-fill sm_89's 128 SMs and are slower than launch<4>, while also keeping short prompts bit-identical to launch<4>).
 [[maybe_unused]] inline int64_t q4_pa_fp16_tc_min_nq() {
     static const int64_t v = []() -> int64_t {
-        const char* e = std::getenv("STRATA_Q4_PA_FP16_TC_MIN_NQ");
+        const char* e = std::getenv("STRATA_QWEN4_PA_FP16_TC_MIN_NQ");
         if (e == nullptr || *e == '\0') return V3_MIN_Q;
         char* end = nullptr;
         const long long parsed = std::strtoll(e, &end, 10);
