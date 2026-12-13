@@ -36,6 +36,10 @@ struct alignas(16) BatchCommitMeta {
 struct alignas(16) SlotGdnPtrs {
     float* state = nullptr;
     float* conv = nullptr;
+#ifdef STRATA_Q4_OPT
+    int32_t* parity = nullptr;
+    int32_t _pad_parity = 0;
+#endif
 };
 
 struct alignas(16) SlotQsaPtrs {

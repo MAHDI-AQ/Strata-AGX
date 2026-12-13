@@ -4,6 +4,10 @@
 #include "strata/core/on_device.hpp"
 #endif
 #include "strata/kernels/native_qsa_indexer.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#endif
 #include <cuda_fp16.h>
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
@@ -482,6 +486,78 @@ void conversation_checkpoint_join(const void* only) {
 namespace {
 // conversation_checkpoint_save; `staged` (STRATA_CKPT_ASYNC): the GDN bytes land in `c.gdn` on the background thread
 // after this returns (conversation_checkpoint_join waits for them)
+#ifdef STRATA_Q4_OPT
+uint16_t host_f32_to_bf16_rn(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>(bits >> 16);
+}
+
+float host_bf16_to_f32(uint16_t b) {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+bool gdn_bf16_save_to_dev_f32(void* dst_f32, const SessionState& ss, const ModelGeometry& g, std::string& error) {
+    cudaStream_t pst = nullptr;
+    if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
+    const int64_t ssm_elems = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const int64_t layer_stride = ssm_elems + (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    strata::kernels::gdn_state_bf16_to_f32_copy(
+        ss.gdn_state, ss.gdn_bf16_parity, (float*) dst_f32, ss.gdn_alloc, ssm_elems, layer_stride, pst);
+    if (cudaStreamSynchronize(pst) != cudaSuccess) return fail(error, "bf16->f32 checkpoint sync failed");
+    return true;
+}
+
+bool gdn_bf16_restore_from_dev_f32(const void* src_f32, SessionState& ss, const ModelGeometry& g, std::string& error) {
+    cudaStream_t pst = nullptr;
+    if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
+    const int64_t ssm_elems = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    const int64_t layer_stride = ssm_elems + (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    strata::kernels::gdn_state_f32_to_bf16_copy(
+        (const float*) src_f32, ss.gdn_state, ss.gdn_bf16_parity, ss.gdn_alloc, ssm_elems, layer_stride, pst);
+    if (cudaStreamSynchronize(pst) != cudaSuccess) return fail(error, "f32->bf16 checkpoint sync failed");
+    return true;
+}
+
+bool gdn_bf16_expand_host_inplace(std::vector<uint8_t>& buf, const SessionState& ss, const ModelGeometry& g, std::string& error) {
+    if (ss.gdn_alloc <= 0 || ss.gdn_bf16_parity == nullptr) return true;
+    std::vector<int32_t> h_par((size_t) ss.gdn_alloc, 0);
+    if (!copy(h_par.data(), ss.gdn_bf16_parity, h_par.size() * sizeof(int32_t), error)) return false;
+    const size_t ssm_elems = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size;
+    const size_t layer_stride = ssm_elems + (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1);
+    std::vector<uint16_t> tmp(ssm_elems);
+    float* base = reinterpret_cast<float*>(buf.data());
+    for (int64_t j = 0; j < ss.gdn_alloc; ++j) {
+        float* row = base + (size_t) j * layer_stride;
+        const int par = h_par[(size_t) j] & 1;
+        const uint16_t* src_half = reinterpret_cast<const uint16_t*>(row) + (size_t) par * ssm_elems;
+        std::memcpy(tmp.data(), src_half, ssm_elems * sizeof(uint16_t));
+        for (size_t i = 0; i < ssm_elems; ++i) row[i] = host_bf16_to_f32(tmp[i]);
+    }
+    return true;
+}
+
+void gdn_bf16_pack_host_copy(const std::vector<uint8_t>& src_f32, std::vector<uint8_t>& dst_bf16,
+                             int64_t n_layers, const ModelGeometry& g) {
+    dst_bf16 = src_f32;
+    const size_t ssm_elems = (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size;
+    const size_t layer_stride = ssm_elems + (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1);
+    const float* sbase = reinterpret_cast<const float*>(src_f32.data());
+    float* dbase = reinterpret_cast<float*>(dst_bf16.data());
+    for (int64_t j = 0; j < n_layers; ++j) {
+        const float* srow = sbase + (size_t) j * layer_stride;
+        uint16_t* drow = reinterpret_cast<uint16_t*>(dbase + (size_t) j * layer_stride);
+        for (size_t i = 0; i < ssm_elems; ++i) drow[i] = host_f32_to_bf16_rn(srow[i]);
+        std::memset(drow + ssm_elems, 0, ssm_elems * sizeof(uint16_t));
+    }
+}
+#endif
+
 bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const ModelGeometry& g, std::string& error,
                      bool& staged) {
     staged = false;
@@ -544,7 +620,13 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         c.dev_tag = 0;
         // (a VRAM slot without the pinned buffer and stream - their allocation failed - has nowhere to copy to: plain copy)
         if (dsrc != nullptr && a.host != nullptr && a.stream != nullptr &&
+#ifdef STRATA_Q4_OPT
+            ((ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0)
+                 ? gdn_bf16_save_to_dev_f32(dsrc, ss, g, error)
+                 : copy(dsrc, ss.gdn_state, c.gdn.size(), error))) {   // device to device: fast
+#else
             copy(dsrc, ss.gdn_state, c.gdn.size(), error)) {   // device to device: fast
+#endif
             const auto q1 = std::chrono::steady_clock::now();
             if (slot_idx >= 0) {
                 VramSlots& v = vram_slots();
@@ -588,6 +670,10 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         const bool via_ring = conv_ckpt_pool_on() && c.gdn.size() >= (size_t(1) << 20) &&
                               dma_ring_d2h(dev, c.gdn.data(), ss.gdn_state, c.gdn.size(), error);
         if (!via_ring && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
+#ifdef STRATA_Q4_OPT
+        if (ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0 &&
+            !gdn_bf16_expand_host_inplace(c.gdn, ss, g, error)) return false;
+#endif
     }
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
@@ -652,6 +738,11 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         for (VramSlot& x : vram_slots().s)
             if (x.tag == c.dev_tag && x.dev == dev && x.n == c.gdn.size()) {
                 x.used = ++vram_slots().clock;
+#ifdef STRATA_Q4_OPT
+                if (ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0) {
+                    if (!gdn_bf16_restore_from_dev_f32(x.p, ss, g, error)) return false;
+                } else
+#endif
                 if (!copy(ss.gdn_state, x.p, c.gdn.size(), error)) return false;
                 from_slot = true;
                 break;
@@ -661,9 +752,28 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         conversation_checkpoint_join(c.gdn.data());
         int dev = 0;
         (void) cudaGetDevice(&dev);
+#ifdef STRATA_Q4_OPT
+        if (ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0) {
+            std::vector<uint8_t> packed;
+            gdn_bf16_pack_host_copy(c.gdn, packed, ss.gdn_alloc, g);
+            const bool via_ring = pool_opt && packed.size() >= (size_t(1) << 20) &&
+                                  dma_ring_h2d(dev, ss.gdn_state, packed.data(), packed.size(), error);
+            if (!via_ring && !copy(ss.gdn_state, packed.data(), packed.size(), error)) return false;
+            cudaStream_t pst = nullptr;
+            if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
+            if (cudaMemsetAsync(ss.gdn_bf16_parity, 0, (size_t) ss.gdn_alloc * sizeof(int32_t), pst) != cudaSuccess ||
+                cudaStreamSynchronize(pst) != cudaSuccess)
+                return fail(error, "bf16 parity zero failed");
+        } else {
+            const bool via_ring = pool_opt && c.gdn.size() >= (size_t(1) << 20) &&
+                                  dma_ring_h2d(dev, ss.gdn_state, c.gdn.data(), c.gdn.size(), error);
+            if (!via_ring && !copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
+        }
+#else
         const bool via_ring = pool_opt && c.gdn.size() >= (size_t(1) << 20) &&
                               dma_ring_h2d(dev, ss.gdn_state, c.gdn.data(), c.gdn.size(), error);
         if (!via_ring && !copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
+#endif
     }
     if (!copy(ss.ple_hist, c.ple.data(), c.ple.size(), error, pool_opt)) return false;
     const size_t n_qsa = owned_qsa(ss);
@@ -730,6 +840,12 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     auto acopy = [&](void* dst, const void* src, size_t bytes) { return copy(dst, src, bytes, error, queued); };
     if (!acopy(to.gdn_state, from.gdn_state, zf.gdn) ||
         !acopy(to.ple_hist, from.ple_hist, from.ple_hist ? zf.ple : 0)) return false;
+#ifdef STRATA_Q4_OPT
+    if (from.gdn_bf16_parity != nullptr && to.gdn_bf16_parity != nullptr && from.gdn_alloc > 0) {
+        if (!acopy(to.gdn_bf16_parity, from.gdn_bf16_parity, (size_t) from.gdn_alloc * sizeof(int32_t)))
+            return false;
+    }
+#endif
     for (size_t j = 0; j < owned_qsa(from); ++j) {
         const auto& a = owned(from, j);
         const auto& b = owned(to, j);
