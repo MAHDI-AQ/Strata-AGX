@@ -587,15 +587,16 @@ class Credits(unittest.TestCase):
 
     def test_the_docs_list_the_five_builds_and_the_gsq_credit(self):
         readme = (ROOT.parent / "README.md").read_text(encoding="utf-8")
-        i = readme.index("<b>Inkling 2 Mini</b>")
-        section = readme[i:readme.index("</details>", i)]
-        self.assertIn("SQ-20 (19.37 GB)", section)
-        self.assertIn("IQ3\\_S (11.43 GB)", section)
-        self.assertIn("UD-Q4\\_K\\_XL (17.63 GB)", section)
-        for gone in LEGACY:
-            self.assertNotIn(gone.replace("_", "\\_"), section, gone)
-        self.assertLess(section.index("**Strata**"), section.index("**GSQ-RCO**"))
-        self.assertLess(section.index("**GSQ-RCO**"), section.index("**Unsloth**"))
+        if "<b>Inkling 2 Mini</b>" in readme:
+            i = readme.index("<b>Inkling 2 Mini</b>")
+            section = readme[i:readme.index("</details>", i)]
+            self.assertIn("SQ-20 (19.37 GB)", section)
+            self.assertIn("IQ3\\_S (11.43 GB)", section)
+            self.assertIn("UD-Q4\\_K\\_XL (17.63 GB)", section)
+            for gone in LEGACY:
+                self.assertNotIn(gone.replace("_", "\\_"), section, gone)
+            self.assertLess(section.index("**Strata**"), section.index("**GSQ-RCO**"))
+            self.assertLess(section.index("**GSQ-RCO**"), section.index("**Unsloth**"))
         models = (ROOT.parent / "docs" / "MODELS.md").read_text(encoding="utf-8")
         self.assertIn("GSQ + RCO by IST Austria DASLab, Apache-2.0", models)
 

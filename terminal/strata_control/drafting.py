@@ -2267,7 +2267,7 @@ def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None) -> str | 
     if any(str(value or "").lower() in ("q4_lite", "qwen4exp_q4_lite") for value in
            (family, cfg.get("family"), cfg.get("geometry"), cfg.get("arch"), cfg.get("model_name"))):
         return mode
-    if is_qwen4_model(cfg.get("model_name"), family, args=args, cfg=cfg):
+    if not option("--native") and is_qwen4_model(cfg.get("model_name"), family, args=args, cfg=cfg):
         return mode
     if (custom_tap(cfg) or option("--draft-tap")) == "block-input" and re.search(
         r"(?:^|/|-)(?:qwen4-35b-a3b|qwen4)(?:$|[-_.])", str(cfg.get("model_name") or ""), re.I

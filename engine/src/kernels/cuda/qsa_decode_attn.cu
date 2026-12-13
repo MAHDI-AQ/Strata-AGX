@@ -1507,10 +1507,10 @@ __global__ void __launch_bounds__(THREADS, 4) attn_chunk_q4_fast_kernel(
 
 template <bool SPLIT_HEAD, bool WAVE_ALIGN = false>
 __global__ void __launch_bounds__(THREADS, 4) attn_chunk_slots_q4_fast_kernel(
-    const float* __restrict__ q, QsaAttnSlotPools ps, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
+    const float* __restrict__ q, STRATA_ATTN_GRID_CONSTANT QsaAttnSlotPtrs64 ps, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
     int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
     float* __restrict__ part_l, int n_chunks, int cap, long long scratch_stride) {
-    auto src = [&]() __attribute__((always_inline)) -> QsaAttnPools { return ps.p[blockIdx.z]; };
+    auto src = [&]() __attribute__((always_inline)) -> QsaAttnPools { return unpack_attn_slot<2>(ps.p[blockIdx.z]); };
     attn_chunk_q4_fast_body<SPLIT_HEAD, false, WAVE_ALIGN>(q, src, ids, step, n_kv_heads, page_size, scale,
                                                            part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
@@ -2454,15 +2454,18 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     const bool use64 = batch64 && n_q > kLegacyAttnSlots;
+    const bool need_compact = use64 || (!lane_cell && kv_mode == 2 && qsa_attn_fast_mode() > 0);
     QsaAttnLegacySlots legacy{};
     QsaAttnSlotPtrs64 compact{};
     for (int64_t z = 0; z < n_q; ++z) {
         const auto& p = pools.p[z];
-        if (!use64) { legacy.p[z] = p; continue; }
-        auto& d = compact.p[z];
-        d.k = kv_mode == 0 ? (const void*)p.k_pool : kv_mode == 2 ? (const void*)p.k_q4 : (const void*)p.k_q;
-        d.v = kv_mode == 0 ? (const void*)p.v_pool : kv_mode == 1 ? (const void*)p.v_q : (const void*)p.v_q4;
-        d.ks = p.k_scale; d.vs = p.v_scale; d.pages = p.page_table;
+        if (!use64) legacy.p[z] = p;
+        if (need_compact) {
+            auto& d = compact.p[z];
+            d.k = kv_mode == 0 ? (const void*)p.k_pool : kv_mode == 2 ? (const void*)p.k_q4 : (const void*)p.k_q;
+            d.v = kv_mode == 0 ? (const void*)p.v_pool : kv_mode == 1 ? (const void*)p.v_q : (const void*)p.v_q4;
+            d.ks = p.k_scale; d.vs = p.v_scale; d.pages = p.page_table;
+        }
     }
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
@@ -2479,21 +2482,21 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
             const dim3 grid_split(gx, (unsigned) (s.n_head_kv * 2), (unsigned) n_q);
             if (wave_align)
                 attn_chunk_slots_q4_fast_kernel<true, true><<<grid_split, THREADS, 0, st>>>(
-                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride);
             else
                 attn_chunk_slots_q4_fast_kernel<true><<<grid_split, THREADS, 0, st>>>(
-                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         } else {
             const dim3 grid_ns(gx, (unsigned) s.n_head_kv, (unsigned) n_q);
             if (wave_align)
                 attn_chunk_slots_q4_fast_kernel<false, true><<<grid_ns, THREADS, 0, st>>>(
-                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride);
             else
                 attn_chunk_slots_q4_fast_kernel<false><<<grid_ns, THREADS, 0, st>>>(
-                    q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                    q, compact, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
                     part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         }
     } else {

@@ -107,10 +107,35 @@ def alloc_aligned(size: int):
     return mmap.mmap(-1, size, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
 
 
+def _buf_write(buf, offset: int, data: bytes) -> None:
+    if isinstance(buf, int):
+        ctypes.memmove(buf + offset, data, len(data))
+    else:
+        buf[offset:offset + len(data)] = data
+
+
+def _buf_zero(buf, size: int) -> None:
+    if isinstance(buf, int):
+        ctypes.memset(buf, 0, size)
+    else:
+        buf[:size] = b"\x00" * size
+
+
+def _buf_mv(buf, size: int) -> memoryview:
+    if isinstance(buf, int):
+        return memoryview((ctypes.c_char * size).from_address(buf))
+    return memoryview(buf)[:size]
+
+
 def free_aligned(ptr):
     """Free aligned memory buffer."""
     if _lib and ptr:
         _lib.nvme_free_aligned(ptr)
+    elif ptr is not None and hasattr(ptr, "close"):
+        try:
+            ptr.close()
+        except BufferError:
+            pass
 
 
 def _bin_tokens_enabled() -> bool:
@@ -344,7 +369,7 @@ def write_session_checkpoint(session_id: str,
             fd = os.open(path, flags, 0o644)
             chunk = 4 * 1024 * 1024
             chunk_buf = alloc_aligned(chunk)
-            mv = (ctypes.c_char * chunk).from_address(chunk_buf)
+            mv = _buf_mv(chunk_buf, chunk)
             w = 0
             while w < total_size:
                 to_w = min(chunk, total_size - w)
@@ -358,8 +383,8 @@ def write_session_checkpoint(session_id: str,
         # Overwrite first 8MiB (HEADER_SIZE) with valid header
         fd_hdr = os.open(path, os.O_RDWR | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0))
         hdr_aligned = alloc_aligned(HEADER_SIZE)
-        ctypes.memmove(hdr_aligned, hdr_bytes, len(hdr_bytes))
-        mv_hdr = (ctypes.c_char * HEADER_SIZE).from_address(hdr_aligned)
+        _buf_write(hdr_aligned, 0, hdr_bytes)
+        mv_hdr = _buf_mv(hdr_aligned, HEADER_SIZE)
         os.pwrite(fd_hdr, mv_hdr, 0)
         os.close(fd_hdr)
         free_aligned(hdr_aligned)
@@ -373,9 +398,9 @@ def write_session_checkpoint(session_id: str,
             raw_ptr = alloc_aligned(total_size)
             managed = True
             if payload_buf and isinstance(payload_buf, (bytes, bytearray)):
-                ctypes.memmove(raw_ptr + HEADER_SIZE, payload_buf, min(len(payload_buf), payload_size))
+                _buf_write(raw_ptr, HEADER_SIZE, payload_buf[:min(len(payload_buf), payload_size)])
 
-        ctypes.memmove(raw_ptr, hdr_bytes, len(hdr_bytes))
+        _buf_write(raw_ptr, 0, hdr_bytes)
 
         try:
             if _lib:
@@ -389,7 +414,7 @@ def write_session_checkpoint(session_id: str,
                 t0 = time.time()
                 flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0)
                 fd = os.open(path, flags, 0o644)
-                mv = (ctypes.c_char * total_size).from_address(raw_ptr)
+                mv = _buf_mv(raw_ptr, total_size)
                 os.write(fd, mv)
                 os.close(fd)
                 t1 = time.time()
@@ -401,11 +426,11 @@ def write_session_checkpoint(session_id: str,
     if trailer_aligned_len > 0:
         tr_buf = alloc_aligned(trailer_aligned_len)
         try:
-            ctypes.memset(tr_buf, 0, trailer_aligned_len)
-            ctypes.memmove(tr_buf, trailer_bytes, len(trailer_bytes))
+            _buf_zero(tr_buf, trailer_aligned_len)
+            _buf_write(tr_buf, 0, trailer_bytes)
             fd_tr = os.open(path, os.O_RDWR | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0))
             try:
-                mv_tr = (ctypes.c_char * trailer_aligned_len).from_address(tr_buf)
+                mv_tr = _buf_mv(tr_buf, trailer_aligned_len)
                 os.pwrite(fd_tr, mv_tr, total_size)
             finally:
                 os.close(fd_tr)
@@ -464,7 +489,7 @@ def read_session_checkpoint(session_id: str,
             fd = os.open(path, flags)
             chunk = 4 * 1024 * 1024
             chunk_buf = alloc_aligned(chunk)
-            mv = (ctypes.c_char * chunk).from_address(chunk_buf)
+            mv = _buf_mv(chunk_buf, chunk)
             r = 0
             while r < direct_size:
                 to_r = min(chunk, direct_size - r)
@@ -487,7 +512,7 @@ def read_session_checkpoint(session_id: str,
             t0 = time.time()
             flags = os.O_RDONLY | getattr(os, "O_DIRECT", 0) | getattr(os, "O_NOATIME", 0)
             fd = os.open(path, flags)
-            mv = (ctypes.c_char * direct_size).from_address(raw_ptr)
+            mv = _buf_mv(raw_ptr, direct_size)
             os.readinto(fd, mv)
             os.close(fd)
             t1 = time.time()
