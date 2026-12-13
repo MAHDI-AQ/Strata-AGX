@@ -2,6 +2,9 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "strata/core/emulate.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
@@ -776,6 +779,14 @@ Gemm::~Gemm() {
         if (e.d) (void) cudaFree(e.d);
         if (e.scale_w) (void) cudaFree(e.scale_w);
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    for (W8IEntry& e : w8i_) {
+        if (e.d) (void) cudaFree(e.d);
+        if (e.scale_w) (void) cudaFree(e.scale_w);
+    }
+    if (d_x_i8_) (void) cudaFree(d_x_i8_);
+    if (d_sx_i8_) (void) cudaFree(d_sx_i8_);
+#endif
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
     for (void* e : side_ready_)
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
@@ -2307,6 +2318,219 @@ bool is_sticky_fatal_cuda_error(cudaError_t e) {
     }
 }
 
+
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+__device__ __forceinline__ uint2 pack8_half_to_i8(const uint4& v, float inv) {
+    const half2* h2 = reinterpret_cast<const half2*>(&v);
+    const float2 f0 = __half22float2(h2[0]);
+    const float2 f1 = __half22float2(h2[1]);
+    const float2 f2 = __half22float2(h2[2]);
+    const float2 f3 = __half22float2(h2[3]);
+    const int q0 = max(-127, min(127, __float2int_rn(f0.x * inv)));
+    const int q1 = max(-127, min(127, __float2int_rn(f0.y * inv)));
+    const int q2 = max(-127, min(127, __float2int_rn(f1.x * inv)));
+    const int q3 = max(-127, min(127, __float2int_rn(f1.y * inv)));
+    const int q4 = max(-127, min(127, __float2int_rn(f2.x * inv)));
+    const int q5 = max(-127, min(127, __float2int_rn(f2.y * inv)));
+    const int q6 = max(-127, min(127, __float2int_rn(f3.x * inv)));
+    const int q7 = max(-127, min(127, __float2int_rn(f3.y * inv)));
+    const uint32_t lo = (static_cast<uint32_t>(q0) & 0xFFu) |
+                        ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+                        ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+                        ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+    const uint32_t hi = (static_cast<uint32_t>(q4) & 0xFFu) |
+                        ((static_cast<uint32_t>(q5) & 0xFFu) << 8) |
+                        ((static_cast<uint32_t>(q6) & 0xFFu) << 16) |
+                        ((static_cast<uint32_t>(q7) & 0xFFu) << 24);
+    return make_uint2(lo, hi);
+}
+
+// Per-row symmetric INT8 quantizer for FP16 weights (R=N, ld=K) and FP16 activations (R=T, ld=ldx).
+// Exact scale: d_scale[r] = max_abs / 127.0f; q = clamp(rint(x * 127.0f / max_abs), -127, 127).
+__global__ void __launch_bounds__(256) f16_per_row_quantize_i8_kernel(
+    const half* __restrict__ src, int8_t* __restrict__ dst, float* __restrict__ d_scale,
+    int64_t R, int64_t K, int64_t ld) {
+    const int64_t r = (int64_t) blockIdx.x;
+    if (r >= R) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    const half* row_in = src + r * ld;
+    int8_t* row_out = dst + r * K;
+    const bool can_vec = ((reinterpret_cast<uintptr_t>(row_in) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(row_out) & 7u) == 0) &&
+                         ((K & 7) == 0);
+    const bool reg_cached = can_vec && (K <= 4096);
+
+    uint4 reg_v0{}, reg_v1{};
+    float local_max = 0.0f;
+    if (reg_cached) {
+        const int64_t K_vec = K / 8;
+        const uint4* in_v = reinterpret_cast<const uint4*>(row_in);
+        if (tid < K_vec) {
+            reg_v0 = in_v[tid];
+            const half2* h2 = reinterpret_cast<const half2*>(&reg_v0);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f2 = __half22float2(h2[j]);
+                local_max = fmaxf(local_max, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+            }
+        }
+        if (tid + 256 < K_vec) {
+            reg_v1 = in_v[tid + 256];
+            const half2* h2 = reinterpret_cast<const half2*>(&reg_v1);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f2 = __half22float2(h2[j]);
+                local_max = fmaxf(local_max, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+            }
+        }
+    } else if (can_vec) {
+        const int64_t K_vec = K / 8;
+        const uint4* in_v = reinterpret_cast<const uint4*>(row_in);
+        for (int64_t i = tid; i < K_vec; i += blockDim.x) {
+            const uint4 v = in_v[i];
+            const half2* h2 = reinterpret_cast<const half2*>(&v);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f2 = __half22float2(h2[j]);
+                local_max = fmaxf(local_max, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+            }
+        }
+    } else {
+        for (int64_t k = tid; k < K; k += blockDim.x) {
+            local_max = fmaxf(local_max, fabsf(__half2float(row_in[k])));
+        }
+    }
+
+    local_max = warpReduceMax(local_max);
+    __shared__ float s_warp_max[8];
+    __shared__ float s_inv;
+    if (lane == 0) s_warp_max[wid] = local_max;
+    __syncthreads();
+
+    if (wid == 0) {
+        float row_max = (lane < 8) ? s_warp_max[lane] : 0.0f;
+        row_max = warpReduceMax(row_max);
+        if (lane == 0) {
+            d_scale[r] = row_max * (1.0f / 127.0f);
+            s_inv = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    if (reg_cached) {
+        const int64_t K_vec = K / 8;
+        uint2* out_v = reinterpret_cast<uint2*>(row_out);
+        if (tid < K_vec) out_v[tid] = pack8_half_to_i8(reg_v0, inv);
+        if (tid + 256 < K_vec) out_v[tid + 256] = pack8_half_to_i8(reg_v1, inv);
+    } else if (can_vec) {
+        const int64_t K_vec = K / 8;
+        const uint4* in_v = reinterpret_cast<const uint4*>(row_in);
+        uint2* out_v = reinterpret_cast<uint2*>(row_out);
+        for (int64_t i = tid; i < K_vec; i += blockDim.x) {
+            out_v[i] = pack8_half_to_i8(in_v[i], inv);
+        }
+    } else {
+        for (int64_t k = tid; k < K; k += blockDim.x) {
+            const int q = max(-127, min(127, __float2int_rn(__half2float(row_in[k]) * inv)));
+            row_out[k] = static_cast<int8_t>(q);
+        }
+    }
+}
+
+// In-place INT32 accumulator -> FP32 output epilogue: Y[t, n] = float(acc_i32[t, n]) * (s_x[t] * s_w[n]).
+__global__ void __launch_bounds__(256) y_i32_to_f32_scale_inplace_kernel(
+    float* __restrict__ Y, const float* __restrict__ d_sx, const float* __restrict__ d_sw,
+    int64_t T, int64_t N, int64_t ldy) {
+    const int64_t t = (int64_t) blockIdx.x;
+    if (t >= T) return;
+
+    const float sx = d_sx[t];
+    float* row_y = Y + t * ldy;
+    const bool can_vec = ((reinterpret_cast<uintptr_t>(row_y) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(d_sw) & 15u) == 0) &&
+                         ((N & 3) == 0);
+    if (can_vec) {
+        const int64_t N_vec = N / 4;
+        const int4* acc_v = reinterpret_cast<const int4*>(row_y);
+        const float4* sw_v = reinterpret_cast<const float4*>(d_sw);
+        float4* y_v = reinterpret_cast<float4*>(row_y);
+        for (int64_t i = threadIdx.x; i < N_vec; i += blockDim.x) {
+            const int4 iv = acc_v[i];
+            const float4 w = sw_v[i];
+            float4 ov;
+            ov.x = static_cast<float>(iv.x) * (sx * w.x);
+            ov.y = static_cast<float>(iv.y) * (sx * w.y);
+            ov.z = static_cast<float>(iv.z) * (sx * w.z);
+            ov.w = static_cast<float>(iv.w) * (sx * w.w);
+            y_v[i] = ov;
+        }
+    } else {
+        int32_t* row_acc = reinterpret_cast<int32_t*>(row_y);
+        for (int64_t n = threadIdx.x; n < N; n += blockDim.x) {
+            row_y[n] = static_cast<float>(row_acc[n]) * (sx * d_sw[n]);
+        }
+    }
+}
+
+// Staged INT32 accumulator (stride N in y_tmp) -> FP32 output (stride ldy), supporting beta == 0 and beta != 0.
+__global__ void __launch_bounds__(256) y_i32_to_f32_scale_copy_accum_kernel(
+    float* __restrict__ Y, const int32_t* __restrict__ acc_tmp,
+    const float* __restrict__ d_sx, const float* __restrict__ d_sw,
+    int64_t T, int64_t N, int64_t ldy, float beta) {
+    const int64_t t = (int64_t) blockIdx.x;
+    if (t >= T) return;
+
+    const float sx = d_sx[t];
+    float* row_y = Y + t * ldy;
+    const int32_t* row_acc = acc_tmp + t * N;
+    const bool can_vec = ((reinterpret_cast<uintptr_t>(row_y) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(row_acc) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(d_sw) & 15u) == 0) &&
+                         ((N & 3) == 0);
+    if (can_vec) {
+        const int64_t N_vec = N / 4;
+        const int4* acc_v = reinterpret_cast<const int4*>(row_acc);
+        const float4* sw_v = reinterpret_cast<const float4*>(d_sw);
+        float4* y_v = reinterpret_cast<float4*>(row_y);
+        if (beta == 0.0f) {
+            for (int64_t i = threadIdx.x; i < N_vec; i += blockDim.x) {
+                const int4 iv = acc_v[i];
+                const float4 w = sw_v[i];
+                float4 ov;
+                ov.x = static_cast<float>(iv.x) * (sx * w.x);
+                ov.y = static_cast<float>(iv.y) * (sx * w.y);
+                ov.z = static_cast<float>(iv.z) * (sx * w.z);
+                ov.w = static_cast<float>(iv.w) * (sx * w.w);
+                y_v[i] = ov;
+            }
+        } else {
+            for (int64_t i = threadIdx.x; i < N_vec; i += blockDim.x) {
+                const int4 iv = acc_v[i];
+                const float4 w = sw_v[i];
+                float4 yv = y_v[i];
+                yv.x = beta * yv.x + static_cast<float>(iv.x) * (sx * w.x);
+                yv.y = beta * yv.y + static_cast<float>(iv.y) * (sx * w.y);
+                yv.z = beta * yv.z + static_cast<float>(iv.z) * (sx * w.z);
+                yv.w = beta * yv.w + static_cast<float>(iv.w) * (sx * w.w);
+                y_v[i] = yv;
+            }
+        }
+    } else if (beta == 0.0f) {
+        for (int64_t n = threadIdx.x; n < N; n += blockDim.x) {
+            row_y[n] = static_cast<float>(row_acc[n]) * (sx * d_sw[n]);
+        }
+    } else {
+        for (int64_t n = threadIdx.x; n < N; n += blockDim.x) {
+            row_y[n] = beta * row_y[n] + static_cast<float>(row_acc[n]) * (sx * d_sw[n]);
+        }
+    }
+}
+#endif
 } // namespace
 
 static bool gdn_qkvz_on() {
@@ -2793,6 +3017,202 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
     }
     return false;
 }
+
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+bool Gemm::int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_scale_w, float* Y,
+                        int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx,
+                        PrefillFp8Activation* act_ticket) {
+    if (T <= 0 || N <= 0 || K <= 0) return false;
+    if ((N & 3) != 0 || (K & 3) != 0) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldx <= 0) ldx = K;
+    if (!lt_handle_ || !lt_pref_) return false;
+    if (dev_ >= 0) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev_) return false;
+    }
+
+    const bool pad_t = ((T & 15) != 0);
+    const int64_t T_pad = pad_t ? ((T + 15) / 16) * 16 : T;
+
+    static constexpr int64_t kXI8TailGuardBytes = 64ll << 10;
+    const int64_t want_bytes = T_pad * K;
+    if (d_x_i8_bytes_ < want_bytes) {
+        if (stream_capturing(stream_)) return false;
+        if (d_x_i8_) {
+            (void) cudaStreamSynchronize((cudaStream_t) stream_);
+            (void) cudaFree(d_x_i8_);
+        }
+        d_x_i8_ = nullptr;
+        d_x_i8_bytes_ = 0;
+        x_i8_padded_ = false;
+        ++x_i8_gen_;
+        const int64_t alloc_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+        if (cudaMalloc((void**) &d_x_i8_, (size_t) alloc_bytes + (size_t) kXI8TailGuardBytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d_x_i8_ = nullptr;
+            return false;
+        }
+        (void) cudaMemsetAsync(d_x_i8_ + alloc_bytes, 0, (size_t) kXI8TailGuardBytes, (cudaStream_t) stream_);
+        d_x_i8_bytes_ = alloc_bytes;
+    }
+
+    if (d_sx_i8_cap_ < (size_t) T_pad) {
+        if (stream_capturing(stream_)) return false;
+        if (d_sx_i8_) {
+            (void) cudaStreamSynchronize((cudaStream_t) stream_);
+            (void) cudaFree(d_sx_i8_);
+        }
+        d_sx_i8_ = nullptr;
+        d_sx_i8_cap_ = 0;
+        x_i8_padded_ = false;
+        ++x_i8_gen_;
+        static constexpr size_t kScaleGuardBytes = 4096u;
+        const size_t alloc_elems = std::max<size_t>((size_t) T_pad, 4096u);
+        const size_t usable_bytes = alloc_elems * sizeof(float);
+        if (cudaMalloc((void**) &d_sx_i8_, usable_bytes + kScaleGuardBytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d_sx_i8_ = nullptr;
+            return false;
+        }
+        (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_sx_i8_) + usable_bytes, 0,
+                               kScaleGuardBytes, (cudaStream_t) stream_);
+        d_sx_i8_cap_ = alloc_elems;
+    }
+
+    const bool ticket_reuse = act_ticket != nullptr &&
+                              act_ticket->matches_i8(X, T, K, ldx, x_i8_gen_);
+    if (!ticket_reuse) {
+        ++x_i8_gen_;
+        x_i8_padded_ = false;
+        f16_per_row_quantize_i8_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
+            (const half*) X, d_x_i8_, d_sx_i8_, T, K, ldx);
+        if (act_ticket != nullptr) {
+            act_ticket->i8_X = X;
+            act_ticket->i8_T = T;
+            act_ticket->i8_K = K;
+            act_ticket->i8_ldx = ldx;
+            act_ticket->x_i8_gen = x_i8_gen_;
+            act_ticket->i8_valid = true;
+        }
+    }
+    if (pad_t && (!ticket_reuse || !x_i8_padded_)) {
+        (void) cudaMemsetAsync(d_x_i8_ + T * K, 0, (size_t) (T_pad - T) * (size_t) K, (cudaStream_t) stream_);
+        (void) cudaMemsetAsync(d_sx_i8_ + T, 0, (size_t) (T_pad - T) * sizeof(float), (cudaStream_t) stream_);
+        x_i8_padded_ = true;
+    }
+
+    const bool need_tmp = pad_t || (beta != 0.0f) || ((ldy & 3) != 0);
+    void* matmul_y = Y;
+    int64_t c_ldy = ldy;
+    if (need_tmp) {
+        static constexpr size_t kYTmpTailGuardBytes = 64u << 10;
+        const size_t need_bytes = (size_t) T_pad * (size_t) N * sizeof(int32_t);
+        if (y_tmp_bytes_ < need_bytes) {
+            if (stream_capturing(stream_)) return false;
+            if (y_tmp_) {
+                (void) cudaStreamSynchronize((cudaStream_t) stream_);
+                (void) cudaFree(y_tmp_);
+            }
+            y_tmp_ = nullptr;
+            y_tmp_bytes_ = 0;
+            if (cudaMalloc((void**) &y_tmp_, need_bytes + kYTmpTailGuardBytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                y_tmp_ = nullptr;
+                return false;
+            }
+            (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(y_tmp_) + need_bytes, 0,
+                                   kYTmpTailGuardBytes, (cudaStream_t) stream_);
+            y_tmp_bytes_ = need_bytes;
+        }
+        matmul_y = y_tmp_;
+        c_ldy = N;
+    }
+
+    cublasLtMatmulDescOpaque_t opDesc;
+    cublasLtMatmulDescInit(&opDesc, CUBLAS_COMPUTE_32I, CUDA_R_32I);
+    cublasOperation_t opA = CUBLAS_OP_T;
+    cublasOperation_t opB = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+    cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+
+    cublasLtMatrixLayoutOpaque_t aLayout, bLayout, cLayout;
+    cublasLtMatrixLayoutInit(&aLayout, CUDA_R_8I, (uint64_t) K, (uint64_t) N, (int64_t) K);
+    cublasLtMatrixLayoutInit(&bLayout, CUDA_R_8I, (uint64_t) K, (uint64_t) T_pad, (int64_t) K);
+    cublasLtMatrixLayoutInit(&cLayout, CUDA_R_32I, (uint64_t) N, (uint64_t) T_pad, (int64_t) c_ldy);
+
+    const I8AlgoKey key{N, K, c_ldy, T_pad};
+    AlgoCacheVal cached_algo{{}, 0, false, false};
+    auto it = lt_i8_plans_.find(key);
+    if (it != lt_i8_plans_.end()) {
+        if (it->second.valid && it->second.workspace_bytes <= ws_bytes_) {
+            cached_algo = it->second;
+        }
+    } else {
+        cublasLtMatmulHeuristicResult_t found[4];
+        int returned = 0;
+        const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+            (cublasLtHandle_t) lt_handle_, &opDesc, &aLayout, &bLayout, &cLayout, &cLayout,
+            (cublasLtMatmulPreference_t) lt_pref_, 4, found, &returned);
+        if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
+            for (int i = 0; i < returned; ++i) {
+                if (found[i].state == CUBLAS_STATUS_SUCCESS && found[i].workspaceSize <= ws_bytes_) {
+                    cached_algo.workspace_bytes = found[i].workspaceSize;
+                    std::memcpy(cached_algo.algo_data, &found[i].algo, sizeof(cublasLtMatmulAlgo_t));
+                    cached_algo.valid = true;
+                    break;
+                }
+            }
+        }
+        lt_i8_plans_[key] = cached_algo;
+    }
+
+    if (!cached_algo.valid) return false;
+
+    const cudaError_t pre_err = cudaPeekAtLastError();
+    if (is_sticky_fatal_cuda_error(pre_err)) {
+        std::fprintf(stderr,
+            "strata int8 prefill: sticky fatal CUDA error before cublasLtMatmul: %d (%s) "
+            "(dev=%d T=%lld T_pad=%lld N=%lld K=%lld ldy=%lld c_ldy=%lld)\n",
+            (int) pre_err, cudaGetErrorString(pre_err), dev_,
+            (long long) T, (long long) T_pad, (long long) N, (long long) K, (long long) ldy, (long long) c_ldy);
+        std::fflush(stderr);
+        std::exit(1);
+    }
+
+    const int32_t alpha_i32 = 1;
+    const int32_t beta_i32 = 0;
+    cublasLtMatmulAlgo_t algo;
+    std::memcpy(&algo, cached_algo.algo_data, sizeof(cublasLtMatmulAlgo_t));
+    const cublasStatus_t mst = cublasLtMatmul(
+        (cublasLtHandle_t) lt_handle_, &opDesc,
+        &alpha_i32, W8I, &aLayout,
+        d_x_i8_, &bLayout,
+        &beta_i32, matmul_y, &cLayout,
+        matmul_y, &cLayout,
+        &algo, workspace_, ws_bytes_, (cudaStream_t) stream_);
+    if (mst != CUBLAS_STATUS_SUCCESS) {
+        const cudaError_t post_err = cudaPeekAtLastError();
+        if (is_sticky_fatal_cuda_error(post_err)) {
+            std::fprintf(stderr,
+                "strata int8 prefill: sticky fatal CUDA error after cublasLtMatmul: %d (%s)\n",
+                (int) post_err, cudaGetErrorString(post_err));
+            std::fflush(stderr);
+            std::exit(1);
+        }
+        return false;
+    }
+
+    if (!need_tmp) {
+        y_i32_to_f32_scale_inplace_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
+            Y, d_sx_i8_, d_scale_w, T, N, ldy);
+    } else {
+        y_i32_to_f32_scale_copy_accum_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(
+            Y, reinterpret_cast<const int32_t*>(y_tmp_), d_sx_i8_, d_scale_w, T, N, ldy, beta);
+    }
+    return true;
+}
+#endif
 #endif
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -3371,6 +3791,138 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
     }
 #undef STRATA_W8_AUTO_RESERVE_BYTES
+
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    // C-PF1 (STRATA_QWEN4_PF_W8I8=1, opt-in): Zone-2 (fb <= total_bytes + 1,400 MiB, reserve 800 MiB) hybrid dense
+    // prefill cache: per-row INT8 (CUBLAS_COMPUTE_32I) on RMSNorm-input N > K projections + exact FP16 on K >= N
+    // output projections. =2 diagnostic caches all dense shapes in W8I8.
+    if (w8i_mode_ < 0) {
+        if (!strata::core::q4_opt_enabled()) {
+            w8i_mode_ = 0;
+        } else {
+            const char* v = std::getenv("STRATA_QWEN4_PF_W8I8");
+            w8i_mode_ = (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+            if (w8i_mode_ < 0 || w8i_mode_ > 2) w8i_mode_ = 0;
+        }
+    }
+    if (w8i_mode_ > 0 && w8_dev_ok) {
+        bool in_w8 = false;
+        for (const W8Entry& e : w8_) {
+            if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
+                in_w8 = true;
+                break;
+            }
+        }
+        if (!in_w8 && N * K <= scratch_elems_) {
+            const bool want_w8i = (w8i_mode_ == 2) || (N > K);
+            const bool shape_i8_ok = N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0);
+            if (want_w8i && shape_i8_ok) {
+                int8_t* cw8i = nullptr;
+                float* d_scale_w = nullptr;
+                for (const W8IEntry& e : w8i_) {
+                    if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
+                        cw8i = e.d;
+                        d_scale_w = e.scale_w;
+                        break;
+                    }
+                }
+                static constexpr int64_t kW8IDataGuardBytes = 64ll << 10;
+                static constexpr int64_t kW8IScaleGuardBytes = 4ll << 10;
+                const int64_t bytes = N * K;
+                const int64_t scale_bytes = N * (int64_t) sizeof(float);
+                const int64_t logical_bytes = bytes + scale_bytes;
+                const int64_t alloc_bytes = bytes + kW8IDataGuardBytes;
+                const int64_t alloc_scale_bytes = scale_bytes + kW8IScaleGuardBytes;
+                const int64_t total_bytes = alloc_bytes + alloc_scale_bytes;
+                if (cw8i == nullptr && !w8i_frozen_ && logical_bytes >= w8_min_weight_bytes &&
+                    !stream_capturing_safe(stream_)) {
+                    size_t fb = 0, tb = 0;
+                    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                        const bool in_zone2 = w8i_ignore_zone2_ ||
+                            (fb <= (size_t) total_bytes + (size_t) kW8AutoReserve);
+                        const int64_t eff_w8i_reserve = w8i_ignore_zone2_ ? (64ll << 20) : kW8IReserve;
+                        if (in_zone2 && fb > (size_t) total_bytes + (size_t) eff_w8i_reserve) {
+                            if (cudaMalloc((void**) &cw8i, (size_t) alloc_bytes) == cudaSuccess &&
+                                cudaMalloc((void**) &d_scale_w, (size_t) alloc_scale_bytes) == cudaSuccess) {
+                                (void) cudaMemsetAsync(cw8i + bytes, 0, (size_t) kW8IDataGuardBytes, (cudaStream_t) stream_);
+                                (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_scale_w) + scale_bytes, 0,
+                                                       (size_t) kW8IScaleGuardBytes, (cudaStream_t) stream_);
+                                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                                f16_per_row_quantize_i8_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
+                                    (const half*) scratch_, cw8i, d_scale_w, N, K, K);
+                                if (side_scratch_) {
+                                    (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                                }
+                                w8i_.push_back({W_blocks, ggml_type, N, K, cw8i, d_scale_w, total_bytes});
+                                w8i_used_ += total_bytes;
+                                if (!w8i_logged_) {
+                                    w8i_logged_ = true;
+                                    std::fprintf(stderr,
+                                        "strata prefill: Zone-2 hybrid W8I8+W16 dense cache active "
+                                        "(dev=%d, mode=%d, reserve=%lld MiB; STRATA_QWEN4_PF_W8I8=0 turns it off)\n",
+                                        dev_, w8i_mode_, (long long) (kW8IReserve >> 20));
+                                }
+                            } else {
+                                (void) cudaGetLastError();
+                                if (cw8i) { (void) cudaFree(cw8i); cw8i = nullptr; }
+                                if (d_scale_w) { (void) cudaFree(d_scale_w); d_scale_w = nullptr; }
+                                if (w8i_used_ + w16_used_ > 0) w8i_frozen_ = true;
+                            }
+                        } else if (in_zone2 && fb <= (size_t) kW8IReserve + (size_t) (8ll << 20)) {
+                            w8i_frozen_ = true;
+                        }
+                    }
+                }
+                if (cw8i != nullptr && T >= pf_fp8_min_t()) {
+                    if (int8_per_row(X, cw8i, d_scale_w, Y, T, N, K, ldy, beta, ldx, act_ticket)) return;
+                }
+            } else if (!want_w8i) {
+                uint16_t* cw = nullptr;
+                for (const W16Entry& e : w16_) {
+                    if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
+                        cw = e.d;
+                        break;
+                    }
+                }
+                const int64_t bytes = N * K * 2;
+                const int64_t logical_1b_bytes = N * K;
+                if (cw == nullptr && !w8i_frozen_ && logical_1b_bytes >= w8_min_weight_bytes &&
+                    !stream_capturing_safe(stream_)) {
+                    size_t fb = 0, tb = 0;
+                    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                        const bool in_zone2 = w8i_ignore_zone2_ ||
+                            (fb <= (size_t) bytes + (size_t) kW8AutoReserve);
+                        const int64_t eff_w16_reserve = w8i_ignore_zone2_ ? (64ll << 20) : kW8IReserve;
+                        if (in_zone2 && fb > (size_t) bytes + (size_t) eff_w16_reserve) {
+                            if (cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
+                                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
+                                w16_.push_back({W_blocks, ggml_type, N, K, cw});
+                                w16_used_ += bytes;
+                                if (!w8i_logged_) {
+                                    w8i_logged_ = true;
+                                    std::fprintf(stderr,
+                                        "strata prefill: Zone-2 hybrid W8I8+W16 dense cache active "
+                                        "(dev=%d, mode=%d, reserve=%lld MiB; STRATA_QWEN4_PF_W8I8=0 turns it off)\n",
+                                        dev_, w8i_mode_, (long long) (kW8IReserve >> 20));
+                                }
+                            } else {
+                                (void) cudaGetLastError();
+                                cw = nullptr;
+                                if (w8i_used_ + w16_used_ > 0) w8i_frozen_ = true;
+                            }
+                        } else if (in_zone2 && fb <= (size_t) kW8IReserve + (size_t) (8ll << 20)) {
+                            w8i_frozen_ = true;
+                        }
+                    }
+                }
+                if (cw != nullptr) {
+                    f16(X, cw, Y, T, N, K, ldy, beta);
+                    return;
+                }
+            }
+        }
+    }
+#endif
 
     // The FP16 weight kept on the device after its first dequant.  NOT bit-exact against the uncached sliced form on every
     // card (see the default below): off unless STRATA_PF_W16_CACHE_MIB is set.  When on it is sized by the card, never by the user.  It takes only VRAM nobody else holds: a weight is
