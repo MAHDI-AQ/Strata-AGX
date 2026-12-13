@@ -70558,6 +70558,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_PF_F16A_FAST",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/moe_fused_iq.cu",
+          "line": 4568,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": "0",
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0, T>=256 only): accelerates native_f16a_opt_kernel across all 5 signed IQ formats with 2 CTAs/SM and sgrid in SMEM (=1: 0-ULP bit-exact single-buffered wt for non-IQ3_XXS formats; =2: sm_89 330 TFLOPS FP8 E4M3 TC with in-place per-row scaled Down, Suite A KL==0.0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_PF_F16A_OPT",
       "backends": [
         "cuda-hip"
@@ -70798,6 +70831,52 @@
       "status": "opt-in",
       "owner": "",
       "note": "Opt-in (q4_lite CUDA, default 0): routes GPU 3 dense prefill weights (including K>=N ssm_out and attn_output) onto per-row INT8 TC (w8i_ mode=2, KL==0.0) while respecting the 800 MiB VRAM reserve floor.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PF_W8I8_T256",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/gemm.cu",
+          "line": 3881,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": "0",
+      "engine_sets": [
+        {
+          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
+          "line": 346
+        },
+        {
+          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
+          "line": 355
+        },
+        {
+          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
+          "line": 430
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): route T>=256 dense prefill GEMMs (N>K + K>=N) onto 660 TOPS INT8 TC (w8i_mode=2, 800 MiB VRAM floor) across all GPUs while keeping T<256 (Suite A) 0-ULP bit-identical to baseline (=1 reserves Zone-2 w16_ VRAM for W8I8; =2 retains w16_).",
       "retire_after": "",
       "retired_in": ""
     },
