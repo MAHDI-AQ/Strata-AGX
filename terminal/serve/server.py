@@ -5884,7 +5884,7 @@ class StrataEngine:
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         self._pre_admit_nvme(list(ids), cancel)
         nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
-        if getattr(self.sampling_keys, "__func__", None) is StrataEngine.sampling_keys:
+        if self.sampling_keys is StrataEngine.sampling_keys:
             _skeys = self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))
         else:
             _skeys = self.sampling_keys(sampling or {})
