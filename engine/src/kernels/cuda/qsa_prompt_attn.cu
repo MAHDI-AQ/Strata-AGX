@@ -2407,6 +2407,20 @@ struct SmemQ4F16Tc {
     return on;
 }
 
+// Minimum n_q to dispatch prompt_attn_q4_f16tc_kernel (V3_WARPS = 4 queries/CTA; below V3_MIN_Q = 256 CTAs
+// under-fill sm_89's 128 SMs and are slower than launch<4>, while also keeping short prompts bit-identical to launch<4>).
+[[maybe_unused]] inline int64_t q4_pa_fp16_tc_min_nq() {
+    static const int64_t v = []() -> int64_t {
+        const char* e = std::getenv("STRATA_Q4_PA_FP16_TC_MIN_NQ");
+        if (e == nullptr || *e == '\0') return V3_MIN_Q;
+        char* end = nullptr;
+        const long long parsed = std::strtoll(e, &end, 10);
+        if (end == e || *end != '\0' || parsed < 1) return V3_MIN_Q;
+        return (int64_t) parsed;
+    }();
+    return v;
+}
+
 [[maybe_unused]] __device__ __forceinline__ uint32_t hsub2_q4tc(uint32_t a, uint32_t b) {
 #if STRATA_PA_SM80
     uint32_t r;
@@ -2840,6 +2854,7 @@ bool launch_q4_f16tc(const float* q, const QsaAttnPools& pools, const int32_t* i
         (void) qf; (void) o16; (void) ld16;
         return false;
     } else {
+        if (n_q < q4_pa_fp16_tc_min_nq()) return false;
         if ((((uintptr_t) q | (uintptr_t) pools.k_q4 | (uintptr_t) pools.v_q4) & 15u) != 0)
             return false;
         if constexpr (GATE) {
