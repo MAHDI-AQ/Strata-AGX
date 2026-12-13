@@ -724,11 +724,73 @@ bool prompt_f16() {
 // A padded X (ldx > K) no kernel took: its rows copied to a contiguous FP16 buffer of stride K.  Grown, never shrunk
 // (one buffer per Gemm; a padded X only arrives from STRATA_PF_PAD's producers).  One 2-D copy: the same values, and
 // the ordinary paths below then read them exactly as if the producer had written them unpadded.
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+static bool pf_pool_barriers_enabled() {
+    if (!strata::core::q4_opt_enabled()) return false;
+    const char* v = std::getenv("STRATA_QWEN4_PF_POOL_BARRIERS");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+void Gemm::retire_or_free_(void* p, bool no_free) {
+    if (p == nullptr) return;
+    if (no_free) {
+        retired_ptrs_.push_back(p);
+        return;
+    }
+    if (stream_ != nullptr) (void) cudaStreamSynchronize((cudaStream_t) stream_);
+    (void) cudaFree(p);
+}
+void Gemm::flush_retired_() {
+    if (retired_ptrs_.empty()) return;
+    if (stream_ != nullptr) (void) cudaStreamSynchronize((cudaStream_t) stream_);
+    for (void* p : retired_ptrs_) {
+        if (p != nullptr) (void) cudaFree(p);
+    }
+    retired_ptrs_.clear();
+}
+uint16_t* Gemm::req8_scratch_for(int64_t elements, bool no_free, std::string& err) {
+    if (elements <= 0) return req8_scratch_;
+    if (elements > req8_scratch_cap_) {
+        if (req8_scratch_ != nullptr) {
+            retire_or_free_(req8_scratch_, no_free);
+            req8_scratch_ = nullptr;
+            req8_scratch_cap_ = 0;
+        }
+        const size_t bytes = (size_t) elements * sizeof(uint16_t);
+        if (cudaMalloc((void**) &req8_scratch_, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            req8_scratch_ = nullptr;
+            if (!retired_ptrs_.empty()) {
+                flush_retired_();
+                if (cudaMalloc((void**) &req8_scratch_, bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    req8_scratch_ = nullptr;
+                    err = "prefill: the STRATA_HC_REQ8 scratch";
+                    return nullptr;
+                }
+            } else {
+                err = "prefill: the STRATA_HC_REQ8 scratch";
+                return nullptr;
+            }
+        }
+        req8_scratch_cap_ = elements;
+    }
+    return req8_scratch_;
+}
+#endif
+
 const uint16_t* Gemm::unpad_x(const uint16_t* X, int64_t T, int64_t K, int64_t ldx) {
     if (X == nullptr || T <= 0 || K <= 0 || ldx <= K) return nullptr;
     const int64_t need = T * K;
     if (need > unpadded_x_elems_) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+        if (unpadded_x_ != nullptr) {
+            if (pf_pool_barriers_enabled()) retired_ptrs_.push_back(unpadded_x_);
+            else cudaFree(unpadded_x_);
+            unpadded_x_ = nullptr; unpadded_x_elems_ = 0;
+        }
+#else
         if (unpadded_x_ != nullptr) { cudaFree(unpadded_x_); unpadded_x_ = nullptr; unpadded_x_elems_ = 0; }
+#endif
         void* p = nullptr;
         if (cudaMalloc(&p, (size_t) need * sizeof(uint16_t)) != cudaSuccess) { cudaGetLastError(); return nullptr; }
         unpadded_x_ = (uint16_t*) p;
@@ -786,6 +848,11 @@ Gemm::~Gemm() {
     }
     if (d_x_i8_) (void) cudaFree(d_x_i8_);
     if (d_sx_i8_) (void) cudaFree(d_sx_i8_);
+    if (req8_scratch_) { (void) cudaFree(req8_scratch_); req8_scratch_ = nullptr; req8_scratch_cap_ = 0; }
+    for (void* p : retired_ptrs_) {
+        if (p != nullptr) (void) cudaFree(p);
+    }
+    retired_ptrs_.clear();
 #endif
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
     for (void* e : side_ready_)
@@ -2566,24 +2633,64 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
     const int64_t T_pad = pad_t ? (T < 16 ? 16 : ((T + 15) / 16) * 16) : T;
     // 1. Ensure transient activation buffer x8_ is allocated (+64 KiB zeroed tail guard)
     static constexpr int64_t kX8TailGuardBytes = 64ll << 10;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+    const bool pool_barriers = pf_pool_barriers_enabled();
+#endif
     int64_t want_bytes = T_pad * K;
     if (x8_bytes_ < want_bytes) {
         if (stream_capturing(stream_)) return false;
         if (x8_) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+            retire_or_free_(x8_, pool_barriers);
+#else
             (void) cudaStreamSynchronize((cudaStream_t) stream_);
             cudaFree(x8_);
+#endif
         }
         x8_ = nullptr;
         x8_bytes_ = 0;
         x8_padded_ = false;
         x8_key_valid_ = false;
         ++x8_gen_;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+        // PF-7: at large chunk sizes (T_pad >= 1024), allocate up to T_pad * 8192 once (e.g. 32 MiB for
+        // T=4096) so K=4096 -> 6144 -> 8192 layers never trigger a second growth/cudaFree; small boot/warmup
+        // shapes stay at 4 MiB (0 B init VRAM delta before W8_CACHE freeze).
+        int64_t alloc_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+        if (pool_barriers && T_pad >= 1024) {
+            alloc_bytes = std::max<int64_t>(alloc_bytes, T_pad * 8192ll);
+        }
+        if (cudaMalloc((void**) &x8_, (size_t) alloc_bytes + (size_t) kX8TailGuardBytes) != cudaSuccess) {
+            cudaGetLastError();
+            x8_ = nullptr;
+            const int64_t fallback_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+            if (alloc_bytes > fallback_bytes &&
+                cudaMalloc((void**) &x8_, (size_t) fallback_bytes + (size_t) kX8TailGuardBytes) == cudaSuccess) {
+                alloc_bytes = fallback_bytes;
+            } else {
+                cudaGetLastError();
+                x8_ = nullptr;
+                if (pool_barriers && !retired_ptrs_.empty()) {
+                    flush_retired_();
+                    alloc_bytes = fallback_bytes;
+                    if (cudaMalloc((void**) &x8_, (size_t) alloc_bytes + (size_t) kX8TailGuardBytes) != cudaSuccess) {
+                        cudaGetLastError();
+                        x8_ = nullptr;
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+#else
         int64_t alloc_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
         if (cudaMalloc((void**) &x8_, (size_t) alloc_bytes + (size_t) kX8TailGuardBytes) != cudaSuccess) {
             cudaGetLastError();
             x8_ = nullptr;
             return false;
         }
+#endif
         (void) cudaMemsetAsync(x8_ + alloc_bytes, 0, (size_t) kX8TailGuardBytes, (cudaStream_t) stream_);
         x8_bytes_ = alloc_bytes;
     }
@@ -2597,8 +2704,12 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
         if (inv_scale_tok_cap_ < (size_t) T_pad) {
             if (stream_capturing(stream_)) return false;
             if (d_inv_scale_tok_) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+                retire_or_free_(d_inv_scale_tok_, pool_barriers);
+#else
                 (void) cudaStreamSynchronize((cudaStream_t) stream_);
                 cudaFree(d_inv_scale_tok_);
+#endif
             }
             d_inv_scale_tok_ = nullptr;
             inv_scale_tok_cap_ = 0;
@@ -2716,8 +2827,12 @@ bool Gemm::fp8(const uint16_t* X, const uint8_t* W8, const float* d_inv_scale_w,
         if (y_tmp_bytes_ < need_bytes) {
             if (stream_capturing(stream_)) return false;
             if (y_tmp_) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+                retire_or_free_(y_tmp_, pool_barriers);
+#else
                 (void) cudaStreamSynchronize((cudaStream_t) stream_);
                 cudaFree(y_tmp_);
+#endif
             }
             y_tmp_ = nullptr;
             y_tmp_bytes_ = 0;
@@ -3036,22 +3151,43 @@ bool Gemm::int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_sca
     const int64_t T_pad = pad_t ? ((T + 15) / 16) * 16 : T;
 
     static constexpr int64_t kXI8TailGuardBytes = 64ll << 10;
+    const bool pool_barriers = pf_pool_barriers_enabled();
     const int64_t want_bytes = T_pad * K;
     if (d_x_i8_bytes_ < want_bytes) {
         if (stream_capturing(stream_)) return false;
         if (d_x_i8_) {
-            (void) cudaStreamSynchronize((cudaStream_t) stream_);
-            (void) cudaFree(d_x_i8_);
+            retire_or_free_(d_x_i8_, pool_barriers);
         }
         d_x_i8_ = nullptr;
         d_x_i8_bytes_ = 0;
         x_i8_padded_ = false;
         ++x_i8_gen_;
-        const int64_t alloc_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+        int64_t alloc_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+        if (pool_barriers && T_pad >= 1024) {
+            alloc_bytes = std::max<int64_t>(alloc_bytes, T_pad * 8192ll);
+        }
         if (cudaMalloc((void**) &d_x_i8_, (size_t) alloc_bytes + (size_t) kXI8TailGuardBytes) != cudaSuccess) {
             (void) cudaGetLastError();
             d_x_i8_ = nullptr;
-            return false;
+            const int64_t fallback_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+            if (alloc_bytes > fallback_bytes &&
+                cudaMalloc((void**) &d_x_i8_, (size_t) fallback_bytes + (size_t) kXI8TailGuardBytes) == cudaSuccess) {
+                alloc_bytes = fallback_bytes;
+            } else {
+                (void) cudaGetLastError();
+                d_x_i8_ = nullptr;
+                if (pool_barriers && !retired_ptrs_.empty()) {
+                    flush_retired_();
+                    alloc_bytes = fallback_bytes;
+                    if (cudaMalloc((void**) &d_x_i8_, (size_t) alloc_bytes + (size_t) kXI8TailGuardBytes) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        d_x_i8_ = nullptr;
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
         }
         (void) cudaMemsetAsync(d_x_i8_ + alloc_bytes, 0, (size_t) kXI8TailGuardBytes, (cudaStream_t) stream_);
         d_x_i8_bytes_ = alloc_bytes;
@@ -3060,8 +3196,7 @@ bool Gemm::int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_sca
     if (d_sx_i8_cap_ < (size_t) T_pad) {
         if (stream_capturing(stream_)) return false;
         if (d_sx_i8_) {
-            (void) cudaStreamSynchronize((cudaStream_t) stream_);
-            (void) cudaFree(d_sx_i8_);
+            retire_or_free_(d_sx_i8_, pool_barriers);
         }
         d_sx_i8_ = nullptr;
         d_sx_i8_cap_ = 0;
@@ -3111,8 +3246,7 @@ bool Gemm::int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_sca
         if (y_tmp_bytes_ < need_bytes) {
             if (stream_capturing(stream_)) return false;
             if (y_tmp_) {
-                (void) cudaStreamSynchronize((cudaStream_t) stream_);
-                (void) cudaFree(y_tmp_);
+                retire_or_free_(y_tmp_, pool_barriers);
             }
             y_tmp_ = nullptr;
             y_tmp_bytes_ = 0;
@@ -3899,7 +4033,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     // The original path did not freeze the budget for an amax scratch allocation failure.
                     if (amax_alloc_failed) break;
                     bool retried = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+                    if (w8_size_priority && !w8_freeze_on_serve && !pf_pool_barriers_enabled() && !w8_.empty()) {
+#else
                     if (w8_size_priority && !w8_freeze_on_serve && !w8_.empty()) {
+#endif
                         size_t smallest = 0;
                         int64_t smallest_bytes = 0;
                         for (size_t i = 0; i < w8_.size(); ++i) {

@@ -121,6 +121,48 @@ inline bool copy_stream_ready(int dev) {
     std::lock_guard<std::mutex> lk(p.mu);
     return (size_t) dev < p.streams.size() && !p.streams[(size_t) dev].empty();
 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+/// PF-7 (STRATA_QWEN4_PF_POOL_BARRIERS=1): pre-populate CopyHandlePool for `dev` at init.
+inline void prewarm_copy_handles(int dev, int count) {
+    if (dev < 0 || count <= 0) return;
+    int prev_dev = -1;
+    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (have_prev && prev_dev != dev) {
+        if (cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    } else if (!have_prev) {
+        (void) cudaGetLastError();
+        if (cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    }
+    CopyHandlePool& p = copy_handle_pool();
+    {
+        std::lock_guard<std::mutex> lk(p.mu);
+        const size_t d = (size_t) dev;
+        if (p.streams.size() <= d) p.streams.resize(d + 1);
+        if (p.events.size() <= d) p.events.resize(d + 1);
+        while (p.streams[d].size() < (size_t) count) {
+            cudaStream_t s = nullptr;
+            if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+                (void) cudaGetLastError();
+                break;
+            }
+            p.streams[d].push_back(s);
+            ++p.streams_created;
+        }
+        while (p.events[d].size() < (size_t) count) {
+            cudaEvent_t ev = nullptr;
+            if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                break;
+            }
+            p.events[d].push_back(ev);
+            ++p.events_created;
+        }
+    }
+    if (have_prev && prev_dev >= 0 && prev_dev != dev) {
+        (void) cudaSetDevice(prev_dev);
+    }
+}
+#endif
 
 /// STRATA_TEST_COPY_FAIL_AT=N (tests only, #3350): the N-th snapshot / checkpoint copy of the process fails with
 /// cudaErrorMemoryAllocation, as when a card has no memory left for the copy.  Unset: nothing.
