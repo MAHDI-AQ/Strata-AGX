@@ -277,6 +277,12 @@ public:
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     /// STRATA_QWEN4_PF_PIPELINE_OVERLAP=1: synchronize this stage's compute stream before a periodic checkpoint save.
     bool sync_compute_stream(std::string& err);
+    /// STRATA_QWEN4_PF_MICRO_CHUNK: read opt-in PP4 micro-chunk token size (0 when unset/disabled).
+    static int64_t pf_micro_chunk_env();
+    /// STRATA_QWEN4_PF_MICRO_CHUNK: resolve effective PP4 micro-chunk size for a stage-0 prefill run.
+    static int64_t resolve_pf_micro_chunk(int64_t n, int64_t chunk_size, int64_t micro_chunk,
+                                          bool is_first, bool has_next,
+                                          bool fused_bufs, int64_t stream_all_min_tok, int64_t tail_room_tok);
 #endif
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
