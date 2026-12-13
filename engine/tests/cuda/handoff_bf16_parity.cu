@@ -447,6 +447,194 @@ bool check_double_buf_2stream_protocol(cudaStream_t cs, const char* label) {
     return pass;
 }
 
+bool check_async_pp4_3stream_protocol(cudaStream_t cs, const char* label) {
+    // Exercise the exact STRATA_QWEN4_PF_ASYNC_PP4=1 3-stream (cs + d2h_side + h2d_side)
+    // event-only multi-chunk ping-pong handoff with zero intermediate host syncs,
+    // verifying 0-ULP bitwise identity against single-stream synchronous Q8_0 and BF16.
+    cudaStream_t d2h_side = nullptr, h2d_side = nullptr;
+    if (!ok(cudaStreamCreateWithFlags(&d2h_side, cudaStreamNonBlocking), "pp4 d2h_side") ||
+        !ok(cudaStreamCreateWithFlags(&h2d_side, cudaStreamNonBlocking), "pp4 h2d_side")) return false;
+    cudaEvent_t ev_pack_done = nullptr, ev_h2d_ready = nullptr, ev_unpack_done = nullptr;
+    cudaEvent_t ev_ready[2] = {}, ev_consumed[2] = {};
+    cudaEvent_t ev_piece[2][4] = {};
+    auto mk = [](cudaEvent_t& e) { return cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess; };
+    if (!mk(ev_pack_done) || !mk(ev_h2d_ready) || !mk(ev_unpack_done) ||
+        !mk(ev_ready[0]) || !mk(ev_ready[1]) || !mk(ev_consumed[0]) || !mk(ev_consumed[1])) return false;
+    for (int b = 0; b < 2; ++b)
+        for (int i = 0; i < 4; ++i)
+            if (!mk(ev_piece[b][i])) return false;
+
+    const int n_chunks = 8;
+    const int64_t T = 64, D = 8192, count = T * D;
+    const int pieces = 4;
+    const size_t q8_row_b = strata::kernels::cuda::handoff_q8_row_bytes(D);
+    const size_t q8_chunk_b = (size_t) T * q8_row_b;
+    const size_t bf16_chunk_b = (size_t) count * sizeof(uint16_t);
+
+    std::vector<std::vector<float>> h_in(n_chunks, std::vector<float>((size_t) count));
+    std::mt19937 rng(20261213u);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    for (int k = 0; k < n_chunks; ++k)
+        for (int64_t i = 0; i < count; ++i) h_in[k][(size_t) i] = nd(rng);
+
+    float *d_in_all = nullptr, *d_out_all = nullptr, *d_ref_all = nullptr;
+    uint8_t *d_q8_send = nullptr, *d_q8_recv = nullptr, *h_q8[2] = {};
+    uint16_t *d_bf_send = nullptr, *d_bf_recv = nullptr, *h_bf[2] = {};
+    if (!ok(cudaMalloc((void**) &d_in_all, (size_t) n_chunks * (size_t) count * 4), "pp4 d_in") ||
+        !ok(cudaMalloc((void**) &d_out_all, (size_t) n_chunks * (size_t) count * 4), "pp4 d_out") ||
+        !ok(cudaMalloc((void**) &d_ref_all, (size_t) n_chunks * (size_t) count * 4), "pp4 d_ref") ||
+        !ok(cudaMalloc((void**) &d_q8_send, q8_chunk_b), "pp4 q8_send") ||
+        !ok(cudaMalloc((void**) &d_q8_recv, q8_chunk_b), "pp4 q8_recv") ||
+        !ok(cudaHostAlloc((void**) &h_q8[0], q8_chunk_b, cudaHostAllocPortable), "pp4 h_q8_0") ||
+        !ok(cudaHostAlloc((void**) &h_q8[1], q8_chunk_b, cudaHostAllocPortable), "pp4 h_q8_1") ||
+        !ok(cudaMalloc((void**) &d_bf_send, bf16_chunk_b), "pp4 bf_send") ||
+        !ok(cudaMalloc((void**) &d_bf_recv, bf16_chunk_b), "pp4 bf_recv") ||
+        !ok(cudaHostAlloc((void**) &h_bf[0], bf16_chunk_b, cudaHostAllocPortable), "pp4 h_bf_0") ||
+        !ok(cudaHostAlloc((void**) &h_bf[1], bf16_chunk_b, cudaHostAllocPortable), "pp4 h_bf_1")) return false;
+
+    for (int k = 0; k < n_chunks; ++k) {
+        cudaMemcpy(d_in_all + (size_t) k * count, h_in[k].data(), (size_t) count * 4, cudaMemcpyHostToDevice);
+    }
+
+    // Q8_0: synchronous single-stream reference
+    for (int k = 0; k < n_chunks; ++k) {
+        strata::kernels::cuda::pack_activations_q8_0(d_in_all + (size_t) k * count, d_q8_send, count, cs);
+        strata::kernels::cuda::unpack_activations_q8_0(d_q8_send, d_ref_all + (size_t) k * count, count, cs);
+    }
+    cudaStreamSynchronize(cs);
+
+    // Q8_0: 3-stream async PP4 protocol (zero host syncs across all 8 chunks)
+    bool side_used = false, unpack_pend = false, consumed_pend[2] = {false, false};
+    int buf = 0;
+    for (int k = 0; k < n_chunks; ++k) {
+        if (side_used) cudaStreamWaitEvent(cs, ev_ready[buf ^ 1], 0);
+        strata::kernels::cuda::pack_activations_q8_0(d_in_all + (size_t) k * count, d_q8_send, count, cs);
+        cudaEventRecord(ev_pack_done, cs);
+        cudaStreamWaitEvent(d2h_side, ev_pack_done, 0);
+        if (consumed_pend[buf]) {
+            cudaStreamWaitEvent(d2h_side, ev_consumed[buf], 0);
+            consumed_pend[buf] = false;
+        }
+        for (int i = 0; i < pieces; ++i) {
+            const int64_t r0 = (T * i) / pieces, nr = (T * (i + 1)) / pieces - r0;
+            cudaMemcpyAsync(h_q8[buf] + (size_t) r0 * q8_row_b, d_q8_send + (size_t) r0 * q8_row_b,
+                            (size_t) nr * q8_row_b, cudaMemcpyDeviceToHost, d2h_side);
+            cudaEventRecord(ev_piece[buf][i], d2h_side);
+        }
+        cudaEventRecord(ev_ready[buf], d2h_side);
+        side_used = true;
+
+        // Consumer side (overlapped on h2d_side)
+        if (unpack_pend) {
+            cudaStreamWaitEvent(h2d_side, ev_unpack_done, 0);
+            unpack_pend = false;
+        }
+        for (int i = 0; i < pieces; ++i) {
+            const int64_t r0 = (T * i) / pieces, nr = (T * (i + 1)) / pieces - r0;
+            cudaStreamWaitEvent(h2d_side, ev_piece[buf][i], 0);
+            cudaMemcpyAsync(d_q8_recv + (size_t) r0 * q8_row_b, h_q8[buf] + (size_t) r0 * q8_row_b,
+                            (size_t) nr * q8_row_b, cudaMemcpyHostToDevice, h2d_side);
+        }
+        cudaEventRecord(ev_h2d_ready, h2d_side);
+        cudaEventRecord(ev_consumed[buf], h2d_side);
+        consumed_pend[buf] = true;
+        cudaStreamWaitEvent(cs, ev_h2d_ready, 0);
+        strata::kernels::cuda::unpack_activations_q8_0(d_q8_recv, d_out_all + (size_t) k * count, count, cs);
+        cudaEventRecord(ev_unpack_done, cs);
+        unpack_pend = true;
+        buf ^= 1;
+    }
+    cudaStreamSynchronize(h2d_side);
+    cudaStreamSynchronize(cs);
+    cudaStreamSynchronize(d2h_side);
+
+    std::vector<uint32_t> h_got((size_t) n_chunks * count), h_ref((size_t) n_chunks * count);
+    cudaMemcpy(h_got.data(), d_out_all, h_got.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_ref.data(), d_ref_all, h_ref.size() * 4, cudaMemcpyDeviceToHost);
+    int q8_bit_mm = 0;
+    for (size_t i = 0; i < h_got.size(); ++i) if (h_got[i] != h_ref[i]) ++q8_bit_mm;
+
+    // BF16: synchronous single-stream reference
+    for (int k = 0; k < n_chunks; ++k) {
+        strata::kernels::cuda::pack_activations_bf16(d_in_all + (size_t) k * count, d_bf_send, count, cs);
+        strata::kernels::cuda::unpack_activations_bf16(d_bf_send, d_ref_all + (size_t) k * count, count, cs);
+    }
+    cudaStreamSynchronize(cs);
+
+    // BF16: 3-stream async PP4 protocol
+    side_used = false; unpack_pend = false; consumed_pend[0] = consumed_pend[1] = false; buf = 0;
+    for (int k = 0; k < n_chunks; ++k) {
+        if (side_used) cudaStreamWaitEvent(cs, ev_ready[buf ^ 1], 0);
+        strata::kernels::cuda::pack_activations_bf16(d_in_all + (size_t) k * count, d_bf_send, count, cs);
+        cudaEventRecord(ev_pack_done, cs);
+        cudaStreamWaitEvent(d2h_side, ev_pack_done, 0);
+        if (consumed_pend[buf]) {
+            cudaStreamWaitEvent(d2h_side, ev_consumed[buf], 0);
+            consumed_pend[buf] = false;
+        }
+        for (int i = 0; i < pieces; ++i) {
+            const int64_t r0 = (T * i) / pieces, nr = (T * (i + 1)) / pieces - r0;
+            cudaMemcpyAsync(h_bf[buf] + (size_t) r0 * D, d_bf_send + (size_t) r0 * D,
+                            (size_t) nr * D * sizeof(uint16_t), cudaMemcpyDeviceToHost, d2h_side);
+            cudaEventRecord(ev_piece[buf][i], d2h_side);
+        }
+        cudaEventRecord(ev_ready[buf], d2h_side);
+        side_used = true;
+
+        if (unpack_pend) {
+            cudaStreamWaitEvent(h2d_side, ev_unpack_done, 0);
+            unpack_pend = false;
+        }
+        for (int i = 0; i < pieces; ++i) {
+            const int64_t r0 = (T * i) / pieces, nr = (T * (i + 1)) / pieces - r0;
+            cudaStreamWaitEvent(h2d_side, ev_piece[buf][i], 0);
+            cudaMemcpyAsync(d_bf_recv + (size_t) r0 * D, h_bf[buf] + (size_t) r0 * D,
+                            (size_t) nr * D * sizeof(uint16_t), cudaMemcpyHostToDevice, h2d_side);
+        }
+        cudaEventRecord(ev_h2d_ready, h2d_side);
+        cudaEventRecord(ev_consumed[buf], h2d_side);
+        consumed_pend[buf] = true;
+        cudaStreamWaitEvent(cs, ev_h2d_ready, 0);
+        strata::kernels::cuda::unpack_activations_bf16(d_bf_recv, d_out_all + (size_t) k * count, count, cs);
+        cudaEventRecord(ev_unpack_done, cs);
+        unpack_pend = true;
+        buf ^= 1;
+    }
+    cudaStreamSynchronize(h2d_side);
+    cudaStreamSynchronize(cs);
+    cudaStreamSynchronize(d2h_side);
+
+    cudaMemcpy(h_got.data(), d_out_all, h_got.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_ref.data(), d_ref_all, h_ref.size() * 4, cudaMemcpyDeviceToHost);
+    int bf_bit_mm = 0;
+    for (size_t i = 0; i < h_got.size(); ++i) if (h_got[i] != h_ref[i]) ++bf_bit_mm;
+
+    for (int b = 0; b < 2; ++b) {
+        for (int i = 0; i < 4; ++i) cudaEventDestroy(ev_piece[b][i]);
+        cudaEventDestroy(ev_ready[b]);
+        cudaEventDestroy(ev_consumed[b]);
+        cudaFreeHost(h_q8[b]);
+        cudaFreeHost(h_bf[b]);
+    }
+    cudaEventDestroy(ev_pack_done);
+    cudaEventDestroy(ev_h2d_ready);
+    cudaEventDestroy(ev_unpack_done);
+    cudaStreamDestroy(d2h_side);
+    cudaStreamDestroy(h2d_side);
+    cudaFree(d_in_all);
+    cudaFree(d_out_all);
+    cudaFree(d_ref_all);
+    cudaFree(d_q8_send);
+    cudaFree(d_q8_recv);
+    cudaFree(d_bf_send);
+    cudaFree(d_bf_recv);
+
+    const bool pass = (q8_bit_mm == 0) && (bf_bit_mm == 0);
+    std::printf("%s: %-28s chunks=%d q8_0ulp_mm=%d bf16_0ulp_mm=%d\n",
+                pass ? "PASS" : "FAIL", label, n_chunks, q8_bit_mm, bf_bit_mm);
+    return pass;
+}
+
 }  // namespace
 #endif
 
@@ -475,6 +663,7 @@ int main() {
     all_ok &= check_q8_shape(1, 32, 0, 0, 1, st, "q8_single_block_32");
     all_ok &= check_q8_shape(4, 8192, 1, 0, 1, st, "q8_unaligned_dst1");
     all_ok &= check_double_buf_2stream_protocol(st, "double_buf_2stream_bf16_q8");
+    all_ok &= check_async_pp4_3stream_protocol(st, "async_pp4_3stream_0ulp");
 #endif
 
     cudaStreamDestroy(st);
