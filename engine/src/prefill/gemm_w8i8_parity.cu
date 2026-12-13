@@ -335,7 +335,102 @@ int main() {
         set_env_var("STRATA_QWEN4_PF_W8I8_G3", "0");
     }
 
-    // 6. Exact CPU INT8 algebra check: direct Gemm::int8_per_row() vs host int32 dot * (sx[t] * sw[n])
+    // 7. PF-9 STRATA_QWEN4_PF_W8I8_T256=1:
+    //    - T < 256 (16, 64, 137) is 0-ULP bitwise identical to baseline BOTH before and after T >= 256 runs
+    //      and allocates 0 W8I8 entries when only T < 256 runs.
+    //    - T >= 256 routes BOTH N > K and K >= N onto W8I8 (mode=2) across all GPUs (even high-VRAM Zone-1)
+    //      respecting the 800 MiB VRAM floor.
+    {
+        set_env_var("STRATA_QWEN4_PF_W8I8", "0");
+        set_env_var("STRATA_QWEN4_PF_W8I8_G3", "0");
+        set_env_var("STRATA_QWEN4_PF_W8I8_T256", "0");
+        strata::prefill::Gemm gm_base;
+        std::string err;
+        if (!gm_base.init(st, scratch_elems, err)) return 1;
+        // Trigger base env reads while T256=0
+        gm_base.native(X, ws[0].type, ws[0].dev, Yref, 16, ws[0].N, ws[0].K);
+        if (!ok(cudaStreamSynchronize(st), "t256 base warmup")) return 1;
+
+        set_env_var("STRATA_QWEN4_PF_W8I8", "1");
+        set_env_var("STRATA_QWEN4_PF_W8I8_T256", "1");
+        strata::prefill::Gemm gm_t256;
+        if (!gm_t256.init(st, scratch_elems, err)) return 1;
+        // Intentionally do NOT set ignore_zone2 when fb > 1000 MiB: T256=1 must work on Zone-1 GPUs (G0/G1/G2) too!
+        if (fb <= (size_t) (900ll << 20)) gm_t256.set_w8i8_ignore_zone2_for_test(true);
+
+        // Phase A: T < 256 BEFORE any T >= 256 -> must be bitwise equal and 0 w8i entries
+        const int64_t small_Ts[] = {16, 64, 137};
+        for (const Weight& w : ws) {
+            for (const int64_t T : small_Ts) {
+                cudaMemsetAsync(Yref, 0, (size_t) T * (size_t) w.N * 4, st);
+                cudaMemsetAsync(Ygot, 0, (size_t) T * (size_t) w.N * 4, st);
+                gm_base.native(X, w.type, w.dev, Yref, T, w.N, w.K);
+                gm_t256.native(X, w.type, w.dev, Ygot, T, w.N, w.K);
+                if (!ok(cudaStreamSynchronize(st), "t256 small pre sync")) return 1;
+                std::vector<float> href((size_t) T * (size_t) w.N), hgot((size_t) T * (size_t) w.N);
+                cudaMemcpy(href.data(), Yref, href.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hgot.data(), Ygot, hgot.size() * 4, cudaMemcpyDeviceToHost);
+                const bool eq = bitwise_equal(href, hgot, T, w.N, w.N);
+                if (!eq) {
+                    std::printf("  [FAIL] PF_W8I8_T256=1 pre-small %-26s T=%-4lld bitwise=NO\n", w.name, (long long) T);
+                    ++bad;
+                }
+            }
+        }
+        const bool pre_zero_w8i = (gm_t256.w8i_cache_count() == 0);
+        std::printf("  [%s] PF_W8I8_T256=1 T<256 (pre): bitwise=ALL w8i=%zu\n",
+                    pre_zero_w8i ? "PASS" : "FAIL", gm_t256.w8i_cache_count());
+        if (!pre_zero_w8i) ++bad;
+
+        // Phase B: T = 256 -> all 4 shapes (both N>K and K>=N) route to W8I8 and pass NMSE < 5e-4
+        for (const Weight& w : ws) {
+            const int64_t T = 256;
+            cudaMemsetAsync(Yref, 0, (size_t) T * (size_t) w.N * 4, st);
+            cudaMemsetAsync(Ygot, 0, (size_t) T * (size_t) w.N * 4, st);
+            gm_base.native(X, w.type, w.dev, Yref, T, w.N, w.K);
+            gm_t256.native(X, w.type, w.dev, Ygot, T, w.N, w.K);
+            if (!ok(cudaStreamSynchronize(st), "t256 large sync")) return 1;
+            std::vector<float> href((size_t) T * (size_t) w.N), hgot((size_t) T * (size_t) w.N);
+            cudaMemcpy(href.data(), Yref, href.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hgot.data(), Ygot, hgot.size() * 4, cudaMemcpyDeviceToHost);
+            double max_abs = 0.0;
+            int nans = 0;
+            const double nmse = compute_nmse(href, hgot, T, w.N, w.N, &max_abs, &nans);
+            const bool pass = (nans == 0) && (nmse < 5e-4);
+            std::printf("  [%s] PF_W8I8_T256=1 T=256 %-26s W8I8: nmse=%.3e max_abs=%.4f nans=%d\n",
+                        pass ? "PASS" : "FAIL", w.name, nmse, max_abs, nans);
+            if (!pass) ++bad;
+        }
+        const bool all_cached = (gm_t256.w8i_cache_count() == 4);
+        std::printf("  [%s] PF_W8I8_T256=1 T>=256 cached all 4 shapes (N>K + K>=N): w8i=%zu\n",
+                    all_cached ? "PASS" : "FAIL", gm_t256.w8i_cache_count());
+        if (!all_cached) ++bad;
+
+        // Phase C: T < 256 AFTER T >= 256 populated W8I8 -> MUST STILL be 0-ULP bitwise identical to baseline!
+        bool post_ok = true;
+        for (const Weight& w : ws) {
+            for (const int64_t T : small_Ts) {
+                cudaMemsetAsync(Yref, 0, (size_t) T * (size_t) w.N * 4, st);
+                cudaMemsetAsync(Ygot, 0, (size_t) T * (size_t) w.N * 4, st);
+                gm_base.native(X, w.type, w.dev, Yref, T, w.N, w.K);
+                gm_t256.native(X, w.type, w.dev, Ygot, T, w.N, w.K);
+                if (!ok(cudaStreamSynchronize(st), "t256 small post sync")) return 1;
+                std::vector<float> href((size_t) T * (size_t) w.N), hgot((size_t) T * (size_t) w.N);
+                cudaMemcpy(href.data(), Yref, href.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hgot.data(), Ygot, hgot.size() * 4, cudaMemcpyDeviceToHost);
+                if (!bitwise_equal(href, hgot, T, w.N, w.N)) {
+                    std::printf("  [FAIL] PF_W8I8_T256=1 post-small %-26s T=%-4lld bitwise=NO\n", w.name, (long long) T);
+                    post_ok = false;
+                    ++bad;
+                }
+            }
+        }
+        std::printf("  [%s] PF_W8I8_T256=1 T<256 (post-T256): bitwise=%s\n",
+                    post_ok ? "PASS" : "FAIL", post_ok ? "YES" : "NO");
+        set_env_var("STRATA_QWEN4_PF_W8I8_T256", "0");
+    }
+
+    // 8. Exact CPU INT8 algebra check: direct Gemm::int8_per_row() vs host int32 dot * (sx[t] * sw[n])
     {
         const int64_t T = 137, N = 256, K = 512;
         std::vector<int8_t> h_w((size_t) (N * K));

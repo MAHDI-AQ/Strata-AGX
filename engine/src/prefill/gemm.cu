@@ -3874,6 +3874,76 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             w8i_g3_mode_ = (vg3 != nullptr && vg3[0] == '1' && vg3[1] == '\0') ? 1 : 0;
         }
     }
+    if (w8i_t256_mode_ < 0) {
+        if (!strata::core::q4_opt_enabled()) {
+            w8i_t256_mode_ = 0;
+        } else {
+            const char* vt = std::getenv("STRATA_QWEN4_PF_W8I8_T256");
+            w8i_t256_mode_ = (vt != nullptr && vt[0] != '\0') ? std::atoi(vt) : 0;
+            if (w8i_t256_mode_ < 0 || w8i_t256_mode_ > 2) w8i_t256_mode_ = 0;
+        }
+    }
+    const bool w8i_t256_active = (w8i_t256_mode_ > 0);
+    const bool w8i_t256_skip_w16 = (w8i_t256_mode_ == 1);
+    const bool shape_i8_ok_top = N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0);
+    // PF-9 (STRATA_QWEN4_PF_W8I8_T256=1|2, opt-in): route T>=256 dense GEMMs across all GPUs (K>=N + N>K)
+    // onto 660 TOPS INT8 TC (w8i_mode=2, 800 MiB VRAM floor), leaving T<256 (Suite A) 0-ULP identical to baseline.
+    if (w8i_t256_active && w8_dev_ok && T >= 256 && shape_i8_ok_top && N * K <= scratch_elems_) {
+        int8_t* cw8i = nullptr;
+        float* d_scale_w = nullptr;
+        for (const W8IEntry& e : w8i_) {
+            if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
+                cw8i = e.d;
+                d_scale_w = e.scale_w;
+                break;
+            }
+        }
+        static constexpr int64_t kW8IDataGuardBytes = 64ll << 10;
+        static constexpr int64_t kW8IScaleGuardBytes = 4ll << 10;
+        const int64_t bytes = N * K;
+        const int64_t scale_bytes = N * (int64_t) sizeof(float);
+        const int64_t logical_bytes = bytes + scale_bytes;
+        const int64_t alloc_bytes = bytes + kW8IDataGuardBytes;
+        const int64_t alloc_scale_bytes = scale_bytes + kW8IScaleGuardBytes;
+        const int64_t total_bytes = alloc_bytes + alloc_scale_bytes;
+        if (cw8i == nullptr && !w8i_frozen_ && logical_bytes >= w8_min_weight_bytes &&
+            !stream_capturing_safe(stream_)) {
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                const int64_t eff_w8i_reserve = w8i_ignore_zone2_ ? (64ll << 20) : kW8IReserve;
+                if (fb > (size_t) total_bytes + (size_t) eff_w8i_reserve) {
+                    if (cudaMalloc((void**) &cw8i, (size_t) alloc_bytes) == cudaSuccess &&
+                        cudaMalloc((void**) &d_scale_w, (size_t) alloc_scale_bytes) == cudaSuccess) {
+                        (void) cudaMemsetAsync(cw8i + bytes, 0, (size_t) kW8IDataGuardBytes, (cudaStream_t) stream_);
+                        (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_scale_w) + scale_bytes, 0,
+                                               (size_t) kW8IScaleGuardBytes, (cudaStream_t) stream_);
+                        strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                        f16_per_row_quantize_i8_kernel<<<(unsigned) N, 256, 0, (cudaStream_t) stream_>>>(
+                            (const half*) scratch_, cw8i, d_scale_w, N, K, K);
+                        w8i_.push_back({W_blocks, ggml_type, N, K, cw8i, d_scale_w, total_bytes});
+                        w8i_used_ += total_bytes;
+                        if (!w8i_logged_) {
+                            w8i_logged_ = true;
+                            std::fprintf(stderr,
+                                "strata prefill: PF-9 T>=256 all-GPU W8I8 dense cache active "
+                                "(dev=%d, mode=%d, reserve=%lld MiB; STRATA_QWEN4_PF_W8I8_T256=0 turns it off)\n",
+                                dev_, w8i_t256_mode_, (long long) (eff_w8i_reserve >> 20));
+                        }
+                    } else {
+                        (void) cudaGetLastError();
+                        if (cw8i) { (void) cudaFree(cw8i); cw8i = nullptr; }
+                        if (d_scale_w) { (void) cudaFree(d_scale_w); d_scale_w = nullptr; }
+                        if (w8i_used_ + w16_used_ > 0) w8i_frozen_ = true;
+                    }
+                } else if (fb <= (size_t) eff_w8i_reserve + (size_t) (8ll << 20)) {
+                    w8i_frozen_ = true;
+                }
+            }
+        }
+        if (cw8i != nullptr) {
+            if (int8_per_row(X, cw8i, d_scale_w, Y, T, N, K, ldy, beta, ldx, act_ticket)) return;
+        }
+    }
     const bool w8i_g3_active = (w8i_g3_mode_ == 1) && (dev_ == 3 || w8i_ignore_zone2_);
     const bool skip_w8_for_g3 = w8i_g3_active &&
         N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0) && N * K <= scratch_elems_;
@@ -3919,7 +3989,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         const bool q4_safe_for_e4m3 = (N > K) && (ggml_type != 14) && (ggml_type != 8);
         const bool q4_skip_vram_probe = (w8_safe_mode > 0) && w16_zone2_frozen_ && w8_safe_logged_ &&
                                         ((w8_safe_mode == 3) || !q4_safe_for_e4m3);
-        const int64_t q4_cache_used = (w8_safe_mode > 0) ? (w8_used_ + w16_used_) : w8_used_;
+        const int64_t q4_w16_acct = w16_used_ +
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+            w16_skipped_bytes_;
+#else
+            int64_t(0);
+#endif
+        const int64_t q4_cache_used = (w8_safe_mode > 0) ? (w8_used_ + q4_w16_acct) : w8_used_;
         if (cw8 == nullptr && !q4_skip_vram_probe && q4_cache_used + total_bytes <= w8_budget_ &&
             N * K <= scratch_elems_ && logical_bytes >= w8_min_weight_bytes) {
 #else
@@ -3945,8 +4021,16 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                                : kW8AutoReserve;
                 // Weights unlocked in the reserve band below kW8AutoReserve (1400 MiB) (e.g. GPU 3 layers 11..21).
                 // GPUs/weights already above 1400 MiB (GPU 0/1/2) stay untouched for exact baseline parity.
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                const int64_t fb_band_i64 = w8i_t256_active
+                    ? std::max<int64_t>(0, (int64_t) fb + w8i_used_ - w16_skipped_bytes_)
+                    : (int64_t) fb;
+                const size_t fb_band = (size_t) fb_band_i64;
+#else
+                const size_t fb_band = fb;
+#endif
                 const bool in_unlocked_band = (effective_reserve < kW8AutoReserve) &&
-                                              (fb <= (size_t) total_bytes + (size_t) parity_kW8);
+                                              (fb_band <= (size_t) total_bytes + (size_t) parity_kW8);
                 const bool w8_skip_safe = in_unlocked_band && (
                     (w8_safe_mode == 3) ||
                     ((w8_safe_mode == 1 || w8_safe_mode == 2) && !q4_safe_for_e4m3));
@@ -3961,6 +4045,29 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 if (w8_skip_safe) {
                     // Filtered out of E4M3 in unlocked band: do NOT freeze w8_budget_.
                     // Cache exact FP16 in w16_ (bitwise exact KL=0, zero dequant_kernel, freeze-safe).
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                    if (w8i_t256_skip_w16 && shape_i8_ok_top && !side_scratch_ && !w16_zone2_frozen_ &&
+                        !stream_capturing_safe(stream_)) {
+                        // Reserve Zone-2 VRAM for T>=256 W8I8; T<256 runs uncached dequant_f16+f16 (0-ULP identical to w16_).
+                        const int64_t w16_bytes = N * K * 2;
+                        bool seen = false;
+                        for (const W16SkipKey& sk : w16_skipped_) {
+                            if (sk.p == W_blocks && sk.type == ggml_type && sk.n == N && sk.k == K) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (!seen) {
+                            if (w8_used_ + w16_used_ + w16_skipped_bytes_ + w16_bytes <= w8_budget_ &&
+                                fb_band > (size_t) w16_bytes + (size_t) effective_reserve) {
+                                w16_skipped_.push_back({W_blocks, ggml_type, N, K});
+                                w16_skipped_bytes_ += w16_bytes;
+                            } else {
+                                w16_zone2_frozen_ = true;
+                            }
+                        }
+                    } else
+#endif
                     if (!side_scratch_ && !w16_zone2_frozen_ && !stream_capturing_safe(stream_)) {
                         const int64_t w16_bytes = N * K * 2;
                         if (w8_used_ + w16_used_ + w16_bytes <= w8_budget_ &&
@@ -4068,7 +4175,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         // Cap budget to currently used cache if any weights cached; do NOT zero out budget on initial skip!
                         if (w8_used_ > 0) {
 #ifdef STRATA_Q4_OPT
-                            w8_budget_ = (w8_safe_mode > 0) ? (w8_used_ + w16_used_) : w8_used_;
+                            w8_budget_ = (w8_safe_mode > 0) ? (w8_used_ + q4_w16_acct) : w8_used_;
 #else
                             w8_budget_ = w8_used_;
 #endif
@@ -4107,7 +4214,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
     }
     const int eff_w8i_mode = w8i_g3_active ? 2 : w8i_mode_;
-    if (eff_w8i_mode > 0 && w8_dev_ok) {
+    if (eff_w8i_mode > 0 && w8_dev_ok && !(w8i_t256_active && T < 256)) {
         bool in_w8 = false;
         for (const W8Entry& e : w8_) {
             if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
