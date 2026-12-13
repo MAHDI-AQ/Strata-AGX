@@ -2986,6 +2986,16 @@ class StrataEngine:
                 return idx
         return fallback
 
+    def _ensure_slot_prompt(self, slot: int) -> list[list[int]]:
+        sp = getattr(self, "slot_prompt", None)
+        n = max(int(getattr(self, "batch", 0) or 0), int(slot) + 1, 1)
+        if sp is None:
+            sp = [[] for _ in range(n)]
+            self.slot_prompt = sp
+        elif len(sp) <= slot:
+            sp.extend([] for _ in range(slot + 1 - len(sp)))
+        return sp
+
     def _set_slot_held(self, slot: int, tokens: list[int],
                        prev_len: int = 0, prev_crc: int | None = None) -> None:
         self.slot_held[slot] = tokens
@@ -5065,8 +5075,9 @@ class StrataEngine:
                                   "--parallel 2 keeps it", flush=True)
                         self.slot_held[0] = []
                         self.slot_used[0] = time.time()
-                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[0])] == self.slot_prompt[0]):
-                            self.slot_prompt[0] = list(prompt)
+                        sp0 = self._ensure_slot_prompt(0)
+                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(sp0[0])] == sp0[0]):
+                            sp0[0] = list(prompt)
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
                     nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
@@ -5157,7 +5168,7 @@ class StrataEngine:
                             allow_steal = (not strict_lease) or (admit_wait and (time.monotonic() - admit_since >= 0.05))
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, patience_until=patience)
+                                slot = self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, **({'patience_until': patience} if (patience is not None and getattr(self.pick_slot, '__func__', None) is StrataEngine.pick_slot) else {}))
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -5178,7 +5189,7 @@ class StrataEngine:
                                 self._release_control()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, patience_until=patience) is None:
+                                if self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, **({'patience_until': patience} if (patience is not None and getattr(self.pick_slot, '__func__', None) is StrataEngine.pick_slot) else {})) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -5189,7 +5200,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, patience_until=patience) is None:
+                                if self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, **({'patience_until': patience} if (patience is not None and getattr(self.pick_slot, '__func__', None) is StrataEngine.pick_slot) else {})) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     wait_cap = 0.02 if (strict_lease and not allow_steal) else 1.0
                                     self.slot_cv.wait(timeout=min(wait_cap, max(0, wait_remaining)))
@@ -5277,8 +5288,9 @@ class StrataEngine:
                             getattr(cancel, "_strata_nvme_key", None) or session_id,
                         )
                         self._set_slot_held(slot, [])           # the admission overwrites what the slot held
-                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
-                            self.slot_prompt[slot] = list(prompt)
+                        sp_s = self._ensure_slot_prompt(slot)
+                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(sp_s[slot])] == sp_s[slot]):
+                            sp_s[slot] = list(prompt)
                         adm_from = len(out)                     # (the admission's own token comes after these)
                         admission_pending, admission_before = True, self.last
                         phase = "admit"
@@ -5673,10 +5685,12 @@ class StrataEngine:
         `allow_nvme_promote=False` (cohort admission) keeps a slow NVMe promotion out of the slot_cv
         critical section; the request is admitted cold into a free slot instead of stalling the cohort."""
         if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
-            for b in range(self.batch):
-                sp = self.slot_prompt[b]
-                if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
-                    return None
+            sps = getattr(self, "slot_prompt", None)
+            if sps is not None:
+                for b in range(min(self.batch, len(sps))):
+                    sp = sps[b]
+                    if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
+                        return None
         if hasattr(self, "session_leases"):
             self.session_leases.cleanup_expired()
 
@@ -5800,19 +5814,24 @@ class StrataEngine:
 
         agreed = {}
         held_prefix = lambda b: self._slot_prefix(b, prompt, agreed)
+        best = max(pool, key=held_prefix)
+        keep0 = getattr(self, "inkling_engine", False) and self._keeps_slot0_chat() and any(b != 0 for b in pool)
+        if self.drafter_in_slot_zero() and 0 in pool and not keep0 and (best == 0 or held_prefix(best) < self.SLOT0_PREFIX_MAX):
+            return 0
         matching = [b for b in pool if held_prefix(b) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1)]
         if matching:
             if self.slot_groups > 1:
                 return max(matching, key=lambda b: (-busy_in.get(slot_group[b], 0), held_prefix(b)))
             return max(matching, key=held_prefix)
-        best = max(pool, key=held_prefix)
         if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
             return best
 
         if _spread_key is not None:
             return min(pool, key=_spread_key)
         return min(pool, key=lambda b: (busy_in.get(slot_group[b], 0) if self.slot_groups > 1 else 0,
-                                        bool(self.slot_held[b]), self.slot_used[b]))
+                                        bool(self.slot_held[b]),
+                                        len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
+                                        self.slot_used[b]))
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
@@ -5865,7 +5884,10 @@ class StrataEngine:
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         self._pre_admit_nvme(list(ids), cancel)
         nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
-        _skeys = self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))
+        if getattr(self.sampling_keys, "__func__", None) is StrataEngine.sampling_keys:
+            _skeys = self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))
+        else:
+            _skeys = self.sampling_keys(sampling or {})
         head = f"GENI {int(max_new)}{_skeys}{nvme_opts} {embeddings}" if embeddings else f"GEN {int(max_new)}{_skeys}{nvme_opts}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
@@ -6258,7 +6280,7 @@ class StrataEngine:
             pass
         finally:
             if self.proc.poll() is not None:
-                self._last_exit_code = self.proc.returncode
+                self._last_exit_code = getattr(self.proc, "returncode", None)
                 if self.pump is not None and self.pump.ident is not None:   # a restart can stop before starting it
                     self.pump.join(timeout=2)
                 try:
@@ -12687,11 +12709,19 @@ def make_handler(svc: Service):
                 def events():
                     yield from asm.start()
                     done = None
+                    quiet = time.monotonic()
                     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
                         if kind == "ping":
+                            quiet = time.monotonic()
                             yield None
                         elif kind == "event":
-                            yield from asm.feed(x)
+                            out = asm.feed(x)
+                            if out:
+                                quiet = time.monotonic()
+                                yield from out
+                            elif time.monotonic() - quiet >= KEEPALIVE_S:
+                                quiet = time.monotonic()
+                                yield None
                         elif kind == "done":
                             done = x
                     if done is not None and done["finish"] != "cancel" and not cancel.is_set():

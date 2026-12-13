@@ -111,7 +111,7 @@ int main() {
     }
     // sm_86 & sm_89 <= 13 GiB get ADAPT_FETCH=2; > 13 GiB and older architectures do not
     CHECK(has(nv_default_env(8, 6, false, 12 * GiB), "STRATA_ADAPT_FETCH", "2"));
-    CHECK(has(nv_default_env(8, 9, false, 12 * GiB), "STRATA_ADAPT_FETCH", "2"));
+    CHECK(nv_default_env(8, 9, false, 12 * GiB).empty()); // Strata-AGX Ruling 4: sm_89 default env stays empty
     CHECK(lacks(nv_default_env(8, 6, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(8, 9, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(7, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));

@@ -13,13 +13,13 @@
 #include <vector>
 
 // Count or fail individual deque allocations without adding production hooks.
-static long fail_after = -1;
-static bool count_allocations = false;
-static size_t allocation_count = 0;
+static volatile long fail_after = -1;
+static volatile bool count_allocations = false;
+static volatile size_t allocation_count = 0;
 void* operator new(std::size_t n) {
-    if (count_allocations) ++allocation_count;
+    if (count_allocations) allocation_count = allocation_count + 1;
     if (fail_after == 0) throw std::bad_alloc();
-    if (fail_after > 0) --fail_after;
+    if (fail_after > 0) fail_after = fail_after - 1;
     if (void* p = std::malloc(n ? n : 1)) return p;
     throw std::bad_alloc();
 }
@@ -126,15 +126,19 @@ void publication_allocation_failures() {
     size_t seed_count = 0, serial_allocations = 0;
     {
         std::deque<uint64_t> serials;
-        std::deque<SavedConversation> entries;
+        std::deque<std::shared_ptr<SavedConversation>> entries;
         for (size_t n = 0; n < 4096; ++n) {
             allocation_count = 0; count_allocations = true;
             serials.push_back(n);
             count_allocations = false;
+            volatile const void* serial_sink = &serials.back();
+            (void) serial_sink;
             const size_t serial_calls = allocation_count;
             allocation_count = 0; count_allocations = true;
             entries.emplace_back();
             count_allocations = false;
+            volatile const void* entry_sink = &entries.back();
+            (void) entry_sink;
             if (n >= 2 && serial_calls && allocation_count) {
                 seed_count = n;
                 serial_allocations = serial_calls;
