@@ -111,7 +111,12 @@ void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float*
 void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int h_v, void* stream);
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+#ifdef STRATA_Q4_OPT
+                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr,
+                         int32_t* bf16_parity = nullptr, bool bf16_state = false);
+#else
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
+#endif
 /// The commit of `n_layers` GDN layers in two launches (engine-latency): layer i's conv history is
 /// `state + i * state_stride + conv_off` and its qkv rows `qkv + i * qkv_stride`, as gdn_conv_commit; its recurrence
 /// state `state + i * state_stride` over the first *n_keep rows of `h + i * h_stride` / `gate|beta + i * gb_stride`, as
@@ -120,7 +125,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
 /// state-only kernel (STRATA_GDN_SPLIT=1, STRATA_GDN_COMMIT_SPLIT=0, STRATA_DBG_GDN=1): the caller then keeps the loop.
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+#ifdef STRATA_Q4_OPT
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream,
+                       int32_t* bf16_parity = nullptr, bool bf16_state = false);
+#else
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
+#endif
 /// (xq_out, S26 STRATA_QFUSE: also write the q8_1 image of output rows [t_out_begin, n_tok) there - the bytes
 /// native_quantize_q8_1(y + t_out_begin * value_dim, xq_out, value_dim, n_tok - t_out_begin) would write.)
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
@@ -343,7 +353,8 @@ void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, 
                         const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y,
                         int h_k, int h_v, const int32_t* n_keep_one, int cap_runs, void* stream,
 #ifdef STRATA_Q4_OPT
-                        void* xq_out = nullptr, int t_out_begin = 0, bool inline_commit = false);
+                        void* xq_out = nullptr, int t_out_begin = 0, bool inline_commit = false,
+                        bool bf16_state = false);
 #else
                         void* xq_out = nullptr, int t_out_begin = 0);
 #endif
@@ -357,7 +368,7 @@ bool gdn_commit_layers_meta(const BatchCommitMeta* cmeta, const SlotGdnPtrs* slo
                             const float* dc_gate, const float* dc_beta, const int32_t* commitd_base, int64_t CB,
 #ifdef STRATA_Q4_OPT
                             int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream,
-                            bool inline_commit = false);
+                            bool inline_commit = false, bool bf16_state = false);
 #else
                             int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream);
 #endif
@@ -371,5 +382,19 @@ void window_ids_floor_pair_ctrl(int32_t* steps, int window, int32_t* ids, int64_
 void mtp_select_indirect(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev,
                          float* R_dst, int32_t* tok_dst, const PairChainCtrl* ctrl, int j, void* stream,
                          const float* probs);
+
+#ifdef STRATA_Q4_OPT
+/// STRATA_QWEN4_GDN_STATE_BF16=1: convert one layer's GDN recurrent state in-place between ping-pong BF16 and FP32
+/// using a caller-owned 1 MiB (ssm_elems * 2 B) device scratch buffer. `conv_state` is untouched.
+void gdn_state_bf16_to_f32_inplace(float* state, const int32_t* parity, uint16_t* scratch_bf16,
+                                   int64_t ssm_elems, void* stream);
+void gdn_state_f32_to_bf16_inplace(float* state, int32_t* parity, uint16_t* scratch_bf16,
+                                   int64_t ssm_elems, void* stream);
+/// Out-of-place multi-layer BF16 <-> FP32 conversion (also copies trailing FP32 conv_state verbatim) for checkpoints.
+void gdn_state_bf16_to_f32_copy(const float* src_gdn_state, const int32_t* parity, float* dst_f32_gdn_state,
+                                int64_t n_layers, int64_t ssm_elems, int64_t layer_stride_floats, void* stream);
+void gdn_state_f32_to_bf16_copy(const float* src_f32_gdn_state, float* dst_gdn_state, int32_t* parity,
+                                int64_t n_layers, int64_t ssm_elems, int64_t layer_stride_floats, void* stream);
+#endif
 
 }  // namespace strata::kernels

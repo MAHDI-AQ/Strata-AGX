@@ -385,6 +385,12 @@ private:
     bool q4_ = false, q4_head_ = false;
     uint8_t* dense4_ = nullptr;              ///< --mtp-q4: Q4_0 copies of the Q8_0 tensors
     std::vector<std::pair<std::string, uint64_t>> q4_off_;
+#ifdef STRATA_Q4_OPT
+    uint8_t* hc_q8_ = nullptr;               ///< STRATA_QWEN4_MTP_HC_Q8=1: Q8_0 copies of BF16 hc down/up matrices
+    std::vector<std::pair<std::string, uint64_t>> hc_q8_off_;
+    const uint8_t* hc_q8(const char* name) const;
+    bool make_hc_q8_dense(std::string& err);
+#endif
     int dhead_type_ = -1;                    ///< the draft head subset's ggml type (the main head's, or Q4_0)
     std::string dvocab_path_;
     std::string vocab_file() const { return dvocab_path_.empty() ? rt_dir_ + "/draft_vocab.bin" : dvocab_path_; }
