@@ -75,6 +75,22 @@ inline bool q4_moe_nc8_enabled() {
     }();
     return q4_opt_enabled() && on;
 }
+
+inline bool qwen4_dedup_qsa_proj() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_DEDUP_QSA_PROJ");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+}
+
+inline bool qwen4_c1_route_plan() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_C1_ROUTE_PLAN");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+}
 #endif
 
 }  // namespace strata::core

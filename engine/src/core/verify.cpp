@@ -3822,7 +3822,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         for (int t = tb; t < te; ++t) {
             MoEBuffers mb = ss.moe;
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
+#ifdef STRATA_Q4_OPT
+            RoutePlan256x8 rp;
+            const RoutePlan256x8* rp_ptr = nullptr;
+            if (strata::core::qwen4_c1_route_plan() && n == 1 && ar_on() && NE == 256 && K == 8 && !rs_on_ &&
+                hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+                rp.res_layer = hits_.d_res + l * g.n_expert;
+                rp.cache_base = hits_.cache_base;
+                rp.slot_off = slot_off_d_;
+                rp.blob = (long long) hits_.blob;
+                rp.plan = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                rp.capx = (long long) max_t_ * K;
+                rp.plan_err = m_plan_err_;
+                rp.fused = &plan_fused;
+                rp_ptr = &rp;
+            }
+            if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr, rp_ptr)) return false;
+#else
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+#endif
         }
         stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
         strata::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));

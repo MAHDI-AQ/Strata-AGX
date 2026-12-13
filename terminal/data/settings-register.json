@@ -84858,6 +84858,62 @@
       "note": "Opt-in double-buffered prefill handoff staging (q4_lite CUDA only, default 0): double-buffers layer-major lb.bf16_dev/lb.q8_dev slices across compute and copy streams and separates intermediate-stage chunk-major recv/send device buffers for full-duplex PCIe overlap.",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_C1_ROUTE_PLAN",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 89,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "core",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): fuse 256x8 top-k routing and all-resident expert planning via route_and_plan_256x8_t1_kernel inside single-token moe_route (engine/src/core/layer.cpp) when an all-resident plan target is provided.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_DEDUP_QSA_PROJ",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 81,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "prefill",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): skip the redundant duplicate attn_v.weight and attn_q.weight GEMM launches in QSA prefill (engine/src/prefill/prefill.cpp), keeping the initial FP8-ticketed projections and eliminating 20 duplicate dense GEMMs per prefill chunk.",
+      "retire_after": "",
+      "retired_in": ""
     }
   ],
   "launch_settings": [
