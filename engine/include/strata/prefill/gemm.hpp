@@ -294,6 +294,7 @@ private:
     std::vector<W8IEntry> w8i_;
     int64_t w8i_used_ = 0;
     int w8i_mode_ = -1; // -1: unread, 0: off, 1: hybrid (N>K W8I8 + K>=N W16), 2: all W8I8
+    int w8i_g3_mode_ = -1; // -1: unread, 0: off, 1: STRATA_QWEN4_PF_W8I8_G3 (GPU 3 all-W8I8 mode=2)
     bool w8i_logged_ = false;
     bool w8i_frozen_ = false;
     bool w8i_ignore_zone2_ = false;
