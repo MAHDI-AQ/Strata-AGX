@@ -414,6 +414,100 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         cudaFree(d_o16);
         cudaFree((void*) d_qf);
     }
+#if !defined(__HIP_PLATFORM_AMD__) && defined(STRATA_Q4_OPT)
+    if (fmt == 2) {
+        const char* pf_env = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+        const bool expect_gated = pf_env != nullptr && pf_env[0] == '1' && pf_env[1] == '\0';
+        std::vector<float> qf((size_t) (nq * NH * 2 * HD));
+        std::normal_distribution<float> gd(0.f, 2.f);
+        for (int64_t i = 0; i < nq * NH; ++i) {
+            for (int64_t d = 0; d < HD; ++d) {
+                qf[(size_t) (i * 2 * HD + d)] = q[(size_t) (i * HD + d)];
+                float g = gd(rng);
+                if (i == 0 && d == 0) g = -100.0f;
+                else if (i == 0 && d == 1) g = 100.0f;
+                else if (i == 0 && d == 2) g = 0.0f;
+                qf[(size_t) (i * 2 * HD + HD + d)] = g;
+            }
+        }
+        const float* d_qf = up(qf);
+        const int64_t ld_pad = NH * HD + 64;
+        uint16_t* d_o16 = nullptr;
+        ck(cudaMalloc(&d_o16, (size_t) (nq * ld_pad) * sizeof(uint16_t)), "malloc q4 o16");
+        for (int rot = 0; rot <= 1; ++rot) {
+            const bool rot_out = rot != 0;
+            ck(cudaMemset(d_o16, 0x5a, (size_t) (nq * ld_pad) * sizeof(uint16_t)), "memset q4 o16");
+            const bool took = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, ld_pad, nq,
+                                                             nullptr, rot_out);
+            if (expect_gated && !took) {
+                std::printf("FAIL q4_0 gated (rot=%d) ctx %lld, %lld queries: dispatcher returned false\n",
+                            rot, (long long) ctx, (long long) nq);
+                ok_gate = false;
+                continue;
+            }
+            if (!took) continue;
+            ck(cudaDeviceSynchronize(), "q4 gated sync");
+            std::vector<uint16_t> o16((size_t) (nq * ld_pad));
+            ck(cudaMemcpy(o16.data(), d_o16, o16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "down q4 o16");
+            int max_ulp = 0;
+            int64_t diff_bits = 0;
+            int64_t pad_corrupt = 0;
+            double max_abs = 0.0;
+            std::vector<float> tmp((size_t) HD);
+            for (int64_t t = 0; t < nq; ++t) {
+                for (int64_t d = NH * HD; d < ld_pad; ++d) {
+                    if (o16[(size_t) (t * ld_pad + d)] != 0x5a5au) ++pad_corrupt;
+                }
+                for (int64_t h = 0; h < NH; ++h) {
+                    for (int64_t d = 0; d < HD; ++d) tmp[(size_t) d] = nw[(size_t) ((t * NH + h) * HD + d)];
+                    if (rot_out) {
+                        for (int64_t d = 0; d < HD; ++d) tmp[(size_t) d] *= (1.0f / 16.0f);
+                        for (int b = 1; b < (int) HD; b <<= 1) {
+                            for (int i = 0; i < (int) HD; i += 2 * b) {
+                                for (int kk = 0; kk < b; ++kk) {
+                                    const float u = tmp[(size_t) (i + kk)], v = tmp[(size_t) (i + kk + b)];
+                                    tmp[(size_t) (i + kk)] = u + v;
+                                    tmp[(size_t) (i + kk + b)] = u - v;
+                                }
+                            }
+                        }
+                    }
+                    for (int64_t d = 0; d < HD; ++d) {
+                        const float g = qf[(size_t) ((t * NH + h) * 2 * HD + HD + d)];
+                        const float ref_f = tmp[(size_t) d] * (1.0f / (1.0f + std::exp(-g)));
+                        const uint16_t ref_u = f2h(ref_f);
+                        const uint16_t got_u = o16[(size_t) (t * ld_pad + h * HD + d)];
+                        if (got_u != ref_u) {
+                            ++diff_bits;
+                            const float gf = h2f(got_u);
+                            max_abs = std::max(max_abs, (double) std::fabs(gf - h2f(ref_u)));
+                            const int si_ref = (ref_u & 0x8000u) ? -(int) (ref_u & 0x7fffu) : (int) (ref_u & 0x7fffu);
+                            const int si_got = (got_u & 0x8000u) ? -(int) (got_u & 0x7fffu) : (int) (got_u & 0x7fffu);
+                            max_ulp = std::max(max_ulp, std::abs(si_ref - si_got));
+                        }
+                    }
+                }
+            }
+            float ms_gated = 0.0f;
+            cudaEventRecord(e0);
+            for (int r = 0; r < reps; ++r)
+                k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, NH * HD, nq, nullptr,
+                                               rot_out);
+            cudaEventRecord(e1);
+            ck(cudaEventSynchronize(e1), "time q4 gated");
+            cudaEventElapsedTime(&ms_gated, e0, e1);
+            const bool ok_this = max_ulp <= 1 && pad_corrupt == 0;
+            ok_gate = ok_gate && ok_this;
+            std::printf("%s q4_0 gated(rot=%d) ctx %lld, %lld queries (ld=%lld): max_h16_ulp=%d diff_bits=%lld/%lld "
+                        "pad_corrupt=%lld max_abs=%.3g; gated %.3f ms (ungated %.3f ms, old %.3f ms, %.2fx vs old)\n",
+                        ok_this ? "PASS" : "FAIL", rot, (long long) ctx, (long long) nq, (long long) ld_pad, max_ulp,
+                        (long long) diff_bits, (long long) (nq * NH * HD), (long long) pad_corrupt, max_abs,
+                        ms_gated / reps, ms_new / reps, ms_old / reps, ms_old / ms_gated);
+        }
+        cudaFree(d_o16);
+        cudaFree((void*) d_qf);
+    }
+#endif
     const bool ok1 = err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale) && ok_im && ok_gate;
     const bool ok2 = diff <= 1e-4 * scale;
     uint64_t sum = 1469598103934665603ull;   // the new kernel's output bits: two builds of it compare by this
@@ -514,6 +608,137 @@ int run_fp16_edges() {
     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
     return pass ? 0 : 1;
 }
+#ifdef STRATA_Q4_OPT
+int run_q4_edges() {
+    int dev = 0, major = 0;
+    ck(cudaGetDevice(&dev), "device");
+    ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
+    if (strata::cc_major_of(major) < 8) return 0;
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
+    const int64_t ctx = 128, nq = 257, cap = 64;   // non-multiple of V3_WARPS (4), covers w=0,1,15,16,17,31,33 and q=0
+    const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
+    const int64_t row_bytes = (HD / k::QK4_0) * (int64_t) sizeof(k::block_q4_0);
+    std::mt19937 rng(4243);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_int_distribution<int> q4b(0, 255);
+    std::vector<uint8_t> k4((size_t) (rows * row_bytes)), v4((size_t) (rows * row_bytes));
+    auto fill_q4 = [&](std::vector<uint8_t>& buf) {
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t b = 0; b < HD / k::QK4_0; ++b) {
+                uint8_t* blk = buf.data() + (size_t) (r * row_bytes + b * (int64_t) sizeof(k::block_q4_0));
+                const uint16_t d = f2h(nd(rng) * 0.05f);
+                std::memcpy(blk, &d, 2);
+                for (int j = 0; j < 16; ++j) blk[2 + j] = (uint8_t) q4b(rng);
+            }
+        }
+    };
+    fill_q4(k4);
+    fill_q4(v4);
+    std::vector<int32_t> table((size_t) pages);
+    for (int64_t i = 0; i < pages; ++i) table[(size_t) i] = (int32_t) (pages - 1 - i);
+    std::vector<float> q((size_t) (nq * NH * HD)), qf((size_t) (nq * NH * 2 * HD));
+    for (size_t i = 0; i < q.size(); ++i) q[i] = nd(rng);
+    for (int64_t i = 0; i < NH * HD; ++i) q[(size_t) (2 * NH * HD + i)] = 0.0f;   // all-zero query
+    for (int64_t i = 0; i < nq * NH; ++i) {
+        for (int64_t d = 0; d < HD; ++d) {
+            qf[(size_t) (i * 2 * HD + d)] = q[(size_t) (i * HD + d)];
+            qf[(size_t) (i * 2 * HD + HD + d)] = nd(rng) * 3.0f;
+        }
+    }
+    const int widths[7] = {0, 1, 15, 16, 17, 31, 33};
+    std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
+    for (int64_t i = 0; i < nq; ++i) {
+        const int w = widths[i % 7];
+        steps[(size_t) (i * k::kStepCount + k::kStepWidth)] = w;
+        for (int c = 0; c < w; ++c) ids[(size_t) (i * cap + c)] = (c * 3) % (int) ctx;
+    }
+    k::QsaAttnPools pl;
+    pl.k_q4 = up(k4); pl.v_q4 = up(v4); pl.page_table = up(table);
+    const int32_t* d_ids = up(ids);
+    const int32_t* d_steps = up(steps);
+    const float* d_q = up(q);
+    const float* d_qf = up(qf);
+    float *d_old = nullptr, *d_new = nullptr, *scratch = nullptr;
+    uint16_t *d_o16_0 = nullptr, *d_o16_1 = nullptr;
+    const int64_t ld_pad = NH * HD + 64;
+    ck(cudaMalloc(&d_old, q.size() * 4), "malloc");
+    ck(cudaMalloc(&d_new, q.size() * 4), "malloc");
+    ck(cudaMalloc(&d_o16_0, (size_t) (nq * ld_pad) * 2), "malloc");
+    ck(cudaMalloc(&d_o16_1, (size_t) (nq * ld_pad) * 2), "malloc");
+    ck(cudaMemset(d_o16_0, 0x5a, (size_t) (nq * ld_pad) * 2), "memset");
+    ck(cudaMemset(d_o16_1, 0x5a, (size_t) (nq * ld_pad) * 2), "memset");
+    ck(cudaMalloc(&scratch, nq * k::qsa_decode_attn_scratch_floats(cap, s) * 4), "malloc");
+    k::qsa_decode_attn_batch(d_q, pl, d_ids, d_steps, cap, s, scratch, d_old, nq, nullptr);
+    const bool ok_u = k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr);
+    const bool ok_g0 = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16_0, ld_pad, nq, nullptr, false);
+    const bool ok_g1 = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16_1, ld_pad, nq, nullptr, true);
+    ck(cudaDeviceSynchronize(), "q4 edges sync");
+    std::vector<float> o(q.size()), nw(q.size());
+    std::vector<uint16_t> o16_0((size_t) (nq * ld_pad)), o16_1((size_t) (nq * ld_pad));
+    ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
+    ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
+    ck(cudaMemcpy(o16_0.data(), d_o16_0, o16_0.size() * 2, cudaMemcpyDeviceToHost), "down");
+    ck(cudaMemcpy(o16_1.data(), d_o16_1, o16_1.size() * 2, cudaMemcpyDeviceToHost), "down");
+    double diff = 0.0, scale = 0.0;
+    bool finite_ok = true;
+    for (size_t i = 0; i < o.size(); ++i) {
+        if (!std::isfinite(nw[i])) finite_ok = false;
+        diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
+        scale = std::max(scale, (double) std::fabs(o[i]));
+    }
+    auto check_g = [&](const std::vector<uint16_t>& o16, bool rot_out, int& max_ulp, int64_t& pad_bad) {
+        max_ulp = 0;
+        pad_bad = 0;
+        std::vector<float> tmp((size_t) HD);
+        for (int64_t t = 0; t < nq; ++t) {
+            for (int64_t d = NH * HD; d < ld_pad; ++d) {
+                if (o16[(size_t) (t * ld_pad + d)] != 0x5a5au) ++pad_bad;
+            }
+            for (int64_t h = 0; h < NH; ++h) {
+                for (int64_t d = 0; d < HD; ++d) tmp[(size_t) d] = nw[(size_t) ((t * NH + h) * HD + d)];
+                if (rot_out) {
+                    for (int64_t d = 0; d < HD; ++d) tmp[(size_t) d] *= (1.0f / 16.0f);
+                    for (int b = 1; b < (int) HD; b <<= 1) {
+                        for (int i = 0; i < (int) HD; i += 2 * b) {
+                            for (int kk = 0; kk < b; ++kk) {
+                                const float u = tmp[(size_t) (i + kk)], v = tmp[(size_t) (i + kk + b)];
+                                tmp[(size_t) (i + kk)] = u + v;
+                                tmp[(size_t) (i + kk + b)] = u - v;
+                            }
+                        }
+                    }
+                }
+                for (int64_t d = 0; d < HD; ++d) {
+                    const float g = qf[(size_t) ((t * NH + h) * 2 * HD + HD + d)];
+                    const uint16_t ref_u = f2h(tmp[(size_t) d] * (1.0f / (1.0f + std::exp(-g))));
+                    const uint16_t got_u = o16[(size_t) (t * ld_pad + h * HD + d)];
+                    const int si_ref = (ref_u & 0x8000u) ? -(int) (ref_u & 0x7fffu) : (int) (ref_u & 0x7fffu);
+                    const int si_got = (got_u & 0x8000u) ? -(int) (got_u & 0x7fffu) : (int) (got_u & 0x7fffu);
+                    max_ulp = std::max(max_ulp, std::abs(si_ref - si_got));
+                }
+            }
+        }
+    };
+    int max_ulp0 = 0, max_ulp1 = 0;
+    int64_t pad_bad0 = 0, pad_bad1 = 0;
+    if (ok_g0) check_g(o16_0, false, max_ulp0, pad_bad0);
+    if (ok_g1) check_g(o16_1, true, max_ulp1, pad_bad1);
+    const char* pf_env = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+    const bool expect_gated = pf_env != nullptr && pf_env[0] == '1' && pf_env[1] == '\0';
+    const bool gate_ok = (!expect_gated || (ok_g0 && ok_g1)) && (!ok_g0 || (max_ulp0 <= 1 && pad_bad0 == 0)) &&
+                         (!ok_g1 || (max_ulp1 <= 1 && pad_bad1 == 0));
+    const bool pass = ok_u && finite_ok && diff <= std::max(1e-4 * scale, 1e-6) && gate_ok;
+    std::printf("%s q4_0 edges (w=0,1,15,16,17,31,33; q=0; nq=257; ld=%lld): diff=%.3g scale=%.3g "
+                "g0=%d(ulp=%d,pad=%lld) g1=%d(ulp=%d,pad=%lld)\n",
+                pass ? "PASS" : "FAIL", (long long) ld_pad, diff, scale, (int) ok_g0, max_ulp0, (long long) pad_bad0,
+                (int) ok_g1, max_ulp1, (long long) pad_bad1);
+    cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree((void*) d_qf);
+    cudaFree(d_old); cudaFree(d_new); cudaFree(d_o16_0); cudaFree(d_o16_1); cudaFree(scratch);
+    cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4); cudaFree((void*) pl.page_table);
+    return pass ? 0 : 1;
+}
+#endif
 #endif
 
 }  // namespace
@@ -561,6 +786,9 @@ int main(int argc, char** argv) {
     fails += run(2, 2100, std::min<int64_t>(nq, 256), reps);   // identity-to-sparse edge, w % 32 == 20
     fails += run(2, 65, std::min<int64_t>(nq, 17), 1);         // nq = 17; w % 32 in {17..31, 0, 1}
     fails += run(2, 33, 1, 1);                                 // n_q = 1; one full chunk + one-cell tail
+#ifdef STRATA_Q4_OPT
+    fails += run_q4_edges();
+#endif
 #endif
     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
     fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge

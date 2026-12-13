@@ -66969,6 +66969,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_PA_FP16_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 2404,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in Q4_0 FP16 Tensor Core (m16n8k16, Ozaki hi/lo, exact q4_0 codes + FP32 scales) prompt attention kernel (G == 8, HD == 256, sm_80+, ungated + gated + rot_out fwht256) under STRATA_Q4_OPT; default 0 keeps launch<4> byte-identical.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_PF_GDN_TC",
    "backends": [
     "cuda-hip",
