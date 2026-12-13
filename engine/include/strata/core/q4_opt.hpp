@@ -152,6 +152,14 @@ inline bool qwen4_gr_fuse_zero_ulp_enabled() {
     return q4_opt_enabled() && on;
 }
 
+inline bool qwen4_gr_up_zero_ulp_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_GR_UP_ZERO_ULP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+}
+
 inline bool qwen4_graph_collapse_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_QWEN4_GRAPH_COLLAPSE");

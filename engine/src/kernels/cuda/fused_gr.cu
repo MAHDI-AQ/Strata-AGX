@@ -4822,7 +4822,9 @@ static int hc_q8_bf16tc_mode() {
 
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
 // =================================================================================================
-// STRATA_QWEN4_GR_FUSE_ZERO_ULP=1 (opt-in, default=0, #ifdef STRATA_Q4_OPT):
+// STRATA_QWEN4_GR_FUSE_ZERO_ULP=1 / STRATA_QWEN4_GR_UP_ZERO_ULP=1 (opt-in, default=0, #ifdef STRATA_Q4_OPT):
+//   - STRATA_QWEN4_GR_UP_ZERO_ULP=1 decouples gr_up_q8_zero_ulp_kernel from gr_down_q8_zero_ulp_kernel,
+//     keeping stock launch_down_fast_pfs<T> while running gr_up_q8_zero_ulp_kernel (0-ULP bitwise).
 // Strict 0-ULP bit-exact sm_80+/sm_89 Q8_0 GR down + zero-atomic GR up for q4_lite (N=2048, HC=4, LR=256).
 //   - gr_down_q8_zero_ulp_kernel<T, RPW>: keeps exact Q8_KC (1024), Q8_NKC (8), Q8_CPS (2), Q8_SPB (8),
 //     and exact non-fmaf ssp summation order (r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w) + tsum, while raising
@@ -5203,6 +5205,18 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 #endif
         }();
 #if !defined(__HIPCC__)
+        if (tc_mode == 1 && strata::core::qwen4_gr_up_zero_ulp_enabled() && q4_sm80_bin &&
+            (reinterpret_cast<uintptr_t>(m.a[0].q8_up) & 15u) == 0) {
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+            launch_down_fast_pfs<T>(m, part, ssg, st);
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+            if constexpr (T > 4) {
+                gr_up_q8_zero_ulp_kernel<T, true><<<dim3(N / 32, 2), THREADS, 0, st>>>(m, part, ssg);
+            } else {
+                gr_up_q8_zero_ulp_kernel<T, false><<<dim3(N / 32, 1), THREADS, 0, st>>>(m, part, ssg);
+            }
+            return;
+        }
         if (tc_mode == 1 && strata::core::qwen4_gr_fuse_zero_ulp_enabled() && q4_sm80_bin &&
             (reinterpret_cast<uintptr_t>(m.a[0].q8_down) & 15u) == 0 &&
             (reinterpret_cast<uintptr_t>(m.a[0].q8_up) & 15u) == 0 &&

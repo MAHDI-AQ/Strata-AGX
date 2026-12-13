@@ -70294,6 +70294,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_GR_UP_ZERO_ULP",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 153,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): decouple zero-atomic 32-col 0-ULP GR up (gr_up_q8_zero_ulp_kernel) from gr_down_q8_zero_ulp_kernel, keeping stock launch_down_fast_pfs while running gr_up_q8_zero_ulp_kernel for q4_lite.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_HANDOFF_Q8",
       "backends": [
         "cuda"
