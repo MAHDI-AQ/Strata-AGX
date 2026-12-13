@@ -4820,6 +4820,359 @@ static int hc_q8_bf16tc_mode() {
 #endif
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// =================================================================================================
+// STRATA_QWEN4_GR_FUSE_ZERO_ULP=1 (opt-in, default=0, #ifdef STRATA_Q4_OPT):
+// Strict 0-ULP bit-exact sm_80+/sm_89 Q8_0 GR down + zero-atomic GR up for q4_lite (N=2048, HC=4, LR=256).
+//   - gr_down_q8_zero_ulp_kernel<T, RPW>: keeps exact Q8_KC (1024), Q8_NKC (8), Q8_CPS (2), Q8_SPB (8),
+//     and exact non-fmaf ssp summation order (r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w) + tsum, while raising
+//     occupancy/grid saturation (264 CTAs = 2.06 waves on 128 SMs vs 72 CTAs), overlapping 16B cp.async.cg
+//     weight DMA into SMEM with R*w_norm staging, and skipping redundant ssp/tsum on rg != 0.
+//   - gr_up_q8_zero_ulp_kernel<T, SPLIT_T>: 32 cols/CTA (64 CTAs for T<=4, 128 CTAs for T>4) with
+//     16B cp.async.cg weight DMA overlapped with per-slice part reduction + SiLU + exact lo_q/lo_d quant,
+//     exact 4-pair K-split INT8 TC MMA tree ((p0+p1)+(p2+p3)) in registers (zero p_acc SMEM), and direct
+//     in-warp 32-col Q8_1 quantization (zero __threadfence, zero atomicAdd(q8_cnt), zero DRAM reload).
+// =================================================================================================
+template <int T, int RPW = 1>
+__global__ void __launch_bounds__(THREADS, 2)
+gr_down_q8_zero_ulp_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+#if STRATA_GR_Q8_TC_SM80
+    if constexpr (N == 2048 && HC == 4 && LR == 256) {
+        constexpr int P = pow2_ceil(T);
+        constexpr int RG_ = LR / (WARPS * RPW);
+        constexpr int ROW_BYTES = (Q8_KC / 32) * Q8B;   // 32 * 34 = 1088 B (% 16 == 0)
+        constexpr int ROW_U4 = ROW_BYTES / 16;          // 68 uint4s per row
+        __shared__ __align__(16) float xs[T][Q8_KC];
+        __shared__ __align__(16) uint4 s_w[WARPS * RPW][ROW_U4];
+        __shared__ float red[WARPS][T];
+
+        const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+        const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
+        const bool inj = (rg == RG_);
+        const bool has_inj = (m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr);
+        const bool inj_bf16 = inj && m.a[0].q8_inject == nullptr;
+        const int nrows = inj ? ((has_inj && warp < HC) ? 1 : 0) : RPW;
+        const int cta_rows = inj ? (has_inj ? HC : 0) : (WARPS * RPW);
+        const int base_row = inj ? 0 : (rg * WARPS * RPW);
+        const uint8_t* wb = inj ? m.a[0].q8_inject : m.a[0].q8_down;
+        const int sub = lane & 7, bl = lane >> 3;
+        const int tk = tsum_token<P>(lane);
+        const bool owner = (lane == tsum_lane<P>(tk)) && (tk < T);
+
+        // 1. Issue 16-byte coalesced cp.async.cg weight DMA first (overlapped with xs staging).
+        const bool do_dma = (!inj_bf16 && cta_rows > 0 && wb != nullptr);
+        if (do_dma) {
+            const int total_u4 = cta_rows * ROW_U4;
+            for (int idx = t; idx < total_u4; idx += THREADS) {
+                const int rl = idx / ROW_U4;
+                const int u = idx - rl * ROW_U4;
+                const uint8_t* src_row = wb + (size_t) (base_row + rl) * (D / 32) * Q8B + (size_t) kc * ROW_BYTES;
+                cp_async16(&s_w[rl][u], reinterpret_cast<const uint4*>(src_row) + u);
+            }
+            cp_async_commit();
+        }
+
+        // 2. Stage xs[T][Q8_KC] in parallel with DMA; exact non-fmaf ssp order (only on rg == 0).
+        float ssp[P];
+#pragma unroll
+        for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
+        static_assert(Q8_KC / 4 == THREADS, "q4_lite Q8_KC/4 == THREADS");
+        {
+            const int col = kc * Q8_KC + 4 * t;
+            const float4 gn = __ldg(reinterpret_cast<const float4*>(m.a[0].w_norm + col));
+#pragma unroll
+            for (int k0 = 0; k0 < T; k0 += 4) {
+                constexpr int C_MAX = 4;
+                float4 rr[C_MAX], bb[C_MAX];
+                float gwk[C_MAX];
+#pragma unroll
+                for (int j = 0; j < C_MAX; ++j) {
+                    const int k = k0 + j;
+                    if (k < T) {
+                        const FusedGrArgs& a = m.a[k];
+                        rr[j] = *reinterpret_cast<const float4*>(a.R + col);
+                        gwk[j] = 0.0f;
+                        if (a.apply) {
+                            bb[j] = *reinterpret_cast<const float4*>(a.bo_prev + (col - c * N));
+                            gwk[j] = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < C_MAX; ++j) {
+                    const int k = k0 + j;
+                    if (k < T) {
+                        float4 r = rr[j];
+                        if (m.a[k].apply) {
+                            const float4 b = bb[j];
+                            r.x = fmaf(b.x, gwk[j], r.x); r.y = fmaf(b.y, gwk[j], r.y);
+                            r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
+                        }
+                        if (rg == 0) {
+                            // Match exact baseline gr_down_q8_fast_kernel SASS FMA contraction order:
+                            // T==1 emits FMUL(r.x,r.x) -> FFMA(r.y,r.y) -> FFMA(r.z,r.z) -> FFMA(r.w,r.w);
+                            // T>=2 commutes the first pair in nvcc -O3 (FMUL(r.y,r.y) -> FFMA(r.x,r.x) -> FFMA(r.z,r.z) -> FFMA(r.w,r.w)).
+                            if constexpr (T == 1) {
+                                const float s0 = __fmul_rn(r.x, r.x);
+                                const float s1 = fmaf(r.y, r.y, s0);
+                                const float s2 = fmaf(r.z, r.z, s1);
+                                const float s3 = fmaf(r.w, r.w, s2);
+                                ssp[k] = __fadd_rn(ssp[k], s3);
+                            } else {
+                                ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+                            }
+                        }
+                        *reinterpret_cast<float4*>(&xs[k][4 * t]) =
+                            make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
+                    }
+                }
+            }
+        }
+        if (rg == 0) {
+            const float v = tsum<P>(ssp, lane);
+            if (owner) red[warp][tk] = v;
+        }
+        if (do_dma) cp_async_wait0();
+        __syncthreads();
+        if (rg == 0 && t < T) {
+            float s = 0.0f;
+            for (int w = 0; w < WARPS; ++w) s += red[w][t];
+            ssg[t * Q8_NKC + kc] = s;
+        }
+        if (nrows == 0) return;
+
+        // 3. Exact 0-ULP Q8_0 dot product from SMEM s_w in identical (s, k) order.
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if (r >= nrows) break;
+            const uint8_t* srow = reinterpret_cast<const uint8_t*>(s_w[inj ? warp : (warp * RPW + r)]);
+            float acc[P];
+#pragma unroll
+            for (int k = 0; k < P; ++k) acc[k] = 0.0f;
+#pragma unroll
+            for (int s = 0; s < Q8_SPB; ++s) {
+                const int v = 32 * (4 * s + bl) + 4 * sub;
+                float4 w;
+                if (inj_bf16) {
+                    const uint2 b = *reinterpret_cast<const uint2*>(
+                        m.a[0].w_inject + (size_t) warp * D + (size_t) kc * Q8_KC + v);
+                    w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
+                                    __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
+                } else {
+                    const uint8_t* blk = srow + (4 * s + bl) * Q8B;
+                    const float dw = q8_half(q8_smem_ld16(blk));
+                    const uint32_t qw = q8_smem_ld16(blk + 2 + 4 * sub) | (q8_smem_ld16(blk + 4 + 4 * sub) << 16);
+                    w = q8_four(qw, dw);
+                }
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
+                    acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
+                    acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+                }
+            }
+            const int prow = inj ? (LR + warp) : (base_row + warp * RPW + r);
+            const float v = tsum<P>(acc, lane);
+            if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
+        }
+    }
+#else
+    (void) m; (void) part; (void) ssg;
+#endif
+}
+
+template <int T, bool SPLIT_T>
+__global__ void __launch_bounds__(THREADS, 2)
+gr_up_q8_zero_ulp_kernel(GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
+#if STRATA_GR_Q8_TC_SM80
+    if constexpr (N == 2048 && HC == 4 && LR == 256) {
+        constexpr int UP32_COLS = 32;
+        constexpr int NB_UP = LR / 32;                          // 8
+        constexpr int STREAM_BYTES = UP32_COLS * NB_UP * Q8B;   // 8,704 B (% 16 == 0)
+        constexpr int STREAM_U4 = STREAM_BYTES / 16;            // 544 uint4s per stream
+        constexpr int MAX_TL = 4;
+
+        union SwGout {
+            uint4 s_w[HC][STREAM_U4];                           // 34,816 B
+            float g_out[MAX_TL][HC][UP32_COLS];                 //  2,048 B
+        };
+        __shared__ alignas(16) SwGout swg;
+        __shared__ alignas(16) int8_t lo_q[MAX_TL][LR];         //  1,024 B
+        __shared__ float lo_d[MAX_TL][NB_UP];                   //    128 B
+        __shared__ float rsS[MAX_TL][HC];                       //     64 B (total 36,032 B -> 2 CTAs/SM natively)
+
+        const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+        const int d0 = blockIdx.x * UP32_COLS;
+        const int by = SPLIT_T ? (int) blockIdx.y : 0;
+        const int k_base = by * 4;
+        const int T_loc = SPLIT_T ? ((by == 0) ? 4 : (T - 4)) : T;
+
+        // 1. Issue 16-byte coalesced cp.async.cg weight DMA for all 4 streams FIRST.
+        {
+            const int lc = warp & 3;
+            const int lhalf = warp >> 2;
+            const uint4* src4 = reinterpret_cast<const uint4*>(m.a[0].q8_up + (size_t) (lc * N + d0) * NB_UP * Q8B);
+            for (int u = lhalf * 32 + lane; u < STREAM_U4; u += 64) cp_async16(&swg.s_w[lc][u], src4 + u);
+            cp_async_commit();
+        }
+
+        // 2. Compute rsS + reduce part -> SiLU(sum/HC) -> exact warp-level Q8 quant while DMA is in flight.
+        if (t < T_loc * HC) {
+            const int kl = t / HC, c = t - kl * HC;
+            const int k = k_base + kl;
+            float ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
+            const float r = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[k].eps));
+            rsS[kl][c] = r;
+            if (blockIdx.x == 0) m.a[k].rs[c] = r;
+        }
+        __syncthreads();
+
+        for (int kb = warp; kb < T_loc * NB_UP; kb += WARPS) {
+            const int kl = kb / NB_UP;
+            const int b = kb - kl * NB_UP;
+            const int k = k_base + kl;
+            const int r = b * 32 + lane;
+            float sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                float p = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+                sum = fmaf(rsS[kl][c], p, sum);
+            }
+            const float x = sum / (float) HC;
+            const float xv = x / (1.0f + __expf(-x));
+            float amax = fabsf(xv);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float dx = amax * (1.0f / 127.0f);
+            const float inv = dx > 0.0f ? (1.0f / dx) : 0.0f;
+            int qv = dx > 0.0f ? __float2int_rn(xv * inv) : 0;
+            qv = max(-127, min(127, qv));
+            lo_q[kl][r] = (int8_t) qv;
+            if (lane == 0) lo_d[kl][b] = dx;
+        }
+        if (blockIdx.x == 0 && (m.a[0].w_inject != nullptr || m.a[0].q8_inject != nullptr) && t < T_loc * HC) {
+            const int kl = t / HC, ir = t - kl * HC;
+            const int k = k_base + kl;
+            float sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                float p = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + LR + ir];
+                sum = fmaf(rsS[kl][c], p, sum);
+            }
+            m.a[k].inject_out[ir] = sum;
+        }
+        cp_async_wait0();
+        __syncthreads();
+
+        // 3. 8 warps = 4 col-groups of 8 x 2 stream-pairs. Exact 4-pair K-split tree ((p0+p1)+(p2+p3)).
+        const int cg = warp >> 1;
+        const int pair = warp & 1;
+        const int c0 = pair * 2;
+        const int c1 = c0 + 1;
+        const int g = lane >> 2;
+        const int tig = lane & 3;
+        const int t0 = 2 * tig;
+        const int t1 = t0 + 1;
+        const int col = cg * 8 + g;
+        const uint8_t* w0 = reinterpret_cast<const uint8_t*>(swg.s_w[c0]) + (size_t) col * NB_UP * Q8B;
+        const uint8_t* w1 = reinterpret_cast<const uint8_t*>(swg.s_w[c1]) + (size_t) col * NB_UP * Q8B;
+
+        float s01_0 = 0.0f, s01_1 = 0.0f, s01_2 = 0.0f, s01_3 = 0.0f;
+        float s23_0 = 0.0f, s23_1 = 0.0f, s23_2 = 0.0f, s23_3 = 0.0f;
+#pragma unroll
+        for (int kh = 0; kh < 4; ++kh) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int b = kh * 2 + j;
+                const uint8_t* blk0 = w0 + b * Q8B;
+                const uint8_t* blk1 = w1 + b * Q8B;
+                const float dw0 = q8_half(q8_smem_ld16(blk0));
+                const float dw1 = q8_half(q8_smem_ld16(blk1));
+                const uint32_t ma0 = q8_smem_ld16(blk0 + 2 + tig * 4) | (q8_smem_ld16(blk0 + 4 + tig * 4) << 16);
+                const uint32_t ma2 = q8_smem_ld16(blk0 + 18 + tig * 4) | (q8_smem_ld16(blk0 + 20 + tig * 4) << 16);
+                const uint32_t ma1 = q8_smem_ld16(blk1 + 2 + tig * 4) | (q8_smem_ld16(blk1 + 4 + tig * 4) << 16);
+                const uint32_t ma3 = q8_smem_ld16(blk1 + 18 + tig * 4) | (q8_smem_ld16(blk1 + 20 + tig * 4) << 16);
+                const uint32_t mb0 = (g < T_loc) ? *reinterpret_cast<const uint32_t*>(&lo_q[g][b * 32 + tig * 4]) : 0u;
+                const uint32_t mb1 = (g < T_loc) ? *reinterpret_cast<const uint32_t*>(&lo_q[g][b * 32 + 16 + tig * 4]) : 0u;
+                int32_t d[4] = {0, 0, 0, 0};
+                gr_mma_s8_m16n8k32(d, ma0, ma1, ma2, ma3, mb0, mb1);
+                if (t0 < T_loc) {
+                    const float dx0 = lo_d[t0][b];
+                    a0 = fmaf(dw0 * dx0, (float) d[0], a0);
+                    a2 = fmaf(dw1 * dx0, (float) d[2], a2);
+                }
+                if (t1 < T_loc) {
+                    const float dx1 = lo_d[t1][b];
+                    a1 = fmaf(dw0 * dx1, (float) d[1], a1);
+                    a3 = fmaf(dw1 * dx1, (float) d[3], a3);
+                }
+            }
+            if (kh == 0) { s01_0 = a0; s01_1 = a1; s01_2 = a2; s01_3 = a3; }
+            else if (kh == 1) { s01_0 += a0; s01_1 += a1; s01_2 += a2; s01_3 += a3; }
+            else if (kh == 2) { s23_0 = a0; s23_1 = a1; s23_2 = a2; s23_3 = a3; }
+            else { s23_0 += a0; s23_1 += a1; s23_2 += a2; s23_3 += a3; }
+        }
+        // Sync before reusing swg (s_w -> g_out)
+        __syncthreads();
+
+        const int gcol = d0 + col;
+        auto write_gout = [&](int kl, int sc, float dot) {
+            const FusedGrArgs& a = m.a[k_base + kl];
+            const int r_idx = sc * N + gcol;
+            float rv = a.R[r_idx];
+            if (a.apply) {
+                const float gw = 2.0f * sigmoidf_(a.inj_prev[sc] / (float) HC);
+                rv = fmaf(a.bo_prev[gcol], gw, rv);
+                a.R_out[r_idx] = rv;
+            }
+            swg.g_out[kl][sc][col] = (rv * a.w_norm[r_idx] * rsS[kl][sc]) * sigmoidf_(dot);
+        };
+        if (t0 < T_loc) {
+            write_gout(t0, c0, s01_0 + s23_0);
+            write_gout(t0, c1, s01_2 + s23_2);
+        }
+        if (t1 < T_loc) {
+            write_gout(t1, c0, s01_1 + s23_1);
+            write_gout(t1, c1, s01_3 + s23_3);
+        }
+        __syncthreads();
+
+        // 4. In-warp 32-col mixed + zero-atomic Q8_1 quantization (bit-exact with gr_q8_tail_n<4>).
+        if (warp < T_loc) {
+            const int kl = warp;
+            const int k = k_base + kl;
+            float sum = 0.0f;
+#pragma unroll
+            for (int sc = 0; sc < HC; ++sc) sum += swg.g_out[kl][sc][lane];
+            const float xi = sum / (float) HC;
+            m.a[k].mixed[d0 + lane] = xi;
+            if (m.a[k].q8_mixed != nullptr) {
+                float amax = fabsf(xi), qsum = xi;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, o);
+                const bool ieee = m.a[0].q8_ieee;
+                const float d = q8_1_finite(q81_div_sel(amax, 127.0f, ieee));
+                const int8_t q = q8_1_quant_sel(xi, d, amax, ieee);
+                GrQ81* y = reinterpret_cast<GrQ81*>(m.a[k].q8_mixed) + d0 / 32;
+                y->qs[lane] = q;
+                if (lane == 0) y->ds = q8_1_ds(d, qsum);
+            }
+        }
+    }
+#else
+    (void) m; (void) part; (void) ssg;
+#endif
+}
+#endif
 // STRATA_GR_DOWN_RPW=1|2|4 (default 1 for T = 1, 4 for windows; the variable sets every T): rows per warp of the down kernel; fewer rows per warp = more blocks (the T = 1 decode read runs 72 blocks on a 170-SM card).  The per-row arithmetic does not depend on it.
 template <int T>
 static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
@@ -4850,6 +5203,24 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 #endif
         }();
 #if !defined(__HIPCC__)
+        if (tc_mode == 1 && strata::core::qwen4_gr_fuse_zero_ulp_enabled() && q4_sm80_bin &&
+            (reinterpret_cast<uintptr_t>(m.a[0].q8_down) & 15u) == 0 &&
+            (reinterpret_cast<uintptr_t>(m.a[0].q8_up) & 15u) == 0 &&
+            (m.a[0].q8_inject == nullptr || (reinterpret_cast<uintptr_t>(m.a[0].q8_inject) & 15u) == 0)) {
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+            if constexpr (T >= 3 && T <= 6) {
+                gr_down_q8_zero_ulp_kernel<T, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            } else {
+                gr_down_q8_zero_ulp_kernel<T, 1><<<dim3(LR / WARPS + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            }
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+            if constexpr (T > 4) {
+                gr_up_q8_zero_ulp_kernel<T, true><<<dim3(N / 32, 2), THREADS, 0, st>>>(m, part, ssg);
+            } else {
+                gr_up_q8_zero_ulp_kernel<T, false><<<dim3(N / 32, 1), THREADS, 0, st>>>(m, part, ssg);
+            }
+            return;
+        }
         const int fast_mode = hc_q8_fast_mode();
         if (tc_mode == 1 && fast_mode > 0 && q4_sm80_bin &&
             (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0 &&

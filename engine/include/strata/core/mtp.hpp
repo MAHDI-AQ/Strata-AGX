@@ -474,6 +474,10 @@ private:
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
     cudaGraphExec_t round_exec_[9] = {};
     cudaGraphExec_t chain_exec_[9] = {};
+#ifdef STRATA_Q4_OPT
+    cudaGraphExec_t chain_exec_nout_[2][9][9] = {};
+    cudaGraphExec_t get_or_capture_chain_nout(int T, int n_out, bool coupled, std::string& err);
+#endif
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;
