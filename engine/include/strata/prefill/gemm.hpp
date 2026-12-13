@@ -161,7 +161,11 @@ private:
 
     // Dense FP8 Prefill Weight Cache (w8_):
     // Weights cached as CUDA_R_8F_E4M3 (N * K * 1 byte), saving 50% VRAM vs FP16 cache.
+#ifdef STRATA_Q4_OPT
+    struct W8Entry { const void* p; int type; int64_t n, k; uint8_t* d; float* scale_w; bool per_row = false; int64_t total_bytes = 0; bool no_small_t = false; };
+#else
     struct W8Entry { const void* p; int type; int64_t n, k; uint8_t* d; float* scale_w; bool per_row = false; int64_t total_bytes = 0; };
+#endif
     // STRATA_PF_W8_MIN_WEIGHT_MIB=N (opt-in): weights under N MiB are left uncached so the byte budget goes to the
     // larger prefill GEMM layers. STRATA_PF_W8_SIZE_PRIORITY=1 (opt-in): on a free-VRAM-floor / allocation failure,
     // evict the smallest cached entry (when at most half the incoming weight) before freezing the budget.
@@ -172,6 +176,10 @@ private:
     int64_t w8_reserve_ = 1400ll << 20; // 1,400 MiB safety floor to prevent Xid 31 on tight stages
     bool w8_reserve_user_set_ = false;
     bool w8_logged_ = false;
+#ifdef STRATA_Q4_OPT
+    bool w8_safe_logged_ = false;
+    bool w16_zone2_frozen_ = false;
+#endif
     static constexpr int64_t kW8AutoReserve = 1400ll << 20; // Hard 1,400 MiB boot-free safety floor
     static constexpr int64_t kW8MinReserve  = 1400ll << 20; // Never undercut 1,400 MiB free reserve for W8
 
