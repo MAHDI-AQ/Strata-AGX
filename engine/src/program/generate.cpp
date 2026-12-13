@@ -14388,6 +14388,23 @@ int main(int argc, char** argv) {
                                      n_ok, stages.size() + 1);
                     }
                 }
+                if (strata::prefill::qwen4_boot_warmup_on()) {
+                    int n_warm = 0;
+                    {
+                        const strata::core::OnDevice on(cur_dev);
+                        if (sp.warmup_boot()) ++n_warm;
+                    }
+                    for (size_t i = 0; i < stages.size(); ++i) {
+                        const strata::core::OnDevice on(stages[i]->dev);
+                        if (stages[i]->sp.warmup_boot()) ++n_warm;
+                    }
+                    static bool q4_warmup_said = false;
+                    if (!q4_warmup_said) {
+                        q4_warmup_said = true;
+                        std::fprintf(stderr, "strata prefill: STRATA_QWEN4_BOOT_WARMUP=1 warmed up cuBLAS/cuBLASLt (FP16/BF16/E4M3/I8) + prefill kernels on %d/%zu GPU(s)\n",
+                                     n_warm, stages.size() + 1);
+                    }
+                }
             }
 #endif
             if (mtp_room_slots > 0 && room_path == nullptr)   // the drafter's card holds none of the prompt paths

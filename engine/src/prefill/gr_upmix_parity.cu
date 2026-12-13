@@ -235,6 +235,82 @@ int check_extra_kernels(strata::prefill::Gemm& gm, cudaStream_t st, int64_t Tmax
         std::printf("%s upmix_null T=%-5lld bitwise %s\n", ok ? "ok  " : "FAIL", (long long) T, ok ? "0.00e+00" : "DIFFERS");
         fails += ok ? 0 : 1;
     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    // 1b. gr_upmix_xn16: bit-exact against gr_upmix on BF16-widened inputs (ldx=D and ldx=D+64) + null-mixed identity
+    for (const int64_t T : {33, 128, 600, 2048}) {
+        if (T > Tmax) continue;
+        Inputs in(T, 404 + (uint32_t) T);
+        Outputs ref(T), got(T), got_null(T), got_pad(T);
+        std::vector<float> hR((size_t) T * D), hRs((size_t) T * HC), hW((size_t) D);
+        cudaMemcpy(hR.data(), in.d_R, hR.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hRs.data(), in.d_rs, hRs.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hW.data(), in.d_w, hW.size() * 4, cudaMemcpyDeviceToHost);
+        const int64_t ldx_pad = D + 64;
+        std::vector<uint16_t> hXn((size_t) T * D), hXnPad((size_t) T * ldx_pad, 0);
+        std::vector<float> hRbf((size_t) T * D), hOneRs((size_t) T * HC, 1.0f), hOneW((size_t) D, 1.0f);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int c = 0; c < HC; ++c) {
+                const float rs = hRs[(size_t) t * HC + c];
+                for (int d = 0; d < N; ++d) {
+                    const float x = hR[(size_t) t * D + (size_t) c * N + d] * rs * hW[(size_t) c * N + d];
+                    const uint16_t b = to_bf16(x);
+                    hXn[(size_t) t * D + (size_t) c * N + d] = b;
+                    hXnPad[(size_t) t * ldx_pad + (size_t) c * N + d] = b;
+                    const uint32_t u = (uint32_t) b << 16;
+                    float xf = 0.0f;
+                    std::memcpy(&xf, &u, sizeof(float));
+                    hRbf[(size_t) t * D + (size_t) c * N + d] = xf;
+                }
+            }
+        }
+        uint16_t* d_xn = dalloc<uint16_t>(hXn.size());
+        uint16_t* d_xnp = dalloc<uint16_t>(hXnPad.size());
+        float* d_Rbf = dalloc<float>(hRbf.size());
+        float* d_oRs = dalloc<float>(hOneRs.size());
+        float* d_oW = dalloc<float>(hOneW.size());
+        cudaMemcpy(d_xn, hXn.data(), hXn.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_xnp, hXnPad.data(), hXnPad.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_Rbf, hRbf.data(), hRbf.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_oRs, hOneRs.data(), hOneRs.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_oW, hOneW.data(), hOneW.size() * 4, cudaMemcpyHostToDevice);
+        const bool ok_call =
+            strata::prefill::gr_upmix(in.d_lo16, in.d_wu, d_Rbf, d_oRs, d_oW, ref.mixed, ref.bf, ref.h, T, st) &&
+            strata::prefill::gr_upmix_xn16(in.d_lo16, in.d_wu, d_xn, D, got.mixed, got.bf, got.h, T, st) &&
+            strata::prefill::gr_upmix_xn16(in.d_lo16, in.d_wu, d_xn, D, nullptr, got_null.bf, got_null.h, T, st) &&
+            strata::prefill::gr_upmix_xn16(in.d_lo16, in.d_wu, d_xnp, ldx_pad, got_pad.mixed, got_pad.bf, got_pad.h, T, st);
+        if (!ok_call || !ck(cudaStreamSynchronize(st), "upmix_xn16")) {
+            std::printf("FAIL upmix_xn16 T=%lld call failed\n", (long long) T);
+            ++fails;
+        } else {
+            std::vector<float> rm((size_t) T * N), gm_v((size_t) T * N), pm((size_t) T * N);
+            std::vector<uint16_t> rb((size_t) T * N), gb((size_t) T * N), nb((size_t) T * N), pb((size_t) T * N);
+            std::vector<uint16_t> rh((size_t) T * N), gh((size_t) T * N), nh((size_t) T * N), ph((size_t) T * N);
+            cudaMemcpy(rm.data(), ref.mixed, rm.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(gm_v.data(), got.mixed, gm_v.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(pm.data(), got_pad.mixed, pm.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(rb.data(), ref.bf, rb.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(gb.data(), got.bf, gb.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(nb.data(), got_null.bf, nb.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(pb.data(), got_pad.bf, pb.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(rh.data(), ref.h, rh.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(gh.data(), got.h, gh.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(nh.data(), got_null.h, nh.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ph.data(), got_pad.h, ph.size() * 2, cudaMemcpyDeviceToHost);
+            const bool ok =
+                std::memcmp(rm.data(), gm_v.data(), rm.size() * 4) == 0 &&
+                std::memcmp(rm.data(), pm.data(), rm.size() * 4) == 0 &&
+                std::memcmp(rb.data(), gb.data(), rb.size() * 2) == 0 &&
+                std::memcmp(rb.data(), nb.data(), rb.size() * 2) == 0 &&
+                std::memcmp(rb.data(), pb.data(), rb.size() * 2) == 0 &&
+                std::memcmp(rh.data(), gh.data(), rh.size() * 2) == 0 &&
+                std::memcmp(rh.data(), nh.data(), rh.size() * 2) == 0 &&
+                std::memcmp(rh.data(), ph.data(), rh.size() * 2) == 0;
+            std::printf("%s upmix_xn16 T=%-5lld bitwise %s\n", ok ? "ok  " : "FAIL", (long long) T, ok ? "0.00e+00" : "DIFFERS");
+            fails += ok ? 0 : 1;
+        }
+        cudaFree(d_xn); cudaFree(d_xnp); cudaFree(d_Rbf); cudaFree(d_oRs); cudaFree(d_oW);
+    }
+#endif
     // 2. bf16_dot_rows parity vs cuBLAS and FP64
     for (const int64_t T : {1, 7, 33, 513, 2048}) {
         if (T > Tmax) continue;
