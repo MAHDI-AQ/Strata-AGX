@@ -438,12 +438,20 @@ private:
     const void* fp8_hand_ev_ = nullptr;
     /// STRATA_HANDOFF_BF16=1: side-stream D2H completion event when whole-chunk copy is used (null on PIPE or sync).
     const void* bf16_hand_ev_ = nullptr;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const uint8_t* q8_hand_in_ = nullptr; ///< Path D: Block-32 Q8_0 handoff pinned host buffer
+    const void* q8_hand_ev_ = nullptr;    ///< STRATA_QWEN4_HANDOFF_Q8=1: side-stream D2H completion event
+#endif
     /// STRATA_HANDOFF_PIPE: the previous stage's per-piece "landed in hand_in_" events (cudaEvent_t[hand_pieces_],
     /// on its device) when it copies the chunk in pieces without a host wait; null with the one-copy hand-off
     const void* hand_ev_ = nullptr;
     int hand_pieces_ = 0;
     bool has_hand_in() const noexcept {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        return hand_in_ != nullptr || fp8_hand_in_ != nullptr || bf16_hand_in_ != nullptr || q8_hand_in_ != nullptr;
+#else
         return hand_in_ != nullptr || fp8_hand_in_ != nullptr || bf16_hand_in_ != nullptr;
+#endif
     }
 
     const void* lm_hand_ev_ = nullptr;
@@ -457,6 +465,12 @@ private:
                             std::string& err);
     bool lm_bf16_recv_slice(float* dev_R, const uint16_t* src_host, int64_t rows, const void* prev_ev,
                             bool is_last, int slot, std::string& err);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    bool lm_q8_send_slice(const float* dev_R, uint8_t* dst_host, int64_t rows, bool is_last, int slot,
+                          std::string& err);
+    bool lm_q8_recv_slice(float* dev_R, const uint8_t* src_host, int64_t rows, const void* prev_ev,
+                          bool is_last, int slot, std::string& err);
+#endif
 #ifdef STRATA_WITH_LOOP
     struct Cyc;                                       ///< set_cyclic: the itinerary and a run's progress (every stage's)
     std::shared_ptr<Cyc> cyc_;
