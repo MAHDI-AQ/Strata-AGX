@@ -1,5 +1,8 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_stage_guard.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include <cuda_fp16.h>
 #include "conversation_checked.hpp"
@@ -1403,5 +1406,14 @@ bool DmaRingBatch::finish(std::string& error) {
 }
 
 }  // namespace conversation_detail
+
+#ifdef STRATA_Q4_OPT
+bool prealloc_device_dma_ring(int dev) {
+    const OnDevice on(dev);
+    DeviceDmaRing& r = device_dma_ring(dev);
+    std::lock_guard<std::mutex> lk(r.mu);
+    return r.ensure(dev);
+}
+#endif
 
 } // namespace strata::core

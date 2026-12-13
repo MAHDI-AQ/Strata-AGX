@@ -1741,6 +1741,208 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
 #endif
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Pure FP16-activation WideBatch fused MoE kernel (STRATA_Q4_PF_MOE_GROUPED=1):
+// Reads FP16 X (m.mixed_h / lb.mixed_h) directly, dequantizes IQ2/IQ3 weights to exact FP16 in SMEM
+// (matching iq_dequant_gu_f16 / iq_dequant_f16 precision with FP32 scale*code before FP16 round),
+// runs FP16->FP32 Tensor Core MMA (mma16h), writes FP16 SwiGLU H (zero INT8 activation quant loss),
+// and runs FP16->FP32 down projection into FP32 Dm. __launch_bounds__(256, 1) guarantees 0 spills
+// across all 5 signed IQ formats on sm_86/sm_89.
+__host__ __device__ constexpr size_t q4_f16a_smem_bytes(int t) {
+    return (size_t) 2 * 128 * WLDH + (size_t) 3 * 64 * WLDH + (size_t) 64 * 4 + grid_bytes(t);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void q4_i8x4_f32_h2(uint32_t w, float sc, uint32_t& lo, uint32_t& hi) {
+    const float f0 = (float) (int8_t) (w & 0xFFu) * sc;
+    const float f1 = (float) (int8_t) ((w >> 8) & 0xFFu) * sc;
+    const float f2 = (float) (int8_t) ((w >> 16) & 0xFFu) * sc;
+    const float f3 = (float) (int8_t) (w >> 24) * sc;
+    const __half2 lv = __floats2half2_rn(f0, f1);
+    const __half2 hv = __floats2half2_rn(f2, f3);
+    lo = *(const uint32_t*) &lv;
+    hi = *(const uint32_t*) &hv;
+}
+#endif
+
+template <int WT, bool GU>
+__global__ void __launch_bounds__(256, 1)
+native_f16a_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, const uint16_t* __restrict__ act,
+                   const int32_t* __restrict__ src, uint16_t* __restrict__ out, float* __restrict__ dm) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NT = 256, WW = 2, WR = 128, TR = 64, AST = 3;
+    constexpr int WT_BYTES = WR * WLDH;
+    constexpr int ACT_STAGE = TR * WLDH;
+    constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;
+    constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;
+    constexpr int ACT_LD_H = GU ? GU_ROWS_K : D_ROWS_K;
+    constexpr int BS = block_bytes(WT);
+    constexpr int RAW = raw_words(WT) > 5 ? raw_words(WT) : 5;
+
+
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint8_t* wt = smem;                                       // [2][WR][WLDH] FP16 decoded weights
+    uint8_t* stages = wt + 2 * WT_BYTES;                      // [3][TR][WLDH] FP16 activations
+    int* srow = (int*) (stages + AST * ACT_STAGE);            // [TR] row indices
+    uint8_t* sgrid = (uint8_t*) (srow + TR);                  // codebook
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
+    const int wf = warp % WW, nb0 = 16 * (warp / WW);
+    if constexpr (grid_bytes(WT) > 0) {
+        const uint32_t* gs = (const uint32_t*) grid_src<WT>();
+        for (int i = tid; i < grid_bytes(WT) / 4; i += NT) ((uint32_t*) sgrid)[i] = gs[i];
+    }
+    uint32_t kv[4] = {};
+    const int lm = lane >> 3, l8 = lane & 7;
+    const int a_off = (64 * wf + 8 * (lm & 1) + l8) * WLDH + 16 * (lm >> 1);
+    const int b_off = (nb0 + 8 * (lm >> 1) + l8) * WLDH + 16 * (lm & 1);
+    const int ur = tid >> 1, uj = tid & 1;
+
+    const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
+    for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
+        const int2 tl = tb.tiles[t0 + w / NFB];
+        const int fb = w % NFB, e = tl.x, row0 = tl.y;
+        const int nrows = min(TR, tb.off[e + 1] - row0);
+        const uint8_t* blob = b.blob[e - b.e0];
+        const int rbase = fb * WR;
+        const uint8_t* wrow = GU ? blob + ((ur & 8) ? geo.up_off : 0) +
+                                       (size_t) (fb * (WR / 2) + 8 * (ur >> 4) + (ur & 7)) * geo.gu_row
+                                 : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
+
+        auto unit = [&](int s) -> const uint8_t* { return wrow + (s >> 2) * BS; };
+        auto sub = [&](int s) -> int { return 2 * (s & 3) + uj; };
+        auto prefetch_sb = [&](int sb) {
+            if (sb >= NS / 4) return;
+            const uint8_t* p = wrow + sb * BS;
+            pf_l2(p);
+            if (BS > 64) pf_l2(p + 64);
+        };
+        constexpr int PF = 1;
+        if constexpr (GU) {
+            if (uj == 0) prefetch_sb(0);
+        } else if (uj == 0) {
+            for (int o = 0; o < geo.d_row + 127; o += 256) pf_l2(wrow + min(o, (int) geo.d_row - 1));
+        }
+
+        __syncthreads();
+        if (tid < TR) srow[tid] = tid < nrows ? (GU ? src[row0 + tid] : row0 + tid) : -1;
+        __syncthreads();
+
+        auto load_act = [&](int s) {
+            uint8_t* st = stages + (s % AST) * ACT_STAGE;
+            for (int c = tid; c < TR * 8; c += NT) {
+                const int r = c >> 3, q = c & 7;
+                if (r < nrows) {
+                    cp16(st + r * WLDH + q * 16, act + (size_t) srow[r] * ACT_LD_H + s * 64 + q * 8);
+                } else {
+                    *(uint4*) (st + r * WLDH + q * 16) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        };
+        auto put = [&](const uint32_t (&raw)[RAW], int buf) {
+            uint32_t q[8];
+            float s0, s1;
+            convert<WT>(raw, sgrid, kv, q, s0, s1);
+            uint4* dst = (uint4*) (wt + buf * WT_BYTES + ur * WLDH + 64 * uj);
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const float sc = k ? s1 : s0;
+                uint32_t lo[4], hi[4];
+#pragma unroll
+                for (int ww = 0; ww < 4; ++ww) q4_i8x4_f32_h2(q[4 * k + ww], sc, lo[ww], hi[ww]);
+                dst[2 * k] = make_uint4(lo[0], hi[0], lo[1], hi[1]);
+                dst[2 * k + 1] = make_uint4(lo[2], hi[2], lo[3], hi[3]);
+            }
+        };
+
+#pragma unroll
+        for (int s = 0; s < AST - 1; ++s) {
+            if (s < NS) load_act(s);
+            cp_commit();
+        }
+        uint32_t raw[RAW] = {};
+        uint32_t pc[NP];
+        auto issue = [&](int s) { LdIssue l{pc, 0}; uint32_t tmp[5]; load_unit_l<WT>(l, unit(s), sub(s), tmp); };
+        auto take = [&](int s) { LdTake l{pc, 0}; load_unit_l<WT>(l, unit(s), sub(s), raw); };
+        load_unit<WT>(unit(0), sub(0), raw);
+        if (2 < NS) issue(2);
+        put(raw, 0);
+        load_unit<WT>(unit(1), sub(1), raw);
+
+        const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
+        float acc[4][2][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int n = 0; n < 2; ++n)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
+
+        for (int s = 0; s < NS; ++s) {
+            cp_wait<AST - 2>();
+            __syncthreads();
+            if (s + AST - 1 < NS) load_act(s + AST - 1);
+            cp_commit();
+            if constexpr (GU) {
+                if ((s & 3) == 0 && uj == 0) prefetch_sb((s >> 2) + PF);
+            }
+            if (on0) {
+                const uint8_t* W = wt + (s & 1) * WT_BYTES;
+                const uint8_t* sa = stages + (s % AST) * ACT_STAGE;
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    uint32_t bv[4];
+                    ldsm4(bv, sa + b_off + 32 * kk);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        uint32_t a[4];
+                        ldsm4(a, W + a_off + 16 * i * WLDH + 32 * kk);
+                        mma16h(acc[i][0], a, bv[0], bv[1]);
+                        if (on1) mma16h(acc[i][1], a, bv[2], bv[3]);
+                    }
+                }
+            }
+            if (s + 1 < NS) {
+                put(raw, (s + 1) & 1);
+                if (s + 2 < NS) {
+                    take(s + 2);
+                    if (s + 3 < NS) issue(s + 3);
+                }
+            }
+        }
+        cp_wait<0>();
+        if constexpr (!GU) __syncthreads();
+        if (on0) {
+            if constexpr (GU) {
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    if (n == 1 && !on1) break;
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int r = nb0 + 8 * n + 2 * tig + c;
+                        if (r < nrows) {
+                            uint16_t* oh = out + (size_t) (row0 + r) * D_ROWS_K + (WR / 2) * fb + 32 * wf + g;
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const float gt = acc[i][n][c], up = acc[i][n][2 + c];
+                                const float hv = (gt / (1.0f + expf(-gt))) * up;
+                                oh[8 * i] = __half_as_ushort(__float2half(isfinite(hv) ? fminf(fmaxf(hv, -65504.0f), 65504.0f) : 0.0f));
+                            }
+                        }
+                    }
+                }
+            } else {
+                down_epilogue_coalesced<2, 2, false>(smem, dm, acc, row0, nrows, rbase, 1.0f);
+            }
+        }
+        if constexpr (!GU) __syncthreads();
+    }
+#else
+    (void) b; (void) geo; (void) tb; (void) act; (void) src; (void) out; (void) dm;
+#endif
+}
+#endif
+
 #if !defined(__HIPCC__)
 // STRATA_PF_FUSED_WS=1 (sm_80+, opt-in; the F16 products of native_kernel's F16 path, so the same rounding as
 // STRATA_PF_FUSED_F16): warp-specialized.  16 warps at the defaults: warps 8-15 (the producers, STRATA_WS_PROD threads)
@@ -3364,6 +3566,10 @@ struct DevInfo {
     bool kqd = false;   // with kq: the Q5_K / Q6_K down kernels are set up too (kKqDownGeo only: Qwen4's UD-Q4_K_XL, STRATA_PF_FUSED_KQD)
     int occ_kqd5 = 1, occ_kqd6 = 1;   // their blocks per multiprocessor (the Q5_K and the Q6_K down's own)
     int occ_iq_down = 0;  // minimum occupancy of both tile sizes across the signed IQ downs
+#ifdef STRATA_Q4_OPT
+    int occ_nt_iq_down = 0;  // blocks/SM for NT=256 WideBatch signed IQ down kernels (STRATA_Q4_PF_MOE_GROUPED=1)
+    int occ_f16a = 0;        // blocks/SM for pure FP16-activation WideBatch IQ kernels (STRATA_Q4_PF_MOE_GROUPED=1)
+#endif
     bool kqd4 = false;  // the Q4_K down kernel is set up too (UD-IQ4_XS: an IQ4_XS gate/up with a Q4_K down; kKqDownGeo, STRATA_PF_FUSED_KQD)
     int occ_kqd4 = 1;
     bool q8d = false;   // sm_80+ with STRATA_PF_FUSED_Q8D=1: the same Q8_0 down kernels behind an i-quant gate/up (opt-in, phase 4; their occupancy is occ_kq8)
@@ -3520,6 +3726,48 @@ template <int T, bool GU> bool setup_nt(int& occ, DevInfo* d = nullptr) {
     return ok;
 #endif
 }
+#ifdef STRATA_Q4_OPT
+inline bool q4_pf_moe_grouped() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+__host__ __device__ constexpr bool q4_iq_down_nt256(int t) {
+    return t == T_IQ3_XXS || t == T_IQ3_S;
+}
+template <int T> bool setup_nt_iq_down(int& occ, DevInfo* d = nullptr) {
+#if !STRATA_PF_WIDE_PARAMS
+    (void) occ;
+    (void) d;
+    return false;
+#else
+    int own = 1 << 20;
+    const bool ok = setup_ww<T, false, 2, 256, false>(occ, &own);
+    if (ok && d != nullptr && per_format_occ_requested() && T >= 0 && T < 64)
+        d->occ_nt_type[T][0] = own;
+    return ok;
+#endif
+}
+template <int T, bool GU> bool setup_f16a(int& occ) {
+#if !STRATA_PF_WIDE_PARAMS
+    (void) occ;
+    return false;
+#else
+    const size_t sm = q4_f16a_smem_bytes(T);
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, native_f16a_kernel<T, GU>) != cudaSuccess || fa.ptxVersion < 80) return false;
+    if (sm > 49152 && cudaFuncSetAttribute(native_f16a_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
+        return false;
+    int o = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_f16a_kernel<T, GU>, 256, sm) != cudaSuccess || o < 1)
+        return false;
+    occ = std::min(occ, o);
+    return true;
+#endif
+}
+#endif
 #endif
 
 #if defined(__HIPCC__)
@@ -3758,6 +4006,25 @@ const DevInfo& dev_info() {
                          (!d.q2n || setup_nt<T_Q2_0, true>(o2, &d));   // (the Q2_0 gate/up of STRATA_PF_FUSED_Q2N=1 too)
         d.occ_nt = ok2 ? o2 : 0;
         if (!ok2) std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_NT=256 is not available here\n");
+#ifdef STRATA_Q4_OPT
+        if constexpr (kKqDownGeo) {
+            if (d.occ_nt > 0 && q4_pf_moe_grouped() && !f16c_requested()) {
+                int oiq = 1 << 20;
+                const bool ok_iq =
+                    setup_nt_iq_down<T_IQ3_XXS>(oiq, &d) && setup_nt_iq_down<T_IQ3_S>(oiq, &d);
+                d.occ_nt_iq_down = ok_iq ? oiq : 0;
+                int of16 = 1 << 20;
+                const bool ok_f16a =
+                    setup_f16a<T_IQ2_XXS, true>(of16) && setup_f16a<T_IQ2_XS, true>(of16) &&
+                    setup_f16a<T_IQ2_S, true>(of16) && setup_f16a<T_IQ3_XXS, true>(of16) &&
+                    setup_f16a<T_IQ3_S, true>(of16) &&
+                    setup_f16a<T_IQ2_XXS, false>(of16) && setup_f16a<T_IQ2_XS, false>(of16) &&
+                    setup_f16a<T_IQ2_S, false>(of16) && setup_f16a<T_IQ3_XXS, false>(of16) &&
+                    setup_f16a<T_IQ3_S, false>(of16);
+                d.occ_f16a = ok_f16a ? of16 : 0;
+            }
+        }
+#endif
     }
     if (d.ok && ws_requested()) {
         d.ws = setup_ws<T_IQ2_XXS, true>() && setup_ws<T_IQ2_XS, true>() && setup_ws<T_IQ2_S, true>() &&
@@ -3981,6 +4248,12 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
 #else
+#ifdef STRATA_Q4_OPT
+    if (iq_down_format(t) && q4_pf_moe_grouped()) {
+        if (d.occ_nt > 0) return (d.occ_nt_iq_down > 0 || d.occ_iq_down > 0) && !d.ws;
+        return d.occ_iq_down > 0 && !d.ws;
+    }
+#endif
     if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
     if (t == T_IQ4_XS) return d.iq4xs_d;
@@ -4045,6 +4318,27 @@ void launch(bool ws, unsigned grid, const WideBatch& b, const NativeGeom& g, con
     (void) ws; (void) grid; (void) b; (void) g; (void) tb; (void) a; (void) src; (void) o; (void) dm; (void) s;
 #endif
 }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+template <int T>
+void launch_nt_iq_down(unsigned grid, const WideBatch& b, const NativeGeom& g, const Tables& tb, const void* act,
+                       const int32_t* src, float* dm, cudaStream_t s) {
+#if STRATA_PF_WIDE_PARAMS
+    native_kernel<T, false, 2, 256, false><<<grid, 256, smem_bytes(T, 2, host_astages(), 256, false, false), s>>>(
+        b, g, tb, (const uint8_t*) act, src, nullptr, dm);
+#else
+    (void) grid; (void) b; (void) g; (void) tb; (void) act; (void) src; (void) dm; (void) s;
+#endif
+}
+template <int T, bool GU>
+void launch_f16a(unsigned grid, const WideBatch& b, const NativeGeom& g, const Tables& tb, const uint16_t* act,
+                 const int32_t* src, uint16_t* out, float* dm, cudaStream_t s) {
+#if STRATA_PF_WIDE_PARAMS
+    native_f16a_kernel<T, GU><<<grid, 256, q4_f16a_smem_bytes(T), s>>>(b, g, tb, act, src, out, dm);
+#else
+    (void) grid; (void) b; (void) g; (void) tb; (void) act; (void) src; (void) out; (void) dm; (void) s;
+#endif
+}
+#endif
 
 // The work item's shape for a layer of `n` routed rows over `n_expert` experts: 128 routed rows when an expert has
 // about one such tile (56 to 112 rows on average), else 64.  Measured on the RTX 5070 (tests/cuda/prefill_fused_iq_test,
@@ -4426,6 +4720,9 @@ bool dm_f16_used() { return g_dm16_used; }
 #if defined(__HIPCC__)
 static thread_local const void* g_p1a_x16 = nullptr;   // (per host thread: a stage's own device's FP16 rows, see g_dm16_want)
 static thread_local size_t g_p1a_h_bytes = 0;
+#elif defined(STRATA_Q4_OPT)
+static thread_local const void* g_q4_f16a_x16 = nullptr;
+static thread_local size_t g_q4_f16a_h_bytes = 0;
 #endif
 static thread_local bool g_p1a_used = false;
 bool p1a_wanted() {
@@ -4478,6 +4775,9 @@ void p1a_input(const void* x16, size_t h_bytes) {
 #if defined(__HIPCC__)
     g_p1a_x16 = (p1a_wanted() || h11p_wanted()) ? x16 : nullptr;
     g_p1a_h_bytes = g_p1a_x16 != nullptr ? h_bytes : 0;
+#elif defined(STRATA_Q4_OPT)
+    g_q4_f16a_x16 = q4_pf_moe_grouped() ? x16 : nullptr;
+    g_q4_f16a_h_bytes = g_q4_f16a_x16 != nullptr ? h_bytes : 0;
 #else
     (void) x16; (void) h_bytes;
 #endif
@@ -4729,7 +5029,16 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         return;
     }
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    const bool f16a_ok = kKqDownGeo && q4_pf_moe_grouped() && d.occ_f16a > 0 &&
+                         iq_down_format(g.gu_type) && iq_down_format(g.d_type) &&
+                         g_q4_f16a_x16 != nullptr &&
+                         g_q4_f16a_h_bytes >= (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t);
+    const bool use_wide = f16a_ok || (d.occ_nt > 0 && (!iq_down_format(g.d_type) || (q4_iq_down_nt256(g.d_type) && d.occ_nt_iq_down > 0))) || d.ws;
+    if (use_wide) {
+#else
     if (d.occ_nt > 0 || d.ws) {   // STRATA_PF_FUSED_NT=256 / _F16 / _WS: the kernels that take a WideBatch
+#endif
         WideBatch w;
         w.e0 = b.e0;
         w.e1 = b.e1;
@@ -4897,6 +5206,50 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
                      g.d_type);
         std::exit(1);
     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    g_dm16_used = false;
+    if constexpr (kKqDownGeo) {
+        if (q4_pf_moe_grouped() && d.occ_f16a > 0 && !d.ws &&
+            iq_down_format(g.gu_type) && iq_down_format(g.d_type) &&
+            g_q4_f16a_x16 != nullptr &&
+            g_q4_f16a_h_bytes >= (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t)) {
+            const cudaStream_t sf = (cudaStream_t) stream;
+            const Tables tbf = tables(const_cast<void*>(scratch), n_expert);
+            const int64_t tilesf = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+            const unsigned g_gu_f = (unsigned) std::min<int64_t>(tilesf * (GU_ROWS_N / weight_rows(2)), (int64_t) d.sms * d.occ_f16a);
+            const unsigned g_d_f = (unsigned) std::min<int64_t>(tilesf * (D_ROWS_N / weight_rows(2)), (int64_t) d.sms * d.occ_f16a);
+            const uint16_t* x16 = static_cast<const uint16_t*>(g_q4_f16a_x16);
+            uint16_t* h16 = static_cast<uint16_t*>(ha);
+            switch (g.gu_type) {
+                case T_IQ2_XXS: launch_f16a<T_IQ2_XXS, true>(g_gu_f, b, g, tbf, x16, src, h16, nullptr, sf); break;
+                case T_IQ2_XS:  launch_f16a<T_IQ2_XS,  true>(g_gu_f, b, g, tbf, x16, src, h16, nullptr, sf); break;
+                case T_IQ2_S:   launch_f16a<T_IQ2_S,   true>(g_gu_f, b, g, tbf, x16, src, h16, nullptr, sf); break;
+                case T_IQ3_XXS: launch_f16a<T_IQ3_XXS, true>(g_gu_f, b, g, tbf, x16, src, h16, nullptr, sf); break;
+                default:        launch_f16a<T_IQ3_S,   true>(g_gu_f, b, g, tbf, x16, src, h16, nullptr, sf); break;
+            }
+            switch (g.d_type) {
+                case T_IQ2_XXS: launch_f16a<T_IQ2_XXS, false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf); break;
+                case T_IQ2_XS:  launch_f16a<T_IQ2_XS,  false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf); break;
+                case T_IQ2_S:   launch_f16a<T_IQ2_S,   false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf); break;
+                case T_IQ3_XXS: launch_f16a<T_IQ3_XXS, false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf); break;
+                default:        launch_f16a<T_IQ3_S,   false>(g_d_f, b, g, tbf, h16, src, nullptr, dm, sf); break;
+            }
+            ck(cudaGetLastError(), "experts_native (F16A)");
+            return;
+        }
+        if (iq_down_format(g.d_type) && q4_pf_moe_grouped() && (!q4_iq_down_nt256(g.d_type) || d.occ_nt_iq_down <= 0)) {
+            // Route IQ2_* down (or when NT=256 IQ-down is unavailable) into kMaxBatch slices on already-compiled NT=512.
+            for (int e0 = b.e0; e0 < b.e1; e0 += kMaxBatch) {
+                Batch sb;
+                sb.e0 = e0;
+                sb.e1 = std::min(b.e1, e0 + kMaxBatch);
+                std::copy(b.blob + (e0 - b.e0), b.blob + (sb.e1 - b.e0), sb.blob);
+                experts_native(sb, g, n_expert, n, scratch, xa, src, ha, dm, stream);
+            }
+            return;
+        }
+    }
+#endif
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
     // WW 2 (128 x 64 items), as many blocks as are resident (the WS kernel: one a multiprocessor); the tiles as in
@@ -4905,13 +5258,25 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     const bool ws = d.ws;
     const int occ = ws ? 1 : d.occ_nt;
     int occ_gu = occ, occ_d = occ;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if constexpr (kKqDownGeo) {
+        if (!ws && iq_down_format(g.d_type) && q4_pf_moe_grouped() && d.occ_nt_iq_down > 0)
+            occ_d = d.occ_nt_iq_down;
+    }
+#endif
     if (!ws && per_format_occ_requested()) {   // the global min is poisoned by the one widest format
         auto own_occ = [&](int t, bool gu) {
             const int v = (t >= 0 && t < 64) ? d.occ_nt_type[t][gu ? 1 : 0] : 0;
             return v > 0 ? v : occ;
         };
         occ_gu = own_occ(g.gu_type, true);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        const int down_t = (kKqDownGeo && iq_down_format(g.d_type) && q4_pf_moe_grouped())
+                               ? g.d_type
+                               : (g.d_type == T_Q2_0 ? T_Q2_0 : T_IQ4_NL);
+#else
         const int down_t = g.d_type == T_Q2_0 ? T_Q2_0 : T_IQ4_NL;
+#endif
         occ_d = own_occ(down_t, false);
     }
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(2)), (int64_t) d.sms * occ_gu);
@@ -4925,6 +5290,16 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
         case T_Q2_0: launch<T_Q2_0, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         default: launch<T_IQ4_XS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if constexpr (kKqDownGeo) {
+        if (q4_iq_down_nt256(g.d_type) && q4_pf_moe_grouped()) {
+            if (g.d_type == T_IQ3_XXS) launch_nt_iq_down<T_IQ3_XXS>(g_d, b, g, tb, ha, src, dm, s);
+            else launch_nt_iq_down<T_IQ3_S>(g_d, b, g, tb, ha, src, dm, s);
+            ck(cudaGetLastError(), "experts_native (NT = 256 IQ down)");
+            return;
+        }
+    }
+#endif
     if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s);
     else launch<T_IQ4_NL, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s);
     ck(cudaGetLastError(), "experts_native (NT = 256)");

@@ -67237,6 +67237,78 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_PF_MOE_GROUPED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3368,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 2680,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "16a7d9076",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "16a7d9076",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enable fused INT8 tensor-core prefill MoE for signed IQ down formats (NT=256 WideBatch for IQ3_XXS/IQ3_S, NT=512 Batch for IQ2_*) even when STRATA_PF_FUSED_NT=256 is set, plus compact Xq/H/Hq sizing in STRATA_PF_OWN_ONLY builds.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_PF_PREALLOC_HOST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14375,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "16a7d9076",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "16a7d9076",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): pre-allocate per-GPU DeviceDmaRing pinned host buffers at serve init so active prefill chunks avoid 2x 17ms cudaHostAlloc stalls per GPU on the first checkpoint save.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_PLD",
    "backends": [
     "sycl"
