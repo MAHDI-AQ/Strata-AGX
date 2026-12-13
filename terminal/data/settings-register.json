@@ -66204,6 +66204,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_GDN_INLINE_COMMIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 65,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d5373b24ca",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "d5373b24ca",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): commit T==1 GDN recurrent state in-place inside gdn_step_norm_multi_kernel and skip redundant T==1 GDN state replay in gdn_step_commit_layers_meta_kernel and capture_commit_batch; T>=2 speculative runs remain unchanged.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_GDN_TC_TILES",
    "backends": [
     "cuda-hip"
@@ -66479,6 +66512,39 @@
    "status": "rollback",
    "owner": "L32-SYCL",
    "note": "Intel Arc (SYCL), Battlemage: the grouped routed-expert XMX kernels run the 1-pass path when the prompt batch has at least 256 expert rows (P >= 256). STRATA_Q4_MOE_1PASS=0 uses the older 2-pass XMX path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_MOE_NC8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 73,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d5373b24ca",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "d5373b24ca",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): use NC=8 shared-memory activation-staged grouped MoE kernels for q4_lite (n_embd=2048, n_ff=512, had_block=0, non-nibble), bit-exact with baseline GRP_NC=4.",
    "retire_after": "",
    "retired_in": ""
   },
