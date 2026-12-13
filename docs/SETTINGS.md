@@ -583,6 +583,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q4_LAZY_MODULES` | text | NVIDIA and AMD | - |
 | `STRATA_Q4_MOE_NC8` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_PACK_FORCE` | on / off | Intel Arc | - |
+| `STRATA_Q4_PA_FP16_TC` | on / off | NVIDIA and AMD | - |
+| `STRATA_Q4_PA_FP16_TC_MIN_NQ` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_PF_I8_DENSE` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_PF_I8_MOE` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_STAGE_PROF` | on / off | Intel Arc | - |

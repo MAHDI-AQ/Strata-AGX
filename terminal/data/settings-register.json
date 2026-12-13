@@ -67021,6 +67021,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_Q4_PA_FP16_TC_MIN_NQ",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+          "line": 2414,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": "256",
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Minimum n_q threshold to dispatch STRATA_Q4_PA_FP16_TC=1 (default V3_MIN_Q=256 where V3_WARPS=4 saturates sm_89 SMs; n_q < min_nq stays on launch<4> for better small-batch occupancy and bitwise parity on short prompts; set 1 for parity testing).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_Q4_PF_GDN_TC",
       "backends": [
         "cuda-hip",
