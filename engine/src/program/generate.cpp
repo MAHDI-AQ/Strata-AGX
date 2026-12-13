@@ -16726,6 +16726,12 @@ int main(int argc, char** argv) {
                     if (o.prompt_cache <= 0 || o.prompt_cache_every <= 0 || done < part_next[i]) return true;
                     part_next[i] = strata::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
                     if (done < 0 || (size_t) done > cur.size()) return true;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (strata::core::q4_opt_enabled()) {
+                        const char* po = std::getenv("STRATA_QWEN4_PF_PIPELINE_OVERLAP");
+                        if (po != nullptr && po[0] == '1' && po[1] == '\0' && !stage_sp.sync_compute_stream(e)) return false;
+                    }
+#endif
                     ConvCheckpoint part;   // this stage's state at `done` (its stream is synchronized)
                     part.ids.assign(cur.begin(), cur.begin() + done);
                     if (!checkpoint_save(part, stage_ss, g)) {
