@@ -3731,7 +3731,22 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                          dev_, cur_dev);
         }
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (w8i_g3_mode_ < 0) {
+        if (!strata::core::q4_opt_enabled()) {
+            w8i_g3_mode_ = 0;
+        } else {
+            const char* vg3 = std::getenv("STRATA_QWEN4_PF_W8I8_G3");
+            w8i_g3_mode_ = (vg3 != nullptr && vg3[0] == '1' && vg3[1] == '\0') ? 1 : 0;
+        }
+    }
+    const bool w8i_g3_active = (w8i_g3_mode_ == 1) && (dev_ == 3 || w8i_ignore_zone2_);
+    const bool skip_w8_for_g3 = w8i_g3_active &&
+        N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0) && N * K <= scratch_elems_;
+    if (w8_budget_ > 0 && w8_dev_ok && !skip_w8_for_g3) {
+#else
     if (w8_budget_ > 0 && w8_dev_ok) {
+#endif
         const bool per_row = env_is_1("STRATA_PF_W8_PER_ROW");
         const int64_t bytes = N * K;
         const int64_t scale_bytes = per_row ? (N * (int64_t) sizeof(float)) : (int64_t) sizeof(float);
@@ -3941,7 +3956,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             if (w8i_mode_ < 0 || w8i_mode_ > 2) w8i_mode_ = 0;
         }
     }
-    if (w8i_mode_ > 0 && w8_dev_ok) {
+    const int eff_w8i_mode = w8i_g3_active ? 2 : w8i_mode_;
+    if (eff_w8i_mode > 0 && w8_dev_ok) {
         bool in_w8 = false;
         for (const W8Entry& e : w8_) {
             if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
@@ -3950,7 +3966,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             }
         }
         if (!in_w8 && N * K <= scratch_elems_) {
-            const bool want_w8i = (w8i_mode_ == 2) || (N > K);
+            const bool want_w8i = (eff_w8i_mode == 2) || (N > K);
             const bool shape_i8_ok = N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0);
             if (want_w8i && shape_i8_ok) {
                 int8_t* cw8i = nullptr;
@@ -3974,7 +3990,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     !stream_capturing_safe(stream_)) {
                     size_t fb = 0, tb = 0;
                     if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
-                        const bool in_zone2 = w8i_ignore_zone2_ ||
+                        const bool in_zone2 = w8i_ignore_zone2_ || w8i_g3_active ||
                             (fb <= (size_t) total_bytes + (size_t) kW8AutoReserve);
                         const int64_t eff_w8i_reserve = w8i_ignore_zone2_ ? (64ll << 20) : kW8IReserve;
                         if (in_zone2 && fb > (size_t) total_bytes + (size_t) eff_w8i_reserve) {
@@ -3995,8 +4011,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                     w8i_logged_ = true;
                                     std::fprintf(stderr,
                                         "strata prefill: Zone-2 hybrid W8I8+W16 dense cache active "
-                                        "(dev=%d, mode=%d, reserve=%lld MiB; STRATA_QWEN4_PF_W8I8=0 turns it off)\n",
-                                        dev_, w8i_mode_, (long long) (kW8IReserve >> 20));
+                                        "(dev=%d, mode=%d, g3=%d, reserve=%lld MiB; STRATA_QWEN4_PF_W8I8=0 turns it off)\n",
+                                        dev_, eff_w8i_mode, w8i_g3_active ? 1 : 0, (long long) (eff_w8i_reserve >> 20));
                                 }
                             } else {
                                 (void) cudaGetLastError();

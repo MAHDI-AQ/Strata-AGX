@@ -310,6 +310,31 @@ int main() {
         if (!pass) ++bad;
     }
 
+    // 6. PF-5 STRATA_QWEN4_PF_W8I8_G3=1: promotes K>=N dense tensors to W8I8 (mode=2) even when STRATA_QWEN4_PF_W8I8=1
+    {
+        set_env_var("STRATA_QWEN4_PF_W8I8", "1");
+        set_env_var("STRATA_QWEN4_PF_W8I8_G3", "1");
+        strata::prefill::Gemm gm_g3;
+        std::string err;
+        if (!gm_g3.init(st, scratch_elems, err)) return 1;
+        gm_g3.set_w8i8_ignore_zone2_for_test(true);
+        const Weight& w = ws[2]; // K >= N (attn_output / ssm_out shape)
+        const int64_t T = 256;
+        gm_g3.native(X, w.type, w.dev, Ygot, T, w.N, w.K);
+        if (!ok(cudaStreamSynchronize(st), "g3 sync")) return 1;
+        std::vector<float> href((size_t) T * (size_t) w.N), hgot((size_t) T * (size_t) w.N);
+        cudaMemcpy(href.data(), Yref, href.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hgot.data(), Ygot, hgot.size() * 4, cudaMemcpyDeviceToHost);
+        double max_abs = 0.0;
+        int nans = 0;
+        const double nmse = compute_nmse(href, hgot, T, w.N, w.N, &max_abs, &nans);
+        const bool pass = (gm_g3.w8i_cache_count() == 1) && (gm_g3.w16_cache_count() == 0) && (nans == 0) && (nmse < 5e-4);
+        std::printf("  [%s] PF_W8I8_G3=1 K>=N (%s): w8i=%zu w16=%zu nmse=%.3e nans=%d\n",
+                    pass ? "PASS" : "FAIL", w.name, gm_g3.w8i_cache_count(), gm_g3.w16_cache_count(), nmse, nans);
+        if (!pass) ++bad;
+        set_env_var("STRATA_QWEN4_PF_W8I8_G3", "0");
+    }
+
     // 6. Exact CPU INT8 algebra check: direct Gemm::int8_per_row() vs host int32 dot * (sx[t] * sw[n])
     {
         const int64_t T = 137, N = 256, K = 512;
