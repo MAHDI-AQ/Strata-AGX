@@ -450,6 +450,9 @@ private:
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const uint8_t* q8_hand_in_ = nullptr; ///< Path D: Block-32 Q8_0 handoff pinned host buffer
     const void* q8_hand_ev_ = nullptr;    ///< STRATA_QWEN4_HANDOFF_Q8=1: side-stream D2H completion event
+    int hand_in_buf_ = -1;                ///< STRATA_QWEN4_PF_ASYNC_PP4=1: producer's hand_buf_ slot (0 or 1; -1 unset)
+    bool hand_final_chunk_ = true;        ///< STRATA_QWEN4_PF_ASYNC_PP4=1: true on final chunk or single-stage run
+    bool lm_final_super_ = true;          ///< STRATA_QWEN4_PF_ASYNC_PP4=1: true on final super-chunk in lm_run
 #endif
     /// STRATA_HANDOFF_PIPE: the previous stage's per-piece "landed in hand_in_" events (cudaEvent_t[hand_pieces_],
     /// on its device) when it copies the chunk in pieces without a host wait; null with the one-copy hand-off
@@ -503,6 +506,9 @@ private:
     /// Opens the shared handoff side stream + events cleanly for FP8-async or BF16-async D2H.
     static bool open_handoff_side(Impl& m, const char* log_msg);
     static bool open_fp8_side(Impl& m);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    static bool open_h2d_side(Impl& m);
+#endif
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
 };
