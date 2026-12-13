@@ -2674,6 +2674,31 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
         const size_t gc = (size_t) group_cap_rows(T, n_expert);
         return {gc * kFF2, gc * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) gc, kFF)};
     }
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+    if (!fused) {
+        static const bool q4_moe_grp = [] {
+            const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (q4_moe_grp && !mmq::built()) {
+            const MmqPlan& mp = mmq_plan();
+            const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fused, stream_all_min());
+            if (mp.any && fp16_bufs(mp) && Tf == T &&
+                Tf * K * N * sizeof(uint16_t) >= fused::act_bytes((int64_t) T, N) &&
+                Tf * K * kFF * sizeof(uint16_t) >= fused::act_bytes((int64_t) (T * K), kFF)) {
+                // Zero extra VRAM: carve() aliases m.Xq -> m.Xs (134 MiB) and m.H -> m.Hh (32 MiB FP16),
+                // preserving GPU 3 free VRAM headroom above kW8AutoReserve=1,400 MiB for W8_CACHE parity.
+                return {T * K * kFF2, 0, 0, 0};
+            }
+            const size_t xq_b = fused::act_bytes((int64_t) T, N);
+            const size_t h_f = std::max<size_t>(
+                std::max<size_t>((fused::act_bytes((int64_t) (T * K), kFF) + 3) / 4,
+                                 (T * K * kFF * sizeof(uint16_t) + 3) / 4),
+                (T * (D + XN_PAD) * sizeof(uint16_t) + 3) / 4);
+            return {T * K * kFF2, h_f, xq_b, 0};
+        }
+    }
+#endif
     if (!fused) return {T * K * kFF2, T * K * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), kFF)};
     const int64_t tail_tokens = tail >= 0 ? std::min<int64_t>(tail, std::max<int64_t>(stream_all_min() - 1, 0)) : stream_all_min() - 1;
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, tail_tokens);   // MMQ's last small chunk
@@ -2698,6 +2723,17 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
     a.take<float>(T * K * N, ok); a.take<float>(T * kFF, ok);
     a.take<float>(T * kFF, ok); a.take<uint16_t>(T * kFF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     if (mp.any) {
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+        static const bool q4_moe_grp_s = [] {
+            const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+            return v != nullptr && v[0] == '1';
+        }();
+        const bool q4_alias = q4_moe_grp_s && !mmq::built() && !fused && fp16_bufs(mp) && Tf == T &&
+                              mb.xq == 0 && mb.h == 0 && mb.hq == 0;
+        if (q4_alias) {
+            if (strata::kernels::cpu::hadamard_spec().any()) a.take<float>(T * N, ok);
+        } else {
+#endif
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
         a.take<uint8_t>(mb.hq, ok);
@@ -2706,6 +2742,9 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
         // APR: the rotated copy of `mixed` for the MMQ path (carve's m.Xr) - it must be counted here too, or the MoE
         // set outgrows the region `carve` sizes from this, and `init` fails with "do not fit" at any chunk
         if (strata::kernels::cpu::hadamard_spec().any()) a.take<float>(T * N, ok);
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+        }
+#endif
     }
     return a.used;
 }
@@ -3310,6 +3349,22 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.sgate = c.take<float>(T * kFF, ok); m.sup = c.take<float>(T * kFF, ok); m.sh_h = c.take<uint16_t>(T * kFF, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
         if (mp.any) {
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+            static const bool q4_moe_grp_c = [] {
+                const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+                return v != nullptr && v[0] == '1';
+            }();
+            const bool q4_alias = q4_moe_grp_c && !mmq::built() && !fz && fp16_bufs(mp) && Tf == T &&
+                                  mb.xq == 0 && mb.h == 0 && mb.hq == 0 && m.Xs != nullptr && m.Hh != nullptr;
+            if (q4_alias) {
+                m.Xq = reinterpret_cast<uint8_t*>(m.Xs);
+                m.H = reinterpret_cast<float*>(m.Hh);
+                m.H_bytes = Tf * K * kFF * sizeof(uint16_t);
+                m.Hq = nullptr;
+                m.Xscale = nullptr; m.Hscale = nullptr; m.grp_tail = nullptr; m.row_sd = nullptr;
+                m.Xr = strata::kernels::cpu::hadamard_spec().any() ? c.take<float>(T * N, ok) : nullptr;
+            } else {
+#endif
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
             m.H_bytes = mb.h * sizeof(float);
@@ -3319,6 +3374,9 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.row_sd = c.take<float>(T * K, ok);
             // APR: the rotated expert input (only for Hadamard-folded packs)
             m.Xr = strata::kernels::cpu::hadamard_spec().any() ? c.take<float>(T * N, ok) : nullptr;
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+            }
+#endif
         }
         if (hcr) {   // STRATA_PF_HC_REGION: place lo/lo16/gated at region start and xn16 at region end (dead post-MoE
                      // tail m.Xq/m.H/m.Hq) so fused moe_combine+gr_write_norm_rs writes xn16 disjoint from Dm/w/slot_dev/shared/sg
@@ -6755,7 +6813,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool fold_ok = had_block == 128 && ((mmq_gt == 145 && mmq_dt == 146) || (mmq_gt == 144 && mmq_dt == 144)) &&
                                          (!had_gu || m.Xr != nullptr);
                     const bool fp8_supported = lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(mmq_gt, mmq_dt);
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+                    static const bool q4_moe_grp_f128 = [] {
+                        const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+                        return v != nullptr && v[0] == '1';
+                    }();
+#endif
                     const bool fused_nat = (use_mmq || fused_only) && known_all && no_peer && lay.native &&
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+                                           (!q4_moe_grp_f128 || T >= 128) &&
+#endif
                                            ((((!had_gu && !had_d) || fold_ok) && fused::native_supported(mmq_gt, mmq_dt)) || fp8_supported);
 #if defined(STRATA_PF_OWN_ONLY)
                     const bool fused_l = ((use_mmq || fused_only) && known_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
@@ -6929,6 +6996,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             fused::p1a_input(nullptr, 0);
                             p1a_report(lay.fmt, (size_t) l, p1a_layer);
                         }
+#ifdef STRATA_Q4_OPT
+                        if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(nullptr, 0);
+#endif
                     } else {
                         // group the (token, k) pairs by expert on the host
                         pt.mark(kPfHostGroup, cs);
@@ -7525,12 +7595,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // src_dev, the groups' relative bounds MMQ's own, H into H, the down rows into Dm at the group's rows (the combine is MMQ's).
                         // The staging is the resident groups' (STAGE_GRP slots held until the group's launch).  Not (in a build with MMQ) with a layer the CPU share took experts of (share_own_rule.hpp), nor with a peer,
                         // STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4 tails, Hadamard-folded or nibble layers.
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+                        static const bool q4_moe_grp_t128 = [] {
+                            const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+                            return v != nullptr && v[0] == '1';
+                        }();
+#endif
                         const bool fz_staged = !stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) &&
                                                on_peer.empty() && !m.pp && m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
                                                !(m.cache && mmq_plan().direct[(size_t) l]) && staged_group_gather() && staged_group_entry_on() &&
                                                MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
 #if STRATA_EXPERT_NIBBLE_BUILT
                                                !nib_l.on &&
+#endif
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+                                               (!q4_moe_grp_t128 || T >= 128) &&
 #endif
                                                fused::native_supported(mmq_gt, mmq_dt);
                         // OWN-I8 (STRATA_EXPERT_I8=1 on any card; unset: the default of the HIP cards gfx1030 / 1031 / 1032, i8_expert_rule.hpp; =0 off): the MMQ groups of a native layer on our own
@@ -9883,9 +9962,22 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0);
         const uint64_t bf16_own_b =
             own_bf16_rows(s) > 0 ? (uint64_t) own_bf16_rows(s) * (uint64_t) D * sizeof(uint16_t) + 256 : 0;
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+        static const bool q4_moe_grp_lm = [] {
+            const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+            return v != nullptr && v[0] == '1';
+        }();
+        const bool q4_xa_alias = q4_moe_grp_lm && !mmq::built() && fz && m.Xs != nullptr &&
+                                 fused::act_bytes(s, N) <= (size_t) m.T * (size_t) K * (size_t) N * sizeof(uint16_t);
+        return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
+               (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) +
+               ((fz && !q4_xa_alias) ? (uint64_t) fused::act_bytes(s, N) + 256 : 0) +
+               bf16_own_b;
+#else
         return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
                (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0) +
                bf16_own_b;
+#endif
     };
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
@@ -9979,7 +10071,20 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.tab = (int32_t*) carve_b(tab * 4);
     lb.tab_n = tab;
     lb.R2 = r_dev ? nullptr : (float*) carve_b((size_t) m.T * D * 4);
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+    static const bool q4_moe_grp_lb = [] {
+        const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (q4_moe_grp_lb && !mmq::built() && fz && m.Xs != nullptr &&
+        fused::act_bytes(s_use, N) <= (size_t) m.T * (size_t) K * (size_t) N * sizeof(uint16_t)) {
+        lb.xa = reinterpret_cast<uint8_t*>(m.Xs);
+    } else {
+        lb.xa = fz ? carve_b(fused::act_bytes(s_use, N)) : nullptr;
+    }
+#else
     lb.xa = fz ? carve_b(fused::act_bytes(s_use, N)) : nullptr;
+#endif
     if (lm_bf16) {
         if (reuse_shared_bf16) {
             lb.bf16_dev = m.bf16_hand_dev;
@@ -10527,7 +10632,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     // ---- one layer's experts over the super-chunk's Sn tokens
     auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
         const auto th0 = Clock::now();
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+        static const bool q4_moe_grp_lm_t128 = [] {
+            const char* v = std::getenv("STRATA_Q4_PF_MOE_GROUPED");
+            return v != nullptr && v[0] == '1';
+        }();
+        const bool q4_lm_t_ok = !q4_moe_grp_lm_t128 || Sn >= 128;
+        if (q4_lm_t_ok && lm_gpu_group_eligible(l)) {
+#else
         if (lm_gpu_group_eligible(l)) {
+#endif
             core::progress_at("reading the prompt (layer-major): the experts of layer", l, pos0);
             pt.fold();
             const auto& f = lay.fmt[(size_t) l];
@@ -10540,6 +10654,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 pt.mark(kPfGather, cs);
                 fused::quantize_act_native(lb.mixed + t_off * N, slice_T, N, lb.xa, cs);
                 fused::group(lb.ids + t_off * K, slice_T * K, (int) K, (int) NEr, m.GU, m.slot_dev, m.src_dev, cs);
+#ifdef STRATA_Q4_OPT
+                fused::p1a_input(lb.mixed_h + t_off * N, m.H_bytes);
+#endif
                 for (int32_t e = 0; e < NEr; e += per_launch) {
                     const int32_t e1 = std::min<int32_t>(e + per_launch, NEr);
                     pt.mark(kPfGemmGU, cs);
@@ -10561,6 +10678,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     ++lm_groups;
                     ++lm_groups_fz;
                 }
+#ifdef STRATA_Q4_OPT
+                fused::p1a_input(nullptr, 0);
+#endif
                 pt.mark(kPfCombine, cs);
                 moe_combine_add(m.Dm, m.slot_dev, lb.w + t_off * K, lb.acc + t_off * N, slice_T, cs);
                 core::progress_beat();
@@ -10593,7 +10713,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
+#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+        const bool fz_l = q4_lm_t_ok && lb.xa != nullptr && m.H != nullptr && m.GU != nullptr && m.Dm != nullptr && lm_fused_layer(l, m.group_cap > 0);
+#else
         const bool fz_l = lb.xa != nullptr && m.H != nullptr && m.GU != nullptr && m.Dm != nullptr && lm_fused_layer(l, m.group_cap > 0);
+#endif
         // a layer MMQ does not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path

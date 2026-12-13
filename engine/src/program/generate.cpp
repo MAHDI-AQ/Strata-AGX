@@ -14369,6 +14369,27 @@ int main(int argc, char** argv) {
             if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
+#ifdef STRATA_Q4_OPT
+            {
+                static const bool q4_prealloc_host = [] {
+                    const char* v = std::getenv("STRATA_Q4_PF_PREALLOC_HOST");
+                    return v != nullptr && v[0] == '1';
+                }();
+                if (q4_prealloc_host) {
+                    int n_ok = 0;
+                    if (strata::core::prealloc_device_dma_ring(cur_dev)) ++n_ok;
+                    for (size_t i = 0; i < stages.size(); ++i) {
+                        if (strata::core::prealloc_device_dma_ring(stages[i]->dev)) ++n_ok;
+                    }
+                    static bool q4_prealloc_said = false;
+                    if (!q4_prealloc_said) {
+                        q4_prealloc_said = true;
+                        std::fprintf(stderr, "strata prefill: STRATA_Q4_PF_PREALLOC_HOST=1 pre-allocated pinned DMA rings on %d/%zu GPU(s)\n",
+                                     n_ok, stages.size() + 1);
+                    }
+                }
+            }
+#endif
             if (mtp_room_slots > 0 && room_path == nullptr)   // the drafter's card holds none of the prompt paths
                 std::fprintf(stderr, "strata serve: prompt room: no prompt path runs on CUDA%d, the drafter's card: the "
                                      "prompt reads with its own ring\n", mtp.device());
