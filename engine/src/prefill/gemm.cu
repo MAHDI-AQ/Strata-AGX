@@ -3,6 +3,9 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#endif
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -3104,29 +3107,50 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     // STRATA_PF_W8_FREEZE_ON_SERVE=1 (CUDA, opt-in): freeze w8_budget_ = w8_used_ on floor skip / allocation failure
     // instead of calling cudaFree on cached W8 weights mid-serve (Xid 31 hardening).
     static const bool w8_freeze_on_serve = env_is_1("STRATA_PF_W8_FREEZE_ON_SERVE");
+#ifdef STRATA_Q4_OPT
+    static const int w8_safe_mode = [] {
+        if (!strata::core::q4_opt_enabled()) return 0;
+        const char* s = std::getenv("STRATA_Q4_W8_SAFE");
+        if (s == nullptr || s[0] == '\0') return 0;
+        const int v = std::atoi(s);
+        return (v >= 0 && v <= 3) ? v : 0;
+    }();
+    static const int64_t w8_auto_reserve = []() -> int64_t {
+        if (!strata::core::q4_opt_enabled()) return kW8AutoReserve;
+        const char* r = std::getenv("STRATA_Q4_W8_RESERVE_MIB");
+        if (r == nullptr || r[0] == '\0') {
+            return (w8_safe_mode > 0) ? (800ll << 20) : kW8AutoReserve;
+        }
+        const int64_t mib = std::atoll(r);
+        return std::max<int64_t>(mib, 600) << 20;
+    }();
+    #define STRATA_W8_AUTO_RESERVE_BYTES w8_auto_reserve
+#else
+    #define STRATA_W8_AUTO_RESERVE_BYTES kW8AutoReserve
+#endif
     if (w8_budget_ < 0) {
         const char* v = std::getenv("STRATA_PF_W8_CACHE_MIB");
         const char* on = std::getenv("STRATA_PF_W8_CACHE");
         const char* w16_env = std::getenv("STRATA_PF_W16_CACHE_MIB");
         if (on != nullptr && std::strcmp(on, "0") == 0) {
             w8_budget_ = 0;
-            w8_reserve_ = kW8AutoReserve;
+            w8_reserve_ = STRATA_W8_AUTO_RESERVE_BYTES;
         } else if (v != nullptr && v[0] != '\0') {
             const int64_t parsed = parse_w8_mib_bytes(v);
             w8_budget_ = parsed >= 0 ? parsed : 0;
-            w8_reserve_ = kW8AutoReserve;
+            w8_reserve_ = STRATA_W8_AUTO_RESERVE_BYTES;
         } else if (on != nullptr) {
             w8_budget_ = (std::strcmp(on, "1") == 0 || std::atoi(on) != 0) ? (16ll << 30) : 0;
-            w8_reserve_ = kW8AutoReserve;
+            w8_reserve_ = STRATA_W8_AUTO_RESERVE_BYTES;
         } else if (w16_env != nullptr && std::strcmp(w16_env, "0") != 0) {
             // Explicit W16 cache test requested: leave w8 off
             w8_budget_ = 0;
-            w8_reserve_ = kW8AutoReserve;
+            w8_reserve_ = STRATA_W8_AUTO_RESERVE_BYTES;
         } else {
             // Opt-in only: enabled only when explicitly requested or via w8_auto_default_()
             const bool auto_on = w8_auto_default_().load();
             w8_budget_ = auto_on ? (16ll << 30) : 0;
-            w8_reserve_ = kW8AutoReserve;
+            w8_reserve_ = STRATA_W8_AUTO_RESERVE_BYTES;
         }
     }
     bool w8_dev_ok = true;
@@ -3151,20 +3175,82 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         uint8_t* cw8 = nullptr;
         float* d_scale_w = nullptr;
         bool cw8_per_row = false;
+#ifdef STRATA_Q4_OPT
+        bool cw8_no_small_t = false;
+#endif
         for (const W8Entry& e : w8_) {
             if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.per_row == per_row) {
                 cw8 = e.d;
                 d_scale_w = e.scale_w;
                 cw8_per_row = e.per_row;
+#ifdef STRATA_Q4_OPT
+                cw8_no_small_t = e.no_small_t;
+#endif
                 break;
             }
         }
+#ifdef STRATA_Q4_OPT
+        if (cw8 == nullptr && w8_safe_mode > 0 && !side_scratch_ && !w16_.empty()) {
+            for (const W16Entry& e : w16_) {
+                if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) {
+                    f16(X, e.d, Y, T, N, K, ldy, beta);
+                    return;
+                }
+            }
+        }
+        const bool q4_safe_for_e4m3 = (N > K) && (ggml_type != 14) && (ggml_type != 8);
+        const bool q4_skip_vram_probe = (w8_safe_mode > 0) && w16_zone2_frozen_ && w8_safe_logged_ &&
+                                        ((w8_safe_mode == 3) || !q4_safe_for_e4m3);
+        const int64_t q4_cache_used = (w8_safe_mode > 0) ? (w8_used_ + w16_used_) : w8_used_;
+        if (cw8 == nullptr && !q4_skip_vram_probe && q4_cache_used + total_bytes <= w8_budget_ &&
+            N * K <= scratch_elems_ && logical_bytes >= w8_min_weight_bytes) {
+#else
         if (cw8 == nullptr && w8_used_ + total_bytes <= w8_budget_ &&
             N * K <= scratch_elems_ && logical_bytes >= w8_min_weight_bytes) {
+#endif
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                 // Hard 1,400 MiB boot-free safety floor whenever PF_W8_CACHE is active (prevents Xid 31).
-                const int64_t effective_reserve = std::max<int64_t>(w8_reserve_, kW8AutoReserve);
+                const int64_t effective_reserve = std::max<int64_t>(w8_reserve_, STRATA_W8_AUTO_RESERVE_BYTES);
+#ifdef STRATA_Q4_OPT
+                // Weights unlocked in the reserve band below kW8AutoReserve (1400 MiB) (e.g. GPU 3 layers 11..21).
+                // GPUs/weights already above 1400 MiB (GPU 0/1/2) stay untouched for exact baseline parity.
+                const bool in_unlocked_band = (effective_reserve < kW8AutoReserve) &&
+                                              (fb <= (size_t) total_bytes + (size_t) kW8AutoReserve);
+                const bool w8_skip_safe = in_unlocked_band && (
+                    (w8_safe_mode == 3) ||
+                    ((w8_safe_mode == 1 || w8_safe_mode == 2) && !q4_safe_for_e4m3));
+                const bool entry_no_small_t = in_unlocked_band && (w8_safe_mode == 1);
+                if (in_unlocked_band && w8_safe_mode > 0 && !w8_safe_logged_) {
+                    w8_safe_logged_ = true;
+                    std::fprintf(stderr,
+                        "strata prefill: Q4 W8 safe mode=%d active on dev=%d (reserve=%lld MiB, free=%lld MiB, w8_used=%lld MiB)\n",
+                        w8_safe_mode, dev_, (long long) (effective_reserve >> 20),
+                        (long long) (fb >> 20), (long long) (w8_used_ >> 20));
+                }
+                if (w8_skip_safe) {
+                    // Filtered out of E4M3 in unlocked band: do NOT freeze w8_budget_.
+                    // Cache exact FP16 in w16_ (bitwise exact KL=0, zero dequant_kernel, freeze-safe).
+                    if (!side_scratch_ && !w16_zone2_frozen_ && !stream_capturing_safe(stream_)) {
+                        const int64_t w16_bytes = N * K * 2;
+                        if (w8_used_ + w16_used_ + w16_bytes <= w8_budget_ &&
+                            fb > (size_t) w16_bytes + (size_t) effective_reserve) {
+                            uint16_t* cw = nullptr;
+                            if (cudaMalloc((void**) &cw, (size_t) w16_bytes) == cudaSuccess) {
+                                strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
+                                w16_.push_back({W_blocks, ggml_type, N, K, cw});
+                                w16_used_ += w16_bytes;
+                                f16(X, cw, Y, T, N, K, ldy, beta);
+                                return;
+                            }
+                            (void) cudaGetLastError();
+                            w16_zone2_frozen_ = true;
+                        } else {
+                            w16_zone2_frozen_ = true;
+                        }
+                    }
+                } else
+#endif
                 // This loop runs once on the default path. With STRATA_PF_W8_SIZE_PRIORITY=1 a floor / allocation
                 // failure first evicts the smallest cached weight (when it is at most half the incoming weight) and
                 // retries; the budget freezes only when no entry can make room.
@@ -3194,7 +3280,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                 w16_scale_and_quantize_vectorized_kernel<<<64, 256, 0, (cudaStream_t) stream_>>>(
                                     (const half*) scratch_, cw8, N * K, d_max_w_, d_scale_w);
                             }
+#ifdef STRATA_Q4_OPT
+                            w8_.push_back({W_blocks, ggml_type, N, K, cw8, d_scale_w, per_row, total_bytes, entry_no_small_t});
+                            cw8_no_small_t = entry_no_small_t;
+#else
                             w8_.push_back({W_blocks, ggml_type, N, K, cw8, d_scale_w, per_row, total_bytes});
+#endif
                             cw8_per_row = per_row;
                             w8_used_ += total_bytes;
                             if (!w8_logged_) {
@@ -3242,7 +3333,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     if (!retried) {
                         // Cap budget to currently used cache if any weights cached; do NOT zero out budget on initial skip!
                         if (w8_used_ > 0) {
+#ifdef STRATA_Q4_OPT
+                            w8_budget_ = (w8_safe_mode > 0) ? (w8_used_ + w16_used_) : w8_used_;
+#else
                             w8_budget_ = w8_used_;
+#endif
                         }
                         break;
                     }
@@ -3253,10 +3348,16 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             const char* v = std::getenv("STRATA_PF_FP8_PAD_SMALL_T");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();
+#ifdef STRATA_Q4_OPT
+        const bool allow_small_t = pad_small_t_env && T >= 1 && !cw8_no_small_t;
+        if (cw8 != nullptr && (T >= pf_fp8_min_t() || allow_small_t)) {
+#else
         if (cw8 != nullptr && (T >= pf_fp8_min_t() || (pad_small_t_env && T >= 1))) {
+#endif
             if (fp8(X, cw8, d_scale_w, Y, T, N, K, ldy, beta, ldx, act_amax, reuse_x8, act_ticket, cw8_per_row)) return;
         }
     }
+#undef STRATA_W8_AUTO_RESERVE_BYTES
 
     // The FP16 weight kept on the device after its first dequant.  NOT bit-exact against the uncached sliced form on every
     // card (see the default below): off unless STRATA_PF_W16_CACHE_MIB is set.  When on it is sized by the card, never by the user.  It takes only VRAM nobody else holds: a weight is
