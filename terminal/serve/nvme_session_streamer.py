@@ -493,7 +493,13 @@ def read_session_checkpoint(session_id: str,
             r = 0
             while r < direct_size:
                 to_r = min(chunk, direct_size - r)
-                os.readinto(fd, mv[:to_r])
+                if hasattr(os, "readinto"):
+                    os.readinto(fd, mv[:to_r])
+                elif hasattr(os, "readv"):
+                    os.readv(fd, [mv[:to_r]])
+                else:
+                    data_r = os.read(fd, to_r)
+                    mv[:len(data_r)] = data_r
                 r += to_r
             free_aligned(chunk_buf)
             os.close(fd)
