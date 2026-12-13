@@ -1259,6 +1259,11 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 }
 
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+void conversation_prewarm_copy_handles(int device, int count) {
+    conversation_detail::prewarm_copy_handles(device, count);
+}
+#endif
 
 bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                         const ConversationView& active, const SessionState& ss,

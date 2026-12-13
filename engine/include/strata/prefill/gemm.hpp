@@ -113,6 +113,11 @@ public:
     /// STRATA_QWEN4_BOOT_WARMUP: run tiny T=64/128 dummy BF16, FP16, FP8 E4M3, and INT8 cuBLAS/cuBLASLt matmuls
     /// using a temporary zeroed buffer (0 persistent VRAM delta) so lazy cuLibraryLoadData completes at boot.
     bool warmup_boot();
+    /// PF-7 (STRATA_QWEN4_PF_POOL_BARRIERS=1): per-Gemm (per-device) STRATA_HC_REQ8 expansion scratch,
+    /// replacing the cross-GPU process-wide static buffer and retiring old buffers on growth without cudaFree.
+    uint16_t* req8_scratch_for(int64_t elements, bool no_free, std::string& err);
+    size_t retired_count_for_test() const { return retired_ptrs_.size(); }
+    int64_t x8_bytes_for_test() const { return x8_bytes_; }
 #endif
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
@@ -209,6 +214,13 @@ private:
 #ifdef STRATA_Q4_OPT
     bool w8_safe_logged_ = false;
     bool w16_zone2_frozen_ = false;
+#if !defined(STRATA_USE_HIP)
+    std::vector<void*> retired_ptrs_;
+    uint16_t* req8_scratch_ = nullptr;
+    int64_t req8_scratch_cap_ = 0;
+    void retire_or_free_(void* p, bool no_free);
+    void flush_retired_();
+#endif
 #endif
     static constexpr int64_t kW8AutoReserve = 1400ll << 20; // Hard 1,400 MiB boot-free safety floor
     static constexpr int64_t kW8MinReserve  = 1400ll << 20; // Never undercut 1,400 MiB free reserve for W8
