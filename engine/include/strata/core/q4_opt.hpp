@@ -11,6 +11,10 @@
 #pragma once
 
 #include <cstdlib>
+#ifdef STRATA_Q4_OPT
+#include <atomic>
+#include <cstdint>
+#endif
 
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 #include "strata/core/rdna23_opt.hpp"
@@ -162,6 +166,20 @@ inline bool qwen4_split_head_host_enabled() {
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     return q4_opt_enabled() && on;
+}
+
+inline std::atomic<uint64_t>& qwen4_split_head_peer_vram_slot(int dev) {
+    static std::atomic<uint64_t> slots[16]{};
+    return slots[(dev >= 0 && dev < 16) ? dev : 0];
+}
+
+inline uint64_t qwen4_split_head_peer_vram_bytes(int dev) {
+    if (dev < 0 || dev >= 16) return 0;
+    return qwen4_split_head_peer_vram_slot(dev).load(std::memory_order_relaxed);
+}
+
+inline void qwen4_set_split_head_peer_vram_bytes(int dev, uint64_t bytes) {
+    if (dev >= 0 && dev < 16) qwen4_split_head_peer_vram_slot(dev).store(bytes, std::memory_order_relaxed);
 }
 #endif
 
