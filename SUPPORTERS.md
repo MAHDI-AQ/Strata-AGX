@@ -34,3 +34,12 @@ Strata is free and open source. These people support it with a GitHub sponsorshi
 
 <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
 <a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
+
+## Open-Source Acknowledgments & Attribution
+
+Strata-AGX builds on and acknowledges the following open-source projects:
+
+- **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (MIT) — upstream inference engine, kernels, and terminal runtime.
+- **[chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast)** (Apache-2.0) — Qwen4 prefill/decode kernel and indexing optimization references.
+- **[RadixArk/Qwen4-35B-A3B-Dflash2](https://github.com/RadixArk/Qwen4-35B-A3B-Dflash2)** (Apache-2.0) — Qwen4 DFlash2 speculative decoding and MoE architecture references.
+- **[lxe/inference-optimization](https://github.com/lxe/inference-optimization)** (CC0-1.0) — open inference optimization technique corpus.

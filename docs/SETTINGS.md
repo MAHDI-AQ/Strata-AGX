@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (735)
+## Switches you can turn on (737)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -576,22 +576,12 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q36_READ_WINDOWS` | number | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
 | `STRATA_Q36_VERIFY` | on / off | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
 | `STRATA_Q4_D_PDL` | on / off | NVIDIA and AMD | - |
-| `STRATA_Q4_GDN_INLINE_COMMIT` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_GDN_TC_TILES` | number | NVIDIA and AMD | - |
-| `STRATA_Q4_GRAPH_COALESCE` | number | NVIDIA and AMD | - |
-| `STRATA_Q4_GRAPH_PARALLEL_LAUNCH` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_LAZY_MODULES` | text | NVIDIA and AMD | - |
-| `STRATA_Q4_MOE_NC8` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_PACK_FORCE` | on / off | Intel Arc | - |
-| `STRATA_Q4_PA_FP16_TC` | on / off | NVIDIA and AMD | - |
-| `STRATA_Q4_PA_FP16_TC_MIN_NQ` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_PF_I8_DENSE` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_PF_I8_MOE` | number | NVIDIA and AMD | - |
-| `STRATA_Q4_PF_MOE_GROUPED` | on / off | NVIDIA and AMD | - |
-| `STRATA_Q4_PF_PREALLOC_HOST` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_STAGE_PROF` | on / off | Intel Arc | - |
-| `STRATA_Q4_W8_RESERVE_MIB` | on / off | NVIDIA and AMD | - |
-| `STRATA_Q4_W8_SAFE` | number | NVIDIA and AMD | - |
 | `STRATA_Q6_PLANAR` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_Q8_GATHER_WIDE` | on / off | NVIDIA | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_Q8_INPLACE` | on / off | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
@@ -616,29 +606,41 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_C1_ROUTE_PLAN` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_DEDUP_QSA_PROJ` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_FP8_FAST_ACCUM` | text | NVIDIA and AMD | - |
+| `STRATA_QWEN4_GDN_INLINE_COMMIT` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GDN_STATE_BF16` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GDN_T2_SKIP` | number | NVIDIA and AMD | - |
+| `STRATA_QWEN4_GRAPH_COALESCE` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GRAPH_COLLAPSE` | number | NVIDIA and AMD | - |
+| `STRATA_QWEN4_GRAPH_PARALLEL_LAUNCH` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GR_FUSE_ZERO_ULP` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GR_UP_ZERO_ULP` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_HANDOFF_Q8` | on / off | NVIDIA | - |
+| `STRATA_QWEN4_MOE_NC8` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_MOE_NC8_DOWN_ONLY` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_MTP_HC_Q8` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_MTP_QUAD_FAST` | number | NVIDIA and AMD | - |
+| `STRATA_QWEN4_PA_FP16_TC` | on / off | NVIDIA and AMD | - |
+| `STRATA_QWEN4_PA_FP16_TC_MIN_NQ` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_ASYNC_PP4` | text | NVIDIA | - |
 | `STRATA_QWEN4_PF_COMBINE_GR_FUSE` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_DOUBLE_BUF` | on / off | NVIDIA | - |
+| `STRATA_QWEN4_PF_F16A_FAST` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_F16A_OPT` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_GDN_FUSE` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_MICRO_CHUNK` | number | NVIDIA | - |
+| `STRATA_QWEN4_PF_MOE_GROUPED` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_PIPELINE_OVERLAP` | text | NVIDIA | - |
 | `STRATA_QWEN4_PF_POOL_BARRIERS` | on / off | NVIDIA and AMD | - |
+| `STRATA_QWEN4_PF_PREALLOC_HOST` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_W8I8` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_W8I8_G3` | on / off | NVIDIA and AMD | - |
+| `STRATA_QWEN4_PF_W8I8_T256` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PLE_COMPACT_Q8` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PMTP_LAUNCH_FIRST` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_QSA_IDX_Q32` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_SPLIT_HEAD_HOST` | number | NVIDIA and AMD | [SETTINGS.md](SETTINGS.md) |
+| `STRATA_QWEN4_W8_RESERVE_MIB` | on / off | NVIDIA and AMD | - |
+| `STRATA_QWEN4_W8_SAFE` | number | NVIDIA and AMD | - |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_RDNA23` | text | NVIDIA and AMD | [QWEN4_35B.md](QWEN4_35B.md), [AMD_HIP.md](AMD_HIP.md) |

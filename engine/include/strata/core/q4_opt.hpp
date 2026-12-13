@@ -66,7 +66,7 @@ inline bool q4_router_fast(long long n_expert, long long k) { return q4_opt_loss
 #ifdef STRATA_Q4_OPT
 inline bool q4_gdn_inline_commit() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q4_GDN_INLINE_COMMIT");
+        const char* v = std::getenv("STRATA_QWEN4_GDN_INLINE_COMMIT");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     return q4_opt_enabled() && on;
@@ -74,7 +74,7 @@ inline bool q4_gdn_inline_commit() {
 
 inline bool q4_moe_nc8_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_Q4_MOE_NC8");
+        const char* v = std::getenv("STRATA_QWEN4_MOE_NC8");
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     return q4_opt_enabled() && on;
