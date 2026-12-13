@@ -38,7 +38,7 @@ struct alignas(16) SlotGdnPtrs {
     float* conv = nullptr;
 #ifdef STRATA_Q4_OPT
     int32_t* parity = nullptr;
-    int32_t _pad_parity = 0;
+    float* state_alt = nullptr;
 #endif
 };
 

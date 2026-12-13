@@ -123,6 +123,22 @@ inline bool qwen4_pmtp_launch_first_enabled() {
     }();
     return q4_opt_enabled() && on;
 }
+
+inline bool qwen4_moe_nc8_down_only() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_MOE_NC8_DOWN_ONLY");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+}
+
+inline bool qwen4_gdn_t2_skip_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_GDN_T2_SKIP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on && !q4_gdn_state_bf16_enabled();
+}
 #endif
 
 }  // namespace strata::core

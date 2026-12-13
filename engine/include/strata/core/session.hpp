@@ -36,6 +36,8 @@ struct SessionState {
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
 #ifdef STRATA_Q4_OPT
     int32_t* gdn_bf16_parity = nullptr; ///< STRATA_QWEN4_GDN_STATE_BF16=1: per-layer ping-pong half selector (0 or 1)
+    float* gdn_state_alt = nullptr;     ///< STRATA_QWEN4_GDN_T2_SKIP=1: per-layer FP32 ping-pong shadow state (borrowed from Verifier)
+    int32_t* gdn_t2_parity = nullptr;   ///< STRATA_QWEN4_GDN_T2_SKIP=1: per-layer FP32 ping-pong selector (0 or 1, borrowed from Verifier)
 #endif
     // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
     void* gdn_defer = nullptr;

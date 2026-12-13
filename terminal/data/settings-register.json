@@ -70071,6 +70071,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_GDN_T2_SKIP",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 135,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "HEAD",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "HEAD",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "q4lite",
+      "note": "q4_lite (STRATA_Q4_OPT): per-stage VRAM-guarded (>=2048 MiB free reserve) FP32 double-buffered ping-pong GDN recurrent state so full-accept speculative verify steps (n_keep == T, T >= 2) skip gdn_step_commit_layers_meta_kernel via 1-word parity flip (0-ULP, default 0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_HANDOFF_Q8",
       "backends": [
         "cuda"
@@ -70095,6 +70128,39 @@
       "status": "opt-in",
       "owner": "prefill",
       "note": "Opt-in Block-32 Q8_0 (34 B per 32 elems, fp16 scale + 32 int8 quants) inter-stage prefill activation handoff (q4_lite CUDA only, default 0), cutting PCIe bounce ~46.9% while keeping 4-piece event pipelining and side-stream D2H.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_MOE_NC8_DOWN_ONLY",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 127,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "HEAD",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "HEAD",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "q4lite",
+      "note": "q4_lite (STRATA_Q4_OPT): enable NC=8 grouped expert kernel on native_down_multi only, keeping standard native_gu_multi to avoid GPU 0 gu regression (0-ULP, default 0).",
       "retire_after": "",
       "retired_in": ""
     },

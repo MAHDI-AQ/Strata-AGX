@@ -21,6 +21,9 @@
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/kernels/batch_meta.hpp"
+#endif
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -858,6 +861,188 @@ int main(int argc, char** argv) {
         bad += w_bad;
     }
 
+#ifdef STRATA_Q4_OPT
+    // ================= 8. DEC-2: STRATA_QWEN4_GDN_T2_SKIP (0-ULP FP32 ping-pong) =================
+    {
+        int dec2_bad = 0;
+        const int h_k_q = 16, h_v_q = 32;
+        const int C_q = (2 * h_k_q + h_v_q) * S;
+        const int vd_q = S * h_v_q;
+        const size_t ssm_e = (size_t) S * h_v_q * S;
+        const size_t conv_e = (size_t) C_q * 3;
+        const size_t layer_e = ssm_e + conv_e;
+        const int n_layers = 2, n_slots = 4, max_T = 4, R_rows = n_slots * max_T, CB = 2 + max_T;
+
+        cudaStream_t st_d2 = nullptr;
+        check(cudaStreamCreate(&st_d2), "d2_str");
+        std::vector<float> h_st_init((size_t) n_slots * n_layers * layer_e);
+        for (auto& x : h_st_init) x = gauss(rng) * 0.1f;
+        std::vector<float> h_gm(S);
+        for (auto& x : h_gm) x = 0.5f + (float) (rng() % 100) / 100.0f;
+
+        auto alloc_copy = [&](const std::vector<float>& v) {
+            float* ptr = nullptr;
+            check(cudaMalloc(&ptr, v.size() * sizeof(float)), "d2_alloc");
+            check(cudaMemcpy(ptr, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice), "d2_cp");
+            return ptr;
+        };
+
+        struct StepCfg { int ntok[4]; int keep[4]; bool self_commit; };
+        const StepCfg steps[3] = {
+            {{2, 2, 2, 2}, {2, 1, 2, 1}, false},
+            {{2, 2, 1, 3}, {2, 2, 1, 2}, false},
+            {{1, 1, 1, 1}, {1, 1, 1, 1}, true},
+        };
+        std::vector<std::vector<float>> s_qkv(3), s_h(3), s_g(3), s_b(3), s_z(3);
+        for (int st = 0; st < 3; ++st) {
+            s_qkv[st].resize((size_t) n_layers * R_rows * C_q);
+            s_h[st].resize((size_t) n_layers * R_rows * C_q);
+            s_g[st].resize((size_t) n_layers * R_rows * h_v_q);
+            s_b[st].resize((size_t) n_layers * R_rows * h_v_q);
+            s_z[st].resize((size_t) n_layers * R_rows * vd_q);
+            for (auto& x : s_qkv[st]) x = gauss(rng) * 0.1f;
+            for (auto& x : s_h[st]) x = gauss(rng) * 0.1f;
+            for (auto& x : s_g[st]) x = -(0.5f + (float) (rng() % 100) / 50.0f);
+            for (auto& x : s_b[st]) x = (float) (rng() % 100) / 100.0f;
+            for (auto& x : s_z[st]) x = gauss(rng);
+        }
+
+        float* d_gm = alloc_copy(h_gm);
+        int32_t* d_one = nullptr;
+        check(cudaMalloc(&d_one, sizeof(int32_t)), "d2_one");
+        const int32_t h_one = 1;
+        check(cudaMemcpy(d_one, &h_one, sizeof(int32_t), cudaMemcpyHostToDevice), "d2_one_cp");
+
+        std::vector<float> mode_y[2], mode_st[2];
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool t2 = (mode == 1);
+            const int inline_m = t2 ? 2 : 0;
+            float* d_st = alloc_copy(h_st_init);
+            float* d_alt = nullptr;
+            int32_t* d_par = nullptr;
+            if (t2) {
+                check(cudaMalloc(&d_alt, (size_t) n_slots * n_layers * ssm_e * sizeof(float)), "d2_alt");
+                check(cudaMemsetAsync(d_alt, 0, (size_t) n_slots * n_layers * ssm_e * sizeof(float), st_d2), "d2_alt0");
+                check(cudaMalloc(&d_par, (size_t) n_slots * n_layers * sizeof(int32_t)), "d2_par");
+                check(cudaMemsetAsync(d_par, 0, (size_t) n_slots * n_layers * sizeof(int32_t), st_d2), "d2_par0");
+            }
+            std::vector<strata::kernels::SlotGdnPtrs> h_sg((size_t) n_layers * n_slots);
+            for (int ly = 0; ly < n_layers; ++ly)
+                for (int sl = 0; sl < n_slots; ++sl) {
+                    float* p_st = d_st + ((size_t) sl * n_layers + ly) * layer_e;
+                    float* p_alt = t2 ? (d_alt + ((size_t) sl * n_layers + ly) * ssm_e) : nullptr;
+                    int32_t* p_par = t2 ? (d_par + (size_t) sl * n_layers + ly) : nullptr;
+                    h_sg[(size_t) ly * n_slots + sl] = {p_st, p_st + ssm_e, p_par, p_alt};
+                }
+            strata::kernels::SlotGdnPtrs* d_sg = nullptr;
+            strata::kernels::BatchStepMeta* d_smeta = nullptr;
+            strata::kernels::BatchCommitMeta* d_cmeta = nullptr;
+            int32_t* d_commitd = nullptr;
+            float *d_qkv = nullptr, *d_h = nullptr, *d_g = nullptr, *d_b = nullptr, *d_z = nullptr, *d_y = nullptr;
+            check(cudaMalloc(&d_sg, h_sg.size() * sizeof(strata::kernels::SlotGdnPtrs)), "d2_sg");
+            check(cudaMemcpyAsync(d_sg, h_sg.data(), h_sg.size() * sizeof(strata::kernels::SlotGdnPtrs), cudaMemcpyHostToDevice, st_d2), "d2_sg_cp");
+            check(cudaMalloc(&d_smeta, sizeof(strata::kernels::BatchStepMeta)), "d2_sm");
+            check(cudaMalloc(&d_cmeta, sizeof(strata::kernels::BatchCommitMeta)), "d2_cm");
+            check(cudaMalloc(&d_commitd, (size_t) n_slots * CB * sizeof(int32_t)), "d2_cd");
+            check(cudaMalloc(&d_qkv, (size_t) n_layers * R_rows * C_q * sizeof(float)), "d2_qkv");
+            check(cudaMalloc(&d_h, (size_t) n_layers * R_rows * C_q * sizeof(float)), "d2_h");
+            check(cudaMalloc(&d_g, (size_t) n_layers * R_rows * h_v_q * sizeof(float)), "d2_g");
+            check(cudaMalloc(&d_b, (size_t) n_layers * R_rows * h_v_q * sizeof(float)), "d2_b");
+            check(cudaMalloc(&d_z, (size_t) n_layers * R_rows * vd_q * sizeof(float)), "d2_z");
+            check(cudaMalloc(&d_y, (size_t) n_layers * R_rows * vd_q * sizeof(float)), "d2_y");
+
+            for (int st = 0; st < 3; ++st) {
+                strata::kernels::BatchStepMeta sm{};
+                strata::kernels::BatchCommitMeta cm{};
+                int off = 0;
+                for (int sl = 0; sl < n_slots; ++sl) {
+                    sm.run_slot[sl] = sl; sm.run_first[sl] = off; sm.run_ntok[sl] = steps[st].ntok[sl];
+                    cm.run_slot[sl] = sl; cm.run_first[sl] = off; cm.run_ntok[sl] = steps[st].ntok[sl];
+                    off += steps[st].ntok[sl];
+                }
+                sm.n_runs = n_slots; sm.active_S = off; sm.cap_S = R_rows;
+                cm.n_runs = n_slots; cm.active_S = off;
+                std::vector<int32_t> h_cd((size_t) n_slots * CB, 0);
+                for (int sl = 0; sl < n_slots; ++sl) h_cd[(size_t) sl * CB] = steps[st].keep[sl];
+                check(cudaMemcpyAsync(d_smeta, &sm, sizeof(sm), cudaMemcpyHostToDevice, st_d2), "d2_sm_cp");
+                check(cudaMemcpyAsync(d_cmeta, &cm, sizeof(cm), cudaMemcpyHostToDevice, st_d2), "d2_cm_cp");
+                check(cudaMemcpyAsync(d_commitd, h_cd.data(), h_cd.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_d2), "d2_cd_cp");
+                check(cudaMemcpyAsync(d_qkv, s_qkv[st].data(), s_qkv[st].size() * sizeof(float), cudaMemcpyHostToDevice, st_d2), "d2_qkv_cp");
+                check(cudaMemcpyAsync(d_h, s_h[st].data(), s_h[st].size() * sizeof(float), cudaMemcpyHostToDevice, st_d2), "d2_h_cp");
+                check(cudaMemcpyAsync(d_g, s_g[st].data(), s_g[st].size() * sizeof(float), cudaMemcpyHostToDevice, st_d2), "d2_g_cp");
+                check(cudaMemcpyAsync(d_b, s_b[st].data(), s_b[st].size() * sizeof(float), cudaMemcpyHostToDevice, st_d2), "d2_b_cp");
+                check(cudaMemcpyAsync(d_z, s_z[st].data(), s_z[st].size() * sizeof(float), cudaMemcpyHostToDevice, st_d2), "d2_z_cp");
+                check(cudaMemsetAsync(d_y, 0, (size_t) n_layers * R_rows * vd_q * sizeof(float), st_d2), "d2_y0");
+                for (int ly = 0; ly < n_layers; ++ly) {
+                    strata::kernels::gdn_step_norm_meta(
+                        d_smeta, d_sg + (size_t) ly * n_slots,
+                        d_h + (size_t) ly * R_rows * C_q, C_q,
+                        d_g + (size_t) ly * R_rows * h_v_q, d_b + (size_t) ly * R_rows * h_v_q,
+                        d_z + (size_t) ly * R_rows * vd_q, d_gm, 1e-6f, d_y + (size_t) ly * R_rows * vd_q,
+                        h_k_q, h_v_q, steps[st].self_commit ? d_one : nullptr, n_slots, st_d2,
+                        nullptr, 0, inline_m, false);
+                }
+                if (!steps[st].self_commit) {
+                    if (!strata::kernels::gdn_commit_layers_meta(
+                            d_cmeta, d_sg, n_slots, n_layers, 0, R_rows, d_qkv, d_h, d_g, d_b, d_commitd, CB,
+                            C_q, h_k_q, h_v_q, R_rows, n_slots, st_d2, inline_m, false))
+                        ++dec2_bad;
+                }
+                check(cudaStreamSynchronize(st_d2), "d2_step_sync");
+                std::vector<float> y_step((size_t) n_layers * off * vd_q);
+                for (int ly = 0; ly < n_layers; ++ly)
+                    check(cudaMemcpy(y_step.data() + (size_t) ly * off * vd_q, d_y + (size_t) ly * R_rows * vd_q,
+                                     (size_t) off * vd_q * sizeof(float), cudaMemcpyDeviceToHost), "d2_y_d2h");
+                mode_y[mode].insert(mode_y[mode].end(), y_step.begin(), y_step.end());
+            }
+
+            float* d_canon = nullptr;
+            check(cudaMalloc(&d_canon, (size_t) n_slots * n_layers * layer_e * sizeof(float)), "d2_canon");
+            for (int sl = 0; sl < n_slots; ++sl) {
+                strata::kernels::gdn_state_t2_active_copy(
+                    d_st + (size_t) sl * n_layers * layer_e,
+                    t2 ? (d_alt + (size_t) sl * n_layers * ssm_e) : nullptr,
+                    t2 ? (d_par + (size_t) sl * n_layers) : nullptr,
+                    d_canon + (size_t) sl * n_layers * layer_e,
+                    n_layers, (int64_t) ssm_e, (int64_t) layer_e, st_d2);
+            }
+            check(cudaStreamSynchronize(st_d2), "d2_canon_sync");
+            mode_st[mode].resize((size_t) n_slots * n_layers * layer_e);
+            check(cudaMemcpy(mode_st[mode].data(), d_canon, mode_st[mode].size() * sizeof(float), cudaMemcpyDeviceToHost), "d2_canon_d2h");
+
+            // Also verify gdn_state_t2_sync_to_primary_layers produces bit-identical primary state & parity==0
+            if (t2) {
+                for (int sl = 0; sl < n_slots; ++sl) {
+                    strata::kernels::gdn_state_t2_sync_to_primary_layers(
+                        d_st + (size_t) sl * n_layers * layer_e, (int64_t) layer_e,
+                        d_alt + (size_t) sl * n_layers * ssm_e, (int64_t) ssm_e,
+                        d_par + (size_t) sl * n_layers, n_layers, st_d2);
+                }
+                check(cudaStreamSynchronize(st_d2), "d2_sync_prim");
+                std::vector<float> h_prim(mode_st[mode].size());
+                std::vector<int32_t> h_p0((size_t) n_slots * n_layers, -1);
+                check(cudaMemcpy(h_prim.data(), d_st, h_prim.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2_prim_d2h");
+                check(cudaMemcpy(h_p0.data(), d_par, h_p0.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2_p0_d2h");
+                if (std::memcmp(h_prim.data(), mode_st[mode].data(), h_prim.size() * sizeof(float)) != 0) ++dec2_bad;
+                for (int32_t pv : h_p0) if (pv != 0) ++dec2_bad;
+            }
+
+            cudaFree(d_canon); cudaFree(d_smeta); cudaFree(d_cmeta); cudaFree(d_commitd);
+            cudaFree(d_qkv); cudaFree(d_h); cudaFree(d_g); cudaFree(d_b); cudaFree(d_z); cudaFree(d_y);
+            cudaFree(d_sg); cudaFree(d_st);
+            if (d_alt) cudaFree(d_alt);
+            if (d_par) cudaFree(d_par);
+        }
+
+        const bool t2_ok = (std::memcmp(mode_y[1].data(), mode_y[0].data(), mode_y[0].size() * sizeof(float)) == 0) &&
+                           (std::memcmp(mode_st[1].data(), mode_st[0].data(), mode_st[0].size() * sizeof(float)) == 0);
+        std::printf("  %-42s %s\n", "DEC-2 T2_SKIP == baseline (3-step+sync)", t2_ok ? "bitwise (0-ULP)" : "*** NO ***");
+        if (!t2_ok) ++dec2_bad;
+        cudaFree(d_gm); cudaFree(d_one);
+        check(cudaStreamDestroy(st_d2), "d2_strd");
+        bad += dec2_bad;
+    }
+#endif
     std::printf("\ngdn: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("gdn_parity OK\n");
