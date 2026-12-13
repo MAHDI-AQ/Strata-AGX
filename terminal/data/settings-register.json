@@ -1007,8 +1007,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:143",
-    "docs/BENCHMARKS.md:300",
-    "docs/BENCHMARKS.md:337"
+    "docs/BENCHMARKS.md:364",
+    "docs/BENCHMARKS.md:401"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -1624,7 +1624,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1775,
+     "line": 1798,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -1657,7 +1657,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1795,
+     "line": 1818,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -1722,7 +1722,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:360",
+    "docs/BENCHMARKS.md:424",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:125"
    ],
@@ -1821,8 +1821,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:296",
-    "docs/BENCHMARKS.md:332",
+    "docs/BENCHMARKS.md:360",
+    "docs/BENCHMARKS.md:396",
     "docs/DGX_SPARK_LINUX.md:120",
     "docs/DGX_SPARK_LINUX.md:123",
     "docs/QWEN4_35B.md:427",
@@ -1870,7 +1870,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 2540,
+     "line": 2543,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -1971,8 +1971,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:307",
-    "docs/BENCHMARKS.md:370",
+    "docs/BENCHMARKS.md:371",
+    "docs/BENCHMARKS.md:434",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:62",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:114",
     "AGENTS.md:130"
@@ -2010,7 +2010,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:371",
+    "docs/BENCHMARKS.md:435",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:63",
     "AGENTS.md:134"
    ],
@@ -2453,7 +2453,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:227"
+    "docs/BENCHMARKS.md:291"
    ],
    "first_commit": "829e545a87",
    "first_date": "2026-12-02",
@@ -2534,9 +2534,9 @@
     "docs/BATCHING.md:169",
     "docs/BATCHING.md:175",
     "docs/BATCHING.md:193",
-    "docs/BENCHMARKS.md:378",
-    "docs/BENCHMARKS.md:468",
-    "docs/BENCHMARKS.md:473",
+    "docs/BENCHMARKS.md:442",
+    "docs/BENCHMARKS.md:532",
+    "docs/BENCHMARKS.md:537",
     "docs/bench-results/2026-11-27-badmit-stage2.md:18"
    ],
    "first_commit": "6d4f9d7c43",
@@ -2646,13 +2646,13 @@
    "doc_mentions": [
     "docs/BATCHING.md:190",
     "docs/BATCHING.md:192",
-    "docs/BENCHMARKS.md:378",
-    "docs/BENCHMARKS.md:439",
-    "docs/BENCHMARKS.md:455",
-    "docs/BENCHMARKS.md:457",
+    "docs/BENCHMARKS.md:442",
+    "docs/BENCHMARKS.md:503",
+    "docs/BENCHMARKS.md:519",
+    "docs/BENCHMARKS.md:521",
     "docs/RELEASE_NOTES_DRAFT.md:19",
-    "README.md:176",
-    "README.md:241"
+    "README.md:161",
+    "README.md:226"
    ],
    "first_commit": "68a82a3d69",
    "first_date": "2026-11-29",
@@ -2715,7 +2715,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3326,
+     "line": 3331,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -2824,13 +2824,13 @@
     "docs/BATCHING.md:412",
     "docs/BATCHING.md:417",
     "docs/BATCHING.md:471",
-    "docs/BENCHMARKS.md:298",
-    "docs/BENCHMARKS.md:334",
+    "docs/BENCHMARKS.md:362",
+    "docs/BENCHMARKS.md:398",
     "docs/QWEN4_35B.md:122",
     "docs/QWEN4_35B.md:143",
     "docs/QWEN4_35B.md:149",
-    "README.md:176",
-    "README.md:243"
+    "README.md:161",
+    "README.md:228"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -2997,7 +2997,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:340",
+    "docs/BENCHMARKS.md:404",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:54"
    ],
    "first_commit": "1d416199eb",
@@ -3122,7 +3122,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:347",
+    "docs/BENCHMARKS.md:411",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:55",
     "docs/bench-results/2026-11-27-badmit-stage2.md:18"
    ],
@@ -3276,7 +3276,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:377"
+    "docs/BENCHMARKS.md:441"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -3331,8 +3331,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:48",
-    "docs/BENCHMARKS.md:296",
-    "docs/BENCHMARKS.md:332"
+    "docs/BENCHMARKS.md:360",
+    "docs/BENCHMARKS.md:396"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3457,7 +3457,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:343"
+    "docs/BENCHMARKS.md:407"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -3553,7 +3553,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 8106,
+     "line": 8122,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -3683,8 +3683,8 @@
     "docs/BATCHING.md:145",
     "docs/BATCHING.md:580",
     "docs/BATCHING.md:668",
-    "docs/BENCHMARKS.md:297",
-    "docs/BENCHMARKS.md:333"
+    "docs/BENCHMARKS.md:361",
+    "docs/BENCHMARKS.md:397"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3772,8 +3772,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:305",
-    "docs/BENCHMARKS.md:367",
+    "docs/BENCHMARKS.md:369",
+    "docs/BENCHMARKS.md:431",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:60"
    ],
    "first_commit": "4058aa782b",
@@ -4395,7 +4395,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:373"
+    "docs/BENCHMARKS.md:437"
    ],
    "first_commit": "388ed708e1",
    "first_date": "2026-11-25",
@@ -4705,7 +4705,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:350",
+    "docs/BENCHMARKS.md:414",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:56"
    ],
    "first_commit": "1d416199eb",
@@ -4910,8 +4910,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:303",
-    "docs/BENCHMARKS.md:346",
+    "docs/BENCHMARKS.md:367",
+    "docs/BENCHMARKS.md:410",
     "docs/DETAILS.md:1839",
     "docs/DETAILS.md:1845",
     "docs/DETAILS.md:1846",
@@ -4950,8 +4950,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:303",
-    "docs/BENCHMARKS.md:346",
+    "docs/BENCHMARKS.md:367",
+    "docs/BENCHMARKS.md:410",
     "docs/DETAILS.md:1839",
     "docs/DETAILS.md:1848",
     "docs/DETAILS.md:1849"
@@ -5022,8 +5022,8 @@
    "doc_mentions": [
     "docs/BATCHING.md:141",
     "docs/BATCHING.md:142",
-    "docs/BENCHMARKS.md:299",
-    "docs/BENCHMARKS.md:335",
+    "docs/BENCHMARKS.md:363",
+    "docs/BENCHMARKS.md:399",
     "docs/DETAILS.md:1848"
    ],
    "first_commit": "4058aa782b",
@@ -5066,8 +5066,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:299",
-    "docs/BENCHMARKS.md:335",
+    "docs/BENCHMARKS.md:363",
+    "docs/BENCHMARKS.md:399",
     "docs/DETAILS.md:1848"
    ],
    "first_commit": "4058aa782b",
@@ -5212,8 +5212,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:303",
-    "docs/BENCHMARKS.md:346",
+    "docs/BENCHMARKS.md:367",
+    "docs/BENCHMARKS.md:410",
     "docs/DETAILS.md:1846"
    ],
    "first_commit": "4058aa782b",
@@ -5324,13 +5324,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4843,
+     "line": 4848,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7110,
+     "line": 7126,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5344,8 +5344,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:304",
-    "docs/BENCHMARKS.md:356"
+    "docs/BENCHMARKS.md:368",
+    "docs/BENCHMARKS.md:420"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -5400,7 +5400,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6157,
+     "line": 6162,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5439,7 +5439,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6370,
+     "line": 6375,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5492,7 +5492,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:354",
+    "docs/BENCHMARKS.md:418",
     "AGENTS.md:123"
    ],
    "first_commit": "1d416199eb",
@@ -5528,7 +5528,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:351",
+    "docs/BENCHMARKS.md:415",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:23"
    ],
    "first_commit": "d284bfe7d3",
@@ -5616,7 +5616,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:362",
+    "docs/BENCHMARKS.md:426",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:126"
    ],
@@ -5660,9 +5660,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:381",
-    "docs/BENCHMARKS.md:402",
-    "README.md:177"
+    "docs/BENCHMARKS.md:445",
+    "docs/BENCHMARKS.md:466",
+    "README.md:162"
    ],
    "first_commit": "fe89ef9d1b",
    "first_date": "2026-11-30",
@@ -5697,7 +5697,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:358",
+    "docs/BENCHMARKS.md:422",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:125"
    ],
@@ -5740,7 +5740,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:348",
+    "docs/BENCHMARKS.md:412",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:28",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:56"
    ],
@@ -5789,7 +5789,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:358",
+    "docs/BENCHMARKS.md:422",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:125"
    ],
@@ -5832,11 +5832,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:348",
+    "docs/BENCHMARKS.md:412",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:28",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:56",
-    "README.md:177",
-    "README.md:246"
+    "README.md:162",
+    "README.md:231"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -6837,19 +6837,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2011,
+     "line": 2051,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2139,
+     "line": 2183,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2454,
+     "line": 2498,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6886,13 +6886,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5878,
+     "line": 5883,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2952,
+     "line": 2965,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -7205,7 +7205,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3495,
+     "line": 3689,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7591,7 +7591,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2875,
+     "line": 2888,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -7839,8 +7839,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:294",
-    "docs/BENCHMARKS.md:330",
+    "docs/BENCHMARKS.md:358",
+    "docs/BENCHMARKS.md:394",
     "docs/DETAILS.md:1879"
    ],
    "first_commit": "4058aa782b",
@@ -9418,13 +9418,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 4302,
+     "line": 4346,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 4347,
+     "line": 4391,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9499,7 +9499,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2860,
+     "line": 2865,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9688,7 +9688,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:336"
+    "docs/BENCHMARKS.md:400"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -9903,7 +9903,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 5223,
+     "line": 5377,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -10104,7 +10104,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:366",
+    "docs/BENCHMARKS.md:430",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:28",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:60",
     "AGENTS.md:128"
@@ -10142,7 +10142,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:356",
+    "docs/BENCHMARKS.md:420",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:123"
    ],
@@ -10440,7 +10440,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:338"
+    "docs/BENCHMARKS.md:402"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -10515,8 +10515,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:303",
-    "docs/BENCHMARKS.md:351",
+    "docs/BENCHMARKS.md:367",
+    "docs/BENCHMARKS.md:415",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:30",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:56",
     "docs/DETAILS.md:1879",
@@ -10771,7 +10771,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4668,
+     "line": 4791,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -10819,7 +10819,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4672,
+     "line": 4795,
      "backend": "cuda-hip",
      "fn": "env_int_or"
     }
@@ -10855,7 +10855,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4677,
+     "line": 4800,
      "backend": "cuda-hip",
      "fn": "env_int_or"
     }
@@ -10893,7 +10893,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4670,
+     "line": 4793,
      "backend": "cuda-hip",
      "fn": "env_int_or"
     }
@@ -10928,7 +10928,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4679,
+     "line": 4802,
      "backend": "cuda-hip",
      "fn": "env_int_or"
     }
@@ -10961,7 +10961,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4671,
+     "line": 4794,
      "backend": "cuda-hip",
      "fn": "env_int_or"
     }
@@ -10996,7 +10996,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4680,
+     "line": 4803,
      "backend": "cuda-hip",
      "fn": "env_int_or"
     }
@@ -11031,7 +11031,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4669,
+     "line": 4792,
      "backend": "cuda-hip",
      "fn": "env_int_or"
     }
@@ -11066,7 +11066,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4678,
+     "line": 4801,
      "backend": "cuda-hip",
      "fn": "env_int_or"
     }
@@ -11142,7 +11142,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7233,
+     "line": 7387,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11378,7 +11378,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7705,
+     "line": 7859,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11438,13 +11438,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7723,
+     "line": 7877,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7745,
+     "line": 7899,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11500,19 +11500,19 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7160,
+     "line": 7314,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7206,
+     "line": 7360,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7574,
+     "line": 7728,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -12130,7 +12130,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6104,
+     "line": 6109,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12584,7 +12584,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3981,
+     "line": 3986,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -12740,7 +12740,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2381,
+     "line": 2425,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12980,19 +12980,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2010,
+     "line": 2050,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2138,
+     "line": 2182,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2450,
+     "line": 2494,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -13342,7 +13342,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:354",
+    "docs/BENCHMARKS.md:418",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:123"
    ],
@@ -13627,7 +13627,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:363",
+    "docs/BENCHMARKS.md:427",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:59",
     "AGENTS.md:127"
    ],
@@ -13771,19 +13771,19 @@
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2009,
+     "line": 2049,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2137,
+     "line": 2181,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2281,
+     "line": 2325,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -13891,8 +13891,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:292",
-    "docs/BENCHMARKS.md:328",
+    "docs/BENCHMARKS.md:356",
+    "docs/BENCHMARKS.md:392",
     "docs/GDN_CONTRACT.md:64",
     "docs/DETAILS.md:1870",
     "docs/DETAILS.md:1878"
@@ -13930,8 +13930,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:292",
-    "docs/BENCHMARKS.md:328"
+    "docs/BENCHMARKS.md:356",
+    "docs/BENCHMARKS.md:392"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -14123,7 +14123,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2321,
+     "line": 2365,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14921,10 +14921,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:380",
-    "docs/BENCHMARKS.md:402",
-    "README.md:175",
-    "README.md:240"
+    "docs/BENCHMARKS.md:444",
+    "docs/BENCHMARKS.md:466",
+    "README.md:160",
+    "README.md:225"
    ],
    "first_commit": "d25443a2bc",
    "first_date": "2026-11-30",
@@ -14966,9 +14966,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:304",
-    "docs/BENCHMARKS.md:356",
-    "docs/BENCHMARKS.md:443",
+    "docs/BENCHMARKS.md:368",
+    "docs/BENCHMARKS.md:420",
+    "docs/BENCHMARKS.md:507",
     "docs/RELEASE_NOTES_DRAFT.md:21",
     "docs/DETAILS.md:1863"
    ],
@@ -15005,7 +15005,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:381"
+    "docs/BENCHMARKS.md:445"
    ],
    "first_commit": "d25443a2bc",
    "first_date": "2026-11-30",
@@ -15067,7 +15067,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7227,
+     "line": 7381,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
@@ -15166,7 +15166,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:343"
+    "docs/BENCHMARKS.md:407"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -16045,8 +16045,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:383",
-    "docs/BENCHMARKS.md:402"
+    "docs/BENCHMARKS.md:447",
+    "docs/BENCHMARKS.md:466"
    ],
    "first_commit": "1177077cf6",
    "first_date": "2026-11-30",
@@ -16382,8 +16382,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:307",
-    "docs/BENCHMARKS.md:372",
+    "docs/BENCHMARKS.md:371",
+    "docs/BENCHMARKS.md:436",
     "docs/DETAILS.md:1324",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:35",
     "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md:29",
@@ -16524,7 +16524,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6934,
+     "line": 7088,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16559,7 +16559,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4885,
+     "line": 5008,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16580,8 +16580,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:305",
-    "docs/BENCHMARKS.md:363",
+    "docs/BENCHMARKS.md:369",
+    "docs/BENCHMARKS.md:427",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:30",
     "docs/DGX_SPARK_LINUX.md:124",
     "docs/QWEN4_35B.md:426",
@@ -16616,7 +16616,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2601,
+     "line": 2795,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -16993,7 +16993,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2603,
+     "line": 2797,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -17738,7 +17738,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2624,
+     "line": 2818,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17837,7 +17837,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3723,
+     "line": 3917,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -18016,7 +18016,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:375"
+    "docs/BENCHMARKS.md:439"
    ],
    "first_commit": "32cba9aecd",
    "first_date": "2026-11-25",
@@ -18057,7 +18057,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:338"
+    "docs/BENCHMARKS.md:402"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -18092,7 +18092,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:340"
+    "docs/BENCHMARKS.md:404"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -18127,7 +18127,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:376"
+    "docs/BENCHMARKS.md:440"
    ],
    "first_commit": "a1156dd971",
    "first_date": "2026-11-25",
@@ -18163,8 +18163,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:147",
-    "docs/BENCHMARKS.md:308",
-    "docs/BENCHMARKS.md:374"
+    "docs/BENCHMARKS.md:372",
+    "docs/BENCHMARKS.md:438"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -18875,8 +18875,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:296",
-    "docs/BENCHMARKS.md:332",
+    "docs/BENCHMARKS.md:360",
+    "docs/BENCHMARKS.md:396",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:113",
     "docs/STRIX_HALO_WINDOWS.md:70",
@@ -20364,7 +20364,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7976,
+     "line": 8141,
      "backend": "hip",
      "fn": "env_on"
     },
@@ -25092,7 +25092,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7462,
+     "line": 7616,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
@@ -25234,7 +25234,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7336,
+     "line": 7490,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25372,7 +25372,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7462,
+     "line": 7616,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25418,7 +25418,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7269,
+     "line": 7423,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25453,7 +25453,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7267,
+     "line": 7421,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -25540,7 +25540,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7417,
+     "line": 7571,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
@@ -37212,7 +37212,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4000,
+     "line": 4123,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37257,7 +37257,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4007,
+     "line": 4130,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -37296,7 +37296,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4018,
+     "line": 4141,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38676,10 +38676,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:364",
+    "docs/BENCHMARKS.md:428",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:59",
-    "README.md:177",
-    "README.md:245",
+    "README.md:162",
+    "README.md:230",
     "AGENTS.md:127"
    ],
    "first_commit": "1d416199eb",
@@ -38751,7 +38751,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:369",
+    "docs/BENCHMARKS.md:433",
     "AGENTS.md:129"
    ],
    "first_commit": "80880cbdeb",
@@ -38820,7 +38820,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:370"
+    "docs/BENCHMARKS.md:434"
    ],
    "first_commit": "80880cbdeb",
    "first_date": "2026-11-20",
@@ -38895,10 +38895,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:384",
-    "docs/BENCHMARKS.md:402",
-    "README.md:177",
-    "README.md:249"
+    "docs/BENCHMARKS.md:448",
+    "docs/BENCHMARKS.md:466",
+    "README.md:162",
+    "README.md:234"
    ],
    "first_commit": "5361ccf150",
    "first_date": "2026-11-30",
@@ -38933,7 +38933,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:345"
+    "docs/BENCHMARKS.md:409"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -38982,8 +38982,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:295",
-    "docs/BENCHMARKS.md:331",
+    "docs/BENCHMARKS.md:359",
+    "docs/BENCHMARKS.md:395",
     "docs/KV_PREFETCH.md:15",
     "docs/bench-results/README.md:108",
     "docs/bench-results/2026-10-06-community-rtx4090-opt-ins/README.md:1",
@@ -39043,7 +39043,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3403,
+     "line": 3408,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39057,7 +39057,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:365",
+    "docs/BENCHMARKS.md:429",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:59",
     "AGENTS.md:127"
    ],
@@ -39190,7 +39190,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:365",
+    "docs/BENCHMARKS.md:429",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:60",
     "AGENTS.md:128"
    ],
@@ -39267,7 +39267,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:353",
+    "docs/BENCHMARKS.md:417",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:123"
    ],
@@ -39316,7 +39316,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:352",
+    "docs/BENCHMARKS.md:416",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:122"
    ],
@@ -39386,10 +39386,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:349",
+    "docs/BENCHMARKS.md:413",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:56",
-    "README.md:175",
-    "README.md:235"
+    "README.md:160",
+    "README.md:220"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -39476,7 +39476,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 4168,
+     "line": 4212,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -42612,13 +42612,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4798,
+     "line": 4803,
      "backend": "hip",
      "fn": "env_on"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5412,
+     "line": 5417,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -42849,8 +42849,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/NVIDIA_V100.md:57",
-    "docs/BENCHMARKS.md:304",
-    "docs/BENCHMARKS.md:356",
+    "docs/BENCHMARKS.md:368",
+    "docs/BENCHMARKS.md:420",
     "docs/RADEON_780M.md:87",
     "docs/STRIX_HALO.md:116",
     "docs/QWEN4_35B.md:427",
@@ -42976,8 +42976,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:380",
     "docs/BENCHMARKS.md:444",
+    "docs/BENCHMARKS.md:508",
     "docs/RELEASE_NOTES_DRAFT.md:20"
    ],
    "first_commit": "8b162d96c1",
@@ -43006,7 +43006,7 @@
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": "0",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -43046,10 +43046,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:382",
-    "docs/BENCHMARKS.md:402",
-    "README.md:174",
-    "README.md:234"
+    "docs/BENCHMARKS.md:446",
+    "docs/BENCHMARKS.md:466",
+    "README.md:159",
+    "README.md:219"
    ],
    "first_commit": "03a2412829",
    "first_date": "2026-11-30",
@@ -43108,7 +43108,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:338"
+    "docs/BENCHMARKS.md:402"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -43143,7 +43143,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:370",
+    "docs/BENCHMARKS.md:434",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:24",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:62",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:114",
@@ -43248,8 +43248,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:379",
-    "docs/BENCHMARKS.md:442",
+    "docs/BENCHMARKS.md:443",
+    "docs/BENCHMARKS.md:506",
     "docs/RELEASE_NOTES_DRAFT.md:20"
    ],
    "first_commit": "5ded2735b8",
@@ -43285,11 +43285,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:379",
-    "docs/BENCHMARKS.md:441",
+    "docs/BENCHMARKS.md:443",
+    "docs/BENCHMARKS.md:505",
     "docs/RELEASE_NOTES_DRAFT.md:20",
-    "README.md:174",
-    "README.md:233"
+    "README.md:159",
+    "README.md:218"
    ],
    "first_commit": "345480c53e",
    "first_date": "2026-11-30",
@@ -43311,13 +43311,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4378,
+     "line": 4383,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5854,
+     "line": 5859,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -43487,7 +43487,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6139,
+     "line": 6144,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -47029,7 +47029,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:355",
+    "docs/BENCHMARKS.md:419",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:123"
    ],
@@ -47687,9 +47687,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:376",
-    "README.md:175",
-    "README.md:237"
+    "docs/BENCHMARKS.md:440",
+    "README.md:160",
+    "README.md:222"
    ],
    "first_commit": "23a4071359",
    "first_date": "2026-11-25",
@@ -47730,8 +47730,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:309",
-    "docs/BENCHMARKS.md:376",
+    "docs/BENCHMARKS.md:373",
+    "docs/BENCHMARKS.md:440",
     "docs/MMVQ_IL_TABLE.md:40",
     "docs/MMVQ_IL_TABLE.md:42",
     "docs/DETAILS.md:1864"
@@ -48552,7 +48552,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7536,
+     "line": 7690,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48892,7 +48892,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:345",
+    "docs/BENCHMARKS.md:409",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:55"
    ],
    "first_commit": "1d416199eb",
@@ -48928,7 +48928,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:347"
+    "docs/BENCHMARKS.md:411"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -49115,7 +49115,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:344"
+    "docs/BENCHMARKS.md:408"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -49210,7 +49210,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:344"
+    "docs/BENCHMARKS.md:408"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -49302,7 +49302,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:372"
+    "docs/BENCHMARKS.md:436"
    ],
    "first_commit": "b150112dca",
    "first_date": "2026-11-24",
@@ -49337,8 +49337,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:377",
-    "docs/BENCHMARKS.md:468"
+    "docs/BENCHMARKS.md:441",
+    "docs/BENCHMARKS.md:532"
    ],
    "first_commit": "76753bb42c",
    "first_date": "2026-11-26",
@@ -49486,10 +49486,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:371",
+    "docs/BENCHMARKS.md:435",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:63",
-    "README.md:175",
-    "README.md:238",
+    "README.md:160",
+    "README.md:223",
     "AGENTS.md:132"
    ],
    "first_commit": "3706c4d34a",
@@ -49735,10 +49735,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:383",
-    "docs/BENCHMARKS.md:402",
-    "README.md:175",
-    "README.md:239"
+    "docs/BENCHMARKS.md:447",
+    "docs/BENCHMARKS.md:466",
+    "README.md:160",
+    "README.md:224"
    ],
    "first_commit": "eefa3478ce",
    "first_date": "2026-11-30",
@@ -49800,7 +49800,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1751,
+     "line": 1774,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -49839,7 +49839,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 9096,
+     "line": 9112,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -49874,7 +49874,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 9107,
+     "line": 9123,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -49993,7 +49993,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 5572,
+     "line": 5726,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51101,7 +51101,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 3997,
+     "line": 4120,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
@@ -51622,7 +51622,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 8076,
+     "line": 8241,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51655,7 +51655,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7879,
+     "line": 8033,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51789,9 +51789,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:227",
-    "README.md:177",
-    "README.md:252"
+    "docs/BENCHMARKS.md:291",
+    "README.md:162",
+    "README.md:237"
    ],
    "first_commit": "829e545a87",
    "first_date": "2026-12-02",
@@ -51835,7 +51835,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:227"
+    "docs/BENCHMARKS.md:291"
    ],
    "first_commit": "829e545a87",
    "first_date": "2026-12-02",
@@ -51954,8 +51954,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "README.md:177",
-    "README.md:250"
+    "README.md:162",
+    "README.md:235"
    ],
    "first_commit": "d284bfe7d3",
    "first_date": "2026-12-01",
@@ -51990,7 +51990,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "README.md:251"
+    "README.md:236"
    ],
    "first_commit": "d284bfe7d3",
    "first_date": "2026-12-01",
@@ -52269,7 +52269,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 3996,
+     "line": 4119,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
@@ -52487,7 +52487,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5993,
+     "line": 5998,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52653,9 +52653,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:381",
-    "docs/BENCHMARKS.md:402",
-    "README.md:175"
+    "docs/BENCHMARKS.md:445",
+    "docs/BENCHMARKS.md:466",
+    "README.md:160"
    ],
    "first_commit": "d25443a2bc",
    "first_date": "2026-11-30",
@@ -52690,11 +52690,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:380",
-    "docs/BENCHMARKS.md:443",
+    "docs/BENCHMARKS.md:444",
+    "docs/BENCHMARKS.md:507",
     "docs/RELEASE_NOTES_DRAFT.md:21",
-    "README.md:177",
-    "README.md:248"
+    "README.md:162",
+    "README.md:233"
    ],
    "first_commit": "b2607b6a17",
    "first_date": "2026-11-30",
@@ -52781,8 +52781,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:297",
-    "docs/BENCHMARKS.md:333",
+    "docs/BENCHMARKS.md:361",
+    "docs/BENCHMARKS.md:397",
     "docs/DETAILS.md:1839",
     "docs/DETAILS.md:1847",
     "docs/DETAILS.md:1848",
@@ -52887,8 +52887,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:304",
-    "docs/BENCHMARKS.md:353",
+    "docs/BENCHMARKS.md:368",
+    "docs/BENCHMARKS.md:417",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57"
    ],
    "first_commit": "4058aa782b",
@@ -52930,7 +52930,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:355",
+    "docs/BENCHMARKS.md:419",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:123"
    ],
@@ -52967,7 +52967,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:352",
+    "docs/BENCHMARKS.md:416",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:122"
    ],
@@ -54263,8 +54263,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:293",
-    "docs/BENCHMARKS.md:329",
+    "docs/BENCHMARKS.md:357",
+    "docs/BENCHMARKS.md:393",
     "docs/DETAILS.md:1870",
     "docs/DETAILS.md:1875"
    ],
@@ -54590,7 +54590,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2545,
+     "line": 2558,
      "backend": "cuda-hip",
      "fn": "env_is_1"
     }
@@ -54623,7 +54623,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2540,
+     "line": 2553,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54703,7 +54703,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:339"
+    "docs/BENCHMARKS.md:403"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -54749,7 +54749,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:357",
+    "docs/BENCHMARKS.md:421",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:124"
    ],
@@ -54807,8 +54807,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:379",
-    "docs/BENCHMARKS.md:440",
+    "docs/BENCHMARKS.md:443",
+    "docs/BENCHMARKS.md:504",
     "docs/RELEASE_NOTES_DRAFT.md:23"
    ],
    "first_commit": "3e8fe546d9",
@@ -54836,7 +54836,7 @@
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 3253,
+     "line": 3266,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -54861,8 +54861,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:359",
-    "docs/BENCHMARKS.md:479",
+    "docs/BENCHMARKS.md:423",
+    "docs/BENCHMARKS.md:543",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:125"
    ],
@@ -54904,7 +54904,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:346",
+    "docs/BENCHMARKS.md:410",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:54"
    ],
    "first_commit": "1d416199eb",
@@ -54983,10 +54983,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:340",
+    "docs/BENCHMARKS.md:404",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:54",
-    "README.md:174",
-    "README.md:232"
+    "README.md:159",
+    "README.md:217"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -55021,7 +55021,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:361",
+    "docs/BENCHMARKS.md:425",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:126"
    ],
@@ -55214,8 +55214,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:301",
-    "docs/BENCHMARKS.md:339",
+    "docs/BENCHMARKS.md:365",
+    "docs/BENCHMARKS.md:403",
     "docs/RADEON_780M.md:93",
     "docs/RADEON_780M.md:112",
     "docs/release-notes-0.2.0.md:56",
@@ -55275,7 +55275,7 @@
     "docs/bench-results/2026-10-04-community-rtx-5090-9700x/README.md:188",
     "docs/bench-results/2026-10-06-community-rtx5070ti-5900x/README.md:63",
     "docs/bench-results/2026-10-07-community-gfx1150/README.md:104",
-    "README.md:174"
+    "README.md:159"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -55558,8 +55558,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:293",
-    "docs/BENCHMARKS.md:329",
+    "docs/BENCHMARKS.md:357",
+    "docs/BENCHMARKS.md:393",
     "docs/DETAILS.md:1870",
     "docs/DETAILS.md:1874"
    ],
@@ -55596,8 +55596,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:357",
-    "docs/BENCHMARKS.md:479"
+    "docs/BENCHMARKS.md:421",
+    "docs/BENCHMARKS.md:543"
    ],
    "first_commit": "dcf58a6d21",
    "first_date": "2026-11-26",
@@ -56186,8 +56186,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:384",
-    "docs/BENCHMARKS.md:402"
+    "docs/BENCHMARKS.md:448",
+    "docs/BENCHMARKS.md:466"
    ],
    "first_commit": "1177077cf6",
    "first_date": "2026-11-30",
@@ -56243,13 +56243,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2789,
+     "line": 2802,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2978,
+     "line": 2991,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -56492,9 +56492,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:378",
-    "docs/BENCHMARKS.md:468",
-    "README.md:174"
+    "docs/BENCHMARKS.md:442",
+    "docs/BENCHMARKS.md:532",
+    "README.md:159"
    ],
    "first_commit": "518f0678de",
    "first_date": "2026-11-26",
@@ -57084,7 +57084,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2977,
+     "line": 2990,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -57591,7 +57591,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:361",
+    "docs/BENCHMARKS.md:425",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:126"
    ],
@@ -57825,7 +57825,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:360",
+    "docs/BENCHMARKS.md:424",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:126"
    ],
@@ -57868,7 +57868,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:359",
+    "docs/BENCHMARKS.md:423",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:125"
    ],
@@ -57970,13 +57970,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2790,
+     "line": 2803,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2979,
+     "line": 2992,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -58179,13 +58179,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 3110,
+     "line": 3123,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 3269,
+     "line": 3282,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58239,7 +58239,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 3109,
+     "line": 3122,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58290,9 +58290,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:373",
-    "README.md:174",
-    "README.md:231"
+    "docs/BENCHMARKS.md:437",
+    "README.md:159",
+    "README.md:216"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -58313,7 +58313,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 3108,
+     "line": 3121,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58340,7 +58340,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:374",
+    "docs/BENCHMARKS.md:438",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:30",
     "AGENTS.md:136"
    ],
@@ -58363,7 +58363,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 3106,
+     "line": 3119,
      "backend": "cuda-hip",
      "fn": "env_is_1"
     }
@@ -58377,7 +58377,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "README.md:174"
+    "README.md:159"
    ],
    "first_commit": "604f013e5d",
    "first_date": "2026-12-02",
@@ -58398,7 +58398,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 3097,
+     "line": 3110,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58412,7 +58412,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:375"
+    "docs/BENCHMARKS.md:439"
    ],
    "first_commit": "a1156dd971",
    "first_date": "2026-11-25",
@@ -58433,7 +58433,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 3142,
+     "line": 3155,
      "backend": "cuda-hip",
      "fn": "env_is_1"
     }
@@ -58456,7 +58456,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:374"
+    "docs/BENCHMARKS.md:438"
    ],
    "first_commit": "32cba9aecd",
    "first_date": "2026-11-25",
@@ -58477,7 +58477,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 3103,
+     "line": 3116,
      "backend": "cuda-hip",
      "fn": "env_is_1"
     }
@@ -58491,7 +58491,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:375"
+    "docs/BENCHMARKS.md:439"
    ],
    "first_commit": "a1156dd971",
    "first_date": "2026-11-25",
@@ -58555,7 +58555,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 8622,
+     "line": 8798,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58742,7 +58742,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:366",
+    "docs/BENCHMARKS.md:430",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:60",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:110",
     "AGENTS.md:128"
@@ -58973,8 +58973,8 @@
    "doc_mentions": [
     "docs/BATCHING.md:317",
     "docs/BATCHING.md:352",
-    "docs/BENCHMARKS.md:301",
-    "docs/BENCHMARKS.md:337",
+    "docs/BENCHMARKS.md:365",
+    "docs/BENCHMARKS.md:401",
     "docs/QWEN4_35B.md:223",
     "docs/QWEN4_35B.md:240",
     "docs/QWEN4_35B.md:252",
@@ -59116,8 +59116,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:417",
-    "docs/BENCHMARKS.md:298",
-    "docs/BENCHMARKS.md:334"
+    "docs/BENCHMARKS.md:362",
+    "docs/BENCHMARKS.md:398"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -59153,8 +59153,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:418",
-    "docs/BENCHMARKS.md:298",
-    "docs/BENCHMARKS.md:334"
+    "docs/BENCHMARKS.md:362",
+    "docs/BENCHMARKS.md:398"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -59222,8 +59222,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:306",
-    "docs/BENCHMARKS.md:368",
+    "docs/BENCHMARKS.md:370",
+    "docs/BENCHMARKS.md:432",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:60"
    ],
    "first_commit": "4058aa782b",
@@ -59275,8 +59275,8 @@
     "docs/BATCHING.md:565",
     "docs/BATCHING.md:585",
     "docs/BATCHING.md:717",
-    "docs/BENCHMARKS.md:297",
-    "docs/BENCHMARKS.md:333",
+    "docs/BENCHMARKS.md:361",
+    "docs/BENCHMARKS.md:397",
     "docs/release-notes-0.2.7.md:41"
    ],
    "first_commit": "4058aa782b",
@@ -59312,8 +59312,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:358",
-    "docs/BENCHMARKS.md:479"
+    "docs/BENCHMARKS.md:422",
+    "docs/BENCHMARKS.md:543"
    ],
    "first_commit": "8af9c756f7",
    "first_date": "2026-11-26",
@@ -59350,8 +59350,8 @@
    "doc_mentions": [
     "docs/BATCHING.md:414",
     "docs/BATCHING.md:821",
-    "docs/BENCHMARKS.md:297",
-    "docs/BENCHMARKS.md:333"
+    "docs/BENCHMARKS.md:361",
+    "docs/BENCHMARKS.md:397"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -59386,7 +59386,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:363",
+    "docs/BENCHMARKS.md:427",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:30",
     "AGENTS.md:136"
    ],
@@ -60201,8 +60201,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:144",
-    "docs/BENCHMARKS.md:301",
-    "docs/BENCHMARKS.md:337"
+    "docs/BENCHMARKS.md:365",
+    "docs/BENCHMARKS.md:401"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -60501,8 +60501,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:293",
-    "docs/BENCHMARKS.md:329",
+    "docs/BENCHMARKS.md:357",
+    "docs/BENCHMARKS.md:393",
     "docs/DETAILS.md:1879",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:135"
    ],
@@ -60558,8 +60558,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:293",
-    "docs/BENCHMARKS.md:329",
+    "docs/BENCHMARKS.md:357",
+    "docs/BENCHMARKS.md:393",
     "docs/DETAILS.md:1879",
     "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:135"
    ],
@@ -61906,8 +61906,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:337",
-    "docs/BENCHMARKS.md:295",
-    "docs/BENCHMARKS.md:331",
+    "docs/BENCHMARKS.md:359",
+    "docs/BENCHMARKS.md:395",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:30",
     "docs/MULTI_GPU.md:148",
     "docs/MULTI_GPU.md:293",
@@ -62417,7 +62417,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:355",
+    "docs/BENCHMARKS.md:419",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:123"
    ],
@@ -62912,7 +62912,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:350",
+    "docs/BENCHMARKS.md:414",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:56"
    ],
    "first_commit": "1d416199eb",
@@ -64229,8 +64229,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:296",
-    "docs/BENCHMARKS.md:332",
+    "docs/BENCHMARKS.md:360",
+    "docs/BENCHMARKS.md:396",
     "docs/DETAILS.md:1323",
     "docs/DETAILS.md:1759"
    ],
@@ -64441,7 +64441,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:366",
+    "docs/BENCHMARKS.md:430",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:60",
     "AGENTS.md:128"
    ],
@@ -66352,7 +66352,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6669,
+     "line": 6674,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66894,8 +66894,20 @@
    ],
    "reads": [
     {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 2515,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 4063,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7357,
+     "line": 7511,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -66913,7 +66925,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -68509,8 +68521,8 @@
    ],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:301",
-    "docs/BENCHMARKS.md:340",
+    "docs/BENCHMARKS.md:365",
+    "docs/BENCHMARKS.md:404",
     "docs/RADEON_780M.md:87",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:54",
     "docs/STRIX_HALO.md:117",
@@ -68670,8 +68682,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:308",
-    "docs/BENCHMARKS.md:376",
+    "docs/BENCHMARKS.md:372",
+    "docs/BENCHMARKS.md:440",
     "docs/DETAILS.md:1364",
     "docs/DETAILS.md:1863"
    ],
@@ -68727,7 +68739,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3532,
+     "line": 3537,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -68813,9 +68825,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:372",
-    "README.md:175",
-    "README.md:236"
+    "docs/BENCHMARKS.md:436",
+    "README.md:160",
+    "README.md:221"
    ],
    "first_commit": "d434a7ae7e",
    "first_date": "2026-11-24",
@@ -68837,7 +68849,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4531,
+     "line": 4775,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69048,13 +69060,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2945,
+     "line": 3139,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3697,
+     "line": 3891,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69171,7 +69183,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3526,
+     "line": 3720,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69185,7 +69197,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:349",
+    "docs/BENCHMARKS.md:413",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:54"
    ],
    "first_commit": "1d416199eb",
@@ -69227,7 +69239,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:364",
+    "docs/BENCHMARKS.md:428",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:59",
     "AGENTS.md:127"
    ],
@@ -69344,8 +69356,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:357",
-    "docs/BENCHMARKS.md:479"
+    "docs/BENCHMARKS.md:421",
+    "docs/BENCHMARKS.md:543"
    ],
    "first_commit": "8af9c756f7",
    "first_date": "2026-11-26",
@@ -69372,13 +69384,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3368,
+     "line": 3562,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3544,
+     "line": 3738,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69399,8 +69411,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:292",
-    "docs/BENCHMARKS.md:328",
+    "docs/BENCHMARKS.md:356",
+    "docs/BENCHMARKS.md:392",
     "docs/QSAROWS.md:1",
     "docs/QSAROWS.md:3",
     "docs/QSAROWS.md:51",
@@ -69432,7 +69444,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3674,
+     "line": 3868,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69446,7 +69458,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:371",
+    "docs/BENCHMARKS.md:435",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:63",
     "AGENTS.md:133"
    ],
@@ -69469,7 +69481,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5558,
+     "line": 5802,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69586,7 +69598,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:343",
+    "docs/BENCHMARKS.md:407",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:55"
    ],
    "first_commit": "1d416199eb",
@@ -69608,19 +69620,19 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3048,
+     "line": 3053,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3605,
+     "line": 3610,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3635,
+     "line": 3640,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69715,7 +69727,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:338"
+    "docs/BENCHMARKS.md:402"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -69737,13 +69749,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3798,
+     "line": 3992,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5422,
+     "line": 5666,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69867,6 +69879,62 @@
    "note": "Retired in 0.2.16 (own-stack step 10): read only in llama.cpp's MMQ build path, which left the tree; the setting is no longer read. [reviewed] \"No gain measured; keep the defaults\"; documented tuning pair. [docs/DETAILS.md:1119]",
    "retire_after": "",
    "retired_in": "0.2.16"
+  },
+  {
+   "name": "STRATA_QWEN4_FP8_FAST_ACCUM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 2517,
+     "backend": "cuda-hip",
+     "fn": "env_is_1"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Qwen4 (STRATA_Q4_OPT): set CUBLASLT_MATMUL_DESC_FAST_ACCUM=1 on FP8 E4M3 prefill matmuls (sm_89+)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_QSA_IDX_Q32",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 4065,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Qwen4 (STRATA_Q4_OPT): 32-query FP8 E4M3 Tensor Core (mma.m16n8k32) QSA indexer scorer (sm_89+)",
+   "retire_after": "",
+   "retired_in": ""
   },
   {
    "name": "STRATA_RAM_ADAPT",
@@ -71234,7 +71302,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:345",
+    "docs/BENCHMARKS.md:409",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:30",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:99",
     "AGENTS.md:36"
@@ -71272,7 +71340,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:361",
+    "docs/BENCHMARKS.md:425",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:126"
    ],
@@ -71702,7 +71770,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2781,
+     "line": 2825,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71968,8 +72036,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:305",
-    "docs/BENCHMARKS.md:364",
+    "docs/BENCHMARKS.md:369",
+    "docs/BENCHMARKS.md:428",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:59",
     "AGENTS.md:127"
    ],
@@ -72526,7 +72594,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3790,
+     "line": 3795,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72777,7 +72845,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 9071,
+     "line": 9087,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72791,7 +72859,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:353",
+    "docs/BENCHMARKS.md:417",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:123"
    ],
@@ -72814,7 +72882,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 8614,
+     "line": 8630,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -72828,7 +72896,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:351",
+    "docs/BENCHMARKS.md:415",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:122"
    ],
@@ -72903,7 +72971,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4658,
+     "line": 4902,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72938,7 +73006,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3517,
+     "line": 3711,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72989,7 +73057,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2940,
+     "line": 3134,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -73059,13 +73127,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3502,
+     "line": 3696,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3592,
+     "line": 3786,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -73115,7 +73183,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3602,
+     "line": 3796,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -73170,7 +73238,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3744,
+     "line": 3938,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -73203,7 +73271,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3850,
+     "line": 4044,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73326,8 +73394,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/NVIDIA_V100.md:57",
-    "docs/BENCHMARKS.md:309",
-    "docs/BENCHMARKS.md:377",
+    "docs/BENCHMARKS.md:373",
+    "docs/BENCHMARKS.md:441",
     "docs/OLDER_GPUS.md:184",
     "docs/release-notes-0.2.7.md:53",
     "docs/DETAILS.md:1509"
@@ -73392,7 +73460,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 6034,
+     "line": 6278,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73491,13 +73559,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3734,
+     "line": 3928,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3807,
+     "line": 4001,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73538,7 +73606,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3845,
+     "line": 4039,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73594,13 +73662,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5440,
+     "line": 5684,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 6084,
+     "line": 6328,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -73629,8 +73697,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:302",
-    "docs/BENCHMARKS.md:341",
+    "docs/BENCHMARKS.md:366",
+    "docs/BENCHMARKS.md:405",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:54",
     "docs/DETAILS.md:1331"
    ],
@@ -73653,7 +73721,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5449,
+     "line": 5693,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73688,7 +73756,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5456,
+     "line": 5700,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73761,13 +73829,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3717,
+     "line": 3911,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3724,
+     "line": 3918,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -74126,7 +74194,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:341"
+    "docs/BENCHMARKS.md:405"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -74148,7 +74216,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3682,
+     "line": 3687,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -74454,7 +74522,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3814,
+     "line": 4008,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74507,7 +74575,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:341"
+    "docs/BENCHMARKS.md:405"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -74548,7 +74616,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:342"
+    "docs/BENCHMARKS.md:406"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -74583,7 +74651,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:349",
+    "docs/BENCHMARKS.md:413",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:56"
    ],
    "first_commit": "1d416199eb",
@@ -74619,7 +74687,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:348"
+    "docs/BENCHMARKS.md:412"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -74654,8 +74722,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:306",
-    "docs/BENCHMARKS.md:367",
+    "docs/BENCHMARKS.md:370",
+    "docs/BENCHMARKS.md:431",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:60"
    ],
    "first_commit": "4058aa782b",
@@ -74699,8 +74767,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:141",
-    "docs/BENCHMARKS.md:299",
-    "docs/BENCHMARKS.md:335"
+    "docs/BENCHMARKS.md:363",
+    "docs/BENCHMARKS.md:399"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -74743,8 +74811,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:140",
-    "docs/BENCHMARKS.md:300",
-    "docs/BENCHMARKS.md:336"
+    "docs/BENCHMARKS.md:364",
+    "docs/BENCHMARKS.md:400"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -74788,8 +74856,8 @@
    "doc_mentions": [
     "docs/BATCHING.md:139",
     "docs/BATCHING.md:668",
-    "docs/BENCHMARKS.md:299",
-    "docs/BENCHMARKS.md:335"
+    "docs/BENCHMARKS.md:363",
+    "docs/BENCHMARKS.md:399"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -74824,7 +74892,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:360",
+    "docs/BENCHMARKS.md:424",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:58",
     "AGENTS.md:125"
    ],
@@ -74861,7 +74929,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:362",
+    "docs/BENCHMARKS.md:426",
     "AGENTS.md:126"
    ],
    "first_commit": "1d416199eb",
@@ -75189,7 +75257,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7187,
+     "line": 7341,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75286,7 +75354,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7180,
+     "line": 7334,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -75327,7 +75395,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7185,
+     "line": 7339,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -75367,7 +75435,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3494,
+     "line": 3688,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75416,7 +75484,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7177,
+     "line": 7331,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75510,7 +75578,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4807,
+     "line": 4930,
      "backend": "cuda-hip",
      "fn": "env_int_or"
     }
@@ -75628,7 +75696,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2159,
+     "line": 2203,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75674,8 +75742,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/NVIDIA_V100.md:57",
-    "docs/BENCHMARKS.md:308",
-    "docs/BENCHMARKS.md:374",
+    "docs/BENCHMARKS.md:372",
+    "docs/BENCHMARKS.md:438",
     "docs/DGX_SPARK_LINUX.md:125",
     "docs/DETAILS.md:1509"
    ],
@@ -76244,8 +76312,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:294",
-    "docs/BENCHMARKS.md:330",
+    "docs/BENCHMARKS.md:358",
+    "docs/BENCHMARKS.md:394",
     "docs/DETAILS.md:641",
     "docs/DETAILS.md:1773",
     "docs/DETAILS.md:1774"
@@ -76413,8 +76481,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:294",
-    "docs/BENCHMARKS.md:330",
+    "docs/BENCHMARKS.md:358",
+    "docs/BENCHMARKS.md:394",
     "docs/DETAILS.md:642",
     "docs/DETAILS.md:1773",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
@@ -76700,8 +76768,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:294",
-    "docs/BENCHMARKS.md:330",
+    "docs/BENCHMARKS.md:358",
+    "docs/BENCHMARKS.md:394",
     "docs/release-notes-0.2.2.md:47"
    ],
    "first_commit": "4058aa782b",
@@ -77305,8 +77373,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/BATCHING.md:337",
-    "docs/BENCHMARKS.md:295",
-    "docs/BENCHMARKS.md:331",
+    "docs/BENCHMARKS.md:359",
+    "docs/BENCHMARKS.md:395",
     "docs/MULTI_GPU.md:149",
     "docs/MULTI_GPU.md:295",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:109",
@@ -77440,8 +77508,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:292",
-    "docs/BENCHMARKS.md:328",
+    "docs/BENCHMARKS.md:356",
+    "docs/BENCHMARKS.md:392",
     "docs/MULTI_GPU.md:147",
     "docs/MULTI_GPU.md:292",
     "docs/bench-results/2026-10-02-community-2x5060ti/README.md:87",
@@ -77881,8 +77949,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:306",
-    "docs/BENCHMARKS.md:368",
+    "docs/BENCHMARKS.md:370",
+    "docs/BENCHMARKS.md:432",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:28",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:61"
    ],
@@ -78694,9 +78762,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:382",
-    "docs/BENCHMARKS.md:402",
-    "README.md:175"
+    "docs/BENCHMARKS.md:446",
+    "docs/BENCHMARKS.md:466",
+    "README.md:160"
    ],
    "first_commit": "fe89ef9d1b",
    "first_date": "2026-11-30",
@@ -81109,12 +81177,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:368",
+    "docs/BENCHMARKS.md:432",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:28",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:60",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:111",
-    "README.md:177",
-    "README.md:247",
+    "README.md:162",
+    "README.md:232",
     "AGENTS.md:128"
    ],
    "first_commit": "298675cb42",
@@ -81177,7 +81245,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4612,
+     "line": 4856,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81213,7 +81281,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4559,
+     "line": 4803,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -81269,7 +81337,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4560,
+     "line": 4804,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81283,7 +81351,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:352",
+    "docs/BENCHMARKS.md:416",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:57",
     "AGENTS.md:122"
    ],
@@ -81307,7 +81375,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4556,
+     "line": 4800,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -81352,7 +81420,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4721,
+     "line": 4965,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81399,7 +81467,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4736,
+     "line": 4980,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81433,13 +81501,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4525,
+     "line": 4769,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4768,
+     "line": 5012,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -81480,7 +81548,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4571,
+     "line": 4815,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -81522,7 +81590,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4506,
+     "line": 4750,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81566,7 +81634,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4268,
+     "line": 4512,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81580,8 +81648,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:305",
-    "docs/BENCHMARKS.md:363",
+    "docs/BENCHMARKS.md:369",
+    "docs/BENCHMARKS.md:427",
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:30",
     "docs/DETAILS.md:1364",
     "AGENTS.md:136"
@@ -81606,7 +81674,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4596,
+     "line": 4840,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -81649,7 +81717,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4602,
+     "line": 4846,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81752,7 +81820,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4068,
+     "line": 4191,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81785,13 +81853,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4029,
+     "line": 4152,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4057,
+     "line": 4180,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81828,7 +81896,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4059,
+     "line": 4182,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -82120,13 +82188,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7708,
+     "line": 7862,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7749,
+     "line": 7903,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -82774,7 +82842,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5431,
+     "line": 5436,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -83322,7 +83390,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 8708,
+     "line": 8724,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -83336,9 +83404,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:383",
-    "docs/BENCHMARKS.md:402",
-    "README.md:175"
+    "docs/BENCHMARKS.md:447",
+    "docs/BENCHMARKS.md:466",
+    "README.md:160"
    ],
    "first_commit": "eefa3478ce",
    "first_date": "2026-11-30",
@@ -83430,19 +83498,19 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4696,
+     "line": 4701,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4724,
+     "line": 4729,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4735,
+     "line": 4740,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -83836,7 +83904,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5575,
+     "line": 5580,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -84093,8 +84161,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:209",
-    "docs/BENCHMARKS.md:347"
+    "docs/BENCHMARKS.md:273",
+    "docs/BENCHMARKS.md:411"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -84487,7 +84555,7 @@
     },
     {
      "file": "engine/src/prefill/gemm.cu",
-     "line": 2788,
+     "line": 2801,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -84628,7 +84696,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BENCHMARKS.md:339"
+    "docs/BENCHMARKS.md:403"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",

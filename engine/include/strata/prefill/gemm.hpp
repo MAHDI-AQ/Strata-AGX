@@ -210,17 +210,34 @@ private:
         int64_t n, k, ldy, t_bucket, exact_t;
         bool per_token;
         bool per_row_w;
+#ifdef STRATA_Q4_OPT
+        bool fast_accum = false;
+#endif
         bool operator==(const AlgoCacheKey& o) const noexcept {
+#ifdef STRATA_Q4_OPT
+            return n == o.n && k == o.k && ldy == o.ldy && t_bucket == o.t_bucket &&
+                   exact_t == o.exact_t && per_token == o.per_token && per_row_w == o.per_row_w &&
+                   fast_accum == o.fast_accum;
+#else
             return n == o.n && k == o.k && ldy == o.ldy && t_bucket == o.t_bucket &&
                    exact_t == o.exact_t && per_token == o.per_token && per_row_w == o.per_row_w;
+#endif
         }
     };
     struct AlgoCacheKeyHash {
         size_t operator()(const AlgoCacheKey& x) const noexcept {
+#ifdef STRATA_Q4_OPT
+            uint64_t h = (uint64_t) x.n ^ ((uint64_t) x.k << 16) ^ ((uint64_t) x.ldy << 32) ^
+                         ((uint64_t) x.t_bucket << 48) ^ ((uint64_t) x.exact_t * 0x9ddfea08eb382d69ULL) ^
+                         (x.per_token ? 0x9e3779b97f4a7c15ULL : 0ULL) ^
+                         (x.per_row_w ? 0x517cc1b727220a95ULL : 0ULL) ^
+                         (x.fast_accum ? 0x94d049bb133111ebULL : 0ULL);
+#else
             uint64_t h = (uint64_t) x.n ^ ((uint64_t) x.k << 16) ^ ((uint64_t) x.ldy << 32) ^
                          ((uint64_t) x.t_bucket << 48) ^ ((uint64_t) x.exact_t * 0x9ddfea08eb382d69ULL) ^
                          (x.per_token ? 0x9e3779b97f4a7c15ULL : 0ULL) ^
                          (x.per_row_w ? 0x517cc1b727220a95ULL : 0ULL);
+#endif
             h ^= h >> 33;
             h *= 0xff51afd7ed558ccdULL;
             h ^= h >> 33;
