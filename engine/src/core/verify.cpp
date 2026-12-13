@@ -6661,6 +6661,19 @@ bool Verifier::use_collapsed_batch_key(const int* rows, int S) const noexcept {
     return n_runs <= strata::kernels::kBatchMaxRuns;
 }
 
+#ifdef STRATA_Q4_OPT
+namespace {
+inline bool q4_graph_coalesce_enabled() {
+    static const bool on = [] {
+        if (!strata::core::q4_opt_enabled()) return false;
+        const char* v = std::getenv("STRATA_Q4_GRAPH_COALESCE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+}  // namespace
+#endif
+
 bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, std::string& err) {
     const auto key = bkey(rows, S, hbase);
     auto& target = use_long ? exec_bm_long_ : exec_bm_;
@@ -6683,7 +6696,49 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, s
     for (int t = 0; t < S; ++t) brow_[t] = rows[t];
     std::string rerr;
     sel_long_ = use_long ? 1 : 0;
+#ifdef STRATA_Q4_OPT
+    bool ok = record_window(cap_S, cs_, rerr);
+    if (ok && q4_graph_coalesce_enabled() && staging_deferred_ && dc_rows_ >= 1) {
+        using namespace strata::kernels;
+        const ModelGeometry& g = *g_;
+        const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
+        const int64_t R = dc_rows_;
+        const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+        const bool ple = ss_->ple.ready() && ple_stage();
+        int64_t qsa_index = 0, gdn_index = 0;
+        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        if (collapsed) {
+            try {
+                dc_save_rows_meta(d_batch_step_meta_, dc_qkv_, dc_h_, dc_gate_, dc_beta_, dc_idx_, dc_hist_,
+                                  qkv_L_, h_L_, gate_L_, beta_L_, idx_raw_L_, hist_snap_, R, gdn_index, n_gdn_stage_,
+                                  qsa_index, n_qsa_stage_, C, HV, ID, HS, MT, ple, cs_);
+            } catch (const std::exception& e) {
+                rerr = std::string("verify save meta: ") + e.what();
+                ok = false;
+            }
+        } else {
+            auto copy = [&](float* dst, const float* src, int64_t n) {
+                ok = ok && cudaMemcpyAsync(dst, src, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
+            };
+            for (int64_t l = lb_; l < le_; ++l) {
+                if (!is_qsa_layer(g, l)) {
+                    copy(dc_qkv_ + (size_t) (gdn_index * R + hbase) * C, qkv_L_ + (size_t) gdn_index * MT * C, S * C);
+                    copy(dc_h_ + (size_t) (gdn_index * R + hbase) * C, h_L_ + (size_t) gdn_index * MT * C, S * C);
+                    copy(dc_gate_ + (size_t) (gdn_index * R + hbase) * HV, gate_L_ + (size_t) gdn_index * MT * HV, S * HV);
+                    copy(dc_beta_ + (size_t) (gdn_index * R + hbase) * HV, beta_L_ + (size_t) gdn_index * MT * HV, S * HV);
+                    ++gdn_index;
+                } else {
+                    copy(dc_idx_ + (size_t) (qsa_index * R + hbase) * ID, idx_raw_L_ + (size_t) qsa_index * MT * ID, S * ID);
+                    ++qsa_index;
+                }
+            }
+            if (ple) copy(dc_hist_ + (size_t) hbase * HS, hist_snap_, S * HS);
+        }
+        if (ok && ar_on() && batch_doorbell_on() && m_seq_ != nullptr) doorbell_ring(m_seq_, cs_);
+    }
+#else
     const bool ok = record_window(cap_S, cs_, rerr);
+#endif
     sel_long_ = 0;
     batch_rec_ = false;
     batch_meta_collapsed_ = false;
@@ -6903,7 +6958,11 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     const auto key = persist_bkey(rows, S, hbase);
     const auto save_cached = save_bm_.find(key);
     const auto commit_cached = dcommit_bm_.find(key);
+#ifdef STRATA_Q4_OPT
+    const bool need_save = !q4_graph_coalesce_enabled() && (save_cached == save_bm_.end() || save_cached->second == nullptr);
+#else
     const bool need_save = save_cached == save_bm_.end() || save_cached->second == nullptr;
+#endif
     const bool need_commit = commit_cached == dcommit_bm_.end() || commit_cached->second == nullptr;
     if (!need_save && !need_commit) return true;
     cudaGraphExec_t save_tmp = nullptr, commit_tmp = nullptr;
@@ -7237,6 +7296,20 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
         err = "verify: batch_launch_rows without captured window graph";
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    cudaError_t le = cudaSuccess;
+    if (q4_graph_coalesce_enabled()) {
+        le = cudaGraphLaunch(exec_it->second, cs_);
+    } else {
+        const auto save_it = save_bm_.find(pkey);
+        if (save_it == save_bm_.end() || save_it->second == nullptr) {
+            err = "verify: batch_launch_rows without captured save graph";
+            return false;
+        }
+        le = cudaGraphLaunch(exec_it->second, cs_);
+        if (le == cudaSuccess) le = cudaGraphLaunch(save_it->second, cs_);   // the rows the commit replays, kept for it
+    }
+#else
     const auto save_it = save_bm_.find(pkey);
     if (save_it == save_bm_.end() || save_it->second == nullptr) {
         err = "verify: batch_launch_rows without captured save graph";
@@ -7244,6 +7317,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     }
     cudaError_t le = cudaGraphLaunch(exec_it->second, cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(save_it->second, cs_);   // the rows the commit replays, kept for it
+#endif
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     pin_batch_key(key);
     #ifdef _WIN32

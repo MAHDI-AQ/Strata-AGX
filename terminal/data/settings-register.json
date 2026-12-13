@@ -84382,6 +84382,39 @@
    "note": "",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_GRAPH_COALESCE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 6670,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): coalesce the deferred batch save ops into the tail of the window CUDA graph during capture_batch, eliminating the second cudaGraphLaunch in batch_launch_rows.",
+   "retire_after": "",
+   "retired_in": ""
   }
  ],
  "launch_settings": [
