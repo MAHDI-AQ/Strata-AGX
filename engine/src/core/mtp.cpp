@@ -302,6 +302,13 @@ MtpDrafter::~MtpDrafter() {
     for (auto& pg : pair_exec_) if (pg.exec) cudaGraphExecDestroy(pg.exec);
     for (auto& pg : pair_chain_exec_) if (pg.exec) cudaGraphExecDestroy(pg.exec);
 #ifdef STRATA_Q4_OPT
+    for (int cp_i = 0; cp_i < 2; ++cp_i)
+        for (int ti = 0; ti < 9; ++ti)
+            for (int ni = 0; ni < 9; ++ni)
+                if (chain_exec_nout_[cp_i][ti][ni]) {
+                    cudaGraphExecDestroy(chain_exec_nout_[cp_i][ti][ni]);
+                    chain_exec_nout_[cp_i][ti][ni] = nullptr;
+                }
     for (auto& qg : quad_chain_exec_) if (qg.exec) cudaGraphExecDestroy(qg.exec);
     quad_chain_exec_.clear();
     if (q4_quad_arena_) cudaFree(q4_quad_arena_);
@@ -2364,6 +2371,60 @@ bool MtpDrafter::capture_chain(int T, int n_out, bool coupled, std::string& err)
     }
     return finish_capture(cs_, ok, exec, coupled ? "chain (coupled)" : "chain", err);
 }
+#ifdef STRATA_Q4_OPT
+cudaGraphExec_t MtpDrafter::get_or_capture_chain_nout(int T, int n_out, bool coupled, std::string& err) {
+    if (T < 1 || T > 8 || n_out < 1 || n_out > 8) return nullptr;
+    cudaGraphExec_t& exec = chain_exec_nout_[coupled ? 1 : 0][T][n_out];
+    if (exec != nullptr) return exec;
+    using namespace strata::kernels;
+    const int64_t HCN = g_->hc * g_->n_embd;
+    const int64_t N = g_->n_embd, NH = g_->n_head;
+    g_mp.init();
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "mtp: begin collapsed chain capture";
+        return nullptr;
+    }
+    g_mp.base = 0;
+    if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
+    const int ra = 2 * max_t_ - 1;
+    const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
+                              {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
+                              {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
+    copy_from_mapped_multi(in, 7, cs_);
+    bool ok = record_front(T, 0, cs_, err);
+    if (ok) {
+        if (T > 1) {
+            copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
+            native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs_);
+        }
+        coupled_rec_ = coupled;
+        coupled_j_ = 0;
+        ok = record_rest(ra, cs_, err);
+        coupled_rec_ = false;
+    }
+    if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
+    if (ok) g_mp.stamp(16, cs_);
+    g_mp.base = -1;
+    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);
+    for (int j = 1; ok && j < n_out; ++j) {
+        const int row = max_t_ + j - 1;
+        const MappedCopy sin[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
+                                   {pos_ + row * NH, m_pos_ + row * NH, NH}};
+        copy_from_mapped_multi(sin, 2, cs_);
+        coupled_rec_ = coupled;
+        coupled_j_ = j;
+        g_mp.base = j < kMpGraphs ? j : -1;
+        ok = record_forward(1, row, cs_, err);
+        coupled_rec_ = false;
+        if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
+        if (ok) g_mp.stamp(16, cs_);
+        g_mp.base = -1;
+        if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);
+    }
+    if (!finish_capture(cs_, ok, exec, coupled ? "chain_nout (coupled)" : "chain_nout", err)) return nullptr;
+    return exec;
+}
+#endif
 
 bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     cudaGraphExec_t& exec = coupled ? step_exec_c_[j] : step_exec_[j];
@@ -2698,6 +2759,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                                max_steps == std::min(max_t_ - 1, max_drafts_))
                                   ? (cp ? chain_exec_c_[T] : chain_exec_[T])
                                   : nullptr;
+#ifdef STRATA_Q4_OPT
+        if (cex == nullptr && min_p <= 0.0f && strata::core::qwen4_graph_collapse_enabled() &&
+            T >= 1 && T <= 8 && max_steps >= 1 && max_steps <= 8) {
+            cex = get_or_capture_chain_nout(T, max_steps, cp, err);
+            if (cex == nullptr && !err.empty()) return false;
+        }
+#endif
         if (cex != nullptr) {
             if (cudaGraphLaunch(cex, cs_) != cudaSuccess) {
                 err = std::string("mtp draft chain: ") + cudaGetErrorString(cudaGetLastError());
@@ -3034,8 +3102,24 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     chain_early_ = std::max(0, std::min(n_early, n_out));
     bool ok = false;
     cudaGraphExec_t cex = cp ? chain_exec_c_[launch_T] : chain_exec_[launch_T];
+#ifdef STRATA_Q4_OPT
+    bool collapsed_cex = false;
+    if (chain_early_ == 0 && strata::core::qwen4_graph_collapse_enabled() &&
+        launch_T >= 1 && launch_T <= 8 && n_out >= 1 && n_out <= 8) {
+        if (n_out == std::min(max_t_ - 1, max_drafts_) && cex != nullptr) {
+            collapsed_cex = true;
+        } else {
+            cex = get_or_capture_chain_nout(launch_T, n_out, cp, err);
+            if (cex == nullptr && !err.empty()) return false;
+            collapsed_cex = (cex != nullptr);
+        }
+    }
+    if ((collapsed_cex || (chain_early_ == 0 && n_out == std::min(max_t_ - 1, max_drafts_))) && cex != nullptr) {
+        ok = cudaGraphLaunch(cex, cs_) == cudaSuccess;
+#else
     if (chain_early_ == 0 && n_out == std::min(max_t_ - 1, max_drafts_) && cex != nullptr) {
         ok = cudaGraphLaunch(cex, cs_) == cudaSuccess;
+#endif
     } else {
         ok = cudaGraphLaunch(cp ? round_exec_c_[launch_T] : round_exec_[launch_T], cs_) == cudaSuccess;
         if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;

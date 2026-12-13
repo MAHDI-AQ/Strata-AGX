@@ -420,6 +420,10 @@ public:
     /// 1..the slot's rows.  `rows`, `S`, `hbase`, `tokens` and `pos` are the window's, as batch_launch_rows got them.
     bool batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                            const int64_t* pos, std::string& err);
+#ifdef STRATA_Q4_OPT
+    /// Flush any deferred commit piggybacked by STRATA_QWEN4_GRAPH_COLLAPSE=1 onto cs_.
+    bool flush_pending_commit(std::string& err);
+#endif
     /// Serves the layers of this stage's window that have rung (the CPU pool and the flags), with no CUDA call: 1 once
     /// every layer is served (or the window raises no host doorbells), 0 while one is still to ring.  batch_poll
     /// calls it, unless set_external_serve(true) moved it to a thread of its own (STRATA_PIPED_CONCURRENT: a CUDA
@@ -730,6 +734,11 @@ private:
     int meta_ring_idx_ = 0;
     strata::kernels::BatchCommitMeta* d_commit_meta_ = nullptr;
     strata::kernels::BatchCommitMeta* h_commit_meta_ring_ = nullptr;
+#ifdef STRATA_Q4_OPT
+    bool pending_dcommit_ = false;
+    BatchKey pending_dcommit_pkey_{};
+    strata::kernels::BatchCommitMeta pending_dcommit_meta_{};
+#endif
     int cmeta_ring_idx_ = 0;
     strata::kernels::SlotGdnPtrs* d_slot_gdn_table_ = nullptr;
 #ifdef STRATA_Q4_OPT

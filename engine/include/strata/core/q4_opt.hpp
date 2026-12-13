@@ -139,6 +139,22 @@ inline bool qwen4_gdn_t2_skip_enabled() {
     }();
     return q4_opt_enabled() && on && !q4_gdn_state_bf16_enabled();
 }
+
+inline bool qwen4_gr_fuse_zero_ulp_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_GR_FUSE_ZERO_ULP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+}
+
+inline bool qwen4_graph_collapse_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_GRAPH_COLLAPSE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+}
 #endif
 
 }  // namespace strata::core

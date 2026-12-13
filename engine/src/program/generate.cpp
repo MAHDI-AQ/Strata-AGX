@@ -21270,6 +21270,15 @@ int main(int argc, char** argv) {
                 if (pmtp_poll_draft(b, true) < 0) return false;
             for (int k = 0; k < n_pipe; ++k) {
                 strata::core::Verifier& vk = stage_verifier(k);
+#ifdef STRATA_Q4_OPT
+                {
+                    std::string ferr;
+                    if (!vk.flush_pending_commit(ferr)) {
+                        serve_printf("ERR %s\n", ferr.c_str());
+                        return false;
+                    }
+                }
+#endif
                 const strata::core::OnDevice on_k(vk.device());
                 if (cudaStreamSynchronize(vk.stream()) != cudaSuccess) {
                     serve_printf("ERR a pipelined commit failed on stage %d\n", k + 1);
