@@ -732,6 +732,10 @@ private:
     strata::kernels::BatchCommitMeta* h_commit_meta_ring_ = nullptr;
     int cmeta_ring_idx_ = 0;
     strata::kernels::SlotGdnPtrs* d_slot_gdn_table_ = nullptr;
+#ifdef STRATA_Q4_OPT
+    float* d_gdn_t2_alt_pool_ = nullptr;
+    int32_t* d_gdn_t2_parity_pool_ = nullptr;
+#endif
     strata::kernels::SlotQsaPtrs* d_slot_qsa_table_ = nullptr;
     float** d_slot_ple_hist_ = nullptr;
     const float** d_qsa_gammas_ = nullptr;
