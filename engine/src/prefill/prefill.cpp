@@ -6699,6 +6699,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         kernels::gdn_state_bf16_to_f32_inplace(state, bf16_par, m.gdn_bf16_scratch, ssm_elems_bf16, m.cs);
                     }
+                    if (ss.gdn_t2_parity != nullptr && ss.gdn_state_alt != nullptr) {
+#ifdef STRATA_WITH_LOOP
+                        const size_t gl_t2 = (size_t) (gi - ss.gdn_ord0);
+#else
+                        const size_t gl_t2 = (size_t) (gdn_index - ss.gdn_ord0);
+#endif
+                        kernels::gdn_state_t2_sync_to_primary(
+                            state, ss.gdn_state_alt + gl_t2 * (size_t) ssm_elems_bf16,
+                            ss.gdn_t2_parity + gl_t2, ssm_elems_bf16, m.cs);
+                    }
 #endif
                     if (fused_gdn) {
                     } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
@@ -12533,6 +12543,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                     }
                                 }
                             }
+                            for (int64_t c = 0; c < nc; ++c) {
+                                core::SessionState* ssg = ss_of((size_t) subs[(size_t) c].seg);
+                                if (ssg->gdn_t2_parity != nullptr && ssg->gdn_state_alt != nullptr) {
+                                    const size_t gl = (size_t) (gdn_index - ssg->gdn_ord0);
+                                    kernels::gdn_state_t2_sync_to_primary(
+                                        gd.state[c], ssg->gdn_state_alt + gl * (size_t) ssm_elems_lm,
+                                        ssg->gdn_t2_parity + gl, ssm_elems_lm, cs);
+                                }
+                            }
 #endif
                             gdn_rec_ragged(gd, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h,
                                            Sn, cs);
@@ -12568,6 +12587,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                         m.gdn_bf16_scratch_elems = (size_t) ssm_elems_lm;
                                     }
                                     kernels::gdn_state_bf16_to_f32_inplace(state, par_lm, m.gdn_bf16_scratch, ssm_elems_lm, cs);
+                                }
+                                if (ssg->gdn_t2_parity != nullptr && ssg->gdn_state_alt != nullptr) {
+                                    const size_t gl = (size_t) (gdn_index - ssg->gdn_ord0);
+                                    kernels::gdn_state_t2_sync_to_primary(
+                                        state, ssg->gdn_state_alt + gl * (size_t) ssm_elems_lm,
+                                        ssg->gdn_t2_parity + gl, ssm_elems_lm, cs);
                                 }
 #endif
                                 gdn_recurrence(state, m.hbuf + t0 * C, m.gate + t0 * HV, m.beta + t0 * HV,
@@ -13259,6 +13284,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 m.gdn_bf16_scratch_elems = (size_t) ssm_elems_p;
                             }
                             kernels::gdn_state_bf16_to_f32_inplace(state, par_p, m.gdn_bf16_scratch, ssm_elems_p, cs);
+                        }
+                        if (ssp->gdn_t2_parity != nullptr && ssp->gdn_state_alt != nullptr) {
+                            const size_t gl = (size_t) (gdn_index - ssp->gdn_ord0);
+                            kernels::gdn_state_t2_sync_to_primary(
+                                state, ssp->gdn_state_alt + gl * (size_t) ssm_elems_p,
+                                ssp->gdn_t2_parity + gl, ssm_elems_p, cs);
                         }
 #endif
                         if (!fused_gdn)

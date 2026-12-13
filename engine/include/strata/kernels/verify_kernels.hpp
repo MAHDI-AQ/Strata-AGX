@@ -116,7 +116,8 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
 #ifdef STRATA_Q4_OPT
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr,
-                         int32_t* bf16_parity = nullptr, bool bf16_state = false);
+                         int32_t* bf16_parity = nullptr, bool bf16_state = false,
+                         float* state_alt = nullptr, int32_t* t2_parity = nullptr);
 #else
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
 #endif
@@ -130,7 +131,8 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
 #ifdef STRATA_Q4_OPT
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream,
-                       int32_t* bf16_parity = nullptr, bool bf16_state = false);
+                       int32_t* bf16_parity = nullptr, bool bf16_state = false,
+                       float* state_alt = nullptr, int32_t* t2_parity = nullptr);
 #else
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
 #endif
@@ -356,7 +358,7 @@ void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, 
                         const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y,
                         int h_k, int h_v, const int32_t* n_keep_one, int cap_runs, void* stream,
 #ifdef STRATA_Q4_OPT
-                        void* xq_out = nullptr, int t_out_begin = 0, bool inline_commit = false,
+                        void* xq_out = nullptr, int t_out_begin = 0, int inline_commit = 0,
                         bool bf16_state = false);
 #else
                         void* xq_out = nullptr, int t_out_begin = 0);
@@ -371,7 +373,7 @@ bool gdn_commit_layers_meta(const BatchCommitMeta* cmeta, const SlotGdnPtrs* slo
                             const float* dc_gate, const float* dc_beta, const int32_t* commitd_base, int64_t CB,
 #ifdef STRATA_Q4_OPT
                             int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream,
-                            bool inline_commit = false, bool bf16_state = false);
+                            int inline_commit = 0, bool bf16_state = false);
 #else
                             int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream);
 #endif
@@ -405,6 +407,15 @@ void gdn_state_bf16_to_f32_copy(const float* src_gdn_state, const int32_t* parit
                                 int64_t n_layers, int64_t ssm_elems, int64_t layer_stride_floats, void* stream);
 void gdn_state_f32_to_bf16_copy(const float* src_f32_gdn_state, float* dst_gdn_state, int32_t* parity,
                                 int64_t n_layers, int64_t ssm_elems, int64_t layer_stride_floats, void* stream);
+/// STRATA_QWEN4_GDN_T2_SKIP=1: sync active FP32 ping-pong state into primary `state` and reset `*parity = 0`.
+void gdn_state_t2_sync_to_primary(float* state, const float* state_alt, int32_t* parity,
+                                  int64_t ssm_elems, void* stream);
+void gdn_state_t2_sync_to_primary_layers(float* state, int64_t state_stride, const float* state_alt,
+                                         int64_t ssm_elems, int32_t* parity, int64_t n_layers, void* stream);
+/// Out-of-place multi-layer checkpoint save for T2_SKIP (reads active half, preserves trailing conv_state).
+void gdn_state_t2_active_copy(const float* src_gdn_state, const float* src_gdn_state_alt, const int32_t* parity,
+                              float* dst_f32_gdn_state, int64_t n_layers, int64_t ssm_elems,
+                              int64_t layer_stride_floats, void* stream);
 #endif
 
 }  // namespace strata::kernels

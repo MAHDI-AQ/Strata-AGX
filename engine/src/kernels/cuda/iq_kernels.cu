@@ -8114,7 +8114,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (!expdec_gu(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, gate, up))   // STRATA_EXPDEC=1
 #ifdef STRATA_Q4_OPT
     if (!v1 && !g_old_kernels && !nib_layout(L) && L.had_block == 0 && L.n_embd == 2048 && L.n_ff == 512 &&
-        strata::core::q4_moe_nc8_enabled()) {
+        strata::core::q4_moe_nc8_enabled() && !strata::core::qwen4_moe_nc8_down_only()) {
         switch (L.gu_type) {
 #define STRATA_GU_NC8(T) case T: launch_gu_nc8<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
             STRATA_GU_FMTS(STRATA_GU_NC8)
@@ -8273,7 +8273,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (!expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out))   // STRATA_EXPDEC=1
 #ifdef STRATA_Q4_OPT
     if (!v1 && !g_old_kernels && !nib_layout(L) && L.had_block == 0 && L.n_embd == 2048 && L.n_ff == 512 &&
-        strata::core::q4_moe_nc8_enabled()) {
+        (strata::core::q4_moe_nc8_enabled() || strata::core::qwen4_moe_nc8_down_only())) {
         switch (L.d_type) {
 #define STRATA_DOWN_NC8(T) case T: launch_down_nc8<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             STRATA_D_FMTS(STRATA_DOWN_NC8)
