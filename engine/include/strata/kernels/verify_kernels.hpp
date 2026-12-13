@@ -342,7 +342,11 @@ void gdn_conv_l2_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, co
 void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, const float* h, int conv_channels,
                         const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y,
                         int h_k, int h_v, const int32_t* n_keep_one, int cap_runs, void* stream,
+#ifdef STRATA_Q4_OPT
+                        void* xq_out = nullptr, int t_out_begin = 0, bool inline_commit = false);
+#else
                         void* xq_out = nullptr, int t_out_begin = 0);
+#endif
 void dc_save_rows_meta(const BatchStepMeta* meta, float* dc_qkv, float* dc_h, float* dc_gate, float* dc_beta,
                        float* dc_idx, float* dc_hist, const float* qkv_L, const float* h_L, const float* gate_L,
                        const float* beta_L, const float* idx_L, const float* hist_snap, int64_t R, int64_t gdn0,
@@ -351,7 +355,12 @@ void dc_save_rows_meta(const BatchStepMeta* meta, float* dc_qkv, float* dc_h, fl
 bool gdn_commit_layers_meta(const BatchCommitMeta* cmeta, const SlotGdnPtrs* slot_gdn_table, int n_slots,
                             int64_t n_gdn_stage, int64_t gdn0, int64_t R, const float* dc_qkv, const float* dc_h,
                             const float* dc_gate, const float* dc_beta, const int32_t* commitd_base, int64_t CB,
+#ifdef STRATA_Q4_OPT
+                            int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream,
+                            bool inline_commit = false);
+#else
                             int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream);
+#endif
 void copy_tail_snaps_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, float* tail_snap_b,
                           int64_t nQall, int64_t qi, int64_t ts_floats, int cap_S, void* stream);
 void copy_indexed_ple_meta(float* const* slot_ple_hist, const float* dc_hist, int64_t hs,

@@ -322,7 +322,11 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_meta_kernel(
     const BatchCommitMeta* __restrict__ cmeta, const SlotGdnPtrs* __restrict__ slot_gdn_table, int n_slots,
     int n_gdn_stage, long long gdn0, long long R, const float* __restrict__ dc_h, const float* __restrict__ dc_gate,
     const float* __restrict__ dc_beta, int C, int h_k, int h_v, const int32_t* __restrict__ commitd_base,
+#ifdef STRATA_Q4_OPT
+    long long CB, int inline_commit = 0) {
+#else
     long long CB) {
+#endif
     const int z = (int) blockIdx.z;
     const int r = z / n_gdn_stage;
     const int local_gi = z % n_gdn_stage;
@@ -330,6 +334,10 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_meta_kernel(
     const int slot = cmeta->run_slot[r];
     const int n = commitd_base[(size_t) slot * CB];
     if (n <= 0) return;
+#ifdef STRATA_Q4_OPT
+    // T==1 runs are always accepted (1 <= keep <= T) and were already committed in-place by gdn_step_norm_multi_kernel.
+    if (inline_commit && n == 1 && cmeta->run_ntok[r] == 1) return;
+#endif
     const int first = cmeta->run_first[r];
     const long long row = (gdn0 + local_gi) * R + cmeta->hbase + first;
     const SlotGdnPtrs& sg = slot_gdn_table[(size_t) local_gi * n_slots + slot];
@@ -457,7 +465,12 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin,
                                                                      GdnQ81* __restrict__ xq, GdnGroups grp = {},
                                                                      const BatchStepMeta* __restrict__ meta = nullptr,
+#ifdef STRATA_Q4_OPT
+                                                                     const SlotGdnPtrs* __restrict__ slot_gdn = nullptr,
+                                                                     int inline_commit = 0) {
+#else
                                                                      const SlotGdnPtrs* __restrict__ slot_gdn = nullptr) {
+#endif
     if (meta != nullptr && (int) blockIdx.y >= meta->n_runs) return;
     const int f = meta != nullptr ? meta->run_first[blockIdx.y] : ((grp.n > 0) ? grp.first[blockIdx.y] : 0);
     if (meta != nullptr) {
@@ -501,8 +514,13 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
+#ifdef STRATA_Q4_OPT
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = (ALL_OUT && !inline_commit) ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+#else
 #pragma unroll
     for (int r = 0; r < RPG; ++r) s[r] = ALL_OUT ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+#endif
     for (int t = 0; t < n; ++t) {
         const int cur = t & 1, nxt = (t + 1) & 1;
         const float* ht = hbuf + (size_t) t * C;
@@ -558,7 +576,12 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
             if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
         }
     }
+#ifdef STRATA_Q4_OPT
+    if ((!ALL_OUT && n_keep != nullptr && n > 0) ||
+        (ALL_OUT && inline_commit && meta != nullptr && T == 1 && n > 0)) {
+#else
     if (!ALL_OUT && n_keep != nullptr && n > 0) {
+#endif
 #pragma unroll
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
@@ -1961,7 +1984,11 @@ void gdn_conv_l2_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, co
 void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, const float* h, int conv_channels,
                         const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y,
                         int h_k, int h_v, const int32_t* n_keep_one, int cap_runs, void* stream,
+#ifdef STRATA_Q4_OPT
+                        void* xq_out, int t_out_begin, bool inline_commit) {
+#else
                         void* xq_out, int t_out_begin) {
+#endif
     if (cap_runs < 1 || !meta || !slot_gdn) return;
     const dim3 g1((unsigned) h_v, (unsigned) cap_runs), b1(S, RG);
     const bool keep = n_keep_one != nullptr;
@@ -1974,7 +2001,11 @@ void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, 
         else
             gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
                 nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, t_out_begin, xq,
+#ifdef STRATA_Q4_OPT
+                GdnGroups{}, meta, slot_gdn, inline_commit ? 1 : 0);
+#else
                 GdnGroups{}, meta, slot_gdn);
+#endif
     } else {
         if (keep)
             gdn_step_norm_multi_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
@@ -1983,7 +2014,11 @@ void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, 
         else
             gdn_step_norm_multi_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
                 nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr,
+#ifdef STRATA_Q4_OPT
+                GdnGroups{}, meta, slot_gdn, inline_commit ? 1 : 0);
+#else
                 GdnGroups{}, meta, slot_gdn);
+#endif
     }
     check("gdn_step_norm_meta");
 }
@@ -2004,7 +2039,12 @@ void dc_save_rows_meta(const BatchStepMeta* meta, float* dc_qkv, float* dc_h, fl
 bool gdn_commit_layers_meta(const BatchCommitMeta* cmeta, const SlotGdnPtrs* slot_gdn_table, int n_slots,
                             int64_t n_gdn_stage, int64_t gdn0, int64_t R, const float* dc_qkv, const float* dc_h,
                             const float* dc_gate, const float* dc_beta, const int32_t* commitd_base, int64_t CB,
+#ifdef STRATA_Q4_OPT
+                            int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream,
+                            bool inline_commit) {
+#else
                             int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream) {
+#endif
     static const bool per_layer = [] {
         const char* sp = std::getenv("STRATA_GDN_SPLIT");
         const char* cs = std::getenv("STRATA_GDN_COMMIT_SPLIT");
@@ -2023,7 +2063,11 @@ bool gdn_commit_layers_meta(const BatchCommitMeta* cmeta, const SlotGdnPtrs* slo
     gdn_step_commit_layers_meta_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) (n_gdn_stage * cap_runs)), dim3(32, RG),
                                          0, st>>>(
         cmeta, slot_gdn_table, n_slots, (int) n_gdn_stage, (long long) gdn0, (long long) R, dc_h, dc_gate, dc_beta,
+#ifdef STRATA_Q4_OPT
+        conv_channels, h_k, h_v, commitd_base, (long long) CB, inline_commit ? 1 : 0);
+#else
         conv_channels, h_k, h_v, commitd_base, (long long) CB);
+#endif
     check("gdn_commit_layers_meta");
     return true;
 }
