@@ -95,4 +95,27 @@ struct alignas(16) PairChainCtrl {
     int32_t _pad2 = 0;
 };
 
+#ifdef STRATA_Q4_OPT
+struct alignas(16) QuadChainCtrl {
+    QsaAttnPools st_pools[4]{};
+    KvHostPools host[4]{};
+    const int32_t* m_floor[4] = {};
+    int32_t* m_out[4] = {};
+    float* m_prob[4] = {};
+    float* m_max_prob[4] = {};
+    const void* m_cparams[4] = {};
+    const int32_t* m_chist[4] = {};
+    void* cparams[4] = {};
+    int32_t* cring[4] = {};
+    void* cscratch[4] = {};
+    int32_t* m_q[4] = {};
+    int32_t lT[4] = {};
+    int32_t off[4] = {};
+    int32_t T_total = 0;
+    int32_t n_slots = 4;
+    int32_t kv_q4 = 0;
+    int32_t kv_int8 = 0;
+};
+#endif
+
 }  // namespace strata::kernels

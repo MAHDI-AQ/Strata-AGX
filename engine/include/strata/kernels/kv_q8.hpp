@@ -21,6 +21,9 @@ namespace strata::kernels {
 struct BatchStepMeta;
 struct SlotQsaPtrs;
 struct PairChainCtrl;
+#ifdef STRATA_Q4_OPT
+struct QuadChainCtrl;
+#endif
 
 // Each group owns a distinct slot; rows are contiguous in the shared input.
 inline constexpr int kKvAppendMaxGroups = 16;
@@ -73,5 +76,10 @@ void kv_append_q8_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, c
 void kv_append_q8_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const int32_t* step, int step_stride,
                             const float* kcur, const float* vcur, int cur_stride, int cap_S, const QsaShapes& s,
                             void* stream);
+#ifdef STRATA_Q4_OPT
+void kv_append_q8_quad_ctrl(const QuadChainCtrl* ctrl, int slot_mode, const int32_t* step, int step_stride,
+                            const float* kcur, const float* vcur, int cur_stride, int cap_S, const QsaShapes& s,
+                            void* stream);
+#endif
 
 }  // namespace strata::kernels

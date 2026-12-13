@@ -24,6 +24,9 @@ struct BatchCommitMeta;
 struct SlotGdnPtrs;
 struct SlotQsaPtrs;
 struct PairChainCtrl;
+#ifdef STRATA_Q4_OPT
+struct QuadChainCtrl;
+#endif
 
 /// The most rows one verify / batch window holds (8; 16 in the CUDA / HIP builds, window_limits.hpp).  A window of up to
 /// kVerifyNarrowT rows runs the kernels it always ran.
@@ -382,6 +385,13 @@ void window_ids_floor_pair_ctrl(int32_t* steps, int window, int32_t* ids, int64_
 void mtp_select_indirect(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev,
                          float* R_dst, int32_t* tok_dst, const PairChainCtrl* ctrl, int j, void* stream,
                          const float* probs);
+#ifdef STRATA_Q4_OPT
+void copy_rows_gather_quad(const int32_t* row_dev, int n_slots, const float* R_src, float* R_dst, int64_t R_stride,
+                           const float* inj_src, float* inj_dst, int64_t inj_stride, const float* mix_src,
+                           float* mix_dst, int64_t mix_stride, void* stream);
+void mtp_select_quad_ctrl(const float* R_src, int64_t R_stride, const int32_t* ids, float* R_dst, int32_t* tok_dst,
+                          const QuadChainCtrl* ctrl, int n_slots, int j, void* stream, const float* probs);
+#endif
 
 #ifdef STRATA_Q4_OPT
 /// STRATA_QWEN4_GDN_STATE_BF16=1: convert one layer's GDN recurrent state in-place between ping-pong BF16 and FP32
