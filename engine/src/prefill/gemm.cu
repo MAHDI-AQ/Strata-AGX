@@ -3795,12 +3795,24 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                 // Hard 1,400 MiB boot-free safety floor whenever PF_W8_CACHE is active (prevents Xid 31).
+#ifndef STRATA_Q4_OPT
                 const int64_t effective_reserve = std::max<int64_t>(w8_reserve_, STRATA_W8_AUTO_RESERVE_BYTES);
-#ifdef STRATA_Q4_OPT
+#else
+                // When STRATA_QWEN4_SPLIT_HEAD_HOST=1 places peer_weights_ on this GPU, shift the W8 parity
+                // threshold by that exact offload size (clamped >= 800 MiB hard floor) so this GPU caches the
+                // exact same W8/W16 weight set as single-GPU-head baseline (0-ULP prefill parity).
+                const int64_t split_peer_offload = (int64_t) strata::core::qwen4_split_head_peer_vram_bytes(dev_);
+                const int64_t raw_reserve = std::max<int64_t>(w8_reserve_, STRATA_W8_AUTO_RESERVE_BYTES);
+                const int64_t effective_reserve = (split_peer_offload > 0)
+                                                      ? std::max<int64_t>(800ll << 20, raw_reserve - split_peer_offload)
+                                                      : raw_reserve;
+                const int64_t parity_kW8 = (split_peer_offload > 0)
+                                               ? std::max<int64_t>(effective_reserve, kW8AutoReserve - split_peer_offload)
+                                               : kW8AutoReserve;
                 // Weights unlocked in the reserve band below kW8AutoReserve (1400 MiB) (e.g. GPU 3 layers 11..21).
                 // GPUs/weights already above 1400 MiB (GPU 0/1/2) stay untouched for exact baseline parity.
                 const bool in_unlocked_band = (effective_reserve < kW8AutoReserve) &&
-                                              (fb <= (size_t) total_bytes + (size_t) kW8AutoReserve);
+                                              (fb <= (size_t) total_bytes + (size_t) parity_kW8);
                 const bool w8_skip_safe = in_unlocked_band && (
                     (w8_safe_mode == 3) ||
                     ((w8_safe_mode == 1 || w8_safe_mode == 2) && !q4_safe_for_e4m3));
