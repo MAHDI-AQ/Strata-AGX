@@ -110,6 +110,9 @@ public:
     void set_w8i8_ignore_zone2_for_test(bool on) { w8i_ignore_zone2_ = on; }
     size_t w8i_cache_count() const { return w8i_.size(); }
     size_t w16_cache_count() const { return w16_.size(); }
+    /// STRATA_QWEN4_BOOT_WARMUP: run tiny T=64/128 dummy BF16, FP16, FP8 E4M3, and INT8 cuBLAS/cuBLASLt matmuls
+    /// using a temporary zeroed buffer (0 persistent VRAM delta) so lazy cuLibraryLoadData completes at boot.
+    bool warmup_boot();
 #endif
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is

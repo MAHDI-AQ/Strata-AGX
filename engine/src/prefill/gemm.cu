@@ -3215,6 +3215,142 @@ bool Gemm::int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_sca
 #endif
 #endif
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+bool Gemm::warmup_boot() {
+    if (handle_ == nullptr) return false;
+    cudaStream_t st = (cudaStream_t) stream_;
+    constexpr int64_t kMaxT = 128, kMaxN = 256, kMaxK = 256;
+    constexpr size_t kABytes = (size_t) kMaxN * kMaxK * sizeof(uint16_t);
+    constexpr size_t kBBytes = (size_t) kMaxT * kMaxK * sizeof(uint16_t);
+    constexpr size_t kCBytes = (size_t) kMaxT * kMaxN * sizeof(float);
+    constexpr size_t kScaleBytes = 256;
+    constexpr size_t kTotalBytes = kABytes + kBBytes + kCBytes + kScaleBytes;
+
+    uint8_t* tmp = nullptr;
+    if (cudaMalloc((void**) &tmp, kTotalBytes) != cudaSuccess || tmp == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cudaMemsetAsync(tmp, 0, kTotalBytes, st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(tmp);
+        return false;
+    }
+    uint8_t* dA = tmp;
+    uint8_t* dB = tmp + kABytes;
+    uint8_t* dC = tmp + kABytes + kBBytes;
+    float* dScale = reinterpret_cast<float*>(tmp + kABytes + kBBytes + kCBytes);
+    const float h_scales[2] = {1.0f, 1.0f};
+    (void) cudaMemcpyAsync(dScale, h_scales, sizeof(h_scales), cudaMemcpyHostToDevice, st);
+
+    const float alpha_f = 1.0f, beta_f = 0.0f;
+    const int32_t alpha_i = 1, beta_i = 0;
+    const int64_t shapes[2][3] = {{64, 64, 64}, {128, 256, 256}};
+
+    int cc_major = 0, cc_minor = 0;
+    int cur_dev = dev_ >= 0 ? dev_ : 0;
+    if (dev_ < 0) (void) cudaGetDevice(&cur_dev);
+    (void) cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cur_dev);
+    (void) cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, cur_dev);
+    const bool has_fp8 = (cc_major > 8) || (cc_major == 8 && cc_minor >= 9);
+
+    for (int si = 0; si < 2; ++si) {
+        const int64_t T = shapes[si][0], N = shapes[si][1], K = shapes[si][2];
+        // 1. BF16 cublasGemmEx (sm_80+)
+        if (cc_major >= 8) {
+            (void) cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N,
+                                (int) N, (int) T, (int) K, &alpha_f,
+                                dA, CUDA_R_16BF, (int) K,
+                                dB, CUDA_R_16BF, (int) K,
+                                &beta_f, dC, CUDA_R_32F, (int) N,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        }
+        // 2. FP16 cublasGemmEx
+        (void) cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N,
+                            (int) N, (int) T, (int) K, &alpha_f,
+                            dA, CUDA_R_16F, (int) K,
+                            dB, CUDA_R_16F, (int) K,
+                            &beta_f, dC, CUDA_R_32F, (int) N,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+
+        // 3. FP8 E4M3 cublasLtMatmul (sm_89+: warms both tensor-scaled and per-token-unscaled descriptors)
+        if (has_fp8 && lt_handle_ != nullptr && lt_pref_ != nullptr) {
+            for (int per_tok = 0; per_tok <= 1; ++per_tok) {
+                cublasLtMatmulDescOpaque_t opDesc;
+                cublasLtMatmulDescInit(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+                cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
+                cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+                cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+                const float* sa = dScale;
+                const float* sb = dScale + 1;
+                cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa, sizeof(sa));
+                if (!per_tok) {
+                    cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sb, sizeof(sb));
+                }
+                cublasLtMatrixLayoutOpaque_t aLayout, bLayout, cLayout;
+                cublasLtMatrixLayoutInit(&aLayout, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) N, (int64_t) K);
+                cublasLtMatrixLayoutInit(&bLayout, CUDA_R_8F_E4M3, (uint64_t) K, (uint64_t) T, (int64_t) K);
+                cublasLtMatrixLayoutInit(&cLayout, CUDA_R_32F, (uint64_t) N, (uint64_t) T, (int64_t) N);
+                cublasLtMatmulHeuristicResult_t res[4];
+                int nret = 0;
+                const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+                    (cublasLtHandle_t) lt_handle_, &opDesc, &aLayout, &bLayout, &cLayout, &cLayout,
+                    (cublasLtMatmulPreference_t) lt_pref_, 4, res, &nret);
+                if (hst == CUBLAS_STATUS_SUCCESS && nret > 0) {
+                    for (int r = 0; r < nret; ++r) {
+                        if (res[r].state == CUBLAS_STATUS_SUCCESS && res[r].workspaceSize <= ws_bytes_) {
+                            (void) cublasLtMatmul(
+                                (cublasLtHandle_t) lt_handle_, &opDesc,
+                                &alpha_f, dA, &aLayout, dB, &bLayout,
+                                &beta_f, dC, &cLayout, dC, &cLayout,
+                                &res[r].algo, workspace_, ws_bytes_, st);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. INT8 cublasLtMatmul (warms STRATA_QWEN4_PF_W8I8 cubin)
+        if (lt_handle_ != nullptr && lt_pref_ != nullptr) {
+            cublasLtMatmulDescOpaque_t opDesc;
+            cublasLtMatmulDescInit(&opDesc, CUBLAS_COMPUTE_32I, CUDA_R_32I);
+            cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
+            cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+            cublasLtMatmulDescSetAttribute(&opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+            cublasLtMatrixLayoutOpaque_t aLayout, bLayout, cLayout;
+            cublasLtMatrixLayoutInit(&aLayout, CUDA_R_8I, (uint64_t) K, (uint64_t) N, (int64_t) K);
+            cublasLtMatrixLayoutInit(&bLayout, CUDA_R_8I, (uint64_t) K, (uint64_t) T, (int64_t) K);
+            cublasLtMatrixLayoutInit(&cLayout, CUDA_R_32I, (uint64_t) N, (uint64_t) T, (int64_t) N);
+            cublasLtMatmulHeuristicResult_t res[4];
+            int nret = 0;
+            const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+                (cublasLtHandle_t) lt_handle_, &opDesc, &aLayout, &bLayout, &cLayout, &cLayout,
+                (cublasLtMatmulPreference_t) lt_pref_, 4, res, &nret);
+            if (hst == CUBLAS_STATUS_SUCCESS && nret > 0) {
+                for (int r = 0; r < nret; ++r) {
+                    if (res[r].state == CUBLAS_STATUS_SUCCESS && res[r].workspaceSize <= ws_bytes_) {
+                        (void) cublasLtMatmul(
+                            (cublasLtHandle_t) lt_handle_, &opDesc,
+                            &alpha_i, dA, &aLayout, dB, &bLayout,
+                            &beta_i, dC, &cLayout, dC, &cLayout,
+                            &res[r].algo, workspace_, ws_bytes_, st);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    const cudaError_t sync_err = cudaStreamSynchronize(st);
+    cudaFree(tmp);
+    if (sync_err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+#endif
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
     if (T <= 0 || N <= 0) return;

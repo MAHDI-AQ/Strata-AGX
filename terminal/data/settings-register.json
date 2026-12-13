@@ -69921,6 +69921,39 @@
       "retired_in": "0.2.16"
     },
     {
+      "name": "STRATA_QWEN4_BOOT_WARMUP",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 3740,
+          "backend": "cuda",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "dbf9a7c60d",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "dbf9a7c60d",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): run tiny T=64/128 dummy FP16/BF16 cublasGemmEx, FP8 E4M3 and INT8 cublasLtMatmul, and prefill gr_silu kernel warmup once per GPU during Prefill::init / serve startup (0 persistent VRAM delta) so lazy cuLibraryLoadData never fires inside the first prefill burst.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_C1_ROUTE_PLAN",
       "backends": [
         "cuda-hip"
@@ -70128,6 +70161,39 @@
       "status": "opt-in",
       "owner": "core",
       "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enable MTP T_cap=4 pair tier, clamped active-context attention chunks, Q8_0 MTP hyper-connection weights, and 1x 4-slot quad-chain drafting.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PF_COMBINE_GR_FUSE",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/kernels.cu",
+          "line": 4224,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "dbf9a7c60d",
+      "first_date": "2026-12-13",
+      "since": null,
+      "last_commit": "dbf9a7c60d",
+      "last_date": "2026-12-13",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): =1 enables 0-ULP fused moe_combine + gr_write_norm_rs (1-block-per-token gr_write_norm_rs_tok_kernel, fused next-half HC inject dot, and bf16_dot_rows shared gate) on sm_89+ by relocating xn16 inside the shared HC region disjoint from Dm/shared/sg under STRATA_Q4_PF_MOE_GROUPED=1; =2 also dispatches gr_upmix_xn16 reading BF16 xn16 instead of FP32 R.",
       "retire_after": "",
       "retired_in": ""
     },
