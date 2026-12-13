@@ -587,6 +587,324 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
 }
 
+
+#ifdef STRATA_Q4_OPT
+// STRATA_QWEN4_GDN_STATE_BF16=1: double-buffered (ping-pong) BF16 recurrent GDN state (1.0 MiB x 2 = 2.0 MiB,
+// 0 VRAM delta vs single FP32 buffer). Accumulation inside the step/commit kernels stays strictly FP32.
+__device__ __forceinline__ uint16_t gdn_f32_to_bf16_rn(float f) {
+    uint32_t bits = __float_as_uint(f);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>(bits >> 16);
+}
+
+__device__ __forceinline__ float gdn_bf16_to_f32_fast(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__device__ __forceinline__ void gdn_step_commit_body_bf16(uint16_t* __restrict__ state_bf16,
+                                                          const float* __restrict__ hbuf, int C,
+                                                          const float* __restrict__ gate,
+                                                          const float* __restrict__ beta,
+                                                          int h_k, int h_v, int n) {
+    __shared__ float sk[S];
+    __shared__ float red[RG][32];
+    const int head = blockIdx.x;
+    const int col_local = threadIdx.x;
+    const int col = blockIdx.y * 32 + col_local;
+    const int rg = threadIdx.y;
+    const int tid = rg * 32 + col_local;    // 0 .. 127
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = S * h_k;
+    float s[RPG];
+    uint16_t* base = state_bf16 + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = gdn_bf16_to_f32_fast(base[r * row_stride]);
+    for (int t = 0; t < n; ++t) {
+        const float* ht = hbuf + (size_t) t * C;
+        __syncthreads();
+        sk[tid] = ht[qk + qh * S + tid];
+        __syncthreads();
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][col_local] = kv;
+        __syncthreads();
+        const float kv_col = red[0][col_local] + red[1][col_local] + red[2][col_local] + red[3][col_local];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * row_stride] = gdn_f32_to_bf16_rn(s[r]);
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_step_commit_bf16_kernel(
+    float* __restrict__ state, const int32_t* __restrict__ parity, const float* __restrict__ hbuf, int C,
+    const float* __restrict__ gate, const float* __restrict__ beta, int h_k, int h_v,
+    const int32_t* __restrict__ n_keep, int n_max) {
+    const int n = *n_keep;
+    if (n <= 0 || n > n_max) return;
+    const int par = parity ? (*parity & 1) : 0;
+    const size_t ssm_elems = (size_t) S * h_v * S;
+    uint16_t* st = reinterpret_cast<uint16_t*>(state) + (size_t) par * ssm_elems;
+    gdn_step_commit_body_bf16(st, hbuf, C, gate, beta, h_k, h_v, n);
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_bf16_kernel(
+    float* __restrict__ state, long long state_stride, const int32_t* __restrict__ parity,
+    const float* __restrict__ hbuf, long long h_stride, int C, const float* __restrict__ gate,
+    const float* __restrict__ beta, long long gb_stride, int h_k, int h_v, const int32_t* __restrict__ n_keep) {
+    const int n = *n_keep;
+    if (n <= 0) return;
+    const long long z = blockIdx.z;
+    const int par = parity ? (parity[z] & 1) : 0;
+    const size_t ssm_elems = (size_t) S * h_v * S;
+    uint16_t* st = reinterpret_cast<uint16_t*>(state + z * state_stride) + (size_t) par * ssm_elems;
+    gdn_step_commit_body_bf16(st, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k, h_v, n);
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_meta_bf16_kernel(
+    const BatchCommitMeta* __restrict__ cmeta, const SlotGdnPtrs* __restrict__ slot_gdn_table, int n_slots,
+    int n_gdn_stage, long long gdn0, long long R, const float* __restrict__ dc_h, const float* __restrict__ dc_gate,
+    const float* __restrict__ dc_beta, int C, int h_k, int h_v, const int32_t* __restrict__ commitd_base,
+    long long CB, int pingpong) {
+    const int z = (int) blockIdx.z;
+    const int r = z / n_gdn_stage;
+    const int local_gi = z % n_gdn_stage;
+    if (r >= cmeta->n_runs) return;
+    const int slot = cmeta->run_slot[r];
+    const int n = commitd_base[(size_t) slot * CB];
+    if (n <= 0) return;
+    const SlotGdnPtrs& sg = slot_gdn_table[(size_t) local_gi * n_slots + slot];
+    if (pingpong && sg.parity != nullptr && n == cmeta->run_ntok[r]) {
+        // Full speculative acceptance (n == T): step kernel already wrote final post-T BF16 state into half (par ^ 1).
+        // Only CTA (0,0) thread (0,0) flips parity; all other CTAs exit without touching parity or state (0 DRAM traffic).
+        if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && threadIdx.y == 0) {
+            *sg.parity = (*sg.parity ^ 1) & 1;
+        }
+        return;
+    }
+    const int par = sg.parity ? (*sg.parity & 1) : 0;
+    const size_t ssm_elems = (size_t) S * h_v * S;
+    uint16_t* st = reinterpret_cast<uint16_t*>(sg.state) + (size_t) par * ssm_elems;
+    const int first = cmeta->run_first[r];
+    const long long row = (gdn0 + local_gi) * R + cmeta->hbase + first;
+    gdn_step_commit_body_bf16(st, dc_h + (size_t) row * C, C, dc_gate + (size_t) row * h_v,
+                              dc_beta + (size_t) row * h_v, h_k, h_v, n);
+}
+
+template <bool ALL_OUT, bool Q>
+__device__ __forceinline__ void gdn_step_norm_bf16_body(
+    float* __restrict__ state, const int32_t* __restrict__ parity,
+    const float* __restrict__ hbuf, int C, const float* __restrict__ gate, const float* __restrict__ beta,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps, float* __restrict__ y,
+    int h_k, int h_v, int T, const int32_t* __restrict__ n_keep, int f, int t_out_begin,
+    GdnQ81* __restrict__ xq, int pingpong) {
+    __shared__ float sk[2][S], sq[2][S];
+    __shared__ float red_kv[RG][S];
+    __shared__ float red_o[RG][S];
+    __shared__ float wsum[S / 32];
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;
+    const int rg = threadIdx.y;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const int n = ALL_OUT ? T : (n_keep ? *n_keep : T);
+    if (n > 0) {
+        if (rg == 0) sk[0][col] = hbuf[qk + qh * S + col];
+        else if (rg == 1 && (ALL_OUT || f >= t_out_begin)) sq[0][col] = hbuf[qh * S + col];
+    }
+    const float gam = (rg == 0) ? gamma[col] : 0.0f;
+    const int par = parity ? (*parity & 1) : 0;
+    const size_t ssm_elems = (size_t) S * h_v * S;
+    const size_t elem_off = ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+    const uint16_t* src_base = reinterpret_cast<const uint16_t*>(state) + (size_t) par * ssm_elems + elem_off;
+    float s[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r)
+        s[r] = gdn_bf16_to_f32_fast(ALL_OUT ? __ldg(&src_base[r * row_stride]) : src_base[r * row_stride]);
+    for (int t = 0; t < n; ++t) {
+        const int cur = t & 1, nxt = (t + 1) & 1;
+        const float* ht = hbuf + (size_t) t * C;
+        const bool need_out = ALL_OUT || (f + t >= t_out_begin);
+        __syncthreads();
+        if (t + 1 < n) {
+            const float* ht_next = ht + C;
+            const bool need_next = ALL_OUT || (f + t + 1 >= t_out_begin);
+            if (rg == 0) sk[nxt][col] = ht_next[qk + qh * S + col];
+            else if (rg == 1 && need_next) sq[nxt][col] = ht_next[qh * S + col];
+        }
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
+        red_kv[rg][col] = kv;
+        __syncthreads();
+        const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        if (!need_out) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            continue;
+        }
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[cur][rg * RPG + r], o);
+        }
+        red_o[rg][col] = o;
+        __syncthreads();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
+            sq_part = oc * oc;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+        __syncthreads();
+        if (rg == 0) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = rsqrtf(ss / (float) S + eps);
+            const float zz = z[(size_t) t * value_dim + head * S + col];
+#if defined(__HIPCC__)
+            const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
+#else
+            const float yv = __fmul_rn(oc * scale * gam, 1.0f / (1.0f + __expf(-zz)));
+#endif
+            y[(size_t) t * value_dim + head * S + col] = yv;
+            if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+        }
+    }
+    if (ALL_OUT && pingpong && parity != nullptr && n > 0) {
+        // Speculative ping-pong write to inactive half (par ^ 1), keeping committed half `par` intact for rollback.
+        uint16_t* dst_base = reinterpret_cast<uint16_t*>(state) + (size_t) (par ^ 1) * ssm_elems + elem_off;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) dst_base[r * row_stride] = gdn_f32_to_bf16_rn(s[r]);
+    } else if (!ALL_OUT && n_keep != nullptr && n > 0) {
+        uint16_t* dst_base = reinterpret_cast<uint16_t*>(state) + (size_t) par * ssm_elems + elem_off;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) dst_base[r * row_stride] = gdn_f32_to_bf16_rn(s[r]);
+    }
+}
+
+template <bool ALL_OUT, bool Q>
+__global__ void __launch_bounds__(S * RG) gdn_step_norm_meta_bf16_kernel(
+    const BatchStepMeta* __restrict__ meta, const SlotGdnPtrs* __restrict__ slot_gdn,
+    const float* __restrict__ hbuf, int C, const float* __restrict__ gate, const float* __restrict__ beta,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps, float* __restrict__ y,
+    int h_k, int h_v, const int32_t* __restrict__ n_keep, int t_out_begin, GdnQ81* __restrict__ xq, int pingpong) {
+    if ((int) blockIdx.y >= meta->n_runs) return;
+    const int gi = (int) blockIdx.y;
+    const int f = meta->run_first[gi];
+    const SlotGdnPtrs& sg = slot_gdn[meta->run_slot[gi]];
+    const int T = meta->run_ntok[gi];
+    gdn_step_norm_bf16_body<ALL_OUT, Q>(
+        sg.state, sg.parity,
+        hbuf + (size_t) f * C, C,
+        gate + (size_t) f * h_v,
+        beta + (size_t) f * h_v,
+        z + (size_t) f * S * h_v,
+        gamma, eps,
+        y + (size_t) f * S * h_v,
+        h_k, h_v, T, n_keep, f, t_out_begin,
+        Q ? (xq + (size_t) f * (size_t) (S * h_v / 32)) : nullptr,
+        pingpong);
+}
+
+template <bool ALL_OUT, bool Q>
+__global__ void __launch_bounds__(S * RG, 1) gdn_step_norm_single_bf16_kernel(
+    float* __restrict__ state, const int32_t* __restrict__ parity,
+    const float* __restrict__ hbuf, int C, const float* __restrict__ gate, const float* __restrict__ beta,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps, float* __restrict__ y,
+    int h_k, int h_v, int T, const int32_t* __restrict__ n_keep, int t_out_begin, GdnQ81* __restrict__ xq) {
+    gdn_step_norm_bf16_body<ALL_OUT, Q>(
+        state, parity, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, T, n_keep, 0, t_out_begin, xq, 0);
+}
+
+__global__ void __launch_bounds__(256) k_gdn_bf16_copy_active(
+    const float* __restrict__ state, const int32_t* __restrict__ parity, uint16_t* __restrict__ dst, size_t n) {
+    const int par = parity ? (*parity & 1) : 0;
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(state) + (size_t) par * n;
+    const size_t i = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < n) {
+        *reinterpret_cast<uint2*>(dst + i) = *reinterpret_cast<const uint2*>(src + i);
+    } else {
+        for (size_t k = i; k < n && k < i + 4; ++k) dst[k] = src[k];
+    }
+}
+
+__global__ void __launch_bounds__(256) k_gdn_bf16_to_f32(
+    const uint16_t* __restrict__ src, float* __restrict__ dst, size_t n) {
+    const size_t i = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < n) {
+        const uint2 v = *reinterpret_cast<const uint2*>(src + i);
+        float4 o;
+        o.x = __uint_as_float((v.x & 0xFFFFu) << 16);
+        o.y = __uint_as_float(v.x & 0xFFFF0000u);
+        o.z = __uint_as_float((v.y & 0xFFFFu) << 16);
+        o.w = __uint_as_float(v.y & 0xFFFF0000u);
+        *reinterpret_cast<float4*>(dst + i) = o;
+    } else {
+        for (size_t k = i; k < n && k < i + 4; ++k) dst[k] = gdn_bf16_to_f32_fast(src[k]);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_gdn_f32_to_bf16_reset_par(
+    const float* __restrict__ src, uint16_t* __restrict__ dst, int32_t* __restrict__ parity, size_t n) {
+    const size_t i = ((size_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i == 0 && parity != nullptr) *parity = 0;
+    if (i + 3 < n) {
+        const float4 v = *reinterpret_cast<const float4*>(src + i);
+        const uint32_t a = (uint32_t) gdn_f32_to_bf16_rn(v.x) | ((uint32_t) gdn_f32_to_bf16_rn(v.y) << 16);
+        const uint32_t b = (uint32_t) gdn_f32_to_bf16_rn(v.z) | ((uint32_t) gdn_f32_to_bf16_rn(v.w) << 16);
+        *reinterpret_cast<uint2*>(dst + i) = make_uint2(a, b);
+    } else {
+        for (size_t k = i; k < n && k < i + 4; ++k) dst[k] = gdn_f32_to_bf16_rn(src[k]);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_gdn_state_bf16_to_f32_layers(
+    const float* __restrict__ src, const int32_t* __restrict__ parity, float* __restrict__ dst,
+    size_t ssm_elems, size_t layer_stride) {
+    const size_t layer = (size_t) blockIdx.y;
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= layer_stride) return;
+    const float* s_row = src + layer * layer_stride;
+    float* d_row = dst + layer * layer_stride;
+    if (idx < ssm_elems) {
+        const int par = parity ? (parity[layer] & 1) : 0;
+        const uint16_t* sb = reinterpret_cast<const uint16_t*>(s_row) + (size_t) par * ssm_elems;
+        d_row[idx] = gdn_bf16_to_f32_fast(sb[idx]);
+    } else {
+        d_row[idx] = s_row[idx];
+    }
+}
+
+__global__ void __launch_bounds__(256) k_gdn_state_f32_to_bf16_layers(
+    const float* __restrict__ src, float* __restrict__ dst, int32_t* __restrict__ parity,
+    size_t ssm_elems, size_t layer_stride) {
+    const size_t layer = (size_t) blockIdx.y;
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx == 0 && parity != nullptr) parity[layer] = 0;
+    if (idx >= layer_stride) return;
+    const float* s_row = src + layer * layer_stride;
+    float* d_row = dst + layer * layer_stride;
+    if (idx < ssm_elems) {
+        uint16_t* db = reinterpret_cast<uint16_t*>(d_row);
+        db[idx] = gdn_f32_to_bf16_rn(s_row[idx]);
+        db[ssm_elems + idx] = 0u;
+    } else {
+        d_row[idx] = s_row[idx];
+    }
+}
+#endif
+
 #if !defined(__HIPCC__)
 // Deferred recurrence is an experimental rank-one expansion: it preserves FP32 storage but changes rounding.
 // Each CTA owns one (slot, head), including its counter. No host-side phase decision enters graph capture.
@@ -1985,7 +2303,7 @@ void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, 
                         const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y,
                         int h_k, int h_v, const int32_t* n_keep_one, int cap_runs, void* stream,
 #ifdef STRATA_Q4_OPT
-                        void* xq_out, int t_out_begin, bool inline_commit) {
+                        void* xq_out, int t_out_begin, bool inline_commit, bool bf16_state) {
 #else
                         void* xq_out, int t_out_begin) {
 #endif
@@ -1993,6 +2311,27 @@ void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, 
     const dim3 g1((unsigned) h_v, (unsigned) cap_runs), b1(S, RG);
     const bool keep = n_keep_one != nullptr;
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+#ifdef STRATA_Q4_OPT
+    if (bf16_state) {
+        if (xq) {
+            if (keep)
+                gdn_step_norm_meta_bf16_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                    meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep_one, t_out_begin, xq, 0);
+            else
+                gdn_step_norm_meta_bf16_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                    meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr, t_out_begin, xq, 1);
+        } else {
+            if (keep)
+                gdn_step_norm_meta_bf16_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                    meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep_one, 0, nullptr, 0);
+            else
+                gdn_step_norm_meta_bf16_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                    meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr, 0, nullptr, 1);
+        }
+        check("gdn_step_norm_meta (bf16)");
+        return;
+    }
+#endif
     if (xq) {
         if (keep)
             gdn_step_norm_multi_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
@@ -2041,7 +2380,7 @@ bool gdn_commit_layers_meta(const BatchCommitMeta* cmeta, const SlotGdnPtrs* slo
                             const float* dc_gate, const float* dc_beta, const int32_t* commitd_base, int64_t CB,
 #ifdef STRATA_Q4_OPT
                             int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream,
-                            bool inline_commit) {
+                            bool inline_commit, bool bf16_state) {
 #else
                             int conv_channels, int h_k, int h_v, int n_max, int cap_runs, void* stream) {
 #endif
@@ -2060,6 +2399,14 @@ bool gdn_commit_layers_meta(const BatchCommitMeta* cmeta, const SlotGdnPtrs* slo
                                          256, 0, st>>>(
         cmeta, slot_gdn_table, n_slots, (long long) gdn0, (long long) R, dc_qkv, conv_channels, commitd_base,
         (long long) CB);
+#ifdef STRATA_Q4_OPT
+    if (bf16_state) {
+        gdn_step_commit_layers_meta_bf16_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) (n_gdn_stage * cap_runs)),
+                                                  dim3(32, RG), 0, st>>>(
+            cmeta, slot_gdn_table, n_slots, (int) n_gdn_stage, (long long) gdn0, (long long) R, dc_h, dc_gate, dc_beta,
+            conv_channels, h_k, h_v, commitd_base, (long long) CB, 1);
+    } else
+#endif
     gdn_step_commit_layers_meta_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) (n_gdn_stage * cap_runs)), dim3(32, RG),
                                          0, st>>>(
         cmeta, slot_gdn_table, n_slots, (int) n_gdn_stage, (long long) gdn0, (long long) R, dc_h, dc_gate, dc_beta,
@@ -2175,7 +2522,12 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
+#ifdef STRATA_Q4_OPT
+                       int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream,
+                       int32_t* bf16_parity, bool bf16_state) {
+#else
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
+#endif
     // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here
     static const bool per_layer = [] {
         const char* sp = std::getenv("STRATA_GDN_SPLIT");
@@ -2190,6 +2542,13 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
         state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
+#ifdef STRATA_Q4_OPT
+    if (bf16_state) {
+        gdn_step_commit_layers_bf16_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+            state, (long long) state_stride, bf16_parity, h, (long long) h_stride, conv_channels, gate, beta,
+            (long long) gb_stride, h_k, h_v, n_keep);
+    } else
+#endif
     gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
         state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
         n_keep);
@@ -2317,8 +2676,43 @@ void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_c
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
+#ifdef STRATA_Q4_OPT
+                         const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out,
+                         int32_t* bf16_parity, bool bf16_state) {
+#else
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
+#endif
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
+#ifdef STRATA_Q4_OPT
+    if (bf16_state) {
+        if (!state || !h || !gate || !beta || !z || !gamma || !y || n_tok < 1 || n_tok > kVerifyLongT || h_k <= 0 || h_v % h_k) {
+            std::fprintf(stderr, "gdn_step_norm_multi (bf16): invalid arguments\n");
+            std::exit(1);
+        }
+        if (n_keep != nullptr && t_out_begin >= n_tok) {
+            gdn_step_commit_bf16_kernel<<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+                state, bf16_parity, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
+            check("gdn_step_commit (bf16)");
+            return;
+        }
+        const dim3 g1((unsigned) h_v), b1(S, RG);
+        const bool all_out = n_keep == nullptr && t_out_begin <= 0;
+        if (xq && t_out_begin < n_tok) {
+            if (all_out) gdn_step_norm_single_bf16_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, bf16_parity, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq);
+            else gdn_step_norm_single_bf16_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, bf16_parity, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, xq);
+        } else if (all_out) {
+            gdn_step_norm_single_bf16_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, bf16_parity, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, nullptr);
+        } else {
+            gdn_step_norm_single_bf16_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, bf16_parity, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
+        }
+        check("gdn_step_norm_multi (bf16)");
+        return;
+    }
+#endif
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
     static const int split_min_t = [] {
@@ -4411,6 +4805,49 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
     }
     return true;
 #endif
+}
+#endif
+
+
+#ifdef STRATA_Q4_OPT
+void gdn_state_bf16_to_f32_inplace(float* state, const int32_t* parity, uint16_t* scratch_bf16,
+                                   int64_t ssm_elems, void* stream) {
+    if (!state || !scratch_bf16 || ssm_elems <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    const unsigned blocks = (unsigned) (((size_t) ssm_elems + 1023u) / 1024u);
+    k_gdn_bf16_copy_active<<<blocks, 256, 0, st>>>(state, parity, scratch_bf16, (size_t) ssm_elems);
+    k_gdn_bf16_to_f32<<<blocks, 256, 0, st>>>(scratch_bf16, state, (size_t) ssm_elems);
+    check("gdn_state_bf16_to_f32_inplace");
+}
+
+void gdn_state_f32_to_bf16_inplace(float* state, int32_t* parity, uint16_t* scratch_bf16,
+                                   int64_t ssm_elems, void* stream) {
+    if (!state || !scratch_bf16 || ssm_elems <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    const unsigned blocks = (unsigned) (((size_t) ssm_elems + 1023u) / 1024u);
+    k_gdn_f32_to_bf16_reset_par<<<blocks, 256, 0, st>>>(state, scratch_bf16, parity, (size_t) ssm_elems);
+    cudaMemcpyAsync(state, scratch_bf16, (size_t) ssm_elems * sizeof(uint16_t), cudaMemcpyDeviceToDevice, st);
+    check("gdn_state_f32_to_bf16_inplace");
+}
+
+void gdn_state_bf16_to_f32_copy(const float* src_gdn_state, const int32_t* parity, float* dst_f32_gdn_state,
+                                int64_t n_layers, int64_t ssm_elems, int64_t layer_stride_floats, void* stream) {
+    if (!src_gdn_state || !dst_f32_gdn_state || n_layers <= 0 || layer_stride_floats <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    const dim3 grid((unsigned) (((size_t) layer_stride_floats + 255u) / 256u), (unsigned) n_layers);
+    k_gdn_state_bf16_to_f32_layers<<<grid, 256, 0, st>>>(
+        src_gdn_state, parity, dst_f32_gdn_state, (size_t) ssm_elems, (size_t) layer_stride_floats);
+    check("gdn_state_bf16_to_f32_copy");
+}
+
+void gdn_state_f32_to_bf16_copy(const float* src_f32_gdn_state, float* dst_gdn_state, int32_t* parity,
+                                int64_t n_layers, int64_t ssm_elems, int64_t layer_stride_floats, void* stream) {
+    if (!src_f32_gdn_state || !dst_gdn_state || n_layers <= 0 || layer_stride_floats <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    const dim3 grid((unsigned) (((size_t) layer_stride_floats + 255u) / 256u), (unsigned) n_layers);
+    k_gdn_state_f32_to_bf16_layers<<<grid, 256, 0, st>>>(
+        src_f32_gdn_state, dst_gdn_state, parity, (size_t) ssm_elems, (size_t) layer_stride_floats);
+    check("gdn_state_f32_to_bf16_copy");
 }
 #endif
 

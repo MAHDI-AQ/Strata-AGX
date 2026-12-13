@@ -1,5 +1,8 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -71,6 +74,10 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     uint64_t n = 0;
     if (!slim_serve_scratch) n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+#ifdef STRATA_Q4_OPT
+    if (q4_gdn_state_bf16_enabled() && gdn_n > 0)
+        n += align_up((uint64_t) gdn_n * sizeof(int32_t), SESSION_STATE_ALIGN);
+#endif
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, !share_rope) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
@@ -125,6 +132,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     }
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+#ifdef STRATA_Q4_OPT
+    if (q4_gdn_state_bf16_enabled() && s.gdn_alloc > 0)
+        s.gdn_bf16_parity = (int32_t*) take((uint64_t) s.gdn_alloc * sizeof(int32_t));
+    else
+        s.gdn_bf16_parity = nullptr;
+#endif
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
@@ -190,6 +203,9 @@ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::st
         }
         return true;
     }
+#ifdef STRATA_Q4_OPT
+    if (q4_gdn_state_bf16_enabled()) return true;
+#endif
     if (gdn_alloc == 0) return true;
     int current_device = -1;
     if (cudaGetDevice(&current_device) != cudaSuccess || current_device != device) {
@@ -295,6 +311,10 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     }
     // every owned GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+#ifdef STRATA_Q4_OPT
+    if (s.gdn_bf16_parity != nullptr && s.gdn_alloc > 0)
+        cudaMemsetAsync(s.gdn_bf16_parity, 0, (size_t) s.gdn_alloc * sizeof(int32_t), cs);
+#endif
     if (!s.reset_gdn_deferred(stream)) { std::fprintf(stderr, "session_zero: deferred GDN reset failed\n"); std::abort(); }
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);

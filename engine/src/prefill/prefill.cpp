@@ -34,6 +34,7 @@
 #include "strata/core/rdna23_opt.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 #include <cuda_runtime.h>
@@ -1790,6 +1791,10 @@ struct Prefill::Impl {
     // GDN
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
     uint16_t* y_h = nullptr;
+#ifdef STRATA_Q4_OPT
+    uint16_t* gdn_bf16_scratch = nullptr;
+    size_t gdn_bf16_scratch_elems = 0;
+#endif
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
     uint16_t* attn_h = nullptr;
@@ -2228,6 +2233,9 @@ void Prefill::release() {
     if (impl_->q8_hand_dev_owned && impl_->q8_hand_dev) { (void) cudaFree(impl_->q8_hand_dev); }
     impl_->q8_hand_dev = nullptr;
     if (impl_->q8_hand_in_dev) { (void) cudaFree(impl_->q8_hand_in_dev); impl_->q8_hand_in_dev = nullptr; }
+#endif
+#ifdef STRATA_Q4_OPT
+    if (impl_->gdn_bf16_scratch) { (void) cudaFree(impl_->gdn_bf16_scratch); impl_->gdn_bf16_scratch = nullptr; impl_->gdn_bf16_scratch_elems = 0; }
 #endif
     if (impl_->fp8_hand_payload_dev) { (void) cudaFree(impl_->fp8_hand_payload_dev); impl_->fp8_hand_payload_dev = nullptr; }
     if (impl_->fp8_hand_scales_dev) { (void) cudaFree(impl_->fp8_hand_scales_dev); impl_->fp8_hand_scales_dev = nullptr; }
@@ -6522,12 +6530,36 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pt.mark(kPfGdnRec, cs);
+#ifdef STRATA_Q4_OPT
+                    const bool bf16_st = core::q4_gdn_state_bf16_enabled() && ss.gdn_bf16_parity != nullptr;
+                    const int64_t ssm_elems_bf16 = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+#ifdef STRATA_WITH_LOOP
+                    int32_t* bf16_par = bf16_st ? (ss.gdn_bf16_parity + (size_t) (gi - ss.gdn_ord0)) : nullptr;
+#else
+                    int32_t* bf16_par = bf16_st ? (ss.gdn_bf16_parity + (size_t) (gdn_index - ss.gdn_ord0)) : nullptr;
+#endif
+                    if (bf16_st) {
+                        if (m.gdn_bf16_scratch_elems < (size_t) ssm_elems_bf16) {
+                            if (m.gdn_bf16_scratch) (void) cudaFree(m.gdn_bf16_scratch);
+                            if (cudaMalloc((void**) &m.gdn_bf16_scratch, (size_t) ssm_elems_bf16 * sizeof(uint16_t)) != cudaSuccess) {
+                                err = "prefill: STRATA_QWEN4_GDN_STATE_BF16 scratch allocation failed"; return false;
+                            }
+                            m.gdn_bf16_scratch_elems = (size_t) ssm_elems_bf16;
+                        }
+                        kernels::gdn_state_bf16_to_f32_inplace(state, bf16_par, m.gdn_bf16_scratch, ssm_elems_bf16, m.cs);
+                    }
+#endif
                     if (fused_gdn) {
                     } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
                         gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs);
                     else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
+#ifdef STRATA_Q4_OPT
+                    if (bf16_st) {
+                        kernels::gdn_state_f32_to_bf16_inplace(state, bf16_par, m.gdn_bf16_scratch, ssm_elems_bf16, m.cs);
+                    }
+#endif
                     pt.mark(kPfGdnOut, cs);
 #ifdef STRATA_WITH_LOOP
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
@@ -12323,8 +12355,39 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                             gdn_conv_ragged(gd, m.qkv, (const float*) wc->data, m.hbuf, Sn, EPS, cs);
                             pt.mark(kPfGdnRec, cs);
+#ifdef STRATA_Q4_OPT
+                            const bool bf16_lm = core::q4_gdn_state_bf16_enabled();
+                            const int64_t ssm_elems_lm = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                            if (bf16_lm && m.gdn_bf16_scratch_elems < (size_t) ssm_elems_lm) {
+                                if (m.gdn_bf16_scratch) (void) cudaFree(m.gdn_bf16_scratch);
+                                if (cudaMalloc((void**) &m.gdn_bf16_scratch, (size_t) ssm_elems_lm * sizeof(uint16_t)) != cudaSuccess) {
+                                    err = "prefill: STRATA_QWEN4_GDN_STATE_BF16 scratch allocation failed"; return false;
+                                }
+                                m.gdn_bf16_scratch_elems = (size_t) ssm_elems_lm;
+                            }
+                            if (bf16_lm) {
+                                for (int64_t c = 0; c < nc; ++c) {
+                                    core::SessionState* ssg = ss_of((size_t) subs[(size_t) c].seg);
+                                    if (ssg->gdn_bf16_parity != nullptr) {
+                                        int32_t* par = ssg->gdn_bf16_parity + (size_t) (gdn_index - ssg->gdn_ord0);
+                                        kernels::gdn_state_bf16_to_f32_inplace(gd.state[c], par, m.gdn_bf16_scratch, ssm_elems_lm, cs);
+                                    }
+                                }
+                            }
+#endif
                             gdn_rec_ragged(gd, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h,
                                            Sn, cs);
+#ifdef STRATA_Q4_OPT
+                            if (bf16_lm) {
+                                for (int64_t c = 0; c < nc; ++c) {
+                                    core::SessionState* ssg = ss_of((size_t) subs[(size_t) c].seg);
+                                    if (ssg->gdn_bf16_parity != nullptr) {
+                                        int32_t* par = ssg->gdn_bf16_parity + (size_t) (gdn_index - ssg->gdn_ord0);
+                                        kernels::gdn_state_f32_to_bf16_inplace(gd.state[c], par, m.gdn_bf16_scratch, ssm_elems_lm, cs);
+                                    }
+                                }
+                            }
+#endif
                         } else {
                             for (int64_t c = 0; c < nc; ++c) {
                                 const LmSub& sub = subs[(size_t) c];
@@ -12333,9 +12396,29 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 float* state = ssg->gdn_state + (size_t) (gdn_index - ssg->gdn_ord0) * gdn_floats;
                                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                                 gdn_conv(conv, m.qkv + t0 * C, (const float*) wc->data, m.hbuf + t0 * C, T, EPS, cs);
+#ifdef STRATA_Q4_OPT
+                                const bool bf16_lm = core::q4_gdn_state_bf16_enabled() && ssg->gdn_bf16_parity != nullptr;
+                                const int64_t ssm_elems_lm = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                                int32_t* par_lm = bf16_lm ? (ssg->gdn_bf16_parity + (size_t) (gdn_index - ssg->gdn_ord0)) : nullptr;
+                                if (bf16_lm) {
+                                    if (m.gdn_bf16_scratch_elems < (size_t) ssm_elems_lm) {
+                                        if (m.gdn_bf16_scratch) (void) cudaFree(m.gdn_bf16_scratch);
+                                        if (cudaMalloc((void**) &m.gdn_bf16_scratch, (size_t) ssm_elems_lm * sizeof(uint16_t)) != cudaSuccess) {
+                                            err = "prefill: STRATA_QWEN4_GDN_STATE_BF16 scratch allocation failed"; return false;
+                                        }
+                                        m.gdn_bf16_scratch_elems = (size_t) ssm_elems_lm;
+                                    }
+                                    kernels::gdn_state_bf16_to_f32_inplace(state, par_lm, m.gdn_bf16_scratch, ssm_elems_lm, cs);
+                                }
+#endif
                                 gdn_recurrence(state, m.hbuf + t0 * C, m.gate + t0 * HV, m.beta + t0 * HV,
                                                m.z + t0 * ZV, (const float*) wnm->data, EPS, m.y + t0 * ZV,
                                                m.y_h + t0 * ZV, T, cs);
+#ifdef STRATA_Q4_OPT
+                                if (bf16_lm) {
+                                    kernels::gdn_state_f32_to_bf16_inplace(state, par_lm, m.gdn_bf16_scratch, ssm_elems_lm, cs);
+                                }
+#endif
                             }
                         }
                         pt.mark(kPfGdnOut, cs);
@@ -13004,8 +13087,28 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
                         if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
                         pt.mark(kPfGdnRec, cs);
+#ifdef STRATA_Q4_OPT
+                        const bool bf16_p = core::q4_gdn_state_bf16_enabled() && ssp->gdn_bf16_parity != nullptr;
+                        const int64_t ssm_elems_p = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        int32_t* par_p = bf16_p ? (ssp->gdn_bf16_parity + (size_t) (gdn_index - ssp->gdn_ord0)) : nullptr;
+                        if (bf16_p) {
+                            if (m.gdn_bf16_scratch_elems < (size_t) ssm_elems_p) {
+                                if (m.gdn_bf16_scratch) (void) cudaFree(m.gdn_bf16_scratch);
+                                if (cudaMalloc((void**) &m.gdn_bf16_scratch, (size_t) ssm_elems_p * sizeof(uint16_t)) != cudaSuccess) {
+                                    err = "prefill: STRATA_QWEN4_GDN_STATE_BF16 scratch allocation failed"; return false;
+                                }
+                                m.gdn_bf16_scratch_elems = (size_t) ssm_elems_p;
+                            }
+                            kernels::gdn_state_bf16_to_f32_inplace(state, par_p, m.gdn_bf16_scratch, ssm_elems_p, cs);
+                        }
+#endif
                         if (!fused_gdn)
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+#ifdef STRATA_Q4_OPT
+                        if (bf16_p) {
+                            kernels::gdn_state_f32_to_bf16_inplace(state, par_p, m.gdn_bf16_scratch, ssm_elems_p, cs);
+                        }
+#endif
                         pt.mark(kPfGdnOut, cs);
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
                         ++gdn_index;

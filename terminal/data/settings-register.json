@@ -84914,6 +84914,72 @@
       "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): skip the redundant duplicate attn_v.weight and attn_q.weight GEMM launches in QSA prefill (engine/src/prefill/prefill.cpp), keeping the initial FP8-ticketed projections and eliminating 20 duplicate dense GEMMs per prefill chunk.",
       "retire_after": "",
       "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_GDN_STATE_BF16",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 89,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "q4lite",
+      "note": "q4_lite (STRATA_Q4_OPT): store GDN recurrent state as double-buffered (ping-pong) BF16 (2 x 1 MiB = 0 VRAM delta, FP32 accumulation inside step/commit kernels; skips state DRAM on full speculative acceptance; FP32 interop at prefill/checkpoint boundaries; default 0).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_MTP_HC_Q8",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 81,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "q4lite",
+      "note": "q4_lite (STRATA_Q4_OPT): quantize mtp-rt-blk40 BF16 hyper-connection down/up matrices to Q8_0 on device at load so fused_gr_read_multi dispatches gr_down_q8_fast + gr_up_q8_tc (default 0).",
+      "retire_after": "",
+      "retired_in": ""
     }
   ],
   "launch_settings": [

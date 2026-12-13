@@ -34,6 +34,9 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+#ifdef STRATA_Q4_OPT
+    int32_t* gdn_bf16_parity = nullptr; ///< STRATA_QWEN4_GDN_STATE_BF16=1: per-layer ping-pong half selector (0 or 1)
+#endif
     // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
     void* gdn_defer = nullptr;
     std::shared_ptr<void> gdn_defer_owner;

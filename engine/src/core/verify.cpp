@@ -2708,11 +2708,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         keep_rows ? one_ : nullptr, cap_runs, cs,
 #ifdef STRATA_Q4_OPT
                         (g_qfuse() && gdn_norm_qfuse_on) ? (void*) xq_ : nullptr, tb,
-                        strata::core::q4_gdn_inline_commit() && !keep_rows);
+                        strata::core::q4_gdn_inline_commit() && !keep_rows,
+                        strata::core::q4_gdn_state_bf16_enabled());
 #else
                         (g_qfuse() && gdn_norm_qfuse_on) ? (void*) xq_ : nullptr, tb);
 #endif
                 } else if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 &&
+#ifdef STRATA_Q4_OPT
+                    !strata::core::q4_gdn_state_bf16_enabled() &&
+#endif
                     (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kVerifyMaxT : te - tb <= 8)) {
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
@@ -2781,7 +2785,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         gdn_step_norm_multi(stx, hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
                                             beta + (size_t) first * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
+#ifdef STRATA_Q4_OPT
+                                            (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0, nullptr,
+                                            sx.gdn_bf16_parity ? (sx.gdn_bf16_parity + (size_t) (gi - sx.gdn_ord0)) : nullptr,
+                                            strata::core::q4_gdn_state_bf16_enabled());
+#else
                                             (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
+#endif
                     }
                 } else
 #if !defined(STRATA_GPU_METAL)
@@ -2796,7 +2806,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 {
                     ss.flush_gdn_deferred_layer(gi, cs);
                     gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+#ifdef STRATA_Q4_OPT
+                                        (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr,
+                                        ss.gdn_bf16_parity ? (ss.gdn_bf16_parity + (size_t) (gi - ss.gdn_ord0)) : nullptr,
+                                        strata::core::q4_gdn_state_bf16_enabled());
+#else
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+#endif
                 }
                 stamp(l, 6, grp);
                 const bool did_qfuse = g_qfuse() && (batch_meta_collapsed_ ? gdn_norm_qfuse_on : (!batch_rec_ || gdn_q_done));
@@ -4889,7 +4905,13 @@ bool Verifier::capture_commit(std::string& err) {
                     (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
                     MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
+#ifdef STRATA_Q4_OPT
+                    (int) n_gdn, commit_, cs_,
+                    ss.gdn_bf16_parity ? (ss.gdn_bf16_parity + (size_t) (gdn_index - ss.gdn_ord0)) : nullptr,
+                    strata::core::q4_gdn_state_bf16_enabled());
+#else
                     (int) n_gdn, commit_, cs_);
+#endif
         }
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
@@ -4969,7 +4991,17 @@ bool Verifier::capture_commit(std::string& err) {
                                     beta_L_ + (size_t) gdn_index * MT * HV, z_, (const float*) wnm->data, EPS, y_dummy_,
 #endif
                                     (int) g.ssm_k_heads, (int) HV, (int) MT, commit_, cs_,
+#ifdef STRATA_Q4_OPT
+                                    (int) MT, nullptr,
+#ifdef STRATA_WITH_LOOP
+                                    ss.gdn_bf16_parity ? (ss.gdn_bf16_parity + (size_t) (gi - ss.gdn_ord0)) : nullptr,
+#else
+                                    ss.gdn_bf16_parity ? (ss.gdn_bf16_parity + (size_t) (gdn_index - ss.gdn_ord0)) : nullptr,
+#endif
+                                    strata::core::q4_gdn_state_bf16_enabled());   // S26: t_out_begin = MT - the replay's outputs (y_dummy_) are never read
+#else
                                     (int) MT);   // S26: t_out_begin = MT - the replay's outputs (y_dummy_) are never read
+#endif
                 ++gdn_index;
             } else {
 #ifdef STRATA_WITH_LOOP
@@ -6585,7 +6617,12 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             for (int si = 0; si < S; ++si) {
                 SessionState& sx = *slots_[(size_t) si];
                 float* stp = sx.gdn_state + (size_t) (gdn0 + lgi - sx.gdn_ord0) * gdn_floats;
+#ifdef STRATA_Q4_OPT
+                int32_t* parp = sx.gdn_bf16_parity ? (sx.gdn_bf16_parity + (size_t) (gdn0 + lgi - sx.gdn_ord0)) : nullptr;
+                h_gdn[(size_t) lgi * S + si] = {stp, stp + ssm_state_floats, parp, 0};
+#else
                 h_gdn[(size_t) lgi * S + si] = {stp, stp + ssm_state_floats};
+#endif
             }
         }
         std::vector<strata::kernels::SlotQsaPtrs> h_qsa((size_t) std::max(n_qsa, 1) * S);
@@ -6840,6 +6877,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     ++n_gdn_grp;
                 }
                 bool grp_commit = g_batch_gdn_groups && n_gdn_grp > 0 && n_gdn_grp <= strata::kernels::kVerifyMaxT;
+#ifdef STRATA_Q4_OPT
+                if (strata::core::q4_gdn_state_bf16_enabled()) grp_commit = false;
+#endif
                 if (grp_commit && !nv8211_batch_wide()) {   // REVIEW-NV M3: 0.1.75.1 grouped only one-row runs, at most 8
                     grp_commit = S <= 8;
                     for (int t = 1; grp_commit && t < S; ++t) grp_commit = rows[t] != rows[t - 1];
@@ -6872,7 +6912,13 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                         z_ + (size_t) first * ZV, (const float*) wnm->data, EPS,
                                         y_dummy_ + (size_t) first * ZV, (int) g.ssm_k_heads,
                                         (int) HV, t - first, keep, cs_,
+#ifdef STRATA_Q4_OPT
+                                        t - first > 1 ? t - first : 0, nullptr,
+                                        sx.gdn_bf16_parity ? (sx.gdn_bf16_parity + (size_t) (gdn_index - sx.gdn_ord0)) : nullptr,
+                                        strata::core::q4_gdn_state_bf16_enabled());   // a 1-row group keeps the 0.1.39 kernel
+#else
                                         t - first > 1 ? t - first : 0);   // a 1-row group keeps the 0.1.39 kernel
+#endif
                 }
                 if (gg.n > 0)
                     gdn_step_norm_groups(gg, h_L_ + (size_t) gdn_index * MT * C, (int) C,
@@ -7116,7 +7162,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                                 R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
 #ifdef STRATA_Q4_OPT
                                                 (int) g.ssm_k_heads, (int) HV, cap_S, cap_runs, cs_,
-                                                strata::core::q4_gdn_inline_commit())) {
+                                                strata::core::q4_gdn_inline_commit(),
+                                                strata::core::q4_gdn_state_bf16_enabled())) {
 #else
                                                 (int) g.ssm_k_heads, (int) HV, cap_S, cap_runs, cs_)) {
 #endif
@@ -7173,7 +7220,13 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                             dc_qkv_ + (size_t) row0 * C, R * C,
                             dc_h_ + (size_t) row0 * C, R * C,
                             dc_gate_ + (size_t) row0 * HV, dc_beta_ + (size_t) row0 * HV, R * HV,
+#ifdef STRATA_Q4_OPT
+                            (int) C, (int) g.ssm_k_heads, (int) HV, n_tok, n_gdn, keep, cs_,
+                            sx.gdn_bf16_parity ? (sx.gdn_bf16_parity + (size_t) (gdn0 - sx.gdn_ord0)) : nullptr,
+                            strata::core::q4_gdn_state_bf16_enabled());
+#else
                             (int) C, (int) g.ssm_k_heads, (int) HV, n_tok, n_gdn, keep, cs_);
+#endif
                         if (!gdn_ok) {
                             // batched kernel refused (STRATA_GDN_SPLIT, STRATA_GDN_COMMIT_SPLIT=0, STRATA_DBG_GDN)
                             int64_t gi = gdn0;
@@ -7190,7 +7243,13 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                                     dc_gate_ + (size_t) row * HV, dc_beta_ + (size_t) row * HV,
                                                     z_ + (size_t) first * ZV, (const float*) wnm->data, EPS,
                                                     y_dummy_ + (size_t) first * ZV, (int) g.ssm_k_heads, (int) HV,
+#ifdef STRATA_Q4_OPT
+                                                    n_tok, keep, cs_, n_tok > 1 ? n_tok : 0, nullptr,
+                                                    sx.gdn_bf16_parity ? (sx.gdn_bf16_parity + (size_t) (gi - sx.gdn_ord0)) : nullptr,
+                                                    strata::core::q4_gdn_state_bf16_enabled());
+#else
                                                     n_tok, keep, cs_, n_tok > 1 ? n_tok : 0);
+#endif
                                 ++gi;
                             }
                         }
@@ -7268,7 +7327,13 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                             dc_beta_ + (size_t) row * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_dummy_ + (size_t) first * ZV,
                                             (int) g.ssm_k_heads, (int) HV, t - first, keep, cs_,
+#ifdef STRATA_Q4_OPT
+                                            t - first > 1 ? t - first : 0, nullptr,
+                                            sx.gdn_bf16_parity ? (sx.gdn_bf16_parity + (size_t) (gdn_index - sx.gdn_ord0)) : nullptr,
+                                            strata::core::q4_gdn_state_bf16_enabled());
+#else
                                             t - first > 1 ? t - first : 0);
+#endif
                     }
                     ++gdn_index;
                 } else {
