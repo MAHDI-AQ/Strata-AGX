@@ -866,6 +866,15 @@ inline bool pf_pipeline_overlap_enabled() {
 inline bool pf_pool_barriers_enabled() {
     return strata::core::q4_opt_enabled() && env_exactly_1("STRATA_QWEN4_PF_POOL_BARRIERS");
 }
+inline int64_t pf_micro_chunk_size() {
+    if (!strata::core::q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_QWEN4_PF_MICRO_CHUNK");
+    if (!v || !*v) return 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed <= 0) return 0;
+    return static_cast<int64_t>(parsed);
+}
 #endif
 inline bool lm_handoff_bf16_enabled() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
@@ -5331,6 +5340,27 @@ bool Prefill::sync_compute_stream(std::string& err) {
     }
     return true;
 }
+
+int64_t Prefill::pf_micro_chunk_env() {
+    return pf_micro_chunk_size();
+}
+
+int64_t Prefill::resolve_pf_micro_chunk(int64_t n, int64_t chunk_size, int64_t micro_chunk,
+                                        bool is_first, bool has_next,
+                                        bool fused_bufs, int64_t stream_all_min_tok, int64_t tail_room_tok) {
+    if (!is_first || !has_next || micro_chunk <= 0 || chunk_size <= 0) return chunk_size;
+    if (n < 4096) return chunk_size;
+    if (micro_chunk >= chunk_size) return chunk_size;
+    const int64_t eff = std::min(chunk_size, micro_chunk);
+    if (fused_bufs) {
+        const int64_t rem = n % eff;
+        if ((eff < stream_all_min_tok && eff > tail_room_tok) ||
+            (rem > 0 && rem < stream_all_min_tok && rem > tail_room_tok)) {
+            return chunk_size;
+        }
+    }
+    return eff;
+}
 #endif
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
@@ -5439,6 +5469,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         return false;
     }
     const int64_t planned_C = forced > 0 ? 0 : plan_chunk(n);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const int64_t base_C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
+    const int64_t micro_cfg = pf_micro_chunk_size();
+    const int64_t C = resolve_pf_micro_chunk(n, base_C, micro_cfg, is_first, next_ != nullptr,
+                                             m.fused_bufs, stream_all_min(), tail_room());
+    const bool micro_chunked = (C < base_C);
+    if (micro_chunked) {
+        static std::atomic<bool> pf_micro_logged{false};
+        if (!pf_micro_logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "strata prefill: PP4 micro-chunking enabled (STRATA_QWEN4_PF_MICRO_CHUNK=%lld, chunk %lld -> %lld)\n",
+                         (long long) micro_cfg, (long long) base_C, (long long) C);
+        }
+    }
+    if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
+    const bool single_chunk = is_first ? ((forced > 0 && !micro_chunked) ? forced_single : n <= C) : single_chunk_;
+    // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
+    // pool would decide which experts the CPU computed (other bits) - timing, where the chunks are a function of n
+    const bool pipe_chunked = is_first ? (micro_chunked || (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T)))
+                                                  : pipe_chunked_;
+#else
     const int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
     const bool single_chunk = is_first ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
@@ -5446,6 +5496,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // pool would decide which experts the CPU computed (other bits) - timing, where the chunks are a function of n
     const bool pipe_chunked = is_first ? (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T))
                                                   : pipe_chunked_;
+#endif
 #ifdef STRATA_WITH_LOOP
     const bool helped = single_chunk && cyc_vis_ == nullptr && bind_stage_helper(n);
 #else

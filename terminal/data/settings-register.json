@@ -70614,6 +70614,34 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_PF_MICRO_CHUNK",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 871,
+          "backend": "cuda",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (q4_lite CUDA, default 0): PP4 pipeline micro-chunk size (e.g. 2048) applied in Prefill::run_impl on stage 0 when n >= 4096 and multi-stage PP is active. Slices chunk_size to min(chunk_size, micro_chunk) without altering init()/carve() max_chunk VRAM allocation (0 B delta, W8_CACHE freeze and Suite A n < 4096 untouched, 0-ULP bitwise).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_PF_PIPELINE_OVERLAP",
       "backends": [
         "cuda"
