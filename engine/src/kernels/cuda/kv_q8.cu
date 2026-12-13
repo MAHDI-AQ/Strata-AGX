@@ -208,6 +208,59 @@ __global__ void kv_append_q8_pair_ctrl_kernel(const PairChainCtrl* __restrict__ 
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
     }
 }
+
+#ifdef STRATA_Q4_OPT
+__global__ void kv_append_q8_quad_ctrl_kernel(const QuadChainCtrl* __restrict__ ctrl, int slot_mode,
+                                              const int32_t* __restrict__ step, const float* __restrict__ kcur,
+                                              const float* __restrict__ vcur, int kv_heads, int head_dim, int page_size,
+                                              int step_stride, int cur_stride) {
+    const int j = (int) blockIdx.z >> 1;
+    const int lim = slot_mode == 1 ? ctrl->n_slots : ctrl->T_total;
+    if (j >= lim) return;
+    int s_idx = 0;
+    if (slot_mode == 1) {
+        s_idx = j;
+    } else {
+        if (j >= ctrl->off[3] && ctrl->n_slots > 3) s_idx = 3;
+        else if (j >= ctrl->off[2] && ctrl->n_slots > 2) s_idx = 2;
+        else if (j >= ctrl->off[1] && ctrl->n_slots > 1) s_idx = 1;
+    }
+    const QsaAttnPools& p = ctrl->st_pools[s_idx];
+    const KvHostPools& host = ctrl->host[s_idx];
+    step += (size_t) j * step_stride;
+    kcur += (size_t) j * cur_stride;
+    vcur += (size_t) j * cur_stride;
+    const long long pos = (long long) __ldg(step + kStepPos);
+    const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
+    const bool is_v = (blockIdx.z & 1) == 1;
+    const int groups = head_dim / KV_Q8_GROUP;
+    const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
+    float a = fabsf(x);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    __shared__ float warp_max[2];
+    if ((t & 31) == 0) warp_max[t >> 5] = a;
+    __syncthreads();
+    const float amax = fmaxf(warp_max[0], warp_max[1]);
+    const uint16_t sbits = f16_from_f32(amax / 127.0f);
+    const float sf = f32_from_f16(sbits);
+    int q = 0;
+    if (sf > 0.0f) {
+        q = __float2int_rn(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    const long long page = (long long) p.page_table[pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        const_cast<int8_t*>(is_v ? p.v_q : p.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) const_cast<uint16_t*>(is_v ? p.v_scale : p.k_scale)[row * groups + g] = sbits;
+    }
+    if (host.k_q != nullptr) {
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+        if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+    }
+}
+#endif
 template <bool MULTI = false>
 __global__ void kv_append_q8_kernel(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                                     const int32_t* table, const int32_t* step, const float* kcur, const float* vcur,
@@ -460,5 +513,19 @@ void kv_append_q8_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const int3
         cur_stride);
     check("kv_append_q8_pair_ctrl launch");
 }
+
+#ifdef STRATA_Q4_OPT
+void kv_append_q8_quad_ctrl(const QuadChainCtrl* ctrl, int slot_mode, const int32_t* step, int step_stride,
+                            const float* kcur, const float* vcur, int cur_stride, int cap_S, const QsaShapes& s,
+                            void* stream) {
+    validate(s, "kv_append_q8_quad_ctrl");
+    if (cap_S < 1 || !ctrl) return;
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / KV_Q8_GROUP), (unsigned) (2 * cap_S));
+    kv_append_q8_quad_ctrl_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
+        ctrl, slot_mode, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, step_stride,
+        cur_stride);
+    check("kv_append_q8_quad_ctrl launch");
+}
+#endif
 
 }  // namespace strata::kernels

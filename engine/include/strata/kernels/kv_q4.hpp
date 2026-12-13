@@ -20,6 +20,9 @@ namespace strata::kernels {
 struct BatchStepMeta;
 struct SlotQsaPtrs;
 struct PairChainCtrl;
+#ifdef STRATA_Q4_OPT
+struct QuadChainCtrl;
+#endif
 
 inline constexpr int QK4_0 = 32;
 
@@ -69,5 +72,9 @@ void kv_append_q4_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, c
                        int cap_S, bool v_only, const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
 void kv_append_q4_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const int32_t* step, int step_stride, int cap_S,
                             const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
+#ifdef STRATA_Q4_OPT
+void kv_append_q4_quad_ctrl(const QuadChainCtrl* ctrl, int slot_mode, const int32_t* step, int step_stride, int cap_S,
+                            const float* kcur, const float* vcur, const QsaShapes& s, void* stream);
+#endif
 
 }  // namespace strata::kernels

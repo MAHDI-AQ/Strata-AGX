@@ -171,6 +171,42 @@ __global__ void kv_append_q4_pair_ctrl_kernel(const PairChainCtrl* __restrict__ 
                  d, byte);
 }
 
+#ifdef STRATA_Q4_OPT
+// slot_mode: 0 = combined quad catch-up using ctrl->T_total & ctrl->off[0..3], 1 = n_slots (1 per slot) draft step
+__global__ void kv_append_q4_quad_ctrl_kernel(const QuadChainCtrl* __restrict__ ctrl, int slot_mode,
+                                              const int32_t* __restrict__ step, int step_stride, int planes,
+                                              const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                              int kv_heads, int head_dim, int page_size) {
+    const int step_idx = (int) (blockIdx.z / (unsigned) planes);
+    const int lim = slot_mode == 1 ? ctrl->n_slots : ctrl->T_total;
+    if (step_idx >= lim) return;
+    int s_idx = 0;
+    if (slot_mode == 1) {
+        s_idx = step_idx;
+    } else {
+        if (step_idx >= ctrl->off[3] && ctrl->n_slots > 3) s_idx = 3;
+        else if (step_idx >= ctrl->off[2] && ctrl->n_slots > 2) s_idx = 2;
+        else if (step_idx >= ctrl->off[1] && ctrl->n_slots > 1) s_idx = 1;
+    }
+    const QsaAttnPools& p = ctrl->st_pools[s_idx];
+    const KvHostPools& host = ctrl->host[s_idx];
+    const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
+    const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
+    const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
+    const long long step_off = (long long) step_idx * kv_heads * head_dim;
+    const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
+    uint8_t byte;
+    const uint16_t d = q4_group(x, t, byte);
+    const long long page = (long long) p.page_table[pos / page_size];
+    if (page >= 0)
+        q4_store(const_cast<uint8_t*>(is_v ? p.v_q4 : p.k_q4), (page * kv_heads + h) * page_size + (pos % page_size),
+                 b, t, d, byte);
+    if (host.k_q4 != nullptr)
+        q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
+                 d, byte);
+}
+#endif
+
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
 __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                           const int32_t* __restrict__ table, int64_t pos0,
@@ -324,5 +360,18 @@ void kv_append_q4_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const int3
         ctrl, slot_mode, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
     check("kv_append_q4_pair_ctrl launch");
 }
+
+#ifdef STRATA_Q4_OPT
+void kv_append_q4_quad_ctrl(const QuadChainCtrl* ctrl, int slot_mode, const int32_t* step, int step_stride, int cap_S,
+                            const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
+    if (cap_S < 1 || !ctrl) return;
+    need_256(s, "kv_append_q4_quad_ctrl");
+    const int planes = 2;
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (cap_S * planes));
+    kv_append_q4_quad_ctrl_kernel<<<grid, 32, 0, (cudaStream_t) stream>>>(
+        ctrl, slot_mode, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    check("kv_append_q4_quad_ctrl launch");
+}
+#endif
 
 }  // namespace strata::kernels
