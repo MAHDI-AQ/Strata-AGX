@@ -2926,9 +2926,12 @@ def _render_welcome_highlights_dual_html(
     is_dark = theme == "dark"
     width, height = CANONICAL_WIDTH, 600
 
-    q4_final = q4["trackb_final_decc11570"]
+    q4_s5 = q4.get("stage5_final_a754e3e24")
+    q4_final = q4_s5 if q4_s5 else q4["trackb_final_decc11570"]
     q4_w1 = q4_final["aiperf_w1_c16"]
     q4_t2 = q4_final["t2_core"]
+    q4_pf_256k = float((q4_s5 or {}).get("prefill", {}).get("256k", {}).get("tok_s", 40097.5))
+    q4_dec16_med = float((q4_s5 or {}).get("decode_c16_10run_512tok", {}).get("agg_tok_s_median", 2490.32))
     van_pure = q4["vanilla_v0229_c6957016d"]["pure_c16_512k"]["aiperf_w1_c16"]
     tb2 = q4["harbor_terminal_bench_2"]
     q38 = q4.get("qwen38_flash_next_2026_12_08", {})
@@ -3351,13 +3354,13 @@ def _render_welcome_highlights_dual_html(
           <div class="bento-kpi">
             <div class="bento-kpi-lbl">QWEN4 W1 GOODPUT (c=16)</div>
             <div class="bento-kpi-val" style="color:{kpi_val_cyan};">{w1_speedup:.2f}&times;</div>
-            <div class="bento-kpi-sub">{float(q4_w1['goodput_qps']):.3f} vs {float(van_pure['goodput_qps']):.3f} QPS &middot; {float(q4_w1['output_tok_s']):.1f} tok/s</div>
+            <div class="bento-kpi-sub">{float(q4_w1['goodput_qps']):.3f} vs {float(van_pure['goodput_qps']):.3f} QPS &middot; {_fmt_half_up(float(q4_w1['output_tok_s']), 1)} tok/s &middot; {float(q4_w1['slo_attainment_pct']):.0f}% SLO</div>
           </div>
 
           <div class="bento-kpi">
             <div class="bento-kpi-lbl">HARBOR TB2 (QWEN4 30/30)</div>
             <div class="bento-kpi-val" style="color:{kpi_val_mint};">{float(tb2['accuracy_pct']):.2f}%</div>
-            <div class="bento-kpi-sub">{tb2['passed_count']}/{tb2['n_total_trials']} pass &middot; {float(q4_t2['inspect_mrcr']['accuracy_pct']):.1f}% MRCR &middot; {float(q4_t2['inspect_livebench']['accuracy_pct']):.0f}% LB</div>
+            <div class="bento-kpi-sub">{tb2['passed_count']}/{tb2['n_total_trials']} pass &middot; {float(q4_t2['inspect_mrcr']['accuracy_pct']):.1f}% MRCR &middot; {float(q4_t2['inspect_livebench']['accuracy_pct']):.1f}% LB</div>
           </div>
 
           <div class="bento-kpi">
@@ -3379,7 +3382,7 @@ def _render_welcome_highlights_dual_html(
               <span class="bar-name">Qwen4 Pure c=16 512K ITL p95</span>
               <span class="bar-metric">{q4_itl_p95:.2f} ms (-{q4_itl_delta:.1f}% vs {van_itl_p95:.1f} ms Vanilla)</span>
             </div>
-            <div class="bar-track"><div class="bar-fill" style="width:95.2%;"></div></div>
+            <div class="bar-track"><div class="bar-fill" style="width:{max(5.0, min(100.0, q4_itl_delta)):.1f}%;"></div></div>
           </div>
           <div class="bar-row">
             <div class="bar-head">
@@ -3391,9 +3394,9 @@ def _render_welcome_highlights_dual_html(
         </div>
 
         <div class="card-footer-chips">
-          <span class="footer-chip"><span class="footer-chip-hi">Pure c=16 512K</span> &middot; Qwen4</span>
-          <span class="footer-chip"><span class="footer-chip-hi">80.49%</span> HumanEval+</span>
-          <span class="footer-chip"><span class="footer-chip-hi">O_DIRECT</span> Zero-Radix NVMe</span>
+          <span class="footer-chip"><span class="footer-chip-hi">{q4_pf_256k/1000.0:.1f}K tok/s</span> 256K Prefill</span>
+          <span class="footer-chip"><span class="footer-chip-hi">{q4_dec16_med:,.0f} tok/s</span> c=16 10-Run Med</span>
+          <span class="footer-chip"><span class="footer-chip-hi">KL = 0.0</span> Dual-Model &middot; O_DIRECT</span>
         </div>
       </div>
     </div>
@@ -3418,11 +3421,15 @@ def _render_serving_prefill_and_latency_dual_html(
     t = THEMES[theme]
     width, height = CANONICAL_WIDTH, 708
 
-    q4_w1 = q4["trackb_final_decc11570"]["aiperf_w1_c16"]
+    q4_s5 = q4.get("stage5_final_a754e3e24")
+    q4_w1 = (q4_s5 or q4["trackb_final_decc11570"])["aiperf_w1_c16"]
     van_pure = q4["vanilla_v0229_c6957016d"]["pure_c16_512k"]["aiperf_w1_c16"]
     van_best = q4["vanilla_v0229_c6957016d"]["best_320k_100pct_resident"]["aiperf_w1_c16"]
     w1_sp = float(q4_w1["goodput_qps"]) / float(van_pure["goodput_qps"])
+    w1_sp_best = float(q4_w1["goodput_qps"]) / float(van_best["goodput_qps"])
     q4_itl_delta = (1.0 - float(q4_w1["itl_p95_ms"]) / float(van_pure["itl_p95_ms"])) * 100.0
+    q4_pf256 = float((q4_s5 or {}).get("prefill", {}).get("256k", {}).get("tok_s", 40097.5))
+    q4_dec16_med = float((q4_s5 or {}).get("decode_c16_10run_512tok", {}).get("agg_tok_s_median", 2490.32))
 
     pts, drift_note = _extract_prefill_curve(serving_summary)
     peak_pt = max(pts, key=lambda p: p["agx"]) if pts else {"label": "131K", "agx": 18252.35, "vanilla": 2817.7, "speedup": 6.48}
@@ -3561,10 +3568,10 @@ def _render_serving_prefill_and_latency_dual_html(
       <div class="kpi-card">
         <div class="kpi-lbl">QWEN4 AIPERF W1 (PURE c=16 512K)</div>
         <div class="kpi-main">
-          <span class="kpi-val mono">{float(q4_w1['output_tok_s']):.1f} tok/s</span>
+          <span class="kpi-val mono">{_fmt_half_up(float(q4_w1['output_tok_s']), 1)} tok/s</span>
           <span class="pill pill-ok">{w1_sp:.2f}&times; goodput</span>
         </div>
-        <div class="kpi-sub">1.746 vs 0.337 QPS Pure 512K (2.78&times; vs 0.628 QPS Best 320K)</div>
+        <div class="kpi-sub">{float(q4_w1['goodput_qps']):.3f} vs {float(van_pure['goodput_qps']):.3f} QPS ({w1_sp_best:.2f}&times; vs Best 320K &middot; {float(q4_w1['slo_attainment_pct']):.0f}% SLO)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-lbl">QWEN4 TAIL ITL p95 (c=16 512K)</div>
@@ -3572,7 +3579,7 @@ def _render_serving_prefill_and_latency_dual_html(
           <span class="kpi-val mono">{float(q4_w1['itl_p95_ms']):.2f} ms</span>
           <span class="pill pill-ok">-{q4_itl_delta:.1f}%</span>
         </div>
-        <div class="kpi-sub">Vanilla Pure 512K: {float(van_pure['itl_p95_ms']):.1f} ms &middot; Vanilla Best 320K: {float(van_best['itl_p95_ms']):.1f} ms</div>
+        <div class="kpi-sub">256K PF {q4_pf256:,.0f} tok/s (+79.3%) &middot; c=16 10-run {q4_dec16_med:,.1f} med</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-lbl">QWEN3.8 COLD PREFILL PEAK (131K)</div>
@@ -3626,8 +3633,9 @@ def _render_serving_goodput_and_footprint_dual_html(
     t = THEMES[theme]
     width, height = CANONICAL_WIDTH, 744
 
-    q4_final = q4["trackb_final_decc11570"]["aiperf_w1_c16"]
-    q4_36fa = q4["phase4b_agx_36fa869ea"]["aiperf_w1_w4_matrix"]["w1_c16"]
+    q4_s5 = (q4.get("stage5_final_a754e3e24") or q4["trackb_final_decc11570"])["aiperf_w1_c16"]
+    q4_final = q4_s5
+    q4_decc = q4["trackb_final_decc11570"]["aiperf_w1_c16"]
     van_best = q4["vanilla_v0229_c6957016d"]["best_320k_100pct_resident"]["aiperf_w1_c16"]
     van_pure = q4["vanilla_v0229_c6957016d"]["pure_c16_512k"]["aiperf_w1_c16"]
     mat = q4["phase4b_agx_36fa869ea"]["aiperf_w1_w4_matrix"]
@@ -3635,8 +3643,8 @@ def _render_serving_goodput_and_footprint_dual_html(
 
     rows = [
         ("QWEN4-35B-A3B TRACK A: AIPERF W1 (c=16)", [
-            ("Strata-AGX decc11570 (512K)", float(q4_final["goodput_qps"]), f"{float(q4_final['slo_attainment_pct']):.0f}% SLO", f"{float(q4_final['output_tok_s']):.1f} tok/s", True),
-            ("Strata-AGX 36fa869ea (512K)", float(q4_36fa["goodput_qps"]), f"{float(q4_36fa['slo_attainment_pct']):.0f}% SLO", f"{float(q4_36fa['output_tok_s']):.1f} tok/s", True),
+            ("Strata-AGX a754e3e24 (512K)", float(q4_s5["goodput_qps"]), f"{float(q4_s5['slo_attainment_pct']):.0f}% SLO", f"{_fmt_half_up(float(q4_s5['output_tok_s']), 1)} tok/s", True),
+            ("Strata-AGX decc11570 (512K)", float(q4_decc["goodput_qps"]), f"{float(q4_decc['slo_attainment_pct']):.0f}% SLO", f"{float(q4_decc['output_tok_s']):.1f} tok/s", True),
             ("Vanilla v0.2.29 (Best 320K)", float(van_best["goodput_qps"]), f"{float(van_best['slo_attainment_pct']):.0f}% SLO", f"{float(van_best['output_tok_s']):.1f} tok/s", False),
             ("Vanilla v0.2.29 (Pure 512K)", float(van_pure["goodput_qps"]), "HW FAIL", f"{float(van_pure['output_tok_s']):.1f} tok/s", False),
         ]),
@@ -3652,7 +3660,7 @@ def _render_serving_goodput_and_footprint_dual_html(
     svg_w, svg_h = 668, 536
     pl, pr, pt_top, pb = 196, 198, 16, 30
     pw = svg_w - pl - pr
-    max_qps = 2.0
+    max_qps = 2.6
 
     def _qx(v: float) -> float:
         return pl + (max(0.0, min(max_qps, v)) / max_qps) * pw
@@ -3666,7 +3674,7 @@ def _render_serving_goodput_and_footprint_dual_html(
         "</defs>",
     ]
     grid_bot = svg_h - pb
-    for qv in (0.0, 0.5, 1.0, 1.5, 2.0):
+    for qv in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5):
         qx = _qx(qv)
         g_svg.append(f'<line x1="{qx:.1f}" y1="{pt_top}" x2="{qx:.1f}" y2="{grid_bot}" stroke="{t["plot_grid"]}" stroke-width="1"/>')
         g_svg.append(
@@ -3734,7 +3742,7 @@ def _render_serving_goodput_and_footprint_dual_html(
     <div class="main-grid">
       <div class="panel">
         <div class="card-title">
-          <span>SLO-Constrained Goodput (QPS, shared 0&ndash;2.0 axis)</span>
+          <span>SLO-Constrained Goodput (QPS, shared 0&ndash;2.6 axis)</span>
           <span class="pill pill-ok">0 HTTP 5xx</span>
         </div>
         {''.join(g_svg)}
@@ -3744,7 +3752,7 @@ def _render_serving_goodput_and_footprint_dual_html(
         <div class="panel">
           <div class="card-title"><span>Qwen4 Track A (Pure c=16 512K)</span><span class="pill pill-ok">{w1_sp:.2f}&times; Goodput</span></div>
           <div class="stat-row"><span class="stat-k">Completed QPS</span><span class="stat-hi mono">{float(q4_final['completed_qps']):.3f} vs {float(van_pure['completed_qps']):.3f}</span></div>
-          <div class="stat-row"><span class="stat-k">Output Throughput</span><span class="stat-hi mono">{float(q4_final['output_tok_s']):.1f} tok/s (+{tok_gain:.1f}%)</span></div>
+          <div class="stat-row"><span class="stat-k">Output Throughput</span><span class="stat-hi mono">{_fmt_half_up(float(q4_final['output_tok_s']), 1)} tok/s (+{tok_gain:.1f}%)</span></div>
           <div class="stat-row"><span class="stat-k">Min Free VRAM</span><span class="stat-hi mono">{int(q4_final['min_vram_free_mib']):,} MiB</span></div>
           <div class="stat-row"><span class="stat-k">Vanilla Pure 512K VRAM</span><span class="stat-bad mono">{int(van_pure['min_vram_free_mib'])} MiB (HW FAIL)</span></div>
         </div>
@@ -3759,7 +3767,8 @@ def _render_serving_goodput_and_footprint_dual_html(
         <div class="panel">
           <div class="card-title"><span>Fairness, BaseClone &amp; Safety</span><span class="pill pill-ok">0 Xids</span></div>
           <div class="stat-row"><span class="stat-k">Mixed-Priority Fairness</span><span class="stat-hi mono">J = 0.996 (11/11 PASS)</span></div>
-          <div class="stat-row"><span class="stat-k">BaseClone 4&times;100K</span><span class="stat-hi mono">960.8 ms (8.30&times;, 0 bleed)</span></div>
+          <div class="stat-row"><span class="stat-k">BaseClone 16w 350K (Q4)</span><span class="stat-hi mono">PASS (10.5 s p50, 0 bleed)</span></div>
+          <div class="stat-row"><span class="stat-k">BaseClone 4&times;100K (Q3.8)</span><span class="stat-hi mono">960.8 ms (8.30&times;, 0 bleed)</span></div>
           <div class="stat-row"><span class="stat-k">Peak Temp / Swap</span><span class="stat-v mono">&le; 57&deg;C &middot; VmSwap = 0 kB</span></div>
         </div>
       </div>
@@ -3793,7 +3802,13 @@ def _render_quality_anchor_and_paired_forest_dual_html(
     width, height = CANONICAL_WIDTH, 836
 
     w2b = q4["phase4b_agx_36fa869ea"]["wave2b"]
-    q4_t2 = q4["trackb_final_decc11570"]["t2_core"]
+    q4_s5_t2 = (q4.get("stage5_final_a754e3e24") or {}).get("t2_core", {})
+    q4_decc_t2 = q4["trackb_final_decc11570"]["t2_core"]
+    q4_t2 = {
+        "inspect_mrcr": q4_s5_t2.get("inspect_mrcr", q4_decc_t2["inspect_mrcr"]),
+        "inspect_livebench": q4_s5_t2.get("inspect_livebench", q4_decc_t2["inspect_livebench"]),
+        "inspect_coding": q4_decc_t2["inspect_coding"],
+    }
     van_best_t2 = q4["vanilla_v0229_c6957016d"]["best_320k_100pct_resident"]["t2_core"]
     van_pure_t2 = q4["vanilla_v0229_c6957016d"]["pure_c16_512k"]["t2_core"]
     forest_rows, pooled = _extract_paired_forest_rows(manifests, sources_v2, frontier_summary)
@@ -3866,7 +3881,7 @@ def _render_quality_anchor_and_paired_forest_dual_html(
 
     # Track A Qwen4 t2_core rows
     t2_rows = [
-        ("MRCR (400K, n=96)", "Timed out (0/96)", float(van_best_t2["inspect_mrcr"]["accuracy_pct"]), float(q4_t2["inspect_mrcr"]["accuracy_pct"])),
+        ("MRCR (400K, Stage 5 n=72)", "Timed out (0/96)", float(van_best_t2["inspect_mrcr"]["accuracy_pct"]), float(q4_t2["inspect_mrcr"]["accuracy_pct"])),
         ("LiveBench Reasoning (n=200)", f"{float(van_pure_t2['inspect_livebench']['accuracy_pct']):.2f}%", float(van_best_t2["inspect_livebench"]["accuracy_pct"]), float(q4_t2["inspect_livebench"]["accuracy_pct"])),
         ("HumanEval+ Coding (n=164)", f"{float(van_pure_t2['inspect_coding']['accuracy_pct']):.2f}%", float(van_best_t2["inspect_coding"]["accuracy_pct"]), float(q4_t2["inspect_coding"]["accuracy_pct"])),
     ]
@@ -3964,7 +3979,7 @@ def _render_quality_anchor_and_paired_forest_dual_html(
       <div class="panel">
         <div class="panel-head">
           <span class="panel-title">Track A: Qwen4 t2_core (Vanilla vs AGX)</span>
-          <span class="pill pill-ok">3/3 AGX Win</span>
+          <span class="pill pill-ok">KL = 0.0 (30/30)</span>
         </div>
         <div class="t2-list">{''.join(t2_html)}</div>
       </div>
@@ -4006,7 +4021,13 @@ def _render_frontier_capability_bento_dual_html(
     w2b, w3a, w3b, v5 = p4["wave2b"], p4["wave3a"], p4["wave3b"], p4["vision5"]
     t3j = p4["tier3_offline_judge"]["by_suite"]
     tb2 = q4["harbor_terminal_bench_2"]
-    q4_t2 = q4["trackb_final_decc11570"]["t2_core"]
+    q4_s5_t2 = (q4.get("stage5_final_a754e3e24") or {}).get("t2_core", {})
+    q4_decc_t2 = q4["trackb_final_decc11570"]["t2_core"]
+    q4_t2 = {
+        "inspect_mrcr": q4_s5_t2.get("inspect_mrcr", q4_decc_t2["inspect_mrcr"]),
+        "inspect_livebench": q4_s5_t2.get("inspect_livebench", q4_decc_t2["inspect_livebench"]),
+        "inspect_coding": q4_decc_t2["inspect_coding"],
+    }
 
     v5_tot = sum(int(x["total"]) for x in v5.values())
     v5_corr = sum(round(float(x["metrics"]["accuracy"]) * int(x["total"])) for x in v5.values())
@@ -4117,16 +4138,16 @@ def _render_frontier_capability_bento_dual_html(
         ]),
         ("Long-Context (64K–400K)", f"{lc_macro:.2f}% macro", [
             ("GraphWalks (100)", float(w3a["inspect_graphwalks"]["accuracy_pct"]), "Q3.8: 82.0%"),
-            ("MRCR (96, decc11570)", float(q4_t2["inspect_mrcr"]["accuracy_pct"]), "Q3.8: 62.5%"),
+            ("MRCR (72, a754e3e24)", float(q4_t2["inspect_mrcr"]["accuracy_pct"]), "Q3.8: 62.5%"),
             ("RULER (54)", float(w3a["inspect_ruler"]["accuracy_pct"]), "Q3.8: 100.0%"),
             ("BABILong (120)", float(w3a["inspect_babilong"]["accuracy_pct"]), "Q3.8: 74.2%"),
             ("NoLiMa (150)", float(w3a["inspect_nolima"]["accuracy_pct"]), "Q3.8: 59.3%"),
         ]),
-        ("Coding & Reasoning", "87.0% LiveBench", [
+        ("Coding & Reasoning", f"{float(q4_t2['inspect_livebench']['accuracy_pct']):.1f}% LiveBench", [
             ("BFCL Multi-Turn (150)", float(w2b["inspect_bfcl_multiturn"]["accuracy_pct"]), "Q3.8: 97.3%"),
             ("GSM8K (500)", float(w2b["inspect_gsm8k"]["accuracy_pct"]), "Q3.8: 98.0%"),
             ("BBH (500)", float(w2b["inspect_bbh"]["accuracy_pct"]), "Q3.8: 76.0%"),
-            ("LiveBench (200)", float(q4_t2["inspect_livebench"]["accuracy_pct"]), "decc11570"),
+            ("LiveBench (200)", float(q4_t2["inspect_livebench"]["accuracy_pct"]), "a754e3e24"),
             ("HumanEval+ (164)", float(q4_t2["inspect_coding"]["accuracy_pct"]), "MultiPL-E: 86.9%"),
         ]),
     ]
