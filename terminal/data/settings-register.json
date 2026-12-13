@@ -67721,6 +67721,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_W8_RESERVE_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 3120,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Q4_OPT only (default 1400 MiB, or 800 MiB when STRATA_Q4_W8_SAFE>0; hard floor 600 MiB): overrides kW8AutoReserve free-VRAM safety floor for PF_W8_CACHE.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_W8_SAFE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 3113,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Q4_OPT only (default 0=off): Zone-2 (<1400 MiB reserve band) safe W8/W16 hybrid cache. 1=E4M3 on safe RMSNorm-input projections (N>K, !Q6_K/!Q8_0) for T>=min_t + exact FP16 W16_CACHE on residual-out (K>=N) / Q6_K / Q8_0; 2=same filter keeping pad_small_t; 3=pure exact FP16 W16_CACHE in Zone-2.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q50_512_MIN",
    "backends": [
     "cpu"
