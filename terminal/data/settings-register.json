@@ -70459,6 +70459,62 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_PF_F16A_OPT",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/moe_fused_iq.cu",
+          "line": 3963,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (q4_lite CUDA, default 0): 2-CTA/SM occupancy-tuned XOR-swizzled double-buffered native_f16a_opt_kernel for fused MoE prefill (T>=256, 0-ULP bit-exact with native_f16a_kernel).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PF_GDN_FUSE",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/kernels.cu",
+          "line": 2114,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (q4_lite CUDA, default 0): fuses Q/K conv4+SiLU+L2 directly into gdn_tc_prep_conv_kernel (V-only gdn_conv_v_kernel) and enables vectorized multi-token gdn_out_norm_vec4_kernel.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_PF_W8I8",
       "backends": [
         "cuda-hip"
@@ -70509,6 +70565,43 @@
       "status": "opt-in",
       "owner": "",
       "note": "Zone-2 (fb <= total_bytes + 1,400 MiB, 800 MiB reserve) hybrid dense prefill weight cache for Qwen4: =1 caches RMSNorm-input N > K projections in per-row INT8 (CUBLAS_COMPUTE_32I) and K >= N output projections in exact FP16; =2 caches all eligible dense shapes in per-row INT8. Off (0) by default.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PF_W8I8_G3",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/gemm.cu",
+          "line": 3739,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [
+        {
+          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
+          "line": 316
+        },
+        {
+          "file": "engine/src/prefill/gemm_w8i8_parity.cu",
+          "line": 335
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (q4_lite CUDA, default 0): routes GPU 3 dense prefill weights (including K>=N ssm_out and attn_output) onto per-row INT8 TC (w8i_ mode=2, KL==0.0) while respecting the 800 MiB VRAM reserve floor.",
       "retire_after": "",
       "retired_in": ""
     },
