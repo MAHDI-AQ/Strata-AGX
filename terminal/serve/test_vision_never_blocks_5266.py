@@ -62,7 +62,7 @@ class ReadPicturesBox(unittest.TestCase):
 
     def test_main_applies_it_before_the_engine_arguments_are_made(self):
         text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
-        self.assertRegex(text, r"cfg = vision_policy\(apply_vision_defaults\(with_component_engine\(cfg\)\)\)")
+        self.assertRegex(text, r"cfg = vision_policy\((?:apply_vision_lazy_env\()?apply_vision_defaults\(with_component_engine\(cfg\)\)\)?\)")
 
 
 class ReaderFromTheEngineInUse(unittest.TestCase):

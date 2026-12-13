@@ -28,7 +28,11 @@ class ReleaseManifest(unittest.TestCase):
         names = rm.expand(m)
         self.assertEqual(len(names), 2)
         self.assertFalse(any(n.endswith("macos-arm64.dmg") for n in names))
-        self.assertEqual(rm.expand(rm.load()), rm.expand({k: v for k, v in rm.load().items() if k != "held_installers"}))
+        live = rm.load()
+        held = rm.held_installers(live)
+        unheld = rm.expand({k: v for k, v in live.items() if k != "held_installers"})
+        expected = [n for n in unheld if not any(n.endswith(h.split("-", 2)[-1]) for h in held)]
+        self.assertEqual(rm.expand(live), expected)
         self.assertEqual(rm.held_installers(rm.load()), set(rm.load().get("held_installers") or []))
 
     def test_version_lines_are_rewritten_and_a_second_pass_changes_nothing(self):

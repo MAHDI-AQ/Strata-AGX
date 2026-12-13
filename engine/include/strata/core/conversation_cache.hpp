@@ -805,9 +805,11 @@ public:
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
 #ifdef STRATA_WITH_LOOP
-                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0,
+                           const SavedConversation* skip = nullptr) {
 #else
-                           std::vector<size_t>* dropped_tokens = nullptr) {
+                           std::vector<size_t>* dropped_tokens = nullptr,
+                           const SavedConversation* skip = nullptr) {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
@@ -818,13 +820,14 @@ public:
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = *entries_[i];
+            if (&e == skip) { ++i; continue; }
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec == cvec && e.loop_key == loop_key && !(guarded_ != 0 && serials_[i] == guarded_) &&
+            if (e.cvec == cvec && e.loop_key == loop_key && !e.admission_pinned() && !(guarded_ != 0 && serials_[i] == guarded_) &&
 #else
-            if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
+            if (e.cvec == cvec && !e.admission_pinned() && !(guarded_ != 0 && serials_[i] == guarded_) &&
 #endif
                 ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
@@ -923,8 +926,23 @@ public:
     }
 
     bool put(SavedConversation&& image, size_t held = 0, uint64_t* serial_out = nullptr) {
+        const size_t n = image.bytes();
+        if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        if (!image.is_immutable_base) {
+#ifdef STRATA_WITH_LOOP
+            drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
+#else
+            drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+#endif
+        }
+        if (!make_room(n, held)) return false;
         auto ptr = std::make_shared<SavedConversation>(std::move(image));
-        return put_shared(std::move(ptr), held, serial_out);
+        const uint64_t ser = next_serial_++;
+        entries_.push_back(std::move(ptr));
+        serials_.push_back(ser);
+        bytes_ += n;
+        if (serial_out) *serial_out = ser;
+        return true;
     }
     bool put_shared(std::shared_ptr<SavedConversation> ptr, size_t held = 0, uint64_t* serial_out = nullptr) {
         if (!ptr) return false;
@@ -951,7 +969,8 @@ public:
         const size_t n = image.bytes();
         if (!can_fit(n, held)) return false;
         auto ptr = std::make_shared<SavedConversation>(std::move(image));
-        serials_.push_back(next_serial_);
+        try { serials_.push_back(next_serial_); }
+        catch (...) { image = std::move(*ptr); throw; }
         try { entries_.push_back(ptr); }
         catch (...) { serials_.pop_back(); image = std::move(*ptr); throw; }
         auto saved_ckpts = std::move(ptr->checkpoints);
@@ -965,9 +984,9 @@ public:
         }
         ptr->checkpoints = std::move(saved_ckpts);
 #ifdef STRATA_WITH_LOOP
-        drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec, nullptr, ptr->loop_key);
+        drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec, nullptr, ptr->loop_key, ptr.get());
 #else
-        drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec);
+        drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec, nullptr, ptr.get());
 #endif
         ++next_serial_;
         bytes_ += n;
