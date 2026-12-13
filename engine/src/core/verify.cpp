@@ -936,6 +936,13 @@ void Verifier::invalidate_graphs() {
         destroy_graph_exec_ptr_tracked(kv.second);
     commit_bm_.clear();
     commit_bm_used_.clear();
+#ifdef STRATA_Q4_OPT
+    if (pending_dcommit_) {
+        std::string ferr;
+        (void) flush_pending_commit(ferr);
+        if (cs_) (void) cudaStreamSynchronize(cs_);
+    }
+#endif
     for (auto* m : {&save_bm_, &dcommit_bm_}) {
         for (auto& kv : *m)
             destroy_graph_exec_ptr_tracked(kv.second);
@@ -965,6 +972,9 @@ Verifier::~Verifier() {
         Verifier* me = this;
         slot.compare_exchange_strong(me, nullptr);
     }
+#ifdef STRATA_Q4_OPT
+    pending_dcommit_ = false;
+#endif
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
     if (ev_sample_) { cudaEventDestroy(ev_sample_); ev_sample_ = nullptr; }
@@ -6812,7 +6822,38 @@ inline bool q4_graph_coalesce_enabled() {
     }();
     return on;
 }
+
+inline bool q4_graph_collapse_enabled() {
+    return strata::core::qwen4_graph_collapse_enabled();
+}
 }  // namespace
+
+bool Verifier::flush_pending_commit(std::string& err) {
+    if (!pending_dcommit_) return true;
+    const OnDevice on_device(device_);
+    const auto it = dcommit_bm_.find(pending_dcommit_pkey_);
+    if (it == dcommit_bm_.end() || it->second == nullptr) {
+        pending_dcommit_ = false;
+        err = "verify: flush pending deferred commit without captured commit graph";
+        return false;
+    }
+    const int cslot = cmeta_ring_idx_;
+    cmeta_ring_idx_ = (cmeta_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
+    h_commit_meta_ring_[cslot] = pending_dcommit_meta_;
+    pending_dcommit_ = false;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (cudaMemcpyAsync(d_commit_meta_, &h_commit_meta_ring_[cslot], sizeof(strata::kernels::BatchCommitMeta),
+                        cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        err = "verify: flush pending commit metadata copy failed";
+        return false;
+    }
+    const cudaError_t le = cudaGraphLaunch(it->second, cs_);
+    if (le != cudaSuccess) {
+        err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(le);
+        return false;
+    }
+    return true;
+}
 #endif
 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, std::string& err) {
@@ -6823,6 +6864,25 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, s
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     prio_forks_.clear();
     prio_tails_.clear();
+#endif
+#ifdef STRATA_Q4_OPT
+    const bool collapse_head_commit = q4_graph_collapse_enabled() && staging_deferred_ && dc_rows_ >= 1 &&
+                                      use_collapsed_batch_key(rows, S) && d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr;
+    if (collapse_head_commit && n_qsa_stage_ > 0 && d_qsa_gammas_ != nullptr) {
+        const float* qg_host[strata::kernels::QsaIndexerLayers::kMax] = {};
+        int nqh = 0;
+        for (int64_t l = lb_; l < le_; ++l) {
+            if (!is_qsa_layer(*g_, l)) continue;
+            const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+            if (!wikn) return false;
+            if (nqh < strata::kernels::QsaIndexerLayers::kMax) qg_host[nqh++] = (const float*) wikn->data;
+        }
+        if (nqh > 0 && cudaMemcpyAsync(d_qsa_gammas_, qg_host, (size_t) nqh * sizeof(const float*),
+                                       cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "verify: failed uploading qsa gammas for graph collapse";
+            return false;
+        }
+    }
 #endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
@@ -6838,8 +6898,55 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, s
     std::string rerr;
     sel_long_ = use_long ? 1 : 0;
 #ifdef STRATA_Q4_OPT
-    bool ok = record_window(cap_S, cs_, rerr);
-    if (ok && q4_graph_coalesce_enabled() && staging_deferred_ && dc_rows_ >= 1) {
+    bool ok = true;
+    if (collapse_head_commit) {
+        // Execute any piggybacked deferred commit from the previous verdicted group at the head of
+        // this exec graph (BEFORE record_window / handoff_wait). When d_commit_meta_->n_runs == 0,
+        // every meta kernel exits immediately.
+        using namespace strata::kernels;
+        const ModelGeometry& g = *g_;
+        const QsaShapes s = shapes_of(g);
+        const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, CB = 2 + max_t_;
+        const int64_t R = dc_rows_;
+        const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
+        const bool ple = ss_->ple.ready() && ple_stage();
+        int64_t qsa0 = 0, gdn0 = 0;
+        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa0 : gdn0) += 1;
+        bool fp16_p = false;
+        int64_t mc_ref = 0;
+        if (n_qsa_stage_ > 0 && !slots_.empty()) {
+            fp16_p = slots_[0]->qsa_states[(size_t) qsa0].idx_pooled_fp16;
+            mc_ref = slots_[0]->qsa_states[(size_t) qsa0].max_cells;
+        }
+        const int cap_runs = std::max(1, std::min<int>((int) slots_.size(), kBatchMaxRuns));
+        const int n_max_commit = std::min<int>((int) max_t_, kVerifyLongT);
+        try {
+            copy_i32_from_mapped(commitd_, m_commitd_, (int64_t) slots_.size() * CB, cs_);
+            if (n_gdn_stage_ > 0) {
+                if (!gdn_commit_layers_meta(d_commit_meta_, d_slot_gdn_table_, n_slots_table_, n_gdn_stage_, gdn0,
+                                            R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
+                                            (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_,
+                                            strata::core::q4_gdn_inline_commit(),
+                                            strata::core::q4_gdn_state_bf16_enabled())) {
+                    rerr = "verify: graph collapse head commit requires gdn_commit_layers_meta";
+                    ok = false;
+                }
+            }
+            if (ok && n_qsa_stage_ > 0) {
+                native_qsa_indexer_append_steps_layers_meta(
+                    d_commit_meta_, d_slot_qsa_table_, n_slots_table_, dc_idx_, qsa0, R, commitd_, CB,
+                    d_qsa_gammas_, n_qsa_stage_, EPS, s, fp16_p, mc_ref, rope_scaling(), cap_runs, cs_);
+            }
+            if (ok && ple) {
+                copy_indexed_ple_meta(d_slot_ple_hist_, dc_hist_, HS, commitd_, CB, d_commit_meta_, cap_runs, cs_);
+            }
+        } catch (const std::exception& e) {
+            rerr = std::string("verify graph collapse head commit: ") + e.what();
+            ok = false;
+        }
+    }
+    if (ok) ok = record_window(cap_S, cs_, rerr);
+    if (ok && (q4_graph_coalesce_enabled() || q4_graph_collapse_enabled()) && staging_deferred_ && dc_rows_ >= 1) {
         using namespace strata::kernels;
         const ModelGeometry& g = *g_;
         const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim, MT = max_t_;
@@ -7117,7 +7224,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     const auto save_cached = save_bm_.find(key);
     const auto commit_cached = dcommit_bm_.find(key);
 #ifdef STRATA_Q4_OPT
-    const bool need_save = !q4_graph_coalesce_enabled() && (save_cached == save_bm_.end() || save_cached->second == nullptr);
+    const bool need_save = !(q4_graph_coalesce_enabled() || q4_graph_collapse_enabled()) &&
+                           (save_cached == save_bm_.end() || save_cached->second == nullptr);
 #else
     const bool need_save = save_cached == save_bm_.end() || save_cached->second == nullptr;
 #endif
@@ -7488,7 +7596,28 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     }
 #ifdef STRATA_Q4_OPT
     cudaError_t le = cudaSuccess;
-    if (q4_graph_coalesce_enabled()) {
+    if (q4_graph_collapse_enabled()) {
+        if (use_collapsed_batch_key(rows, S) && d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr) {
+            const int cslot = cmeta_ring_idx_;
+            cmeta_ring_idx_ = (cmeta_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
+            strata::kernels::BatchCommitMeta& cm = h_commit_meta_ring_[cslot];
+            if (pending_dcommit_) {
+                cm = pending_dcommit_meta_;
+                pending_dcommit_ = false;
+            } else {
+                cm = {};
+                cm.n_runs = 0;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (cudaMemcpyAsync(d_commit_meta_, &cm, sizeof(cm), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                err = "verify: collapsed commit metadata copy failed";
+                return false;
+            }
+        } else if (pending_dcommit_) {
+            if (!flush_pending_commit(err)) return false;
+        }
+        le = cudaGraphLaunch(exec_it->second, cs_);
+    } else if (q4_graph_coalesce_enabled()) {
         le = cudaGraphLaunch(exec_it->second, cs_);
     } else {
         const auto save_it = save_bm_.find(pkey);
@@ -7535,6 +7664,59 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     const auto it = dcommit_bm_.find(pkey);
     if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
     const int64_t CB = 2 + max_t_;
+#ifdef STRATA_Q4_OPT
+    if (q4_graph_collapse_enabled() && use_collapsed_batch_key(rows, S) &&
+        d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr) {
+        if (pending_dcommit_) {
+            bool overlap = false;
+            for (int t = 0; t < S && !overlap; ++t) {
+                for (int r = 0; r < pending_dcommit_meta_.n_runs; ++r) {
+                    if (pending_dcommit_meta_.run_slot[r] == rows[t]) { overlap = true; break; }
+                }
+            }
+            if (!flush_pending_commit(err)) return false;
+            if (overlap && cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: pending commit overlap sync failed";
+                return false;
+            }
+        }
+        strata::kernels::BatchCommitMeta cm{};
+        cm.hbase = hbase;
+        cm.active_S = S;
+        int nr = 0;
+        for (int t = 0; t < S;) {
+            const int first = t;
+            while (t < S && rows[t] == rows[first]) ++t;
+            const int n = keep[rows[first]];
+            if (n < 1 || n > t - first) { err = "verify: accepted prefix is outside its slot group"; return false; }
+            int32_t* c = h_commitd_ + (size_t) rows[first] * CB;
+            c[0] = n;
+            c[1] = n - 1;
+            for (int64_t j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) pos[first + j] : -1;
+            cm.run_slot[nr] = rows[first];
+            cm.run_first[nr] = first;
+            cm.run_ntok[nr] = t - first;
+            ++nr;
+        }
+        cm.n_runs = nr;
+        pending_dcommit_meta_ = cm;
+        pending_dcommit_pkey_ = pkey;
+        pending_dcommit_ = true;
+        if (ple_stage())
+            for (int t = 0; t < S;) {
+                const int first = t;
+                while (t < S && rows[t] == rows[first]) ++t;
+                const int n = keep[rows[first]];
+                SessionState& sx = *slots_[(size_t) rows[first]];
+                for (int j = 0; j < n; ++j) {
+                    sx.ple_prev[0] = sx.ple_prev[1];
+                    sx.ple_prev[1] = tokens[first + j];
+                }
+            }
+        return true;
+    }
+    if (pending_dcommit_ && !flush_pending_commit(err)) return false;
+#endif
     // Each slot's accepted prefix.  The graph reads it from mapped memory when it runs; this slot's entry is written
     // again only at its next verdict, which comes after its next window has passed this stage - behind this commit.
     for (int t = 0; t < S;) {
@@ -8432,6 +8614,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
 #endif
     using namespace strata::kernels;
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
+#ifdef STRATA_Q4_OPT
+    if (pending_dcommit_ && !flush_pending_commit(err)) return false;
+    if (q4_graph_collapse_enabled() && d_commit_meta_ != nullptr) {
+        const OnDevice on_d_zero(device_);
+        (void) cudaMemsetAsync(d_commit_meta_, 0, sizeof(strata::kernels::BatchCommitMeta), cs_);
+    }
+#endif
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     const ModelGeometry& g = *g_;
@@ -9068,6 +9257,12 @@ bool Verifier::resolve_batch_launch_graphs(const int* rows, int S, int base, boo
 
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
+#ifdef STRATA_Q4_OPT
+    if (pending_dcommit_ && !flush_pending_commit(err)) return false;
+    if (q4_graph_collapse_enabled() && d_commit_meta_ != nullptr) {
+        (void) cudaMemsetAsync(d_commit_meta_, 0, sizeof(strata::kernels::BatchCommitMeta), cs_);
+    }
+#endif
     split_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     b_sampling_ = false;

@@ -70228,6 +70228,72 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_GRAPH_COLLAPSE",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 137,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): collapse decode cudaGraphLaunch count by piggybacking collapsed deferred commits onto the head of the next batch window graph (with save coalescing) and caching per-(T, n_out) fused MTP chain graphs.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_GR_FUSE_ZERO_ULP",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 129,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): strict 0-ULP bit-exact sm_80+ Q8_0 GR down (264-CTA 16B cp.async.cg weight DMA, exact Q8_KC and non-fmaf ssp order) + zero-atomic 32-col GR up (exact 4-pair K-split INT8 TC MMA tree + in-warp Q8_1 quantization) for q4_lite.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_HANDOFF_Q8",
       "backends": [
         "cuda"
