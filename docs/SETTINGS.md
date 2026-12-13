@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (731)
+## Switches you can turn on (734)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -630,12 +630,14 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PF_DOUBLE_BUF` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_F16A_OPT` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_GDN_FUSE` | on / off | NVIDIA and AMD | - |
+| `STRATA_QWEN4_PF_PIPELINE_OVERLAP` | text | NVIDIA | - |
+| `STRATA_QWEN4_PF_POOL_BARRIERS` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_W8I8` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_W8I8_G3` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PLE_COMPACT_Q8` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PMTP_LAUNCH_FIRST` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_QSA_IDX_Q32` | on / off | NVIDIA and AMD | - |
-| `STRATA_QWEN4_SPLIT_HEAD_HOST` | number | NVIDIA and AMD | - |
+| `STRATA_QWEN4_SPLIT_HEAD_HOST` | number | NVIDIA and AMD | [SETTINGS.md](SETTINGS.md) |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_RDNA23` | text | NVIDIA and AMD | [QWEN4_35B.md](QWEN4_35B.md), [AMD_HIP.md](AMD_HIP.md) |

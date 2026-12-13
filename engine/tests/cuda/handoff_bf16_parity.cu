@@ -12,10 +12,14 @@
 #include <random>
 #include <vector>
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include "strata/core/conversation_snapshot.hpp"
+#include "strata/prefill/gemm.hpp"
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <future>
 #include <mutex>
+#include <string>
 #include <thread>
 #endif
 
@@ -841,6 +845,174 @@ bool check_pf6_pipeline_overlap_protocol(cudaStream_t prod_cs, const char* label
     return pass;
 }
 
+void set_pf7_env(const char* name, const char* val) {
+#if defined(_WIN32)
+    _putenv_s(name, val ? val : "");
+#else
+    if (val) setenv(name, val, 1);
+    else unsetenv(name);
+#endif
+}
+
+bool check_pf7_pool_barriers_0ulp(cudaStream_t st, const char* label) {
+    int dev = 0;
+    if (!ok(cudaGetDevice(&dev), "pf7 getDevice")) return false;
+
+    // 1. CopyHandlePool prewarm: 0 B visible user VRAM delta + ready on a fresh worker thread
+    size_t free_before = 0, total_b = 0, free_after = 0;
+    (void) cudaMemGetInfo(&free_before, &total_b);
+    strata::core::conversation_prewarm_copy_handles(dev, 3);
+    (void) cudaMemGetInfo(&free_after, &total_b);
+    bool fresh_thread_ready = false;
+    std::thread probe([&] {
+        (void) cudaSetDevice(dev);
+        fresh_thread_ready = strata::core::conversation_copy_stream_ready(dev);
+    });
+    probe.join();
+    if (!fresh_thread_ready) {
+        std::printf("FAIL: %s: conversation_copy_stream_ready false after prewarm\n", label);
+        return false;
+    }
+
+    // 2. Gemm::fp8 + int8_per_row + req8_scratch_for: 0-ULP parity and zero-cudaFree growth
+    int cc_major = 0, cc_minor = 0;
+    (void) cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
+    (void) cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev);
+    const bool has_fp8 = (cc_major > 8) || (cc_major == 8 && cc_minor >= 9);
+
+    constexpr int64_t kMaxT = 1024;
+    constexpr int64_t kN = 64;
+    constexpr int64_t kMaxK = 8192;
+    std::mt19937 rng(707);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<uint16_t> h_x((size_t) kMaxT * kMaxK);
+    for (uint16_t& h : h_x) h = __half_as_ushort(__float2half(dist(rng)));
+    std::vector<uint8_t> h_w8((size_t) kN * kMaxK, 0x38u);  // FP8 E4M3 1.0f
+    std::vector<int8_t> h_wi8((size_t) kN * kMaxK, (int8_t) 17);
+    std::vector<float> h_sw((size_t) kN, 0.125f);
+
+    uint16_t* d_x = nullptr;
+    uint8_t* d_w8 = nullptr;
+    int8_t* d_wi8 = nullptr;
+    float* d_sw = nullptr;
+    float* d_y0 = nullptr;
+    float* d_y1 = nullptr;
+    if (!ok(cudaMalloc(&d_x, h_x.size() * sizeof(uint16_t)), "pf7 d_x") ||
+        !ok(cudaMalloc(&d_w8, h_w8.size()), "pf7 d_w8") ||
+        !ok(cudaMalloc(&d_wi8, h_wi8.size()), "pf7 d_wi8") ||
+        !ok(cudaMalloc(&d_sw, h_sw.size() * sizeof(float)), "pf7 d_sw") ||
+        !ok(cudaMalloc(&d_y0, (size_t) kMaxT * kN * sizeof(float)), "pf7 d_y0") ||
+        !ok(cudaMalloc(&d_y1, (size_t) kMaxT * kN * sizeof(float)), "pf7 d_y1")) {
+        cudaFree(d_x); cudaFree(d_w8); cudaFree(d_wi8); cudaFree(d_sw); cudaFree(d_y0); cudaFree(d_y1);
+        return false;
+    }
+    cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(d_w8, h_w8.data(), h_w8.size(), cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(d_wi8, h_wi8.data(), h_wi8.size(), cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(d_sw, h_sw.data(), h_sw.size() * sizeof(float), cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);
+
+    bool all_ok = true;
+    int bit_mm = 0;
+    size_t retired_after_k6144 = 0, retired_after_k8192 = 0, retired_after_req8 = 0;
+    int64_t x8_warm_b = 0, x8_grown_b = 0;
+    {
+        strata::prefill::Gemm gm0, gm1;
+        std::string err;
+        if (!gm0.init((void*) st, 64 * 1024, err) || !gm1.init((void*) st, 64 * 1024, err)) {
+            std::printf("FAIL: %s: Gemm::init: %s\n", label, err.c_str());
+            all_ok = false;
+        }
+        const int64_t shapes[3][2] = {{64, 256}, {1024, 6144}, {1024, 8192}};
+        std::vector<uint32_t> out0((size_t) kMaxT * kN), out1((size_t) kMaxT * kN);
+        set_pf7_env("STRATA_PF_FP8_PER_TOKEN", "1");
+
+        if (all_ok && has_fp8) {
+            for (int si = 0; si < 3; ++si) {
+                const int64_t T = shapes[si][0], K = shapes[si][1];
+                set_pf7_env("STRATA_QWEN4_PF_POOL_BARRIERS", "0");
+                const bool ok0 = gm0.fp8(d_x, d_w8, d_sw, d_y0, T, kN, K, 0, 0.0f, 0, nullptr, false, nullptr, true);
+                set_pf7_env("STRATA_QWEN4_PF_POOL_BARRIERS", "1");
+                const bool ok1 = gm1.fp8(d_x, d_w8, d_sw, d_y1, T, kN, K, 0, 0.0f, 0, nullptr, false, nullptr, true);
+                cudaStreamSynchronize(st);
+                if (!ok0 || !ok1) {
+                    std::printf("FAIL: %s: fp8 shape %d ok0=%d ok1=%d\n", label, si, ok0 ? 1 : 0, ok1 ? 1 : 0);
+                    all_ok = false;
+                    break;
+                }
+                const size_t n_el = (size_t) T * kN;
+                cudaMemcpy(out0.data(), d_y0, n_el * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(out1.data(), d_y1, n_el * sizeof(float), cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < n_el; ++i) {
+                    if (out0[i] != out1[i]) ++bit_mm;
+                }
+                if (si == 0) x8_warm_b = gm1.x8_bytes_for_test();
+                if (si == 1) {
+                    retired_after_k6144 = gm1.retired_count_for_test();
+                    x8_grown_b = gm1.x8_bytes_for_test();
+                }
+                if (si == 2) retired_after_k8192 = gm1.retired_count_for_test();
+            }
+            if (x8_warm_b != (4ll << 20)) {
+                std::printf("FAIL: %s: warmup x8_bytes=%lld expected 4 MiB (0 B init delta)\n", label, (long long) x8_warm_b);
+                all_ok = false;
+            }
+            if (x8_grown_b < 1024ll * 8192ll || retired_after_k6144 != 1 || retired_after_k8192 != 1) {
+                std::printf("FAIL: %s: x8_grown=%lld ret1=%zu ret2=%zu (expected >=8MiB, 1, 1)\n",
+                            label, (long long) x8_grown_b, retired_after_k6144, retired_after_k8192);
+                all_ok = false;
+            }
+        }
+
+        if (all_ok) {
+            for (int si = 0; si < 3; ++si) {
+                const int64_t T = shapes[si][0], K = shapes[si][1];
+                set_pf7_env("STRATA_QWEN4_PF_POOL_BARRIERS", "0");
+                const bool ok0 = gm0.int8_per_row(d_x, d_wi8, d_sw, d_y0, T, kN, K);
+                set_pf7_env("STRATA_QWEN4_PF_POOL_BARRIERS", "1");
+                const bool ok1 = gm1.int8_per_row(d_x, d_wi8, d_sw, d_y1, T, kN, K);
+                cudaStreamSynchronize(st);
+                if (!ok0 || !ok1) {
+                    std::printf("FAIL: %s: int8 shape %d ok0=%d ok1=%d\n", label, si, ok0 ? 1 : 0, ok1 ? 1 : 0);
+                    all_ok = false;
+                    break;
+                }
+                const size_t n_el = (size_t) T * kN;
+                cudaMemcpy(out0.data(), d_y0, n_el * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(out1.data(), d_y1, n_el * sizeof(float), cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < n_el; ++i) {
+                    if (out0[i] != out1[i]) ++bit_mm;
+                }
+            }
+            const size_t ret_before_req8 = gm1.retired_count_for_test();
+            uint16_t* s1 = gm1.req8_scratch_for(1024, true, err);
+            uint16_t* s2 = gm1.req8_scratch_for(4096, true, err);
+            uint16_t* s3 = gm1.req8_scratch_for(16384, true, err);
+            retired_after_req8 = gm1.retired_count_for_test();
+            if (!s1 || !s2 || !s3 || retired_after_req8 != ret_before_req8 + 2) {
+                std::printf("FAIL: %s: req8_scratch_for retire delta=%zu expected 2\n",
+                            label, retired_after_req8 - ret_before_req8);
+                all_ok = false;
+            }
+        }
+        set_pf7_env("STRATA_QWEN4_PF_POOL_BARRIERS", "0");
+    }
+
+    cudaFree(d_x);
+    cudaFree(d_w8);
+    cudaFree(d_wi8);
+    cudaFree(d_sw);
+    cudaFree(d_y0);
+    cudaFree(d_y1);
+
+    const bool pass = all_ok && (bit_mm == 0);
+    const long long prewarm_drop_kib = free_before > free_after ? (long long) ((free_before - free_after) >> 10) : 0;
+    std::printf("%s: %-28s prewarm_drop=%lldKiB x8_grown=%lldMiB ret=(%zu,%zu,%zu) pf7_0ulp_mm=%d\n",
+                pass ? "PASS" : "FAIL", label, prewarm_drop_kib, (long long) (x8_grown_b >> 20),
+                retired_after_k6144, retired_after_k8192, retired_after_req8, bit_mm);
+    return pass;
+}
+
 }  // namespace
 #endif
 
@@ -871,6 +1043,7 @@ int main() {
     all_ok &= check_double_buf_2stream_protocol(st, "double_buf_2stream_bf16_q8");
     all_ok &= check_async_pp4_3stream_protocol(st, "async_pp4_3stream_0ulp");
     all_ok &= check_pf6_pipeline_overlap_protocol(st, "pf6_pipeline_overlap_0ulp");
+    all_ok &= check_pf7_pool_barriers_0ulp(st, "pf7_pool_barriers_0ulp");
 #endif
 
     cudaStreamDestroy(st);

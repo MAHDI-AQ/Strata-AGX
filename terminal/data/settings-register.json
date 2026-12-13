@@ -70648,6 +70648,41 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_PF_POOL_BARRIERS",
+      "backends": [
+        "cuda",
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/gemm.cu",
+          "line": 730,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 867,
+          "backend": "cuda",
+          "fn": "env_exactly_1"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (q4_lite CUDA, default 0): PF-7 zero-barrier prefill pooling. Pre-creates h2d/fp8 side streams, handoff/chunk-cb events, and CopyHandlePool streams at Prefill::init() (0 B user VRAM delta before W8_CACHE freeze) and retires grown transient prefill/GEMM buffers (x8_, d_x_i8_, d_inv_scale_tok_, d_sx_i8_, y_tmp_, req8_scratch_, fr_xq, gdn_bf16_scratch) until teardown instead of calling cudaStreamSynchronize + cudaFree mid-prefill (0-ULP bitwise identical).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_PF_W8I8",
       "backends": [
         "cuda-hip"

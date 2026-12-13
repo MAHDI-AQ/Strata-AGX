@@ -35,6 +35,9 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include "strata/core/conversation_snapshot.hpp"
+#endif
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 #include <cuda_runtime.h>
@@ -859,6 +862,9 @@ inline bool pf_async_pp4_enabled() {
 }
 inline bool pf_pipeline_overlap_enabled() {
     return strata::core::q4_opt_enabled() && env_exactly_1("STRATA_QWEN4_PF_PIPELINE_OVERLAP");
+}
+inline bool pf_pool_barriers_enabled() {
+    return strata::core::q4_opt_enabled() && env_exactly_1("STRATA_QWEN4_PF_POOL_BARRIERS");
 }
 #endif
 inline bool lm_handoff_bf16_enabled() {
@@ -2018,6 +2024,9 @@ struct Prefill::Impl {
     std::future<bool> chunk_cb_run[2];
     std::string chunk_cb_err[2];
     int chunk_cb_slot = 0;
+    // STRATA_QWEN4_PF_POOL_BARRIERS=1 (PF-7): retired device allocations kept until ~Prefill() / release()
+    // so run_impl never invokes cudaFree (which imposes a device-wide barrier across all streams).
+    std::vector<void*> retired_ptrs;
 #endif
 #ifdef STRATA_WITH_LOOP
     float* hand_mp[2] = {};               // a cyclic split: the m_prev rows relayed beside them (set_cyclic)
@@ -2313,6 +2322,10 @@ void Prefill::release() {
     impl_->h2d_unpack_pending = false;
     impl_->chunk_cb_R_bytes = 0;
     impl_->chunk_cb_tried = false;
+    for (void* p : impl_->retired_ptrs) {
+        if (p != nullptr) (void) cudaFree(p);
+    }
+    impl_->retired_ptrs.clear();
 #endif
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
@@ -3508,6 +3521,35 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         (void) warmup_boot();
         pf_mark("init: STRATA_QWEN4_BOOT_WARMUP (cuBLASLt FP16/BF16/E4M3/I8 + prefill kernels)", tr_last);
     }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (pf_pool_barriers_enabled()) {
+        // PF-7: pre-create all side streams, handoff/chunk-cb events, and CopyHandlePool streams on this
+        // stage's device at init time (0 B user VRAM delta before W8_CACHE freeze) so run_impl never pays
+        // cudaStreamCreateWithFlags/Priority mid-burst.
+        const core::OnDevice on_stage(m.device);
+        (void) open_handoff_side(m, nullptr);
+        (void) ensure_h2d_side_handles(m);
+        if (m.p2p_ev == nullptr && cudaEventCreateWithFlags(&m.p2p_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            m.p2p_ev = nullptr;
+        }
+        for (int b = 0; b < 2; ++b) {
+            if (m.chunk_cb_ev[b] == nullptr &&
+                cudaEventCreateWithFlags(&m.chunk_cb_ev[b], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                m.chunk_cb_ev[b] = nullptr;
+            }
+        }
+        if (m.device >= 0) {
+            strata::core::conversation_prewarm_copy_handles(m.device, 3);
+        }
+        static std::atomic<bool> pf7_said{false};
+        if (!pf7_said.exchange(true)) {
+            std::fprintf(stderr, "strata prefill: PF-7 barrier-free prefill pooling enabled (STRATA_QWEN4_PF_POOL_BARRIERS=1)\n");
+        }
+        pf_mark("init: STRATA_QWEN4_PF_POOL_BARRIERS (pre-created side/copy streams & events)", tr_last);
+    }
+#endif
 #endif
     if (Prefill::slim_workspace()) {
         if (static bool slim_said = false; !slim_said) {
@@ -4951,6 +4993,26 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
     if (w->q8_scale != nullptr) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (pf_pool_barriers_enabled()) {
+            uint16_t* scratch = gm.req8_scratch_for(w->elements, true, err);
+            if (scratch == nullptr) return false;
+            strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
+            wb = scratch;
+        } else {
+            static uint16_t* scratch = nullptr;
+            static int64_t cap = 0;
+            if (w->elements > cap) {
+                if (scratch) cudaFree(scratch);
+                if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
+                    scratch = nullptr; cap = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
+                }
+                cap = w->elements;
+            }
+            strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
+            wb = scratch;
+        }
+#else
         // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch on this stream
         static uint16_t* scratch = nullptr;
         static int64_t cap = 0;
@@ -4963,6 +5025,7 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
         }
         strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
         wb = scratch;
+#endif
     }
     const bool ct = g_cold.begin();
     // hc_bf16_view (w->hc_q8) and STRATA_HC_REQ8 (w->q8_scale) expand into reused scratch buffers;
@@ -5222,7 +5285,7 @@ bool Prefill::open_fp8_side(Prefill::Impl& m) {
 }
 
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-bool Prefill::open_h2d_side(Prefill::Impl& m) {
+bool Prefill::ensure_h2d_side_handles(Prefill::Impl& m) {
     if (m.h2d_side != nullptr && m.h2d_ready != nullptr && m.h2d_unpack_done != nullptr &&
         m.h2d_consumed[0] != nullptr && m.h2d_consumed[1] != nullptr &&
         m.h2d_ready_slot[0] != nullptr && m.h2d_ready_slot[1] != nullptr &&
@@ -5242,8 +5305,13 @@ bool Prefill::open_h2d_side(Prefill::Impl& m) {
         (void) cudaGetLastError();
         return false;
     }
+    return true;
+}
+
+bool Prefill::open_h2d_side(Prefill::Impl& m) {
+    if (!ensure_h2d_side_handles(m)) return false;
     static std::atomic<bool> said{false};
-    if (!said.exchange(true)) {
+    if (!said.load(std::memory_order_relaxed) && !said.exchange(true)) {
         if (pf_pipeline_overlap_enabled()) {
             std::fprintf(stderr, "strata prefill: PP4 pipeline overlap enabled (STRATA_QWEN4_PF_PIPELINE_OVERLAP=1)\n");
         } else {
@@ -6891,7 +6959,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!kva_state_only) {
                         if (bf16_st) {
                             if (m.gdn_bf16_scratch_elems < (size_t) ssm_elems_bf16) {
-                                if (m.gdn_bf16_scratch) (void) cudaFree(m.gdn_bf16_scratch);
+                                if (m.gdn_bf16_scratch) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                    if (pf_pool_barriers_enabled()) m.retired_ptrs.push_back(m.gdn_bf16_scratch);
+                                    else (void) cudaFree(m.gdn_bf16_scratch);
+#else
+                                    (void) cudaFree(m.gdn_bf16_scratch);
+#endif
+                                    m.gdn_bf16_scratch = nullptr;
+                                    m.gdn_bf16_scratch_elems = 0;
+                                }
                                 if (cudaMalloc((void**) &m.gdn_bf16_scratch, (size_t) ssm_elems_bf16 * sizeof(uint16_t)) != cudaSuccess) {
                                     err = "prefill: STRATA_QWEN4_GDN_STATE_BF16 scratch allocation failed"; return false;
                                 }
@@ -6930,7 +7007,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!q4_state_synced) {
                         if (bf16_st) {
                             if (m.gdn_bf16_scratch_elems < (size_t) ssm_elems_bf16) {
-                                if (m.gdn_bf16_scratch) (void) cudaFree(m.gdn_bf16_scratch);
+                                if (m.gdn_bf16_scratch) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                    if (pf_pool_barriers_enabled()) m.retired_ptrs.push_back(m.gdn_bf16_scratch);
+                                    else (void) cudaFree(m.gdn_bf16_scratch);
+#else
+                                    (void) cudaFree(m.gdn_bf16_scratch);
+#endif
+                                    m.gdn_bf16_scratch = nullptr;
+                                    m.gdn_bf16_scratch_elems = 0;
+                                }
                                 if (cudaMalloc((void**) &m.gdn_bf16_scratch, (size_t) ssm_elems_bf16 * sizeof(uint16_t)) != cudaSuccess) {
                                     err = "prefill: STRATA_QWEN4_GDN_STATE_BF16 scratch allocation failed"; return false;
                                 }
@@ -8457,6 +8543,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     std::fprintf(stderr, "strata: prompt experts on our own int8 dot-product kernels (STRATA_EXPERT_I8=1)\n");
                             }
                             if (m.fr_xq == nullptr || m.fr_xq_rows < T) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                const bool pb = pf_pool_barriers_enabled();
+                                if (m.fr_xq) {
+                                    if (pb) m.retired_ptrs.push_back(m.fr_xq);
+                                    else cudaFree(m.fr_xq);
+                                }
+                                m.fr_xq = nullptr;
+                                m.fr_xq_rows = 0;
+                                int64_t alloc_rows = (pb && T >= 1024 && m.T > T) ? m.T : T;
+                                if (cudaMalloc(&m.fr_xq, (size_t) alloc_rows * (size_t) (N / 32) * 36) != cudaSuccess) {
+                                    (void) cudaGetLastError();
+                                    m.fr_xq = nullptr;
+                                    if (alloc_rows > T &&
+                                        cudaMalloc(&m.fr_xq, (size_t) T * (size_t) (N / 32) * 36) == cudaSuccess) {
+                                        alloc_rows = T;
+                                    } else {
+                                        m.fr_xq = nullptr;
+                                        err = "prefill: int8 experts: no memory for the activations";
+                                        return false;
+                                    }
+                                }
+                                m.fr_xq_rows = alloc_rows;
+#else
                                 if (m.fr_xq) cudaFree(m.fr_xq);
                                 m.fr_xq = nullptr;
                                 m.fr_xq_rows = 0;
@@ -8466,6 +8575,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     return false;
                                 }
                                 m.fr_xq_rows = T;
+#endif
                             }
                             if (m.i8_rec == nullptr && cudaMalloc((void**) &m.i8_rec, strata::prefill::i8grp::kRecBytes) != cudaSuccess) {
                                 m.i8_rec = nullptr;
@@ -9439,6 +9549,47 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (fewrows_takes(fr_env, !use_mmq, lay.native, had_gu || had_d, fne)) {
                                     const auto& f = lay.fmt[(size_t) l];
                                     if (m.fr_rec == nullptr || m.fr_xq_rows < T) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                        const bool pb = pf_pool_barriers_enabled();
+                                        if (pb) {
+                                            if (m.fr_xq == nullptr || m.fr_xq_rows < T) {
+                                                if (m.fr_xq) m.retired_ptrs.push_back(m.fr_xq);
+                                                m.fr_xq = nullptr;
+                                                m.fr_xq_rows = 0;
+                                                int64_t alloc_rows = (T >= 1024 && m.T > T) ? m.T : T;
+                                                if (cudaMalloc(&m.fr_xq, (size_t) alloc_rows * (size_t) (N / 32) * 36) != cudaSuccess) {
+                                                    (void) cudaGetLastError();
+                                                    m.fr_xq = nullptr;
+                                                    if (alloc_rows > T &&
+                                                        cudaMalloc(&m.fr_xq, (size_t) T * (size_t) (N / 32) * 36) == cudaSuccess) {
+                                                        alloc_rows = T;
+                                                    } else {
+                                                        err = "prefill: few-row experts: no memory";
+                                                        return false;
+                                                    }
+                                                }
+                                                m.fr_xq_rows = alloc_rows;
+                                                fr_q_done = false;
+                                            }
+                                            if ((m.fr_rec == nullptr && cudaMalloc((void**) &m.fr_rec, (size_t) m.g->n_expert * kFewRowsRecBytes) != cudaSuccess) ||
+                                                (m.fr_scr == nullptr && cudaMalloc(&m.fr_scr, strata::kernels::native_expert_scratch_bytes(kFewRows, f.n_ff)) != cudaSuccess)) {
+                                                err = "prefill: few-row experts: no memory";
+                                                return false;
+                                            }
+                                        } else {
+                                            if (m.fr_xq) cudaFree(m.fr_xq);
+                                            m.fr_xq = nullptr;
+                                            const size_t xb = (size_t) T * (size_t) (N / 32) * 36;
+                                            if (cudaMalloc(&m.fr_xq, xb) != cudaSuccess ||
+                                                (m.fr_rec == nullptr && cudaMalloc((void**) &m.fr_rec, (size_t) m.g->n_expert * kFewRowsRecBytes) != cudaSuccess) ||
+                                                (m.fr_scr == nullptr && cudaMalloc(&m.fr_scr, strata::kernels::native_expert_scratch_bytes(kFewRows, f.n_ff)) != cudaSuccess)) {
+                                                err = "prefill: few-row experts: no memory";
+                                                return false;
+                                            }
+                                            m.fr_xq_rows = T;
+                                            fr_q_done = false;
+                                        }
+#else
                                         if (m.fr_xq) cudaFree(m.fr_xq);
                                         m.fr_xq = nullptr;
                                         const size_t xb = (size_t) T * (size_t) (N / 32) * 36;
@@ -9450,6 +9601,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         }
                                         m.fr_xq_rows = T;
                                         fr_q_done = false;
+#endif
                                     }
                                     if (!fr_q_done) {   // the layer's T rows as q8_1, once
                                         strata::kernels::quantize_q8_1_rows(m.mixed, T, N, m.fr_xq, m.cs);
@@ -10566,16 +10718,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     size_t free_b = 0, total_b = 0;
                     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
                         free_b >= 2 * need_b + (size_t(512) << 20)) {
+                        const bool pb_cb = pf_pool_barriers_enabled();
                         if (cudaMalloc((void**) &m.chunk_cb_R[0], need_b) == cudaSuccess &&
                             cudaMalloc((void**) &m.chunk_cb_R[1], need_b) == cudaSuccess &&
-                            cudaEventCreateWithFlags(&m.chunk_cb_ev[0], cudaEventDisableTiming) == cudaSuccess &&
-                            cudaEventCreateWithFlags(&m.chunk_cb_ev[1], cudaEventDisableTiming) == cudaSuccess) {
+                            (m.chunk_cb_ev[0] != nullptr || cudaEventCreateWithFlags(&m.chunk_cb_ev[0], cudaEventDisableTiming) == cudaSuccess) &&
+                            (m.chunk_cb_ev[1] != nullptr || cudaEventCreateWithFlags(&m.chunk_cb_ev[1], cudaEventDisableTiming) == cudaSuccess)) {
                             m.chunk_cb_R_bytes = need_b;
                         } else {
                             (void) cudaGetLastError();
                             for (int b = 0; b < 2; ++b) {
-                                if (m.chunk_cb_R[b]) { (void) cudaFree(m.chunk_cb_R[b]); m.chunk_cb_R[b] = nullptr; }
-                                if (m.chunk_cb_ev[b]) { (void) cudaEventDestroy(m.chunk_cb_ev[b]); m.chunk_cb_ev[b] = nullptr; }
+                                if (m.chunk_cb_R[b]) {
+                                    if (pb_cb) m.retired_ptrs.push_back(m.chunk_cb_R[b]);
+                                    else (void) cudaFree(m.chunk_cb_R[b]);
+                                    m.chunk_cb_R[b] = nullptr;
+                                }
+                                if (!pb_cb && m.chunk_cb_ev[b]) { (void) cudaEventDestroy(m.chunk_cb_ev[b]); m.chunk_cb_ev[b] = nullptr; }
                             }
                         }
                     }
@@ -13077,7 +13234,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             const bool bf16_lm = core::q4_gdn_state_bf16_enabled();
                             const int64_t ssm_elems_lm = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                             if (bf16_lm && m.gdn_bf16_scratch_elems < (size_t) ssm_elems_lm) {
-                                if (m.gdn_bf16_scratch) (void) cudaFree(m.gdn_bf16_scratch);
+                                if (m.gdn_bf16_scratch) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                    if (pf_pool_barriers_enabled()) m.retired_ptrs.push_back(m.gdn_bf16_scratch);
+                                    else (void) cudaFree(m.gdn_bf16_scratch);
+#else
+                                    (void) cudaFree(m.gdn_bf16_scratch);
+#endif
+                                    m.gdn_bf16_scratch = nullptr;
+                                    m.gdn_bf16_scratch_elems = 0;
+                                }
                                 if (cudaMalloc((void**) &m.gdn_bf16_scratch, (size_t) ssm_elems_lm * sizeof(uint16_t)) != cudaSuccess) {
                                     err = "prefill: STRATA_QWEN4_GDN_STATE_BF16 scratch allocation failed"; return false;
                                 }
@@ -13129,7 +13295,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 int32_t* par_lm = bf16_lm ? (ssg->gdn_bf16_parity + (size_t) (gdn_index - ssg->gdn_ord0)) : nullptr;
                                 if (bf16_lm) {
                                     if (m.gdn_bf16_scratch_elems < (size_t) ssm_elems_lm) {
-                                        if (m.gdn_bf16_scratch) (void) cudaFree(m.gdn_bf16_scratch);
+                                        if (m.gdn_bf16_scratch) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                            if (pf_pool_barriers_enabled()) m.retired_ptrs.push_back(m.gdn_bf16_scratch);
+                                            else (void) cudaFree(m.gdn_bf16_scratch);
+#else
+                                            (void) cudaFree(m.gdn_bf16_scratch);
+#endif
+                                            m.gdn_bf16_scratch = nullptr;
+                                            m.gdn_bf16_scratch_elems = 0;
+                                        }
                                         if (cudaMalloc((void**) &m.gdn_bf16_scratch, (size_t) ssm_elems_lm * sizeof(uint16_t)) != cudaSuccess) {
                                             err = "prefill: STRATA_QWEN4_GDN_STATE_BF16 scratch allocation failed"; return false;
                                         }
@@ -13852,7 +14027,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         int32_t* par_p = bf16_p ? (ssp->gdn_bf16_parity + (size_t) (gdn_index - ssp->gdn_ord0)) : nullptr;
                         if (bf16_p) {
                             if (m.gdn_bf16_scratch_elems < (size_t) ssm_elems_p) {
-                                if (m.gdn_bf16_scratch) (void) cudaFree(m.gdn_bf16_scratch);
+                                if (m.gdn_bf16_scratch) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                    if (pf_pool_barriers_enabled()) m.retired_ptrs.push_back(m.gdn_bf16_scratch);
+                                    else (void) cudaFree(m.gdn_bf16_scratch);
+#else
+                                    (void) cudaFree(m.gdn_bf16_scratch);
+#endif
+                                    m.gdn_bf16_scratch = nullptr;
+                                    m.gdn_bf16_scratch_elems = 0;
+                                }
                                 if (cudaMalloc((void**) &m.gdn_bf16_scratch, (size_t) ssm_elems_p * sizeof(uint16_t)) != cudaSuccess) {
                                     err = "prefill: STRATA_QWEN4_GDN_STATE_BF16 scratch allocation failed"; return false;
                                 }

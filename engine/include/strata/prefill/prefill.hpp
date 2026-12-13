@@ -512,6 +512,7 @@ private:
     static bool open_handoff_side(Impl& m, const char* log_msg);
     static bool open_fp8_side(Impl& m);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    static bool ensure_h2d_side_handles(Impl& m);
     static bool open_h2d_side(Impl& m);
 #endif
     std::unique_ptr<Impl> impl_;
