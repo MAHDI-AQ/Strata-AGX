@@ -777,6 +777,200 @@ block_scores_tc_v2_fp16x3_kernel(const float* __restrict__ pooled, const float* 
     }
 #endif
 }
+
+#ifdef STRATA_Q4_OPT
+// Opt-in 32-query FP8 E4M3 Tensor Core QSA indexer scorer (STRATA_QWEN4_QSA_IDX_Q32=1, sm_89+):
+// Adapted from Apache-2.0 chenwainuo/qwen4_fast 32-query high-reuse mma_m16n8k32_fp8 indexer design.
+// 32 queries per CTA (2 m16 tiles per warp -> 2x fewer pooled DRAM reads vs TC_QT=16, 4x vs Q=8),
+// single-pass coalesced pooled load with per-row dynamic E4M3 scaling (amax/448), 4 K-steps of
+// mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 per D=128 (12x fewer MMAs than 3xTF32),
+// 0-way bank-conflict XOR-swizzled 4 KiB sK unioned with 20 KiB epilogue red, STACK:0 LOCAL:0.
+constexpr int Q32_QT = 32;
+constexpr int Q32_NB = 32;
+constexpr int Q32_ITER = 8;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+__device__ __forceinline__ uint32_t pack_e4m3x4(float f0, float f1, float f2, float f3) {
+    uint32_t r;
+    asm("{\n\t"
+        "  .reg .b16 lo, hi;\n\t"
+        "  cvt.rn.satfinite.e4m3x2.f32 lo, %2, %1;\n\t"
+        "  cvt.rn.satfinite.e4m3x2.f32 hi, %4, %3;\n\t"
+        "  mov.b32 %0, {lo, hi};\n\t"
+        "}"
+        : "=r"(r)
+        : "f"(f0), "f"(f1), "f"(f2), "f"(f3));
+    return r;
+}
+
+__device__ __forceinline__ void mma_e4m3_k32(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                             uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
+struct SmemTcQ32Fp8 {
+    union {
+        uint32_t sK[Q32_NB][IDX_DIM / 4];          //  4,096 B (packed e4m3x4, XOR-swizzled by (r & 7) << 2)
+        float red[IDX_HEADS][Q32_QT][Q32_NB + 8];  // 20,480 B (epilogue: stride 40, 0-way STS.64)
+    } u;
+    float sKScale[Q32_NB];                         //    128 B (per-block E4M3 dequant scale = amax / 448.0f)
+};
+
+template <bool POOLED_FP16>
+__global__ void __launch_bounds__(128, 3)
+block_scores_tc_q32_fp8_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
+                               const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
+                               float* __restrict__ out) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 890
+    (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out;
+    __trap();
+#else
+    __shared__ __align__(16) SmemTcQ32Fp8 S;
+    const int t = threadIdx.x, lane = t & 31, h = t >> 5, gid = lane >> 2, tig = lane & 3;
+    const int64_t q0 = (int64_t) blockIdx.x * Q32_QT;
+    const int64_t b_first = (int64_t) blockIdx.y * Q32_ITER * Q32_NB;
+    const int my_nbid = (q0 + lane < nq) ? steps[(q0 + lane) * kStepCount + kStepNBid] : 0;
+    int hi_nbid = my_nbid;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) hi_nbid = max(hi_nbid, __shfl_xor_sync(0xffffffffu, hi_nbid, o));
+    if (b_first >= reach || b_first >= hi_nbid) return;
+    const int64_t b_lim = (int64_t) hi_nbid < max_blocks ? (int64_t) hi_nbid : max_blocks;
+
+    uint32_t aq[2][4][4];
+    float q_scale[2][2];
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        const int64_t row_a = q0 + m * 16 + gid;
+        const int64_t row_b = q0 + m * 16 + gid + 8;
+        const bool ra = row_a < nq, rb = row_b < nq;
+        const float4* qa4 = reinterpret_cast<const float4*>(q_idx + (ra ? row_a : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM);
+        const float4* qb4 = reinterpret_cast<const float4*>(q_idx + (rb ? row_b : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM);
+        float amax_a = 0.0f, amax_b = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (ra) {
+                const float4 v0 = qa4[8 * s + tig];
+                const float4 v1 = qa4[8 * s + 4 + tig];
+                amax_a = fmaxf(amax_a, fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))));
+                amax_a = fmaxf(amax_a, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+            }
+            if (rb) {
+                const float4 v0 = qb4[8 * s + tig];
+                const float4 v1 = qb4[8 * s + 4 + tig];
+                amax_b = fmaxf(amax_b, fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))));
+                amax_b = fmaxf(amax_b, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+            }
+        }
+        amax_a = fmaxf(amax_a, __shfl_xor_sync(0xffffffffu, amax_a, 1));
+        amax_a = fmaxf(amax_a, __shfl_xor_sync(0xffffffffu, amax_a, 2));
+        amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, 1));
+        amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, 2));
+        const float inv_a = (amax_a > 1e-35f) ? (448.0f / amax_a) : 0.0f;
+        const float inv_b = (amax_b > 1e-35f) ? (448.0f / amax_b) : 0.0f;
+        q_scale[m][0] = (amax_a > 1e-35f) ? (amax_a * (1.0f / 448.0f)) : 0.0f;
+        q_scale[m][1] = (amax_b > 1e-35f) ? (amax_b * (1.0f / 448.0f)) : 0.0f;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const float4 va0 = ra ? qa4[8 * s + tig]     : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 vb0 = rb ? qb4[8 * s + tig]     : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 va1 = ra ? qa4[8 * s + 4 + tig] : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 vb1 = rb ? qb4[8 * s + 4 + tig] : make_float4(0.f, 0.f, 0.f, 0.f);
+            aq[m][s][0] = pack_e4m3x4(va0.x * inv_a, va0.y * inv_a, va0.z * inv_a, va0.w * inv_a);
+            aq[m][s][1] = pack_e4m3x4(vb0.x * inv_b, vb0.y * inv_b, vb0.z * inv_b, vb0.w * inv_b);
+            aq[m][s][2] = pack_e4m3x4(va1.x * inv_a, va1.y * inv_a, va1.z * inv_a, va1.w * inv_a);
+            aq[m][s][3] = pack_e4m3x4(vb1.x * inv_b, vb1.y * inv_b, vb1.z * inv_b, vb1.w * inv_b);
+        }
+    }
+
+    const int kr = t >> 2, kq = t & 3;
+    const int kswz = (kr & 7) << 2;
+    const float qs0a = q_scale[0][0], qs0b = q_scale[0][1];
+    const float qs1a = q_scale[1][0], qs1b = q_scale[1][1];
+
+    for (int it = 0; it < Q32_ITER; ++it) {
+        const int64_t b0 = ((int64_t) blockIdx.y * Q32_ITER + it) * Q32_NB;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        __syncthreads();
+        {
+            const bool valid_k = (b0 + kr) < b_lim;
+            const size_t kbase = (size_t) (b0 + kr) * (IDX_DIM / 4);
+            float4 kv0[4], kv1[4];
+            float amax_k = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                kv0[s] = valid_k ? load_pooled_f4<POOLED_FP16>(pooled, kbase + 8 * s + kq)     : make_float4(0.f, 0.f, 0.f, 0.f);
+                kv1[s] = valid_k ? load_pooled_f4<POOLED_FP16>(pooled, kbase + 8 * s + 4 + kq) : make_float4(0.f, 0.f, 0.f, 0.f);
+                amax_k = fmaxf(amax_k, fmaxf(fmaxf(fabsf(kv0[s].x), fabsf(kv0[s].y)), fmaxf(fabsf(kv0[s].z), fabsf(kv0[s].w))));
+                amax_k = fmaxf(amax_k, fmaxf(fmaxf(fabsf(kv1[s].x), fabsf(kv1[s].y)), fmaxf(fabsf(kv1[s].z), fabsf(kv1[s].w))));
+            }
+            amax_k = fmaxf(amax_k, __shfl_xor_sync(0xffffffffu, amax_k, 1));
+            amax_k = fmaxf(amax_k, __shfl_xor_sync(0xffffffffu, amax_k, 2));
+            const float inv_k = (amax_k > 1e-35f) ? (448.0f / amax_k) : 0.0f;
+            if (kq == 0) S.sKScale[kr] = (amax_k > 1e-35f) ? (amax_k * (1.0f / 448.0f)) : 0.0f;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                S.u.sK[kr][(8 * s + kq) ^ kswz]     = pack_e4m3x4(kv0[s].x * inv_k, kv0[s].y * inv_k, kv0[s].z * inv_k, kv0[s].w * inv_k);
+                S.u.sK[kr][(8 * s + 4 + kq) ^ kswz] = pack_e4m3x4(kv1[s].x * inv_k, kv1[s].y * inv_k, kv1[s].z * inv_k, kv1[s].w * inv_k);
+            }
+        }
+        __syncthreads();
+        float acc0[4][4], acc1[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            acc0[n][0] = acc0[n][1] = acc0[n][2] = acc0[n][3] = 0.f;
+            acc1[n][0] = acc1[n][1] = acc1[n][2] = acc1[n][3] = 0.f;
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int swz = gid << 2;
+            const int c0 = (8 * s + tig) ^ swz;
+            const int c1 = (8 * s + 4 + tig) ^ swz;
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const uint32_t* krow = &S.u.sK[n * 8 + gid][0];
+                const uint32_t k0 = krow[c0], k1 = krow[c1];
+                mma_e4m3_k32(acc0[n], aq[0][s][0], aq[0][s][1], aq[0][s][2], aq[0][s][3], k0, k1);
+                mma_e4m3_k32(acc1[n], aq[1][s][0], aq[1][s][1], aq[1][s][2], aq[1][s][3], k0, k1);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int c = n * 8 + 2 * tig;
+            const float ks0 = S.sKScale[c];
+            const float ks1 = S.sKScale[c + 1];
+            *reinterpret_cast<float2*>(&S.u.red[h][gid][c]) =
+                make_float2(fmaxf(acc0[n][0], 0.0f) * (qs0a * ks0),
+                            fmaxf(acc0[n][1], 0.0f) * (qs0a * ks1));
+            *reinterpret_cast<float2*>(&S.u.red[h][gid + 8][c]) =
+                make_float2(fmaxf(acc0[n][2], 0.0f) * (qs0b * ks0),
+                            fmaxf(acc0[n][3], 0.0f) * (qs0b * ks1));
+            *reinterpret_cast<float2*>(&S.u.red[h][16 + gid][c]) =
+                make_float2(fmaxf(acc1[n][0], 0.0f) * (qs1a * ks0),
+                            fmaxf(acc1[n][1], 0.0f) * (qs1a * ks1));
+            *reinterpret_cast<float2*>(&S.u.red[h][16 + gid + 8][c]) =
+                make_float2(fmaxf(acc1[n][2], 0.0f) * (qs1b * ks0),
+                            fmaxf(acc1[n][3], 0.0f) * (qs1b * ks1));
+        }
+        __syncthreads();
+        for (int e = t; e < Q32_QT * Q32_NB; e += 128) {
+            const int r = e >> 5, c = e & 31;
+            const int nbid_r = __shfl_sync(0xffffffffu, my_nbid, r);
+            const int64_t qi = q0 + r, b = b0 + c;
+            if (qi >= nq || b >= nbid_r || b >= max_blocks) continue;
+            float score = 0.0f;
+#pragma unroll
+            for (int h2 = 0; h2 < IDX_HEADS; ++h2) score += S.u.red[h2][r][c];
+            out[qi * max_blocks + b] = score;
+        }
+    }
+#endif
+}
+#endif   // STRATA_Q4_OPT
 #endif   // !__HIPCC__
 
 template <bool FP16 = false>
@@ -3864,6 +4058,56 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         bok = ok80 ? 1 : -1;
         v2_bin_ok[adev].store(bok, std::memory_order_release);
     }
+#ifdef STRATA_Q4_OPT
+    static const bool q32_fp8_env = [] {
+        const char* q4 = std::getenv("STRATA_Q4_OPT");
+        if (q4 != nullptr && q4[0] == '0') return false;
+        const char* v = std::getenv("STRATA_QWEN4_QSA_IDX_Q32");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    if (q32_fp8_env && dev_cc_val >= 89) {
+        static std::atomic<int> q32_bin_ok[64];
+        int qok = q32_bin_ok[adev].load(std::memory_order_acquire);
+        if (qok == 0) {
+            cudaFuncAttributes fa{};
+            const bool ok89 =
+                cudaFuncGetAttributes(&fa, block_scores_tc_q32_fp8_kernel<false>) == cudaSuccess &&
+                fa.binaryVersion >= 89;
+            cudaGetLastError();
+            qok = ok89 ? 1 : -1;
+            q32_bin_ok[adev].store(qok, std::memory_order_release);
+        }
+        const int64_t per_q32 = (int64_t) Q32_NB * Q32_ITER;
+        const int64_t btiles_q32 = (reach + per_q32 - 1) / per_q32;
+        if (qok > 0 && btiles_q32 <= 65535 && (nq + Q32_QT - 1) / Q32_QT <= 65535) {
+            static std::atomic<bool> carve_q32[64];
+            if (!carve_q32[adev].load(std::memory_order_acquire)) {
+                cudaFuncSetAttribute(block_scores_tc_q32_fp8_kernel<false>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(block_scores_tc_q32_fp8_kernel<true>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaGetLastError();
+                carve_q32[adev].store(true, std::memory_order_release);
+            }
+            const dim3 grid((unsigned) ((nq + Q32_QT - 1) / Q32_QT), (unsigned) btiles_q32);
+            if (pooled_fp16) {
+                block_scores_tc_q32_fp8_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(
+                    pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            } else {
+                block_scores_tc_q32_fp8_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(
+                    pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            }
+            block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(
+                dead, q_idx, steps, max_blocks, scores);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "qsa_block_scores_tc (q32_fp8): %s\n", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return true;
+        }
+    }
+#endif
     if (bok > 0 && !pooled_fp16 && f16_sel == 3) {
         const int64_t per_v2 = (int64_t) TC_NB * TC2_ITER;
         const int64_t btiles_v2 = (reach + per_v2 - 1) / per_v2;

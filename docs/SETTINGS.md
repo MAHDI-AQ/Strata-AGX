@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (700)
+## Switches you can turn on (704)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -576,10 +576,12 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q36_READ_WINDOWS` | number | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
 | `STRATA_Q36_VERIFY` | on / off | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
 | `STRATA_Q4_D_PDL` | on / off | NVIDIA and AMD | - |
+| `STRATA_Q4_GDN_INLINE_COMMIT` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_GDN_TC_TILES` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_GRAPH_COALESCE` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_GRAPH_PARALLEL_LAUNCH` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_LAZY_MODULES` | text | NVIDIA and AMD | - |
+| `STRATA_Q4_MOE_NC8` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_PACK_FORCE` | on / off | Intel Arc | - |
 | `STRATA_Q4_PF_I8_DENSE` | number | NVIDIA and AMD | - |
 | `STRATA_Q4_PF_I8_MOE` | number | NVIDIA and AMD | - |
@@ -604,6 +606,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_SPLIT_ATTN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_QSA_TAU_PRUNE` | on / off | NVIDIA and AMD | [BENCHMARKS.md](BENCHMARKS.md) |
 | `STRATA_QSA_WAVE_ALIGN` | number | NVIDIA and AMD | - |
+| `STRATA_QWEN4_FP8_FAST_ACCUM` | text | NVIDIA and AMD | - |
+| `STRATA_QWEN4_QSA_IDX_Q32` | on / off | NVIDIA and AMD | - |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_RDNA23` | text | NVIDIA and AMD | [QWEN4_35B.md](QWEN4_35B.md), [AMD_HIP.md](AMD_HIP.md) |
@@ -1055,30 +1059,3 @@ The engine flags named here are provisional until the engine's own list is final
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
 
-## Serve-side image reader switches (Terminal)
-
-These two are read by the Terminal's serve loop (`terminal/serve/server.py`), not the C++ engine, so they are not in the
-engine settings register above. They are off unless set; with them unset the image reader behaves exactly as before.
-
-| Setting | Value | Default | Effect |
-|---|---|---|---|
-| `STRATA_VISION_LAZY` | on / off | off | `1` makes the image reader elastic: it starts with the first picture and stops after an idle window, instead of staying resident. |
-| `STRATA_VISION_IDLE_S` | number | `300` | With `STRATA_VISION_LAZY=1`, the idle seconds before the elastic image reader stops. A tool-image turn refreshes the idle clock just as a user-image turn does, so a tool picture no longer unloads the reader on the next idle poll. |
-
-## Serve-side admission & session switches (Terminal)
-
-These switches are read by the Python serving router and batch-admission coordinator (`terminal/serve/server.py` and
-`terminal/serve/session_router.py`), not the C++ engine, so they are not listed in `terminal/data/settings-register.json`.
-All nine default to off (`0`), keeping the unflagged serving path byte-identical.
-
-| Setting | Value | Default | Effect |
-|---|---|---|---|
-| `STRATA_ADMIT_INTERLEAVE_AGED` | on / off | off | `1` interleaves aged heavy turns (`>= STRATA_ADMIT_MAX_WAIT_S`) 1-for-1 with waiting interactive short turns in `_admit_next()` (`1 aged heavy -> 1 short -> 1 aged heavy`) so simultaneous heavy aging bursts never stack multiple heavy prefills ahead of interactive short turns. |
-| `STRATA_BADMIT_HEAVY_MAX_DELTA` | number | `0` | Opt-in aggregate delta token cap for heavy-only `BADMIT` cohorts (`> 512` delta tokens and `>= 32768` prompt tokens when no interactive short turns are waiting, for example `4096` to pack 4x `1024`-token heavy warm turns into one `BADMIT`). `0` keeps `STRATA_BATCH_ADMIT_MAX_DELTA`. Short cohorts remain strictly isolated. |
-| `STRATA_BADMIT_HEAVY_PREP_WINDOW_MS` | number | `0` | Opt-in millisecond coalescing bound (for example `40`–`50`) extending `BADMIT` cohort formation ONLY when heavy turns are waiting, zero interactive short turns are waiting, and other requests are inside `AdmissionPrepGuard` (`_pre_admit > 0`). Snaps back immediately to `STRATA_BATCH_ADMIT_WINDOW_MS` if any short turn arrives or `_pre_admit` reaches `0`. |
-| `STRATA_BADMIT_STEAL_IDLE_LEASE` | on / off | off | `1` adds a second pass to `BADMIT` cohort slot selection under `STRATA_STRICT_SESSION_LEASE=1`: after strict lease-affinity placement, remaining cohort members may steal the oldest idle (`!slot_busy`) leased slot and demote that lease cleanly to Tier-2 host RAM. |
-| `STRATA_BATCH_ADMIT_PREP_WINDOW_MS` | number | `0` | Millisecond bound (for example `80`) keeping arriving requests visible in `_pre_admit` across prompt preparation, session resolution, base-prefix extraction, and pre-admit NVMe hydration via `AdmissionPrepGuard`. Extends cohort formation only while `_pre_admit > 0`, so lone `c=1` turns incur `0 ms` wait. |
-| `STRATA_CANONICAL_TOOLS` | on / off | off | `1` sorts tool schemas deterministically by name before prompt rendering so identical tool sets in different orderings keep the same prefix cache key. |
-| `STRATA_HASH_V2_PREHYDRATE` | on / off | off | `1` resolves headerless `STRATA_SESSION_HASH_V2=1` lineage aliases before `Service.prepare()` so `STRATA_NVME_PREHYDRATE_OVERLAP=1` overlaps NVMe hydration with prompt preparation, pre-warming the prefix token cache on turn completion and reusing `prompt_tokens` without double-tokenization. |
-| `STRATA_SLOT_HELD_FAST_META` | on / off | off | `1` caches `(len, prefix64_hash64, crc32, last_turn_idx)` metadata per batch slot in `_set_slot_held` so `_estimate_uncached_len` and VRAM lease checks run in `O(1)` without copying or reversing long token histories. |
-| `STRATA_UNIFIED_SESSION_LEASE` | on / off | off | `1` enables unified session lease routing across `/v1/chat/completions`, `/v1/responses` (with persistent `response_lineage.sqlite`), and `/v1/messages`. |
