@@ -14,6 +14,7 @@
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/prefill/gemm.hpp"
+#include "strata/prefill/prefill.hpp"
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -1013,6 +1014,192 @@ bool check_pf7_pool_barriers_0ulp(cudaStream_t st, const char* label) {
     return pass;
 }
 
+bool check_pf8_micro_chunk_0ulp(cudaStream_t st, const char* label) {
+    using strata::prefill::Prefill;
+    bool all_ok = true;
+
+    // 1. Env parsing checks (default=0, invalid values ignored, valid positive integer parsed)
+    set_pf7_env("STRATA_QWEN4_PF_MICRO_CHUNK", nullptr);
+    if (Prefill::pf_micro_chunk_env() != 0) {
+        std::printf("FAIL: %s: unset env != 0\n", label);
+        all_ok = false;
+    }
+    set_pf7_env("STRATA_QWEN4_PF_MICRO_CHUNK", "0");
+    if (Prefill::pf_micro_chunk_env() != 0) {
+        std::printf("FAIL: %s: env=0 != 0\n", label);
+        all_ok = false;
+    }
+    set_pf7_env("STRATA_QWEN4_PF_MICRO_CHUNK", "-512");
+    if (Prefill::pf_micro_chunk_env() != 0) {
+        std::printf("FAIL: %s: env=-512 != 0\n", label);
+        all_ok = false;
+    }
+    set_pf7_env("STRATA_QWEN4_PF_MICRO_CHUNK", "2048x");
+    if (Prefill::pf_micro_chunk_env() != 0) {
+        std::printf("FAIL: %s: env=2048x != 0\n", label);
+        all_ok = false;
+    }
+    set_pf7_env("STRATA_QWEN4_PF_MICRO_CHUNK", "2048");
+    const int64_t parsed_2048 = Prefill::pf_micro_chunk_env();
+    set_pf7_env("STRATA_QWEN4_PF_MICRO_CHUNK", nullptr);
+    if (parsed_2048 != 2048) {
+        std::printf("FAIL: %s: env=2048 parsed=%lld\n", label, (long long) parsed_2048);
+        all_ok = false;
+    }
+
+    // 2. Micro-chunk resolver invariants (Suite A T < 4096 untouched, PP4 T >= 4096 sliced, fused_bufs guarded)
+    auto expect_c = [&](int64_t n, int64_t chunk, int64_t micro, bool is_first, bool has_next,
+                        bool fused, int64_t smin, int64_t troom, int64_t want, const char* tag) {
+        const int64_t got = Prefill::resolve_pf_micro_chunk(n, chunk, micro, is_first, has_next, fused, smin, troom);
+        if (got != want) {
+            std::printf("FAIL: %s: %s got=%lld want=%lld\n", label, tag, (long long) got, (long long) want);
+            all_ok = false;
+        }
+    };
+    expect_c(65536, 4096, 0, true, true, false, 1024, 1023, 4096, "default_off");
+    expect_c(512, 4096, 2048, true, true, false, 1024, 1023, 4096, "suite_a_512");
+    expect_c(2048, 4096, 2048, true, true, false, 1024, 1023, 4096, "suite_a_2048");
+    expect_c(3500, 4096, 2048, true, true, false, 1024, 1023, 4096, "suite_a_3500");
+    expect_c(4095, 4096, 2048, true, true, false, 1024, 1023, 4096, "suite_a_4095");
+    expect_c(4096, 4096, 2048, true, true, false, 1024, 1023, 2048, "pp4_4k");
+    expect_c(65536, 4096, 2048, true, true, false, 1024, 1023, 2048, "pp4_64k");
+    expect_c(262144, 4096, 2048, true, true, false, 1024, 1023, 2048, "pp4_256k");
+    expect_c(65536, 4096, 2048, true, false, false, 1024, 1023, 4096, "single_gpu_untouched");
+    expect_c(4096, 4096, 2048, false, true, false, 1024, 1023, 4096, "downstream_stage_untouched");
+    expect_c(65536, 4096, 4096, true, true, false, 1024, 1023, 4096, "micro_eq_chunk");
+    expect_c(65536, 4096, 8192, true, true, false, 1024, 1023, 4096, "micro_gt_chunk");
+    expect_c(65536, 4096, 1024, true, true, false, 1024, 1023, 1024, "pp4_1024");
+    expect_c(65536, 4096, 2048, true, true, true, 1024, 256, 2048, "fused_safe_64k");
+    expect_c(65536, 4096, 512, true, true, true, 1024, 256, 4096, "fused_guard_micro");
+    expect_c(4596, 4096, 2048, true, true, true, 1024, 256, 4096, "fused_guard_rem");
+    expect_c(4224, 4096, 2048, true, true, true, 1024, 256, 2048, "fused_safe_rem");
+
+    // 3. GPU 0-ULP bitwise parity: 4096-token 3-hop Q8_0 handoff vs 2x2048 micro-chunks
+    constexpr int64_t kFullT = 4096;
+    constexpr int64_t kD = 256;
+    constexpr int kHops = 3;
+    const int64_t micro_c = Prefill::resolve_pf_micro_chunk(kFullT, 4096, 2048, true, true, false, 1024, 1023);
+    if (micro_c != 2048) {
+        std::printf("FAIL: %s: resolved micro_c=%lld != 2048\n", label, (long long) micro_c);
+        return false;
+    }
+
+    const size_t full_elems = (size_t) kFullT * kD;
+    const size_t q8_row_b = strata::kernels::cuda::handoff_q8_row_bytes(kD);
+    std::mt19937 rng(808);
+    std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+    std::vector<float> h_in(full_elems);
+    for (float& x : h_in) x = dist(rng);
+
+    float* d_ref = nullptr;
+    float* d_mic = nullptr;
+    uint8_t* d_q8_full = nullptr;
+    uint8_t* h_q8_full = nullptr;
+    uint8_t* d_q8_slot[2] = {nullptr, nullptr};
+    uint8_t* h_q8_slot[2] = {nullptr, nullptr};
+    cudaStream_t s_d2h = nullptr, s_h2d = nullptr;
+    cudaEvent_t ev_pack[2] = {nullptr, nullptr};
+    cudaEvent_t ev_d2h[2] = {nullptr, nullptr};
+    cudaEvent_t ev_h2d[2] = {nullptr, nullptr};
+
+    auto cleanup = [&]() {
+        for (int b = 0; b < 2; ++b) {
+            if (ev_pack[b]) cudaEventDestroy(ev_pack[b]);
+            if (ev_d2h[b]) cudaEventDestroy(ev_d2h[b]);
+            if (ev_h2d[b]) cudaEventDestroy(ev_h2d[b]);
+            if (d_q8_slot[b]) cudaFree(d_q8_slot[b]);
+            if (h_q8_slot[b]) cudaFreeHost(h_q8_slot[b]);
+        }
+        if (s_d2h) cudaStreamDestroy(s_d2h);
+        if (s_h2d) cudaStreamDestroy(s_h2d);
+        if (h_q8_full) cudaFreeHost(h_q8_full);
+        if (d_q8_full) cudaFree(d_q8_full);
+        if (d_mic) cudaFree(d_mic);
+        if (d_ref) cudaFree(d_ref);
+    };
+
+    if (!ok(cudaMalloc(&d_ref, full_elems * sizeof(float)), "pf8 d_ref") ||
+        !ok(cudaMalloc(&d_mic, full_elems * sizeof(float)), "pf8 d_mic") ||
+        !ok(cudaMalloc(&d_q8_full, (size_t) kFullT * q8_row_b), "pf8 d_q8_full") ||
+        !ok(cudaHostAlloc(&h_q8_full, (size_t) kFullT * q8_row_b, cudaHostAllocDefault), "pf8 h_q8_full") ||
+        !ok(cudaStreamCreateWithFlags(&s_d2h, cudaStreamNonBlocking), "pf8 s_d2h") ||
+        !ok(cudaStreamCreateWithFlags(&s_h2d, cudaStreamNonBlocking), "pf8 s_h2d")) {
+        cleanup();
+        return false;
+    }
+    for (int b = 0; b < 2; ++b) {
+        if (!ok(cudaMalloc(&d_q8_slot[b], (size_t) micro_c * q8_row_b), "pf8 d_q8_slot") ||
+            !ok(cudaHostAlloc(&h_q8_slot[b], (size_t) micro_c * q8_row_b, cudaHostAllocDefault), "pf8 h_q8_slot") ||
+            !ok(cudaEventCreateWithFlags(&ev_pack[b], cudaEventDisableTiming), "pf8 ev_pack") ||
+            !ok(cudaEventCreateWithFlags(&ev_d2h[b], cudaEventDisableTiming), "pf8 ev_d2h") ||
+            !ok(cudaEventCreateWithFlags(&ev_h2d[b], cudaEventDisableTiming), "pf8 ev_h2d")) {
+            cleanup();
+            return false;
+        }
+    }
+
+    if (!ok(cudaMemcpyAsync(d_ref, h_in.data(), full_elems * sizeof(float), cudaMemcpyHostToDevice, st), "pf8 h2d ref") ||
+        !ok(cudaMemcpyAsync(d_mic, h_in.data(), full_elems * sizeof(float), cudaMemcpyHostToDevice, st), "pf8 h2d mic")) {
+        cleanup();
+        return false;
+    }
+
+    // Reference: single 4096-token chunk across 3 hops
+    for (int hop = 0; hop < kHops; ++hop) {
+        strata::kernels::cuda::pack_activations_q8_0(d_ref, d_q8_full, (int64_t) full_elems, st);
+        if (!ok(cudaMemcpyAsync(h_q8_full, d_q8_full, (size_t) kFullT * q8_row_b, cudaMemcpyDeviceToHost, st), "pf8 ref d2h") ||
+            !ok(cudaMemcpyAsync(d_q8_full, h_q8_full, (size_t) kFullT * q8_row_b, cudaMemcpyHostToDevice, st), "pf8 ref h2d")) {
+            cleanup();
+            return false;
+        }
+        strata::kernels::cuda::unpack_activations_q8_0(d_q8_full, d_ref, (int64_t) full_elems, st);
+    }
+
+    // Micro-chunked: 2x2048 micro-chunks with double-buffered async D2H/H2D across 3 hops
+    for (int hop = 0; hop < kHops; ++hop) {
+        int slot = 0;
+        for (int64_t c0 = 0; c0 < kFullT; c0 += micro_c) {
+            const int64_t T = std::min(micro_c, kFullT - c0);
+            const size_t n_el = (size_t) T * kD;
+            const size_t bytes = (size_t) T * q8_row_b;
+            float* row_ptr = d_mic + (size_t) c0 * kD;
+            strata::kernels::cuda::pack_activations_q8_0(row_ptr, d_q8_slot[slot], (int64_t) n_el, st);
+            if (!ok(cudaEventRecord(ev_pack[slot], st), "pf8 rec pack") ||
+                !ok(cudaStreamWaitEvent(s_d2h, ev_pack[slot], 0), "pf8 wait pack") ||
+                !ok(cudaMemcpyAsync(h_q8_slot[slot], d_q8_slot[slot], bytes, cudaMemcpyDeviceToHost, s_d2h), "pf8 mic d2h") ||
+                !ok(cudaEventRecord(ev_d2h[slot], s_d2h), "pf8 rec d2h") ||
+                !ok(cudaStreamWaitEvent(s_h2d, ev_d2h[slot], 0), "pf8 wait d2h") ||
+                !ok(cudaMemcpyAsync(d_q8_slot[slot], h_q8_slot[slot], bytes, cudaMemcpyHostToDevice, s_h2d), "pf8 mic h2d") ||
+                !ok(cudaEventRecord(ev_h2d[slot], s_h2d), "pf8 rec h2d") ||
+                !ok(cudaStreamWaitEvent(st, ev_h2d[slot], 0), "pf8 wait h2d")) {
+                cleanup();
+                return false;
+            }
+            strata::kernels::cuda::unpack_activations_q8_0(d_q8_slot[slot], row_ptr, (int64_t) n_el, st);
+            slot ^= 1;
+        }
+    }
+
+    std::vector<uint32_t> out_ref(full_elems), out_mic(full_elems);
+    if (!ok(cudaMemcpyAsync(out_ref.data(), d_ref, full_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost, st), "pf8 read ref") ||
+        !ok(cudaMemcpyAsync(out_mic.data(), d_mic, full_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost, st), "pf8 read mic") ||
+        !ok(cudaStreamSynchronize(st), "pf8 sync")) {
+        cleanup();
+        return false;
+    }
+
+    int bit_mm = 0;
+    for (size_t i = 0; i < full_elems; ++i) {
+        if (out_ref[i] != out_mic[i]) ++bit_mm;
+    }
+    cleanup();
+
+    const bool pass = all_ok && (bit_mm == 0);
+    std::printf("%s: %-28s micro_c=%lld hops=%d pf8_0ulp_mm=%d\n",
+                pass ? "PASS" : "FAIL", label, (long long) micro_c, kHops, bit_mm);
+    return pass;
+}
+
 }  // namespace
 #endif
 
@@ -1044,6 +1231,7 @@ int main() {
     all_ok &= check_async_pp4_3stream_protocol(st, "async_pp4_3stream_0ulp");
     all_ok &= check_pf6_pipeline_overlap_protocol(st, "pf6_pipeline_overlap_0ulp");
     all_ok &= check_pf7_pool_barriers_0ulp(st, "pf7_pool_barriers_0ulp");
+    all_ok &= check_pf8_micro_chunk_0ulp(st, "pf8_micro_chunk_0ulp");
 #endif
 
     cudaStreamDestroy(st);
