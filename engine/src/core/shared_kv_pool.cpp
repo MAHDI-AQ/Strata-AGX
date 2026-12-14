@@ -94,6 +94,43 @@ bool zero_physical_runs(SharedKvArena& a, const std::vector<SharedKvPhysRun>& ru
     return true;
 }
 
+bool zero_physical_page_tail(SharedKvArena& a, int32_t phys, int64_t rem, cudaStream_t cs, std::string& err) {
+    const int64_t ps = a.page_size;
+    if (phys < 0 || rem <= 0 || rem >= ps) return true;
+    const int64_t kh = a.n_head_kv;
+    const size_t page_rows = (size_t) kh * (size_t) ps;
+    const size_t idx_pb = a.array_page_bytes[kSharedKvIdxPooledArray];
+    for (int64_t l = 0; l < a.n_qsa_layers; ++l) {
+        for (int arr = 0; arr < a.n_kv_arrays; ++arr) {
+            const size_t pb = a.array_page_bytes[arr];
+            if (pb == 0 || page_rows == 0) continue;
+            const size_t row_bytes = pb / page_rows;
+            uint8_t* base = static_cast<uint8_t*>(a.layer_array_ptr(l, arr));
+            if (base == nullptr) continue;
+            for (int64_t h = 0; h < kh; ++h) {
+                const size_t row = (size_t) ((phys * kh + h) * ps + rem);
+                const cudaError_t ce = cudaMemsetAsync(base + row * row_bytes, 0,
+                                                       (size_t) (ps - rem) * row_bytes, cs);
+                if (ce != cudaSuccess) {
+                    err = std::string("shared_kv_pool: CoW partial tail zero failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+            }
+        }
+        if (idx_pb > 0) {
+            uint8_t* idx_base = static_cast<uint8_t*>(a.layer_array_ptr(l, kSharedKvIdxPooledArray));
+            if (idx_base != nullptr) {
+                const cudaError_t ce = cudaMemsetAsync(idx_base + (size_t) phys * idx_pb, 0, idx_pb, cs);
+                if (ce != cudaSuccess) {
+                    err = std::string("shared_kv_pool: CoW partial idx_pooled zero failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 bool shared_kv_pool_enabled() {
@@ -207,6 +244,8 @@ size_t SharedKvArena::page_bytes_per_layer() const {
 SharedKvBinding::~SharedKvBinding() {
     if (arena && host_page_table != nullptr) {
         shared_kv_release_from(*this, 0, nullptr);
+        const ScopedDevice on(arena->device);
+        (void) cudaStreamSynchronize(nullptr);
     }
     if (host_page_table != nullptr) {
         if (host_pinned) {
@@ -459,6 +498,9 @@ bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens,
     }
     for (const SharedKvCowCopy& cc : res.cow_copies) {
         if (!copy_physical_page_d2d(a, cc.src, cc.dst, cs, err)) return false;
+        if (cc.zero_tail_from > 0 && cc.zero_tail_from < a.page_size) {
+            if (!zero_physical_page_tail(a, cc.dst, cc.zero_tail_from, cs, err)) return false;
+        }
     }
     if (res.dirty_hi >= res.dirty_lo) {
         const size_t n_upload = (size_t) (res.dirty_hi - res.dirty_lo + 1);
@@ -730,6 +772,12 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
     if (!dst.shared_kv || !dst.shared_kv->arena || anchor.phys_pages.empty()) {
         return false;
     }
+    const uint64_t gdn_bytes = gdn_state_bytes_for_stage(dst, g);
+    if (gdn_bytes > 0 && (dst.gdn_state == nullptr || anchor.gdn_state.size() != (size_t) gdn_bytes)) {
+        err = "shared_kv_pool: tier0 anchor GDN state size mismatch (expected " +
+              std::to_string(gdn_bytes) + ", got " + std::to_string(anchor.gdn_state.size()) + ")";
+        return false;
+    }
     SharedKvBinding& b = *dst.shared_kv;
     SharedKvArena& a = *b.arena;
     int64_t n_pages = 0;
@@ -755,8 +803,7 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
         }
     }
     // H2D-DMA ONLY the stage's private GDN Anchor Snapshot (paced <= 8 MiB slices) + QSA idx metadata.
-    const uint64_t gdn_bytes = gdn_state_bytes_for_stage(dst, g);
-    if (gdn_bytes > 0 && dst.gdn_state != nullptr && anchor.gdn_state.size() == (size_t) gdn_bytes) {
+    if (gdn_bytes > 0) {
         if (!shared_kv_upload_gdn_paced(dst.gdn_state, anchor.gdn_state.data(), (size_t) gdn_bytes, cs, err,
                                         max_slice_bytes)) {
             return false;

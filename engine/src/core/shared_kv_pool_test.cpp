@@ -62,12 +62,14 @@ int main() {
         REQUIRE(core.refcount[(size_t) pt0[2]] == 2u);
         const int32_t shared_p2 = pt0[2];
 
-        // Slot 1 writes 1 token at pos0=10 (non-4-aligned T*+2 inside page 2): MUST CoW-copy page 2!
+        // Slot 1 writes 1 token at pos0=10 (non-4-aligned T*+2 inside page 2): MUST CoW-copy page 2
+        // and request zeroing tail cell [3] past pos0 + n_tokens = 11!
         auto rcow = core.prepare_write(pt1.data(), 16, act1, 10, 1, err);
         REQUIRE(rcow.ok);
         REQUIRE(rcow.cow_copies.size() == 1);
         REQUIRE(rcow.cow_copies[0].src == shared_p2);
         REQUIRE(rcow.cow_copies[0].dst == pt1[2]);
+        REQUIRE(rcow.cow_copies[0].zero_tail_from == 3);
         REQUIRE(pt1[2] != shared_p2);
         REQUIRE(pt0[2] == shared_p2);
         REQUIRE(core.refcount[(size_t) shared_p2] == 1u);

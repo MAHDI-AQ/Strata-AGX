@@ -17,6 +17,7 @@ namespace strata::core {
 struct SharedKvCowCopy {
     int32_t src = -1;
     int32_t dst = -1;
+    int64_t zero_tail_from = 0;  // When > 0 (< page_size), zero KV tail [zero_tail_from..page_size) + idx_pooled on dst
 };
 
 struct SharedKvPrepareResult {
@@ -195,7 +196,8 @@ struct SharedKvPageCore {
                 const bool partial_head = (p == p0) && ((pos0 % page_size) != 0);
                 const bool partial_tail = (p == p1) && (((pos0 + n_tokens) % page_size) != 0);
                 if (partial_head || partial_tail) {
-                    res.cow_copies.push_back({old_phys, new_phys});
+                    const int64_t tail_rem = (p == p1) ? ((pos0 + n_tokens) % page_size) : 0;
+                    res.cow_copies.push_back({old_phys, new_phys, tail_rem});
                     ++cow_page_copies;
                 } else {
                     res.fresh_pages.push_back(new_phys);
