@@ -5495,6 +5495,14 @@ bool Prefill::sync_compute_stream(std::string& err) {
     return true;
 }
 
+void* Prefill::compute_stream() const noexcept {
+    return impl_ != nullptr ? static_cast<void*>(impl_->cs) : nullptr;
+}
+
+int Prefill::compute_device() const noexcept {
+    return impl_ != nullptr ? impl_->device : -1;
+}
+
 bool Prefill::open_async_ring_d2h(Prefill::Impl& m) {
     if (!open_handoff_side(m, nullptr)) return false;
     auto make = [](cudaEvent_t& e) {

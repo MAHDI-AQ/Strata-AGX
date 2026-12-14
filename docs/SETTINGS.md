@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (756)
+## Switches you can turn on (758)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -631,10 +631,12 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_MOE_NC8_DOWN_ONLY` | number | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_MTP_HC_Q8` | number | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_MTP_QUAD_FAST` | number | NVIDIA and AMD | [README.md](../README.md) |
+| `STRATA_QWEN4_PA_F16TC_FAST` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PA_FP16_TC` | on / off | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_PA_FP16_TC_MIN_NQ` | number | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_PF_ASYNC_PP4` | on / off | NVIDIA | [README.md](../README.md) |
 | `STRATA_QWEN4_PF_ASYNC_RING_WINS` | number | NVIDIA | - |
+| `STRATA_QWEN4_PF_CKPT_ASYNC_D2H` | number | NVIDIA | - |
 | `STRATA_QWEN4_PF_COMBINE_GR_FUSE` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_DOUBLE_BUF` | on / off | NVIDIA | [README.md](../README.md) |
 | `STRATA_QWEN4_PF_F16A_FAST` | number | NVIDIA and AMD | [README.md](../README.md) |
