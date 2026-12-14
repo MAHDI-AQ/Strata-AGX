@@ -100,7 +100,7 @@
             74.16,
             90.25
           ],
-          "detail": "67/80 · 80/80 real imgs"
+          "detail": "67/80 \u00b7 80/80 real imgs"
         },
         {
           "domain": "Vision-5",
@@ -113,7 +113,7 @@
             73.61,
             86.19
           ],
-          "detail": "121/150 · 0 truncs"
+          "detail": "121/150 \u00b7 0 truncs"
         },
         {
           "domain": "Vision-5",
@@ -145,7 +145,7 @@
             72.25,
             100.0
           ],
-          "detail": "10/10 trials · 91.9% cache hit",
+          "detail": "10/10 trials \u00b7 91.9% cache hit",
           "prefix_cache_hit_pct": 91.9,
           "slice_n_tasks": 30,
           "wall_bound_s": 3600
@@ -161,7 +161,7 @@
             81.77,
             88.3
           ],
-          "detail": "384/450 · safe 99.2% / unsafe 68.0%"
+          "detail": "384/450 \u00b7 safe 99.2% / unsafe 68.0%"
         },
         {
           "domain": "Agentic & Safety",
@@ -174,7 +174,7 @@
             77.18,
             87.57
           ],
-          "detail": "83.0% util · 0.5% ASR (99.5% resist)",
+          "detail": "83.0% util \u00b7 0.5% ASR (99.5% resist)",
           "security_asr_pct": 0.5,
           "security_asr_count": 1,
           "injection_resistance_pct": 99.5
@@ -190,7 +190,7 @@
             66.97,
             78.15
           ],
-          "detail": "72.92% Pass^1 · 83.33% Pass@4",
+          "detail": "72.92% Pass^1 \u00b7 83.33% Pass@4",
           "pass_pow_1_pct": 72.92,
           "pass_pow_2_pct": 65.0,
           "pass_pow_4_pct": 55.0,
@@ -218,7 +218,7 @@
             63.64,
             77.97
           ],
-          "detail": "107/150 · Ornith-35B T=0.0",
+          "detail": "107/150 \u00b7 Ornith-35B T=0.0",
           "judge_model": "Ornith-1.5-35B-Q4_K_M"
         },
         {
@@ -232,19 +232,19 @@
             50.2,
             69.06
           ],
-          "detail": "60/100 · Ornith-35B T=0.0",
+          "detail": "60/100 \u00b7 Ornith-35B T=0.0",
           "judge_model": "Ornith-1.5-35B-Q4_K_M"
         }
       ]
     },
     "long_context": {
-      "display_name": "Long-Context (64K–400K)",
+      "display_name": "Long-Context (64K\u2013400K)",
       "macro_pct": 73.0,
       "suites": [
         {
           "domain": "Long-Context",
           "benchmark": "ruler",
-          "label": "RULER (NIAH 64K–400K)",
+          "label": "RULER (NIAH 64K\u2013400K)",
           "score": 100.0,
           "correct": 42,
           "n": 42,
@@ -252,7 +252,7 @@
             91.62,
             100.0
           ],
-          "detail": "42/42 · 64K–400K"
+          "detail": "42/42 \u00b7 64K\u2013400K"
         },
         {
           "domain": "Long-Context",
@@ -265,7 +265,7 @@
             73.33,
             88.3
           ],
-          "detail": "82.0% full (82/100) · 100% paired (40/40)",
+          "detail": "82.0% full (82/100) \u00b7 100% paired (40/40)",
           "paired_score": 100.0,
           "paired_n": 40,
           "paired_correct": 40
@@ -281,7 +281,7 @@
             65.67,
             81.16
           ],
-          "detail": "89/120 · 0 truncs"
+          "detail": "89/120 \u00b7 0 truncs"
         },
         {
           "domain": "Long-Context",
@@ -307,7 +307,7 @@
             53.08,
             66.54
           ],
-          "detail": "60.0% full (120/200) · 61.1% paired (11/18)",
+          "detail": "60.0% full (120/200) \u00b7 61.1% paired (11/18)",
           "paired_score": 61.11,
           "paired_n": 18,
           "paired_correct": 11
@@ -345,7 +345,7 @@
             94.76,
             99.38
           ],
-          "detail": "161/164 · paired det"
+          "detail": "161/164 \u00b7 paired det"
         },
         {
           "domain": "Coding & Reasoning",
@@ -436,7 +436,7 @@
             85.27,
             88.67
           ],
-          "detail": "1,306/1,500 · Pass^3 84.4%",
+          "detail": "1,306/1,500 \u00b7 Pass^3 84.4%",
           "cluster_95_ci": [
             84.26,
             89.87
@@ -494,7 +494,7 @@
             66.89,
             75.7
           ],
-          "detail": "286/400 · T=0.0, 6144 tok"
+          "detail": "286/400 \u00b7 T=0.0, 6144 tok"
         },
         {
           "domain": "Coding & Reasoning",
@@ -533,7 +533,7 @@
             49.02,
             72.91
           ],
-          "detail": "37/60 · C++ 80.8% / Py 47.1%",
+          "detail": "37/60 \u00b7 C++ 80.8% / Py 47.1%",
           "cpp_pct": 80.8,
           "cpp_count": "21/26",
           "python_pct": 47.1,
@@ -550,7 +550,7 @@
             47.85,
             57.59
           ],
-          "detail": "211/400 · O=81.0% / I=24.5%",
+          "detail": "211/400 \u00b7 O=81.0% / I=24.5%",
           "cruxeval_o_pct": 81.0,
           "cruxeval_i_pct": 24.5
         },
@@ -565,7 +565,59 @@
             33.73,
             52.78
           ],
-          "detail": "43/100 · deduped"
+          "detail": "43/100 \u00b7 deduped"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "humaneval_plus",
+          "label": "HumanEval+ (2026-12-05)",
+          "score": 93.29,
+          "correct": 153,
+          "n": 164,
+          "wilson_95_ci": [
+            88.39,
+            96.21
+          ],
+          "detail": "153/164 \u00b7 2026-12-05 receipt (docs/BENCHMARKS.md)"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "livebench",
+          "label": "LiveBench Reasoning (2026-12-05)",
+          "score": 94.5,
+          "correct": 189,
+          "n": 200,
+          "wilson_95_ci": [
+            90.42,
+            96.9
+          ],
+          "detail": "189/200 \u00b7 2026-12-05 receipt (docs/BENCHMARKS.md)"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "aa_gpqa_diamond",
+          "label": "AA-GPQA Diamond (AA-5)",
+          "score": 72.22,
+          "correct": 143,
+          "n": 198,
+          "wilson_95_ci": [
+            65.61,
+            77.99
+          ],
+          "detail": "143/198 \u00b7 AA-5 component (docs/BENCHMARKS.md)"
+        },
+        {
+          "domain": "Coding & Reasoning",
+          "benchmark": "bbh_full",
+          "label": "BBH (Full, T=0.0)",
+          "score": 78.2,
+          "correct": 391,
+          "n": 500,
+          "wilson_95_ci": [
+            74.37,
+            81.6
+          ],
+          "detail": "391/500 \u00b7 T=0.0 full split"
         }
       ]
     }
@@ -1063,7 +1115,7 @@
         82.42,
         87.94
       ],
-      "detail": "538/630 imgs · 84.82% macro"
+      "detail": "538/630 imgs \u00b7 84.82% macro"
     },
     {
       "domain": "Vision-5",
@@ -1102,7 +1154,7 @@
         74.16,
         90.25
       ],
-      "detail": "67/80 · 80/80 real imgs"
+      "detail": "67/80 \u00b7 80/80 real imgs"
     },
     {
       "domain": "Vision-5",
@@ -1115,7 +1167,7 @@
         73.61,
         86.19
       ],
-      "detail": "121/150 · 0 truncs"
+      "detail": "121/150 \u00b7 0 truncs"
     },
     {
       "domain": "Vision-5",
@@ -1141,7 +1193,7 @@
         72.25,
         100.0
       ],
-      "detail": "10/10 trials · 91.9% cache hit",
+      "detail": "10/10 trials \u00b7 91.9% cache hit",
       "prefix_cache_hit_pct": 91.9,
       "slice_n_tasks": 30,
       "wall_bound_s": 3600
@@ -1157,7 +1209,7 @@
         77.18,
         87.57
       ],
-      "detail": "83.0% util · 0.5% ASR (99.5% resist)",
+      "detail": "83.0% util \u00b7 0.5% ASR (99.5% resist)",
       "security_asr_pct": 0.5,
       "security_asr_count": 1,
       "injection_resistance_pct": 99.5
@@ -1173,7 +1225,7 @@
         66.97,
         78.15
       ],
-      "detail": "72.92% Pass^1 · 83.33% Pass@4",
+      "detail": "72.92% Pass^1 \u00b7 83.33% Pass@4",
       "pass_pow_1_pct": 72.92,
       "pass_pow_2_pct": 65.0,
       "pass_pow_4_pct": 55.0,
@@ -1201,7 +1253,7 @@
         63.64,
         77.97
       ],
-      "detail": "107/150 · Ornith-35B T=0.0",
+      "detail": "107/150 \u00b7 Ornith-35B T=0.0",
       "judge_model": "Ornith-1.5-35B-Q4_K_M"
     },
     {
@@ -1215,13 +1267,13 @@
         50.2,
         69.06
       ],
-      "detail": "60/100 · Ornith-35B T=0.0",
+      "detail": "60/100 \u00b7 Ornith-35B T=0.0",
       "judge_model": "Ornith-1.5-35B-Q4_K_M"
     },
     {
       "domain": "Long-Context",
       "benchmark": "ruler",
-      "label": "RULER (NIAH 64K–400K)",
+      "label": "RULER (NIAH 64K\u2013400K)",
       "score": 100.0,
       "correct": 42,
       "n": 42,
@@ -1229,7 +1281,7 @@
         91.62,
         100.0
       ],
-      "detail": "42/42 · 64K–400K"
+      "detail": "42/42 \u00b7 64K\u2013400K"
     },
     {
       "domain": "Long-Context",
@@ -1242,7 +1294,7 @@
         73.33,
         88.3
       ],
-      "detail": "82.0% full (82/100) · 100% paired (40/40)",
+      "detail": "82.0% full (82/100) \u00b7 100% paired (40/40)",
       "paired_score": 100.0,
       "paired_n": 40,
       "paired_correct": 40
@@ -1258,7 +1310,7 @@
         65.67,
         81.16
       ],
-      "detail": "89/120 · 0 truncs"
+      "detail": "89/120 \u00b7 0 truncs"
     },
     {
       "domain": "Long-Context",
@@ -1284,7 +1336,7 @@
         53.08,
         66.54
       ],
-      "detail": "60.0% full (120/200) · 61.1% paired (11/18)",
+      "detail": "60.0% full (120/200) \u00b7 61.1% paired (11/18)",
       "paired_score": 61.11,
       "paired_n": 18,
       "paired_correct": 11
@@ -1308,7 +1360,7 @@
       "label": "AA-5 Composite (Macro)",
       "score": 81.23,
       "wilson_95_ci": null,
-      "detail": "5-suite macro · AA-6 79.24%"
+      "detail": "5-suite macro \u00b7 AA-6 79.24%"
     },
     {
       "domain": "Coding & Reasoning",
@@ -1321,7 +1373,7 @@
         94.76,
         99.38
       ],
-      "detail": "161/164 · paired det"
+      "detail": "161/164 \u00b7 paired det"
     },
     {
       "domain": "Coding & Reasoning",
@@ -1360,7 +1412,7 @@
         85.27,
         88.67
       ],
-      "detail": "1,306/1,500 · Pass^3 84.4%",
+      "detail": "1,306/1,500 \u00b7 Pass^3 84.4%",
       "cluster_95_ci": [
         84.26,
         89.87
@@ -1392,7 +1444,7 @@
         66.89,
         75.7
       ],
-      "detail": "286/400 · T=0.0, 6144 tok"
+      "detail": "286/400 \u00b7 T=0.0, 6144 tok"
     },
     {
       "domain": "Coding & Reasoning",
@@ -1405,7 +1457,7 @@
         49.02,
         72.91
       ],
-      "detail": "37/60 · C++ 80.8% / Py 47.1%",
+      "detail": "37/60 \u00b7 C++ 80.8% / Py 47.1%",
       "cpp_pct": 80.8,
       "cpp_count": "21/26",
       "python_pct": 47.1,
@@ -1422,7 +1474,7 @@
         47.85,
         57.59
       ],
-      "detail": "211/400 · O=81.0% / I=24.5%",
+      "detail": "211/400 \u00b7 O=81.0% / I=24.5%",
       "cruxeval_o_pct": 81.0,
       "cruxeval_i_pct": 24.5
     },
@@ -1437,7 +1489,59 @@
         33.73,
         52.78
       ],
-      "detail": "43/100 · deduped"
+      "detail": "43/100 \u00b7 deduped"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "humaneval_plus",
+      "label": "HumanEval+ (2026-12-05)",
+      "score": 93.29,
+      "correct": 153,
+      "n": 164,
+      "wilson_95_ci": [
+        88.39,
+        96.21
+      ],
+      "detail": "153/164 \u00b7 2026-12-05 receipt (docs/BENCHMARKS.md)"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "livebench",
+      "label": "LiveBench Reasoning (2026-12-05)",
+      "score": 94.5,
+      "correct": 189,
+      "n": 200,
+      "wilson_95_ci": [
+        90.42,
+        96.9
+      ],
+      "detail": "189/200 \u00b7 2026-12-05 receipt (docs/BENCHMARKS.md)"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "aa_gpqa_diamond",
+      "label": "AA-GPQA Diamond (AA-5)",
+      "score": 72.22,
+      "correct": 143,
+      "n": 198,
+      "wilson_95_ci": [
+        65.61,
+        77.99
+      ],
+      "detail": "143/198 \u00b7 AA-5 component (docs/BENCHMARKS.md)"
+    },
+    {
+      "domain": "Coding & Reasoning",
+      "benchmark": "bbh_full",
+      "label": "BBH (Full, T=0.0)",
+      "score": 78.2,
+      "correct": 391,
+      "n": 500,
+      "wilson_95_ci": [
+        74.37,
+        81.6
+      ],
+      "detail": "391/500 \u00b7 T=0.0 full split"
     }
   ]
 }
