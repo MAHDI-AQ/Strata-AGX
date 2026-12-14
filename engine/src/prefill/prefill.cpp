@@ -875,6 +875,15 @@ inline int64_t pf_micro_chunk_size() {
     if (end == v || *end != '\0' || parsed <= 0) return 0;
     return static_cast<int64_t>(parsed);
 }
+inline int pf_async_ring_wins() {
+    if (!strata::core::q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_QWEN4_PF_ASYNC_RING_WINS");
+    if (!v || !*v) return 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed < 2) return 0;
+    return static_cast<int>(std::min<long long>(parsed, strata::prefill::Prefill::kMaxAsyncRingWins));
+}
 #endif
 inline bool lm_handoff_bf16_enabled() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
@@ -1080,7 +1089,8 @@ static bool handoff_pipe_worker() {
     const bool bf16_async = handoff_bf16_enabled();
     const bool fp8_async = Prefill::slim_workspace() && handoff_fp8_enabled();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    const bool q8_async = handoff_q8_enabled() || pf_async_pp4_enabled() || pf_pipeline_overlap_enabled();
+    const bool q8_async = handoff_q8_enabled() || pf_async_pp4_enabled() || pf_pipeline_overlap_enabled() ||
+                          (pf_async_ring_wins() >= 2);
     return (handoff_pipe_pieces() > 0 || bf16_async || fp8_async || q8_async) && v;
 #else
     return (handoff_pipe_pieces() > 0 || bf16_async || fp8_async) && v;
@@ -2036,6 +2046,32 @@ struct Prefill::Impl {
     // STRATA_QWEN4_PF_POOL_BARRIERS=1 (PF-7): retired device allocations kept until ~Prefill() / release()
     // so run_impl never invokes cudaFree (which imposes a device-wide barrier across all streams).
     std::vector<void*> retired_ptrs;
+    // STRATA_QWEN4_PF_ASYNC_RING_WINS=2..4: prefill-only async PP4 ring (T >= 512, 0 B extra VRAM vs
+    // PF_PIPELINE_OVERLAP via sub-sliced send/recv/host slots + piecewise hp=4 D2H->H2D prefetch + per-slot FIFO futures).
+    uint16_t* bf16_hand_in_dev2 = nullptr;
+    bool bf16_hand_in2_tried = false;
+    cudaEvent_t ring_pack_done[Prefill::kMaxAsyncRingWins] = {};
+    cudaEvent_t ring_d2h_done[Prefill::kMaxAsyncRingWins] = {};
+    cudaEvent_t ring_hand_ev[Prefill::kMaxAsyncRingWins][kHandPiecesMax] = {};
+    bool ring_pack_pending[Prefill::kMaxAsyncRingWins] = {};
+    bool ring_d2h_used = false;
+    int ring_last_d2h_slot = -1;
+    int ring_send_slot[2] = {-1, -1};
+    int ring_active_wins = 0;
+    bool ring_active_subslice_send = false;
+    bool ring_active_subslice_recv = false;
+    int ring_slot = 0;
+    uint8_t* ring_q8_extra[Prefill::kMaxAsyncRingWins] = {};
+    size_t ring_q8_extra_bytes[Prefill::kMaxAsyncRingWins] = {};
+    uint16_t* ring_bf16_extra[Prefill::kMaxAsyncRingWins] = {};
+    size_t ring_bf16_extra_bytes[Prefill::kMaxAsyncRingWins] = {};
+    cudaEvent_t ring_h2d_consumed[Prefill::kMaxAsyncRingWins] = {};
+    bool ring_h2d_consumed_pending[Prefill::kMaxAsyncRingWins] = {};
+    cudaEvent_t ring_h2d_ready[Prefill::kMaxAsyncRingWins] = {};
+    cudaEvent_t ring_unpack_done[Prefill::kMaxAsyncRingWins] = {};
+    bool ring_unpack_pending[Prefill::kMaxAsyncRingWins] = {};
+    std::future<bool> ring_next_run[Prefill::kMaxAsyncRingWins];
+    std::string ring_next_err[Prefill::kMaxAsyncRingWins];
 #endif
 #ifdef STRATA_WITH_LOOP
     float* hand_mp[2] = {};               // a cyclic split: the m_prev rows relayed beside them (set_cyclic)
@@ -2263,6 +2299,12 @@ void Prefill::reset() {
 
 void Prefill::release() {
     if (!impl_) return;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+        if (impl_->ring_next_run[b].valid()) (void) impl_->ring_next_run[b].get();
+        impl_->ring_next_err[b].clear();
+    }
+#endif
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     for (int b = 0; b < 2; ++b) {
@@ -2347,6 +2389,32 @@ void Prefill::release() {
     if (impl_->q8_hand_in_dev) { (void) cudaFree(impl_->q8_hand_in_dev); impl_->q8_hand_in_dev = nullptr; }
     if (impl_->q8_hand_in_dev2) { (void) cudaFree(impl_->q8_hand_in_dev2); impl_->q8_hand_in_dev2 = nullptr; }
     impl_->q8_hand_in2_tried = false;
+    if (impl_->bf16_hand_in_dev2) { (void) cudaFree(impl_->bf16_hand_in_dev2); impl_->bf16_hand_in_dev2 = nullptr; }
+    impl_->bf16_hand_in2_tried = false;
+    for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+        if (impl_->ring_pack_done[b]) { (void) cudaEventDestroy(impl_->ring_pack_done[b]); impl_->ring_pack_done[b] = nullptr; }
+        if (impl_->ring_d2h_done[b]) { (void) cudaEventDestroy(impl_->ring_d2h_done[b]); impl_->ring_d2h_done[b] = nullptr; }
+        for (cudaEvent_t& e : impl_->ring_hand_ev[b]) {
+            if (e) { (void) cudaEventDestroy(e); e = nullptr; }
+        }
+        if (impl_->ring_h2d_consumed[b]) { (void) cudaEventDestroy(impl_->ring_h2d_consumed[b]); impl_->ring_h2d_consumed[b] = nullptr; }
+        if (impl_->ring_h2d_ready[b]) { (void) cudaEventDestroy(impl_->ring_h2d_ready[b]); impl_->ring_h2d_ready[b] = nullptr; }
+        if (impl_->ring_unpack_done[b]) { (void) cudaEventDestroy(impl_->ring_unpack_done[b]); impl_->ring_unpack_done[b] = nullptr; }
+        if (impl_->ring_q8_extra[b]) { (void) cudaFreeHost(impl_->ring_q8_extra[b]); impl_->ring_q8_extra[b] = nullptr; }
+        impl_->ring_q8_extra_bytes[b] = 0;
+        if (impl_->ring_bf16_extra[b]) { (void) cudaFreeHost(impl_->ring_bf16_extra[b]); impl_->ring_bf16_extra[b] = nullptr; }
+        impl_->ring_bf16_extra_bytes[b] = 0;
+        impl_->ring_pack_pending[b] = false;
+        impl_->ring_h2d_consumed_pending[b] = false;
+        impl_->ring_unpack_pending[b] = false;
+    }
+    impl_->ring_d2h_used = false;
+    impl_->ring_last_d2h_slot = -1;
+    impl_->ring_send_slot[0] = impl_->ring_send_slot[1] = -1;
+    impl_->ring_active_wins = 0;
+    impl_->ring_active_subslice_send = false;
+    impl_->ring_active_subslice_recv = false;
+    impl_->ring_slot = 0;
 #endif
 #ifdef STRATA_Q4_OPT
     if (impl_->gdn_bf16_scratch) { (void) cudaFree(impl_->gdn_bf16_scratch); impl_->gdn_bf16_scratch = nullptr; impl_->gdn_bf16_scratch_elems = 0; }
@@ -5344,6 +5412,58 @@ bool Prefill::sync_compute_stream(std::string& err) {
     return true;
 }
 
+bool Prefill::open_async_ring_d2h(Prefill::Impl& m) {
+    if (!open_handoff_side(m, nullptr)) return false;
+    auto make = [](cudaEvent_t& e) {
+        return e != nullptr || cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
+    };
+    const int hp = std::min(m.hand_pieces, kHandPiecesMax);
+    for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+        if (!make(m.ring_pack_done[b]) || !make(m.ring_d2h_done[b])) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        for (int i = 0; i < hp; ++i) {
+            if (!make(m.ring_hand_ev[b][i])) {
+                (void) cudaGetLastError();
+                return false;
+            }
+        }
+    }
+    static std::atomic<bool> said{false};
+    if (!said.load(std::memory_order_relaxed) && !said.exchange(true)) {
+        std::fprintf(stderr, "strata prefill: async PP4 ring enabled (STRATA_QWEN4_PF_ASYNC_RING_WINS=%d)\n",
+                     pf_async_ring_wins());
+    }
+    return true;
+}
+
+bool Prefill::open_async_ring_h2d(Prefill::Impl& m) {
+    if (!ensure_h2d_side_handles(m)) return false;
+    auto make = [](cudaEvent_t& e) {
+        return e != nullptr || cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
+    };
+    for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+        if (!make(m.ring_h2d_consumed[b]) || !make(m.ring_h2d_ready[b]) || !make(m.ring_unpack_done[b])) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    return true;
+}
+
+int Prefill::pf_async_ring_wins_env() {
+    return pf_async_ring_wins();
+}
+
+int Prefill::resolve_pf_async_ring_wins(int requested_wins, std::size_t slot_bytes, std::size_t budget_bytes) {
+    if (requested_wins < 2 || slot_bytes == 0 || budget_bytes == 0) return 0;
+    const int capped = std::min(requested_wins, kMaxAsyncRingWins);
+    const std::size_t max_by_budget = budget_bytes / slot_bytes;
+    if (max_by_budget < 2) return 0;
+    return static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(capped), max_by_budget));
+}
+
 int64_t Prefill::pf_micro_chunk_env() {
     return pf_micro_chunk_size();
 }
@@ -5374,10 +5494,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool forced_single = force_single_, forced_planned = force_planned_;
     Impl& m = *impl_;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const int async_ring_cfg = pf_async_ring_wins();
+    const bool async_ring = async_ring_cfg >= 2;
     const bool pipe_overlap = pf_pipeline_overlap_enabled();
-    const bool async_pp4 = pf_async_pp4_enabled() || pipe_overlap;
+    const bool async_pp4 = pf_async_pp4_enabled() || pipe_overlap || async_ring;
     const int in_hand_buf = is_first ? -1 : std::exchange(hand_in_buf_, -1);
     const int in_prefetched_slot = is_first ? -1 : std::exchange(hand_prefetched_slot_, -1);
+    void* const in_prefetched_dev = is_first ? nullptr : std::exchange(hand_prefetched_dev_, nullptr);
+    const bool in_ring = is_first ? false : std::exchange(hand_in_ring_, false);
     const bool is_final_chunk = is_first ? true : std::exchange(hand_final_chunk_, true);
     const bool pack_async = handoff_pack_async_on() || async_pp4;
 #else
@@ -5664,7 +5788,91 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // previous stage handed on
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (q8_hand_in_ != nullptr && m.q8_hand_dev != nullptr) {
-            if (pipe_overlap && (in_prefetched_slot == 0 || in_prefetched_slot == 1) &&
+            if (in_ring && in_hand_buf >= 0 && in_hand_buf < kMaxAsyncRingWins && open_async_ring_h2d(m)) {
+                if (in_prefetched_slot == in_hand_buf && in_prefetched_dev != nullptr && c0 == 0 && T == n) {
+                    if (cudaStreamWaitEvent(m.cs, m.ring_h2d_ready[in_prefetched_slot], 0) != cudaSuccess) {
+                        err = std::string("prefill: async PP4 ring Q8_0 prefetched wait: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    strata::kernels::cuda::unpack_activations_q8_0(
+                        static_cast<const uint8_t*>(in_prefetched_dev), m.R, (int64_t) T * D, m.cs);
+                    if (cudaEventRecord(m.ring_unpack_done[in_prefetched_slot], m.cs) != cudaSuccess) {
+                        err = std::string("prefill: async PP4 ring Q8_0 prefetched unpack event: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    m.ring_unpack_pending[in_prefetched_slot] = true;
+                } else {
+                    const size_t q8_row_b = strata::kernels::cuda::handoff_q8_row_bytes(D);
+                    uint8_t* const recv_dev = (m.q8_hand_in_dev != nullptr) ? m.q8_hand_in_dev : m.q8_hand_dev;
+                    bool copy_ok = true;
+                    if (m.ring_unpack_pending[0]) {
+                        copy_ok = cudaStreamWaitEvent(m.h2d_side, m.ring_unpack_done[0], 0) == cudaSuccess;
+                        if (copy_ok) m.ring_unpack_pending[0] = false;
+                    }
+                    if (copy_ok && recv_dev == m.q8_hand_dev) {
+                        if (m.ring_d2h_used) {
+                            for (int sub = 0; copy_ok && sub < 2; ++sub) {
+                                const int prev_s = m.ring_send_slot[sub];
+                                if (prev_s >= 0 && prev_s < kMaxAsyncRingWins && m.ring_d2h_done[prev_s] != nullptr) {
+                                    copy_ok = cudaStreamWaitEvent(m.h2d_side, m.ring_d2h_done[prev_s], 0) == cudaSuccess;
+                                }
+                            }
+                        }
+                        if (copy_ok && m.fp8_side_used && m.fp8_ready[hand_buf_ ^ 1] != nullptr) {
+                            copy_ok = cudaStreamWaitEvent(m.h2d_side, m.fp8_ready[hand_buf_ ^ 1], 0) == cudaSuccess;
+                        }
+                    }
+                    if (copy_ok && hand_ev_ != nullptr && hand_pieces_ > 0) {
+                        const auto* ev = static_cast<const cudaEvent_t*>(hand_ev_);
+                        const bool whole = (c0 == 0 && T == n);
+                        for (int i = 0; copy_ok && i < hand_pieces_; ++i) {
+                            int64_t r0 = 0, nr = 0;
+                            handoff_piece(n, hand_pieces_, i, r0, nr);
+                            copy_ok = cudaStreamWaitEvent(m.h2d_side, ev[i], 0) == cudaSuccess;
+                            if (copy_ok && whole && nr > 0) {
+                                copy_ok = cudaMemcpyAsync(recv_dev + (size_t) r0 * q8_row_b,
+                                                          q8_hand_in_ + (size_t) r0 * q8_row_b,
+                                                          (size_t) nr * q8_row_b,
+                                                          cudaMemcpyHostToDevice, m.h2d_side) == cudaSuccess;
+                            }
+                        }
+                        if (copy_ok && !whole) {
+                            copy_ok = cudaMemcpyAsync(recv_dev, q8_hand_in_ + (size_t) c0 * q8_row_b,
+                                                      (size_t) T * q8_row_b,
+                                                      cudaMemcpyHostToDevice, m.h2d_side) == cudaSuccess;
+                        }
+                    } else if (copy_ok) {
+                        if (q8_hand_ev_ != nullptr) {
+                            copy_ok = cudaStreamWaitEvent(m.h2d_side, reinterpret_cast<cudaEvent_t>(const_cast<void*>(q8_hand_ev_)), 0) == cudaSuccess;
+                        }
+                        if (copy_ok) {
+                            copy_ok = cudaMemcpyAsync(recv_dev, q8_hand_in_ + (size_t) c0 * q8_row_b,
+                                                      (size_t) T * q8_row_b,
+                                                      cudaMemcpyHostToDevice, m.h2d_side) == cudaSuccess;
+                        }
+                    }
+                    if (copy_ok) {
+                        copy_ok = cudaEventRecord(m.ring_h2d_ready[in_hand_buf], m.h2d_side) == cudaSuccess &&
+                                  cudaStreamWaitEvent(m.cs, m.ring_h2d_ready[in_hand_buf], 0) == cudaSuccess &&
+                                  cudaEventRecord(m.ring_h2d_consumed[in_hand_buf], m.h2d_side) == cudaSuccess;
+                    }
+                    if (!copy_ok) {
+                        err = std::string("prefill: async PP4 ring Q8_0 H2D failed: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    m.ring_h2d_consumed_pending[in_hand_buf] = true;
+                    strata::kernels::cuda::unpack_activations_q8_0(recv_dev, m.R, (int64_t) T * D, m.cs);
+                    if (cudaEventRecord(m.ring_unpack_done[0], m.cs) != cudaSuccess) {
+                        err = std::string("prefill: async PP4 ring Q8_0 unpack event failed: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    m.ring_unpack_pending[0] = true;
+                }
+            } else if (pipe_overlap && (in_prefetched_slot == 0 || in_prefetched_slot == 1) &&
                 m.h2d_ready_slot[in_prefetched_slot] != nullptr &&
                 m.h2d_unpack_done_slot[in_prefetched_slot] != nullptr) {
                 uint8_t* const recv_dev = (in_prefetched_slot == 0) ? m.q8_hand_in_dev : m.q8_hand_in_dev2;
@@ -5710,6 +5918,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
                 m.h2d_unpack_pending = false;
+            }
+            if (recv_dev == m.q8_hand_dev && m.ring_d2h_used) {
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int prev_s = m.ring_send_slot[sub];
+                    if (prev_s >= 0 && prev_s < kMaxAsyncRingWins && m.ring_d2h_done[prev_s] != nullptr &&
+                        cudaStreamWaitEvent(h2d_st, m.ring_d2h_done[prev_s], 0) != cudaSuccess) {
+                        err = std::string("prefill: the layer split's Q8_0 ring stage-reuse wait: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                }
             }
             if (recv_dev == m.q8_hand_dev && m.fp8_side_used && m.fp8_ready[hand_buf_ ^ 1] != nullptr &&
                 cudaStreamWaitEvent(h2d_st, m.fp8_ready[hand_buf_ ^ 1], 0) != cudaSuccess) {
@@ -5768,6 +5987,90 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             }
         } else if (bf16_hand_in_ != nullptr && m.bf16_hand_dev != nullptr) {
+            if (in_ring && in_hand_buf >= 0 && in_hand_buf < kMaxAsyncRingWins && open_async_ring_h2d(m)) {
+                if (in_prefetched_slot == in_hand_buf && in_prefetched_dev != nullptr && c0 == 0 && T == n) {
+                    if (cudaStreamWaitEvent(m.cs, m.ring_h2d_ready[in_prefetched_slot], 0) != cudaSuccess) {
+                        err = std::string("prefill: async PP4 ring BF16 prefetched wait: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    strata::kernels::cuda::unpack_activations_bf16(
+                        static_cast<const uint16_t*>(in_prefetched_dev), m.R, (int64_t) T * D, m.cs);
+                    if (cudaEventRecord(m.ring_unpack_done[in_prefetched_slot], m.cs) != cudaSuccess) {
+                        err = std::string("prefill: async PP4 ring BF16 prefetched unpack event: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    m.ring_unpack_pending[in_prefetched_slot] = true;
+                } else {
+                    uint16_t* const recv_dev = (m.bf16_hand_in_dev != nullptr) ? m.bf16_hand_in_dev : m.bf16_hand_dev;
+                    bool copy_ok = true;
+                    if (m.ring_unpack_pending[0]) {
+                        copy_ok = cudaStreamWaitEvent(m.h2d_side, m.ring_unpack_done[0], 0) == cudaSuccess;
+                        if (copy_ok) m.ring_unpack_pending[0] = false;
+                    }
+                    if (copy_ok && recv_dev == m.bf16_hand_dev) {
+                        if (m.ring_d2h_used) {
+                            for (int sub = 0; copy_ok && sub < 2; ++sub) {
+                                const int prev_s = m.ring_send_slot[sub];
+                                if (prev_s >= 0 && prev_s < kMaxAsyncRingWins && m.ring_d2h_done[prev_s] != nullptr) {
+                                    copy_ok = cudaStreamWaitEvent(m.h2d_side, m.ring_d2h_done[prev_s], 0) == cudaSuccess;
+                                }
+                            }
+                        }
+                        if (copy_ok && m.fp8_side_used && m.fp8_ready[hand_buf_ ^ 1] != nullptr) {
+                            copy_ok = cudaStreamWaitEvent(m.h2d_side, m.fp8_ready[hand_buf_ ^ 1], 0) == cudaSuccess;
+                        }
+                    }
+                    if (copy_ok && hand_ev_ != nullptr && hand_pieces_ > 0) {
+                        const auto* ev = static_cast<const cudaEvent_t*>(hand_ev_);
+                        const bool whole = (c0 == 0 && T == n);
+                        for (int i = 0; copy_ok && i < hand_pieces_; ++i) {
+                            int64_t r0 = 0, nr = 0;
+                            handoff_piece(n, hand_pieces_, i, r0, nr);
+                            copy_ok = cudaStreamWaitEvent(m.h2d_side, ev[i], 0) == cudaSuccess;
+                            if (copy_ok && whole && nr > 0) {
+                                copy_ok = cudaMemcpyAsync(recv_dev + (size_t) r0 * D,
+                                                          bf16_hand_in_ + (size_t) r0 * D,
+                                                          (size_t) nr * D * sizeof(uint16_t),
+                                                          cudaMemcpyHostToDevice, m.h2d_side) == cudaSuccess;
+                            }
+                        }
+                        if (copy_ok && !whole) {
+                            copy_ok = cudaMemcpyAsync(recv_dev, bf16_hand_in_ + (size_t) c0 * D,
+                                                      (size_t) T * D * sizeof(uint16_t),
+                                                      cudaMemcpyHostToDevice, m.h2d_side) == cudaSuccess;
+                        }
+                    } else if (copy_ok) {
+                        if (bf16_hand_ev_ != nullptr) {
+                            copy_ok = cudaStreamWaitEvent(m.h2d_side, reinterpret_cast<cudaEvent_t>(const_cast<void*>(bf16_hand_ev_)), 0) == cudaSuccess;
+                        }
+                        if (copy_ok) {
+                            copy_ok = cudaMemcpyAsync(recv_dev, bf16_hand_in_ + (size_t) c0 * D,
+                                                      (size_t) T * D * sizeof(uint16_t),
+                                                      cudaMemcpyHostToDevice, m.h2d_side) == cudaSuccess;
+                        }
+                    }
+                    if (copy_ok) {
+                        copy_ok = cudaEventRecord(m.ring_h2d_ready[in_hand_buf], m.h2d_side) == cudaSuccess &&
+                                  cudaStreamWaitEvent(m.cs, m.ring_h2d_ready[in_hand_buf], 0) == cudaSuccess &&
+                                  cudaEventRecord(m.ring_h2d_consumed[in_hand_buf], m.h2d_side) == cudaSuccess;
+                    }
+                    if (!copy_ok) {
+                        err = std::string("prefill: async PP4 ring BF16 H2D failed: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    m.ring_h2d_consumed_pending[in_hand_buf] = true;
+                    strata::kernels::cuda::unpack_activations_bf16(recv_dev, m.R, (int64_t) T * D, m.cs);
+                    if (cudaEventRecord(m.ring_unpack_done[0], m.cs) != cudaSuccess) {
+                        err = std::string("prefill: async PP4 ring BF16 unpack event failed: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    m.ring_unpack_pending[0] = true;
+                }
+            } else {
             if (((pf_double_buf_enabled() && T >= 1024) || (async_pp4 && T >= 512)) &&
                 next_ != nullptr && stage_lb_ > 0 &&
                 !m.bf16_hand_in_dev && !m.bf16_hand_in_tried && m.bf16_hand_dev_bytes > 0) {
@@ -5791,6 +6094,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
                 m.h2d_unpack_pending = false;
+            }
+            if (recv_dev == m.bf16_hand_dev && m.ring_d2h_used) {
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int prev_s = m.ring_send_slot[sub];
+                    if (prev_s >= 0 && prev_s < kMaxAsyncRingWins && m.ring_d2h_done[prev_s] != nullptr &&
+                        cudaStreamWaitEvent(h2d_st, m.ring_d2h_done[prev_s], 0) != cudaSuccess) {
+                        err = std::string("prefill: the layer split's BF16 ring stage-reuse wait: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                }
             }
             if (recv_dev == m.bf16_hand_dev && m.fp8_side_used && m.fp8_ready[hand_buf_ ^ 1] != nullptr &&
                 cudaStreamWaitEvent(h2d_st, m.fp8_ready[hand_buf_ ^ 1], 0) != cudaSuccess) {
@@ -5846,6 +6160,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
                 m.h2d_unpack_pending = true;
+            }
             }
         } else if (fp8_hand_in_ != nullptr && m.fp8_hand_payload_dev != nullptr) {
 #else
@@ -10138,9 +10453,347 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
         if (next_ != nullptr) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            // Race-free transition helper when ring layout changes (W_eff / subslice change) or when a
+            // tail chunk (< 512 tok) falls back to a non-ring handoff path sharing aliased host/device buffers.
+            auto flush_ring_for_transition = [&](bool clear_for_fallback) -> bool {
+                bool any_active = m.ring_d2h_used || m.ring_active_wins > 0;
+                for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+                    if (m.ring_next_run[b].valid()) any_active = true;
+                }
+                if (!any_active) return true;
+                for (int k = 0; k < kMaxAsyncRingWins; ++k) {
+                    const int s_ord = (m.ring_slot + k) % kMaxAsyncRingWins;
+                    if (m.ring_next_run[s_ord].valid()) {
+                        if (!m.ring_next_run[s_ord].get()) {
+                            err = m.ring_next_err[s_ord];
+                            return false;
+                        }
+                        m.ring_next_err[s_ord].clear();
+                    }
+                }
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int prev_s = m.ring_send_slot[sub];
+                    if (prev_s >= 0 && prev_s < kMaxAsyncRingWins && m.ring_d2h_done[prev_s] != nullptr) {
+                        if (cudaStreamWaitEvent(m.cs, m.ring_d2h_done[prev_s], 0) != cudaSuccess) {
+                            err = std::string("prefill: async PP4 ring transition pack wait: ") +
+                                  cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                    }
+                    m.ring_send_slot[sub] = -1;
+                }
+                if (next_->impl_ != nullptr) {
+                    Impl& nm = *next_->impl_;
+                    for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+                        if (nm.ring_h2d_consumed_pending[b] && nm.ring_h2d_consumed[b] != nullptr) {
+                            if (m.fp8_side != nullptr &&
+                                cudaStreamWaitEvent(m.fp8_side, nm.ring_h2d_consumed[b], 0) != cudaSuccess) {
+                                err = std::string("prefill: async PP4 ring transition H2D-consumed wait: ") +
+                                      cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
+                            if (clear_for_fallback &&
+                                cudaStreamWaitEvent(m.cs, nm.ring_h2d_consumed[b], 0) != cudaSuccess) {
+                                err = std::string("prefill: async PP4 ring transition cs H2D-consumed wait: ") +
+                                      cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
+                            nm.ring_h2d_consumed_pending[b] = false;
+                        }
+                    }
+                    {
+                        const core::OnDevice next_on(nm.device);
+                        for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+                            if (nm.ring_unpack_pending[b] && nm.ring_unpack_done[b] != nullptr) {
+                                if (nm.h2d_side != nullptr &&
+                                    cudaStreamWaitEvent(nm.h2d_side, nm.ring_unpack_done[b], 0) != cudaSuccess) {
+                                    err = std::string("prefill: async PP4 ring transition unpack wait: ") +
+                                          cudaGetErrorString(cudaGetLastError());
+                                    return false;
+                                }
+                                nm.ring_unpack_pending[b] = false;
+                            }
+                        }
+                    }
+                }
+                m.ring_d2h_used = false;
+                m.ring_last_d2h_slot = -1;
+                m.ring_active_wins = 0;
+                m.ring_active_subslice_send = false;
+                m.ring_active_subslice_recv = false;
+                m.ring_slot = 0;
+                return true;
+            };
             const bool use_q8_handoff =
                 handoff_q8_enabled() && (T >= 512) && (D % strata::kernels::cuda::kHandoffQ8BlockElems == 0);
+            if (use_q8_handoff && m.q8_hand[0] != nullptr && m.q8_hand[1] != nullptr && m.q8_hand_dev != nullptr &&
+                async_ring && next_->impl_ != nullptr && T <= next_->impl_->T) {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                const bool capturing = m.cs != nullptr &&
+                    (cudaStreamIsCapturing(m.cs, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone);
+                const size_t q8_row_b = strata::kernels::cuda::handoff_q8_row_bytes(D);
+                const size_t slot_bytes = (size_t) T * q8_row_b;
+                Impl& nm = *next_->impl_;
+                int W_eff = (!capturing && nm.q8_hand_dev_bytes >= slot_bytes && open_async_ring_d2h(m))
+                                ? resolve_pf_async_ring_wins(async_ring_cfg, slot_bytes)
+                                : 0;
+                if (W_eff >= 2) {
+                    // Preserve green's exact Chunk-0 lazy slot-0 allocation (0 B VRAM delta vs PF_PIPELINE_OVERLAP).
+                    if (!nm.q8_hand_in_dev && !nm.q8_hand_in_tried) {
+                        bool any_in_flight = next_run_.valid();
+                        for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+                            if (m.ring_next_run[b].valid()) any_in_flight = true;
+                        }
+                        if (!any_in_flight) {
+                            const core::OnDevice next_on(nm.device);
+                            if (open_async_ring_h2d(nm)) {
+                                nm.q8_hand_in_tried = true;
+                                size_t free_b = 0, total_b = 0;
+                                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                                    free_b >= nm.q8_hand_dev_bytes + (size_t(128) << 20)) {
+                                    if (cudaMalloc((void**) &nm.q8_hand_in_dev, nm.q8_hand_dev_bytes) != cudaSuccess) {
+                                        (void) cudaGetLastError();
+                                        nm.q8_hand_in_dev = nullptr;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    const bool has_dual_recv = (nm.q8_hand_in_dev != nullptr && nm.q8_hand_in_dev2 != nullptr);
+                    const size_t send_cap = m.q8_hand_dev_owned ? m.q8_hand_dev_bytes : m.bf16_hand_dev_bytes;
+                    const size_t send_half = (send_cap / 2) & ~size_t(255);
+                    const bool can_subslice_send = (slot_bytes <= send_half);
+                    const size_t host_cap = m.q8_hand_owned ? m.q8_hand_dev_bytes : m.bf16_hand_dev_bytes;
+                    const size_t host_half = (host_cap / 2) & ~size_t(255);
+                    const bool can_subslice_host = (slot_bytes <= host_half);
+                    const size_t recv_half = (nm.q8_hand_dev_bytes / 2) & ~size_t(255);
+                    const bool can_subslice_recv = has_dual_recv && (slot_bytes <= recv_half);
+                    // Cap W_eff to 2 when device recv cannot sub-slice (e.g. T=4096 or Chunk 0) -> 0 B extra VRAM.
+                    if (!can_subslice_recv) W_eff = std::min(W_eff, 2);
+                    if (W_eff >= 3 && !can_subslice_host) {
+                        while (W_eff > 2 &&
+                               (2 * host_cap + (size_t) (W_eff - 2) * slot_bytes > kMaxAsyncRingPinnedBytes)) {
+                            --W_eff;
+                        }
+                    }
+                    if (m.ring_active_wins > 0 &&
+                        (W_eff != m.ring_active_wins ||
+                         can_subslice_send != m.ring_active_subslice_send ||
+                         can_subslice_recv != m.ring_active_subslice_recv)) {
+                        if (!flush_ring_for_transition(false)) return false;
+                    }
+                    if (next_run_.valid()) {
+                        if (!next_run_.get()) { err = next_err_; return false; }
+                        next_err_.clear();
+                    }
+                    int rs = m.ring_slot % W_eff;
+                    uint8_t* hq8 = nullptr;
+                    if (rs < 2) {
+                        hq8 = m.q8_hand[rs];
+                    } else if (can_subslice_host) {
+                        hq8 = m.q8_hand[rs - 2] + host_half;
+                    } else {
+                        if (m.ring_q8_extra_bytes[rs] < slot_bytes) {
+                            if (m.ring_q8_extra[rs]) {
+                                (void) cudaFreeHost(m.ring_q8_extra[rs]);
+                                m.ring_q8_extra[rs] = nullptr;
+                                m.ring_q8_extra_bytes[rs] = 0;
+                            }
+                            if (cudaHostAlloc((void**) &m.ring_q8_extra[rs], slot_bytes, cudaHostAllocPortable) == cudaSuccess) {
+                                m.ring_q8_extra_bytes[rs] = slot_bytes;
+                            } else {
+                                (void) cudaGetLastError();
+                                m.ring_q8_extra[rs] = nullptr;
+                                m.ring_q8_extra_bytes[rs] = 0;
+                            }
+                        }
+                        if (m.ring_q8_extra[rs] != nullptr) {
+                            hq8 = m.ring_q8_extra[rs];
+                        } else {
+                            if (m.ring_active_wins > 2 && !flush_ring_for_transition(false)) return false;
+                            W_eff = 2;
+                            rs = m.ring_slot & 1;
+                            hq8 = m.q8_hand[rs];
+                        }
+                    }
+                    // Wait ONLY for chunk (k - W_eff) that previously owned slot `rs`, never chunk (k - 1).
+                    if (m.ring_next_run[rs].valid()) {
+                        if (!m.ring_next_run[rs].get()) {
+                            err = m.ring_next_err[rs];
+                            return false;
+                        }
+                        m.ring_next_err[rs].clear();
+                    }
+                    if (m.ring_pack_pending[rs] && m.ring_pack_done[rs] != nullptr) {
+                        const cudaError_t q = cudaEventQuery(m.ring_pack_done[rs]);
+                        if (q != cudaSuccess && q != cudaErrorNotReady) {
+                            err = std::string("prefill: async PP4 ring Q8_0 pack query: ") + cudaGetErrorString(q);
+                            return false;
+                        }
+                        if (q == cudaSuccess) m.ring_pack_pending[rs] = false;
+                    }
+                    if (m.fp8_side_used) {
+                        if (m.fp8_ready[hand_buf_ ^ 1] != nullptr &&
+                            cudaStreamWaitEvent(m.cs, m.fp8_ready[hand_buf_ ^ 1], 0) != cudaSuccess) {
+                            err = std::string("prefill: async PP4 ring Q8_0 prior-side wait: ") +
+                                  cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                        m.fp8_side_used = false;
+                    }
+                    const int send_sub = can_subslice_send ? (rs & 1) : 0;
+                    uint8_t* const send_dev = m.q8_hand_dev + (size_t) send_sub * send_half;
+                    const int prev_send_rs = m.ring_send_slot[send_sub];
+                    if (prev_send_rs >= 0 && prev_send_rs < kMaxAsyncRingWins && m.ring_d2h_done[prev_send_rs] != nullptr &&
+                        cudaStreamWaitEvent(m.cs, m.ring_d2h_done[prev_send_rs], 0) != cudaSuccess) {
+                        err = std::string("prefill: async PP4 ring Q8_0 pack wait: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    strata::kernels::cuda::pack_activations_q8_0(m.R, send_dev, (int64_t) T * D, m.cs);
+                    const int hp = std::min(m.hand_pieces, kHandPiecesMax);
+                    bool hand_ok = cudaEventRecord(m.ring_pack_done[rs], m.cs) == cudaSuccess &&
+                                   cudaStreamWaitEvent(m.fp8_side, m.ring_pack_done[rs], 0) == cudaSuccess;
+                    if (hand_ok) m.ring_pack_pending[rs] = true;
+                    if (hand_ok && nm.ring_h2d_consumed_pending[rs] && nm.ring_h2d_consumed[rs] != nullptr) {
+                        hand_ok = cudaStreamWaitEvent(m.fp8_side, nm.ring_h2d_consumed[rs], 0) == cudaSuccess;
+                        if (hand_ok) nm.ring_h2d_consumed_pending[rs] = false;
+                    }
+                    if (hand_ok && hp > 0) {
+                        for (int i = 0; hand_ok && i < hp; ++i) {
+                            int64_t r0 = 0, nr = 0;
+                            handoff_piece(T, hp, i, r0, nr);
+                            if (nr > 0) {
+                                hand_ok = cudaMemcpyAsync(hq8 + (size_t) r0 * q8_row_b,
+                                                          send_dev + (size_t) r0 * q8_row_b,
+                                                          (size_t) nr * q8_row_b,
+                                                          cudaMemcpyDeviceToHost, m.fp8_side) == cudaSuccess;
+                            }
+                            hand_ok = hand_ok && cudaEventRecord(m.ring_hand_ev[rs][i], m.fp8_side) == cudaSuccess;
+                        }
+                    } else if (hand_ok) {
+                        hand_ok = cudaMemcpyAsync(hq8, send_dev, slot_bytes,
+                                                  cudaMemcpyDeviceToHost, m.fp8_side) == cudaSuccess;
+                    }
+                    hand_ok = hand_ok && cudaEventRecord(m.ring_d2h_done[rs], m.fp8_side) == cudaSuccess;
+                    if (!hand_ok) {
+                        err = std::string("prefill: async PP4 ring Q8_0 D2H failed: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    m.ring_d2h_used = true;
+                    m.ring_last_d2h_slot = rs;
+                    m.ring_send_slot[send_sub] = rs;
+                    m.ring_active_wins = W_eff;
+                    m.ring_active_subslice_send = can_subslice_send;
+                    m.ring_active_subslice_recv = can_subslice_recv;
+
+                    // Producer-side piecewise H2D prefetch into dedicated recv slice on next_->h2d_side
+                    // (overlaps Piece i H2D on GPU s+1 with Piece i+1 D2H on GPU s AND compute on GPU s+1).
+                    int prefetched_slot = -1;
+                    void* prefetched_dev = nullptr;
+                    if (has_dual_recv) {
+                        const core::OnDevice next_on(nm.device);
+                        if (open_async_ring_h2d(nm)) {
+                            uint8_t* const dst_slot =
+                                (rs == 0) ? nm.q8_hand_in_dev
+                                          : ((rs == 1) ? nm.q8_hand_in_dev2
+                                                       : (((rs == 2) ? nm.q8_hand_in_dev : nm.q8_hand_in_dev2) + recv_half));
+                            bool pf_ok = true;
+                            if (nm.ring_unpack_pending[rs]) {
+                                pf_ok = cudaStreamWaitEvent(nm.h2d_side, nm.ring_unpack_done[rs], 0) == cudaSuccess;
+                                if (pf_ok) nm.ring_unpack_pending[rs] = false;
+                            }
+                            if (pf_ok && hp > 0) {
+                                for (int i = 0; pf_ok && i < hp; ++i) {
+                                    int64_t r0 = 0, nr = 0;
+                                    handoff_piece(T, hp, i, r0, nr);
+                                    pf_ok = cudaStreamWaitEvent(nm.h2d_side, m.ring_hand_ev[rs][i], 0) == cudaSuccess;
+                                    if (pf_ok && nr > 0) {
+                                        pf_ok = cudaMemcpyAsync(dst_slot + (size_t) r0 * q8_row_b,
+                                                                hq8 + (size_t) r0 * q8_row_b,
+                                                                (size_t) nr * q8_row_b,
+                                                                cudaMemcpyHostToDevice, nm.h2d_side) == cudaSuccess;
+                                    }
+                                }
+                            } else if (pf_ok) {
+                                pf_ok = cudaStreamWaitEvent(nm.h2d_side, m.ring_d2h_done[rs], 0) == cudaSuccess &&
+                                        cudaMemcpyAsync(dst_slot, hq8, slot_bytes,
+                                                        cudaMemcpyHostToDevice, nm.h2d_side) == cudaSuccess;
+                            }
+                            if (pf_ok) {
+                                pf_ok = cudaEventRecord(nm.ring_h2d_ready[rs], nm.h2d_side) == cudaSuccess &&
+                                        cudaEventRecord(nm.ring_h2d_consumed[rs], nm.h2d_side) == cudaSuccess;
+                            }
+                            if (!pf_ok) {
+                                err = std::string("prefill: async PP4 ring Q8_0 prefetch H2D failed: ") +
+                                      cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
+                            nm.ring_h2d_consumed_pending[rs] = true;
+                            prefetched_slot = rs;
+                            prefetched_dev = dst_slot;
+                        }
+                    }
+
+                    const bool next_is_final = is_first ? (c0 + T >= n) : is_final_chunk;
+                    const bool defer_stage_cb = (T >= 512) && !next_is_final;
+                    if (!defer_stage_cb && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+                    const void* const d2h_ev = static_cast<const void*>(m.ring_d2h_done[rs]);
+                    const void* const piece_ev = (hp > 0) ? static_cast<const void*>(m.ring_hand_ev[rs]) : nullptr;
+                    if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
+                    m.ring_next_run[rs] = m.hand_worker->submit(std::packaged_task<bool()>(
+                        [this, tokens, c0, T, p0, rs, hq8, d2h_ev, piece_ev, hp,
+                         prefetched_slot, prefetched_dev, next_is_final, single_chunk, pipe_chunked] {
+                            next_->q8_hand_in_ = hq8;
+                            next_->q8_hand_ev_ = d2h_ev;
+                            next_->hand_in_buf_ = rs;
+                            next_->hand_in_ring_ = true;
+                            next_->hand_prefetched_slot_ = prefetched_slot;
+                            next_->hand_prefetched_dev_ = prefetched_dev;
+                            next_->hand_final_chunk_ = next_is_final;
+                            next_->hand_ev_ = piece_ev;
+                            next_->hand_pieces_ = hp;
+                            next_->hand_in_ = nullptr;
+                            next_->bf16_hand_in_ = nullptr;
+                            next_->bf16_hand_ev_ = nullptr;
+                            next_->fp8_hand_in_ = nullptr;
+                            next_->fp8_hand_ev_ = nullptr;
+                            next_->single_chunk_ = single_chunk;
+                            next_->pipe_chunked_ = pipe_chunked;
+                            const bool r = next_->run_impl(tokens + c0, T, p0, impl_->ring_next_err[rs]);
+                            (void) cudaGetLastError();
+                            return r;
+                        }));
+                    // One-time Chunk-0 deferred allocation of q8_hand_in_dev2 AFTER Chunk 0 finishes on next_
+                    // (preserves 0-byte VRAM delta before gemm.cu's W8_CACHE freeze threshold -> KL == 0.0).
+                    if (nm.q8_hand_in_dev != nullptr && !nm.q8_hand_in_dev2 && !nm.q8_hand_in2_tried) {
+                        if (!m.ring_next_run[rs].get()) {
+                            err = m.ring_next_err[rs];
+                            return false;
+                        }
+                        m.ring_next_err[rs].clear();
+                        const core::OnDevice next_on(nm.device);
+                        nm.q8_hand_in2_tried = true;
+                        size_t free_b = 0, total_b = 0;
+                        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                            free_b >= nm.q8_hand_dev_bytes + (size_t(128) << 20)) {
+                            if (cudaMalloc((void**) &nm.q8_hand_in_dev2, nm.q8_hand_dev_bytes) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                nm.q8_hand_in_dev2 = nullptr;
+                            }
+                        }
+                    }
+                    m.ring_slot = (rs + 1) % W_eff;
+                    if (defer_stage_cb && on_stage_chunk && !on_stage_chunk(p0 + T, err)) {
+                        for (int k = 0; k < kMaxAsyncRingWins; ++k) {
+                            if (m.ring_next_run[k].valid()) (void) m.ring_next_run[k].get();
+                        }
+                        return false;
+                    }
+                    continue;
+                }
+            }
             if (use_q8_handoff && m.q8_hand[hand_buf_] != nullptr && m.q8_hand_dev != nullptr) {
+                if (!flush_ring_for_transition(true)) return false;
                 if (!poll_fp8_pack(false)) return false;   // before this chunk overwrites the event
                 cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
                 const bool capturing = m.cs != nullptr &&
@@ -10309,6 +10962,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 next_->q8_hand_ev_ = async_hand ? static_cast<const void*>(m.fp8_ready[hand_buf_]) : nullptr;
                 next_->hand_in_buf_ = async_pp4 ? hand_buf_ : -1;
                 next_->hand_prefetched_slot_ = prefetched_slot;
+                next_->hand_prefetched_dev_ = nullptr;
+                next_->hand_in_ring_ = false;
                 next_->hand_final_chunk_ = next_is_final;
                 next_->hand_ev_ = hp > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_]) : nullptr;
                 next_->hand_pieces_ = hp;
@@ -10341,6 +10996,268 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
 #endif
             const bool use_bf16_handoff = handoff_bf16_enabled();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (use_bf16_handoff && (T >= 512) && m.bf16_hand[0] != nullptr && m.bf16_hand[1] != nullptr &&
+                m.bf16_hand_dev != nullptr && async_ring && next_->impl_ != nullptr && T <= next_->impl_->T) {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                const bool capturing = m.cs != nullptr &&
+                    (cudaStreamIsCapturing(m.cs, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone);
+                const size_t slot_bytes = (size_t) T * (size_t) D * sizeof(uint16_t);
+                Impl& nm = *next_->impl_;
+                int W_eff = (!capturing && nm.bf16_hand_dev_bytes >= slot_bytes && open_async_ring_d2h(m))
+                                ? resolve_pf_async_ring_wins(async_ring_cfg, slot_bytes)
+                                : 0;
+                if (W_eff >= 2) {
+                    if (!nm.bf16_hand_in_dev && !nm.bf16_hand_in_tried) {
+                        bool any_in_flight = next_run_.valid();
+                        for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+                            if (m.ring_next_run[b].valid()) any_in_flight = true;
+                        }
+                        if (!any_in_flight) {
+                            const core::OnDevice next_on(nm.device);
+                            if (open_async_ring_h2d(nm)) {
+                                nm.bf16_hand_in_tried = true;
+                                size_t free_b = 0, total_b = 0;
+                                // Keep >= 900 MiB free floor so BF16 staging never starves W8I8 (800 MiB floor).
+                                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                                    free_b >= nm.bf16_hand_dev_bytes + (size_t(900) << 20)) {
+                                    if (cudaMalloc((void**) &nm.bf16_hand_in_dev, nm.bf16_hand_dev_bytes) != cudaSuccess) {
+                                        (void) cudaGetLastError();
+                                        nm.bf16_hand_in_dev = nullptr;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    const bool has_dual_recv = (nm.bf16_hand_in_dev != nullptr && nm.bf16_hand_in_dev2 != nullptr);
+                    const size_t send_half = (m.bf16_hand_dev_bytes / 2) & ~size_t(255);
+                    const bool can_subslice_send = (slot_bytes <= send_half);
+                    const size_t host_cap = m.bf16_hand_dev_bytes;
+                    const size_t host_half = (host_cap / 2) & ~size_t(255);
+                    const bool can_subslice_host = (slot_bytes <= host_half);
+                    const size_t recv_half = (nm.bf16_hand_dev_bytes / 2) & ~size_t(255);
+                    const bool can_subslice_recv = has_dual_recv && (slot_bytes <= recv_half);
+                    if (!can_subslice_recv) W_eff = std::min(W_eff, 2);
+                    if (W_eff >= 3 && !can_subslice_host) {
+                        while (W_eff > 2 &&
+                               (2 * host_cap + (size_t) (W_eff - 2) * slot_bytes > kMaxAsyncRingPinnedBytes)) {
+                            --W_eff;
+                        }
+                    }
+                    if (m.ring_active_wins > 0 &&
+                        (W_eff != m.ring_active_wins ||
+                         can_subslice_send != m.ring_active_subslice_send ||
+                         can_subslice_recv != m.ring_active_subslice_recv)) {
+                        if (!flush_ring_for_transition(false)) return false;
+                    }
+                    if (next_run_.valid()) {
+                        if (!next_run_.get()) { err = next_err_; return false; }
+                        next_err_.clear();
+                    }
+                    int rs = m.ring_slot % W_eff;
+                    uint16_t* h16 = nullptr;
+                    if (rs < 2) {
+                        h16 = m.bf16_hand[rs];
+                    } else if (can_subslice_host) {
+                        h16 = m.bf16_hand[rs - 2] + (host_half / sizeof(uint16_t));
+                    } else {
+                        if (m.ring_bf16_extra_bytes[rs] < slot_bytes) {
+                            if (m.ring_bf16_extra[rs]) {
+                                (void) cudaFreeHost(m.ring_bf16_extra[rs]);
+                                m.ring_bf16_extra[rs] = nullptr;
+                                m.ring_bf16_extra_bytes[rs] = 0;
+                            }
+                            if (cudaHostAlloc((void**) &m.ring_bf16_extra[rs], slot_bytes, cudaHostAllocPortable) == cudaSuccess) {
+                                m.ring_bf16_extra_bytes[rs] = slot_bytes;
+                            } else {
+                                (void) cudaGetLastError();
+                                m.ring_bf16_extra[rs] = nullptr;
+                                m.ring_bf16_extra_bytes[rs] = 0;
+                            }
+                        }
+                        if (m.ring_bf16_extra[rs] != nullptr) {
+                            h16 = m.ring_bf16_extra[rs];
+                        } else {
+                            if (m.ring_active_wins > 2 && !flush_ring_for_transition(false)) return false;
+                            W_eff = 2;
+                            rs = m.ring_slot & 1;
+                            h16 = m.bf16_hand[rs];
+                        }
+                    }
+                    if (m.ring_next_run[rs].valid()) {
+                        if (!m.ring_next_run[rs].get()) {
+                            err = m.ring_next_err[rs];
+                            return false;
+                        }
+                        m.ring_next_err[rs].clear();
+                    }
+                    if (m.ring_pack_pending[rs] && m.ring_pack_done[rs] != nullptr) {
+                        const cudaError_t q = cudaEventQuery(m.ring_pack_done[rs]);
+                        if (q != cudaSuccess && q != cudaErrorNotReady) {
+                            err = std::string("prefill: async PP4 ring BF16 pack query: ") + cudaGetErrorString(q);
+                            return false;
+                        }
+                        if (q == cudaSuccess) m.ring_pack_pending[rs] = false;
+                    }
+                    if (m.fp8_side_used) {
+                        if (m.fp8_ready[hand_buf_ ^ 1] != nullptr &&
+                            cudaStreamWaitEvent(m.cs, m.fp8_ready[hand_buf_ ^ 1], 0) != cudaSuccess) {
+                            err = std::string("prefill: async PP4 ring BF16 prior-side wait: ") +
+                                  cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                        m.fp8_side_used = false;
+                    }
+                    const int send_sub = can_subslice_send ? (rs & 1) : 0;
+                    uint16_t* const send_dev = m.bf16_hand_dev + (size_t) send_sub * (send_half / sizeof(uint16_t));
+                    const int prev_send_rs = m.ring_send_slot[send_sub];
+                    if (prev_send_rs >= 0 && prev_send_rs < kMaxAsyncRingWins && m.ring_d2h_done[prev_send_rs] != nullptr &&
+                        cudaStreamWaitEvent(m.cs, m.ring_d2h_done[prev_send_rs], 0) != cudaSuccess) {
+                        err = std::string("prefill: async PP4 ring BF16 pack wait: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    strata::kernels::cuda::pack_activations_bf16(m.R, send_dev, (int64_t) T * D, m.cs);
+                    const int hp = std::min(m.hand_pieces, kHandPiecesMax);
+                    bool hand_ok = cudaEventRecord(m.ring_pack_done[rs], m.cs) == cudaSuccess &&
+                                   cudaStreamWaitEvent(m.fp8_side, m.ring_pack_done[rs], 0) == cudaSuccess;
+                    if (hand_ok) m.ring_pack_pending[rs] = true;
+                    if (hand_ok && nm.ring_h2d_consumed_pending[rs] && nm.ring_h2d_consumed[rs] != nullptr) {
+                        hand_ok = cudaStreamWaitEvent(m.fp8_side, nm.ring_h2d_consumed[rs], 0) == cudaSuccess;
+                        if (hand_ok) nm.ring_h2d_consumed_pending[rs] = false;
+                    }
+                    if (hand_ok && hp > 0) {
+                        for (int i = 0; hand_ok && i < hp; ++i) {
+                            int64_t r0 = 0, nr = 0;
+                            handoff_piece(T, hp, i, r0, nr);
+                            if (nr > 0) {
+                                hand_ok = cudaMemcpyAsync(h16 + (size_t) r0 * D,
+                                                          send_dev + (size_t) r0 * D,
+                                                          (size_t) nr * D * sizeof(uint16_t),
+                                                          cudaMemcpyDeviceToHost, m.fp8_side) == cudaSuccess;
+                            }
+                            hand_ok = hand_ok && cudaEventRecord(m.ring_hand_ev[rs][i], m.fp8_side) == cudaSuccess;
+                        }
+                    } else if (hand_ok) {
+                        hand_ok = cudaMemcpyAsync(h16, send_dev, slot_bytes,
+                                                  cudaMemcpyDeviceToHost, m.fp8_side) == cudaSuccess;
+                    }
+                    hand_ok = hand_ok && cudaEventRecord(m.ring_d2h_done[rs], m.fp8_side) == cudaSuccess;
+                    if (!hand_ok) {
+                        err = std::string("prefill: async PP4 ring BF16 D2H failed: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    m.ring_d2h_used = true;
+                    m.ring_last_d2h_slot = rs;
+                    m.ring_send_slot[send_sub] = rs;
+                    m.ring_active_wins = W_eff;
+                    m.ring_active_subslice_send = can_subslice_send;
+                    m.ring_active_subslice_recv = can_subslice_recv;
+
+                    int prefetched_slot = -1;
+                    void* prefetched_dev = nullptr;
+                    if (has_dual_recv) {
+                        const core::OnDevice next_on(nm.device);
+                        if (open_async_ring_h2d(nm)) {
+                            uint16_t* const dst_slot =
+                                (rs == 0) ? nm.bf16_hand_in_dev
+                                          : ((rs == 1) ? nm.bf16_hand_in_dev2
+                                                       : (((rs == 2) ? nm.bf16_hand_in_dev : nm.bf16_hand_in_dev2) +
+                                                          (recv_half / sizeof(uint16_t))));
+                            bool pf_ok = true;
+                            if (nm.ring_unpack_pending[rs]) {
+                                pf_ok = cudaStreamWaitEvent(nm.h2d_side, nm.ring_unpack_done[rs], 0) == cudaSuccess;
+                                if (pf_ok) nm.ring_unpack_pending[rs] = false;
+                            }
+                            if (pf_ok && hp > 0) {
+                                for (int i = 0; pf_ok && i < hp; ++i) {
+                                    int64_t r0 = 0, nr = 0;
+                                    handoff_piece(T, hp, i, r0, nr);
+                                    pf_ok = cudaStreamWaitEvent(nm.h2d_side, m.ring_hand_ev[rs][i], 0) == cudaSuccess;
+                                    if (pf_ok && nr > 0) {
+                                        pf_ok = cudaMemcpyAsync(dst_slot + (size_t) r0 * D,
+                                                                h16 + (size_t) r0 * D,
+                                                                (size_t) nr * D * sizeof(uint16_t),
+                                                                cudaMemcpyHostToDevice, nm.h2d_side) == cudaSuccess;
+                                    }
+                                }
+                            } else if (pf_ok) {
+                                pf_ok = cudaStreamWaitEvent(nm.h2d_side, m.ring_d2h_done[rs], 0) == cudaSuccess &&
+                                        cudaMemcpyAsync(dst_slot, h16, slot_bytes,
+                                                        cudaMemcpyHostToDevice, nm.h2d_side) == cudaSuccess;
+                            }
+                            if (pf_ok) {
+                                pf_ok = cudaEventRecord(nm.ring_h2d_ready[rs], nm.h2d_side) == cudaSuccess &&
+                                        cudaEventRecord(nm.ring_h2d_consumed[rs], nm.h2d_side) == cudaSuccess;
+                            }
+                            if (!pf_ok) {
+                                err = std::string("prefill: async PP4 ring BF16 prefetch H2D failed: ") +
+                                      cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
+                            nm.ring_h2d_consumed_pending[rs] = true;
+                            prefetched_slot = rs;
+                            prefetched_dev = dst_slot;
+                        }
+                    }
+
+                    const bool next_is_final_bf16 = is_first ? (c0 + T >= n) : is_final_chunk;
+                    const bool defer_stage_cb_bf16 = (T >= 512) && !next_is_final_bf16;
+                    if (!defer_stage_cb_bf16 && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+                    const void* const d2h_ev = static_cast<const void*>(m.ring_d2h_done[rs]);
+                    const void* const piece_ev = (hp > 0) ? static_cast<const void*>(m.ring_hand_ev[rs]) : nullptr;
+                    if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
+                    m.ring_next_run[rs] = m.hand_worker->submit(std::packaged_task<bool()>(
+                        [this, tokens, c0, T, p0, rs, h16, d2h_ev, piece_ev, hp,
+                         prefetched_slot, prefetched_dev, next_is_final_bf16, single_chunk, pipe_chunked] {
+                            next_->bf16_hand_in_ = h16;
+                            next_->bf16_hand_ev_ = d2h_ev;
+                            next_->hand_in_buf_ = rs;
+                            next_->hand_in_ring_ = true;
+                            next_->hand_prefetched_slot_ = prefetched_slot;
+                            next_->hand_prefetched_dev_ = prefetched_dev;
+                            next_->hand_final_chunk_ = next_is_final_bf16;
+                            next_->hand_ev_ = piece_ev;
+                            next_->hand_pieces_ = hp;
+                            next_->hand_in_ = nullptr;
+                            next_->q8_hand_in_ = nullptr;
+                            next_->q8_hand_ev_ = nullptr;
+                            next_->fp8_hand_in_ = nullptr;
+                            next_->fp8_hand_ev_ = nullptr;
+                            next_->single_chunk_ = single_chunk;
+                            next_->pipe_chunked_ = pipe_chunked;
+                            const bool r = next_->run_impl(tokens + c0, T, p0, impl_->ring_next_err[rs]);
+                            (void) cudaGetLastError();
+                            return r;
+                        }));
+                    if (nm.bf16_hand_in_dev != nullptr && !nm.bf16_hand_in_dev2 && !nm.bf16_hand_in2_tried) {
+                        if (!m.ring_next_run[rs].get()) {
+                            err = m.ring_next_err[rs];
+                            return false;
+                        }
+                        m.ring_next_err[rs].clear();
+                        const core::OnDevice next_on(nm.device);
+                        nm.bf16_hand_in2_tried = true;
+                        size_t free_b = 0, total_b = 0;
+                        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                            free_b >= nm.bf16_hand_dev_bytes + (size_t(900) << 20)) {
+                            if (cudaMalloc((void**) &nm.bf16_hand_in_dev2, nm.bf16_hand_dev_bytes) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                nm.bf16_hand_in_dev2 = nullptr;
+                            }
+                        }
+                    }
+                    m.ring_slot = (rs + 1) % W_eff;
+                    if (defer_stage_cb_bf16 && on_stage_chunk && !on_stage_chunk(p0 + T, err)) {
+                        for (int k = 0; k < kMaxAsyncRingWins; ++k) {
+                            if (m.ring_next_run[k].valid()) (void) m.ring_next_run[k].get();
+                        }
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            if (!flush_ring_for_transition(true)) return false;
+#endif
             if (use_bf16_handoff && m.bf16_hand[hand_buf_] != nullptr && m.bf16_hand_dev != nullptr) {
                 if (!poll_fp8_pack(false)) return false;   // before this chunk overwrites the event
                 cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -10435,6 +11352,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 next_->hand_in_buf_ = async_pp4 ? hand_buf_ : -1;
                 next_->hand_prefetched_slot_ = -1;
+                next_->hand_prefetched_dev_ = nullptr;
+                next_->hand_in_ring_ = false;
                 next_->hand_final_chunk_ = next_is_final_bf16;
 #endif
                 next_->hand_ev_ = hp > 0 ? static_cast<const void*>(m.hand_ev[hand_buf_]) : nullptr;
@@ -10564,6 +11483,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 next_->q8_hand_ev_ = nullptr;
                 next_->hand_in_buf_ = -1;
                 next_->hand_prefetched_slot_ = -1;
+                next_->hand_prefetched_dev_ = nullptr;
+                next_->hand_in_ring_ = false;
                 next_->hand_final_chunk_ = next_is_final_fp8;
 #endif
                 next_->hand_ev_ = nullptr;
@@ -10682,6 +11603,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             next_->q8_hand_ev_ = nullptr;
             next_->hand_in_buf_ = -1;
             next_->hand_prefetched_slot_ = -1;
+            next_->hand_prefetched_dev_ = nullptr;
+            next_->hand_in_ring_ = false;
             next_->hand_final_chunk_ = is_first ? (c0 + T >= n) : is_final_chunk;
 #endif
             next_->single_chunk_ = single_chunk;
@@ -10760,15 +11683,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
         if (on_chunk || on_stage_chunk) {
             const auto toc = Clock::now();
-            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
-                err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            const bool ring_skip_pre_sync =
+                async_ring && next_ == nullptr && !is_first && !is_final_chunk && T >= 512;
+            bool cs_synced_cb = false;
+            if (!ring_skip_pre_sync) {
+                if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                    err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                cs_synced_cb = true;
             }
             const auto toc2 = Clock::now();
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             bool chunk_cb_offloaded = false;
-            if (pipe_overlap && on_chunk && next_ == nullptr && !is_first && !is_final_chunk && T > 0) {
+            if ((pipe_overlap || (async_ring && T >= 512)) && on_chunk && next_ == nullptr && !is_first && !is_final_chunk && T > 0) {
                 const size_t need_b = (size_t) m.T * (size_t) D * sizeof(float);
                 if (!m.chunk_cb_tried && need_b > 0) {
                     m.chunk_cb_tried = true;
@@ -10832,6 +11761,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
             }
             if (!chunk_cb_offloaded && on_chunk) {
+                if (!cs_synced_cb && cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                    err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
                 for (int k = 0; k < 2; ++k) {
                     const int s_ord = (m.chunk_cb_slot + k) & 1;
                     if (m.chunk_cb_run[s_ord].valid() && !m.chunk_cb_run[s_ord].get()) {
@@ -10842,6 +11775,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!on_chunk(m.R, T, p0, err)) return false;
             }
 #else
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            const auto toc2 = Clock::now();
+            if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
 #endif
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
@@ -10883,22 +11822,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool async_defer_drain = async_pp4 && !is_first && !is_final_chunk && next_ != nullptr &&
                                    cyc_vis_ == nullptr && !ple_on && kv_idle && m.stager == nullptr &&
                                    !on_chunk && !on_taps && std::getenv("STRATA_DBG_NAN") == nullptr;
-    const bool async_defer_last = pipe_overlap && !is_first && !is_final_chunk && next_ == nullptr &&
+    const bool async_defer_last = (pipe_overlap || (async_ring && n >= 512)) && !is_first && !is_final_chunk && next_ == nullptr &&
                                   cyc_vis_ == nullptr && !ple_on && kv_idle && m.stager == nullptr &&
                                   !on_taps && std::getenv("STRATA_DBG_NAN") == nullptr &&
-                                  (m.chunk_cb_run[0].valid() || m.chunk_cb_run[1].valid());
+                                  (m.chunk_cb_run[0].valid() || m.chunk_cb_run[1].valid() || (async_ring && n >= 512 && !on_chunk));
 #else
     const bool async_defer_drain = async_pp4 && !is_first && !is_final_chunk && next_ != nullptr &&
                                    !ple_on && kv_idle && m.stager == nullptr &&
                                    !on_chunk && !on_taps && std::getenv("STRATA_DBG_NAN") == nullptr;
-    const bool async_defer_last = pipe_overlap && !is_first && !is_final_chunk && next_ == nullptr &&
+    const bool async_defer_last = (pipe_overlap || (async_ring && n >= 512)) && !is_first && !is_final_chunk && next_ == nullptr &&
                                   !ple_on && kv_idle && m.stager == nullptr &&
                                   !on_taps && std::getenv("STRATA_DBG_NAN") == nullptr &&
-                                  (m.chunk_cb_run[0].valid() || m.chunk_cb_run[1].valid());
+                                  (m.chunk_cb_run[0].valid() || m.chunk_cb_run[1].valid() || (async_ring && n >= 512 && !on_chunk));
 #endif
     const bool async_defer_tp_stats = async_pp4 && !is_first && !is_final_chunk;
     if (async_defer_drain) {
-        if (pipe_overlap) {
+        if (pipe_overlap || async_ring) {
             if (kv_prefetches == 0) kv_drain.stream = nullptr;
             if (!ple_on) ple_drain.stream = nullptr;
         }
@@ -11604,8 +12543,19 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why, int64_t max_super
     // a later stage's hand_in_ still points at the last chunk a chunk-major prompt handed it (run_impl never clears it):
     // with no hand-off in flight that is stale, not in use (a short prompt first would otherwise turn layer-major off
     // for every later prompt)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    for (Prefill* p = this; p->next_ != nullptr; p = p->next_) {
+        if (p->next_run_.valid()) { why = "a layer split's chunk hand-off is in flight"; return 0; }
+        if (p->impl_ != nullptr) {
+            for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+                if (p->impl_->ring_next_run[b].valid()) { why = "a layer split's async ring hand-off is in flight"; return 0; }
+            }
+        }
+    }
+#else
     for (Prefill* p = this; p->next_ != nullptr; p = p->next_)
         if (p->next_run_.valid()) { why = "a layer split's chunk hand-off is in flight"; return 0; }
+#endif
     for (Prefill* p = next_; p != nullptr; p = p->next_) {
         p->hand_in_ = nullptr;
         p->fp8_hand_in_ = nullptr;
@@ -11615,6 +12565,8 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why, int64_t max_super
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         p->q8_hand_in_ = nullptr;
         p->q8_hand_ev_ = nullptr;
+        p->hand_in_ring_ = false;
+        p->hand_prefetched_dev_ = nullptr;
 #endif
         p->hand_ev_ = nullptr;
         p->hand_pieces_ = 0;
@@ -14737,6 +15689,16 @@ bool Prefill::drain_pipeline(std::string& err) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     if (impl_ != nullptr) {
         Impl& m = *impl_;
+        for (int k = 0; k < kMaxAsyncRingWins; ++k) {
+            const int s_ord = (m.ring_slot + k) % kMaxAsyncRingWins;
+            if (m.ring_next_run[s_ord].valid()) {
+                if (!m.ring_next_run[s_ord].get() && ok) {
+                    err = m.ring_next_err[s_ord];
+                    ok = false;
+                }
+                m.ring_next_err[s_ord].clear();
+            }
+        }
         for (int k = 0; k < 2; ++k) {
             const int s_ord = (m.chunk_cb_slot + k) & 1;
             if (m.chunk_cb_run[s_ord].valid()) {
@@ -14748,7 +15710,7 @@ bool Prefill::drain_pipeline(std::string& err) {
             }
         }
     }
-    if ((pf_async_pp4_enabled() || pf_pipeline_overlap_enabled()) && impl_ != nullptr) {
+    if ((pf_async_pp4_enabled() || pf_pipeline_overlap_enabled() || pf_async_ring_wins() >= 2) && impl_ != nullptr) {
         Impl& m = *impl_;
         const core::OnDevice on_device(m.device);
         if (m.fp8_pack_pending && m.fp8_pack_done != nullptr) {
@@ -14757,6 +15719,16 @@ bool Prefill::drain_pipeline(std::string& err) {
             if (q != cudaSuccess && ok) {
                 err = std::string("prefill: async PP4 pack drain: ") + cudaGetErrorString(q);
                 ok = false;
+            }
+        }
+        for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+            if (m.ring_pack_pending[b] && m.ring_pack_done[b] != nullptr) {
+                const cudaError_t q = cudaEventSynchronize(m.ring_pack_done[b]);
+                m.ring_pack_pending[b] = false;
+                if (q != cudaSuccess && ok) {
+                    err = std::string("prefill: async PP4 ring pack drain: ") + cudaGetErrorString(q);
+                    ok = false;
+                }
             }
         }
         auto drain_st = [&](cudaStream_t st, const char* what) {
@@ -14775,6 +15747,17 @@ bool Prefill::drain_pipeline(std::string& err) {
         m.h2d_unpack_pending = false;
         m.h2d_unpack_pending_slot[0] = m.h2d_unpack_pending_slot[1] = false;
         m.h2d_consumed_pending[0] = m.h2d_consumed_pending[1] = false;
+        m.ring_d2h_used = false;
+        m.ring_last_d2h_slot = -1;
+        m.ring_send_slot[0] = m.ring_send_slot[1] = -1;
+        m.ring_active_wins = 0;
+        m.ring_active_subslice_send = false;
+        m.ring_active_subslice_recv = false;
+        m.ring_slot = 0;
+        for (int b = 0; b < kMaxAsyncRingWins; ++b) {
+            m.ring_h2d_consumed_pending[b] = false;
+            m.ring_unpack_pending[b] = false;
+        }
         m.lm.ev_bf16_in_recorded[0] = m.lm.ev_bf16_in_recorded[1] = false;
     }
 #endif

@@ -16729,7 +16729,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     if (strata::core::q4_opt_enabled()) {
                         const char* po = std::getenv("STRATA_QWEN4_PF_PIPELINE_OVERLAP");
-                        if (po != nullptr && po[0] == '1' && po[1] == '\0' && !stage_sp.sync_compute_stream(e)) return false;
+                        const bool po_on = (po != nullptr && po[0] == '1' && po[1] == '\0');
+                        const bool ring_on = (strata::prefill::Prefill::pf_async_ring_wins_env() >= 2);
+                        if ((po_on || ring_on) && !stage_sp.sync_compute_stream(e)) return false;
                     }
 #endif
                     ConvCheckpoint part;   // this stage's state at `done` (its stream is synchronized)
