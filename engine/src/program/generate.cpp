@@ -20664,7 +20664,7 @@ int main(int argc, char** argv) {
                 c.slot = b;
                 c.active = sl.active;
                 c.cached = sl.cached;
-                bool prot = co_held(b) || sl.partial || (is_busy_fn && is_busy_fn(b));
+                bool prot = co_held(b) || sl.partial || sl.shared_kv_release_pending || (is_busy_fn && is_busy_fn(b));
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 prot = prot || slot_is_protected((size_t) b);
 #endif
@@ -20703,8 +20703,15 @@ int main(int argc, char** argv) {
                 }
             });
         };
-        auto shared_kv_evict_active_victim = [&](const int* rows, const int64_t* pos, int count, int64_t deficit) -> int {
+        auto shared_kv_evict_active_victim = [&](const int* rows, const int64_t* pos, int count, int64_t deficit,
+                                                 const std::function<bool()>& settle_fn = nullptr,
+                                                 int* rd_ck_pending_ptr = nullptr,
+                                                 bool* settle_failed_ptr = nullptr) -> int {
             if (!ss.shared_kv || bslot_ss.empty()) return -1;
+            if (settle_fn && !settle_fn()) {
+                if (settle_failed_ptr) *settle_failed_ptr = true;
+                return -1;
+            }
             const int vb = strata::core::shared_kv_pick_window_victim(rows, count, deficit, [&](int b, int first, int nrows) {
                 strata::core::SharedKvSlotEvictCandidate c;
                 c.slot = b;
@@ -20736,6 +20743,18 @@ int main(int argc, char** argv) {
             vsl.active = false;
             vsl.cached = false;
             vsl.draft_ready = false;
+            vsl.n_drafts = 0;
+            vsl.fly = 0;
+            vsl.rd_on = false;
+            vsl.rd.clear();
+            vsl.rd_at = 0;
+            vsl.w_rd = 0;
+            vsl.w_rd_x = 0;
+            vsl.rd_ck = -1;
+            if (vsl.rd_ck_due) {
+                vsl.rd_ck_due = false;
+                if (rd_ck_pending_ptr && *rd_ck_pending_ptr > 0) --(*rd_ck_pending_ptr);
+            }
             vsl.checks.clear();
             vsl.shared_kv_release_pending = false;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -20768,6 +20787,7 @@ int main(int argc, char** argv) {
         auto batch_step = [&]() -> bool {
 #ifdef STRATA_Q4_OPT
             int shared_kv_oom_retries = 0;
+            bool shared_kv_suppress_drafts = false;
 #endif
         retry_batch_df2:
             int S = 0;
@@ -20791,6 +20811,9 @@ int main(int argc, char** argv) {
                 for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
                     if (bs[b].active) act_ids[nact++] = (int) b;
                 nact_all = nact;
+#ifdef STRATA_Q4_OPT
+                if (!shared_kv_suppress_drafts) {
+#endif
                 const int spare = std::max(0, win_cap - nact);
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const int b = act_ids[k];
@@ -20860,6 +20883,9 @@ int main(int argc, char** argv) {
                         while (keep_n < df2_extra[b] && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
                         df2_extra[b] = snap_df2_extra(keep_n, df2_extra[b]);
                     }
+                }
+#endif
+#ifdef STRATA_Q4_OPT
                 }
 #endif
             }
@@ -20994,7 +21020,9 @@ int main(int argc, char** argv) {
                     const int64_t deficit = need_pages - shared_kv_min_free_pages();
                     if (deficit > 0 && shared_kv_oom_retries < 4) {
                         ++shared_kv_oom_retries;
-                        if (strata::core::shared_kv_retry_without_drafts(S, A, deficit, false)) {
+                        if (batch_df2 && !shared_kv_suppress_drafts &&
+                            strata::core::shared_kv_retry_without_drafts(S, A, deficit, false)) {
+                            shared_kv_suppress_drafts = true;
                             trim_shared_kv_proposals(rows, pos, S);
                             for (int a = 0; a < A; ++a) bs[(size_t) active[a]].draft_ready = false;
                             next_slot = saved_next_slot;
@@ -21020,7 +21048,9 @@ int main(int argc, char** argv) {
                     bool recovered = false;
                     const int64_t before_free = shared_kv_min_free_pages();
                     if (shared_kv_evict_idle(before_free + std::max(S, 1), nullptr) > before_free) recovered = true;
-                    if (!recovered && strata::core::shared_kv_retry_without_drafts(S, A, 1, true)) {
+                    if (!recovered && batch_df2 && !shared_kv_suppress_drafts &&
+                        strata::core::shared_kv_retry_without_drafts(S, A, 1, true)) {
+                        shared_kv_suppress_drafts = true;
                         trim_shared_kv_proposals(rows, pos, S);
                         for (int a = 0; a < A; ++a) bs[(size_t) active[a]].draft_ready = false;
                         recovered = true;
@@ -22993,10 +23023,22 @@ int main(int argc, char** argv) {
                         };
                         int64_t need_pages = calc_group_need();
                         if (need_pages > 0 && shared_kv_min_free_pages() < need_pages) {
-                            shared_kv_evict_idle(need_pages, slot_in_inflight_group);
+                            const bool in_flight = pipe_inflight();
+                            if (pmtp) {
+                                if (!in_flight) {
+                                    if (!pmtp_settle()) return false;
+                                    if (shared_kv_min_free_pages() < need_pages) {
+                                        shared_kv_evict_idle(need_pages, slot_in_inflight_group);
+                                    }
+                                }
+                                // While pipe_inflight() in pmtp mode, vk.stream() may still execute unsettled
+                                // async commits for idle/finished slots; skip shared_kv_evict_idle until settled.
+                            } else {
+                                shared_kv_evict_idle(need_pages, slot_in_inflight_group);
+                            }
                             int64_t deficit = need_pages - shared_kv_min_free_pages();
                             if (deficit > 0 && pmtp && !G.forced && strata::core::shared_kv_retry_without_drafts(G.S, G.active, deficit, false)) {
-                                trim_shared_kv_proposals(G.rows, G.pos, G.S);
+                                if (!in_flight) trim_shared_kv_proposals(G.rows, G.pos, G.S);
                                 int ns = 0;
                                 for (int t = 0; t < G.S;) {
                                     const int f = t, b = G.rows[t];
@@ -23011,12 +23053,18 @@ int main(int argc, char** argv) {
                                 need_pages = calc_group_need();
                                 deficit = need_pages - shared_kv_min_free_pages();
                             }
-                            if (deficit > 0 && !pipe_inflight()) {
-                                int grows[strata::kernels::kVerifyMaxT] = {};
-                                for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t)
-                                    grows[t] = pmtp ? G.rows[t] : (pick * GS + t);
-                                const int vb = shared_kv_evict_active_victim(grows, G.pos, G.S, deficit);
-                                if (vb >= 0) {
+                            if (deficit > 0 && !in_flight) {
+                                while (deficit > 0 && G.S > 0) {
+                                    int grows[strata::kernels::kVerifyMaxT] = {};
+                                    for (int t = 0; t < G.S && t < (int) strata::kernels::kVerifyMaxT; ++t)
+                                        grows[t] = pmtp ? G.rows[t] : (pick * GS + t);
+                                    bool settle_failed = false;
+                                    const int vb = shared_kv_evict_active_victim(
+                                        grows, G.pos, G.S, deficit,
+                                        pmtp ? std::function<bool()>(pmtp_settle) : std::function<bool()>(),
+                                        &rd_ck_pending, &settle_failed);
+                                    if (settle_failed) return false;
+                                    if (vb < 0) break;
                                     if (pmtp) {
                                         int ns = 0;
                                         for (int t = 0; t < G.S; ++t) {
@@ -23044,8 +23092,23 @@ int main(int argc, char** argv) {
                                             G.pos[t] = sl.active ? sl.p : 0;
                                         }
                                     }
-                                    if (G.S == 0) { G.inflight = false; continue; }
+                                    need_pages = calc_group_need();
+                                    deficit = need_pages - shared_kv_min_free_pages();
                                 }
+                                if (G.S == 0) { G.forced = false; G.inflight = false; continue; }
+                            } else if (deficit > 0 && in_flight) {
+                                // Defer launching G until in-flight groups drain so !pipe_inflight() can
+                                // settle pmtp and evict idle/active slots safely without racing vk.stream().
+                                if (G.forced) {
+                                    for (int t = 0; t < G.S; ++t) {
+                                        if (bs[(size_t) G.rows[t]].fly > 0) --bs[(size_t) G.rows[t]].fly;
+                                    }
+                                    G.forced = false;
+                                }
+                                G.S = 0;
+                                G.active = 0;
+                                G.inflight = false;
+                                continue;
                             }
                         }
                     }
@@ -26530,7 +26593,11 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
+#ifdef STRATA_Q4_OPT
+                if (!tier0_hit && !from_ssd && !borrow && !incoming && parked.tokens > std::max(resume, slot_tokens)) {
+#else
                 if (!from_ssd && !borrow && !incoming && parked.tokens > std::max(resume, slot_tokens)) {
+#endif
                     if (conversations.should_protect_from_take(parked, req_nvme_key)) {
                         if (const auto* donor_ep = conversations.find(parked.serial)) {
                             try {
