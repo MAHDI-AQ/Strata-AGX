@@ -195,5 +195,94 @@ int main() {
         check(cks[0].len == 2048 && v != 0, "sorted ascending by ids.size(): 2048 root stays at index 0 and is never evicted");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
-    return g_fail ? 1 : 0;
+    
+    {   // Phase 1B: FIPS 180-4 SHA-256 + 2048-chunk Merkle ladder H_0..H_k
+        using namespace strata::program::conv_cache;
+        const std::string empty_hex = sha256_hex(sha256_bytes("", 0));
+        check(empty_hex == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "sha256(\"\") matches FIPS 180-4 test vector");
+        const std::string abc_hex = sha256_hex(sha256_bytes("abc", 3));
+        check(abc_hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+              "sha256(\"abc\") matches FIPS 180-4 test vector");
+        const auto h0 = merkle_h0("qwen4-test-model-sha256");
+        std::vector<int32_t> toks(4109);
+        for (size_t i = 0; i < toks.size(); ++i) toks[i] = static_cast<int32_t>(100 + (i % 50000));
+        const auto ladder = merkle_ladder(h0, toks.data(), toks.size());
+        check(ladder.size() == 2, "merkle_ladder(4109) produces 2 full 2048-token chunks");
+        check(ladder[0] == merkle_next(h0, toks.data(), 2048), "H_1 equals merkle_next(H_0, tok[0..2048))");
+        check(ladder[1] == merkle_next(ladder[0], toks.data() + 2048, 2048), "H_2 chains H_1 with tok[2048..4096)");
+        // Flipping 1 token inside chunk 2 must preserve H_1 and change H_2
+        std::vector<int32_t> toks2 = toks;
+        toks2[2048] ^= 1;
+        const auto ladder2 = merkle_ladder(h0, toks2.data(), toks2.size());
+        check(ladder2[0] == ladder[0] && ladder2[1] != ladder[1],
+              "Merkle ladder preserves shared H_1 and diverges at modified chunk H_2");
+    }
+    {   // Phase 1B: 1.5 MiB (65,536 x 24 B) flat open-addressed ring table + integer decay
+        using namespace strata::program::conv_cache;
+        check(sizeof(MerkleRingEntry) == 24, "MerkleRingEntry is exactly 24 bytes");
+        check(MerkleRingTable::size_bytes() == 1572864, "MerkleRingTable is exactly 1.5 MiB (65,536 x 24 B)");
+        MerkleRingTable tbl;
+        const uint64_t k1 = 0x123456789abcdef0ull;
+        check(tbl.observe(k1, 2048, 10) == 1, "1st sight returns hits=1 (no capture tax on one-offs)");
+        check(tbl.observe(k1, 2048, 11) == 2, "2nd sight returns hits=2 (triggers capture)");
+        check(tbl.mark_captured(k1, kMerkleFlagCapturedRam), "mark_captured sets RAM flag");
+        MerkleRingEntry e{};
+        check(tbl.lookup(k1, 11, &e) && (e.flags & kMerkleFlagCapturedRam) != 0 && e.score == 32,
+              "lookup returns captured entry with exact integer score");
+        MerkleRingEntry e_dec{};
+        check(tbl.lookup(k1, 11 + MerkleRingTable::kDecayTicks * 2, &e_dec) && e_dec.score == 8,
+              "integer right-shift decay quarters score after 2 decay intervals");
+    }
+    {   // Phase 1B: Mid-flight follower atomic capture bit (InflightMerkleCapture + InflightBaseRegistry)
+        using namespace strata::program::conv_cache;
+        InflightBaseRegistry reg;
+        auto cap = std::make_shared<InflightMerkleCapture>();
+        const auto h1 = sha256_bytes("chunk1", 6);
+        reg.register_leader(h1, cap);
+        cap->advance_chunk(2048);
+        check(!reg.signal_follower(h1, 2048), "follower targeting past/current chunk is ignored");
+        check(reg.signal_follower(h1, 4096), "follower targeting upcoming 2K boundary flips atomic capture bit");
+        check(cap->capture_requested.load(), "capture_requested atomic bit is set");
+        check(!cap->consume_if_due(2048), "capture does not fire before target boundary");
+        check(cap->consume_if_due(4096), "capture fires cleanly at upcoming 2K boundary 4096");
+        check(!cap->capture_requested.load(), "capture_requested clears atomically after consume");
+        reg.unregister_leader(h1, cap.get());
+        check(!reg.signal_follower(h1, 6144), "unregistered leader ignores late follower");
+    }
+    {   // Phase 1B: #9729 Qwen4 12-tok preamble fix + <2K 4-tok-aligned semantic root finder
+        using namespace strata::program::conv_cache;
+        constexpr int64_t kTurn = 248046;
+        std::vector<int64_t> ids(4096, 42);
+        ids[12] = kTurn;     // Qwen4 12-tok reasoning-effort preamble <|im_end|>
+        ids[2500] = kTurn;   // real system+tools end
+        ids[3900] = kTurn;   // last turn
+        check(find_prompt_cache_root(ids.data(), 3900, kTurn, 2048, false) == 2500,
+              "#9729 skips Qwen4 12-tok preamble and finds real root at 2500");
+        // Sub-2K semantic root (e.g. 903 tokens -> aligned down to 900, multiple of 4)
+        std::vector<int64_t> short_ids(1800, 42);
+        short_ids[12] = kTurn;
+        short_ids[903] = kTurn;
+        short_ids[1700] = kTurn;
+        check(find_prompt_cache_root(short_ids.data(), 1700, kTurn, 2048, false) == -1,
+              "strict mode ignores <2K root");
+        check(find_prompt_cache_root(short_ids.data(), 1700, kTurn, 2048, true) == 900,
+              "#9729 <2K semantic mode finds 4-tok-aligned system root at 900");
+        check(find_prompt_cache_root(short_ids.data(), 1700, kTurn, 2048, true, 64, 256, 605) == 604,
+              "#9729 <2K semantic mode aligns </tools> boundary 605 -> 604");
+    }
+    {   // Phase 1B: #9255 MTP over-commit stop-bound (common >= fed)
+        using namespace strata::program::conv_cache;
+        auto is_eos = [](int32_t t) { return t == 248046 || t == 248044; };
+        const int32_t prod_eos[] = {101, 248046, 202, 303};
+        check(mtp_bounded_keep(4, 16, prod_eos, is_eos) == 2,
+              "#9255 clamps committed window rows at first EOS (preserving common >= fed)");
+        const int32_t prod_ok[] = {101, 102, 103, 104};
+        check(mtp_bounded_keep(4, 2, prod_ok, is_eos) == 2,
+              "#9255 clamps committed window rows to remaining max_new");
+        check(mtp_bounded_keep(4, 10, prod_ok, is_eos) == 4,
+              "#9255 keeps full accepted window when no EOS and within remaining");
+    }
+
+return g_fail ? 1 : 0;
 }

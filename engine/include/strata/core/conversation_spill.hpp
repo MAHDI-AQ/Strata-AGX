@@ -15,6 +15,8 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/conversation_segment_pool.hpp"
+#include "strata/core/nvme_delta_v2.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -709,6 +711,217 @@ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, c
 /// most two images over the RAM tier's budget, and the physical-RAM gate sees it (it is still allocated).  A written image is not
 /// freed on the writer thread: it is handed back (take_done) to be freed - or reused, it is still in RAM - on the caller's
 /// thread, the one that owns the cache's allocators.  `write` runs on the writer thread and returns the SSD serial (0: failed).
+
+/// Phase 1A Unified 1.5 MiB (65,536 x 24 B) Flat Open-Addressed Ring Table + Integer Decay Score (#909 audit):
+/// Collapses TinyLFU (CMS + Bloom), 1 MiB Ghost Ring, and exp() GDSF into one deterministic O(1) structure.
+/// - hits == 1: one-shot ghost (blocked from mutable leaf NVMe spill).
+/// - hits >= 2: eligible for capture / mutable leaf NVMe spill (hits >= 3 under TBW Soft Throttle).
+/// - Integer decay score: (min(hits, 8) * saved_tok * fanout_weight) / max(1, size_kib * (1 + idle_s / 300)).
+struct FlatCacheRingEntry {
+    uint64_t key64 = 0;         // 8 B (0 = empty slot)
+    uint32_t last_seen_s = 0;   // 4 B (monotonic seconds)
+    uint16_t hits = 0;          // 2 B (saturating)
+    uint16_t flags = 0;         // 2 B (bit0=is_base, bit1=nvme_persisted, bit2=hot_fp32)
+    uint32_t saved_tok = 0;     // 4 B
+    uint32_t size_kib = 0;      // 4 B
+};
+static_assert(sizeof(FlatCacheRingEntry) == 24, "FlatCacheRingEntry must be exactly 24 bytes");
+
+class FlatCacheRingTable {
+public:
+    static constexpr size_t kSlots = 65536;  // 65,536 x 24 B = 1,572,864 B (1.5 MiB)
+    static constexpr size_t kMask = kSlots - 1;
+    static constexpr size_t kProbeLen = 8;
+    static constexpr uint16_t kFlagBase = 1u << 0;
+    static constexpr uint16_t kFlagNvme = 1u << 1;
+
+    FlatCacheRingTable() : entries_(kSlots) {}
+
+    static uint64_t hash_key(const std::string& s) noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+        return h == 0 ? 1ULL : h;
+    }
+
+    static uint32_t steady_seconds_now() noexcept {
+        return static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    uint16_t touch(uint64_t key64, uint32_t saved_tok, uint32_t size_kib, bool is_base, uint32_t now_s = 0) noexcept {
+        if (key64 == 0) key64 = 1;
+        if (now_s == 0) now_s = steady_seconds_now();
+        const size_t start = static_cast<size_t>(key64) & kMask;
+        size_t victim = start;
+        uint32_t oldest_s = UINT32_MAX;
+        for (size_t p = 0; p < kProbeLen; ++p) {
+            const size_t idx = (start + p) & kMask;
+            auto& e = entries_[idx];
+            if (e.key64 == key64) {
+                if (e.hits < UINT16_MAX) ++e.hits;
+                e.last_seen_s = now_s;
+                if (saved_tok > e.saved_tok) e.saved_tok = saved_tok;
+                if (size_kib > 0) e.size_kib = size_kib;
+                if (is_base) e.flags |= kFlagBase;
+                return e.hits;
+            }
+            if (e.key64 == 0) {
+                e.key64 = key64;
+                e.last_seen_s = now_s;
+                e.hits = 1;
+                e.flags = is_base ? kFlagBase : 0;
+                e.saved_tok = saved_tok;
+                e.size_kib = std::max<uint32_t>(1, size_kib);
+                return 1;
+            }
+            if (e.last_seen_s < oldest_s) {
+                oldest_s = e.last_seen_s;
+                victim = idx;
+            }
+        }
+        auto& v = entries_[victim];
+        v.key64 = key64;
+        v.last_seen_s = now_s;
+        v.hits = 1;
+        v.flags = is_base ? kFlagBase : 0;
+        v.saved_tok = saved_tok;
+        v.size_kib = std::max<uint32_t>(1, size_kib);
+        return 1;
+    }
+
+    uint16_t hits_of(uint64_t key64) const noexcept {
+        if (key64 == 0) key64 = 1;
+        const size_t start = static_cast<size_t>(key64) & kMask;
+        for (size_t p = 0; p < kProbeLen; ++p) {
+            const auto& e = entries_[(start + p) & kMask];
+            if (e.key64 == key64) return e.hits;
+            if (e.key64 == 0) return 0;
+        }
+        return 0;
+    }
+
+    /// Integer decay eviction score: higher score = keep; lower score = evict first.
+    static uint64_t decay_score(uint16_t hits, uint32_t saved_tok, uint64_t size_bytes,
+                                bool is_base, uint32_t last_seen_s, uint32_t now_s) noexcept {
+        const uint64_t h = std::min<uint64_t>(std::max<uint16_t>(1, hits), 8);
+        const uint64_t fanout = is_base ? 4ULL : 1ULL;
+        const uint64_t idle_s = (now_s > last_seen_s) ? (now_s - last_seen_s) : 0ULL;
+        const uint64_t size_kib = std::max<uint64_t>(1ULL, size_bytes >> 10);
+        const uint64_t denom = std::max<uint64_t>(1ULL, size_kib * (1ULL + idle_s / 300ULL));
+        return (h * uint64_t(std::max<uint32_t>(1, saved_tok)) * fanout * 1024ULL) / denom;
+    }
+
+    size_t table_bytes() const noexcept { return entries_.size() * sizeof(FlatCacheRingEntry); }
+
+private:
+    std::vector<FlatCacheRingEntry> entries_;
+};
+
+/// Phase 1A SN850X TBW Token Bucket (150 GB/day Soft / 300 GB/day Hard):
+///   - Green (< 150 GB/d):    base floor >= 4,096 tok; leaf floor >= 12,288 tok + hits >= 2.
+///   - Soft  (150..300 GB/d): base floor >= 4,096 tok; leaf floor >= 32,768 tok + hits >= 3 + pace <= 1.74 MB/s.
+///   - Hard  (>= 300 GB/d):   freeze mutable leaf NVMe writes (0 B); base trickle (16 GB/d for unseen >= 8K bases);
+///                            all NVMe reads remain 100% unrestricted.
+class TbwWriteGovernor {
+public:
+    enum class Regime : uint8_t { Green = 0, Soft = 1, Hard = 2 };
+
+    struct Config {
+        uint64_t soft_bytes_per_day = 150ULL * 1000ULL * 1000ULL * 1000ULL;  // 150 GB/day
+        uint64_t hard_bytes_per_day = 300ULL * 1000ULL * 1000ULL * 1000ULL;  // 300 GB/day
+        uint64_t hard_base_trickle_per_day = 16ULL * 1000ULL * 1000ULL * 1000ULL; // 16 GB/day for unseen >= 8K bases
+        uint64_t base_min_tokens = 4096;
+        uint64_t hard_base_min_tokens = 8192;
+        uint64_t leaf_min_tokens_green = 12288;
+        uint64_t leaf_min_tokens_soft = 32768;
+        uint16_t leaf_min_hits_green = 2;
+        uint16_t leaf_min_hits_soft = 3;
+        uint64_t soft_leaf_pace_bps = 1740000ULL;  // 1.74 MB/s
+    };
+
+    TbwWriteGovernor() : cfg_(Config{}) {}
+    explicit TbwWriteGovernor(const Config& cfg) : cfg_(cfg) {}
+
+    Regime regime(uint64_t now_s = 0) const noexcept {
+        const uint64_t used = rolling_24h_bytes(now_s);
+        if (used >= cfg_.hard_bytes_per_day) return Regime::Hard;
+        if (used >= cfg_.soft_bytes_per_day) return Regime::Soft;
+        return Regime::Green;
+    }
+
+    uint64_t rolling_24h_bytes(uint64_t now_s = 0) const noexcept {
+        if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
+        const uint64_t cur_hr = now_s / 3600ULL;
+        uint64_t sum = 0;
+        for (size_t i = 0; i < 24; ++i) {
+            if (cur_hr >= buckets_[i].hour && (cur_hr - buckets_[i].hour) < 24ULL) {
+                sum += buckets_[i].bytes;
+            }
+        }
+        return sum;
+    }
+
+    uint64_t rolling_24h_hard_base_bytes(uint64_t now_s = 0) const noexcept {
+        if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
+        const uint64_t cur_hr = now_s / 3600ULL;
+        uint64_t sum = 0;
+        for (size_t i = 0; i < 24; ++i) {
+            if (cur_hr >= buckets_[i].hour && (cur_hr - buckets_[i].hour) < 24ULL) {
+                sum += buckets_[i].hard_base_bytes;
+            }
+        }
+        return sum;
+    }
+
+    bool allow_write(bool is_base, uint64_t tokens, uint16_t hits, uint64_t bytes, uint64_t now_s = 0) const noexcept {
+        if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
+        const Regime r = regime(now_s);
+        if (is_base) {
+            if (r == Regime::Hard) {
+                return tokens >= cfg_.hard_base_min_tokens &&
+                       (rolling_24h_hard_base_bytes(now_s) + bytes) <= cfg_.hard_base_trickle_per_day;
+            }
+            return tokens >= cfg_.base_min_tokens;
+        }
+        // Mutable session leaf:
+        if (r == Regime::Hard) return false;
+        if (r == Regime::Soft) {
+            return tokens >= cfg_.leaf_min_tokens_soft && hits >= cfg_.leaf_min_hits_soft;
+        }
+        return tokens >= cfg_.leaf_min_tokens_green && hits >= cfg_.leaf_min_hits_green;
+    }
+
+    uint64_t soft_pace_delay_ms(bool is_base, uint64_t bytes, uint64_t now_s = 0) const noexcept {
+        if (is_base || cfg_.soft_leaf_pace_bps == 0) return 0;
+        if (regime(now_s) != Regime::Soft) return 0;
+        return (bytes * 1000ULL) / cfg_.soft_leaf_pace_bps;
+    }
+
+    void record_write(uint64_t bytes, bool is_base, uint64_t now_s = 0) noexcept {
+        if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
+        const bool in_hard = (regime(now_s) == Regime::Hard);
+        const uint64_t cur_hr = now_s / 3600ULL;
+        auto& b = buckets_[cur_hr % 24ULL];
+        if (b.hour != cur_hr) {
+            b.hour = cur_hr;
+            b.bytes = 0;
+            b.hard_base_bytes = 0;
+        }
+        b.bytes += bytes;
+        if (is_base && in_hard) b.hard_base_bytes += bytes;
+    }
+
+private:
+    struct HourBucket {
+        uint64_t hour = UINT64_MAX;
+        uint64_t bytes = 0;
+        uint64_t hard_base_bytes = 0;
+    };
+    Config cfg_;
+    std::array<HourBucket, 24> buckets_{};
+};
+
 template <class Item>
 class BackgroundWriter {
 public:
@@ -758,6 +971,31 @@ public:
         queue_.clear();
         cv_.notify_all();
         return out;
+    }
+    /// #9744: cancel and reclaim a queued item matching `pred` immediately without waiting for unrelated in-flight writes.
+    template <class Pred>
+    std::optional<Item> take_queued_matching(Pred pred) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+            if (pred(*it)) {
+                Item out = std::move(*it);
+                queue_.erase(it);
+                cv_.notify_all();
+                return out;
+            }
+        }
+        return std::nullopt;
+    }
+    /// #9744: wait ONLY while the currently in-flight item matches `pred` (never stall resuming C on unrelated write D).
+    template <class Pred>
+    bool wait_inflight_if(Pred pred) {
+        std::unique_lock<std::mutex> lk(mu_);
+        bool waited = false;
+        while (!stop_ && busy_ && inflight_ && pred(*inflight_)) {
+            waited = true;
+            cv_.wait(lk);
+        }
+        return waited;
     }
     /// f(const Item&) over every image not yet handed back - queued, in flight, written - under the lock (the writer only
     /// reads an image in flight, so reading it here as well is safe)
@@ -1036,6 +1274,10 @@ public:
         uint64_t hydrates_total = 0;
         uint64_t hydrate_skips = 0;
         uint64_t queued_write_bytes = 0;
+        uint64_t spill_write_bytes_base = 0;
+        uint64_t spill_write_bytes_leaf = 0;
+        uint64_t spill_read_bytes = 0;
+        uint64_t spill_cancelled = 0;
     };
     Telemetry telemetry() const {
         return Telemetry{
@@ -1045,7 +1287,19 @@ public:
             hydrates_total_.load(std::memory_order_relaxed),
             hydrate_skips_.load(std::memory_order_relaxed),
             queued_write_bytes_.load(std::memory_order_relaxed),
+            spill_write_bytes_base_.load(std::memory_order_relaxed),
+            spill_write_bytes_leaf_.load(std::memory_order_relaxed),
+            spill_read_bytes_.load(std::memory_order_relaxed),
+            spill_cancelled_.load(std::memory_order_relaxed),
         };
+    }
+    void emit_metrics_log() const {
+        std::fprintf(stderr,
+                     "strata nvme: metrics write_base=%llu write_leaf=%llu read=%llu cancelled=%llu\n",
+                     (unsigned long long) spill_write_bytes_base_.load(std::memory_order_relaxed),
+                     (unsigned long long) spill_write_bytes_leaf_.load(std::memory_order_relaxed),
+                     (unsigned long long) spill_read_bytes_.load(std::memory_order_relaxed),
+                     (unsigned long long) spill_cancelled_.load(std::memory_order_relaxed));
     }
     void note_evict_spill() { evict_spills_.fetch_add(1, std::memory_order_relaxed); }
     void note_idle_flush() { idle_flushes_.fetch_add(1, std::memory_order_relaxed); }
@@ -1088,10 +1342,68 @@ public:
         return it == in_flight_writes_.end() ? nullptr : it->second;
     }
 
+    void set_unified_base_budget_bytes(uint64_t bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        unified_base_budget_bytes_ = bytes;
+    }
+    /// Phase 1A (STRATA_SEGPOOL_V2=1): score/pressure-driven base_cache_ eviction (never unconditional wipe).
+    uint64_t evict_base_cache_for_pressure(uint64_t want_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return evict_base_cache_for_pressure_locked(want_bytes);
+    }
     void clear_base_cache() {
         std::lock_guard<std::mutex> lk(mu_);
+        if (segpool_v2_enabled()) {
+            // Under STRATA_SEGPOOL_V2=1, never unconditionally wipe base_cache_: evict lowest-score half.
+            (void) evict_base_cache_for_pressure_locked(std::max<uint64_t>(base_cache_bytes_ / 2, uint64_t(256) << 20));
+            return;
+        }
         base_cache_.clear();
         base_cache_bytes_ = 0;
+    }
+    /// Phase 1A (#9521 cancel-on-resume): abort queued or in-flight NVMe spill for `raw_key` when session resumes.
+    bool cancel_write_for_key(const std::string& raw_key) {
+        const std::string k = NvmePersistStore::normalize_key(raw_key);
+        if (k.empty()) return false;
+        bool cancelled = false;
+        std::shared_ptr<SavedConversation> active_img;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto it = write_queue_.begin(); it != write_queue_.end();) {
+                if (it->key == k && !it->is_base) {
+                    const uint64_t b = it->bytes;
+                    const uint64_t cur = queued_write_bytes_.load(std::memory_order_acquire);
+                    queued_write_bytes_.store(cur >= b ? cur - b : 0, std::memory_order_release);
+                    if (it->image) it->image->ensure_io_guard().io_cancel.store(true, std::memory_order_release);
+                    it = write_queue_.erase(it);
+                    cancelled = true;
+                } else {
+                    ++it;
+                }
+            }
+            auto ifit = in_flight_writes_.find(k);
+            if (ifit != in_flight_writes_.end() && ifit->second) {
+                active_img = ifit->second;
+                active_img->ensure_io_guard().io_cancel.store(true, std::memory_order_release);
+                cancelled = true;
+            }
+            refresh_bypass_preempt();
+        }
+        if (cancelled) {
+            spill_cancelled_.fetch_add(1, std::memory_order_relaxed);
+            emit_metrics_log();
+        }
+        return cancelled;
+    }
+    uint16_t record_access(const std::string& raw_key, uint32_t saved_tok, uint64_t bytes, bool is_base) {
+        const std::string k = NvmePersistStore::normalize_key(raw_key);
+        if (k.empty()) return 0;
+        std::lock_guard<std::mutex> lk(mu_);
+        return flat_ring_.touch(FlatCacheRingTable::hash_key(k), saved_tok, static_cast<uint32_t>(std::max<uint64_t>(1, bytes >> 10)), is_base);
+    }
+    TbwWriteGovernor::Regime tbw_regime() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return tbw_gov_.regime();
     }
 
     size_t base_cache_size() const {
@@ -1191,6 +1503,14 @@ public:
         }
         if (is_base && store_.file_exists(store_.base_path(k))) {
             return true; // write-once immutable base already persisted
+        }
+        if (nvme_delta_v2_enabled()) {
+            const uint64_t kh = FlatCacheRingTable::hash_key(k);
+            const uint16_t hits = flat_ring_.touch(kh, static_cast<uint32_t>(seq),
+                                                   static_cast<uint32_t>(std::max<uint64_t>(1, img_bytes >> 10)), is_base);
+            if (!tbw_gov_.allow_write(is_base, seq, hits, img_bytes)) {
+                return false;
+            }
         }
         if (!is_base) {
             auto it = committed_seq_.find(k);
@@ -1562,6 +1882,8 @@ private:
         uint64_t prefix64_hash64 = 0;
         std::string token_sha256_hex;
         uint64_t lru_tick = 0;
+        uint32_t last_seen_s = 0;
+        uint16_t hits = 1;
     };
 
     struct InflightBaseRead {
@@ -1634,33 +1956,71 @@ private:
     }
 
     const BaseCacheEntry* find_base_cache_locked(const std::string& bk) {
+        const uint32_t now_s = FlatCacheRingTable::steady_seconds_now();
         for (auto& e : base_cache_) {
             if (e.base_key == bk) {
                 e.lru_tick = ++base_lru_clock_;
+                e.last_seen_s = now_s;
+                if (e.hits < UINT16_MAX) ++e.hits;
+                if (segpool_v2_enabled()) {
+                    flat_ring_.touch(FlatCacheRingTable::hash_key(bk), static_cast<uint32_t>(e.seq_len),
+                                     static_cast<uint32_t>(std::max<uint64_t>(1, e.bytes >> 10)), true, now_s);
+                }
                 return &e;
             }
         }
         return nullptr;
     }
 
+    uint64_t evict_base_cache_for_pressure_locked(uint64_t want_bytes) {
+        uint64_t freed = 0;
+        const uint32_t now_s = FlatCacheRingTable::steady_seconds_now();
+        while (!base_cache_.empty() && freed < want_bytes) {
+            auto victim = std::min_element(base_cache_.begin(), base_cache_.end(),
+                                           [now_s](const BaseCacheEntry& a, const BaseCacheEntry& c) {
+                                               const uint64_t sa = FlatCacheRingTable::decay_score(
+                                                   a.hits, static_cast<uint32_t>(a.seq_len), a.bytes, true, a.last_seen_s, now_s);
+                                               const uint64_t sc = FlatCacheRingTable::decay_score(
+                                                   c.hits, static_cast<uint32_t>(c.seq_len), c.bytes, true, c.last_seen_s, now_s);
+                                               return sa != sc ? sa < sc : a.lru_tick < c.lru_tick;
+                                           });
+            freed += victim->bytes;
+            base_cache_bytes_ -= std::min(base_cache_bytes_, victim->bytes);
+            base_cache_.erase(victim);
+        }
+        return freed;
+    }
+
     void put_base_cache_locked(const std::string& bk, std::shared_ptr<const SavedConversation> img) {
         if (bk.empty() || !img) return;
         const uint64_t b = img->bytes();
-        if (b > kMaxBaseCacheBytes) return;
+        const bool v2 = segpool_v2_enabled();
+        const uint64_t byte_cap = v2 ? unified_base_budget_bytes_ : kMaxBaseCacheBytes;
+        const uint32_t now_s = FlatCacheRingTable::steady_seconds_now();
+        if (b > byte_cap) return;
         for (auto& e : base_cache_) {
             if (e.base_key == bk) {
                 e.lru_tick = ++base_lru_clock_;
+                e.last_seen_s = now_s;
+                if (e.hits < UINT16_MAX) ++e.hits;
                 return;
             }
         }
-        while (!base_cache_.empty() &&
-               (base_cache_.size() >= kMaxBaseCacheEntries || base_cache_bytes_ + b > kMaxBaseCacheBytes)) {
-            auto victim = std::min_element(base_cache_.begin(), base_cache_.end(),
-                                           [](const BaseCacheEntry& a, const BaseCacheEntry& c) {
-                                               return a.lru_tick < c.lru_tick;
-                                           });
-            base_cache_bytes_ -= std::min(base_cache_bytes_, victim->bytes);
-            base_cache_.erase(victim);
+        if (v2) {
+            // Phase 1A (STRATA_SEGPOOL_V2=1): uncapped entry count; unified byte budget + integer decay eviction.
+            if (base_cache_bytes_ + b > byte_cap) {
+                (void) evict_base_cache_for_pressure_locked((base_cache_bytes_ + b) - byte_cap);
+            }
+        } else {
+            while (!base_cache_.empty() &&
+                   (base_cache_.size() >= kMaxBaseCacheEntries || base_cache_bytes_ + b > kMaxBaseCacheBytes)) {
+                auto victim = std::min_element(base_cache_.begin(), base_cache_.end(),
+                                               [](const BaseCacheEntry& a, const BaseCacheEntry& c) {
+                                                   return a.lru_tick < c.lru_tick;
+                                               });
+                base_cache_bytes_ -= std::min(base_cache_bytes_, victim->bytes);
+                base_cache_.erase(victim);
+            }
         }
         BaseCacheEntry entry;
         entry.base_key = bk;
@@ -1672,6 +2032,9 @@ private:
             entry.image->live.ids.data(), std::min<size_t>(64, entry.seq_len) * sizeof(int32_t), 0);
         entry.token_sha256_hex = session_tokens_sha256_hex(entry.image->live.ids);
         entry.lru_tick = ++base_lru_clock_;
+        entry.last_seen_s = now_s;
+        entry.hits = v2 ? flat_ring_.touch(FlatCacheRingTable::hash_key(bk), static_cast<uint32_t>(entry.seq_len),
+                                           static_cast<uint32_t>(std::max<uint64_t>(1, b >> 10)), true, now_s) : 1;
         base_cache_bytes_ += b;
         base_cache_.push_back(std::move(entry));
     }
@@ -1802,16 +2165,51 @@ private:
                     wo.bypass_preempt = &bypass_preempt_;
                     wo.is_background = true;
 
+                    // Phase 1A: Pin all SegPool extents backing this image so MADV_DONTNEED never fires during O_DIRECT.
+                    std::vector<SegmentPool::IoExtentPin> ext_pins;
+                    if (SegmentPool* sp = segment_pool(); sp != nullptr) {
+                        auto pin_buf = [&](const ConversationBuffer& buf) {
+                            buf.visit_allocations([&](const uint8_t* ptr, size_t cap, size_t) {
+                                if (ptr && cap && sp->contains(ptr)) ext_pins.emplace_back(sp, ptr, cap);
+                                return true;
+                            });
+                        };
+                        auto pin_conv = [&](const SavedConversation& sc) {
+                            for (const auto& kv : sc.kv) {
+                                pin_buf(kv.k); pin_buf(kv.v); pin_buf(kv.k_scale); pin_buf(kv.v_scale); pin_buf(kv.pooled);
+                            }
+                        };
+                        pin_conv(*job.image);
+                        for (const auto& stg : job.image->stage_images) pin_conv(stg);
+                    }
                     size_t written = 0;
-                    if (session_file_write_v2(dst.string(), *job.image, id, written, err, wo)) {
+                    const bool write_ok = session_file_write_v2(dst.string(), *job.image, id, written, err, wo);
+                    ext_pins.clear();
+                    if (write_ok) {
                         const uint64_t seq = job.image->live.ids.size();
                         job.image->ensure_io_guard().nvme_clean_seq.store(seq, std::memory_order_release);
-                        std::lock_guard<std::mutex> lk(mu_);
-                        dirty_dirs_.insert(dst.parent_path().string());
-                        if (!job.is_base) {
-                            auto& prev = committed_seq_[job.key];
-                            if (seq > prev) prev = seq;
+                        if (job.is_base) spill_write_bytes_base_.fetch_add(written, std::memory_order_relaxed);
+                        else spill_write_bytes_leaf_.fetch_add(written, std::memory_order_relaxed);
+                        uint64_t pace_ms = 0;
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            dirty_dirs_.insert(dst.parent_path().string());
+                            tbw_gov_.record_write(written, job.is_base);
+                            if (nvme_delta_v2_enabled()) pace_ms = tbw_gov_.soft_pace_delay_ms(job.is_base, written);
+                            if (!job.is_base) {
+                                auto& prev = committed_seq_[job.key];
+                                if (seq > prev) prev = seq;
+                            }
                         }
+                        emit_metrics_log();
+                        if (pace_ms > 0) {
+                            std::unique_lock<std::mutex> plk(mu_);
+                            cv_pause_.wait_for(plk, std::chrono::milliseconds(std::min<uint64_t>(pace_ms, 5000ULL)),
+                                               [&] { return stop_.load(std::memory_order_acquire) || cancel_writes_.load(std::memory_order_acquire); });
+                        }
+                    } else if (job.image->ensure_io_guard().io_cancel.load(std::memory_order_acquire)) {
+                        spill_cancelled_.fetch_add(1, std::memory_order_relaxed);
+                        emit_metrics_log();
                     }
                 }
             }
@@ -1901,6 +2299,8 @@ private:
             bool ok = session_file_read_v2(task->path.string(), id, *loaded, read_bytes, err, task->limits, ro);
 
             if (ok) {
+                spill_read_bytes_.fetch_add(read_bytes, std::memory_order_relaxed);
+                emit_metrics_log();
 #ifndef _WIN32
                 (void) ::utimensat(AT_FDCWD, task->path.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
 #endif
@@ -1951,7 +2351,8 @@ private:
                             const uint64_t need = session_read_peak_bytes(const_base->bytes());
                             if (!task->limits.admit(need, cerr)) {
                                 admit_ok = false;
-                                clear_base_cache();
+                                if (segpool_v2_enabled()) (void) evict_base_cache_for_pressure(need);
+                                else clear_base_cache();
                             }
                         }
                         const size_t btoks = const_base->live.ids.size();
@@ -2042,6 +2443,13 @@ private:
     std::atomic<uint64_t> shutdown_flushes_{0};
     std::atomic<uint64_t> hydrates_total_{0};
     std::atomic<uint64_t> hydrate_skips_{0};
+    std::atomic<uint64_t> spill_write_bytes_base_{0};
+    std::atomic<uint64_t> spill_write_bytes_leaf_{0};
+    std::atomic<uint64_t> spill_read_bytes_{0};
+    std::atomic<uint64_t> spill_cancelled_{0};
+    uint64_t unified_base_budget_bytes_ = uint64_t(24576) << 20;  // 24 GiB inside 32 GiB SegPool V2
+    FlatCacheRingTable flat_ring_;
+    TbwWriteGovernor tbw_gov_;
     uint64_t write_queue_max_bytes_ = uint64_t(4096) << 20;
     int hydrate_thread_count_ = 1;
     bool write_busy_ = false;

@@ -19,6 +19,9 @@
 #include "strata/core/weights.hpp"
 
 #include <cstdint>
+#ifdef STRATA_Q4_OPT
+#include <atomic>
+#endif
 #include <functional>
 #include <future>
 #include <memory>
@@ -274,6 +277,16 @@ public:
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
+#ifdef STRATA_Q4_OPT
+    /// Opt-in (STRATA_MERKLE_CACHE=1, default 0): fired inside Prefill::lm_run at completed 2,048-token
+    /// micro-chunk boundaries (zero chunk-size drift -> exact KL == 0.0) or <2K 4-tok semantic roots.
+    /// `follower_triggered` is true when a mid-flight follower flipped `inflight_base_capture`.
+    static bool merkle_cache_enabled();
+    std::function<bool(int64_t done, bool follower_triggered, std::string& err)> on_merkle_boundary;
+    std::atomic<bool>* inflight_base_capture = nullptr;
+    int64_t merkle_chunk_tokens = 2048;
+    std::vector<int64_t> merkle_semantic_roots;
+#endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     /// STRATA_QWEN4_PF_ASYNC_RING_WINS: max ring depth (2..4 pinned host buffers) and pinned-memory cap (128 MiB/stage).
     static constexpr int kMaxAsyncRingWins = 4;

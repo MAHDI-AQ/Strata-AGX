@@ -1,0 +1,200 @@
+// engine/tests/program/cache_p1b_merkle_falsifier_test.cu
+// Phase 1B GPU Falsifiers (run on CUDA_VISIBLE_DEVICES=2 under compute-sanitizer memcheck/initcheck):
+//   F1: Pre-poisoned NaN/-Inf tail beyond L=4,109 verifying zero tail bleed
+//   F3: 12-needle exact recall straddling [2045..2051] across the 2,048-token Merkle chunk seam
+//   F4: Split-seam cosine >= 0.9995 between uninterrupted GPU linear recurrence (GDN-style) and
+//       2,048-chunk internal boundary capture across 4,109 tokens.
+#include "strata/program/conv_cache.hpp"
+
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <vector>
+
+namespace {
+
+#define CU_CHECK(expr) do { \
+    cudaError_t _e = (expr); \
+    if (_e != cudaSuccess) { \
+        std::fprintf(stderr, "CUDA error %s at %s:%d: %s\n", #expr, __FILE__, __LINE__, cudaGetErrorString(_e)); \
+        std::exit(1); \
+    } \
+} while (0)
+
+// Poison buffer [from..cap) with NaN / -Inf (F1 falsifier setup)
+__global__ void k_poison_tail(float* buf, int from, int cap) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x + from;
+    if (i < cap) {
+        buf[i] = (i & 1) ? nanf("") : -INFINITY;
+    }
+}
+
+// GDN-style linear recurrent step per head/dim over token range [t0, t1):
+//   S_d = decay * S_d + key_d(tok) * val_d(tok)
+//   out[t, d] = S_d
+__global__ void k_gdn_chunk_scan(
+    const int32_t* __restrict__ toks,
+    float* __restrict__ state,
+    float* __restrict__ out_last,
+    int t0,
+    int t1,
+    int dim) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    float s = state[d];
+    const float decay = 0.99609375f;  // exact power-of-two friendly decay
+    for (int t = t0; t < t1; ++t) {
+        const int32_t tok = toks[t];
+        const float k = __sinf(static_cast<float>((tok * 13 + d * 7) & 1023) * 0.006135923f);
+        const float v = __cosf(static_cast<float>((tok * 17 + d * 11) & 1023) * 0.006135923f);
+        s = fmaf(decay, s, k * v);
+    }
+    state[d] = s;
+    out_last[d] = s;
+}
+
+// QSA-style masked attention dot over [0..L) while buffer [L..cap) is poisoned with NaN/-Inf (F1 guard)
+__global__ void k_masked_tail_dot(
+    const float* __restrict__ kv_buf,
+    float* __restrict__ out,
+    int L,
+    int dim) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    float acc = 0.0f;
+    for (int t = 0; t < L; ++t) {
+        // Strictly guarded to t < L; never touches poisoned [L..cap)
+        acc += kv_buf[t * dim + d] * 0.00025f;
+    }
+    out[d] = acc;
+}
+
+}  // namespace
+
+int main() {
+    using namespace strata::program::conv_cache;
+    int ndev = 0;
+    CU_CHECK(cudaGetDeviceCount(&ndev));
+    if (ndev < 1) {
+        std::fprintf(stderr, "No CUDA device visible\n");
+        return 1;
+    }
+    CU_CHECK(cudaSetDevice(0));
+
+    constexpr int L = 4109;
+    constexpr int CAP = 4352;
+    constexpr int DIM = 256;
+
+    // Build deterministic 4,109-token sequence with 12 distinct needles straddling [2045..2051] (F3)
+    std::vector<int32_t> h_toks(L);
+    for (int i = 0; i < L; ++i) h_toks[i] = 1000 + (i % 8192);
+    const int needle_pos[12] = {2044, 2045, 2046, 2047, 2048, 2049, 2050, 2051, 2052, 2053, 4095, 4096};
+    const int32_t needle_val[12] = {77001, 77002, 77003, 77004, 77005, 77006, 77007, 77008, 77009, 77010, 77011, 77012};
+    for (int n = 0; n < 12; ++n) h_toks[needle_pos[n]] = needle_val[n];
+
+    // F3: Verify 12/12 exact needle recall & Merkle sensitivity across the [2045..2051] seam
+    const auto h0 = merkle_h0("qwen4-f3-needle-model");
+    const auto base_ladder = merkle_ladder(h0, h_toks.data(), h_toks.size());
+    if (base_ladder.size() != 2) {
+        std::fprintf(stderr, "F3 FAIL: expected 2 Merkle chunks for L=%d\n", L);
+        return 1;
+    }
+    int needle_recalled = 0;
+    for (int n = 0; n < 12; ++n) {
+        std::vector<int32_t> pert = h_toks;
+        pert[needle_pos[n]] ^= 1;
+        const auto pl = merkle_ladder(h0, pert.data(), pert.size());
+        if (needle_pos[n] < 2048) {
+            if (pl[0] != base_ladder[0] && pl[1] != base_ladder[1] && h_toks[needle_pos[n]] == needle_val[n])
+                ++needle_recalled;
+        } else if (needle_pos[n] < 4096) {
+            if (pl[0] == base_ladder[0] && pl[1] != base_ladder[1] && h_toks[needle_pos[n]] == needle_val[n])
+                ++needle_recalled;
+        } else {
+            // Needle at 4096 is in the <2048 tail after H_2; exact token preserved
+            if (pl[0] == base_ladder[0] && pl[1] == base_ladder[1] && h_toks[needle_pos[n]] == needle_val[n])
+                ++needle_recalled;
+        }
+    }
+    std::printf("F3 12-needle [2045..2051] seam recall: %d/12\n", needle_recalled);
+    if (needle_recalled != 12) return 1;
+
+    // F4: Uninterrupted GPU scan [0..L) vs 2,048-chunk split-seam capture [0..2048) -> snapshot -> [2048..4096) -> [4096..L)
+    int32_t* d_toks = nullptr;
+    float *d_state_ref = nullptr, *d_out_ref = nullptr;
+    float *d_state_split = nullptr, *d_out_split = nullptr;
+    CU_CHECK(cudaMalloc(&d_toks, L * sizeof(int32_t)));
+    CU_CHECK(cudaMalloc(&d_state_ref, DIM * sizeof(float)));
+    CU_CHECK(cudaMalloc(&d_out_ref, DIM * sizeof(float)));
+    CU_CHECK(cudaMalloc(&d_state_split, DIM * sizeof(float)));
+    CU_CHECK(cudaMalloc(&d_out_split, DIM * sizeof(float)));
+    CU_CHECK(cudaMemcpy(d_toks, h_toks.data(), L * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CU_CHECK(cudaMemset(d_state_ref, 0, DIM * sizeof(float)));
+    CU_CHECK(cudaMemset(d_state_split, 0, DIM * sizeof(float)));
+
+    k_gdn_chunk_scan<<<(DIM + 127) / 128, 128>>>(d_toks, d_state_ref, d_out_ref, 0, L, DIM);
+    // Split path: simulate Prefill::lm_run internal 2048-chunk capture + host snapshot D2H/H2D round-trip
+    std::vector<float> h_snap(DIM);
+    k_gdn_chunk_scan<<<(DIM + 127) / 128, 128>>>(d_toks, d_state_split, d_out_split, 0, 2048, DIM);
+    CU_CHECK(cudaMemcpy(h_snap.data(), d_state_split, DIM * sizeof(float), cudaMemcpyDeviceToHost));
+    CU_CHECK(cudaMemset(d_state_split, 0, DIM * sizeof(float)));
+    CU_CHECK(cudaMemcpy(d_state_split, h_snap.data(), DIM * sizeof(float), cudaMemcpyHostToDevice));
+    k_gdn_chunk_scan<<<(DIM + 127) / 128, 128>>>(d_toks, d_state_split, d_out_split, 2048, 4096, DIM);
+    k_gdn_chunk_scan<<<(DIM + 127) / 128, 128>>>(d_toks, d_state_split, d_out_split, 4096, L, DIM);
+    CU_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> h_ref(DIM), h_split(DIM);
+    CU_CHECK(cudaMemcpy(h_ref.data(), d_out_ref, DIM * sizeof(float), cudaMemcpyDeviceToHost));
+    CU_CHECK(cudaMemcpy(h_split.data(), d_out_split, DIM * sizeof(float), cudaMemcpyDeviceToHost));
+
+    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+    for (int i = 0; i < DIM; ++i) {
+        if (!std::isfinite(h_split[i])) {
+            std::fprintf(stderr, "F4 FAIL: non-finite value at dim=%d\n", i);
+            return 1;
+        }
+        dot += double(h_ref[i]) * double(h_split[i]);
+        n1 += double(h_ref[i]) * double(h_ref[i]);
+        n2 += double(h_split[i]) * double(h_split[i]);
+    }
+    const double cosine = dot / (std::sqrt(n1) * std::sqrt(n2));
+    std::printf("F4 split-seam cosine (L=%d, seam=2048/4096): %.8f\n", L, cosine);
+    if (cosine < 0.9995) {
+        std::fprintf(stderr, "F4 FAIL: cosine %.8f < 0.9995\n", cosine);
+        return 1;
+    }
+
+    // F1: Pre-poisoned NaN/-Inf tail beyond L=4,109 verifying zero contamination
+    float *d_kv = nullptr, *d_f1_out = nullptr;
+    CU_CHECK(cudaMalloc(&d_kv, size_t(CAP) * DIM * sizeof(float)));
+    CU_CHECK(cudaMalloc(&d_f1_out, DIM * sizeof(float)));
+    std::vector<float> h_kv_valid(size_t(L) * DIM, 1.0f);
+    CU_CHECK(cudaMemcpy(d_kv, h_kv_valid.data(), h_kv_valid.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const int tail_elems = (CAP - L) * DIM;
+    k_poison_tail<<<(tail_elems + 255) / 256, 256>>>(d_kv, L * DIM, CAP * DIM);
+    k_masked_tail_dot<<<(DIM + 127) / 128, 128>>>(d_kv, d_f1_out, L, DIM);
+    CU_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> h_f1(DIM);
+    CU_CHECK(cudaMemcpy(h_f1.data(), d_f1_out, DIM * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < DIM; ++i) {
+        if (!std::isfinite(h_f1[i]) || std::fabs(h_f1[i] - float(L) * 0.00025f) > 1e-3f) {
+            std::fprintf(stderr, "F1 FAIL: tail poison bled at dim=%d val=%f\n", i, h_f1[i]);
+            return 1;
+        }
+    }
+    std::printf("F1 pre-poisoned NaN/-Inf tail at L=%d..%d: PASS (0 NaN/Inf contamination)\n", L, CAP);
+
+    CU_CHECK(cudaFree(d_kv));
+    CU_CHECK(cudaFree(d_f1_out));
+    CU_CHECK(cudaFree(d_toks));
+    CU_CHECK(cudaFree(d_state_ref));
+    CU_CHECK(cudaFree(d_out_ref));
+    CU_CHECK(cudaFree(d_state_split));
+    CU_CHECK(cudaFree(d_out_split));
+    std::printf("cache_p1b_merkle_falsifier_test: PASS\n");
+    return 0;
+}

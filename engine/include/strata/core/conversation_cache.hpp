@@ -83,6 +83,10 @@ struct ConversationCheckpoint {
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
     // mark only: it is not in the session file, a request that pins the same prefix again sets it.
     bool pinned = false;
+    // Phase 1A (STRATA_GDN_PARK_BF16_LZ4): track GPU compute mutation generation so unmutated cold leaves
+    // are never re-quantized across repeated parks.
+    uint64_t gdn_mutation_gen = 0;
+    bool gdn_quantized_clean = false;
     // --prefill-pipe on a layer split: the plan a prompt segment [from, to) is read in - its chunk (0: none), the loan
     // its buffers were laid out for (which experts the prompt reads in place and which it streams: that sets bits
     // too), the pipe value it was planned with, whether it is one chunk and whether the plan changed the buffers'
@@ -460,6 +464,11 @@ public:
     void set_ram_cap_bytes(size_t cap_bytes) {
         if (cap_bytes > 0 && (budget_ == 0 || cap_bytes < budget_)) budget_ = cap_bytes;
     }
+    /// Phase 1A (STRATA_SEGPOOL_V2=1): dynamic budget updates from SegPoolMemoryGovernor.
+    void set_dynamic_budget_bytes(size_t cap_bytes) {
+        if (cap_bytes > 0) budget_ = cap_bytes;
+    }
+    size_t budget() const { return budget_; }
     std::vector<std::string> take_evicted_keys() {
         std::vector<std::string> out;
         out.swap(evicted_keys_);
@@ -925,9 +934,25 @@ public:
         return longest;
     }
 
+    // #9486 + #9703: Transactional put() — drop superseded entries and validate non-evictable headroom FIRST
+    // (zero allocations on ordinary refusal), then complete all fallible allocations (shared_ptr + deque pushes)
+    // BEFORE evicting any non-superseded victims so std::bad_alloc never desyncs entries_/serials_ or loses entries.
+    bool can_admit_beside_fixed(size_t n, size_t held) {
+        auto stays = [&](size_t i) {
+            return entries_[i]->pinned() || entries_[i]->admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_);
+        };
+        size_t kept = 0, kept_bytes = 0;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (stays(i)) { ++kept; kept_bytes += entries_[i]->bytes(); }
+        if (kept >= slots_ || kept_bytes > budget_ - held - n) {
+            if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) guard_blocked_ = true;
+            return false;
+        }
+        return true;
+    }
     bool put(SavedConversation&& image, size_t held = 0, uint64_t* serial_out = nullptr) {
         const size_t n = image.bytes();
-        if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        if (!enabled() || held > budget_ || n > budget_ - held) return false;
         if (!image.is_immutable_base) {
 #ifdef STRATA_WITH_LOOP
             drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
@@ -935,30 +960,61 @@ public:
             drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
 #endif
         }
-        if (!make_room(n, held)) return false;
+        if (!can_admit_beside_fixed(n, held)) return false;
         auto ptr = std::make_shared<SavedConversation>(std::move(image));
-        const uint64_t ser = next_serial_++;
-        entries_.push_back(std::move(ptr));
-        serials_.push_back(ser);
-        bytes_ += n;
-        if (serial_out) *serial_out = ser;
-        return true;
+        try {
+            if (!commit_shared_transactional(ptr, n, held, serial_out, /*already_dropped=*/true)) {
+                image = std::move(*ptr);
+                return false;
+            }
+            return true;
+        } catch (...) {
+            image = std::move(*ptr);
+            throw;
+        }
     }
     bool put_shared(std::shared_ptr<SavedConversation> ptr, size_t held = 0, uint64_t* serial_out = nullptr) {
         if (!ptr) return false;
         const size_t n = ptr->bytes();
-        if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        if (!enabled() || held > budget_ || n > budget_ - held) return false;
         if (!ptr->is_immutable_base) {
 #ifdef STRATA_WITH_LOOP
-            drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec, nullptr, ptr->loop_key);
+            drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec, nullptr, ptr->loop_key, ptr.get());
 #else
-            drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec);
+            drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec, nullptr, ptr.get());
 #endif
         }
-        if (!make_room(n, held)) return false;
-        const uint64_t ser = next_serial_++;
-        entries_.push_back(std::move(ptr));
+        if (!can_admit_beside_fixed(n, held)) return false;
+        return commit_shared_transactional(std::move(ptr), n, held, serial_out, /*already_dropped=*/true);
+    }
+    bool commit_shared_transactional(std::shared_ptr<SavedConversation> ptr, size_t n, size_t held,
+                                     uint64_t* serial_out, bool already_dropped) {
+        (void) already_dropped;
+        const uint64_t ser = next_serial_;
         serials_.push_back(ser);
+        try {
+            entries_.push_back(ptr);
+        } catch (...) {
+            serials_.pop_back();
+            throw;
+        }
+        const SavedConversation* self_ptr = ptr.get();
+        try {
+            trim_pool(held + n);
+        } catch (...) {
+            entries_.pop_back();
+            serials_.pop_back();
+            throw;
+        }
+        if (bytes() > budget_ - held - n) reuse_ = {};
+        while (entries_.size() > 1 && ((entries_.size() - 1) >= slots_ || bytes_ > budget_ - held - n)) {
+            if (!drop_oldest_excluding(self_ptr)) {
+                entries_.pop_back();
+                serials_.pop_back();
+                return false;
+            }
+        }
+        ++next_serial_;
         bytes_ += n;
         if (serial_out) *serial_out = ser;
         return true;
@@ -1001,12 +1057,14 @@ private:
         const size_t total = bytes() + pool_->idle_bytes();
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
+    bool drop_oldest() { return drop_oldest_excluding(nullptr); }
     // evict_oldest() without handing the memory back (make_room's loop)
-    bool drop_oldest() {
+    bool drop_oldest_excluding(const SavedConversation* skip) {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor;
         // when Tier 3 NVMe persistence is wired (shared_sink_), prefer clean victims first (O(1) RAM drop).
         size_t pick = SIZE_MAX;
         for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].get() == skip) continue;
             if (entries_[i]->pinned() || entries_[i]->admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
             if (pick == SIZE_MAX) pick = i;
             if (!shared_sink_) break;

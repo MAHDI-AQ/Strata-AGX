@@ -4409,6 +4409,72 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_BOUNCE_RING_SLABS",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/pinned_bounce_ring.hpp",
+          "line": 49,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "a45ea3800a",
+      "first_date": "2026-12-14",
+      "since": null,
+      "last_commit": "a45ea3800a",
+      "last_date": "2026-12-14",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Phase 1A SegPool V2, default 8): number of pinned bounce ring slabs (<= 512 MiB total).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_BOUNCE_RING_SLAB_MIB",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/pinned_bounce_ring.hpp",
+          "line": 45,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "a45ea3800a",
+      "first_date": "2026-12-14",
+      "since": null,
+      "last_commit": "a45ea3800a",
+      "last_date": "2026-12-14",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Phase 1A SegPool V2, default 64): MiB per pinned bounce ring slab.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_BW_Q4",
       "backends": [
         "cuda-hip"
@@ -13497,6 +13563,72 @@
       "status": "research",
       "owner": "kernels/gdn_parity.cpp",
       "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_GDN_PARK_BF16_LZ4",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/gdn_compress.hpp",
+          "line": 49,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "a45ea3800a",
+      "first_date": "2026-12-14",
+      "since": null,
+      "last_commit": "a45ea3800a",
+      "last_date": "2026-12-14",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Phase 1A, default 0): BF16 + Exponent-Split LZ4 GDN park compression with Philox SR (2 = lossless FP32 Exp-Split LZ4 fallback).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_GDN_PARK_FP8",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/gdn_compress.hpp",
+          "line": 39,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "a45ea3800a",
+      "first_date": "2026-12-14",
+      "since": null,
+      "last_commit": "a45ea3800a",
+      "last_date": "2026-12-14",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Permanently banned (always ignored): Block-FP8 GDN quantization causes outlier-row needle erasure.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -43891,6 +44023,57 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_MERKLE_CACHE",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 13081,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/program/generate.cpp",
+          "line": 15394,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/q4lite/q4_mtp.cu",
+          "line": 1788,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/q4lite/q4_mtp.cu",
+          "line": 1852,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Phase 1B, default 0): 2048-chunk Merkle H_k ladder, 1.5 MiB flat ring table, and mid-flight follower capture.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_METAL_ALLOC_LOG",
       "backends": [
         "metal"
@@ -49739,6 +49922,45 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_MTP_STOP_BOUND",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/q4lite/q4_mtp.cu",
+          "line": 1789,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/q4lite/q4_mtp.cu",
+          "line": 1853,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Phase 1B #9255, default 0): clamp committed MTP draft window at remaining limit and first EOS.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_MTP_T2_BATCH_KERNELS",
       "backends": [
         "cuda-hip"
@@ -51747,6 +51969,39 @@
       "status": "default",
       "owner": "kernels/cpu",
       "note": "[auto] tunable with a built-in default 2048 (src/kernels/cpu/nvfp4_avx2.cpp:51)",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_NVME_DELTA_V2",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/nvme_delta_v2.hpp",
+          "line": 39,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "a45ea3800a",
+      "first_date": "2026-12-14",
+      "since": null,
+      "last_commit": "a45ea3800a",
+      "last_date": "2026-12-14",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Phase 1A, default 0): 64-tok chunk-major O_DIRECT deltas, 48 MiB Ping-Pong GDN slots, cancel-on-resume, and TBW governor.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -67296,6 +67551,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_Q4_PROMPT_CKPT",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/program/generate.cpp",
+          "line": 15398,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Phase 1B #9153, default 0): prompt-end checkpoint wired inside SegPool V2 byte budget + MemAvailable >= 18 GiB guard.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_Q4_PROMPT_XMX",
       "backends": [
         "sycl"
@@ -74482,6 +74770,72 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_SEGPOOL_V2",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/conversation_segment_pool.hpp",
+          "line": 43,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "a45ea3800a",
+      "first_date": "2026-12-14",
+      "since": null,
+      "last_commit": "a45ea3800a",
+      "last_date": "2026-12-14",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Phase 1A, default 0): 32 GiB MADV_NOHUGEPAGE SegPool V2 with 2 MiB extent io_pins FSM, MemAvailable governor, and 512 MiB pinned bounce ring.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_SEGPOOL_V2_MIB",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/conversation_segment_pool.hpp",
+          "line": 54,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "a45ea3800a",
+      "first_date": "2026-12-14",
+      "since": null,
+      "last_commit": "a45ea3800a",
+      "last_date": "2026-12-14",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Phase 1A, default 32768): MiB capacity for SegPool V2 arena when STRATA_SEGPOOL_V2=1.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_SELECT_ALT_MIN_TOKENS",
       "backends": [
         "cuda-hip",
@@ -78178,6 +78532,39 @@
       "status": "default",
       "owner": "program",
       "note": "[auto] on unless set to 0 (src/program/generate.cpp:4077)",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_SPILL_STREAM",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/nvme_delta_v2.hpp",
+          "line": 52,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "a45ea3800a",
+      "first_date": "2026-12-14",
+      "since": null,
+      "last_commit": "a45ea3800a",
+      "last_date": "2026-12-14",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Phase 1A #9521, default 0): direct bounce-ring streaming spill.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -86550,5 +86937,5 @@
       }
     }
   ],
-  "count": 2157
+  "count": 2167
 }
