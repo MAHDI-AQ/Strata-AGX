@@ -5,7 +5,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from terminal.serve.server import StrataEngine
+from serve.server import StrataEngine
 
 
 class FakeEngine(StrataEngine):
