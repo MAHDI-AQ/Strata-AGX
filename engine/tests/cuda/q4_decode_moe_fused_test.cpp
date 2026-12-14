@@ -25,6 +25,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 namespace fused = strata::prefill::fused;
@@ -293,12 +297,12 @@ void verify_case(const Pair& pr, const ExpertPool& pool, int T, int E, const std
     // 1. Unfused dequant+wmma reference
     const std::vector<float> ref = run_dequant_wmma(pr, pool, E, rows, h_off, x16_dev.as<uint16_t>(), src_dev.as<int32_t>(), gemm, s);
 
-    // 2a. STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1 (Hybrid exact: M in [2,16] 0-ULP HMMA+__fdiv_rn, M==1|M>=17 FMA)
+    // 2a. STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1 (Hybrid exact: M==1 GEMV + M>=2 split-K HMMA, 0-ULP across M in [1,64])
     set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "1");
     const std::vector<float> got = run_fused(pool, E, rows, scratch.p, xa_dev.p, x16_dev.as<uint16_t>(),
                                              src_dev.as<int32_t>(), ha16_dev.p, h16_bytes, dm_dev.as<float>(), s);
     const DiffStats st = compare_vecs(ref, got);
-    int64_t bit_diff_m2_16 = 0, elems_m2_16 = 0;
+    int64_t bit_diff_m1_64 = 0, elems_m1_64 = 0;
     for (int e = 0; e < E; ++e) {
         const int m_e = h_off[(size_t) e + 1] - h_off[(size_t) e];
         if (m_e >= 1 && m_e <= 64) {
@@ -308,8 +312,8 @@ void verify_case(const Pair& pr, const ExpertPool& pool, int T, int E, const std
                     uint32_t u0 = 0, u1 = 0;
                     std::memcpy(&u0, &ref[idx], 4);
                     std::memcpy(&u1, &got[idx], 4);
-                    if (u0 != u1) ++bit_diff_m2_16;
-                    ++elems_m2_16;
+                    if (u0 != u1) ++bit_diff_m1_64;
+                    ++elems_m1_64;
                 }
             }
         }
@@ -320,15 +324,15 @@ void verify_case(const Pair& pr, const ExpertPool& pool, int T, int E, const std
                                               src_dev.as<int32_t>(), ha16_dev.p, h16_bytes, dm_dev.as<float>(), s);
     const DiffStats st2 = compare_vecs(ref, got2);
     std::printf("  [PARITY] %-16s %-14s T=%-3d E=%-3d m1(max=%.2e rms=%.2e m1_64_bdiff=%lld/%lld) m2(max=%.2e rms=%.2e) nans=%d\n",
-                pr.name, label, T, E, st.max_abs, st.rel_rms, (long long) bit_diff_m2_16, (long long) elems_m2_16,
+                pr.name, label, T, E, st.max_abs, st.rel_rms, (long long) bit_diff_m1_64, (long long) elems_m1_64,
                 st2.max_abs, st2.rel_rms, st.nans + st2.nans);
     if (st.nans != 0 || st.max_abs > 1e-4 || st.rel_rms > 1e-4) {
         throw std::runtime_error(std::string("PARITY(m=1) FAIL: ") + pr.name + " " + label +
                                  " max_abs=" + std::to_string(st.max_abs) + " rms=" + std::to_string(st.rel_rms));
     }
-    if (sm_ver == 89 && bit_diff_m2_16 != 0) {
-        throw std::runtime_error(std::string("0-ULP M in [2,16] FAIL: ") + pr.name + " " + label +
-                                 " bit_diff=" + std::to_string(bit_diff_m2_16));
+    if (sm_ver == 89 && bit_diff_m1_64 != 0) {
+        throw std::runtime_error(std::string("0-ULP M in [1,64] FAIL: ") + pr.name + " " + label +
+                                 " bit_diff=" + std::to_string(bit_diff_m1_64));
     }
     if (st2.nans != 0 || st2.max_abs > 3e-4 || st2.rel_rms > 2e-4) {
         throw std::runtime_error(std::string("PARITY(m=2) FAIL: ") + pr.name + " " + label +
@@ -456,6 +460,99 @@ void run_bench(pf::Gemm& gemm, cudaStream_t s) {
     set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "0");
 }
 
+void run_standalone_fallback_tests(pf::Gemm& gemm, cudaStream_t s, int sm_ver) {
+    // Runs in a fresh process where STRATA_QWEN4_PF_MOE_GROUPED=0 (so q4_pf_moe_grouped() caches false)
+    // and STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1, verifying BOTH F16A standalone and INT8 fallback (x16=nullptr)
+    // across NT=256 IQ-down (IQ3_XXS) and kMaxBatch->NT=512 IQ-down (IQ2_S) without misinterpreting weights as IQ4_NL.
+    std::mt19937 rng(98765);
+    const std::vector<Pair> pairs = {
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS/IQ3_XXS"},
+        {GGML_TYPE_IQ2_S,   GGML_TYPE_IQ2_S,   "IQ2_S/IQ2_S"},
+    };
+    const int E = 32;
+    const int T = 8;
+    const int64_t rows = (int64_t) T * K;
+    for (const Pair& pr : pairs) {
+        ExpertPool pool(pr, E, /*shift=*/2, rng);
+        const std::vector<int32_t> ids = make_uniform_ids(T, E, rng);
+        const std::vector<float> xf = make_x(T, rng, 1);
+        std::vector<uint16_t> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+
+        Dev xf_dev(xf.size() * sizeof(float));
+        Dev x16_dev(xh.size() * sizeof(uint16_t));
+        Dev ids_dev(ids.size() * sizeof(int32_t));
+        Dev scratch(fused::group_bytes(rows, E));
+        Dev slot_dev((size_t) rows * sizeof(int32_t));
+        Dev src_dev((size_t) rows * sizeof(int32_t));
+        Dev xa_dev(fused::act_bytes(T, N));
+        const size_t h16_bytes = (size_t) rows * FF * sizeof(uint16_t);
+        const size_t ha_bytes = std::max(h16_bytes, fused::act_bytes(rows, FF));
+        Dev ha_dev(ha_bytes);
+        Dev dm_dev((size_t) rows * N * sizeof(float));
+
+        ck(cudaMemcpy(xf_dev.p, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice), "sf xf h2d");
+        ck(cudaMemcpy(x16_dev.p, xh.data(), xh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "sf x16 h2d");
+        ck(cudaMemcpy(ids_dev.p, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "sf ids h2d");
+
+        fused::quantize_act_native(xf_dev.as<float>(), T, N, xa_dev.p, s);
+        fused::group(ids_dev.as<int32_t>(), rows, K, E, scratch.p, slot_dev.as<int32_t>(), src_dev.as<int32_t>(), s);
+        ck(cudaStreamSynchronize(s), "sf group sync");
+
+        std::vector<int32_t> h_off((size_t) E + 1);
+        ck(cudaMemcpy(h_off.data(), scratch.as<int32_t>() + E, ((size_t) E + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost), "sf off d2h");
+        const std::vector<float> ref = run_dequant_wmma(pr, pool, E, rows, h_off, x16_dev.as<uint16_t>(), src_dev.as<int32_t>(), gemm, s);
+
+        // 1. Standalone F16A (x16 != nullptr) -> 0-ULP on sm_89
+        const std::vector<float> got_f16a = run_fused(pool, E, rows, scratch.p, xa_dev.p, x16_dev.as<uint16_t>(),
+                                                      src_dev.as<int32_t>(), ha_dev.p, h16_bytes, dm_dev.as<float>(), s);
+        const DiffStats st_f16a = compare_vecs(ref, got_f16a);
+        if (st_f16a.nans != 0 || st_f16a.max_abs > 1e-4 || (sm_ver == 89 && std::memcmp(ref.data(), got_f16a.data(), ref.size() * sizeof(float)) != 0)) {
+            throw std::runtime_error(std::string("STANDALONE-F16A FAIL: ") + pr.name + " max_abs=" + std::to_string(st_f16a.max_abs));
+        }
+
+        // 2. Standalone INT8 fallback (x16 == nullptr -> f16a_ok == false) via WideBatch AND Batch
+        auto run_fb_wide = [&]() {
+            ck(cudaMemsetAsync(dm_dev.p, 0, (size_t) rows * N * sizeof(float), s), "sf zero dm w");
+            fused::p1a_input(nullptr, 0);
+            fused::WideBatch wb;
+            wb.e0 = 0;
+            wb.e1 = E;
+            for (int e = 0; e < E; ++e) wb.blob[e] = pool.ptrs[(size_t) e];
+            fused::experts_native(wb, pool.geo, E, rows, scratch.p, xa_dev.p, src_dev.as<int32_t>(), ha_dev.p, dm_dev.as<float>(), s);
+            ck(cudaStreamSynchronize(s), "sf fb wide sync");
+            std::vector<float> out((size_t) rows * N);
+            ck(cudaMemcpy(out.data(), dm_dev.p, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "sf fb wide d2h");
+            return out;
+        };
+        auto run_fb_batch = [&]() {
+            ck(cudaMemsetAsync(dm_dev.p, 0, (size_t) rows * N * sizeof(float), s), "sf zero dm b");
+            fused::p1a_input(nullptr, 0);
+            fused::Batch b;
+            b.e0 = 0;
+            b.e1 = E;
+            for (int e = 0; e < E; ++e) b.blob[e] = pool.ptrs[(size_t) e];
+            fused::experts_native(b, pool.geo, E, rows, scratch.p, xa_dev.p, src_dev.as<int32_t>(), ha_dev.p, dm_dev.as<float>(), s);
+            ck(cudaStreamSynchronize(s), "sf fb batch sync");
+            std::vector<float> out((size_t) rows * N);
+            ck(cudaMemcpy(out.data(), dm_dev.p, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "sf fb batch d2h");
+            return out;
+        };
+        const std::vector<float> fb_w = run_fb_wide();
+        const std::vector<float> fb_b = run_fb_batch();
+        const DiffStats st_w = compare_vecs(ref, fb_w);
+        const DiffStats st_b = compare_vecs(ref, fb_b);
+        std::printf("  [STANDALONE-FB] %-16s f16a(max=%.2e) fb_wide(max=%.2e rms=%.2e) fb_batch(max=%.2e rms=%.2e) nans=%d\n",
+                    pr.name, st_f16a.max_abs, st_w.max_abs, st_w.rel_rms, st_b.max_abs, st_b.rel_rms,
+                    st_f16a.nans + st_w.nans + st_b.nans);
+        if (st_w.nans != 0 || st_w.max_abs > 0.08 || st_w.rel_rms > 0.03 ||
+            st_b.nans != 0 || st_b.max_abs > 0.08 || st_b.rel_rms > 0.03) {
+            throw std::runtime_error(std::string("STANDALONE-FALLBACK FAIL: ") + pr.name +
+                                     " wide_max=" + std::to_string(st_w.max_abs) + " batch_max=" + std::to_string(st_b.max_abs));
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -464,11 +561,28 @@ int main(int argc, char** argv) {
     return 77;
 #else
     try {
-        bool sanitizer = false, bench = false;
+        bool sanitizer = false, bench = false, standalone_fallback = false;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--sanitizer") == 0) sanitizer = true;
             else if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+            else if (std::strcmp(argv[i], "--standalone-fallback") == 0) standalone_fallback = true;
         }
+#if !defined(_WIN32)
+        if (!sanitizer && !standalone_fallback) {
+            const pid_t pid = fork();
+            if (pid < 0) throw std::runtime_error("fork failed for standalone fallback test");
+            if (pid == 0) {
+                char arg1[] = "--standalone-fallback";
+                char* child_argv[] = {argv[0], arg1, nullptr};
+                execvp(argv[0], child_argv);
+                _exit(127);
+            }
+            int status = 0;
+            if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 77)) {
+                throw std::runtime_error("standalone fallback subprocess failed");
+            }
+        }
+#endif
         int ndev = 0;
         if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) {
             std::printf("q4_decode_moe_fused_test: skipped (no CUDA device)\n");
@@ -480,10 +594,27 @@ int main(int argc, char** argv) {
             std::printf("q4_decode_moe_fused_test: skipped (sm_%d%d < sm_80)\n", prop.major, prop.minor);
             return 77;
         }
-        std::printf("q4_decode_moe_fused_test on %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+        std::printf("q4_decode_moe_fused_test%s on %s (sm_%d%d, %d SMs)\n",
+                    standalone_fallback ? " [standalone-fallback]" : "",
+                    prop.name, prop.major, prop.minor, prop.multiProcessorCount);
 
         set_env_s("STRATA_PF_FUSED", "1");
         set_env_s("STRATA_PF_FUSED_NT", "256");
+        if (standalone_fallback) {
+            set_env_s("STRATA_QWEN4_PF_MOE_GROUPED", "0");
+            set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "1");
+            cudaStream_t s = nullptr;
+            ck(cudaStreamCreate(&s), "stream");
+            {
+                pf::Gemm gemm;
+                std::string err;
+                if (!gemm.init(s, 1024, err)) throw std::runtime_error("gemm.init: " + err);
+                run_standalone_fallback_tests(gemm, s, prop.major * 10 + prop.minor);
+            }
+            ck(cudaStreamDestroy(s), "destroy stream");
+            std::printf("STANDALONE FALLBACK PASSED\n");
+            return 0;
+        }
         set_env_s("STRATA_QWEN4_PF_MOE_GROUPED", "1");
         set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "0");
 

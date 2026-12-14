@@ -1813,8 +1813,8 @@ native_f16a_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, con
                 // Match cuBLAS sm_89 CUBLAS_COMPUTE_32F split-K accumulation order:
                 // M in [2,16]: splitK=1 (no flush); M in [17,32]: splitK=8 (every 4 stages = 256 cols);
                 // M >= 33: splitK=4 (every 8 stages = 512 cols). Down (K=512) uses splitK=1 for all M>=2.
-                if (m_exp >= 33) sk_mask = 7;
-                else if (m_exp >= 17) sk_mask = 3;
+                if (m_exp >= 33 && (NS % 8) == 0) sk_mask = 7;
+                else if (m_exp >= 17 && (NS % 4) == 0) sk_mask = 3;
             }
         }
         const int nrows = min(TR, tb.off[e + 1] - row0);
@@ -2808,9 +2808,9 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
 //   all K = D_ROWS_K on Down); handles arbitrary nrows up to kTileRows (64) via outer BM-chunk loop with L1 reuse.
 // - __launch_bounds__(256, 2) guarantees 0 spills across all 5 signed IQ formats on sm_86/sm_89.
 __host__ __device__ constexpr size_t q4_f16a_smallm_smem_bytes(int t) {
-    // Max of BM=8 rows (8 x max(512, D_ROWS_K) half = 8192 B) and M==1 exact (512 act + 8 warps x 512 weight half = 9216 B) + codebook.
+    // Max of BM=8 rows (8 x max(512, D_ROWS_K) half) and M==1 exact (kActCols act + 8 warps x 512 weight half) + codebook.
     constexpr size_t kActCols = 512 > D_ROWS_K ? 512 : D_ROWS_K;
-    constexpr size_t kDataHalfs = (8 * kActCols) > (512 + 8 * 512) ? (8 * kActCols) : (512 + 8 * 512);
+    constexpr size_t kDataHalfs = (8 * kActCols) > (kActCols + 8 * 512) ? (8 * kActCols) : (kActCols + 8 * 512);
     return kDataHalfs * sizeof(uint16_t) + (size_t) grid_bytes(t);
 }
 
@@ -3002,7 +3002,7 @@ native_f16a_smallm_kernel(const WideBatch b, const NativeGeom geo, const Tables 
         constexpr int NSB = (GU ? GU_ROWS_K : D_ROWS_K) / 256;
         constexpr int BS = block_bytes(WT);
         constexpr size_t kActCols = 512 > D_ROWS_K ? 512 : D_ROWS_K;
-        constexpr size_t kDataHalfs = (BM * kActCols) > (512 + NW * 512) ? (BM * kActCols) : (512 + NW * 512);
+        constexpr size_t kDataHalfs = (BM * kActCols) > (kActCols + NW * 512) ? (BM * kActCols) : (kActCols + NW * 512);
         constexpr size_t kActBytes = kDataHalfs * sizeof(uint16_t);
 
         const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
@@ -3031,7 +3031,7 @@ native_f16a_smallm_kernel(const WideBatch b, const NativeGeom geo, const Tables 
                 //   Lanes 0..15 accumulate gate, lanes 16..31 accumulate up in parallel (100% warp utilization).
                 // - Down (N=2048, K=512): 32-lane contiguous (k = 16*lane + 0..15), 5-step warp tree reduce (s=16..1).
                 const uint8_t* blob = b.blob[e - b.e0];
-                uint16_t* w_sm = act_sm + 512 + (size_t) warp * 512;
+                uint16_t* w_sm = act_sm + kActCols + (size_t) warp * 512;
                 if constexpr (GU) {
                     const int f0 = fb * (2 * NW) + 2 * warp;
                     const uint8_t* wg0 = blob + (size_t) f0 * geo.gu_row;
@@ -3115,39 +3115,57 @@ native_f16a_smallm_kernel(const WideBatch b, const NativeGeom geo, const Tables 
                     cp_commit();
                     cp_wait<0>();
                     __syncthreads();
-                    const uint4 a0v = *(const uint4*) (act_sm + 16 * lane);
-                    const uint4 a1v = *(const uint4*) (act_sm + 16 * lane + 8);
-                    auto dot_row_exact = [&](const uint8_t* wd) -> float {
-                        *(uint4*) (w_sm + 8 * lane) = q4_smallm_decode_8_h8<WT>(wd, lane, sgrid_sm);
-                        *(uint4*) (w_sm + 256 + 8 * lane) = q4_smallm_decode_8_h8<WT>(wd + BS, lane, sgrid_sm);
-                        __syncwarp();
-                        const uint4 w0v = *(const uint4*) (w_sm + 16 * lane);
-                        const uint4 w1v = *(const uint4*) (w_sm + 16 * lane + 8);
-                        float acc = 0.0f;
-                        auto acc_u4 = [&](const uint4& wv, const uint4& av) {
-                            const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wv.x));
-                            const float2 af0 = __half22float2(*reinterpret_cast<const __half2*>(&av.x));
-                            acc = fmaf(wf0.x, af0.x, acc); acc = fmaf(wf0.y, af0.y, acc);
-                            const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wv.y));
-                            const float2 af1 = __half22float2(*reinterpret_cast<const __half2*>(&av.y));
-                            acc = fmaf(wf1.x, af1.x, acc); acc = fmaf(wf1.y, af1.y, acc);
-                            const float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&wv.z));
-                            const float2 af2 = __half22float2(*reinterpret_cast<const __half2*>(&av.z));
-                            acc = fmaf(wf2.x, af2.x, acc); acc = fmaf(wf2.y, af2.y, acc);
-                            const float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&wv.w));
-                            const float2 af3 = __half22float2(*reinterpret_cast<const __half2*>(&av.w));
-                            acc = fmaf(wf3.x, af3.x, acc); acc = fmaf(wf3.y, af3.y, acc);
-                        };
-                        acc_u4(w0v, a0v);
-                        acc_u4(w1v, a1v);
-                        const float res = q4_warp_sum(acc);
-                        __syncwarp();
-                        return res;
+                    auto acc_u4 = [](float& acc, const uint4& wv, const uint4& av) {
+                        const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wv.x));
+                        const float2 af0 = __half22float2(*reinterpret_cast<const __half2*>(&av.x));
+                        acc = fmaf(wf0.x, af0.x, acc); acc = fmaf(wf0.y, af0.y, acc);
+                        const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wv.y));
+                        const float2 af1 = __half22float2(*reinterpret_cast<const __half2*>(&av.y));
+                        acc = fmaf(wf1.x, af1.x, acc); acc = fmaf(wf1.y, af1.y, acc);
+                        const float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&wv.z));
+                        const float2 af2 = __half22float2(*reinterpret_cast<const __half2*>(&av.z));
+                        acc = fmaf(wf2.x, af2.x, acc); acc = fmaf(wf2.y, af2.y, acc);
+                        const float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&wv.w));
+                        const float2 af3 = __half22float2(*reinterpret_cast<const __half2*>(&av.w));
+                        acc = fmaf(wf3.x, af3.x, acc); acc = fmaf(wf3.y, af3.y, acc);
                     };
-                    const float r0 = dot_row_exact(wd0);
-                    const float r1 = dot_row_exact(wd1);
-                    const float r2 = dot_row_exact(wd2);
-                    const float r3 = dot_row_exact(wd3);
+                    float r0, r1, r2, r3;
+                    if constexpr (NSB == 2) {
+                        const uint4 a0v = *(const uint4*) (act_sm + 16 * lane);
+                        const uint4 a1v = *(const uint4*) (act_sm + 16 * lane + 8);
+                        auto dot_row_exact = [&](const uint8_t* wd) -> float {
+                            *(uint4*) (w_sm + 8 * lane) = q4_smallm_decode_8_h8<WT>(wd, lane, sgrid_sm);
+                            *(uint4*) (w_sm + 256 + 8 * lane) = q4_smallm_decode_8_h8<WT>(wd + BS, lane, sgrid_sm);
+                            __syncwarp();
+                            const uint4 w0v = *(const uint4*) (w_sm + 16 * lane);
+                            const uint4 w1v = *(const uint4*) (w_sm + 16 * lane + 8);
+                            float acc = 0.0f;
+                            acc_u4(acc, w0v, a0v);
+                            acc_u4(acc, w1v, a1v);
+                            const float res = q4_warp_sum(acc);
+                            __syncwarp();
+                            return res;
+                        };
+                        r0 = dot_row_exact(wd0);
+                        r1 = dot_row_exact(wd1);
+                        r2 = dot_row_exact(wd2);
+                        r3 = dot_row_exact(wd3);
+                    } else {
+                        auto dot_row_nsb = [&](const uint8_t* wd) -> float {
+                            float acc = 0.0f;
+#pragma unroll
+                            for (int sb = 0; sb < NSB; ++sb) {
+                                const uint4 wv = q4_smallm_decode_8_h8<WT>(wd + (size_t) sb * BS, lane, sgrid_sm);
+                                const uint4 av = *(const uint4*) (act_sm + (size_t) sb * 256 + 8 * lane);
+                                acc_u4(acc, wv, av);
+                            }
+                            return q4_warp_sum(acc);
+                        };
+                        r0 = dot_row_nsb(wd0);
+                        r1 = dot_row_nsb(wd1);
+                        r2 = dot_row_nsb(wd2);
+                        r3 = dot_row_nsb(wd3);
+                    }
                     if (lane == 0) {
                         *(float4*) (dm + (size_t) row0 * D_ROWS_N + r0_out) = make_float4(r0, r1, r2, r3);
                     }
@@ -5117,7 +5135,7 @@ inline int q4_pf_f16a_fast() {
 inline int q4_decode_moe_fused_iq_mode() {
     const char* v = std::getenv("STRATA_QWEN4_DECODE_MOE_FUSED_IQ");
     if (!strata::core::q4_opt_enabled() || v == nullptr || v[0] == '\0' || v[1] != '\0') return 0;
-    if (v[0] == '1') return 1; // Hybrid exact: M in [2,16] HMMA+__expf (0-ULP vs cuBLAS), M==1|M>=17 FMA small-M
+    if (v[0] == '1') return 1; // Hybrid exact: M==1 GEMV + M>=2 split-K HMMA (0-ULP vs cuBLAS across M in [1,64])
     if (v[0] == '2') return 2; // Pure small-M FMA across all M <= 160
     return 0;
 }
@@ -6561,20 +6579,28 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     }
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-    const bool f16a_ok = kKqDownGeo && (q4_pf_moe_grouped() || q4_decode_moe_fused_iq()) && (d.occ_f16a > 0 || d.occ_f16a_smallm > 0) &&
+    const bool q4_iq_moe = q4_pf_moe_grouped() || q4_decode_moe_fused_iq();
+    const int64_t k_used_b = strata::core::kCompiledGeometry.n_expert_used;
+    const int dec_mode_b = q4_decode_moe_fused_iq_mode();
+    const bool smallm_b = (dec_mode_b == 1 && n < (int64_t) 128 * k_used_b && d.occ_f16a_smallm > 0) ||
+                          (dec_mode_b == 2 && n <= (int64_t) 160 * k_used_b && d.occ_f16a_smallm > 0);
+    const bool f16a_ok = kKqDownGeo && q4_iq_moe && (d.occ_f16a > 0 || smallm_b) &&
                          iq_down_format(g.gu_type) && iq_down_format(g.d_type) &&
                          g_q4_f16a_x16 != nullptr &&
                          g_q4_f16a_h_bytes >= (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t);
     if (q4_decode_moe_fused_iq() && !f16a_ok && iq_down_format(g.gu_type) && iq_down_format(g.d_type)) {
-        int dev_id = -1;
-        (void) cudaGetDevice(&dev_id);
-        std::fprintf(stderr,
-                     "[QWEN4-MOE-F16A-FALLBACK] batch dev=%d n=%lld gu=%d d=%d x16=%p h_bytes=%zu need=%zu occ=%d/%d/%d\n",
-                     dev_id, (long long) n, g.gu_type, g.d_type, g_q4_f16a_x16, g_q4_f16a_h_bytes,
-                     (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t),
-                     d.occ_f16a, d.occ_f16a_smallm, d.occ_f16a_exact);
+        static std::atomic<int> fb_batch_logged{0};
+        if (fb_batch_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            int dev_id = -1;
+            (void) cudaGetDevice(&dev_id);
+            std::fprintf(stderr,
+                         "[QWEN4-MOE-F16A-FALLBACK] batch dev=%d n=%lld gu=%d d=%d x16=%p h_bytes=%zu need=%zu occ=%d/%d/%d\n",
+                         dev_id, (long long) n, g.gu_type, g.d_type, g_q4_f16a_x16, g_q4_f16a_h_bytes,
+                         (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t),
+                         d.occ_f16a, d.occ_f16a_smallm, d.occ_f16a_exact);
+        }
     }
-    const bool use_wide = f16a_ok || (d.occ_nt > 0 && (!iq_down_format(g.d_type) || (q4_iq_down_nt256(g.d_type) && d.occ_nt_iq_down > 0))) || d.ws;
+    const bool use_wide = f16a_ok || (d.occ_nt > 0 && (!iq_down_format(g.d_type) || (q4_iq_moe && q4_iq_down_nt256(g.d_type) && d.occ_nt_iq_down > 0))) || d.ws;
     if (use_wide) {
 #else
     if (d.occ_nt > 0 || d.ws) {   // STRATA_PF_FUSED_NT=256 / _F16 / _WS: the kernels that take a WideBatch
@@ -6748,36 +6774,40 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     g_dm16_used = false;
+    const bool q4_iq_moe = q4_pf_moe_grouped() || q4_decode_moe_fused_iq();
     if constexpr (kKqDownGeo) {
+        const int64_t k_used = strata::core::kCompiledGeometry.n_expert_used;
+        const int dec_mode = q4_decode_moe_fused_iq_mode();
+        const bool smallm_on = (dec_mode == 1 && n < (int64_t) 128 * k_used && d.occ_f16a_smallm > 0) ||
+                               (dec_mode == 2 && n <= (int64_t) 160 * k_used && d.occ_f16a_smallm > 0);
         const bool f16a_ok =
-            (q4_pf_moe_grouped() || q4_decode_moe_fused_iq()) && (d.occ_f16a > 0 || d.occ_f16a_smallm > 0) && !d.ws &&
+            q4_iq_moe && (d.occ_f16a > 0 || smallm_on) && !d.ws &&
             iq_down_format(g.gu_type) && iq_down_format(g.d_type) &&
             g_q4_f16a_x16 != nullptr &&
             g_q4_f16a_h_bytes >= (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t);
         if (q4_decode_moe_fused_iq() && !f16a_ok && iq_down_format(g.gu_type) && iq_down_format(g.d_type)) {
-            int dev_id = -1;
-            (void) cudaGetDevice(&dev_id);
-            std::fprintf(stderr,
-                         "[QWEN4-MOE-F16A-FALLBACK] wide dev=%d n=%lld gu=%d d=%d x16=%p h_bytes=%zu need=%zu ws=%d occ=%d/%d/%d\n",
-                         dev_id, (long long) n, g.gu_type, g.d_type, g_q4_f16a_x16, g_q4_f16a_h_bytes,
-                         (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t), (int) d.ws,
-                         d.occ_f16a, d.occ_f16a_smallm, d.occ_f16a_exact);
+            static std::atomic<int> fb_wide_logged{0};
+            if (fb_wide_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+                int dev_id = -1;
+                (void) cudaGetDevice(&dev_id);
+                std::fprintf(stderr,
+                             "[QWEN4-MOE-F16A-FALLBACK] wide dev=%d n=%lld gu=%d d=%d x16=%p h_bytes=%zu need=%zu ws=%d occ=%d/%d/%d\n",
+                             dev_id, (long long) n, g.gu_type, g.d_type, g_q4_f16a_x16, g_q4_f16a_h_bytes,
+                             (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t), (int) d.ws,
+                             d.occ_f16a, d.occ_f16a_smallm, d.occ_f16a_exact);
+            }
         }
         if (f16a_ok) {
             const cudaStream_t sf = (cudaStream_t) stream;
             const Tables tbf = tables(const_cast<void*>(scratch), n_expert);
             const int64_t tilesf = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-            const int64_t k_used = strata::core::kCompiledGeometry.n_expert_used;
             const bool large_t = n >= (int64_t) 256 * k_used;
-            const int dec_mode = q4_decode_moe_fused_iq_mode();
             const bool dec_m1_only = (n <= 1) || ((b.e1 - b.e0) >= k_used && n <= k_used);
-            const bool smallm_on = (dec_mode == 1 && n < (int64_t) 128 * k_used && d.occ_f16a_smallm > 0) ||
-                                   (dec_mode == 2 && n <= (int64_t) 160 * k_used && d.occ_f16a_smallm > 0);
             const int fast_env = large_t ? q4_pf_f16a_fast() : 0;
             int f16a_mode = 0;
             if (smallm_on) {
                 if (dec_mode == 1) {
-                    f16a_mode = (!dec_m1_only && d.occ_f16a_exact > 0) ? 5 : 6;
+                    f16a_mode = dec_m1_only ? 6 : (d.occ_f16a_exact > 0 ? 5 : 4);
                 } else {
                     f16a_mode = 4;
                 }
@@ -6833,7 +6863,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
             ck(cudaGetLastError(), "experts_native (F16A)");
             return;
         }
-        if (iq_down_format(g.d_type) && q4_pf_moe_grouped() && (!q4_iq_down_nt256(g.d_type) || d.occ_nt_iq_down <= 0)) {
+        if (iq_down_format(g.d_type) && q4_iq_moe && (!q4_iq_down_nt256(g.d_type) || d.occ_nt_iq_down <= 0)) {
             // Route IQ2_* down (or when NT=256 IQ-down is unavailable) into kMaxBatch slices on already-compiled NT=512.
             for (int e0 = b.e0; e0 < b.e1; e0 += kMaxBatch) {
                 Batch sb;
@@ -6856,7 +6886,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     int occ_gu = occ, occ_d = occ;
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     if constexpr (kKqDownGeo) {
-        if (!ws && iq_down_format(g.d_type) && q4_pf_moe_grouped() && d.occ_nt_iq_down > 0)
+        if (!ws && iq_down_format(g.d_type) && q4_iq_moe && d.occ_nt_iq_down > 0)
             occ_d = d.occ_nt_iq_down;
     }
 #endif
@@ -6867,7 +6897,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
         };
         occ_gu = own_occ(g.gu_type, true);
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-        const int down_t = (kKqDownGeo && iq_down_format(g.d_type) && q4_pf_moe_grouped())
+        const int down_t = (kKqDownGeo && iq_down_format(g.d_type) && q4_iq_moe)
                                ? g.d_type
                                : (g.d_type == T_Q2_0 ? T_Q2_0 : T_IQ4_NL);
 #else
@@ -6888,7 +6918,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     if constexpr (kKqDownGeo) {
-        if (q4_iq_down_nt256(g.d_type) && q4_pf_moe_grouped()) {
+        if (q4_iq_down_nt256(g.d_type) && q4_iq_moe) {
             if (g.d_type == T_IQ3_XXS) launch_nt_iq_down<T_IQ3_XXS>(g_d, b, g, tb, ha, src, dm, s);
             else launch_nt_iq_down<T_IQ3_S>(g_d, b, g, tb, ha, src, dm, s);
             ck(cudaGetLastError(), "experts_native (NT = 256 IQ down)");
