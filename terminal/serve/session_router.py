@@ -170,10 +170,23 @@ def template_fingerprint(svc: Any, kwargs: dict | None = None) -> str:
     return hashlib.sha256(f"{raw_tpl}\x00{kw_part}".encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
+def _sort_json_obj_recursive(obj: Any) -> Any:
+    """Losslessly canonicalize dict key ordering recursively while preserving list element order."""
+    if isinstance(obj, dict):
+        return {k: _sort_json_obj_recursive(obj[k]) for k in sorted(obj.keys(), key=str)}
+    if isinstance(obj, list):
+        return [_sort_json_obj_recursive(v) for v in obj]
+    return obj
+
+
 def canonicalize_tools(tools: list[dict] | None) -> list[dict] | None:
-    """Sort tool schemas deterministically by name when STRATA_CANONICAL_TOOLS=1."""
+    """Sort tool schemas deterministically by name (and canonicalize nested schema dict keys
+    losslessly inside <tools>...</tools> only; never rewrites client prompt sections)
+    when STRATA_CANONICAL_TOOLS=1."""
     if not tools or not env_flag("STRATA_CANONICAL_TOOLS", "0"):
         return tools
+
+    canon_list = [_sort_json_obj_recursive(t) if isinstance(t, dict) else t for t in tools]
 
     def _tool_sort_key(tool: dict) -> tuple[str, bytes]:
         if not isinstance(tool, dict):
@@ -182,7 +195,99 @@ def canonicalize_tools(tools: list[dict] | None) -> list[dict] | None:
         name = str(fn.get("name") or tool.get("name") or "")
         return (name, _fast_json_bytes(tool))
 
-    return sorted(list(tools), key=_tool_sort_key)
+    return sorted(canon_list, key=_tool_sort_key)
+
+
+def canonicalize_tool_arguments(args: Any) -> Any:
+    """#8563 lossless deterministic tool-argument key ordering (opt-in STRATA_CANONICAL_TOOLS=1).
+    Preserves all values, types, and list ordering; sorts object keys deterministically so
+    replayed tool calls from clients with unstable dict order produce byte-identical prompts."""
+    if not env_flag("STRATA_CANONICAL_TOOLS", "0"):
+        return args
+    if isinstance(args, dict):
+        return _sort_json_obj_recursive(args)
+    if isinstance(args, str):
+        s = args.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+            except ValueError:
+                return args
+            if isinstance(parsed, dict):
+                return json.dumps(_sort_json_obj_recursive(parsed), ensure_ascii=False, separators=(",", ":"))
+    return args
+
+
+def canonicalize_think_replay(messages: list[dict] | None) -> list[dict] | None:
+    """#8562 lossless </think> replay canonicalization (opt-in STRATA_CANONICAL_TOOLS=1).
+    Normalizes OpenAI/Anthropic client replays where an assistant message embeds `<think>...</think>`
+    inline in `content` (without `reasoning_content`) into consistent `reasoning_content` + `content`
+    form without dropping or altering any reasoning text or client prose."""
+    if not messages or not env_flag("STRATA_CANONICAL_TOOLS", "0"):
+        return messages
+    out: list[dict] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        if m.get("role") == "assistant" and not m.get("reasoning_content"):
+            content = m.get("content")
+            if isinstance(content, str):
+                stripped = content.lstrip()
+                if stripped.startswith("<think>") and "</think>" in stripped:
+                    i = stripped.index("<think>") + len("<think>")
+                    j = stripped.index("</think>")
+                    rc = stripped[i:j]
+                    rest = stripped[j + len("</think>"):]
+                    if rest.startswith("\n") and not rest.startswith("\n\n"):
+                        rest = rest[1:]
+                    nm = dict(m)
+                    nm["reasoning_content"] = rc
+                    nm["content"] = rest
+                    out.append(nm)
+                    continue
+        out.append(m)
+    return out
+
+
+MERKLE_CHUNK_TOKENS = 2048
+
+
+def compute_merkle_h0(
+    model_sha256: str,
+    kv_tag: str = "kv_q4_0",
+    idx_tag: str = "qsa_idx_fp16",
+    abi_tag: str = "layer_split_abi_v1",
+) -> bytes:
+    """Domain-separated Merkle root seed matching C++ conv_cache::merkle_h0 byte-for-byte."""
+    h = hashlib.sha256()
+    h.update(model_sha256.encode("utf-8"))
+    h.update(kv_tag.encode("utf-8"))
+    h.update(idx_tag.encode("utf-8"))
+    h.update(abi_tag.encode("utf-8"))
+    return h.digest()
+
+
+def compute_merkle_ladder(
+    h0: bytes,
+    full_ids: Sequence[int],
+    chunk_tokens: int = MERKLE_CHUNK_TOKENS,
+) -> list[str]:
+    """Compute 2,048-token Merkle SHA-256 ladder [H_1..H_K] over int32_le rendered token IDs.
+    Matches C++ strata::program::conv_cache::merkle_ladder byte-for-byte."""
+    if not full_ids or chunk_tokens <= 0 or len(full_ids) < chunk_tokens:
+        return []
+    k_max = len(full_ids) // chunk_tokens
+    cur = h0
+    out: list[str] = []
+    for k in range(k_max):
+        chunk = full_ids[k * chunk_tokens : (k + 1) * chunk_tokens]
+        h = hashlib.sha256()
+        h.update(cur)
+        h.update(tokens_to_le_bytes(chunk))
+        cur = h.digest()
+        out.append(cur.hex())
+    return out
 
 
 class ResponseLineageStore:
@@ -612,12 +717,99 @@ class ResponseLineageStore:
                 self._conn = None
 
 
+class InflightBaseHandle:
+    """Singleflight promise + mid-flight follower atomic capture latch for inflight_base[H_k]."""
+
+    __slots__ = (
+        "key",
+        "event",
+        "_lock",
+        "_capture_requested",
+        "_target_chunk",
+        "_current_chunk",
+        "completed",
+        "cached_tokens",
+        "aborted",
+    )
+
+    def __init__(self, key: str, current_chunk: int = 0) -> None:
+        self.key = key
+        self.event = threading.Event()
+        self._lock = threading.Lock()
+        self._capture_requested = False
+        self._target_chunk = 0
+        self._current_chunk = int(current_chunk)
+        self.completed = False
+        self.cached_tokens = 0
+        self.aborted = False
+
+    @property
+    def capture_requested(self) -> bool:
+        with self._lock:
+            return self._capture_requested
+
+    @property
+    def target_chunk(self) -> int:
+        with self._lock:
+            return self._target_chunk
+
+    def advance_chunk(self, chunk_idx: int) -> None:
+        with self._lock:
+            if chunk_idx > self._current_chunk:
+                self._current_chunk = int(chunk_idx)
+
+    def request_capture(self, target_chunk: int) -> bool:
+        """Follower arriving mid-prefill flips the atomic capture bit for any upcoming k* > current_chunk."""
+        with self._lock:
+            if target_chunk <= self._current_chunk:
+                return False
+            self._capture_requested = True
+            if self._target_chunk == 0 or target_chunk < self._target_chunk:
+                self._target_chunk = int(target_chunk)
+            return True
+
+    def consume_capture_bit(self, chunk_idx: int) -> bool:
+        with self._lock:
+            if not self._capture_requested:
+                return False
+            if self._target_chunk > 0 and chunk_idx < self._target_chunk:
+                return False
+            self._capture_requested = False
+            self._target_chunk = 0
+            return True
+
+    def complete(self, cached_tokens: int) -> None:
+        with self._lock:
+            self.completed = True
+            self.cached_tokens = int(cached_tokens)
+            self.aborted = False
+        self.event.set()
+
+    def abort(self) -> None:
+        with self._lock:
+            self.aborted = True
+        self.event.set()
+
+    def wait(self, timeout_s: float = 30.0, cancel: threading.Event | None = None) -> bool:
+        """Bounded-timeout, cancel-safe wait for leader capture completion."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while not self.event.is_set():
+            if cancel is not None and cancel.is_set():
+                return False
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False
+            self.event.wait(timeout=min(0.05, rem))
+        return bool(self.completed and not self.aborted)
+
+
 class BasePrefixSingleflight:
-    """Per-base_key singleflight guard preventing duplicate concurrent cold base captures."""
+    """Per-base_key singleflight guard + inflight_base[H_k] promise/capture coordinator."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._inflight: set[str] = set()
+        self._handles: dict[str, InflightBaseHandle] = {}
 
     def try_acquire(self, base_key: str) -> bool:
         k = normalize_nvme_key(base_key)
@@ -635,6 +827,44 @@ class BasePrefixSingleflight:
             return
         with self._lock:
             self._inflight.discard(k)
+            h = self._handles.pop(k, None)
+        if h is not None and not h.event.is_set():
+            h.abort()
+
+    def acquire_or_join(
+        self,
+        base_key: str,
+        *,
+        target_chunk: int = 1,
+        current_chunk: int = 0,
+    ) -> tuple[str, InflightBaseHandle | None]:
+        """Cohort singleflight: first arrival becomes leader owning `inflight_base[H_k]`;
+        concurrent followers join the handle and flip its mid-flight capture bit for `target_chunk`."""
+        k = normalize_nvme_key(base_key)
+        if not k:
+            return "none", None
+        with self._lock:
+            existing = self._handles.get(k)
+            if existing is not None:
+                existing.request_capture(target_chunk)
+                return "follower", existing
+            handle = InflightBaseHandle(k, current_chunk=current_chunk)
+            self._handles[k] = handle
+            self._inflight.add(k)
+            return "leader", handle
+
+    def finish_leader(self, base_key: str, cached_tokens: int = 0, *, ok: bool = True) -> None:
+        k = normalize_nvme_key(base_key)
+        if not k:
+            return
+        with self._lock:
+            self._inflight.discard(k)
+            handle = self._handles.pop(k, None)
+        if handle is not None:
+            if ok:
+                handle.complete(cached_tokens)
+            else:
+                handle.abort()
 
 
 @dataclass(slots=True)
@@ -657,6 +887,8 @@ class BasePrefixInfo:
     root_ids: list[int]
     root_hash64: int = 0
     root_crc32: int = 0
+    merkle_hashes: tuple[str, ...] = ()
+    semantic_roots: tuple[int, ...] = ()
 
 
 def _msg_has_media(msg: Any) -> bool:
@@ -1437,11 +1669,13 @@ def extract_base_prefix(
     Extract canonical static root prefix (system+tools / instructions+tools / Anthropic cache_control).
     Gates on root_len >= STRATA_BASE_MIN_TOKENS, len(full_ids) > root_len, and exact token prefix parity.
     """
-    if not env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
+    merkle_on = env_flag("STRATA_MERKLE_CACHE", "0")
+    if not env_flag("STRATA_BASE_PREFIX_CLONE", "0") and not merkle_on:
         return None
     if not messages or not full_ids:
         return None
-    min_tokens = max(1, env_int("STRATA_BASE_MIN_TOKENS", 2048))
+    default_min = 256 if merkle_on else 2048
+    min_tokens = max(1, env_int("STRATA_BASE_MIN_TOKENS", default_min))
 
     root_msgs: list[dict] | None = None
     if endpoint == "anthropic" and isinstance(req, dict):
@@ -1471,18 +1705,52 @@ def extract_base_prefix(
         if cached_base is not None:
             _BASE_PREFIX_CACHE.move_to_end(b_cache_key)
 
+    def _build_merkle_and_roots(root_len_val: int) -> tuple[tuple[str, ...], tuple[int, ...]]:
+        if not merkle_on:
+            return (), ()
+        h0 = compute_merkle_h0(mfp)
+        m_hashes = tuple(compute_merkle_ladder(h0, full_ids, MERKLE_CHUNK_TOKENS))
+        sem_roots: list[int] = []
+        if 256 <= root_len_val < len(full_ids):
+            aligned = root_len_val & ~3
+            if aligned >= 4:
+                sem_roots.append(aligned)
+        return m_hashes, tuple(sem_roots)
+
     if cached_base is not None:
         base_key, root_len, root_ids_tup, root_hash64, root_crc32 = cached_base
         if root_len < min_tokens or len(full_ids) <= root_len:
+            if merkle_on and len(full_ids) >= MERKLE_CHUNK_TOKENS:
+                m_hashes, sem_roots = _build_merkle_and_roots(0)
+                if m_hashes:
+                    k_len = len(m_hashes) * MERKLE_CHUNK_TOKENS
+                    if k_len >= len(full_ids):
+                        k_len = (len(m_hashes) - 1) * MERKLE_CHUNK_TOKENS
+                        m_hashes = m_hashes[:-1]
+                    if k_len > 0 and m_hashes:
+                        sub_ids = list(full_ids[:k_len])
+                        sub_bytes = tokens_to_le_bytes(sub_ids)
+                        return BasePrefixInfo(
+                            base_key=m_hashes[-1],
+                            root_len=k_len,
+                            root_ids=sub_ids,
+                            root_hash64=tokens_hash64(sub_ids),
+                            root_crc32=int(zlib.crc32(sub_bytes) & 0xFFFFFFFF) if sub_bytes else 0,
+                            merkle_hashes=m_hashes,
+                            semantic_roots=sem_roots,
+                        )
             return None
         if tuple(full_ids[:root_len]) != root_ids_tup:
             return None
+        m_hashes, sem_roots = _build_merkle_and_roots(root_len)
         return BasePrefixInfo(
             base_key=base_key,
             root_len=root_len,
             root_ids=list(root_ids_tup),
             root_hash64=root_hash64,
             root_crc32=root_crc32,
+            merkle_hashes=m_hashes,
+            semantic_roots=sem_roots,
         )
 
     literals = getattr(svc, "literals", None) or ()
@@ -1532,14 +1800,36 @@ def extract_base_prefix(
             _BASE_PREFIX_CACHE.popitem(last=False)
 
     if root_len < min_tokens or len(full_ids) <= root_len:
+        if merkle_on and len(full_ids) >= MERKLE_CHUNK_TOKENS:
+            m_hashes, sem_roots = _build_merkle_and_roots(0)
+            if m_hashes:
+                k_len = len(m_hashes) * MERKLE_CHUNK_TOKENS
+                if k_len >= len(full_ids):
+                    k_len = (len(m_hashes) - 1) * MERKLE_CHUNK_TOKENS
+                    m_hashes = m_hashes[:-1]
+                if k_len > 0 and m_hashes:
+                    sub_ids = list(full_ids[:k_len])
+                    sub_bytes = tokens_to_le_bytes(sub_ids)
+                    return BasePrefixInfo(
+                        base_key=m_hashes[-1],
+                        root_len=k_len,
+                        root_ids=sub_ids,
+                        root_hash64=tokens_hash64(sub_ids),
+                        root_crc32=int(zlib.crc32(sub_bytes) & 0xFFFFFFFF) if sub_bytes else 0,
+                        merkle_hashes=m_hashes,
+                        semantic_roots=sem_roots,
+                    )
         return None
     if tuple(full_ids[:root_len]) != root_ids_tup:
         # BPE cross-boundary merge detected: fail closed (do not capture/clone stale base).
         return None
+    m_hashes, sem_roots = _build_merkle_and_roots(root_len)
     return BasePrefixInfo(
         base_key=base_key,
         root_len=root_len,
         root_ids=list(root_ids_tup),
         root_hash64=root_hash64,
         root_crc32=root_crc32,
+        merkle_hashes=m_hashes,
+        semantic_roots=sem_roots,
     )

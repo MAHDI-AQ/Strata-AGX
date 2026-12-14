@@ -439,6 +439,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             df2_run->ingest_suffix_host(q.ids.data(), start, E.stream());
         }
         if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
+        if (spec) spec->set_eos_ids(cfg.eos);
         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
         tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);

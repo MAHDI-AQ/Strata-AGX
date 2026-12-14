@@ -986,6 +986,7 @@ class ConvCacheLog:
     INK_DISK_ON = re.compile(r"\[ink-serve\] conversation cache on: .*?, (\d+) conversation file\(s\), ([\d.]+) of ([\d.]+) MiB")
     INK_DISK_WRITE = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens written to the conversation cache \([\d.]+ MiB, [\d.]+ s; (\d+) file\(s\), ([\d.]+) of ([\d.]+) MiB\)")
     INK_DISK_READ = re.compile(r"\[ink-serve\] slot \d+: conversation of (\d+) tokens read from the conversation cache")
+    NVME_METRICS = re.compile(r"strata nvme: metrics write_base=(\d+) write_leaf=(\d+) read=(\d+) cancelled=(\d+)")
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -996,7 +997,9 @@ class ConvCacheLog:
         self.after_write = False                        # the line before was a conversation file write: the RAM-park line that follows is the same park
         self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
                       "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
-                      "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0}
+                      "disk_on": False, "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0,
+                      "nvme_spill_write_bytes_base": 0, "nvme_spill_write_bytes_leaf": 0,
+                      "nvme_spill_read_bytes": 0, "nvme_spill_cancelled": 0}
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -1074,6 +1077,14 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
+            if "strata nvme: metrics" in line:
+                nm = self.NVME_METRICS.search(line)
+                if nm:
+                    self.state["nvme_spill_write_bytes_base"] = int(nm.group(1))
+                    self.state["nvme_spill_write_bytes_leaf"] = int(nm.group(2))
+                    self.state["nvme_spill_read_bytes"] = int(nm.group(3))
+                    self.state["nvme_spill_cancelled"] = int(nm.group(4))
+                    continue
             if "[ink-serve]" in line:
                 self._ink_line(line, now)
                 continue
@@ -4019,6 +4030,47 @@ class StrataEngine:
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
         if not ordered:
             return None
+        hrrn_on = (
+            os.environ.get("STRATA_HRRN_AFFINITY", "0").strip() == "1"
+            or os.environ.get("STRATA_MERKLE_CACHE", "0").strip() == "1"
+        )
+        if hrrn_on:
+            try:
+                max_cold = max(1, int(os.environ.get("STRATA_MAX_CONCURRENT_COLD_PREFILLS", "2")))
+            except ValueError:
+                max_cold = 2
+            cold_active = 0
+            for rlive in getattr(self, "slot_live", ()):
+                if isinstance(rlive, dict) and rlive.get("state") == "reading":
+                    if int(rlive.get("prompt_tokens", 0) or 0) - int(rlive.get("prompt_read", 0) or 0) >= 2048:
+                        cold_active += 1
+
+            def _l_rem(entry) -> int:
+                plen_e = max(1, int(entry[0]))
+                rq = entry[4] if len(entry) > 4 else None
+                cached = 0
+                if rq is not None:
+                    cached = max(
+                        int(getattr(rq, "_strata_merkle_cached_tokens", 0) or 0),
+                        int(getattr(rq, "_strata_nvme_hydrated_tokens", 0) or 0),
+                    )
+                return max(1, plen_e - cached)
+
+            candidates = ordered
+            if cold_active >= max_cold:
+                warm_only = [e for e in ordered if _l_rem(e) < 2048]
+                if warm_only:
+                    candidates = warm_only
+
+            def _hrrn_key(entry):
+                l_rem = _l_rem(entry)
+                wait_s = max(0.0, now - float(entry[1]))
+                service_s = max(0.01, float(l_rem) / 4000.0)
+                hrrn = (wait_s + service_s) / service_s
+                # Prefer warm/cached turns and highest HRRN score (negative for min()).
+                return (0 if l_rem < 2048 else 1, -hrrn, l_rem, float(entry[1]))
+
+            return min(candidates, key=_hrrn_key)
         if _admit_interleave_aged_on() and ADMIT_MAX_WAIT_S > 0:
             last_aged_heavy = bool(getattr(self, "_last_admitted_aged_heavy", False))
             has_waiting_short = last_aged_heavy and any(
@@ -5837,6 +5889,40 @@ class StrataEngine:
                 )
         else:
             _spread_key = None
+
+        affinity_v2 = (
+            os.environ.get("STRATA_SLOT_AFFINITY_V2", "0").strip() == "1"
+            or os.environ.get("STRATA_MERKLE_CACHE", "0").strip() == "1"
+        )
+        if affinity_v2:
+            # #8617 alternating-chat slot affinity: even when slot_gs > 1 (PP4 --batch-groups 4),
+            # check warm prefix match FIRST so alternating chats stay pinned to their warm slot!
+            agreed_v2: dict = {}
+            pfx_min = self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1
+            best_pfx_b = max(pool, key=lambda b: self._slot_prefix(b, prompt, agreed_v2))
+            if self._slot_prefix(best_pfx_b, prompt, agreed_v2) >= pfx_min:
+                matching_v2 = [b for b in pool if self._slot_prefix(b, prompt, agreed_v2) >= pfx_min]
+                return max(
+                    matching_v2,
+                    key=lambda b: (
+                        self._slot_prefix(b, prompt, agreed_v2),
+                        -busy_in.get(slot_group[b], 0) if self.slot_groups > 1 else 0,
+                    ),
+                )
+            # T_hold = 2..15s sticky slot hold: avoid evicting a recently-used warm slot when an empty
+            # or expired-hold slot is available in the pool.
+            try:
+                t_hold = float(os.environ.get("STRATA_SLOT_STICKY_HOLD_S", "5.0"))
+            except ValueError:
+                t_hold = 5.0
+            t_hold = min(15.0, max(2.0, t_hold))
+            now_t = time.time()
+            non_sticky = [
+                b for b in pool
+                if (len(self.slot_held[b]) < pfx_min) or ((now_t - float(self.slot_used[b])) >= t_hold)
+            ]
+            if non_sticky:
+                pool = non_sticky
 
         gs = getattr(self, "slot_gs", 0)
         if gs > 1:
@@ -8998,6 +9084,13 @@ class Service:
                     _cc,
                 )[1])(conversation_cache_view(engine, hist, totals, parked)),
                 "nvme_reaper": nvme_reaper_stats,
+                "nvme_spill": {
+                    "write_bytes_base": int(parked.get("nvme_spill_write_bytes_base", 0) or 0),
+                    "write_bytes_leaf": int(parked.get("nvme_spill_write_bytes_leaf", 0) or 0),
+                    "read_bytes": int(parked.get("nvme_spill_read_bytes", 0) or 0),
+                    "cancelled": int(parked.get("nvme_spill_cancelled", 0) or 0),
+                    "cache_disk_bytes": int((nvme_reaper_stats or {}).get("total_bytes", 0) or 0),
+                },
                 "session_tiers": session_tiers,
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static":
@@ -9050,10 +9143,27 @@ class Service:
             ("strata:conversation_cache_restores_total", "counter", "Parked conversations restored", cc["restores"]),
             ("strata:conversation_cache_evictions_total", "counter", "Parked conversations evicted", cc["evictions"]),
         ]
+        nvme_disk_bytes = int((getattr(getattr(self, "nvme_reaper", None), "last_stats", None) or {}).get("total_bytes", 0) or 0)
+        nvme_extra = (
+            "# HELP strata_nvme_spill_write_bytes_total Total bytes written to NVMe spill store by tier\n"
+            "# TYPE strata_nvme_spill_write_bytes_total counter\n"
+            f'strata_nvme_spill_write_bytes_total{{tier="base"}} {int(cc.get("nvme_spill_write_bytes_base", 0) or 0)}\n'
+            f'strata_nvme_spill_write_bytes_total{{tier="leaf"}} {int(cc.get("nvme_spill_write_bytes_leaf", 0) or 0)}\n'
+            "# HELP strata_nvme_spill_read_bytes_total Total bytes read from NVMe spill store\n"
+            "# TYPE strata_nvme_spill_read_bytes_total counter\n"
+            f'strata_nvme_spill_read_bytes_total {int(cc.get("nvme_spill_read_bytes", 0) or 0)}\n'
+            "# HELP strata_nvme_spill_cancelled_total Total NVMe spills cancelled on session resume\n"
+            "# TYPE strata_nvme_spill_cancelled_total counter\n"
+            f'strata_nvme_spill_cancelled_total {int(cc.get("nvme_spill_cancelled", 0) or 0)}\n'
+            "# HELP strata_cache_disk_bytes Current total bytes on disk in NVMe conversation cache\n"
+            "# TYPE strata_cache_disk_bytes gauge\n"
+            f'strata_cache_disk_bytes {nvme_disk_bytes}\n'
+        )
         refused = "strata:conversation_cache_refused_total"
         return ("".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n" for name, kind, help_, value in rows) +
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
-                "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())))
+                "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())) +
+                nvme_extra)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -12546,7 +12656,7 @@ def make_handler(svc: Service):
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
                     setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
-                if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
+                if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") or _nvme_env_flag("STRATA_MERKLE_CACHE", "0"):
                     binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "openai")
                     if binfo is not None:
                         setattr(cancel, "_strata_base_key", binfo.base_key)
@@ -13043,7 +13153,7 @@ def make_handler(svc: Service):
                         setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                         setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
                         setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
-                if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") and cancel is not None:
+                if (_nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") or _nvme_env_flag("STRATA_MERKLE_CACHE", "0")) and cancel is not None:
                     binfo = _extract_base_prefix(svc, req, messages, shown, kw, ids, "responses")
                     if binfo is not None:
                         setattr(cancel, "_strata_base_key", binfo.base_key)
@@ -13140,7 +13250,7 @@ def make_handler(svc: Service):
                         setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                         setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
                         setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
-                if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"):
+                if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") or _nvme_env_flag("STRATA_MERKLE_CACHE", "0"):
                     binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "anthropic")
                     if binfo is not None:
                         setattr(cancel, "_strata_base_key", binfo.base_key)

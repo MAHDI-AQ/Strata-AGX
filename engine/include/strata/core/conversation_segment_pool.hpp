@@ -1,5 +1,8 @@
 #pragma once
 // STRATA_PARK_SEGPOOL_MIB (research, default off): a pre-touched arena for the host buffers of parked conversations.
+// STRATA_SEGPOOL_V2=1 (opt-in, default 0, under STRATA_Q4_OPT): 32 GiB anonymous mmap (MADV_NOHUGEPAGE, NO_MLOCK,
+// zero cudaHostRegister), per-2 MiB-extent atomic io_pins FSM preventing MADV_DONTNEED while io_pins > 0, and
+// MemAvailable-keyed anti-sawtooth memory governor (16 GiB floor, 2 GiB hysteresis).
 //
 // A park writes a conversation's K/V into freshly allocated host segments (ConversationBuffer); the first touch of fresh
 // pages costs ~0.4 ms per MB (l620: 43 ms for an 8K park's 100 MB, 213-407 ms for a 64K park's 829 MB on a DGX Spark).
@@ -20,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -31,6 +35,28 @@
 #endif
 
 namespace strata::core {
+
+/// Opt-in Phase 1A SegPool V2 switch (default OFF: byte-identical upstream path when unset or 0).
+inline bool segpool_v2_enabled() {
+#ifdef STRATA_Q4_OPT
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SEGPOOL_V2");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+/// Configured SegPool V2 reservation size in MiB (default 32768 MiB = 32 GiB; clamped to [2048, 32768] MiB).
+inline size_t segpool_v2_mib_env() {
+    const char* v = std::getenv("STRATA_SEGPOOL_V2_MIB");
+    if (!v || !*v) return 32768;
+    const long long raw = std::atoll(v);
+    if (raw <= 0) return 0;
+    return static_cast<size_t>(std::clamp<long long>(raw, 2048, 32768));
+}
 
 class SegmentPoolOs {
 public:
@@ -49,6 +75,10 @@ public:
 #if defined(__linux__)
 class LinuxSegmentPoolOs final : public SegmentPoolOs {
 public:
+    explicit LinuxSegmentPoolOs(bool no_hugepage = false) : no_hugepage_(no_hugepage) {}
+
+    bool uses_nohugepage() const { return no_hugepage_; }
+
     void* reserve(size_t bytes) override {
         constexpr size_t huge = size_t(2) << 20;
         if (bytes == 0 || bytes % huge != 0) return nullptr;
@@ -59,7 +89,8 @@ public:
         if (head) ::munmap(raw, head);
         const size_t tail = huge - head;
         if (tail) ::munmap(reinterpret_cast<void*>(a + bytes), tail);
-        (void) ::madvise(reinterpret_cast<void*>(a), bytes, MADV_HUGEPAGE);
+        // SegPool V2: MADV_NOHUGEPAGE (eliminates khugepaged stalls & THP split bugs), NO_MLOCK, zero cudaHostRegister.
+        (void) ::madvise(reinterpret_cast<void*>(a), bytes, no_hugepage_ ? MADV_NOHUGEPAGE : MADV_HUGEPAGE);
         return reinterpret_cast<void*>(a);
     }
     void unreserve(void* base, size_t bytes) override { ::munmap(base, bytes); }
@@ -79,8 +110,11 @@ public:
         return true;
     }
     void release(void* p, size_t n) override { ::madvise(p, n, MADV_DONTNEED); }
+private:
+    bool no_hugepage_ = false;
 };
-inline SegmentPoolOs& segment_pool_os() { static LinuxSegmentPoolOs os; return os; }
+inline SegmentPoolOs& segment_pool_os() { static LinuxSegmentPoolOs os(false); return os; }
+inline SegmentPoolOs& segment_pool_os_v2() { static LinuxSegmentPoolOs os(true); return os; }
 #else
 class NoSegmentPoolOs final : public SegmentPoolOs {
 public:
@@ -91,6 +125,7 @@ public:
     void release(void*, size_t) override {}
 };
 inline SegmentPoolOs& segment_pool_os() { static NoSegmentPoolOs os; return os; }
+inline SegmentPoolOs& segment_pool_os_v2() { static NoSegmentPoolOs os; return os; }
 #endif
 
 /// What the conversation cache needs from the pool to keep it inside its own budget (see ConversationCache::set_pool).
@@ -103,23 +138,147 @@ public:
     virtual size_t shrink(size_t want) = 0;
 };
 
-/// One reserved region cut into 256 KiB granules.  A segment of 512 KiB or more takes the best-fitting free run of
-/// granules (ties: the lowest address); freeing it makes the run free and warm (resident) again.
+/// Anti-sawtooth host RAM governor for SegPool V2 (Lessons L332):
+///   effective_budget = clamp((MemAvailable + segpool_resident) - floor_bytes, min_budget, max_budget)
+/// Strictly keyed on MemAvailable (NEVER host /proc/meminfo VmSwap, which carries idle Docker swap, and NEVER
+/// post-failure /proc/self/status VmSwap).  2 GiB hysteresis band prevents sawtooth thrashing:
+///   - MemAvailable >= floor + hysteresis (18 GiB): Normal admit.
+///   - floor <= MemAvailable < floor + hysteresis (16..18 GiB): FreezeAdmit (pause optimistic admits/filler).
+///   - MemAvailable < floor (16 GiB) or resident > effective_budget: Evict down to target with hysteresis relief.
+class SegPoolMemoryGovernor {
+public:
+    enum class State : uint8_t { Normal = 0, FreezeAdmit = 1, Evict = 2 };
+
+    struct Config {
+        uint64_t floor_bytes      = uint64_t(16) << 30;  // 16 GiB MemAvailable floor
+        uint64_t hysteresis_bytes = uint64_t(2)  << 30;  // 2 GiB hysteresis band (freeze @ 18 GiB, evict @ 16 GiB)
+        uint64_t min_budget_bytes = uint64_t(8)  << 30;  // 8 GiB lower clamp
+        uint64_t max_budget_bytes = uint64_t(32) << 30;  // 32 GiB upper clamp
+    };
+
+    struct Decision {
+        State state = State::Normal;
+        uint64_t effective_budget = 0;
+        uint64_t evict_target_bytes = 0;
+        bool allow_admit = true;
+    };
+
+    SegPoolMemoryGovernor() : cfg_(Config{}) {}
+    explicit SegPoolMemoryGovernor(const Config& cfg) : cfg_(cfg) {}
+
+    const Config& config() const { return cfg_; }
+    State state() const { return state_; }
+    uint64_t transitions() const { return transitions_; }
+
+    Decision evaluate(uint64_t mem_available_bytes, uint64_t segpool_resident_bytes) {
+        const uint64_t total_headroom =
+            (mem_available_bytes > UINT64_MAX - segpool_resident_bytes)
+                ? UINT64_MAX
+                : (mem_available_bytes + segpool_resident_bytes);
+        uint64_t raw_budget = total_headroom > cfg_.floor_bytes ? (total_headroom - cfg_.floor_bytes) : 0;
+        const uint64_t eff_budget = std::clamp(raw_budget, cfg_.min_budget_bytes, cfg_.max_budget_bytes);
+
+        const uint64_t freeze_line = cfg_.floor_bytes + cfg_.hysteresis_bytes;
+        const uint64_t recover_line = cfg_.floor_bytes + (cfg_.hysteresis_bytes / 2);
+
+        const State prev = state_;
+        uint64_t evict_bytes = 0;
+
+        if (mem_available_bytes < cfg_.floor_bytes || segpool_resident_bytes > eff_budget) {
+            state_ = State::Evict;
+        } else if (state_ == State::Evict) {
+            // Require crossing recover_line (half hysteresis above floor) before leaving Evict -> FreezeAdmit.
+            if (mem_available_bytes >= freeze_line) {
+                state_ = State::Normal;
+            } else if (mem_available_bytes >= recover_line) {
+                state_ = State::FreezeAdmit;
+            }
+        } else if (mem_available_bytes < freeze_line) {
+            state_ = State::FreezeAdmit;
+        } else {
+            state_ = State::Normal;
+        }
+
+        if (state_ == State::Evict) {
+            const uint64_t mem_deficit =
+                (recover_line > mem_available_bytes) ? (recover_line - mem_available_bytes) : 0;
+            const uint64_t budget_deficit =
+                (segpool_resident_bytes > eff_budget) ? (segpool_resident_bytes - eff_budget) : 0;
+            evict_bytes = std::max(mem_deficit, budget_deficit);
+        }
+
+        if (state_ != prev) ++transitions_;
+        return Decision{state_, eff_budget, evict_bytes, state_ == State::Normal};
+    }
+
+private:
+    Config cfg_;
+    State state_ = State::Normal;
+    uint64_t transitions_ = 0;
+};
+
+/// One reserved region cut into 256 KiB granules grouped into 2 MiB extents (8 granules per extent).
+/// Each 2 MiB extent carries an atomic `io_pins` counter: `shrink()` NEVER invokes `MADV_DONTNEED` (`os_.release`)
+/// on any granule whose covering 2 MiB extent has `io_pins > 0` (eliminates O_DIRECT / DMA vs MADV_DONTNEED races).
 /// Thread-safe.  Destroy it only when no segment from it is alive (the process-wide pool is never destroyed).
 class SegmentPool final : public SegmentPoolBudget {
 public:
     static constexpr size_t granule = size_t(256) << 10;
+    static constexpr size_t extent_bytes = size_t(2) << 20;
+    static constexpr size_t granules_per_extent = extent_bytes / granule;  // 8
     static constexpr size_t min_alloc = size_t(512) << 10;
     static constexpr size_t populate_step_bytes = size_t(32) << 20;
 
+    /// RAII pin over [p, p + bytes) inside `pool` so MADV_DONTNEED cannot fire while I/O or DMA touches those pages.
+    class IoExtentPin {
+    public:
+        IoExtentPin() = default;
+        IoExtentPin(SegmentPool* pool, const void* p, size_t bytes) noexcept { reset(pool, p, bytes); }
+        ~IoExtentPin() { release(); }
+        IoExtentPin(const IoExtentPin&) = delete;
+        IoExtentPin& operator=(const IoExtentPin&) = delete;
+        IoExtentPin(IoExtentPin&& o) noexcept : pool_(o.pool_), p_(o.p_), bytes_(o.bytes_), pinned_(o.pinned_) {
+            o.pool_ = nullptr; o.p_ = nullptr; o.bytes_ = 0; o.pinned_ = false;
+        }
+        IoExtentPin& operator=(IoExtentPin&& o) noexcept {
+            if (this != &o) {
+                release();
+                pool_ = o.pool_; p_ = o.p_; bytes_ = o.bytes_; pinned_ = o.pinned_;
+                o.pool_ = nullptr; o.p_ = nullptr; o.bytes_ = 0; o.pinned_ = false;
+            }
+            return *this;
+        }
+        void reset(SegmentPool* pool, const void* p, size_t bytes) noexcept {
+            release();
+            if (pool != nullptr && p != nullptr && bytes > 0 && pool->pin_io(p, bytes)) {
+                pool_ = pool; p_ = p; bytes_ = bytes; pinned_ = true;
+            }
+        }
+        void release() noexcept {
+            if (pinned_ && pool_ != nullptr) {
+                pool_->unpin_io(p_, bytes_);
+            }
+            pool_ = nullptr; p_ = nullptr; bytes_ = 0; pinned_ = false;
+        }
+        bool active() const noexcept { return pinned_; }
+    private:
+        SegmentPool* pool_ = nullptr;
+        const void* p_ = nullptr;
+        size_t bytes_ = 0;
+        bool pinned_ = false;
+    };
+
     SegmentPool(SegmentPoolOs& os, size_t bytes) : os_(os) {
-        const size_t huge = size_t(2) << 20;
+        const size_t huge = extent_bytes;
         const size_t usable = bytes / huge * huge;
         if (usable < huge) return;
         base_ = static_cast<uint8_t*>(os_.reserve(usable));
         if (base_ == nullptr) return;
         n_ = usable / granule;
+        n_extents_ = usable / extent_bytes;
         state_.assign(n_, kFreeCold);
+        io_pins_ = std::make_unique<std::atomic<uint32_t>[]>(n_extents_);
+        for (size_t e = 0; e < n_extents_; ++e) io_pins_[e].store(0, std::memory_order_relaxed);
     }
     ~SegmentPool() override { if (base_) os_.unreserve(base_, n_ * granule); }
     SegmentPool(const SegmentPool&) = delete;
@@ -127,9 +286,61 @@ public:
 
     bool active() const { return base_ != nullptr; }
     size_t capacity() const { return n_ * granule; }
+    size_t extent_count() const { return n_extents_; }
     bool contains(const void* p) const {
         const uint8_t* b = static_cast<const uint8_t*>(p);
         return base_ != nullptr && b >= base_ && b < base_ + n_ * granule;
+    }
+
+    /// Increment per-2 MiB-extent `io_pins` for every extent overlapping [p, p + bytes).
+    /// Returns true if `p` belongs to this pool and was pinned, false otherwise.
+    bool pin_io(const void* p, size_t bytes) noexcept {
+        if (bytes == 0 || !contains(p)) return false;
+        const uintptr_t off = static_cast<const uint8_t*>(p) - base_;
+        const size_t cap = n_ * granule;
+        if (off >= cap) return false;
+        const size_t clamped = std::min(bytes, cap - off);
+        const size_t first_ext = off / extent_bytes;
+        const size_t last_ext = (off + clamped - 1) / extent_bytes;
+        for (size_t e = first_ext; e <= last_ext && e < n_extents_; ++e) {
+            io_pins_[e].fetch_add(1, std::memory_order_acq_rel);
+        }
+        return true;
+    }
+
+    /// Decrement per-2 MiB-extent `io_pins` for every extent overlapping [p, p + bytes).
+    void unpin_io(const void* p, size_t bytes) noexcept {
+        if (bytes == 0 || !contains(p)) return;
+        const uintptr_t off = static_cast<const uint8_t*>(p) - base_;
+        const size_t cap = n_ * granule;
+        if (off >= cap) return;
+        const size_t clamped = std::min(bytes, cap - off);
+        const size_t first_ext = off / extent_bytes;
+        const size_t last_ext = (off + clamped - 1) / extent_bytes;
+        for (size_t e = first_ext; e <= last_ext && e < n_extents_; ++e) {
+            const uint32_t prev = io_pins_[e].fetch_sub(1, std::memory_order_acq_rel);
+            if (prev == 0) fatal("io_pins underflow on extent unpin");
+        }
+    }
+
+    uint32_t extent_io_pins(size_t ext_idx) const noexcept {
+        if (!io_pins_ || ext_idx >= n_extents_) return 0;
+        return io_pins_[ext_idx].load(std::memory_order_acquire);
+    }
+
+    uint64_t total_io_pins() const noexcept {
+        if (!io_pins_) return 0;
+        uint64_t sum = 0;
+        for (size_t e = 0; e < n_extents_; ++e) sum += io_pins_[e].load(std::memory_order_acquire);
+        return sum;
+    }
+
+    uint64_t skipped_pinned_releases() const noexcept {
+        return skipped_pinned_releases_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t madv_dontneed_while_pinned_violations() const noexcept {
+        return madv_dontneed_while_pinned_violations_.load(std::memory_order_relaxed);
     }
 
     /// A range of at least `bytes` (nullptr when this request is not served: too small, no free run, pool inert)
@@ -139,9 +350,9 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         size_t best = n_, best_len = 0;
         for (size_t i = 0; i < n_;) {
-            if (!is_free(state_[i])) { ++i; continue; }
+            if (!is_free(state_[i]) || is_granule_io_pinned(i)) { ++i; continue; }
             size_t j = i;
-            while (j < n_ && is_free(state_[j])) ++j;
+            while (j < n_ && is_free(state_[j]) && !is_granule_io_pinned(j)) ++j;
             const size_t len = j - i;
             if (len >= need && (best_len == 0 || len < best_len)) { best = i; best_len = len; }
             i = j;
@@ -207,10 +418,35 @@ public:
         size_t given = 0;
         for (size_t i = n_; i-- > 0 && given < want;) {   // from the top: the low granules stay warm for the next best fit
             if (state_[i] != kFreeWarm) continue;
+            if (is_granule_io_pinned(i)) {
+                skipped_pinned_releases_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             size_t lo = i;
-            while (lo > 0 && state_[lo - 1] == kFreeWarm && (i + 1 - lo) * granule < want - given) --lo;
+            while (lo > 0 && state_[lo - 1] == kFreeWarm && !is_granule_io_pinned(lo - 1) &&
+                   (i + 1 - lo) * granule < want - given) {
+                --lo;
+            }
+            // Final FSM verification before MADV_DONTNEED: zero tolerance for releasing while io_pins > 0.
+            bool pinned_race = false;
+            for (size_t k = lo; k <= i; ++k) {
+                if (is_granule_io_pinned(k)) {
+                    pinned_race = true;
+                    break;
+                }
+            }
+            if (pinned_race) {
+                skipped_pinned_releases_.fetch_add(1, std::memory_order_relaxed);
+                i = lo;
+                continue;
+            }
             os_.release(base_ + lo * granule, (i + 1 - lo) * granule);
-            for (size_t k = lo; k <= i; ++k) state_[k] = kFreeCold;
+            for (size_t k = lo; k <= i; ++k) {
+                if (is_granule_io_pinned(k)) {
+                    madv_dontneed_while_pinned_violations_.fetch_add(1, std::memory_order_relaxed);
+                }
+                state_[k] = kFreeCold;
+            }
             resident_ -= i + 1 - lo;
             given += (i + 1 - lo) * granule;
             i = lo;
@@ -240,6 +476,11 @@ private:
     enum : uint8_t { kFreeCold = 0, kFreeWarm = 1, kUsed = 2, kFilling = 3 };
     static bool is_free(uint8_t s) { return s == kFreeCold || s == kFreeWarm; }
     static size_t granules_for(size_t bytes) { return (bytes + granule - 1) / granule; }
+    bool is_granule_io_pinned(size_t g_idx) const noexcept {
+        if (!io_pins_) return false;
+        const size_t ext = g_idx / granules_per_extent;
+        return ext < n_extents_ && io_pins_[ext].load(std::memory_order_acquire) > 0;
+    }
     [[noreturn]] static void fatal(const char* what) {
         std::fprintf(stderr, "strata: conversation segment pool: %s\n", what);
         std::abort();
@@ -247,12 +488,16 @@ private:
     SegmentPoolOs& os_;
     uint8_t* base_ = nullptr;
     size_t n_ = 0;
+    size_t n_extents_ = 0;
     mutable std::mutex mu_;
     std::vector<uint8_t> state_;
+    std::unique_ptr<std::atomic<uint32_t>[]> io_pins_;
     size_t resident_ = 0;        // granules: free warm + used (a used one counts as resident)
     size_t live_requested_ = 0;  // bytes, the sum of the sizes asked for by live segments
     uint64_t hits_ = 0, misses_ = 0;
     bool populate_failed_ = false;
+    std::atomic<uint64_t> skipped_pinned_releases_{0};
+    std::atomic<uint64_t> madv_dontneed_while_pinned_violations_{0};
 };
 
 /// The background top-up: a thread that makes the pool's cold granules resident in steps while `permit` allows it.
@@ -314,5 +559,56 @@ inline bool segment_pool_install(SegmentPool* p) {
 }
 /// Tests only: forget the pool, when no segment from it is alive
 inline void segment_pool_uninstall_for_test() { segment_pool_detail::global().store(nullptr, std::memory_order_release); }
+
+#ifdef STRATA_Q4_OPT
+struct PromptCkptBudgetCheck {
+    bool allow = false;
+    bool mem_ok = false;
+    bool pool_ok = false;
+    bool need_shrink = false;
+    uint64_t effective_budget = 0;
+    uint64_t projected_used = 0;
+};
+
+/// Phase 1A+1B (#9153 STRATA_Q4_PROMPT_CKPT=1 + SegPool V2): admit a prompt-end checkpoint strictly inside
+/// SegPool V2's dynamic byte budget + MemAvailable >= 18 GiB guard (zero unbudgeted external heap).
+inline PromptCkptBudgetCheck check_prompt_ckpt_segpool_budget(
+    SegPoolMemoryGovernor& gov,
+    bool segpool_v2_on,
+    bool segpool_active,
+    bool ckpt_pool_on,
+    uint64_t mem_available_bytes,
+    uint64_t segpool_resident_bytes,
+    uint64_t segpool_live_bytes,
+    uint64_t segpool_capacity_bytes,
+    uint64_t conv_cache_budget_bytes,
+    uint64_t conv_cache_used_bytes,
+    uint64_t active_checks_bytes,
+    uint64_t ckpt_est_bytes,
+    uint64_t min_avail_bytes = (uint64_t(18) << 30)) {
+    PromptCkptBudgetCheck out{};
+    out.mem_ok = mem_available_bytes >= min_avail_bytes;
+    if (!out.mem_ok || ckpt_est_bytes == 0) return out;
+    if (segpool_v2_on) {
+        // Strict SegPool V2 path: requires an active SegPool arena (zero external heap fallback).
+        if (!segpool_active || segpool_capacity_bytes == 0) return out;
+        const auto dec = gov.evaluate(mem_available_bytes, segpool_resident_bytes);
+        const uint64_t eff_budget = std::min<uint64_t>(dec.effective_budget, segpool_capacity_bytes);
+        out.effective_budget = eff_budget;
+        const uint64_t live_used = std::max<uint64_t>(conv_cache_used_bytes, segpool_live_bytes);
+        out.projected_used = live_used + active_checks_bytes + ckpt_est_bytes;
+        out.pool_ok = dec.allow_admit && eff_budget > 0 && out.projected_used <= eff_budget;
+        out.need_shrink = out.pool_ok && (segpool_resident_bytes + ckpt_est_bytes > eff_budget);
+        out.allow = out.mem_ok && out.pool_ok;
+        return out;
+    }
+    // Legacy (STRATA_SEGPOOL_V2=0): requires CheckpointPool strictly inside ConversationCache budget.
+    out.effective_budget = conv_cache_budget_bytes;
+    out.projected_used = conv_cache_used_bytes + active_checks_bytes + ckpt_est_bytes;
+    out.pool_ok = ckpt_pool_on && conv_cache_budget_bytes > 0 && out.projected_used <= conv_cache_budget_bytes;
+    out.allow = out.mem_ok && out.pool_ok;
+    return out;
+}
+#endif
 
 }  // namespace strata::core

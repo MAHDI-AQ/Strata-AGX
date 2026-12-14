@@ -1,6 +1,7 @@
 // src/q4lite/q4_mtp.cu - see q4_mtp.hpp.  The MTP layer on plain fp32 weights (BF16 on file, widened at load), the routed experts through KEXP's kernels (the sidecar's own
 // Section 3 / 4, layer_base 0), the attention through q4_attn (own KV cache and indexer state), and the greedy speculative loop.
 #include "q4_mtp.hpp"
+#include "strata/program/conv_cache.hpp"
 
 #include "q4_attn.hpp"
 #include "q4_bw.hpp"
@@ -1781,6 +1782,29 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
                     next_tok = dist.draw(rng);
                 }
+#ifdef STRATA_Q4_OPT
+                {
+                    static const bool mtp_stop_bound = [] {
+                        const char* a = std::getenv("STRATA_MERKLE_CACHE");
+                        const char* b = std::getenv("STRATA_MTP_STOP_BOUND");
+                        return (a && a[0] == '1' && a[1] == '\0') || (b && b[0] == '1' && b[1] == '\0');
+                    }();
+                    if (mtp_stop_bound && keep > 1) {
+                        int prod_tmp[17];
+                        for (int j = 0; j < keep - 1; ++j) prod_tmp[j] = win[1 + j];
+                        prod_tmp[keep - 1] = next_tok;
+                        auto is_eos_fn = [&](int t) {
+                            return std::find(eos_ids_.begin(), eos_ids_.end(), t) != eos_ids_.end();
+                        };
+                        const int bounded = strata::program::conv_cache::mtp_bounded_keep(
+                            keep, static_cast<int64_t>(limit - made), prod_tmp, is_eos_fn);
+                        if (bounded >= 1 && bounded < keep) {
+                            keep = bounded;
+                            next_tok = prod_tmp[keep - 1];
+                        }
+                    }
+                }
+#endif
                 if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
                 if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
             }
@@ -1822,6 +1846,29 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     next_tok = dist.draw(rng);
                 }
             }
+#ifdef STRATA_Q4_OPT
+            {
+                static const bool mtp_stop_bound = [] {
+                    const char* a = std::getenv("STRATA_MERKLE_CACHE");
+                    const char* b = std::getenv("STRATA_MTP_STOP_BOUND");
+                    return (a && a[0] == '1' && a[1] == '\0') || (b && b[0] == '1' && b[1] == '\0');
+                }();
+                if (mtp_stop_bound && keep > 1) {
+                    int prod_tmp[17];
+                    for (int j = 0; j < keep - 1; ++j) prod_tmp[j] = win[1 + j];
+                    prod_tmp[keep - 1] = next_tok;
+                    auto is_eos_fn = [&](int t) {
+                        return std::find(eos_ids_.begin(), eos_ids_.end(), t) != eos_ids_.end();
+                    };
+                    const int bounded = strata::program::conv_cache::mtp_bounded_keep(
+                        keep, static_cast<int64_t>(limit - made), prod_tmp, is_eos_fn);
+                    if (bounded >= 1 && bounded < keep) {
+                        keep = bounded;
+                        next_tok = prod_tmp[keep - 1];
+                    }
+                }
+            }
+#endif
             if (!eng_.spec_commit(keep, err)) return false;
             if (made + keep < limit) {
                 int nt[16], d1 = 0;

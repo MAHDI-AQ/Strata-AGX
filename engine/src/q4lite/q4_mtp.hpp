@@ -132,6 +132,7 @@ public:
     int drafter_pos() const { return mtp_pos_; }
     // host draft sources (q4_draft.hpp): off unless set (`--lookup`, `--num-draft`).  capacity: history tokens the suffix index holds (max context + slack)
     void set_lookup(const LookupCfg& cfg, size_t capacity);
+    void set_eos_ids(const std::vector<int>& eos) { eos_ids_ = eos; }
     const LookupCfg& lookup() const { return lk_; }
     // runs every window size 2..lookup().max_t once (eager, capture, launch) on the empty engine so that no request pays for graph capture; leaves engine and drafter empty
     bool warm(std::string& err);
@@ -142,6 +143,7 @@ private:
     int dr_[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float dconf_[8] = {1, 1, 1, 1, 1, 1, 1, 1};   // the draft head's top-1 probability of each draft of the next window
     int mtp_pos_ = 0;
+    std::vector<int> eos_ids_;
     LookupCfg lk_;
     std::unique_ptr<HostDrafter> hd_;
     std::unique_ptr<strata::spec::SuffixDrafter> halo_pld_;   // STRATA_HALO_Q4: 0-ms Zen 5 PLD suffix graft (N <= 16)

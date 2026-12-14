@@ -1,4 +1,8 @@
 #include "strata/core/conversation_snapshot.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/conversation_segment_pool.hpp"
+#include "strata/core/pinned_bounce_ring.hpp"
+#endif
 #include "strata/core/conversation_stage_guard.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/on_device.hpp"
@@ -287,6 +291,12 @@ void prefault_host_slab(void* p, size_t n) {
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     static const bool no_largepages = std::getenv("STRATA_NO_LARGEPAGES") != nullptr;
+#ifdef STRATA_Q4_OPT
+    if (segpool_v2_enabled()) {
+        // Phase 1A (STRATA_SEGPOOL_V2=1): strictly MADV_NOHUGEPAGE, NO_MLOCK.
+        (void) ::madvise(p, n, MADV_NOHUGEPAGE);
+    } else
+#endif
     if (!no_largepages) {
         if (nvme_persist && n >= (size_t(2) << 20)) {
             (void) ::madvise(p, n, MADV_HUGEPAGE);
@@ -371,11 +381,21 @@ DeviceDmaRing& device_dma_ring(int dev) {
 }
 
 bool dma_ring_d2h(int dev, uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
+#if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
+    if (segpool_v2_enabled()) {
+        return global_pinned_bounce_ring().d2h_paced(dev, dst_host, src_dev, n, error);
+    }
+#endif
     conversation_detail::DmaRingBatch batch(dev);
     return batch.enqueue_d2h(dst_host, src_dev, n, error) && batch.finish(error);
 }
 
 bool dma_ring_h2d(int dev, void* dst_dev, const uint8_t* src_host, size_t n, std::string& error) {
+#if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
+    if (segpool_v2_enabled()) {
+        return global_pinned_bounce_ring().h2d_paced(dev, 0, dst_dev, src_host, n, error);
+    }
+#endif
     DeviceDmaRing& r = device_dma_ring(dev);
     std::lock_guard<std::mutex> lk(r.mu);
     if (!r.ensure(dev)) return false;

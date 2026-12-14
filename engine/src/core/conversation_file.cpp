@@ -1,4 +1,7 @@
 #include "strata/core/conversation_file.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/progress.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1888,6 +1891,9 @@ bool parse_stage_meta(BufReader& rd, std::vector<StageMetaDesc>& out, const Sess
 }
 
 bool pwrite_all_fd(int fd, const uint8_t* p, size_t n, uint64_t off, std::string& err, SessionError& kind) {
+#ifdef STRATA_Q4_OPT
+    strata::core::progress_beat(); /* #9000 */
+#endif
 #ifdef _WIN32
     (void) fd; (void) p; (void) n; (void) off;
     err = "v2 POSIX O_DIRECT unsupported on Windows";

@@ -87,6 +87,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         int start = 0;
         if (!mm_req && s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
         if (start == 0) { E.reset(); s.fed = 0; }
+        if (spec) spec->set_eos_ids(cfg.eos);
         if (spec) spec->resume_at(start);
         s.tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);

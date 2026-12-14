@@ -13369,6 +13369,16 @@ bool Prefill::lm_q8_recv_slice(float* dev_R, const uint8_t* src_host, int64_t ro
     return true;
 }
 
+#ifdef STRATA_Q4_OPT
+bool Prefill::merkle_cache_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MERKLE_CACHE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+#endif
+
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
     return lm_run_with_handin(segs, depth, given_super, nullptr, err);
 }
@@ -14607,11 +14617,31 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                     std::fclose(f);
                                 }
                             }
+#ifdef STRATA_Q4_OPT
+                            if (on_chunk || on_stage_chunk || any_seg_cb || (merkle_cache_enabled() && on_merkle_boundary)) {
+#else
                             if (on_chunk || on_stage_chunk || any_seg_cb) {
+#endif
                                 lm_mid_ = c != last_seg0 && last_seg0 >= 0;
                                 if (sub.seg == 0) {
                                     if (on_stage_chunk && !lm_mid_ && !on_stage_chunk(p0 + T, err)) return false;
                                     if (on_chunk && !on_chunk(Rc, T, p0, err)) return false;
+#ifdef STRATA_Q4_OPT
+                                    if (merkle_cache_enabled() && on_merkle_boundary && !lm_mid_) {
+                                        const int64_t mdone = p0 + T;
+                                        const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
+                                        bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
+                                        if (!at_boundary && !merkle_semantic_roots.empty()) {
+                                            for (int64_t sr : merkle_semantic_roots)
+                                                if (sr == mdone) { at_boundary = true; break; }
+                                        }
+                                        if (at_boundary) {
+                                            const bool fbit = inflight_base_capture != nullptr &&
+                                                              inflight_base_capture->exchange(false, std::memory_order_acq_rel);
+                                            if (!on_merkle_boundary(mdone, fbit, err)) return false;
+                                        }
+                                    }
+#endif
                                 }
                                 if (sgm.on_seg_chunk || (last_stage && sgm.on_seg_rows)) {
                                     std::vector<int32_t> tokb((size_t) T);
@@ -15613,6 +15643,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (sub.seg == 0) {   // (the reports are the first prompt's; the others only fill their sessions)
                             if (on_stage_chunk && !lm_mid_ && !on_stage_chunk(p0 + T, err)) return false;
                             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
+#ifdef STRATA_Q4_OPT
+                            if (merkle_cache_enabled() && on_merkle_boundary && !lm_mid_) {
+                                const int64_t mdone = p0 + T;
+                                const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
+                                bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
+                                if (!at_boundary && !merkle_semantic_roots.empty()) {
+                                    for (int64_t sr : merkle_semantic_roots)
+                                        if (sr == mdone) { at_boundary = true; break; }
+                                }
+                                if (at_boundary) {
+                                    const bool fbit = inflight_base_capture != nullptr &&
+                                                      inflight_base_capture->exchange(false, std::memory_order_acq_rel);
+                                    if (!on_merkle_boundary(mdone, fbit, err)) return false;
+                                }
+                            }
+#endif
                         }
                         // The batch-admit callbacks report EVERY segment, once per emitted sub-chunk.  Both callbacks
                         // take int32 ids while `Seg::tokens` is int64_t: convert explicitly (a reinterpret_cast would

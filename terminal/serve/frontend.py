@@ -684,8 +684,19 @@ def tool_arguments(raw, declared=None) -> dict:
     conversation (#510)."""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}
+    def _maybe_sort_args(d: dict) -> dict:
+        if os.environ.get("STRATA_CANONICAL_TOOLS", "0").strip() != "1":
+            return d
+        def _rec(v):
+            if isinstance(v, dict):
+                return {k: _rec(v[k]) for k in sorted(v.keys(), key=str)}
+            if isinstance(v, list):
+                return [_rec(x) for x in v]
+            return v
+        return _rec(d)
+
     if isinstance(raw, dict):
-        return raw
+        return _maybe_sort_args(raw)
     if isinstance(raw, str):
         try:
             value = json.loads(raw)
@@ -693,9 +704,9 @@ def tool_arguments(raw, declared=None) -> dict:
             if declared is None or "arguments" not in declared:
                 cut = cut_arguments(raw)
                 if cut is not None:
-                    return cut
+                    return _maybe_sort_args(cut)
             return {"arguments": raw}
-        return value if isinstance(value, dict) else {"arguments": raw}
+        return _maybe_sort_args(value) if isinstance(value, dict) else {"arguments": raw}
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
@@ -774,6 +785,20 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
+        elif (
+            role == "assistant"
+            and os.environ.get("STRATA_CANONICAL_TOOLS", "0").strip() == "1"
+            and isinstance(out.get("content"), str)
+        ):
+            _sc = out["content"].lstrip()
+            if _sc.startswith("<think>") and "</think>" in _sc:
+                _ti = _sc.index("<think>") + len("<think>")
+                _tj = _sc.index("</think>")
+                _rest = _sc[_tj + len("</think>"):]
+                if _rest.startswith("\n") and not _rest.startswith("\n\n"):
+                    _rest = _rest[1:]
+                out["reasoning_content"] = _sc[_ti:_tj]
+                out["content"] = _rest
         if m.get("tool_calls"):
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):

@@ -316,18 +316,18 @@ class NvmeReaper:
             int(high_bytes)
             if high_bytes is not None
             else (
-                env_int("STRATA_NVME_HIGH_BYTES", 700 * _GIB)
+                env_int("STRATA_NVME_HIGH_BYTES", 200 * _GIB)
                 if os.environ.get("STRATA_NVME_HIGH_BYTES", "").strip()
-                else env_int("STRATA_NVME_HIGH_GIB", 700) * _GIB
+                else env_int("STRATA_NVME_HIGH_GIB", 200) * _GIB
             )
         )
         self.low_bytes = (
             int(low_bytes)
             if low_bytes is not None
             else (
-                env_int("STRATA_NVME_LOW_BYTES", 600 * _GIB)
+                env_int("STRATA_NVME_LOW_BYTES", 180 * _GIB)
                 if os.environ.get("STRATA_NVME_LOW_BYTES", "").strip()
-                else env_int("STRATA_NVME_LOW_GIB", 600) * _GIB
+                else env_int("STRATA_NVME_LOW_GIB", 180) * _GIB
             )
         )
         self.min_free_bytes = (
@@ -375,13 +375,21 @@ class NvmeReaper:
         for sub in ("sessions", "bases", "tmp"):
             os.makedirs(os.path.join(self.root_dir, sub), exist_ok=True)
 
-    def sweep_tmp_orphans(self, now: float | None = None) -> int:
-        """Sweep dead-PID orphan files in <v2_root>/tmp/ without touching sessions/ or bases/."""
+    def sweep_tmp_orphans(self, now: float | None = None, *, min_tmp_age_sec: float | None = None) -> int:
+        """Sweep dead-PID or stale (mtime > 30m) orphan *.tmp files in <v2_root>/tmp/
+        using .shard.lock + flock + fstat inode guard (zero race with live O_DIRECT writers)."""
         tmp_dir = os.path.join(self.root_dir, "tmp")
         if not os.path.isdir(tmp_dir):
             return 0
         swept = 0
         cur = time.time() if now is None else now
+        if min_tmp_age_sec is not None:
+            min_age_sec = float(min_tmp_age_sec)
+        elif "STRATA_NVME_TMP_MIN_AGE_SEC" in os.environ:
+            min_age_sec = env_float("STRATA_NVME_TMP_MIN_AGE_SEC", 1800.0)
+        else:
+            min_age_sec = env_float("STRATA_NVME_TMP_ORPHAN_AGE_S", 1800.0)  # 30 minutes
+        shard_lock = os.path.join(tmp_dir, ".shard.lock")
         try:
             with os.scandir(tmp_dir) as it:
                 for entry in it:
@@ -390,28 +398,39 @@ class NvmeReaper:
                     try:
                         if not entry.is_file(follow_symlinks=False):
                             continue
+                        st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
+                    age = cur - float(st.st_mtime)
                     head = entry.name.split("_", 1)[0]
                     remove = False
+                    verify_before = None
                     if head.isdigit():
                         pid = int(head)
                         if not self._pid_alive(pid):
-                            remove = True
-                    else:
-                        # Non-PID tmp orphan older than 1 hour.
-                        try:
-                            st = entry.stat(follow_symlinks=False)
-                            if cur - st.st_mtime > 3600.0:
+                            if min_tmp_age_sec is not None:
+                                if age >= min_age_sec:
+                                    remove = True
+                                    verify_before = cur - min_age_sec
+                            else:
                                 remove = True
-                        except OSError:
-                            continue
+                    elif age >= min_age_sec:
+                        remove = True
+                        verify_before = cur - min_age_sec
                     if remove:
-                        try:
-                            os.unlink(entry.path)
+                        cat = NvmeCatalogEntry(
+                            key=entry.name,
+                            kind="tmp",
+                            path=entry.path,
+                            shard_dir=tmp_dir,
+                            shard_lock_path=shard_lock,
+                            name=entry.name,
+                            size=int(st.st_size),
+                            mtime=float(st.st_mtime),
+                            ino=int(st.st_ino),
+                        )
+                        if self._safe_unlink(cat, verify_expired_before=verify_before):
                             swept += 1
-                        except OSError:
-                            pass
         except OSError:
             pass
         return swept
