@@ -1744,15 +1744,56 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 }
             }
         }
+#ifdef STRATA_Q4_OPT
+        static const bool mtp_stop_bound_greedy = [] {
+            const char* a = std::getenv("STRATA_MERKLE_CACHE");
+            const char* b = std::getenv("STRATA_MTP_STOP_BOUND");
+            return (a && a[0] == '1' && a[1] == '\0') || (b && b[0] == '1' && b[1] == '\0');
+        }();
+        if (mtp_stop_bound_greedy && !sampled && N > 1) {
+            // #9255: Truncate the speculative window before any EOS draft or max_tokens limit so the
+            // greedy graph never executes or commits a post-EOS/post-limit row into GPU GDN/KV state.
+            int cap_n = std::min<int>(N, std::max<int>(1, static_cast<int>(limit - made)));
+            for (int j = 0; j < cap_n - 1; ++j) {
+                if (std::find(eos_ids_.begin(), eos_ids_.end(), win[1 + j]) != eos_ids_.end()) {
+                    cap_n = j + 1;
+                    break;
+                }
+            }
+            if (cap_n < N) {
+                N = cap_n;
+                if (src == kSrcMtp) mtp_used = std::min(mtp_used, N - 1);
+            }
+        }
+        const bool use_graph_step = use_graph && (!mtp_stop_bound_greedy || (N >= 2 && eng_.window_ok(N)));
+#else
+        const bool use_graph_step = use_graph;
+#endif
         const int nd = N - 1;
         int keep = 1, next_tok = -1;
-        if (use_graph) {
+        if (use_graph_step) {
             if (!sampled) {
                 if (!eng_.spec_launch(win, N, err)) return false;
                 if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
                 keep = rep[0];
                 if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
                 next_tok = rep[keep];   // the target's token of window row keep - 1
+#ifdef STRATA_Q4_OPT
+                if (mtp_stop_bound_greedy && keep > 1) {
+                    int prod_tmp[17];
+                    for (int j = 0; j < keep - 1; ++j) prod_tmp[j] = win[1 + j];
+                    prod_tmp[keep - 1] = next_tok;
+                    auto is_eos_fn = [&](int t) {
+                        return std::find(eos_ids_.begin(), eos_ids_.end(), t) != eos_ids_.end();
+                    };
+                    const int bounded = strata::program::conv_cache::mtp_bounded_keep(
+                        keep, static_cast<int64_t>(limit - made), prod_tmp, is_eos_fn);
+                    if (bounded >= 1 && bounded < keep) {
+                        keep = bounded;
+                        next_tok = prod_tmp[keep - 1];
+                    }
+                }
+#endif
                 if (st && src == kSrcMtp) {
                     const int lim_t = std::min<int>(std::min<int>(keep - 1, mtp_used - 1), 7);
                     for (int j = 0; j <= lim_t; ++j) st->tried[j]++;

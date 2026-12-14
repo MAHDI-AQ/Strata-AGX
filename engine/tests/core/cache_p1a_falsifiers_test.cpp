@@ -342,7 +342,7 @@ void test_f5_segpool_iopins_and_delta_v2(const std::filesystem::path& scratch_di
         req1.token_count = toks_turn1.size();
 
         const auto c1 = nvme_delta_v2_commit(req1);
-        check(c1.ok && c1.slot_written == 1 && c1.qsa_chunks_appended == 2 && c1.bytes_written_qsa == 2 * chunk_bytes,
+        check(c1.ok && c1.slot_written == 1 && c1.qsa_chunks_appended == 2 && c1.bytes_written_qsa == kDeltaV2SlotHeaderBytes + 2 * chunk_bytes,
               "F5: Turn 1 O_DIRECT append (2 x 400 KiB chunks -> Slot 1)");
         std::printf("[F5] Turn 1 O_DIRECT used_direct=%d qsa_bytes=%llu gdn_bytes=%llu\n",
                     c1.used_direct ? 1 : 0, (unsigned long long) c1.bytes_written_qsa, (unsigned long long) c1.bytes_written_gdn);
@@ -555,16 +555,96 @@ void test_prompt_ckpt_segpool_v2_wiring() {
 #endif
 }
 
-int main() {
-    std::filesystem::path scratch = "/srv/lab/scratch/cache_p1a_unit_test";
-    std::error_code ec;
-    if (!std::filesystem::exists("/srv/lab/scratch", ec)) {
-        scratch = std::filesystem::temp_directory_path(ec) / "cache_p1a_unit_test";
+void test_qsa_delta_integrity_and_pin_shrink_race(const std::filesystem::path& scratch_dir) {
+    // 1. Concurrent pin_io() vs shrink() on a shared 2 MiB extent (zero MADV_DONTNEED-while-pinned violations)
+    {
+        strata::core::SegmentPool pool(strata::core::segment_pool_os_v2(), size_t(16) << 20);
+        check(pool.active(), "P1-race: SegPool active");
+        void* a = pool.allocate(size_t(512) << 10);
+        void* b = pool.allocate(size_t(512) << 10);
+        check(a && b, "P1-race: two 512 KiB allocations on shared 2 MiB extent");
+        pool.deallocate(b, size_t(512) << 10);
+        std::atomic<bool> stop{false};
+        std::thread shrinker([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                (void) pool.shrink(size_t(2) << 20);
+                void* tmp = pool.allocate(size_t(512) << 10);
+                if (tmp) pool.deallocate(tmp, size_t(512) << 10);
+            }
+        });
+        for (int i = 0; i < 2000; ++i) {
+            strata::core::SegmentPool::IoExtentPin pin(&pool, a, size_t(512) << 10);
+            check(pin.active(), "P1-race: pin active");
+        }
+        stop.store(true, std::memory_order_release);
+        shrinker.join();
+        pool.deallocate(a, size_t(512) << 10);
+        check(pool.madv_dontneed_while_pinned_violations() == 0,
+              "P1-race: zero MADV_DONTNEED-while-pinned violations under concurrent pin_io()/shrink()");
     }
+    // 2. .qsa.delta corruption rejection (CRC32C + magic/header) & shard_lock_path on restore
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(scratch_dir, ec);
+        const std::string pfx = (scratch_dir / "qsa_integrity_test").string();
+        const std::string lock_p = (scratch_dir / ".shard.lock").string();
+        std::filesystem::remove(pfx + ".qsa.delta", ec);
+        std::filesystem::remove(pfx + ".gdn.slots", ec);
+        std::vector<uint8_t> c0(4096, 0x3Au);
+        std::vector<const uint8_t*> ptrs = {c0.data()};
+        std::vector<uint8_t> gdn(256, 0x11u);
+        std::vector<int32_t> toks(64, 7);
+        std::array<uint8_t, 32> sk{}; sk[0] = 0x55;
+        strata::core::DeltaV2CommitRequest req{};
+        req.base_path_prefix = pfx;
+        req.shard_lock_path = lock_p;
+        req.commit_seq = 1;
+        req.t_leaf = 64;
+        req.already_committed_chunks = 0;
+        req.qsa_chunk_bytes = 4096;
+        req.slot_bytes = 64 * 1024;
+        req.model_fp = 0x12345678ULL;
+        req.config_fp = 0x87654321ULL;
+        req.session_key = sk;
+        req.delta_qsa_chunks = &ptrs;
+        req.gdn_payload = gdn.data();
+        req.gdn_payload_bytes = gdn.size();
+        req.token_ids = toks.data();
+        req.token_count = toks.size();
+        auto cr = strata::core::nvme_delta_v2_commit(req);
+        check(cr.ok && cr.qsa_crc32c != 0, "P1-integrity: commit succeeds with non-zero qsa_crc32c");
+        auto rr_ok = strata::core::nvme_delta_v2_restore(pfx, req.model_fp, req.config_fp, &sk, req.slot_bytes, nullptr, lock_p);
+        check(rr_ok.ok && rr_ok.qsa_chunks_flat.size() == 4096 && rr_ok.qsa_chunks_flat[0] == 0x3Au,
+              "P1-integrity: locked restore succeeds on valid .qsa.delta");
+        // Corrupt a payload byte in .qsa.delta (at offset 4096 + 16)
+        {
+            std::FILE* f = std::fopen((pfx + ".qsa.delta").c_str(), "r+b");
+            check(f != nullptr, "P1-integrity: open qsa.delta for corruption test");
+            if (f) {
+                std::fseek(f, 4096 + 16, SEEK_SET);
+                uint8_t bad = 0xFF;
+                std::fwrite(&bad, 1, 1, f);
+                std::fclose(f);
+            }
+        }
+        auto rr_bad = strata::core::nvme_delta_v2_restore(pfx, req.model_fp, req.config_fp, &sk, req.slot_bytes, nullptr, lock_p);
+        check(!rr_bad.ok, "P1-integrity: corrupted .qsa.delta payload rejected by CRC32C");
+        std::filesystem::remove(pfx + ".qsa.delta", ec);
+        std::filesystem::remove(pfx + ".gdn.slots", ec);
+    }
+}
+
+int main() {
+    std::error_code ec;
+    const char* env_tmp = std::getenv("STRATA_TEST_TMPDIR");
+    std::filesystem::path scratch = (env_tmp && env_tmp[0])
+        ? (std::filesystem::path(env_tmp) / "cache_p1a_unit_test")
+        : (std::filesystem::temp_directory_path(ec) / "cache_p1a_unit_test");
     test_f2_gdn_32_bounce();
     test_f5_segpool_iopins_and_delta_v2(scratch);
     test_flat_ring_tbw_and_upstream_fixes();
     test_prompt_ckpt_segpool_v2_wiring();
+    test_qsa_delta_integrity_and_pin_shrink_race(scratch);
     std::printf("PASS: cache_p1a_falsifiers_test (%d checks)\n", g_checks);
     return 0;
 }

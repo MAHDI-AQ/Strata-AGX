@@ -5,7 +5,7 @@
 //     * FP32 -> BF16 via stateless Philox-4x32-10 Stochastic Rounding (SR) for mutable leaves
 //       (seeded by session_hash, turn_seq, layer_id, elem_idx -> unbiased E[SR(x)] = x, prevents RNE decay-stall),
 //       or RNE for write-once immutable base_cache_.
-//     * Exponent-Split (#909 audit fix):
+//     * Exponent-Split:
 //         exp8        = (bf16 >> 7) & 0xFF
 //         sign1_mant7 = ((bf16 >> 8) & 0x80) | (bf16 & 0x7F)
 //       Then LZ4-fast block compress each plane.

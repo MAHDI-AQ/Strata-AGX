@@ -14595,7 +14595,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     stats_.tokens += Sn;
                     stats_.chunks += nc;
                     const char* dump = std::getenv("STRATA_PREFILL_DUMP_R");
+#ifdef STRATA_Q4_OPT
+                    if (dump || on_chunk || on_stage_chunk || any_seg_cb || (merkle_cache_enabled() && on_merkle_boundary)) {
+#else
                     if (dump || on_chunk || on_stage_chunk || any_seg_cb) {
+#endif
                         if (cudaStreamSynchronize(cs) != cudaSuccess) {
                             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                             return false;
@@ -15634,7 +15638,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             std::fclose(f);
                         }
                     }
+#ifdef STRATA_Q4_OPT
+                    if (on_chunk || on_stage_chunk || any_seg_cb || (merkle_cache_enabled() && on_merkle_boundary)) {
+#else
                     if (on_chunk || on_stage_chunk || any_seg_cb) {
+#endif
                         if (cudaStreamSynchronize(cs) != cudaSuccess) {
                             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                             return false;

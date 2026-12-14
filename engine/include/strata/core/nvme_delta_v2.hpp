@@ -45,19 +45,6 @@ inline bool nvme_delta_v2_enabled() {
 #endif
 }
 
-/// Opt-in #9521 direct bounce-ring streaming spill switch (default OFF under STRATA_Q4_OPT).
-inline bool spill_stream_enabled() {
-#ifdef STRATA_Q4_OPT
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SPILL_STREAM");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
-#else
-    return false;
-#endif
-}
-
 inline constexpr uint32_t kDeltaV2AlignBytes      = 4096u;
 inline constexpr uint32_t kDeltaV2QsaChunkTokens  = 64u;
 inline constexpr uint32_t kDeltaV2QsaChunkBytesQ4 = 64u * 6400u;     // 409,600 B = 400 KiB = 100 x 4 KiB blocks
@@ -191,10 +178,10 @@ inline bool pread_all(int fd, void* buf, size_t n, uint64_t off, std::string& er
 
 struct ScopedShardLock {
     int fd = -1;
-    explicit ScopedShardLock(const std::string& lock_path) noexcept {
+    explicit ScopedShardLock(const std::string& lock_path, bool shared = false) noexcept {
         if (lock_path.empty()) return;
         fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (fd >= 0) (void) ::flock(fd, LOCK_EX);
+        if (fd >= 0) (void) ::flock(fd, shared ? LOCK_SH : LOCK_EX);
     }
     ~ScopedShardLock() {
         if (fd >= 0) {
@@ -208,6 +195,19 @@ struct ScopedShardLock {
 #endif
 
 }  // namespace delta_v2_detail
+
+/// 4 KiB-aligned header placed at offset 0 of `<session>.qsa.delta` (chunks start at offset 4096).
+struct alignas(64) QsaDeltaFileHeader {
+    char magic[8];                // "STRQSA02"
+    uint32_t version;             // 2
+    uint32_t flags;               // 0
+    uint64_t qsa_chunk_bytes;     // exact byte size of each 64-tok chunk (4 KiB multiple)
+    uint64_t model_fp;            // provenance binding
+    uint64_t config_fp;           // provenance binding
+    std::array<uint8_t, 32> session_key{};
+    uint32_t header_crc32c;       // CRC32C over header bytes with header_crc32c == 0
+    uint32_t reserved;
+};
 
 /// 4 KiB-aligned header placed at the start of each 48 MiB Ping-Pong GDN+tail slot (Slot 0 @ 0, Slot 1 @ slot_bytes).
 struct alignas(64) PingPongGdnSlotHeader {
@@ -228,8 +228,10 @@ struct alignas(64) PingPongGdnSlotHeader {
     uint64_t slot_bytes;          // stride between Slot 0 and Slot 1 (default 48 MiB)
     std::array<uint8_t, 32> session_key{};
     std::array<uint8_t, 32> parent_base_key{};
+    uint32_t qsa_crc32c;          // cumulative CRC32C over committed .qsa.delta chunks [0 .. committed_qsa_chunks)
     uint32_t payload_crc32c;      // CRC32C over the contiguous payload [4096 .. 4096 + total_payload_bytes)
     uint32_t header_crc32c;       // CRC32C over header bytes with header_crc32c == 0
+    uint32_t reserved;
 };
 
 struct DeltaV2CommitRequest {
@@ -260,6 +262,10 @@ struct DeltaV2CommitRequest {
     const int32_t* token_ids = nullptr;
     size_t token_count = 0;
 
+    // Optional running CRC32C over already_committed_chunks (if !has_prev_qsa_crc32c, recovered from prior slot header)
+    uint32_t prev_qsa_crc32c = 0;
+    bool has_prev_qsa_crc32c = false;
+
     // Cancel-on-resume atomics (#9521) checked between every 64-tok chunk & before Ping-Pong commit
     std::atomic<bool>* cancel = nullptr;
     std::atomic<bool>* cancel2 = nullptr;
@@ -271,6 +277,7 @@ struct DeltaV2CommitResult {
     bool cancelled = false;
     bool used_direct = false;
     uint32_t slot_written = 0;
+    uint32_t qsa_crc32c = 0;
     uint64_t qsa_chunks_appended = 0;
     uint64_t bytes_written_qsa = 0;
     uint64_t bytes_written_gdn = 0;
@@ -334,7 +341,40 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
     const std::string qsa_path = req.base_path_prefix + ".qsa.delta";
     const std::string gdn_path = req.base_path_prefix + ".gdn.slots";
 
-    // Step 1: Append ONLY new 64-tok QSA chunks [already_committed_chunks .. end) via O_DIRECT.
+    // Recover running CRC32C of already_committed_chunks when caller did not supply it explicitly.
+    uint32_t running_qsa_crc = req.has_prev_qsa_crc32c ? req.prev_qsa_crc32c : 0u;
+    if (req.already_committed_chunks > 0 && !req.has_prev_qsa_crc32c) {
+        bool pdir = false;
+        int pfd = delta_v2_detail::open_odirect_ro(gdn_path, pdir);
+        if (pfd >= 0) {
+            delta_v2_detail::Aligned4KBuf phbuf(kDeltaV2SlotHeaderBytes);
+            struct stat pst{};
+            if (phbuf.ptr && ::fstat(pfd, &pst) == 0) {
+                const uint64_t psz = static_cast<uint64_t>(pst.st_size);
+                uint64_t best_seq = 0;
+                for (uint32_t si = 0; si < 2; ++si) {
+                    const uint64_t poff = uint64_t(si) * req.slot_bytes;
+                    if (poff + kDeltaV2SlotHeaderBytes > psz) continue;
+                    std::string perr;
+                    if (!delta_v2_detail::pread_all(pfd, phbuf.ptr, kDeltaV2SlotHeaderBytes, poff, perr)) continue;
+                    PingPongGdnSlotHeader ph{};
+                    std::memcpy(&ph, phbuf.ptr, sizeof(ph));
+                    if (std::memcmp(ph.magic, "STRGDN02", 8) != 0 || ph.version != 2 || ph.commit_seq == 0) continue;
+                    const uint32_t scrc = ph.header_crc32c;
+                    ph.header_crc32c = 0;
+                    if (delta_v2_detail::crc32c(&ph, sizeof(ph)) != scrc) continue;
+                    if (ph.committed_qsa_chunks == req.already_committed_chunks && ph.commit_seq >= best_seq) {
+                        best_seq = ph.commit_seq;
+                        running_qsa_crc = ph.qsa_crc32c;
+                    }
+                }
+            }
+            ::close(pfd);
+        }
+    }
+
+    // Step 1: Append ONLY new 64-tok QSA chunks [already_committed_chunks .. end) via O_DIRECT,
+    // preceded by a 4 KiB-aligned QsaDeltaFileHeader at offset 0 for magic/provenance/session_key integrity.
     uint64_t total_chunks = req.already_committed_chunks;
     if (req.delta_qsa_chunks && !req.delta_qsa_chunks->empty()) {
         bool qsa_direct = false;
@@ -344,6 +384,51 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
             return res;
         }
         res.used_direct = qsa_direct;
+
+        delta_v2_detail::Aligned4KBuf qhdr_buf(kDeltaV2SlotHeaderBytes);
+        if (!qhdr_buf.ptr) {
+            ::close(qfd);
+            res.error = "nvme_delta_v2_commit: aligned QSA header alloc failed";
+            return res;
+        }
+        if (req.already_committed_chunks == 0) {
+            std::memset(qhdr_buf.ptr, 0, kDeltaV2SlotHeaderBytes);
+            QsaDeltaFileHeader qh{};
+            std::memcpy(qh.magic, "STRQSA02", 8);
+            qh.version = 2;
+            qh.flags = 0;
+            qh.qsa_chunk_bytes = req.qsa_chunk_bytes;
+            qh.model_fp = req.model_fp;
+            qh.config_fp = req.config_fp;
+            qh.session_key = req.session_key;
+            qh.header_crc32c = 0;
+            qh.header_crc32c = delta_v2_detail::crc32c(&qh, sizeof(qh));
+            std::memcpy(qhdr_buf.ptr, &qh, sizeof(qh));
+            if (!delta_v2_detail::pwrite_all(qfd, qhdr_buf.ptr, kDeltaV2SlotHeaderBytes, 0, res.error)) {
+                ::close(qfd);
+                return res;
+            }
+            res.bytes_written_qsa += kDeltaV2SlotHeaderBytes;
+        } else {
+            if (!delta_v2_detail::pread_all(qfd, qhdr_buf.ptr, kDeltaV2SlotHeaderBytes, 0, res.error)) {
+                ::close(qfd);
+                return res;
+            }
+            QsaDeltaFileHeader qh{};
+            std::memcpy(&qh, qhdr_buf.ptr, sizeof(qh));
+            const uint32_t saved_qcrc = qh.header_crc32c;
+            qh.header_crc32c = 0;
+            if (std::memcmp(qh.magic, "STRQSA02", 8) != 0 || qh.version != 2 ||
+                delta_v2_detail::crc32c(&qh, sizeof(qh)) != saved_qcrc ||
+                qh.qsa_chunk_bytes != req.qsa_chunk_bytes ||
+                qh.model_fp != req.model_fp || qh.config_fp != req.config_fp ||
+                qh.session_key != req.session_key) {
+                ::close(qfd);
+                res.error = "nvme_delta_v2_commit: existing qsa.delta header integrity/key mismatch";
+                return res;
+            }
+        }
+
         delta_v2_detail::Aligned4KBuf chunk_buf(static_cast<size_t>(req.qsa_chunk_bytes));
         if (!chunk_buf.ptr) {
             ::close(qfd);
@@ -365,17 +450,22 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
                 return res;
             }
             std::memcpy(chunk_buf.ptr, src_chunk, static_cast<size_t>(req.qsa_chunk_bytes));
-            const uint64_t file_off = (req.already_committed_chunks + i) * req.qsa_chunk_bytes;
+            const uint64_t file_off = kDeltaV2SlotHeaderBytes + (req.already_committed_chunks + i) * req.qsa_chunk_bytes;
             if (!delta_v2_detail::pwrite_all(qfd, chunk_buf.ptr, static_cast<size_t>(req.qsa_chunk_bytes), file_off, res.error)) {
                 ::close(qfd);
                 return res;
             }
+            running_qsa_crc = delta_v2_detail::crc32c_update(running_qsa_crc, src_chunk, static_cast<size_t>(req.qsa_chunk_bytes));
             ++res.qsa_chunks_appended;
             res.bytes_written_qsa += req.qsa_chunk_bytes;
             ++total_chunks;
             strata::core::progress_beat();  // #9000: write-progress beat on every 64-tok chunk!
         }
-        if (req.durable) (void) ::fdatasync(qfd);
+        if (req.durable && ::fdatasync(qfd) != 0) {
+            res.error = std::string("nvme_delta_v2_commit fdatasync qsa.delta failed: ") + std::strerror(errno);
+            ::close(qfd);
+            return res;
+        }
         ::close(qfd);
     }
 
@@ -450,6 +540,7 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
     hdr.slot_bytes = req.slot_bytes;
     hdr.session_key = req.session_key;
     hdr.parent_base_key = req.parent_base_key;
+    hdr.qsa_crc32c = running_qsa_crc;
     hdr.payload_crc32c = delta_v2_detail::crc32c(slot_buf.ptr + kDeltaV2SlotHeaderBytes, static_cast<size_t>(total_payload));
     hdr.header_crc32c = 0;
     hdr.header_crc32c = delta_v2_detail::crc32c(&hdr, sizeof(hdr));
@@ -478,12 +569,84 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
         strata::core::progress_beat();
     }
 
-    if (req.durable) (void) ::fdatasync(gfd);
+    if (req.durable && ::fdatasync(gfd) != 0) {
+        res.error = std::string("nvme_delta_v2_commit fdatasync gdn.slots failed: ") + std::strerror(errno);
+        ::close(gfd);
+        return res;
+    }
     ::close(gfd);
 
     res.ok = true;
     res.slot_written = slot_idx;
+    res.qsa_crc32c = running_qsa_crc;
     return res;
+#endif
+}
+
+/// Fast header probe of the newest CRC-valid Ping-Pong slot (under shared shard lock if supplied).
+inline bool nvme_delta_v2_probe(const std::string& base_path_prefix,
+                                uint64_t expected_model_fp,
+                                uint64_t expected_config_fp,
+                                const std::array<uint8_t, 32>* expected_session_key,
+                                PingPongGdnSlotHeader& out_hdr,
+                                std::string& error,
+                                uint64_t slot_bytes_hint = kDeltaV2PingPongSlotDef,
+                                const std::string& shard_lock_path = "") {
+#if defined(_WIN32)
+    (void) base_path_prefix; (void) expected_model_fp; (void) expected_config_fp;
+    (void) expected_session_key; (void) out_hdr; (void) slot_bytes_hint; (void) shard_lock_path;
+    error = "nvme_delta_v2 requires POSIX O_DIRECT";
+    return false;
+#else
+    delta_v2_detail::ScopedShardLock shard_lk(shard_lock_path, true);
+    const std::string gdn_path = base_path_prefix + ".gdn.slots";
+    bool gdn_direct = false;
+    int gfd = delta_v2_detail::open_odirect_ro(gdn_path, gdn_direct);
+    if (gfd < 0) {
+        error = std::string("nvme_delta_v2_probe open failed: ") + std::strerror(errno);
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(gfd, &st) != 0 || static_cast<uint64_t>(st.st_size) < kDeltaV2SlotHeaderBytes * 2) {
+        ::close(gfd);
+        error = "nvme_delta_v2_probe: gdn.slots too small";
+        return false;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+    delta_v2_detail::Aligned4KBuf hdr_buf(kDeltaV2SlotHeaderBytes);
+    if (!hdr_buf.ptr) { ::close(gfd); error = "alloc failed"; return false; }
+
+    PingPongGdnSlotHeader best{};
+    bool found = false;
+    auto probe_at = [&](uint64_t off) -> bool {
+        if (off + kDeltaV2SlotHeaderBytes > file_size) return false;
+        std::string perr;
+        if (!delta_v2_detail::pread_all(gfd, hdr_buf.ptr, kDeltaV2SlotHeaderBytes, off, perr)) return false;
+        PingPongGdnSlotHeader h{};
+        std::memcpy(&h, hdr_buf.ptr, sizeof(h));
+        if (std::memcmp(h.magic, "STRGDN02", 8) != 0 || h.version != 2 || h.commit_seq == 0) return false;
+        const uint32_t scrc = h.header_crc32c;
+        h.header_crc32c = 0;
+        if (delta_v2_detail::crc32c(&h, sizeof(h)) != scrc) return false;
+        if (expected_model_fp != 0 && h.model_fp != expected_model_fp) return false;
+        if (expected_config_fp != 0 && h.config_fp != expected_config_fp) return false;
+        if (expected_session_key != nullptr && h.session_key != *expected_session_key) return false;
+        if (h.gdn_payload_bytes + h.idx_tail_bytes + h.qsa_tail_bytes + h.tokens_bytes != h.total_payload_bytes) return false;
+        if (kDeltaV2SlotHeaderBytes + h.total_payload_bytes > h.slot_bytes) return false;
+        if (!found || h.commit_seq > best.commit_seq) { best = h; found = true; }
+        return true;
+    };
+    const bool s0 = probe_at(0);
+    const uint64_t stride = (s0 && best.slot_bytes >= kDeltaV2SlotHeaderBytes * 2)
+                                ? best.slot_bytes
+                                : (file_size >= slot_bytes_hint * 2 ? slot_bytes_hint : (file_size / 2));
+    if (stride >= kDeltaV2SlotHeaderBytes && (stride % kDeltaV2AlignBytes) == 0) {
+        (void) probe_at(stride);
+    }
+    ::close(gfd);
+    if (!found) { error = "nvme_delta_v2_probe: no valid slot header"; return false; }
+    out_hdr = best;
+    return true;
 #endif
 }
 
@@ -494,12 +657,16 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(const std::string& base_path_p
                                                   uint64_t expected_config_fp,
                                                   const std::array<uint8_t, 32>* expected_session_key = nullptr,
                                                   uint64_t slot_bytes_hint = kDeltaV2PingPongSlotDef,
-                                                  std::atomic<bool>* cancel = nullptr) {
+                                                  std::atomic<bool>* cancel = nullptr,
+                                                  const std::string& shard_lock_path = "") {
     DeltaV2RestoreResult res;
 #if defined(_WIN32)
+    (void) base_path_prefix; (void) expected_model_fp; (void) expected_config_fp;
+    (void) expected_session_key; (void) slot_bytes_hint; (void) cancel; (void) shard_lock_path;
     res.error = "nvme_delta_v2 requires POSIX O_DIRECT";
     return res;
 #else
+    delta_v2_detail::ScopedShardLock shard_lk(shard_lock_path, true);
     const std::string qsa_path = base_path_prefix + ".qsa.delta";
     const std::string gdn_path = base_path_prefix + ".gdn.slots";
 
@@ -633,7 +800,8 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(const std::string& base_path_p
     res.token_ids.resize(static_cast<size_t>(win.hdr.tokens_bytes / sizeof(int32_t)));
     if (win.hdr.tokens_bytes) std::memcpy(res.token_ids.data(), payload_raw.data() + off, static_cast<size_t>(win.hdr.tokens_bytes));
 
-    // Step 2: Read committed 64-tok QSA chunks [0 .. committed_qsa_chunks) via O_DIRECT.
+    // Step 2: Validate QsaDeltaFileHeader (magic/version/provenance/session_key/CRC32C) and read
+    // committed 64-tok QSA chunks [0 .. committed_qsa_chunks) via O_DIRECT with full CRC32C verification.
     if (win.hdr.committed_qsa_chunks > 0) {
         bool qsa_direct = false;
         int qfd = delta_v2_detail::open_odirect_ro(qsa_path, qsa_direct);
@@ -641,10 +809,32 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(const std::string& base_path_p
             res.error = std::string("nvme_delta_v2_restore open qsa.delta failed: ") + std::strerror(errno);
             return res;
         }
+        delta_v2_detail::Aligned4KBuf qhdr_buf(kDeltaV2SlotHeaderBytes);
+        if (!qhdr_buf.ptr) { ::close(qfd); res.error = "alloc failed"; return res; }
+        if (!delta_v2_detail::pread_all(qfd, qhdr_buf.ptr, kDeltaV2SlotHeaderBytes, 0, res.error)) {
+            ::close(qfd);
+            return res;
+        }
+        QsaDeltaFileHeader qh{};
+        std::memcpy(&qh, qhdr_buf.ptr, sizeof(qh));
+        const uint32_t saved_qcrc = qh.header_crc32c;
+        qh.header_crc32c = 0;
+        if (std::memcmp(qh.magic, "STRQSA02", 8) != 0 || qh.version != 2 ||
+            delta_v2_detail::crc32c(&qh, sizeof(qh)) != saved_qcrc ||
+            qh.qsa_chunk_bytes != win.hdr.qsa_chunk_bytes ||
+            qh.model_fp != win.hdr.model_fp || qh.config_fp != win.hdr.config_fp ||
+            qh.session_key != win.hdr.session_key) {
+            ::close(qfd);
+            res.error = "nvme_delta_v2_restore: qsa.delta header magic/CRC/key validation failed";
+            return res;
+        }
+        res.bytes_read += kDeltaV2SlotHeaderBytes;
+
         const uint64_t need_bytes = win.hdr.committed_qsa_chunks * win.hdr.qsa_chunk_bytes;
         res.qsa_chunks_flat.resize(static_cast<size_t>(need_bytes));
         delta_v2_detail::Aligned4KBuf cbuf(static_cast<size_t>(win.hdr.qsa_chunk_bytes));
         if (!cbuf.ptr) { ::close(qfd); res.error = "alloc failed"; return res; }
+        uint32_t calc_qsa_crc = 0u;
         for (uint64_t ci = 0; ci < win.hdr.committed_qsa_chunks; ++ci) {
             if (delta_v2_is_cancelled(cancel, nullptr)) {
                 ::close(qfd);
@@ -652,16 +842,22 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(const std::string& base_path_p
                 return res;
             }
             if (!delta_v2_detail::pread_all(qfd, cbuf.ptr, static_cast<size_t>(win.hdr.qsa_chunk_bytes),
-                                            ci * win.hdr.qsa_chunk_bytes, res.error)) {
+                                            kDeltaV2SlotHeaderBytes + ci * win.hdr.qsa_chunk_bytes, res.error)) {
                 ::close(qfd);
                 return res;
             }
+            calc_qsa_crc = delta_v2_detail::crc32c_update(calc_qsa_crc, cbuf.ptr, static_cast<size_t>(win.hdr.qsa_chunk_bytes));
             std::memcpy(res.qsa_chunks_flat.data() + ci * win.hdr.qsa_chunk_bytes, cbuf.ptr,
                         static_cast<size_t>(win.hdr.qsa_chunk_bytes));
             res.bytes_read += win.hdr.qsa_chunk_bytes;
             strata::core::progress_beat();
         }
         ::close(qfd);
+        if (calc_qsa_crc != win.hdr.qsa_crc32c) {
+            res.qsa_chunks_flat.clear();
+            res.error = "nvme_delta_v2_restore: qsa.delta payload CRC32C mismatch";
+            return res;
+        }
     }
 
     res.ok = true;

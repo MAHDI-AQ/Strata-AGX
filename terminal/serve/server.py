@@ -1884,6 +1884,17 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.merkle_h0_hex = ""
+                self.merkle_h0_bytes = None
+                for tok in f[2:]:
+                    if tok.startswith("merkle_h0="):
+                        hx = tok.split("=", 1)[1].strip()
+                        if len(hx) == 64:
+                            try:
+                                self.merkle_h0_bytes = bytes.fromhex(hx)
+                                self.merkle_h0_hex = hx
+                            except ValueError:
+                                pass
                 break
         loading.set()
         if self.max_context <= 0:
@@ -3362,7 +3373,7 @@ class StrataEngine:
                     if t is None:
                         continue
                     if t.cancel.is_set() or slot in cancelled_slots:
-                        self._release_base_singleflight(self, t.cancel)
+                        self._release_base_singleflight(self, t.cancel, ok=False)
                         if status != "1":
                             self._free_admit_slot(t)
                         self._set_admit_outcome(t, "cancel")
@@ -4046,7 +4057,9 @@ class StrataEngine:
                         cold_active += 1
 
             def _l_rem(entry) -> int:
-                plen_e = max(1, int(entry[0]))
+                eff_e = max(1, int(entry[0]))
+                prompt_e = entry[3] if len(entry) > 3 else None
+                full_e = len(prompt_e) if prompt_e is not None else eff_e
                 rq = entry[4] if len(entry) > 4 else None
                 cached = 0
                 if rq is not None:
@@ -4054,7 +4067,9 @@ class StrataEngine:
                         int(getattr(rq, "_strata_merkle_cached_tokens", 0) or 0),
                         int(getattr(rq, "_strata_nvme_hydrated_tokens", 0) or 0),
                     )
-                return max(1, plen_e - cached)
+                if cached > 0:
+                    return min(eff_e, max(1, full_e - cached))
+                return eff_e
 
             candidates = ordered
             if cold_active >= max_cold:
@@ -4957,6 +4972,8 @@ class StrataEngine:
                 self._tier2_shadow_delete(session_key)
             if status in ("HIT_RAM", "READY") and toks > 0:
                 setattr(cancel, "_strata_nvme_hydrated_tokens", toks)
+                if self._engine_nvme_flag("STRATA_MERKLE_CACHE", "0"):
+                    setattr(cancel, "_strata_merkle_cached_tokens", toks)
                 if reaper is not None:
                     if base_key and toks == base_len:
                         reaper.touch_key(base_key, is_base=True)
@@ -4965,14 +4982,45 @@ class StrataEngine:
                 return
 
             setattr(cancel, "_strata_nvme_hydrated_tokens", 0)
-            if base_key and base_len > 0 and len(prompt) > base_len and self._engine_nvme_flag("STRATA_BASE_PREFIX_CLONE", "0"):
+            merkle_on = self._engine_nvme_flag("STRATA_MERKLE_CACHE", "0")
+            if base_key and base_len > 0 and len(prompt) > base_len and (
+                self._engine_nvme_flag("STRATA_BASE_PREFIX_CLONE", "0") or merkle_on
+            ):
                 sf = getattr(self, "base_singleflight", None)
                 if sf is None:
                     sf = self.__dict__.setdefault("_base_singleflight", BasePrefixSingleflight())
-                if sf.try_acquire(base_key):
-                    setattr(cancel, "_strata_base_save_key", base_key)
-                    setattr(cancel, "_strata_base_save_len", base_len)
-                    setattr(cancel, "_strata_base_singleflight_owned", True)
+                if merkle_on:
+                    role, handle = sf.acquire_or_join(base_key, target_chunk=max(1, base_len // 2048))
+                    if role == "leader":
+                        setattr(cancel, "_strata_base_save_key", base_key)
+                        setattr(cancel, "_strata_base_save_len", base_len)
+                        setattr(cancel, "_strata_base_singleflight_owned", True)
+                    elif role == "follower" and handle is not None:
+                        # Singleflight follower: wait boundedly for leader to populate base_cache_, then
+                        # re-probe HIT_RAM so all followers enter one BADMIT cohort together!
+                        if handle.wait(timeout_s=15.0, cancel=cancel) and handle.cached_tokens > 0:
+                            st2, toks2 = self.nvme_pre_admit_hydrate(
+                                session_key,
+                                base_key=base_key,
+                                base_len=base_len,
+                                prompt_len=plen,
+                                expect_prefix_hash=p64,
+                                expect_hash64=expect_hash64,
+                                cancel=cancel,
+                                is_base_clone=True,
+                            )
+                            if st2 in ("HIT_RAM", "READY") and toks2 > 0:
+                                setattr(cancel, "_strata_nvme_hydrated_tokens", toks2)
+                                setattr(cancel, "_strata_merkle_cached_tokens", toks2)
+                                if reaper is not None:
+                                    reaper.touch_key(base_key, is_base=True)
+                                return
+                            setattr(cancel, "_strata_merkle_cached_tokens", int(handle.cached_tokens))
+                else:
+                    if sf.try_acquire(base_key):
+                        setattr(cancel, "_strata_base_save_key", base_key)
+                        setattr(cancel, "_strata_base_save_len", base_len)
+                        setattr(cancel, "_strata_base_singleflight_owned", True)
         finally:
             if leases is not None and hasattr(leases, "mark_hydrating") and session_key:
                 leases.mark_hydrating(session_key, False)
@@ -5007,13 +5055,17 @@ class StrataEngine:
         return (" " + " ".join(parts)) if parts else ""
 
     @staticmethod
-    def _release_base_singleflight(eng_or_self, cancel: threading.Event | None) -> None:
+    def _release_base_singleflight(eng_or_self, cancel: threading.Event | None, *, ok: bool = True) -> None:
         if cancel is None or not getattr(cancel, "_strata_base_singleflight_owned", False):
             return
         bkey = getattr(cancel, "_strata_base_save_key", "") or ""
+        blen = int(getattr(cancel, "_strata_base_save_len", 0) or 0)
         sf = getattr(eng_or_self, "base_singleflight", None) or eng_or_self.__dict__.get("_base_singleflight")
         if sf is not None and bkey:
-            sf.release(bkey)
+            if hasattr(sf, "finish_leader"):
+                sf.finish_leader(bkey, cached_tokens=blen if ok else 0, ok=ok)
+            else:
+                sf.release(bkey)
         setattr(cancel, "_strata_base_singleflight_owned", False)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -5582,7 +5634,7 @@ class StrataEngine:
                             break
                         return
         finally:
-            self._release_base_singleflight(self, cancel)
+            self._release_base_singleflight(self, cancel, ok=False)
             cancel._strata_admit_ticket = None      # no cohort ticket may outlive its leg
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
@@ -6123,7 +6175,7 @@ class StrataEngine:
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
         finally:
-            self._release_base_singleflight(self, cancel)
+            self._release_base_singleflight(self, cancel, ok=done)
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a
                 # write then raises ValueError) before it clears `proc` (None then) - the STOP has nobody to reach, and
@@ -12663,6 +12715,10 @@ def make_handler(svc: Service):
                         setattr(cancel, "_strata_base_len", binfo.root_len)
                         setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
                         setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
+                        if binfo.merkle_hashes:
+                            setattr(cancel, "_strata_merkle_hashes", binfo.merkle_hashes)
+                        if binfo.semantic_roots:
+                            setattr(cancel, "_strata_merkle_roots", binfo.semantic_roots)
                 _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
                 run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                    {t["name"] for t in extra}) if use_mcp else None
@@ -13160,6 +13216,10 @@ def make_handler(svc: Service):
                         setattr(cancel, "_strata_base_len", binfo.root_len)
                         setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
                         setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
+                        if binfo.merkle_hashes:
+                            setattr(cancel, "_strata_merkle_hashes", binfo.merkle_hashes)
+                        if binfo.semantic_roots:
+                            setattr(cancel, "_strata_merkle_roots", binfo.semantic_roots)
                 asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                               "reasoning.encrypted_content" in include, validator is not None)
                 if cancel is not None and sres is not None:
@@ -13257,6 +13317,10 @@ def make_handler(svc: Service):
                         setattr(cancel, "_strata_base_len", binfo.root_len)
                         setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
                         setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
+                        if binfo.merkle_hashes:
+                            setattr(cancel, "_strata_merkle_hashes", binfo.merkle_hashes)
+                        if binfo.semantic_roots:
+                            setattr(cancel, "_strata_merkle_roots", binfo.semantic_roots)
                 _debug_req("anthropic", req, messages, eff_tools, max_new, thinking, len(ids))
                 events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
                                           deferred=deferred)

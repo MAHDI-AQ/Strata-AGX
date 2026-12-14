@@ -312,22 +312,29 @@ class NvmeReaper:
     ) -> None:
         self.root_dir = root_dir or resolve_nvme_v2_dir()
         self.ttl_sec = float(ttl_sec) if ttl_sec is not None else float(env_int("STRATA_NVME_TTL_SEC", 604800))
+        _p1_watermarks = (
+            os.environ.get("STRATA_NVME_DELTA_V2", "0").strip() == "1"
+            or os.environ.get("STRATA_SEGPOOL_V2", "0").strip() == "1"
+            or os.environ.get("STRATA_MERKLE_CACHE", "0").strip() == "1"
+        )
+        _def_high_gib = 200 if _p1_watermarks else 700
+        _def_low_gib = 180 if _p1_watermarks else 600
         self.high_bytes = (
             int(high_bytes)
             if high_bytes is not None
             else (
-                env_int("STRATA_NVME_HIGH_BYTES", 200 * _GIB)
+                env_int("STRATA_NVME_HIGH_BYTES", _def_high_gib * _GIB)
                 if os.environ.get("STRATA_NVME_HIGH_BYTES", "").strip()
-                else env_int("STRATA_NVME_HIGH_GIB", 200) * _GIB
+                else env_int("STRATA_NVME_HIGH_GIB", _def_high_gib) * _GIB
             )
         )
         self.low_bytes = (
             int(low_bytes)
             if low_bytes is not None
             else (
-                env_int("STRATA_NVME_LOW_BYTES", 180 * _GIB)
+                env_int("STRATA_NVME_LOW_BYTES", _def_low_gib * _GIB)
                 if os.environ.get("STRATA_NVME_LOW_BYTES", "").strip()
-                else env_int("STRATA_NVME_LOW_GIB", 180) * _GIB
+                else env_int("STRATA_NVME_LOW_GIB", _def_low_gib) * _GIB
             )
         )
         self.min_free_bytes = (

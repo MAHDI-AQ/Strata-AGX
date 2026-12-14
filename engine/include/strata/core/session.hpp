@@ -38,6 +38,7 @@ struct SessionState {
     int32_t* gdn_bf16_parity = nullptr; ///< STRATA_QWEN4_GDN_STATE_BF16=1: per-layer ping-pong half selector (0 or 1)
     float* gdn_state_alt = nullptr;     ///< STRATA_QWEN4_GDN_T2_SKIP=1: per-layer FP32 ping-pong shadow state (borrowed from Verifier)
     int32_t* gdn_t2_parity = nullptr;   ///< STRATA_QWEN4_GDN_T2_SKIP=1: per-layer FP32 ping-pong selector (0 or 1, borrowed from Verifier)
+    int bounce_slot = 0;                ///< STRATA_SEGPOOL_V2=1: per-session slot index for PinnedBounceRing compute-retire fences
 #endif
     // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
     void* gdn_defer = nullptr;

@@ -1708,7 +1708,15 @@ def extract_base_prefix(
     def _build_merkle_and_roots(root_len_val: int) -> tuple[tuple[str, ...], tuple[int, ...]]:
         if not merkle_on:
             return (), ()
-        h0 = compute_merkle_h0(mfp)
+        eng_obj = getattr(svc, "engine", None)
+        eng_h0 = getattr(eng_obj, "merkle_h0_bytes", None)
+        if isinstance(eng_h0, (bytes, bytearray)) and len(eng_h0) == 32:
+            h0 = bytes(eng_h0)
+        else:
+            kv_tag = str(getattr(eng_obj, "kv_tag", "") or "kv_q4_0")
+            idx_tag = "qsa_idx_fp16" if os.environ.get("STRATA_QSA_IDX_FP16", "1").strip() == "1" else "qsa_idx_fp32"
+            abi_tag = str(getattr(eng_obj, "layer_split_abi", "") or "layer_split_abi_v1")
+            h0 = compute_merkle_h0(mfp, kv_tag=kv_tag, idx_tag=idx_tag, abi_tag=abi_tag)
         m_hashes = tuple(compute_merkle_ladder(h0, full_ids, MERKLE_CHUNK_TOKENS))
         sem_roots: list[int] = []
         if 256 <= root_len_val < len(full_ids):

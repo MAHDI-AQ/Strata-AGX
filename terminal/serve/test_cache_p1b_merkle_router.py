@@ -250,10 +250,13 @@ class TestPhase1BMerkleAndRouter(unittest.TestCase):
     def test_nvme_reaper_200_180_defaults_and_30m_tmp_sweep(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("STRATA_NVME_HIGH_BYTES", None)
-                os.environ.pop("STRATA_NVME_HIGH_GIB", None)
-                os.environ.pop("STRATA_NVME_LOW_BYTES", None)
-                os.environ.pop("STRATA_NVME_LOW_GIB", None)
+                for k in ("STRATA_NVME_HIGH_BYTES", "STRATA_NVME_HIGH_GIB", "STRATA_NVME_LOW_BYTES",
+                          "STRATA_NVME_LOW_GIB", "STRATA_NVME_DELTA_V2", "STRATA_SEGPOOL_V2", "STRATA_MERKLE_CACHE"):
+                    os.environ.pop(k, None)
+                reaper_def = NvmeReaper(root_dir=tmp)
+                self.assertEqual(reaper_def.high_bytes, 700 * (1 << 30))
+                self.assertEqual(reaper_def.low_bytes, 600 * (1 << 30))
+                os.environ["STRATA_MERKLE_CACHE"] = "1"
                 reaper = NvmeReaper(root_dir=tmp)
                 self.assertEqual(reaper.high_bytes, 200 * (1 << 30))
                 self.assertEqual(reaper.low_bytes, 180 * (1 << 30))

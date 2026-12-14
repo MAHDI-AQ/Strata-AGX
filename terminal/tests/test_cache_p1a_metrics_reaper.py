@@ -16,11 +16,19 @@ from serve import prometheus
 
 def test_reaper_watermarks_and_tmp_guard() -> None:
     with tempfile.TemporaryDirectory() as td:
-        for k in ("STRATA_NVME_HIGH_BYTES", "STRATA_NVME_HIGH_GIB", "STRATA_NVME_LOW_BYTES", "STRATA_NVME_LOW_GIB"):
+        for k in ("STRATA_NVME_HIGH_BYTES", "STRATA_NVME_HIGH_GIB", "STRATA_NVME_LOW_BYTES", "STRATA_NVME_LOW_GIB",
+                  "STRATA_NVME_DELTA_V2", "STRATA_SEGPOOL_V2", "STRATA_MERKLE_CACHE"):
             os.environ.pop(k, None)
-        reaper = NvmeReaper(root_dir=td, pid_alive_fn=lambda pid: pid == os.getpid())
-        assert reaper.high_bytes == 200 * _GIB, f"expected 200 GiB high, got {reaper.high_bytes}"
-        assert reaper.low_bytes == 180 * _GIB, f"expected 180 GiB low, got {reaper.low_bytes}"
+        reaper_def = NvmeReaper(root_dir=td, pid_alive_fn=lambda pid: pid == os.getpid())
+        assert reaper_def.high_bytes == 700 * _GIB, f"default-0 expected 700 GiB high, got {reaper_def.high_bytes}"
+        assert reaper_def.low_bytes == 600 * _GIB, f"default-0 expected 600 GiB low, got {reaper_def.low_bytes}"
+        os.environ["STRATA_NVME_DELTA_V2"] = "1"
+        try:
+            reaper = NvmeReaper(root_dir=td, pid_alive_fn=lambda pid: pid == os.getpid())
+            assert reaper.high_bytes == 200 * _GIB, f"opt-in expected 200 GiB high, got {reaper.high_bytes}"
+            assert reaper.low_bytes == 180 * _GIB, f"opt-in expected 180 GiB low, got {reaper.low_bytes}"
+        finally:
+            os.environ.pop("STRATA_NVME_DELTA_V2", None)
         reaper.ensure_dirs()
 
         tmp_dir = Path(td) / "tmp"

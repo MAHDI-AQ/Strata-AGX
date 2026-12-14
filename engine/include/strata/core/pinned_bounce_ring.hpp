@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include "strata/core/conversation_segment_pool.hpp"
+
 #include <string>
 #include <vector>
 
@@ -134,13 +136,42 @@ public:
         return true;
     }
 
+    struct ScopedDev {
+        int prev = -1;
+        bool restore = false;
+        bool ok = true;
+        explicit ScopedDev(int dev) {
+            const cudaError_t ge = cudaGetDevice(&prev);
+            const bool had_prev = (ge == cudaSuccess);
+            if (!had_prev) (void) cudaGetLastError();
+            if (!had_prev || prev != dev) {
+                if (cudaSetDevice(dev) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ok = false;
+                    return;
+                }
+                restore = had_prev && prev >= 0;
+            }
+        }
+        ~ScopedDev() {
+            if (restore) (void) cudaSetDevice(prev);
+        }
+        ScopedDev(const ScopedDev&) = delete;
+        ScopedDev& operator=(const ScopedDev&) = delete;
+    };
+
     /// Record compute retirement on ver (kind=0), ver_b (kind=1), or mtp (kind=2) stream for (dev, slot).
-    /// Eliminates WAR hazard where park_stream[g] H2D could overwrite live VRAM while compute/MTP kernels still run.
+    /// Eliminates RAW/WAR hazards between compute/MTP kernels and park_stream[dev] DMA.
     bool record_compute_retired(int dev, int slot, int kind, cudaStream_t compute_stream, std::string& error) {
         if (dev < 0 || static_cast<size_t>(dev) >= kMaxGpus ||
             slot < 0 || static_cast<size_t>(slot) >= kMaxSlots ||
             kind < 0 || static_cast<size_t>(kind) >= kComputeKinds) {
             return true;
+        }
+        ScopedDev sd(dev);
+        if (!sd.ok) {
+            error = "pinned bounce ring record_compute_retired cudaSetDevice failed";
+            return false;
         }
         if (!assert_not_capturing(compute_stream, error)) return false;
         GpuState& g = gpus_[static_cast<size_t>(dev)];
@@ -169,6 +200,11 @@ public:
         if (dev < 0 || static_cast<size_t>(dev) >= kMaxGpus ||
             slot < 0 || static_cast<size_t>(slot) >= kMaxSlots) {
             return true;
+        }
+        ScopedDev sd(dev);
+        if (!sd.ok) {
+            error = "pinned bounce ring wait_compute_retired cudaSetDevice failed";
+            return false;
         }
         GpuState& g = gpus_[static_cast<size_t>(dev)];
         std::lock_guard<std::mutex> lk(g.retire_mu);
@@ -215,31 +251,28 @@ public:
     }
 
     /// Paced D2H transfer through 1 coalesced pinned slab on park_stream[dev] -> unpinned dst_host (e.g. SegPool).
+    /// Waits on slot_compute_retired[dev][slot] (RAW fence) and pins SegPool extents via IoExtentPin.
     /// For {GPU0, GPU3}, paces slices <= 8 MiB under the shared X570 chipset-pair token so PP4 handoffs are never starved.
-    bool d2h_paced(int dev, void* dst_host, const void* src_dev, size_t bytes, std::string& error) {
+    bool d2h_paced(int dev, int slot, void* dst_host, const void* src_dev, size_t bytes, std::string& error) {
         if (bytes == 0) return true;
         if (!ensure_gpu(dev, error)) return false;
+        SegmentPool::IoExtentPin io_pin(segment_pool(), dst_host, bytes);
         GpuState& g = gpus_[static_cast<size_t>(dev)];
         std::lock_guard<std::mutex> gpu_lk(g.stream_mu);
+        ScopedDev sd(dev);
+        if (!sd.ok) {
+            error = "pinned bounce ring d2h cudaSetDevice failed";
+            return false;
+        }
         if (!assert_not_capturing(g.park_stream, error)) return false;
 
-        int prev = -1;
-        const bool had_prev = (cudaGetDevice(&prev) == cudaSuccess);
-        if (!had_prev) (void) cudaGetLastError();
-        if (!had_prev || prev != dev) {
-            if (cudaSetDevice(dev) != cudaSuccess) {
-                (void) cudaGetLastError();
-                error = "pinned bounce ring d2h cudaSetDevice failed";
-                return false;
-            }
-        }
+        bool ok = wait_compute_retired(dev, slot, g.park_stream, error);
+        if (!ok) return false;
 
         const size_t slab_idx = acquire_slab();
         uint8_t* slab = slab_ptr(slab_idx);
         const bool chipset_paced = is_chipset_x4_gpu(dev);
         const size_t max_chunk = chipset_paced ? std::min(cfg_.slab_bytes, cfg_.chipset_slice_bytes) : cfg_.slab_bytes;
-
-        bool ok = true;
         size_t off = 0;
         const auto* src_b = static_cast<const uint8_t*>(src_dev);
         auto* dst_b = static_cast<uint8_t*>(dst_host);
@@ -271,31 +304,30 @@ public:
         }
 
         release_slab(slab_idx);
-        if (had_prev && prev >= 0 && prev != dev) (void) cudaSetDevice(prev);
         return ok;
     }
 
+    bool d2h_paced(int dev, void* dst_host, const void* src_dev, size_t bytes, std::string& error) {
+        return d2h_paced(dev, 0, dst_host, src_dev, bytes, error);
+    }
+
     /// Paced H2D transfer from unpinned src_host (e.g. SegPool) through 1 coalesced pinned slab on park_stream[dev].
-    /// Waits on slot_compute_retired[dev][slot] (ver + ver_b + mtp) BEFORE launching H2D.
+    /// Pins SegPool extents via IoExtentPin and waits on slot_compute_retired[dev][slot] (ver + ver_b + mtp) BEFORE launching H2D.
     bool h2d_paced(int dev, int slot, void* dst_dev, const void* src_host, size_t bytes, std::string& error) {
         if (bytes == 0) return true;
         if (!ensure_gpu(dev, error)) return false;
+        SegmentPool::IoExtentPin io_pin(segment_pool(), src_host, bytes);
         GpuState& g = gpus_[static_cast<size_t>(dev)];
         std::lock_guard<std::mutex> gpu_lk(g.stream_mu);
+        ScopedDev sd(dev);
+        if (!sd.ok) {
+            error = "pinned bounce ring h2d cudaSetDevice failed";
+            return false;
+        }
         if (!assert_not_capturing(g.park_stream, error)) return false;
 
-        int prev = -1;
-        const bool had_prev = (cudaGetDevice(&prev) == cudaSuccess);
-        if (!had_prev) (void) cudaGetLastError();
-        if (!had_prev || prev != dev) {
-            if (cudaSetDevice(dev) != cudaSuccess) {
-                (void) cudaGetLastError();
-                error = "pinned bounce ring h2d cudaSetDevice failed";
-                return false;
-            }
-        }
-
         bool ok = wait_compute_retired(dev, slot, g.park_stream, error);
+        if (!ok) return false;
         const size_t slab_idx = acquire_slab();
         uint8_t* slab = slab_ptr(slab_idx);
         const bool chipset_paced = is_chipset_x4_gpu(dev);
@@ -332,7 +364,6 @@ public:
         }
 
         release_slab(slab_idx);
-        if (had_prev && prev >= 0 && prev != dev) (void) cudaSetDevice(prev);
         return ok;
     }
 
@@ -345,29 +376,54 @@ public:
 
     void shutdown() {
         std::lock_guard<std::mutex> lk(init_mu_);
+        int prev = -1;
+        const cudaError_t probe = cudaGetDevice(&prev);
+        const bool cuda_alive = (probe != cudaErrorCudartUnloading);
+        const bool had_prev = (probe == cudaSuccess);
+        if (probe != cudaSuccess && cuda_alive) (void) cudaGetLastError();
+
         for (size_t d = 0; d < kMaxGpus; ++d) {
             GpuState& g = gpus_[d];
+            bool has_res = (g.park_stream != nullptr || g.xfer_done != nullptr);
+            if (!has_res) {
+                for (size_t s = 0; s < kMaxSlots && !has_res; ++s)
+                    for (size_t k = 0; k < kComputeKinds; ++k)
+                        if (g.slot_retired[s][k] != nullptr) { has_res = true; break; }
+            }
+            if (!has_res) continue;
+            bool dev_ok = false;
+            if (cuda_alive) {
+                const cudaError_t se = cudaSetDevice(static_cast<int>(d));
+                dev_ok = (se == cudaSuccess);
+                if (!dev_ok && se != cudaErrorCudartUnloading) (void) cudaGetLastError();
+            }
             if (g.park_stream) {
-                (void) cudaStreamSynchronize(g.park_stream);
-                (void) cudaStreamDestroy(g.park_stream);
+                if (dev_ok) {
+                    (void) cudaStreamSynchronize(g.park_stream);
+                    (void) cudaStreamDestroy(g.park_stream);
+                }
                 g.park_stream = nullptr;
             }
             if (g.xfer_done) {
-                (void) cudaEventDestroy(g.xfer_done);
+                if (dev_ok) (void) cudaEventDestroy(g.xfer_done);
                 g.xfer_done = nullptr;
             }
             for (size_t s = 0; s < kMaxSlots; ++s) {
                 for (size_t k = 0; k < kComputeKinds; ++k) {
                     if (g.slot_retired[s][k]) {
-                        (void) cudaEventDestroy(g.slot_retired[s][k]);
+                        if (dev_ok) (void) cudaEventDestroy(g.slot_retired[s][k]);
                         g.slot_retired[s][k] = nullptr;
                         g.slot_retired_valid[s][k] = false;
                     }
                 }
             }
         }
+        if (cuda_alive && had_prev && prev >= 0) (void) cudaSetDevice(prev);
         for (auto& s : slabs_) {
-            if (s.ptr) { (void) cudaFreeHost(s.ptr); s.ptr = nullptr; }
+            if (s.ptr) {
+                if (cuda_alive) (void) cudaFreeHost(s.ptr);
+                s.ptr = nullptr;
+            }
             s.in_use = false;
         }
         slabs_.clear();
