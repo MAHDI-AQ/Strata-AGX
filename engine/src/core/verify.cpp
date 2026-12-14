@@ -7136,6 +7136,7 @@ bool Verifier::flush_pending_commit(std::string& err) {
     const auto it = dcommit_bm_.find(pending_dcommit_pkey_);
     if (it == dcommit_bm_.end() || it->second == nullptr) {
         pending_dcommit_ = false;
+        pending_dcommit_nrejects_ = 0;
         err = "verify: flush pending deferred commit without captured commit graph";
         return false;
     }
@@ -7146,6 +7147,7 @@ bool Verifier::flush_pending_commit(std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (cudaMemcpyAsync(d_commit_meta_, &h_commit_meta_ring_[cslot], sizeof(strata::kernels::BatchCommitMeta),
                         cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        pending_dcommit_nrejects_ = 0;
         err = "verify: flush pending commit metadata copy failed";
         return false;
     }
@@ -7241,7 +7243,9 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, s
                 if (!gdn_commit_layers_meta(d_commit_meta_, d_slot_gdn_table_, n_slots_table_, n_gdn_stage_, gdn0,
                                             R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
                                             (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_,
-                                            strata::core::q4_gdn_inline_commit(),
+                                            (d_gdn_t2_alt_pool_ != nullptr && d_gdn_t2_parity_pool_ != nullptr)
+                                                ? 2
+                                                : (strata::core::q4_gdn_inline_commit() ? 1 : 0),
                                             strata::core::q4_gdn_state_bf16_enabled())) {
                     rerr = "verify: graph collapse head commit requires gdn_commit_layers_meta";
                     ok = false;
@@ -8045,12 +8049,19 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     cudaError_t le = cudaSuccess;
     if (q4_graph_collapse_enabled()) {
         if (use_collapsed_batch_key(rows, S) && d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr) {
+            if (pending_dcommit_ && qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
+                // Frontier reject cleansing zeroes idx_tail[L_acc % idx_block ..) and KV [L_acc .. L_draft),
+                // so it must execute strictly after the deferred commit completes and strictly before the
+                // next window's record_window writes new KV cells starting at L_acc.
+                if (!flush_pending_commit(err)) return false;
+            }
             const int cslot = cmeta_ring_idx_;
             cmeta_ring_idx_ = (cmeta_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
             strata::kernels::BatchCommitMeta& cm = h_commit_meta_ring_[cslot];
             if (pending_dcommit_) {
                 cm = pending_dcommit_meta_;
                 pending_dcommit_ = false;
+                pending_dcommit_nrejects_ = 0;
             } else {
                 cm = {};
                 cm.n_runs = 0;
@@ -10530,6 +10541,27 @@ bool Verifier::prewarm_batch_group_graphs(int b_group, int t_max, bool deferred,
     if (!strata::core::qwen4_batch_group_graphs_enabled()) return true;
     if (slots_.empty() || d_batch_step_meta_ == nullptr) return true;
     const OnDevice on_device(device_);
+    size_t free_before = 0, total_before = 0;
+    const bool have_before = (cudaMemGetInfo(&free_before, &total_before) == cudaSuccess);
+    if (!have_before) (void) cudaGetLastError();
+    struct PrewarmVramGuard {
+        int dev;
+        size_t fb0;
+        bool active;
+        uint64_t delta = 0;
+        void record() {
+            if (!active) return;
+            active = false;
+            size_t fb1 = 0, tb1 = 0;
+            if (cudaMemGetInfo(&fb1, &tb1) == cudaSuccess && fb0 > fb1) {
+                delta = (uint64_t) (fb0 - fb1);
+                strata::core::qwen4_add_boot_prewarm_vram_bytes(dev, delta);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        ~PrewarmVramGuard() { record(); }
+    } vram_guard{device_, free_before, have_before};
     refresh_ar();
     set_batch_group_size(b_group);
     const int bg = std::max(1, b_group);
@@ -10571,8 +10603,10 @@ bool Verifier::prewarm_batch_group_graphs(int b_group, int t_max, bool deferred,
         }
         ++warmed;
     }
-    std::fprintf(stderr, "strata verify: batch-group prewarmed %d verify tiers + %d masked commit on CUDA%d (b_group=%d, s_cap=%d, deferred=%d)\n",
-                 warmed, commit_warmed ? 1 : 0, device_, bg, s_cap, use_deferred ? 1 : 0);
+    vram_guard.record();
+    std::fprintf(stderr, "strata verify: batch-group prewarmed %d verify tiers + %d masked commit on CUDA%d (b_group=%d, s_cap=%d, deferred=%d, vram_delta=%.1f MiB)\n",
+                 warmed, commit_warmed ? 1 : 0, device_, bg, s_cap, use_deferred ? 1 : 0,
+                 (double) vram_guard.delta / 1048576.0);
     return true;
 }
 #endif

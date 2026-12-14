@@ -4132,10 +4132,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #ifndef STRATA_Q4_OPT
                 const int64_t effective_reserve = std::max<int64_t>(w8_reserve_, STRATA_W8_AUTO_RESERVE_BYTES);
 #else
-                // When STRATA_QWEN4_SPLIT_HEAD_HOST=1 places peer_weights_ on this GPU, shift the W8 parity
-                // threshold by that exact offload size (clamped >= 800 MiB hard floor) so this GPU caches the
-                // exact same W8/W16 weight set as single-GPU-head baseline (0-ULP prefill parity).
-                const int64_t split_peer_offload = (int64_t) strata::core::qwen4_split_head_peer_vram_bytes(dev_);
+                // When STRATA_QWEN4_SPLIT_HEAD_HOST=1 places peer_weights_ on this GPU or
+                // STRATA_QWEN4_BATCH_GROUP_GRAPHS=1 prewarms CUDA graphs at boot, shift the W8 parity
+                // threshold by that exact VRAM delta (clamped >= 800 MiB hard floor) so this GPU caches the
+                // exact same W8/W16 weight set as baseline (0-ULP prefill parity).
+                const int64_t split_peer_offload =
+                    (int64_t) strata::core::qwen4_split_head_peer_vram_bytes(dev_) +
+                    (int64_t) strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
                 const int64_t shared_kv_saved = strata::core::qwen4_shared_kv_vram_saved_bytes(dev_);
                 const int64_t raw_reserve = std::max<int64_t>(w8_reserve_, STRATA_W8_AUTO_RESERVE_BYTES);
                 const int64_t base_effective_reserve = (split_peer_offload > 0)
@@ -4377,7 +4380,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     size_t fb = 0, tb = 0;
                     if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                         const int64_t z2_shared_kv_saved = strata::core::qwen4_shared_kv_vram_saved_bytes(dev_);
-                        const int64_t parity_kW8_z2 = std::max<int64_t>(kW8IReserve, kW8AutoReserve + z2_shared_kv_saved);
+                        const int64_t boot_offload_z2 =
+                            (int64_t) strata::core::qwen4_split_head_peer_vram_bytes(dev_) +
+                            (int64_t) strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
+                        const int64_t base_parity_kW8_z2 = (boot_offload_z2 > 0)
+                            ? std::max<int64_t>(800ll << 20, kW8AutoReserve - boot_offload_z2)
+                            : kW8AutoReserve;
+                        const int64_t parity_kW8_z2 = std::max<int64_t>(kW8IReserve, base_parity_kW8_z2 + z2_shared_kv_saved);
                         const bool in_zone2 = w8i_ignore_zone2_ || w8i_g3_active ||
                             (fb <= (size_t) total_bytes + (size_t) parity_kW8_z2);
                         const int64_t eff_w8i_reserve = w8i_ignore_zone2_
@@ -4433,7 +4442,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     size_t fb = 0, tb = 0;
                     if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                         const int64_t z2_shared_kv_saved = strata::core::qwen4_shared_kv_vram_saved_bytes(dev_);
-                        const int64_t parity_kW8_z2 = std::max<int64_t>(kW8IReserve, kW8AutoReserve + z2_shared_kv_saved);
+                        const int64_t boot_offload_z2 =
+                            (int64_t) strata::core::qwen4_split_head_peer_vram_bytes(dev_) +
+                            (int64_t) strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
+                        const int64_t base_parity_kW8_z2 = (boot_offload_z2 > 0)
+                            ? std::max<int64_t>(800ll << 20, kW8AutoReserve - boot_offload_z2)
+                            : kW8AutoReserve;
+                        const int64_t parity_kW8_z2 = std::max<int64_t>(kW8IReserve, base_parity_kW8_z2 + z2_shared_kv_saved);
                         const bool in_zone2 = w8i_ignore_zone2_ ||
                             (fb <= (size_t) bytes + (size_t) parity_kW8_z2);
                         const int64_t eff_w16_reserve = w8i_ignore_zone2_ ? (64ll << 20) : kW8IReserve;

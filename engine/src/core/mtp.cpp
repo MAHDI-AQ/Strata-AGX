@@ -4455,6 +4455,24 @@ bool MtpDrafter::prewarm_batch_slots(int b_group, std::string& err) {
     constexpr size_t kMinFreeBytes = 768ULL << 20;  // keep >= 768 MiB free VRAM headroom
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < kMinFreeBytes) return true;
+    struct PrewarmVramGuard {
+        int dev;
+        size_t fb0;
+        bool active;
+        uint64_t delta = 0;
+        void record() {
+            if (!active) return;
+            active = false;
+            size_t fb1 = 0, tb1 = 0;
+            if (cudaMemGetInfo(&fb1, &tb1) == cudaSuccess && fb0 > fb1) {
+                delta = (uint64_t) (fb0 - fb1);
+                strata::core::qwen4_add_boot_prewarm_vram_bytes(dev, delta);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        ~PrewarmVramGuard() { record(); }
+    } vram_guard{device_, free_b, true};
     if (!ensure_batch_mtp_buffers(err)) return false;
     if (!bm_indirect_ready_) return true;
     const int M = bm_max_t_;
@@ -4468,8 +4486,9 @@ bool MtpDrafter::prewarm_batch_slots(int b_group, std::string& err) {
         if (!capture_batch_slots_meta(t, M, exec, err)) return false;
         ++warmed;
     }
-    std::fprintf(stderr, "strata mtp: batch-group prewarmed %d 1D batch-slot graphs on CUDA%d (n_acc_tier=%d, bg_cap=%d)\n",
-                 warmed, device_, M, bg_cap);
+    vram_guard.record();
+    std::fprintf(stderr, "strata mtp: batch-group prewarmed %d 1D batch-slot graphs on CUDA%d (n_acc_tier=%d, bg_cap=%d, vram_delta=%.1f MiB)\n",
+                 warmed, device_, M, bg_cap, (double) vram_guard.delta / 1048576.0);
     return true;
 }
 #endif

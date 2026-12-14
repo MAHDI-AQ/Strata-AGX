@@ -81,6 +81,17 @@ void test_tiers_and_flags() {
     check(Verifier::batch_s_tier(49, 8) == 64, "tier(49, bg=8)==64");
     check(Verifier::batch_s_tier(64, 8) == 64, "tier(64, bg=8)==64");
 
+    // Boot prewarm VRAM accounting for W8 parity (use unused slot 15 + out-of-range bounds)
+    const uint64_t prev15 = strata::core::qwen4_boot_prewarm_vram_bytes(15);
+    strata::core::qwen4_add_boot_prewarm_vram_bytes(15, 18ull << 20);
+    strata::core::qwen4_add_boot_prewarm_vram_bytes(15, 4ull << 20);
+    check(strata::core::qwen4_boot_prewarm_vram_bytes(15) == prev15 + (22ull << 20),
+          "qwen4_boot_prewarm_vram_bytes accumulates across prewarm calls");
+    strata::core::qwen4_add_boot_prewarm_vram_bytes(-1, 1024);
+    strata::core::qwen4_add_boot_prewarm_vram_bytes(16, 1024);
+    check(strata::core::qwen4_boot_prewarm_vram_bytes(-1) == 0, "boot prewarm vram out-of-range low == 0");
+    check(strata::core::qwen4_boot_prewarm_vram_bytes(16) == 0, "boot prewarm vram out-of-range high == 0");
+
     std::printf("  [PASS] test_tiers_and_flags\n");
 }
 
