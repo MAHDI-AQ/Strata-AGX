@@ -130,6 +130,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, S
 bool conversation_sync_copy_stream(std::string& error);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 bool conversation_record_copy_event(void* ev, std::string& error);
+bool conversation_wait_copy_event(void* ev, std::string& error);
 #endif
 
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,

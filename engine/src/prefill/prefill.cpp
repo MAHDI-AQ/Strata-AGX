@@ -2085,6 +2085,7 @@ struct Prefill::Impl {
     bool ring_unpack_pending[Prefill::kMaxAsyncRingWins] = {};
     std::future<bool> ring_next_run[Prefill::kMaxAsyncRingWins];
     std::string ring_next_err[Prefill::kMaxAsyncRingWins];
+    cudaEvent_t ev_stage_done_order = nullptr;
 #endif
 #ifdef STRATA_WITH_LOOP
     float* hand_mp[2] = {};               // a cyclic split: the m_prev rows relayed beside them (set_cyclic)
@@ -2484,6 +2485,10 @@ void Prefill::release() {
         if (e) cudaEventDestroy(e);
     impl_->lm.ev_bf16_out_ext = nullptr;
     impl_->lm.ev_bf16_in_done_ext = nullptr;
+    if (impl_->ev_stage_done_order) {
+        cudaEventDestroy(impl_->ev_stage_done_order);
+        impl_->ev_stage_done_order = nullptr;
+    }
     for (int b = 0; b < kLmRingSlots; ++b) {
         if (impl_->lm.ev_h2d_consumed[b]) { cudaEventDestroy(impl_->lm.ev_h2d_consumed[b]); impl_->lm.ev_h2d_consumed[b] = nullptr; }
         impl_->lm.ev_h2d_consumed_recorded[b] = false;
@@ -5599,10 +5604,18 @@ bool Prefill::record_stage_done_events(void** evs, int max_stages, int& n_record
         Impl& m = *p->impl_;
         const core::OnDevice on_device(m.device);
         const cudaEvent_t ev = reinterpret_cast<cudaEvent_t>(evs[idx]);
-        if (m.copy != nullptr && m.cs != nullptr && m.lm.ev_done[0] != nullptr) {
-            // Ensure copy stream work (e.g. KV/handoff copies) precedes the done event on cs
-            if (cudaEventRecord(m.lm.ev_done[0], m.copy) != cudaSuccess ||
-                cudaStreamWaitEvent(m.cs, m.lm.ev_done[0], 0) != cudaSuccess) {
+        if (m.copy != nullptr && m.cs != nullptr) {
+            // Always order copy stream work (e.g. KV/handoff copies) before the done event on cs,
+            // even on cold run_impl paths where lm_prepare has not allocated m.lm.ev_done.
+            if (m.ev_stage_done_order == nullptr) {
+                if (cudaEventCreateWithFlags(&m.ev_stage_done_order, cudaEventDisableTiming) != cudaSuccess) {
+                    m.ev_stage_done_order = nullptr;
+                    err = std::string("prefill: stage done order event alloc failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            if (cudaEventRecord(m.ev_stage_done_order, m.copy) != cudaSuccess ||
+                cudaStreamWaitEvent((cudaStream_t) m.cs, m.ev_stage_done_order, 0) != cudaSuccess) {
                 err = std::string("prefill: stage done copy order failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -5615,6 +5628,17 @@ bool Prefill::record_stage_done_events(void** evs, int max_stages, int& n_record
         ++n_recorded;
     }
     return true;
+}
+
+void* Prefill::stage_copy_stream(int stage_idx) const {
+    if (stage_idx < 0) return nullptr;
+    int idx = 0;
+    for (const Prefill* p = this; p != nullptr; p = p->next_, ++idx) {
+        if (idx == stage_idx) {
+            return (p->impl_ != nullptr) ? static_cast<void*>(p->impl_->copy) : nullptr;
+        }
+    }
+    return nullptr;
 }
 #endif
 
@@ -12776,6 +12800,11 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why, int64_t max_super
     for (Prefill* p = this; p->next_ != nullptr; p = p->next_)
         if (p->next_run_.valid()) { why = "a layer split's chunk hand-off is in flight"; return 0; }
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    for (Prefill* p = this; p != nullptr; p = p->next_) {
+        if (p->impl_ != nullptr) p->impl_->lm.lm_ring_slot = 0;
+    }
+#endif
     for (Prefill* p = next_; p != nullptr; p = p->next_) {
         p->hand_in_ = nullptr;
         p->fp8_hand_in_ = nullptr;
@@ -14229,7 +14258,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             break;
         }
         const int lm_ring_n = noblock_sync ? kLmRingSlots : 2;
-        const int lm_out_slot = (int) (sci % (size_t) lm_ring_n);
+        const int lm_out_slot = (noblock_sync && given_super != nullptr)
+            ? (lb.lm_ring_slot % kLmRingSlots)
+            : (int) (sci % (size_t) lm_ring_n);
 #else
         const int lm_out_slot = (int) (sci & 1);
 #endif

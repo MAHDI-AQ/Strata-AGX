@@ -307,6 +307,8 @@ public:
     std::function<int()> active_decode_count_fn;
     /// Opt-in non-blocking sync: record per-stage prefill completion events across the stage chain (ordered after compute + copy).
     bool record_stage_done_events(void** evs, int max_stages, int& n_recorded, std::string& err);
+    /// Opt-in non-blocking sync: return the copy stream (`m.copy`) of stage `stage_idx` in the chain (or nullptr).
+    void* stage_copy_stream(int stage_idx) const;
 #endif
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").

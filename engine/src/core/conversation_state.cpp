@@ -892,8 +892,14 @@ bool conversation_record_copy_event(void* ev, std::string& error) {
     if (e != cudaSuccess) { error = std::string("conversation copy event: ") + cudaGetErrorString(e); return false; }
     return true;
 }
-#endif
+bool conversation_wait_copy_event(void* ev, std::string& error) {
+    if (ev == nullptr) { error = "conversation copy wait event: null event"; return false; }
+    const cudaError_t e = conversation_detail::wait_private_stream_event(reinterpret_cast<cudaEvent_t>(ev));
+    if (e != cudaSuccess) { error = std::string("conversation copy wait event: ") + cudaGetErrorString(e); return false; }
+    return true;
+}
 
+#endif
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
                                   const ModelGeometry& g, std::string& error, bool queued) {
     // conversation_checkpoint_save(from) + conversation_checkpoint_restore(to) without the host image, for two

@@ -5389,10 +5389,14 @@ class StrataEngine:
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         if not cont:
                             self._raise_if_closed_under(self._done_finish(), cancel)   # #6055
-                        if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
+                        if not cont and self._yielded is not None and self._yielded[0] == slot:
                             yielded_unsealed = True
-                            yielded_legs.append(self.last)
-                            continue                            # gave way: again once the shorter request is in
+                            if not cancel.is_set():
+                                yielded_legs.append(self.last)
+                                continue                            # gave way: again once the shorter request is in
+                            self._yielded = None
+                            self._release_base_singleflight(self, cancel)
+                            break
                         yielded_unsealed = False
                         self._release_base_singleflight(self, cancel)
                         break
@@ -5631,13 +5635,10 @@ class StrataEngine:
                     if yielded_unsealed and self._adaptive_byield_enabled():
                         # Opt-in adaptive BYIELD mid-yield abort hygiene: drop unsealed partial prefix state (no sealed checkpoint).
                         self._set_slot_held(slot, [])
-                        for _hook_name in ("_invalidate_unsealed_merkle", "_merkle_invalidate_slot"):
-                            _hook = getattr(self, _hook_name, None)
-                            if callable(_hook):
-                                try:
-                                    _hook(slot)
-                                except Exception:
-                                    pass
+                        sp_s = self._ensure_slot_prompt(slot)
+                        sp_s[slot] = []
+                        if self._yielded is not None and self._yielded[0] == slot:
+                            self._yielded = None
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
