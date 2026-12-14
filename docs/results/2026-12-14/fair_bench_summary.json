@@ -525,6 +525,20 @@
       "min_vram_free_mib": 771.0,
       "max_temp_c": 64.0,
       "http_5xx": 0
+    },
+    "w1_c8": {
+      "verdict": "PASS",
+      "goodput_qps": 1.6395,
+      "completed_qps": 1.6395,
+      "output_tok_s": 188.04,
+      "slo_attainment_pct": 100.0,
+      "slo_passed": 30,
+      "n_steady": 30,
+      "ttft_p50_ms": 132.26,
+      "ttft_p95_ms": 273.58,
+      "itl_p50_ms": 3.34,
+      "itl_p95_ms": 5.56,
+      "http_5xx": 0
     }
   },
   "aiperf_w1_w4_vanilla_320k": {
@@ -781,5 +795,14 @@
         "srv_pred_tok_s_median": null
       }
     }
+  },
+  "vanilla_paired": {
+    "git_sha": "c6957016d",
+    "aime2025": 73.33,
+    "aime2025_completed": 30,
+    "aime2025_total": 30,
+    "livecodebench": 58.25,
+    "livecodebench_completed": 400,
+    "livecodebench_total": 400
   }
 }
