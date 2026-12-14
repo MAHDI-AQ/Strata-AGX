@@ -19701,7 +19701,8 @@ int main(int argc, char** argv) {
                     return false;
                 for (int64_t j = 0; j < from.qsa_alloc; ++j) {
                     strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
+                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e,
+                                                            0, nullptr, from.bounce_slot))
                         return false;
                     if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
                     if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
@@ -19890,7 +19891,8 @@ int main(int argc, char** argv) {
                 }
                 for (int64_t j = 0; j < from.qsa_alloc; ++j) {
                     strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
+                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e,
+                                                            0, nullptr, from.bounce_slot))
                         return false;
                     if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
                     if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
@@ -19920,7 +19922,7 @@ int main(int argc, char** argv) {
                     strata::core::ConversationKv image;
                     if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
                         !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
-                                                            draft_geometry, upto, false, e) ||
+                                                            draft_geometry, upto, false, e, 0, nullptr, b + 1) ||
                         !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
                         cudaDeviceSynchronize() != cudaSuccess)
                         return false;

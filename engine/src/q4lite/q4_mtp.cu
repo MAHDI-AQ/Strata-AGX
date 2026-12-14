@@ -1750,28 +1750,49 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             const char* b = std::getenv("STRATA_MTP_STOP_BOUND");
             return (a && a[0] == '1' && a[1] == '\0') || (b && b[0] == '1' && b[1] == '\0');
         }();
-        if (mtp_stop_bound_greedy && !sampled && N > 1) {
+        bool use_plain_one = false;
+        bool use_graph_step = use_graph;
+        if (mtp_stop_bound_greedy && !sampled) {
             // #9255: Truncate the speculative window before any EOS draft or max_tokens limit so the
             // greedy graph never executes or commits a post-EOS/post-limit row into GPU GDN/KV state.
-            int cap_n = std::min<int>(N, std::max<int>(1, static_cast<int>(limit - made)));
-            for (int j = 0; j < cap_n - 1; ++j) {
-                if (std::find(eos_ids_.begin(), eos_ids_.end(), win[1 + j]) != eos_ids_.end()) {
-                    cap_n = j + 1;
-                    break;
-                }
-            }
-            if (cap_n < N) {
-                N = cap_n;
+            // When truncated to N == 1 or no supported speculative window width fits, execute a 1-token
+            // plain forward step rather than calling forward_spec(N < 2).
+            auto is_eos_win = [&](int t) {
+                return std::find(eos_ids_.begin(), eos_ids_.end(), t) != eos_ids_.end();
+            };
+            const auto plan = strata::program::conv_cache::mtp_plan_greedy_window(
+                N, static_cast<int64_t>(limit - made), win, use_graph, is_eos_win, win_cap_ok);
+            if (plan.n < N) {
+                N = plan.n;
                 if (src == kSrcMtp) mtp_used = std::min(mtp_used, N - 1);
             }
+            use_plain_one = (plan.kind == strata::program::conv_cache::MtpGreedyStepKind::PlainOne);
+            use_graph_step = (plan.kind == strata::program::conv_cache::MtpGreedyStepKind::GraphSpec);
         }
-        const bool use_graph_step = use_graph && (!mtp_stop_bound_greedy || (N >= 2 && eng_.window_ok(N)));
 #else
+        const bool use_plain_one = false;
         const bool use_graph_step = use_graph;
 #endif
         const int nd = N - 1;
         int keep = 1, next_tok = -1;
-        if (use_graph_step) {
+        if (use_plain_one) {
+            const int pos0 = eng_.pos();
+            int am0 = -1;
+            if (!eng_.forward(&win[0], 1, 1, nullptr, err, &am0)) return false;
+            keep = 1;
+            next_tok = am0;
+            const bool next_is_eos = std::find(eos_ids_.begin(), eos_ids_.end(), next_tok) != eos_ids_.end();
+            if (made + 1 < limit && !next_is_eos && eng_.pos() < eng_.opt.max_ctx) {
+                int d1 = 0;
+                if (!mtp_.step(eng_.streams_dev(), &next_tok, 1, pos0, &d1, err)) return false;
+                mtp_pos_ = eng_.pos();
+                dr_[0] = d1;
+                if (K > 1 && !mtp_.spec_prime(eng_.pos(), d1, dr_, err)) return false;
+                for (int j = 0; j < K; ++j) dconf_[j] = 1.0f;
+            } else {
+                mtp_pos_ = eng_.pos();
+            }
+        } else if (use_graph_step) {
             if (!sampled) {
                 if (!eng_.spec_launch(win, N, err)) return false;
                 if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;

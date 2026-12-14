@@ -655,7 +655,8 @@ size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t
 
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
-                          int64_t unchanged_tokens, size_t* reused_bytes) {
+                          int64_t unchanged_tokens, size_t* reused_bytes,
+                          int bounce_slot) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
@@ -714,7 +715,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
     int ring_dev = expected_dev;
     if (use_kv_ring && !stage_or_ring_enabled) (void) cudaGetDevice(&ring_dev);
-    conversation_detail::DmaRingBatch ring_batch(ring_dev);
+    conversation_detail::DmaRingBatch ring_batch(ring_dev, bounce_slot);
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
     std::vector<HostCopySpan> host_spans;
     for (size_t i = 0; i < dst.size(); ++i) {

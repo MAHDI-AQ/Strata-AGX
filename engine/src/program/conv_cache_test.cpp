@@ -282,6 +282,44 @@ int main() {
               "#9255 clamps committed window rows to remaining max_new");
         check(mtp_bounded_keep(4, 10, prod_ok, is_eos) == 4,
               "#9255 keeps full accepted window when no EOS and within remaining");
+
+        // Blocker 1 regression tests: mtp_plan_greedy_window must NEVER route N==1 (or unsupported graph N)
+        // to forward_spec (which aborts on N < 2); must select PlainOne (1-token eng_.forward) instead.
+        auto all_win_ok = [](int wn) { return wn >= 2 && wn <= 16; };
+        auto only_2_and_4_ok = [](int wn) { return wn == 2 || wn == 4; };
+        auto only_4_ok = [](int wn) { return wn == 4; };
+        const int32_t win_no_eos[] = {50, 101, 102, 103};
+        const int32_t win_eos_at_1[] = {50, 248046, 102, 103};
+        const int32_t win_eos_at_2[] = {50, 101, 248044, 103};
+        const int32_t win_eos_at_3[] = {50, 101, 102, 248046};
+
+        const auto p_rem1 = mtp_plan_greedy_window(4, 1, win_no_eos, true, is_eos, all_win_ok);
+        check(p_rem1.n == 1 && p_rem1.kind == MtpGreedyStepKind::PlainOne,
+              "limit - made == 1 plans PlainOne (never forward_spec(1))");
+
+        const auto p_eos1 = mtp_plan_greedy_window(4, 16, win_eos_at_1, true, is_eos, all_win_ok);
+        check(p_eos1.n == 1 && p_eos1.kind == MtpGreedyStepKind::PlainOne,
+              "win[1] == EOS plans PlainOne (never forward_spec(1))");
+
+        const auto p_eos1_eager = mtp_plan_greedy_window(4, 16, win_eos_at_1, false, is_eos, all_win_ok);
+        check(p_eos1_eager.n == 1 && p_eos1_eager.kind == MtpGreedyStepKind::PlainOne,
+              "win[1] == EOS in eager mode plans PlainOne (never forward_spec(1))");
+
+        const auto p_eos2 = mtp_plan_greedy_window(4, 16, win_eos_at_2, true, is_eos, only_2_and_4_ok);
+        check(p_eos2.n == 2 && p_eos2.kind == MtpGreedyStepKind::GraphSpec,
+              "win[2] == EOS truncates to N=2 GraphSpec when window_ok(2)");
+
+        const auto p_eos3_shrink = mtp_plan_greedy_window(4, 16, win_eos_at_3, true, is_eos, only_2_and_4_ok);
+        check(p_eos3_shrink.n == 2 && p_eos3_shrink.kind == MtpGreedyStepKind::GraphSpec,
+              "win[3] == EOS with !window_ok(3) shrinks cleanly to N=2 GraphSpec");
+
+        const auto p_eos3_plain = mtp_plan_greedy_window(4, 16, win_eos_at_3, true, is_eos, only_4_ok);
+        check(p_eos3_plain.n == 1 && p_eos3_plain.kind == MtpGreedyStepKind::PlainOne,
+              "win[3] == EOS with no smaller window_ok falls back to PlainOne (never forward_spec)");
+
+        const auto p_full = mtp_plan_greedy_window(4, 16, win_no_eos, true, is_eos, only_4_ok);
+        check(p_full.n == 4 && p_full.kind == MtpGreedyStepKind::GraphSpec,
+              "no EOS + sufficient remaining keeps full N=4 GraphSpec");
     }
 
 return g_fail ? 1 : 0;

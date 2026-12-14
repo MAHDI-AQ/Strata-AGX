@@ -388,7 +388,7 @@ bool dma_ring_d2h(int dev, int slot, uint8_t* dst_host, const void* src_dev, siz
 #else
     (void) slot;
 #endif
-    conversation_detail::DmaRingBatch batch(dev);
+    conversation_detail::DmaRingBatch batch(dev, slot);
     return batch.enqueue_d2h(dst_host, src_dev, n, error) && batch.finish(error);
 }
 
@@ -1173,7 +1173,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     for (size_t j = 0; j < layers; ++j) {
         const auto k0 = now();
         if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
-                                  unchanged, reused_bytes)) return false;
+                                  unchanged, reused_bytes, ss.bounce_slot)) return false;
         const double kt = ms(k0, now());
         kv_sum += kt; kv_max = std::max(kv_max, kt);
     }
@@ -1209,7 +1209,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // The draft's final cell may not have been computed when the output cap was
     // reached. Refresh that page even when the main prefix continued unchanged.
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
-                                       std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
+                                       std::max<int64_t>(0, unchanged - 1), reused_bytes, ss.bounce_slot)) return false;
     abandon.on = false;
     if (staged && !conversation_park_async_launch(error)) return false;
     if (staged) {
@@ -1546,7 +1546,7 @@ bool kv_park_ring_on() {
 #endif
 }
 
-DmaRingBatch::DmaRingBatch(int dev) noexcept : dev_(dev) {}
+DmaRingBatch::DmaRingBatch(int dev, int bounce_slot) noexcept : dev_(dev), bounce_slot_(bounce_slot) {}
 
 DmaRingBatch::~DmaRingBatch() {
     if (!locked_) return;
@@ -1604,7 +1604,7 @@ bool DmaRingBatch::enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n,
     if (n == 0) return true;
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
     if (segpool_v2_enabled()) {
-        return global_pinned_bounce_ring().d2h_paced(dev_, 0, dst_host, src_dev, n, error);
+        return global_pinned_bounce_ring().d2h_paced(dev_, bounce_slot_, dst_host, src_dev, n, error);
     }
 #endif
     if (!ensure_locked()) return false;

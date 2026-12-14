@@ -97,7 +97,69 @@ def test_metrics_export() -> None:
     print("OK: test_metrics_export")
 
 
+def test_delta_v2_sidecar_accounting_touch_ttl_lru() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        k1 = "a" * 64
+        k2 = "b" * 64
+        reaper = NvmeReaper(
+            root_dir=td,
+            ttl_sec=3600.0,
+            high_bytes=5000,
+            low_bytes=3000,
+            min_free_bytes=0,
+            touch_min_interval_sec=60.0,
+        )
+        reaper.ensure_dirs()
+        s1_dir = Path(td) / "sessions" / k1[:2]
+        s2_dir = Path(td) / "sessions" / k2[:2]
+        s1_dir.mkdir(parents=True, exist_ok=True)
+        s2_dir.mkdir(parents=True, exist_ok=True)
+
+        # Session k1: ONLY Delta V2 sidecars (.strsess.gdn.slots + .strsess.qsa.delta, no legacy .strsess)
+        f1_gdn = s1_dir / f"{k1}.strsess.gdn.slots"
+        f1_qsa = s1_dir / f"{k1}.strsess.qsa.delta"
+        f1_gdn.write_bytes(b"G" * 2048)
+        f1_qsa.write_bytes(b"Q" * 1500)
+
+        # Session k2: Delta V2 sidecars (newer, smaller)
+        f2_gdn = s2_dir / f"{k2}.strsess.gdn.slots"
+        f2_qsa = s2_dir / f"{k2}.strsess.qsa.delta"
+        f2_gdn.write_bytes(b"g" * 1200)
+        f2_qsa.write_bytes(b"q" * 1200)
+
+        now = time.time()
+        os.utime(f1_gdn, (now - 100, now - 100))
+        os.utime(f1_qsa, (now - 100, now - 100))
+        os.utime(f2_gdn, (now - 10, now - 10))
+        os.utime(f2_qsa, (now - 10, now - 10))
+
+        entries, total = reaper.scan_catalog()
+        assert len(entries) == 2, f"expected 2 grouped delta_v2 sessions, got {len(entries)}"
+        assert total == 2048 + 1500 + 1200 + 1200, f"expected 5948 bytes, got {total}"
+
+        # touch_key must work on Delta V2-only session keys
+        assert reaper.touch_key(k2, is_base=False, now=now), "touch_key must touch Delta V2 sidecars"
+
+        # LRU reaping (total=5948 > high=5000 -> reap oldest k1 down to <= low=3000)
+        stats = reaper.run_reap_pass(now=now)
+        assert stats["reaped_lru"] == 1, f"expected 1 LRU reap, got {stats}"
+        assert stats["reaped_bytes"] == 3548, f"expected 3548 reaped bytes, got {stats}"
+        assert stats["total_bytes"] == 2400, f"expected 2400 remaining bytes, got {stats}"
+        assert not f1_gdn.exists() and not f1_qsa.exists(), "both Delta V2 sidecars for k1 must be unlinked together"
+        assert f2_gdn.exists() and f2_qsa.exists(), "newer k2 sidecars must survive LRU"
+
+        # TTL reaping on k2
+        os.utime(f2_gdn, (now - 7200, now - 7200))
+        os.utime(f2_qsa, (now - 7200, now - 7200))
+        stats2 = reaper.run_reap_pass(now=now)
+        assert stats2["reaped_ttl"] == 1, f"expected 1 TTL reap, got {stats2}"
+        assert stats2["total_bytes"] == 0, f"expected 0 bytes after TTL reap, got {stats2}"
+        assert not f2_gdn.exists() and not f2_qsa.exists(), "TTL must reap both Delta V2 sidecars"
+    print("OK: test_delta_v2_sidecar_accounting_touch_ttl_lru")
+
+
 if __name__ == "__main__":
     test_reaper_watermarks_and_tmp_guard()
     test_metrics_export()
+    test_delta_v2_sidecar_accounting_touch_ttl_lru()
     print("PASS: test_cache_p1a_metrics_reaper")

@@ -544,4 +544,48 @@ inline int mtp_bounded_keep(int keep, int64_t remaining, const Token* produced, 
     return cap;
 }
 
+enum class MtpGreedyStepKind : int {
+    PlainOne = 0,   // 1-token eng_.forward(&win[0], 1, 1, ...) (never calls forward_spec(N < 2))
+    GraphSpec = 1,  // eng_.spec_launch(win, N) (N >= 2 && use_graph && window_ok(N))
+    EagerSpec = 2,  // eng_.forward_spec(win, N) (N >= 2 && !use_graph && eager_spec_ok(N))
+};
+
+struct MtpGreedyWindowPlan {
+    int n = 1;
+    MtpGreedyStepKind kind = MtpGreedyStepKind::PlainOne;
+};
+
+/// #9255 Greedy MTP stop-bound window planner: truncates `N` before any EOS draft in `win[1..N-1]`
+/// and within `remaining = limit - made`, then shrinks to a supported speculative window width
+/// (`window_ok` when `use_graph`, `eager_spec_ok` otherwise) or falls back cleanly to a 1-token
+/// plain step (`PlainOne`, never `forward_spec(N < 2)`).
+template <class Token, class IsEos, class WinCapOk>
+inline MtpGreedyWindowPlan mtp_plan_greedy_window(
+    int N, int64_t remaining, const Token* win, bool use_graph, IsEos is_eos, WinCapOk win_cap_ok) {
+    MtpGreedyWindowPlan plan;
+    if (N <= 1 || remaining <= 1 || win == nullptr) {
+        plan.n = 1;
+        plan.kind = MtpGreedyStepKind::PlainOne;
+        return plan;
+    }
+    int cap_n = std::min<int>(N, static_cast<int>(std::min<int64_t>(N, remaining)));
+    for (int j = 0; j < cap_n - 1; ++j) {
+        if (is_eos(win[1 + j])) {
+            cap_n = j + 1;
+            break;
+        }
+    }
+    while (cap_n >= 2 && !win_cap_ok(cap_n)) {
+        --cap_n;
+    }
+    if (cap_n < 2) {
+        plan.n = 1;
+        plan.kind = MtpGreedyStepKind::PlainOne;
+        return plan;
+    }
+    plan.n = cap_n;
+    plan.kind = use_graph ? MtpGreedyStepKind::GraphSpec : MtpGreedyStepKind::EagerSpec;
+    return plan;
+}
+
 }  // namespace strata::program::conv_cache

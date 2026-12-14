@@ -645,6 +645,204 @@ int main() {
     test_flat_ring_tbw_and_upstream_fixes();
     test_prompt_ckpt_segpool_v2_wiring();
     test_qsa_delta_integrity_and_pin_shrink_race(scratch);
+
+    // 3. Blocker 3 regression: SessionV2WriteOptions::stage_live_gdn_overrides writes compressed GDN
+    //    with ZERO KV deep-copy (live image KV pointers/bytes untouched, round-trip matches).
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(scratch, ec);
+        const std::string v2p = (scratch / "gdn_override_zero_copy.strsess").string();
+        std::filesystem::remove(v2p, ec);
+
+        strata::core::SavedConversation img{};
+        img.geometry = {64, 4, 2, 16, 128, 128, 4, 4, 4, 4, 0, 0, 0, 0};
+        img.layer_lo = 0;
+        img.layer_hi = 2;
+        img.live.ids = {10, 20, 30, 40};
+        img.live.used = 4;
+        img.live.gdn.assign(2048, 0x42u);
+        img.kv.resize(1);
+        img.kv[0].format = 1;
+        img.kv[0].cells = 4;
+        img.kv[0].heads = 2;
+        img.kv[0].head_dim = 16;
+        img.kv[0].page_size = 64;
+        img.kv[0].k.resize(512);
+        img.kv[0].v.resize(512);
+        (void) img.kv[0].k.visit(0, 512, [](uint8_t* p, size_t n, size_t) { std::memset(p, 0xAB, n); return true; });
+        (void) img.kv[0].v.visit(0, 512, [](uint8_t* p, size_t n, size_t) { std::memset(p, 0xCD, n); return true; });
+
+        std::vector<std::vector<uint8_t>> overrides(1);
+        overrides[0].assign(256, 0x7Eu);
+
+        strata::core::SessionFileIdentity id{};
+        id.model = 0xCAFE1111ULL;
+        id.config = 0xBEEF2222ULL;
+        strata::core::SessionV2WriteOptions wo{};
+        wo.durable = false;
+        wo.sync_parent_dir = false;
+#ifdef STRATA_Q4_OPT
+        wo.stage_live_gdn_overrides = &overrides;
+#endif
+        size_t wb = 0;
+        std::string werr;
+        check(strata::core::session_file_write_v2(v2p, img, id, wb, werr, wo),
+              "B3: session_file_write_v2 with stage_live_gdn_overrides succeeds");
+
+        strata::core::SavedConversation rd{};
+        size_t rb = 0;
+        std::string rerr;
+        check(strata::core::session_file_read_v2(v2p, id, rd, rb, rerr),
+              "B3: session_file_read_v2 reads override file");
+#ifdef STRATA_Q4_OPT
+        check(rd.live.gdn.size() == 256 && rd.live.gdn[0] == 0x7Eu && rd.live.gdn[255] == 0x7Eu,
+              "B3: serialized GDN matches stage_live_gdn_overrides without copying SavedConversation::kv");
+        check(img.live.gdn.size() == 2048 && img.live.gdn[0] == 0x42u,
+              "B3: original SavedConversation::live.gdn untouched");
+#endif
+        std::filesystem::remove(v2p, ec);
+    }
+
+    // 4. Blocker 4 regression: Delta V2 restart/cold-miss stale-slot prevention + fixed stride & atomic resize
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(scratch, ec);
+        const std::string pfx = (scratch / "delta_v2_restart_resize_test").string();
+        const std::string lock_p = (scratch / ".shard.lock").string();
+        std::filesystem::remove(pfx + ".qsa.delta", ec);
+        std::filesystem::remove(pfx + ".gdn.slots", ec);
+
+        auto make_conv = [](size_t n_toks, uint8_t fill_byte, size_t gdn_bytes) {
+            strata::core::SavedConversation sc{};
+            sc.geometry = {64, 4, 2, 16, 128, 128, 4, 4, 4, 4, 0, 0, 0, 0};
+            sc.layer_lo = 0;
+            sc.layer_hi = 2;
+            sc.live.ids.resize(n_toks);
+            for (size_t i = 0; i < n_toks; ++i) sc.live.ids[i] = static_cast<int32_t>(100 + i);
+            sc.live.used = n_toks;
+            sc.live.gdn.assign(gdn_bytes, fill_byte);
+            sc.kv.resize(1);
+            sc.kv[0].format = 1;
+            sc.kv[0].cells = static_cast<int64_t>(n_toks);
+            sc.kv[0].heads = 2;
+            sc.kv[0].head_dim = 16;
+            sc.kv[0].page_size = 64;
+            const size_t kv_sz = n_toks * 64;
+            sc.kv[0].k.resize(kv_sz);
+            sc.kv[0].v.resize(kv_sz);
+            (void) sc.kv[0].k.visit(0, kv_sz, [fill_byte](uint8_t* p, size_t n, size_t) { std::memset(p, fill_byte, n); return true; });
+            (void) sc.kv[0].v.visit(0, kv_sz, [fill_byte](uint8_t* p, size_t n, size_t) { std::memset(p, fill_byte ^ 0x55u, n); return true; });
+            return sc;
+        };
+
+        strata::core::SessionFileIdentity id{};
+        id.model = 0x11223344ULL;
+        id.config = 0x55667788ULL;
+        const std::string skey(64, 'a');
+
+        strata::core::spill_v2_detail::DeltaSessionState st{};
+        size_t bw = 0;
+        std::string err;
+        // Turn 1 -> Slot 1 (commit_seq=1), Turn 2 -> Slot 0 (commit_seq=2)
+        auto conv1 = make_conv(64, 0x11u, 1024);
+        check(strata::core::spill_v2_detail::write_conversation_delta_v2(
+                  pfx, lock_p, conv1, id, skey, "", st, nullptr, nullptr, bw, err),
+              "B4: Turn 1 commit_seq=1 succeeds");
+        check(st.commit_seq == 1 && st.committed_chunks == 1, "B4: Turn 1 state seq=1 chunks=1");
+
+        auto conv2 = make_conv(128, 0x22u, 1024);
+        check(strata::core::spill_v2_detail::write_conversation_delta_v2(
+                  pfx, lock_p, conv2, id, skey, "", st, nullptr, nullptr, bw, err),
+              "B4: Turn 2 commit_seq=2 succeeds");
+        check(st.commit_seq == 2 && st.committed_chunks == 2, "B4: Turn 2 state seq=2 chunks=2");
+
+        // Simulate server restart: delta_sessions_ is EMPTY (fresh st_cold{}), commit Turn 3 directly!
+        strata::core::spill_v2_detail::DeltaSessionState st_cold{};
+        auto conv3 = make_conv(192, 0x33u, 1024);
+        check(strata::core::spill_v2_detail::write_conversation_delta_v2(
+                  pfx, lock_p, conv3, id, skey, "", st_cold, nullptr, nullptr, bw, err),
+              "B4: Cold-miss Turn 3 commit after restart succeeds");
+        check(st_cold.commit_seq == 3, "B4: Cold-miss probed disk_seq=2 and committed seq=3 (>2)");
+
+        // Restore must select Turn 3 (NOT stale Turn 2!) and seed DeltaSessionState
+        strata::core::SavedConversation restored3{};
+        strata::core::SessionV2ReadOptions ro{};
+        strata::core::spill_v2_detail::DeltaSessionState seeded{};
+        size_t br = 0;
+        check(strata::core::spill_v2_detail::read_conversation_delta_v2(
+                  pfx, lock_p, id, skey, ro, restored3, br, err, &seeded),
+              "B4: Restore after cold-miss Turn 3 succeeds");
+        check(restored3.live.ids.size() == 192 && seeded.commit_seq == 3 && seeded.committed_chunks == 3,
+              "B4: Restored Turn 3 (no stale Slot 0 resurrection) and seeded DeltaSessionState");
+
+        // Turn 4 using seeded state appends only 1 new chunk cleanly
+        auto conv4 = make_conv(256, 0x44u, 1024);
+        check(strata::core::spill_v2_detail::write_conversation_delta_v2(
+                  pfx, lock_p, conv4, id, skey, "", seeded, nullptr, nullptr, bw, err),
+              "B4: Turn 4 commit using seeded state succeeds");
+        check(seeded.commit_seq == 4 && seeded.committed_chunks == 4, "B4: Turn 4 seq=4 chunks=4");
+
+        // Atomic resize test on raw nvme_delta_v2_commit: small 64 KiB fixed slot grows to >64 KiB
+        // cleanly via atomic tmp+rename without hiding Slot 1 or clobbering Slot 1's header!
+        const std::string rpfx = (scratch / "delta_v2_atomic_resize").string();
+        std::filesystem::remove(rpfx + ".qsa.delta", ec);
+        std::filesystem::remove(rpfx + ".gdn.slots", ec);
+        std::array<uint8_t, 32> rsk{}; rsk[0] = 0x99;
+        std::vector<uint8_t> small_gdn(1024, 0x1Au);
+        std::vector<int32_t> rtoks(32, 5);
+        strata::core::DeltaV2CommitRequest rreq{};
+        rreq.base_path_prefix = rpfx;
+        rreq.shard_lock_path = lock_p;
+        rreq.commit_seq = 1;
+        rreq.t_leaf = 32;
+        rreq.qsa_chunk_bytes = 4096;
+        rreq.slot_bytes = 64 * 1024;
+        rreq.model_fp = id.model;
+        rreq.config_fp = id.config;
+        rreq.session_key = rsk;
+        rreq.gdn_payload = small_gdn.data();
+        rreq.gdn_payload_bytes = small_gdn.size();
+        rreq.token_ids = rtoks.data();
+        rreq.token_count = rtoks.size();
+        auto c1 = strata::core::nvme_delta_v2_commit(rreq);
+        check(c1.ok && c1.slot_bytes_used == 64 * 1024, "B4-resize: commit 1 fixed slot_bytes=64K");
+
+        rreq.commit_seq = 2;
+        auto c2 = strata::core::nvme_delta_v2_commit(rreq);
+        check(c2.ok && c2.slot_bytes_used == 64 * 1024, "B4-resize: commit 2 fixed slot_bytes=64K");
+
+        // Now payload grows to 96 KiB (> 64 KiB fixed slot) on commit_seq = 3 (Slot 1)!
+        std::vector<uint8_t> big_gdn(96 * 1024, 0x7Bu);
+        rreq.commit_seq = 3;
+        rreq.t_leaf = 64;
+        rreq.slot_bytes = 128 * 1024;
+        rreq.gdn_payload = big_gdn.data();
+        rreq.gdn_payload_bytes = big_gdn.size();
+        auto c3 = strata::core::nvme_delta_v2_commit(rreq);
+        check(c3.ok && c3.slot_bytes_used >= 128 * 1024, "B4-resize: commit 3 atomic tmp+rename resize succeeds");
+
+        auto rr3 = strata::core::nvme_delta_v2_restore(rpfx, id.model, id.config, &rsk, 64 * 1024, nullptr, lock_p);
+        check(rr3.ok && rr3.commit_seq == 3 && rr3.gdn_payload.size() == 96 * 1024 && rr3.gdn_payload[0] == 0x7Bu,
+              "B4-resize: restore after Slot 1 atomic resize finds commit_seq=3 (never hidden by old 64K stride)");
+
+        // Subsequent small commit_seq = 4 (Slot 0) MUST preserve the new fixed slot_bytes!
+        rreq.commit_seq = 4;
+        rreq.slot_bytes = 64 * 1024;  // caller passes smaller hint; commit keeps file's existing slot_bytes fixed
+        rreq.gdn_payload = small_gdn.data();
+        rreq.gdn_payload_bytes = small_gdn.size();
+        auto c4 = strata::core::nvme_delta_v2_commit(rreq);
+        check(c4.ok && c4.slot_bytes_used == c3.slot_bytes_used,
+              "B4-resize: commit 4 keeps resized slot_bytes fixed");
+        auto rr4 = strata::core::nvme_delta_v2_restore(rpfx, id.model, id.config, &rsk, 64 * 1024, nullptr, lock_p);
+        check(rr4.ok && rr4.commit_seq == 4 && rr4.slot_bytes == c3.slot_bytes_used,
+              "B4-resize: restore finds commit_seq=4 with consistent stride");
+
+        std::filesystem::remove(pfx + ".qsa.delta", ec);
+        std::filesystem::remove(pfx + ".gdn.slots", ec);
+        std::filesystem::remove(rpfx + ".qsa.delta", ec);
+        std::filesystem::remove(rpfx + ".gdn.slots", ec);
+    }
+
     std::printf("PASS: cache_p1a_falsifiers_test (%d checks)\n", g_checks);
     return 0;
 }
