@@ -7235,7 +7235,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, s
             fp16_p = slots_[0]->qsa_states[(size_t) qsa0].idx_pooled_fp16;
             mc_ref = slots_[0]->qsa_states[(size_t) qsa0].max_cells;
         }
-        const int cap_runs = std::max(1, std::min<int>((int) slots_.size(), kBatchMaxRuns));
+        const int cap_runs = std::max(1, std::min<int>(std::min<int>(b_group_max_, (int) slots_.size()), kBatchMaxRuns));
         const int n_max_commit = std::min<int>((int) max_t_, kVerifyLongT);
         try {
             copy_i32_from_mapped(commitd_, m_commitd_, (int64_t) slots_.size() * CB, cs_);
@@ -7440,7 +7440,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 fp16_p = slots_[0]->qsa_states[(size_t) qsa0].idx_pooled_fp16;
                 mc_ref = slots_[0]->qsa_states[(size_t) qsa0].max_cells;
             }
-            const int cap_runs = std::max(1, std::min<int>((int) slots_.size(), kBatchMaxRuns));
+            const int cap_runs = std::max(1, std::min<int>(std::min<int>(b_group_max_, (int) slots_.size()), kBatchMaxRuns));
             const int cap_S_c = std::min<int>(max_t_, kBatchMaxRows);
             if (ok && n_gdn_stage_ > 0) {
                 if (!gdn_commit_layers_meta(d_commit_meta_, d_slot_gdn_table_, n_slots_table_, n_gdn_stage_, gdn0,
@@ -7773,7 +7773,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                 }
 #ifdef STRATA_Q4_OPT
                 const int cap_runs = strata::core::qwen4_batch_group_graphs_enabled()
-                                         ? std::max(1, std::min<int>((int) slots_.size(), kBatchMaxRuns))
+                                         ? std::max(1, std::min<int>(std::min<int>(b_group_max_, (int) slots_.size()), kBatchMaxRuns))
                                          : std::min<int>(cap_S, kBatchMaxRuns);
                 const int dcommit_cap_S = strata::core::qwen4_batch_group_graphs_enabled()
                                               ? std::min<int>(max_t_, kBatchMaxRows)
@@ -8109,8 +8109,13 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     return true;
 }
 
+#ifdef STRATA_Q4_OPT
+bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
+                                 const int64_t* pos, std::string& err, bool allow_defer) {
+#else
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                                  const int64_t* pos, std::string& err) {
+#endif
     const OnDevice on_device(device_);
 #ifdef STRATA_Q4_OPT
     const auto key = bkey(rows, S, hbase, true);
@@ -8127,7 +8132,7 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
     const int64_t CB = 2 + max_t_;
 #ifdef STRATA_Q4_OPT
-    if (q4_graph_collapse_enabled() && use_collapsed_batch_key(rows, S) &&
+    if (allow_defer && q4_graph_collapse_enabled() && use_collapsed_batch_key(rows, S) &&
         d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr) {
         if (pending_dcommit_) {
             bool overlap = false;
@@ -8182,7 +8187,19 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
             }
         return true;
     }
-    if (pending_dcommit_ && !flush_pending_commit(err)) return false;
+    if (pending_dcommit_) {
+        bool overlap = false;
+        for (int t = 0; t < S && !overlap; ++t) {
+            for (int r = 0; r < pending_dcommit_meta_.n_runs; ++r) {
+                if (pending_dcommit_meta_.run_slot[r] == rows[t]) { overlap = true; break; }
+            }
+        }
+        if (!flush_pending_commit(err)) return false;
+        if (overlap && cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = "verify: pending commit overlap sync failed";
+            return false;
+        }
+    }
 #endif
     // Each slot's accepted prefix.  The graph reads it from mapped memory when it runs; this slot's entry is written
     // again only at its next verdict, which comes after its next window has passed this stage - behind this commit.
@@ -10569,8 +10586,8 @@ bool Verifier::prewarm_batch_group_graphs(int b_group, int t_max, bool deferred,
     const int s_cap = std::min(max_t_, std::min(strata::kernels::kBatchMaxRows, bg * tm));
     const bool use_deferred = deferred && dc_arena_ != nullptr && dc_rows_ >= 1;
     constexpr size_t kMinFreeBytes = 768ULL << 20;  // keep >= 768 MiB free VRAM headroom on every GPU
-    static constexpr int kTiersAll[11] = {1, 2, 4, 5, 8, 12, 16, 24, 32, 48, 64};
-    const int n_tiers = (bg > 4) ? 11 : 9;
+    static constexpr int kTiersAll[12] = {1, 2, 3, 4, 5, 8, 12, 16, 24, 32, 48, 64};
+    const int n_tiers = (bg > 4) ? 12 : 10;
     int rows[strata::kernels::kBatchMaxRows] = {};
     for (int i = 0; i < strata::kernels::kBatchMaxRows; ++i) rows[i] = 0;
     struct DeferredGuard {

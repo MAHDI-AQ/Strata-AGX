@@ -380,9 +380,10 @@ DeviceDmaRing& device_dma_ring(int dev) {
     return rings[(size_t) std::clamp(dev, 0, 7)];
 }
 
+#ifdef STRATA_Q4_OPT
 bool dma_ring_d2h(int dev, int slot, uint8_t* dst_host, const void* src_dev, size_t n, std::string& error,
                   void* wait_ev = nullptr) {
-#if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
+#if defined(STRATA_HAS_CUDA_BOUNCE_RING)
     if (segpool_v2_enabled()) {
         if (wait_ev != nullptr) {
             const cudaError_t we = cudaEventSynchronize(static_cast<cudaEvent_t>(wait_ev));
@@ -399,6 +400,13 @@ bool dma_ring_d2h(int dev, int slot, uint8_t* dst_host, const void* src_dev, siz
     conversation_detail::DmaRingBatch batch(dev, slot);
     return batch.enqueue_d2h(dst_host, src_dev, n, error, wait_ev) && batch.finish(error);
 }
+#else
+bool dma_ring_d2h(int dev, int slot, uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
+    (void) slot;
+    conversation_detail::DmaRingBatch batch(dev, slot);
+    return batch.enqueue_d2h(dst_host, src_dev, n, error) && batch.finish(error);
+}
+#endif
 
 bool dma_ring_h2d(int dev, int slot, void* dst_dev, const uint8_t* src_host, size_t n, std::string& error) {
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
@@ -627,8 +635,13 @@ bool gdn_t2_save_to_host(std::vector<uint8_t>& dst_host, const SessionState& ss,
 }
 #endif
 
+#ifdef STRATA_Q4_OPT
 bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const ModelGeometry& g, std::string& error,
                      bool& staged, void* wait_ev = nullptr) {
+#else
+bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const ModelGeometry& g, std::string& error,
+                     bool& staged) {
+#endif
     staged = false;
     const auto j0 = std::chrono::steady_clock::now();
     {
@@ -750,7 +763,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         }
 #else
         const bool via_ring = conv_ckpt_pool_on() && c.gdn.size() >= (size_t(1) << 20) &&
-                              dma_ring_d2h(dev, 0, c.gdn.data(), ss.gdn_state, c.gdn.size(), error, wait_ev);
+                              dma_ring_d2h(dev, 0, c.gdn.data(), ss.gdn_state, c.gdn.size(), error);
         if (!via_ring && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
 #endif
     }
@@ -1649,8 +1662,12 @@ bool DmaRingBatch::flush_active_slot(std::string& error) {
     return true;
 }
 
+#ifdef STRATA_Q4_OPT
 bool DmaRingBatch::enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error,
                                void* wait_ev) {
+#else
+bool DmaRingBatch::enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
+#endif
     if (n == 0) return true;
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
     if (segpool_v2_enabled()) {
@@ -1666,6 +1683,7 @@ bool DmaRingBatch::enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n,
 #endif
     if (!ensure_locked()) return false;
     DeviceDmaRing* r = static_cast<DeviceDmaRing*>(ring_);
+#ifdef STRATA_Q4_OPT
     if (wait_ev != nullptr) {
         const cudaError_t we = cudaStreamWaitEvent(r->stream, static_cast<cudaEvent_t>(wait_ev), 0);
         if (we != cudaSuccess) {
@@ -1673,6 +1691,7 @@ bool DmaRingBatch::enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n,
             return false;
         }
     }
+#endif
     const uint8_t* src = static_cast<const uint8_t*>(src_dev);
     size_t off = 0;
     while (off < n) {

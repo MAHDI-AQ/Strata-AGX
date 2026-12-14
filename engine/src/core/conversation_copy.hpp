@@ -213,7 +213,11 @@ public:
     DmaRingBatch(const DmaRingBatch&) = delete;
     DmaRingBatch& operator=(const DmaRingBatch&) = delete;
 
+#ifdef STRATA_Q4_OPT
     bool enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error, void* wait_ev = nullptr);
+#else
+    bool enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error);
+#endif
     bool finish(std::string& error);
     bool fallback_needed() const noexcept { return fallback_; }
 

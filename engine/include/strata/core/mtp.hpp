@@ -415,6 +415,8 @@ private:
     bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
                              QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err);
 #ifdef STRATA_Q4_OPT
+    bool capture_batch_slots_meta(int n_cu_tier, int n_acc_tier, cudaGraphExec_t& out_exec, std::string& err);
+public:
     static int bm_cu_tier(int n_cu, int M) noexcept {
         if (n_cu <= 0) return 0;
         if (n_cu <= 1) return 1;
@@ -423,9 +425,13 @@ private:
         if (n_cu <= 6) return M < 6 ? M : 6;
         return M;
     }
-    bool capture_batch_slots_meta(int n_cu_tier, int n_acc_tier, cudaGraphExec_t& out_exec, std::string& err);
-public:
-    /// Boot pre-warm of 1D (n_cu_tier) indirect Batch-MTP graphs on GPU1 (<= 6 graphs),
+    static int bm_acc_tier(int n_acc, int M) noexcept {
+        if (n_acc <= 1) return 1;
+        if (n_acc <= 2) return M < 2 ? M : 2;
+        if (n_acc <= 4) return M < 4 ? M : 4;
+        return M;
+    }
+    /// Boot pre-warm of tiered (n_cu_tier, n_acc_tier) indirect Batch-MTP graphs on GPU1,
     /// guarded by cudaMemGetInfo >= 768 MiB and cudaStreamCaptureModeThreadLocal.
     bool prewarm_batch_slots(int b_group, std::string& err);
     size_t bm_graph_count() const noexcept { return bm_graphs_.size(); }

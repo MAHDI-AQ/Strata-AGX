@@ -4381,7 +4381,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                         const int64_t z2_shared_kv_saved = strata::core::qwen4_shared_kv_vram_saved_bytes(dev_);
                         const int64_t boot_offload_z2 =
-                            (int64_t) strata::core::qwen4_split_head_peer_vram_bytes(dev_) +
                             (int64_t) strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
                         const int64_t base_parity_kW8_z2 = (boot_offload_z2 > 0)
                             ? std::max<int64_t>(800ll << 20, kW8AutoReserve - boot_offload_z2)
@@ -4443,7 +4442,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                         const int64_t z2_shared_kv_saved = strata::core::qwen4_shared_kv_vram_saved_bytes(dev_);
                         const int64_t boot_offload_z2 =
-                            (int64_t) strata::core::qwen4_split_head_peer_vram_bytes(dev_) +
                             (int64_t) strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
                         const int64_t base_parity_kW8_z2 = (boot_offload_z2 > 0)
                             ? std::max<int64_t>(800ll << 20, kW8AutoReserve - boot_offload_z2)
