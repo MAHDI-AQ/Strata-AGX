@@ -245,6 +245,30 @@ inline int64_t qwen4_pf_micro_chunk_active_size() {
     return aligned >= 512 ? aligned : 0;
 #endif
 }
+
+/// Opt-in (STRATA_QWEN4_PP4_GROUP_BALANCE=1, default 0): deficit-weighted stage-0 PGroup dispatch
+/// when fewer than 4 decode groups are active, plus a 0.5 ms grace fallback to launch with drafts=0
+/// for a single lagging MTP slot when pipeline occupancy < 2 instead of idling stage 0.
+inline bool qwen4_pp4_group_balance_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_PP4_GROUP_BALANCE");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_BADMIT_CONC_PREFILL=1, default 0): when STRATA_PIPED_CONCURRENT=1, skip
+/// pre-BADMIT pipe_drain() for memory-disjoint inactive slots and run sp.run_batch_slots() on an
+/// off-host reader thread with Doorbells active while the main thread pumps active decode PGroups.
+inline bool qwen4_badmit_conc_prefill_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_BADMIT_CONC_PREFILL");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
 #endif
 
 }  // namespace strata::core

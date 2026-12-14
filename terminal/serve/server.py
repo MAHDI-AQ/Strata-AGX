@@ -618,6 +618,11 @@ try:
     BADMIT_HEAVY_PREP_WINDOW_MS = _parse_heavy_prep_window_ms_env()
     SLOT_HELD_FAST_META = os.environ.get("STRATA_SLOT_HELD_FAST_META", "0").strip() == "1"
     HASH_V2_PREHYDRATE = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
+    QWEN4_PP4_GROUP_BALANCE = os.environ.get("STRATA_QWEN4_PP4_GROUP_BALANCE", "0").strip() == "1"
+    QWEN4_SCHED_HRRN_LREM = os.environ.get("STRATA_QWEN4_SCHED_HRRN_LREM", "0").strip() == "1"
+    QWEN4_BADMIT_CONC_PREFILL = os.environ.get("STRATA_QWEN4_BADMIT_CONC_PREFILL", "0").strip() == "1"
+    QWEN4_BADMIT_COLD_CAP = max(2, min(64, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_CAP") or 2)))
+    QWEN4_BADMIT_COLD_MAX_DELTA = max(256, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA") or 8192))
 except ValueError:
     BATCH_ADMIT = False
     BATCH_ADMIT_WINDOW_MS = 12
@@ -630,6 +635,49 @@ except ValueError:
     BADMIT_HEAVY_PREP_WINDOW_MS = 0
     SLOT_HELD_FAST_META = False
     HASH_V2_PREHYDRATE = False
+    QWEN4_PP4_GROUP_BALANCE = False
+    QWEN4_SCHED_HRRN_LREM = False
+    QWEN4_BADMIT_CONC_PREFILL = False
+    QWEN4_BADMIT_COLD_CAP = 2
+    QWEN4_BADMIT_COLD_MAX_DELTA = 8192
+
+QWEN4_BADMIT_COLD_COHORT_BUDGET = 12288
+
+
+def _qwen4_pp4_group_balance_on() -> bool:
+    if "STRATA_QWEN4_PP4_GROUP_BALANCE" in os.environ:
+        return os.environ["STRATA_QWEN4_PP4_GROUP_BALANCE"].strip() == "1"
+    return bool(QWEN4_PP4_GROUP_BALANCE)
+
+
+def _qwen4_sched_hrrn_lrem_on() -> bool:
+    if "STRATA_QWEN4_SCHED_HRRN_LREM" in os.environ:
+        return os.environ["STRATA_QWEN4_SCHED_HRRN_LREM"].strip() == "1"
+    return bool(QWEN4_SCHED_HRRN_LREM)
+
+
+def _qwen4_badmit_conc_prefill_on() -> bool:
+    if "STRATA_QWEN4_BADMIT_CONC_PREFILL" in os.environ:
+        return os.environ["STRATA_QWEN4_BADMIT_CONC_PREFILL"].strip() == "1"
+    return bool(QWEN4_BADMIT_CONC_PREFILL)
+
+
+def _qwen4_badmit_cold_cap() -> int:
+    if "STRATA_QWEN4_BADMIT_COLD_CAP" in os.environ:
+        try:
+            return max(2, min(64, int(os.environ["STRATA_QWEN4_BADMIT_COLD_CAP"] or 2)))
+        except ValueError:
+            return 2
+    return int(QWEN4_BADMIT_COLD_CAP)
+
+
+def _qwen4_badmit_cold_max_delta() -> int:
+    if "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA" in os.environ:
+        try:
+            return max(256, int(os.environ["STRATA_QWEN4_BADMIT_COLD_MAX_DELTA"] or 8192))
+        except ValueError:
+            return 8192
+    return int(QWEN4_BADMIT_COLD_MAX_DELTA)
 
 
 def _badmit_steal_idle_lease_on() -> bool:
@@ -683,6 +731,8 @@ def _refresh_env_settings() -> None:
     global BATCH_ADMIT, BATCH_ADMIT_WINDOW_MS, BATCH_ADMIT_MAX, BATCH_ADMIT_MAX_DELTA, BATCH_ADMIT_WAKE
     global BADMIT_STEAL_IDLE_LEASE, BATCH_ADMIT_PREP_WINDOW_MS, BADMIT_HEAVY_MAX_DELTA, BADMIT_HEAVY_PREP_WINDOW_MS
     global SLOT_HELD_FAST_META, HASH_V2_PREHYDRATE
+    global QWEN4_PP4_GROUP_BALANCE, QWEN4_SCHED_HRRN_LREM, QWEN4_BADMIT_CONC_PREFILL
+    global QWEN4_BADMIT_COLD_CAP, QWEN4_BADMIT_COLD_MAX_DELTA
     global STREAM_WRITE_TIMEOUT_S, ENGINE_STALL_S, VISION_READY_S, VISION_ENCODE_S, ENGINE_READY_S, PEER_STALL_S, START_RETRIES
     global COALESCE_PREFILL, COALESCE_TOKENS, COALESCE_WAIT_MS, COALESCE_MIN_REQS, COALESCE_BURST_MS
     try:
@@ -704,6 +754,11 @@ def _refresh_env_settings() -> None:
         BADMIT_HEAVY_PREP_WINDOW_MS = _parse_heavy_prep_window_ms_env()
         SLOT_HELD_FAST_META = os.environ.get("STRATA_SLOT_HELD_FAST_META", "0").strip() == "1"
         HASH_V2_PREHYDRATE = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
+        QWEN4_PP4_GROUP_BALANCE = os.environ.get("STRATA_QWEN4_PP4_GROUP_BALANCE", "0").strip() == "1"
+        QWEN4_SCHED_HRRN_LREM = os.environ.get("STRATA_QWEN4_SCHED_HRRN_LREM", "0").strip() == "1"
+        QWEN4_BADMIT_CONC_PREFILL = os.environ.get("STRATA_QWEN4_BADMIT_CONC_PREFILL", "0").strip() == "1"
+        QWEN4_BADMIT_COLD_CAP = max(2, min(64, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_CAP") or 2)))
+        QWEN4_BADMIT_COLD_MAX_DELTA = max(256, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA") or 8192))
     except ValueError:
         BATCH_ADMIT = False
         BATCH_ADMIT_WINDOW_MS = 12
@@ -716,6 +771,11 @@ def _refresh_env_settings() -> None:
         BADMIT_HEAVY_PREP_WINDOW_MS = 0
         SLOT_HELD_FAST_META = False
         HASH_V2_PREHYDRATE = False
+        QWEN4_PP4_GROUP_BALANCE = False
+        QWEN4_SCHED_HRRN_LREM = False
+        QWEN4_BADMIT_CONC_PREFILL = False
+        QWEN4_BADMIT_COLD_CAP = 2
+        QWEN4_BADMIT_COLD_MAX_DELTA = 8192
     STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
     ENGINE_STALL_S = _timeout_env("STRATA_ENGINE_STALL_S", 90.0)
     VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
@@ -3163,6 +3223,40 @@ class StrataEngine:
         else:
             self.ctl.release()
 
+    def _hrrn_lrem_and_hit(self, plen: int, prompt, cancel, session_id: str | None = None) -> tuple[int, bool]:
+        """Return (L_rem, tier1_or_tier2_hit) for STRATA_QWEN4_SCHED_HRRN_LREM."""
+        l_rem = max(0, int(plen))
+        hit = bool(prompt is not None and l_rem < len(prompt))
+        if cancel is not None:
+            hyd = int(getattr(cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
+            if prompt is not None and 0 < hyd < len(prompt):
+                l_rem = min(l_rem, max(1, len(prompt) - hyd))
+                hit = True
+            if session_id is None:
+                session_id = getattr(cancel, "_strata_session_id", None)
+        if not hit and session_id and hasattr(self, "session_leases") and self.session_leases is not None:
+            if self.session_leases.get_slot(session_id) is not None:
+                hit = True
+            else:
+                tier, _sdata = self.session_leases.get_session_tier(session_id)
+                if tier in ("vram", "ram"):
+                    hit = True
+        return l_rem, hit
+
+    @staticmethod
+    def _hrrn_priority_key(l_rem: int, arr_ts: float, now_ts: float, tier_hit: bool) -> tuple[float, int, float]:
+        """Starvation-free HRRN score on uncached delta L_rem (lower key = higher priority)."""
+        w_ms = max(0.0, (now_ts - arr_ts) * 1000.0)
+        s_est_ms = max(15.0, float(l_rem) / 35.0)
+        prio = ((w_ms + s_est_ms) / s_est_ms) * (1.25 if tier_hit else 1.0)
+        return (-prio, l_rem, arr_ts)
+
+    def _hrrn_entry_key(self, e, now_ts: float) -> tuple[float, int, float]:
+        prompt_e = e[3] if len(e) > 3 else None
+        cancel_e = e[4] if len(e) > 4 else None
+        l_rem, hit = self._hrrn_lrem_and_hit(e[0], prompt_e, cancel_e)
+        return self._hrrn_priority_key(l_rem, e[1], now_ts, hit)
+
     def _admit_next_fifo(self, fifo_q):
         """Pick the next eligible waiter in deterministic FIFO order (with optional ADMIT_SHORT_FIRST + ADMIT_MAX_WAIT_S).
         Caller holds self.slot_cv."""
@@ -3170,6 +3264,8 @@ class StrataEngine:
         eligible = [e for e in fifo_q if (e[5] is None or self.ctl_epoch > e[5] or self.waiting <= 1)]
         if not eligible:
             return None
+        if _qwen4_sched_hrrn_lrem_on():
+            return min(eligible, key=lambda e: self._hrrn_entry_key(e, now))
         if ADMIT_SHORT_FIRST > 0:
             oldest = eligible[0]
             if now - oldest[1] >= ADMIT_MAX_WAIT_S:
@@ -3389,11 +3485,16 @@ class StrataEngine:
                 elif line.startswith("ERR BGEND_MISMATCH"):
                     slot = next((int(x) for x in f[1:] if x.isdigit()), None)
                     t = pending.get(slot)
+                    retry_max_delta = (
+                        max(BATCH_ADMIT_MAX_DELTA, _qwen4_badmit_cold_max_delta())
+                        if _qwen4_badmit_conc_prefill_on()
+                        else BATCH_ADMIT_MAX_DELTA
+                    )
                     if (
                         t is not None
                         and slot not in cancelled_slots
                         and slot not in retried
-                        and len(t.prompt) <= BATCH_ADMIT_MAX_DELTA
+                        and len(t.prompt) <= retry_max_delta
                         and not getattr(t.cancel, "_strata_nvme_hydrated_tokens", 0)
                     ):
                         want_retry.add(slot)            # no pop/free/outcome: BADM 0 follows
@@ -3439,6 +3540,13 @@ class StrataEngine:
         def _is_heavy_turn(t_cand, eff_cand: int) -> bool:
             return eff_cand > 512 and len(t_cand.prompt) >= 32768
 
+        cold_conc_on = _qwen4_badmit_conc_prefill_on()
+        cold_cap = _qwen4_badmit_cold_cap() if cold_conc_on else 0
+        cold_max_delta = _qwen4_badmit_cold_max_delta() if cold_conc_on else BATCH_ADMIT_MAX_DELTA
+        cold_cohort_budget = QWEN4_BADMIT_COLD_COHORT_BUDGET
+        ticket_max_delta = max(BATCH_ADMIT_MAX_DELTA, cold_max_delta) if cold_conc_on else BATCH_ADMIT_MAX_DELTA
+        hrrn_on = _qwen4_sched_hrrn_lrem_on()
+
         window = BATCH_ADMIT_WINDOW_MS / 1000.0
         prep_ms = _batch_admit_prep_window_ms() if BATCH_ADMIT_WAKE else 0
         heavy_prep_ms = _badmit_heavy_prep_window_ms() if BATCH_ADMIT_WAKE else 0
@@ -3454,7 +3562,9 @@ class StrataEngine:
                 recent = sum(1 for ts in self.arrivals if now - ts <= window)
                 enough = len(cand) >= min(BATCH_ADMIT_MAX, max(1, self.batch))
                 pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
-                if prep_ms > 0 and pre_admit > 0:
+                if cold_conc_on and any(t.plen > BATCH_ADMIT_MAX_DELTA for t in cand):
+                    eff_deadline = started          # 0 ms hold for cold cohorts: strictly work-conserving
+                elif prep_ms > 0 and pre_admit > 0:
                     eff_deadline = prep_deadline
                 elif heavy_prep_ms > 0 and pre_admit > 0 and cand:
                     has_heavy = any(_is_heavy_turn(t, t.plen) for t in cand)
@@ -3471,6 +3581,9 @@ class StrataEngine:
         now_sort = time.monotonic()
         def _cohort_sort_key(t):
             arr = t.entry[1] if (getattr(t, "entry", None) and len(t.entry) > 1) else 0.0
+            if hrrn_on:
+                l_rem, hit = self._hrrn_lrem_and_hit(t.plen, t.prompt, t.cancel, session_id=t.session_id)
+                return self._hrrn_priority_key(l_rem, arr, now_sort, hit)
             if ADMIT_SHORT_FIRST > 0:
                 aged = ADMIT_MAX_WAIT_S > 0 and (now_sort - arr) >= ADMIT_MAX_WAIT_S
                 is_long = 0 if (t.plen <= ADMIT_SHORT_FIRST or aged) else 1
@@ -3486,6 +3599,8 @@ class StrataEngine:
         stolen_idle_leases: list[tuple[int, str]] = []
         cohort_delta = [0]
         cohort_has_heavy = [False]
+        cohort_has_cold = [False]
+        cohort_cold_count = [0]
         with self.slot_cv:
             nvme_persist_on = self._engine_nvme_flag("STRATA_NVME_PERSIST", "0")
             steal_idle_on = _badmit_steal_idle_lease_on()
@@ -3495,17 +3610,23 @@ class StrataEngine:
             except Exception:
                 allow_steal_pass1 = True
 
-            def _try_claim_ticket(t, hyd: int, *, allow_steal_flag: bool, is_steal_pass: bool) -> bool:
+            def _try_claim_ticket(t, hyd: int, eff_hint: int, *, allow_steal_flag: bool, is_steal_pass: bool) -> bool:
                 active_before = (
                     self.session_leases.get_leased_slots()
                     if (is_steal_pass and hasattr(self, "session_leases") and self.session_leases is not None)
                     else None
+                )
+                pick_kwargs = (
+                    {"l_rem": eff_hint}
+                    if getattr(self.pick_slot, "__func__", None) is StrataEngine.pick_slot
+                    else {}
                 )
                 slot = self.pick_slot(
                     t.prompt,
                     session_id=t.session_id,
                     allow_lease_steal=allow_steal_flag,
                     allow_nvme_promote=False,
+                    **pick_kwargs,
                 )
                 if slot is None or slot in chosen_slots:
                     return False
@@ -3553,8 +3674,17 @@ class StrataEngine:
                         # Hydrated session without proven full-prefix CRC match (e.g. explicit-ID Turn 2 or
                         # <think>-stripped Turn 2 needing checkpoint rewind): route cleanly to BGENB.
                         return True
-                if len(t.prompt) - pfx > BATCH_ADMIT_MAX_DELTA:
+                delta_t = len(t.prompt) - pfx
+                if delta_t > ticket_max_delta:
                     return True                         # no claim: leave t for the serial BGENB fallback
+                if cold_conc_on and chosen:
+                    is_cold_t = delta_t > BATCH_ADMIT_MAX_DELTA
+                    if (not cohort_has_cold[0]) and is_cold_t:
+                        return True
+                    if is_cold_t and cohort_cold_count[0] >= cold_cap:
+                        return True
+                    if (cohort_has_cold[0] or is_cold_t) and (cohort_delta[0] + delta_t) > cold_cohort_budget:
+                        return True
                 chosen_slots.add(slot)
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
@@ -3568,8 +3698,10 @@ class StrataEngine:
                 t.delta_prev_crc = t.held_crc if pfx else None
                 t.state = "claimed"
                 chosen.append(t)
-                delta_t = len(t.prompt) - pfx
                 cohort_delta[0] += delta_t
+                if cold_conc_on and delta_t > BATCH_ADMIT_MAX_DELTA:
+                    cohort_has_cold[0] = True
+                    cohort_cold_count[0] += 1
                 if delta_t > 512 and len(t.prompt) >= 32768:
                     cohort_has_heavy[0] = True
                 if displaced_sid:
@@ -3577,7 +3709,17 @@ class StrataEngine:
                 return True
 
             def _cohort_budget_exceeded(t_cand, eff_cand: int) -> bool:
-                if ADMIT_SHORT_FIRST <= 0 or not chosen:
+                if not chosen:
+                    return False
+                if cold_conc_on:
+                    is_cold_cand = eff_cand > BATCH_ADMIT_MAX_DELTA
+                    if (not cohort_has_cold[0]) and is_cold_cand:
+                        return True
+                    if is_cold_cand and cohort_cold_count[0] >= cold_cap:
+                        return True
+                    if cohort_has_cold[0] or is_cold_cand:
+                        return (cohort_delta[0] + eff_cand) > cold_cohort_budget
+                if ADMIT_SHORT_FIRST <= 0:
                     return False
                 if not cohort_has_heavy[0] and _is_heavy_turn(t_cand, eff_cand):
                     return True
@@ -3600,13 +3742,13 @@ class StrataEngine:
                 hyd = int(getattr(t.cancel, "_strata_nvme_hydrated_tokens", 0) or 0) if nvme_persist_on else 0
                 if 0 < hyd < len(t.prompt):
                     eff = min(eff, max(1, len(t.prompt) - hyd))
-                if eff > BATCH_ADMIT_MAX_DELTA and len(t.prompt) > BATCH_ADMIT_MAX_DELTA:
+                if eff > ticket_max_delta and len(t.prompt) > ticket_max_delta:
                     continue
                 if _cohort_budget_exceeded(t, eff):
                     deferred_tickets.add(t)
                     continue
                 placed_or_terminal = _try_claim_ticket(
-                    t, hyd, allow_steal_flag=allow_steal_pass1, is_steal_pass=False
+                    t, hyd, eff, allow_steal_flag=allow_steal_pass1, is_steal_pass=False
                 )
                 if not placed_or_terminal and steal_idle_on and not allow_steal_pass1:
                     pass2_deferred.append((t, hyd, eff))
@@ -3616,7 +3758,7 @@ class StrataEngine:
                     if _cohort_budget_exceeded(t, eff):
                         deferred_tickets.add(t)
                         continue
-                    _try_claim_ticket(t, hyd, allow_steal_flag=True, is_steal_pass=True)
+                    _try_claim_ticket(t, hyd, eff, allow_steal_flag=True, is_steal_pass=True)
 
             if len(chosen) < 2:
                 for t in chosen:
@@ -3876,13 +4018,14 @@ class StrataEngine:
                     if got:
                         break
                 else:
+                    order_active = ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on()
                     with self.slot_cv:
                         turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                        if turn and new and ADMIT_SHORT_FIRST > 0:
+                        if turn and new and order_active:
                             turn = self._admit_next() is entry
                     if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                        if new and ADMIT_SHORT_FIRST > 0:
-                            with self.slot_cv:              # a shorter one came while this one waited in acquire()
+                        if new and order_active:
+                            with self.slot_cv:              # a higher-priority request came while waiting in acquire()
                                 first = self._admit_next() is entry
                             if not first:
                                 self.ctl.release()
@@ -3909,7 +4052,7 @@ class StrataEngine:
                             # notification sent in between is gone.  Read it again under the lock and only wait when this
                             # request still has to.
                             eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                            if eligible and new and ADMIT_SHORT_FIRST > 0:
+                            if eligible and new and (ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on()):
                                 eligible = self._admit_next() is entry
                             if not eligible or not self.alive():
                                 self.slot_cv.wait(timeout=min(0.5, max(0, left)))
@@ -3927,7 +4070,7 @@ class StrataEngine:
                 fifo_q = self.__dict__.get("_ctl_fifo_q")
                 if fifo_q is not None and entry in fifo_q:
                     fifo_q.remove(entry)
-                if use_fifo or (previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0):
+                if use_fifo or (previous_waiting > 1 and self.waiting <= 1) or (new and (ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on())):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
                 if ticket is not None:
@@ -4002,13 +4145,18 @@ class StrataEngine:
                   f"request's {len(lead_prompt)}", flush=True)
 
     def _ticket_can_lead(self, ticket) -> bool:
-        """Under ADMIT_SHORT_FIRST, a ticket must not preempt a strictly shorter serial request
-        already selected by _admit_next() without an active admit ticket."""
-        if ADMIT_SHORT_FIRST <= 0:
+        """Under ADMIT_SHORT_FIRST or STRATA_QWEN4_SCHED_HRRN_LREM, a ticket must not preempt a higher-priority
+        serial request already selected by _admit_next() without an active admit ticket."""
+        hrrn_on = _qwen4_sched_hrrn_lrem_on()
+        if not hrrn_on and ADMIT_SHORT_FIRST <= 0:
             return True
         with self.slot_cv:
             nxt = self._admit_next()
             if nxt is None or nxt is ticket.entry:
+                return True
+            if hrrn_on:
+                if len(nxt) > 4 and getattr(nxt[4], "_strata_admit_ticket", None) is None:
+                    return False
                 return True
             if (nxt[0] <= ADMIT_SHORT_FIRST
                     and nxt[0] < ticket.plen
@@ -4041,6 +4189,8 @@ class StrataEngine:
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
         if not ordered:
             return None
+        if _qwen4_sched_hrrn_lrem_on():
+            return min(ordered, key=lambda e: self._hrrn_entry_key(e, now))
         hrrn_on = (
             os.environ.get("STRATA_HRRN_AFFINITY", "0").strip() == "1"
             or os.environ.get("STRATA_MERKLE_CACHE", "0").strip() == "1"
@@ -5820,7 +5970,8 @@ class StrataEngine:
         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
 
     def pick_slot(self, prompt: list[int], session_id: str | None = None, allow_lease_steal: bool = True,
-                  allow_nvme_promote: bool = True, patience_until: float | None = None) -> int | None:
+                  allow_nvme_promote: bool = True, patience_until: float | None = None,
+                  l_rem: int | None = None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): direct lease affinity if session_id is active,
         else unleased free slot, prioritizing longest held prefix. None: every slot is busy.
         `allow_nvme_promote=False` (cohort admission) keeps a slow NVMe promotion out of the slot_cv
@@ -5880,6 +6031,7 @@ class StrataEngine:
                 busy_in[slot_group[b]] = busy_in.get(slot_group[b], 0) + 1
 
         # 1. Direct session lease affinity: if session_id has an active VRAM lease on slot b and slot b is free, claim it immediately!
+        ram_held_est = 0
         if session_id and hasattr(self, "session_leases"):
             leased_b = self.session_leases.get_slot(session_id)
             if leased_b is not None and leased_b in free:
@@ -5900,6 +6052,7 @@ class StrataEngine:
                 self.session_leases.promote_from_nvme(session_id, candidate_slot, self)
                 return candidate_slot
             elif tier == "ram":
+                ram_held_est = int(getattr(sdata, "held_count", 0) or (sdata.get("held_count", 0) if isinstance(sdata, dict) else 0))
                 print(f"[strata 3-tier] Tier 2 (Host RAM) hit for session={session_id}. Engine conversation cache will hydrate slot.", flush=True)
 
         # 2. Protect leased slots from ephemeral/unleased requests:
@@ -5924,6 +6077,56 @@ class StrataEngine:
                 )
             return min(free, key=_idle_lease_steal_key)
         pool = unleased_free if unleased_free else free
+
+        pp4_balance_key = None
+        pp4_group_rank = None
+        if _qwen4_pp4_group_balance_on() and self.slot_groups > 1:
+            decoding_in = {g: 0 for g in range(self.slot_groups)}
+            prefilling_in = {g: 0 for g in range(self.slot_groups)}
+            ctx_tok = {g: 0 for g in range(self.slot_groups)}
+            slot_live = getattr(self, "slot_live", None) or []
+            for b in range(self.batch):
+                if not self.slot_busy[b]:
+                    continue
+                g = slot_group[b]
+                live = slot_live[b] if b < len(slot_live) else None
+                if live is not None and live.get("state") == "decoding":
+                    decoding_in[g] = decoding_in.get(g, 0) + 1
+                    ctx_tok[g] = ctx_tok.get(g, 0) + int(live.get("prompt_tokens", 0) or 0) + int(live.get("generated", 0) or 0)
+                else:
+                    prefilling_in[g] = prefilling_in.get(g, 0) + 1
+                    if live is not None:
+                        ctx_tok[g] = ctx_tok.get(g, 0) + int(live.get("prompt_tokens", 0) or 0)
+            if l_rem is not None:
+                eff_l_rem = max(0, int(l_rem))
+            else:
+                agreed_est = {}
+                best_pfx_est = max((self._slot_prefix(b, prompt, agreed_est) for b in pool if self.slot_held[b]), default=0)
+                eff_l_rem = max(0, len(prompt) - max(best_pfx_est, ram_held_est))
+            if eff_l_rem <= 2048:
+                def _pp4_group_rank(g: int):
+                    return (
+                        1 if decoding_in.get(g, 0) > 0 else 0,
+                        decoding_in.get(g, 0),
+                        ctx_tok.get(g, 0),
+                        prefilling_in.get(g, 0),
+                    )
+            else:
+                def _pp4_group_rank(g: int):
+                    return (
+                        decoding_in.get(g, 0),
+                        prefilling_in.get(g, 0),
+                        ctx_tok.get(g, 0),
+                    )
+            pp4_group_rank = _pp4_group_rank
+            def _pp4_balance_key(b: int):
+                return (
+                    _pp4_group_rank(slot_group[b]),
+                    bool(self.slot_held[b]),
+                    self.slot_used[b],
+                    (self.slot_order.index(b) if hasattr(self, "slot_order") and b in self.slot_order else b),
+                )
+            pp4_balance_key = _pp4_balance_key
 
         group_spread = (os.environ.get("STRATA_PICK_SLOT_GROUP_SPREAD") == "1")
         if group_spread and self.slot_groups > 1:
@@ -5978,6 +6181,8 @@ class StrataEngine:
 
         gs = getattr(self, "slot_gs", 0)
         if gs > 1:
+            if pp4_balance_key is not None:
+                return min(pool, key=pp4_balance_key)
             if _spread_key is not None:
                 return min(pool, key=_spread_key)
             if getattr(self, "mtp_piped", False):
@@ -5996,11 +6201,15 @@ class StrataEngine:
         matching = [b for b in pool if held_prefix(b) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1)]
         if matching:
             if self.slot_groups > 1:
+                if pp4_group_rank is not None:
+                    return min(matching, key=lambda b: (pp4_group_rank(slot_group[b]), -held_prefix(b)))
                 return max(matching, key=lambda b: (-busy_in.get(slot_group[b], 0), held_prefix(b)))
             return max(matching, key=held_prefix)
         if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
             return best
 
+        if pp4_balance_key is not None:
+            return min(pool, key=pp4_balance_key)
         if _spread_key is not None:
             return min(pool, key=_spread_key)
         return min(pool, key=lambda b: (busy_in.get(slot_group[b], 0) if self.slot_groups > 1 else 0,
