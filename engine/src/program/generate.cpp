@@ -17628,21 +17628,31 @@ int main(int argc, char** argv) {
                                      "window (STRATA_ADAPT_EVICT_SYNC=0: when its copies land)\n");
         }
 #ifdef STRATA_Q4_OPT
-        if (o.batch > 0 && strata::core::qwen4_batch_group_graphs_enabled()) {
+        if (o.batch > 0) {
             const int bg = std::max(1, o.batch / std::max(1, o.batch_groups));
-            const int tm = std::max(1, std::max(1 + o.spec, (pm_group_rows() + bg - 1) / bg));
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                if (!vk.prewarm_batch_group_graphs(bg, tm, piped_mtp && bslot_ss.size() > 1, err)) {
-                    std::fprintf(stderr, "strata serve: batch-group prewarm stage %zu warning: %s\n", k + 1, err.c_str());
-                    err.clear();
-                }
+                vk.set_batch_group_size(bg);
             }
-            if (!slot_mtp.empty()) {
-                if (!slot_mtp[0]->prewarm_batch_slots(bg, err)) {
-                    std::fprintf(stderr, "strata serve: batch-group MTP prewarm warning: %s\n", err.c_str());
-                    err.clear();
+            if (strata::core::qwen4_batch_group_graphs_enabled()) {
+                const int tm = std::max(1, std::max(1 + o.spec, (pm_group_rows() + bg - 1) / bg));
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
+                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    if (!vk.prewarm_batch_group_graphs(bg, tm, piped_mtp && bslot_ss.size() > 1, err)) {
+                        std::fprintf(stderr, "strata serve: batch-group prewarm stage %zu warning: %s\n", k + 1, err.c_str());
+                        err.clear();
+                    }
+                }
+                static const bool batch_mtp_fused_prewarm = [] {
+                    const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                if (batch_mtp_fused_prewarm && !slot_mtp.empty()) {
+                    if (!slot_mtp[0]->prewarm_batch_slots(bg, err)) {
+                        std::fprintf(stderr, "strata serve: batch-group MTP prewarm warning: %s\n", err.c_str());
+                        err.clear();
+                    }
                 }
             }
         }
@@ -21820,6 +21830,23 @@ int main(int argc, char** argv) {
             strata::prefill::Gemm::set_active_decodes(n_act);
         };
 #endif
+#ifdef STRATA_Q4_OPT
+        auto count_active_groups = [&]() -> int {
+            int ag = 0;
+            for (size_t g_idx = 0; g_idx < pg.size(); ++g_idx) {
+                bool live = pg[g_idx].inflight;
+                if (!live) {
+                    const size_t b0 = g_idx * (size_t) GS;
+                    const size_t b1 = std::min(bs.size(), b0 + (size_t) GS);
+                    for (size_t b = b0; b < b1; ++b) {
+                        if (bs[b].active) { live = true; break; }
+                    }
+                }
+                if (live) ++ag;
+            }
+            return ag;
+        };
+#endif
         auto group_active = [&](int gi) {
             for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) return true;
             return false;
@@ -22154,23 +22181,28 @@ int main(int argc, char** argv) {
             }
             // (STRATA_SLOT_READ_AHEAD: a window of prompt rows was committed by every stage as it launched it)
 #ifdef STRATA_Q4_OPT
+            const bool defer_commit = (count_active_groups() >= 2);
             const int commit_end = pre_fast ? (n_pipe - 1) : n_pipe;
             if (q4_stage_pool && !G.forced && commit_end > 1) {
                 if (!q4_stage_pool->run(0, commit_end, [&](int sk, std::string& serr) {
-                        return stage_verifier(sk).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, serr);
+                        return stage_verifier(sk).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, serr, defer_commit);
                     }, err)) {
                     serve_printf("ERR %s\n", err.c_str());
                     return false;
                 }
             } else
             for (int k = 0; k < commit_end && !G.forced; ++k)
+                if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err, defer_commit)) {
+                    serve_printf("ERR %s\n", err.c_str());
+                    return false;
+                }
 #else
             for (int k = 0; k < n_pipe && !G.forced; ++k)
-#endif
                 if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, keep.data(), G.tok, G.pos, err)) {
                     serve_printf("ERR %s\n", err.c_str());
                     return false;
                 }
+#endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (!G.forced) {
                 for (const Blk& blk : blks)
@@ -22799,7 +22831,7 @@ int main(int argc, char** argv) {
                                 return false;
                             }
                         }
-                        if (!vk.batch_commit_rows(G.rows, G.S, G.hbase, pmtp_keep_buf.data(), G.tok, G.pos, err)) {
+                        if (!vk.batch_commit_rows(G.rows, G.S, G.hbase, pmtp_keep_buf.data(), G.tok, G.pos, err, count_active_groups() >= 2)) {
                             serve_printf("ERR %s\n", err.c_str());
                             return false;
                         }
@@ -23472,7 +23504,11 @@ int main(int argc, char** argv) {
                 if (pmtp && G.forced) {   // STRATA_SLOT_READ_AHEAD: prompt rows, all kept - this stage's commit follows its window
                     std::fill(pm_all_kept.begin(), pm_all_kept.end(), 0);
                     for (int t = 0; t < G.S; ++t) ++pm_all_kept[(size_t) G.rows[t]];
+#ifdef STRATA_Q4_OPT
+                    if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, pm_all_kept.data(), G.tok, G.pos, err, count_active_groups() >= 2)) {
+#else
                     if (!stage_verifier(k).batch_commit_rows(G.rows, G.S, G.hbase, pm_all_kept.data(), G.tok, G.pos, err)) {
+#endif
                         std::printf("ERR %s\n", err.c_str());
                         return false;
                     }

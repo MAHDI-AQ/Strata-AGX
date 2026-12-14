@@ -4477,18 +4477,27 @@ bool MtpDrafter::prewarm_batch_slots(int b_group, std::string& err) {
     if (!bm_indirect_ready_) return true;
     const int M = bm_max_t_;
     const int bg_cap = std::min(M, std::max(1, b_group));
+    const int acc_cap = bm_acc_tier(bg_cap, M);
+    static constexpr int kAccTiers[4] = {1, 2, 4, strata::kernels::kMtpBatchMaxM};
     static constexpr int kCuTiers[6] = {0, 1, 2, 4, 6, 8};
     int warmed = 0;
-    for (int t : kCuTiers) {
-        if (t > bg_cap) break;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < kMinFreeBytes) break;
-        cudaGraphExec_t exec = nullptr;
-        if (!capture_batch_slots_meta(t, M, exec, err)) return false;
-        ++warmed;
+    int prev_a = 0;
+    for (int raw_a : kAccTiers) {
+        const int a = (raw_a >= M) ? M : raw_a;
+        if (a <= prev_a) continue;
+        if (a > acc_cap) break;
+        prev_a = a;
+        for (int t : kCuTiers) {
+            if (t > a) break;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < kMinFreeBytes) break;
+            cudaGraphExec_t exec = nullptr;
+            if (!capture_batch_slots_meta(t, a, exec, err)) return false;
+            ++warmed;
+        }
     }
     vram_guard.record();
-    std::fprintf(stderr, "strata mtp: batch-group prewarmed %d 1D batch-slot graphs on CUDA%d (n_acc_tier=%d, bg_cap=%d, vram_delta=%.1f MiB)\n",
-                 warmed, device_, M, bg_cap, (double) vram_guard.delta / 1048576.0);
+    std::fprintf(stderr, "strata mtp: batch-group prewarmed %d 1D batch-slot graphs on CUDA%d (acc_cap=%d, bg_cap=%d, vram_delta=%.1f MiB)\n",
+                 warmed, device_, acc_cap, bg_cap, (double) vram_guard.delta / 1048576.0);
     return true;
 }
 #endif
@@ -4539,12 +4548,12 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 ++n_cu;
             }
         }
+#ifdef STRATA_Q4_OPT
         cudaGraphExec_t exec = nullptr;
         const Clock::time_point t0 = Clock::now();
-#ifdef STRATA_Q4_OPT
         if (bm_indirect_ready_ && strata::core::qwen4_batch_group_graphs_enabled()) {
             const int n_cu_tier = bm_cu_tier(n_cu, M);
-            const int n_acc_tier = M;
+            const int n_acc_tier = bm_acc_tier(chunk, M);
             if (!capture_batch_slots_meta(n_cu_tier, n_acc_tier, exec, err)) return false;
 
             for (int c = 0; c < n_cu_tier; ++c) {
@@ -4629,7 +4638,13 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         for (int c = 0; c < n_cu; ++c) key.push_back((uintptr_t) states_cu[c]);
         for (int i = 0; i < chunk; ++i) key.push_back((uintptr_t) states_acc[i]);
 
+#ifndef STRATA_Q4_OPT
+        cudaGraphExec_t exec = nullptr;
+#endif
         if (!capture_batch_slots(key, n_cu, states_cu, chunk, states_acc, exec, err)) return false;
+#ifndef STRATA_Q4_OPT
+        const Clock::time_point t0 = Clock::now();
+#endif
 
         for (int c = 0; c < n_cu; ++c) {
             const BatchSlotDraft& it = items[cu_items[c]];

@@ -139,6 +139,7 @@ public:
         if (strata::core::qwen4_batch_group_graphs_enabled()) {
             if (S <= 1) return 1;
             if (S <= 2) return 2;
+            if (S <= 3) return 3;
             if (S <= 4) return 4;
             if (S <= 5) return 5;
             if (S <= 8) return 8;
@@ -460,8 +461,13 @@ public:
                            std::string& err);
     /// Queue the commit of that window's accepted prefixes on this stage's stream (no host wait): `keep` per slot ID,
     /// 1..the slot's rows.  `rows`, `S`, `hbase`, `tokens` and `pos` are the window's, as batch_launch_rows got them.
+#ifdef STRATA_Q4_OPT
+    bool batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
+                           const int64_t* pos, std::string& err, bool allow_defer = true);
+#else
     bool batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                            const int64_t* pos, std::string& err);
+#endif
 #ifdef STRATA_Q4_OPT
     /// Flush any deferred commit piggybacked by STRATA_QWEN4_GRAPH_COLLAPSE=1 onto cs_.
     bool flush_pending_commit(std::string& err);

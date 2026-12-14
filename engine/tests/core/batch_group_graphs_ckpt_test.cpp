@@ -62,10 +62,10 @@ void test_tiers_and_flags() {
     check(Verifier::graph_key_collapse_on(), "batch-group graphs activate graph_key_collapse_on");
     check(Verifier::graph_s_tiers_on(), "batch-group graphs activate graph_s_tiers_on");
 
-    // B_group <= 4: 9 tiers {1,2,4,5,8,12,16,24,32}
+    // B_group <= 4: 10 tiers {1,2,3,4,5,8,12,16,24,32} (exact S=1..5 for c=1)
     check(Verifier::batch_s_tier(1, 4) == 1, "tier(1, bg=4)==1");
     check(Verifier::batch_s_tier(2, 4) == 2, "tier(2, bg=4)==2");
-    check(Verifier::batch_s_tier(3, 4) == 4, "tier(3, bg=4)==4");
+    check(Verifier::batch_s_tier(3, 4) == 3, "tier(3, bg=4)==3 (c=1 exact S=3)");
     check(Verifier::batch_s_tier(4, 4) == 4, "tier(4, bg=4)==4");
     check(Verifier::batch_s_tier(5, 4) == 5, "tier(5, bg=4)==5 (SPEC_COST_ADAPT T=5 exact)");
     check(Verifier::batch_s_tier(6, 4) == 8, "tier(6, bg=4)==8");
@@ -91,6 +91,22 @@ void test_tiers_and_flags() {
     strata::core::qwen4_add_boot_prewarm_vram_bytes(16, 1024);
     check(strata::core::qwen4_boot_prewarm_vram_bytes(-1) == 0, "boot prewarm vram out-of-range low == 0");
     check(strata::core::qwen4_boot_prewarm_vram_bytes(16) == 0, "boot prewarm vram out-of-range high == 0");
+
+    // Batch-MTP n_acc_tier (1,2,4,M) and n_cu_tier monotonicity
+    using strata::core::MtpDrafter;
+    check(MtpDrafter::bm_acc_tier(1, 8) == 1, "bm_acc_tier(1, 8)==1");
+    check(MtpDrafter::bm_acc_tier(2, 8) == 2, "bm_acc_tier(2, 8)==2");
+    check(MtpDrafter::bm_acc_tier(3, 8) == 4, "bm_acc_tier(3, 8)==4");
+    check(MtpDrafter::bm_acc_tier(4, 8) == 4, "bm_acc_tier(4, 8)==4");
+    check(MtpDrafter::bm_acc_tier(5, 8) == 8, "bm_acc_tier(5, 8)==8");
+    check(MtpDrafter::bm_acc_tier(8, 8) == 8, "bm_acc_tier(8, 8)==8");
+    check(MtpDrafter::bm_acc_tier(4, 3) == 3, "bm_acc_tier(4, 3)==3 (clamped to M)");
+    for (int chunk = 1; chunk <= 8; ++chunk) {
+        for (int n_cu = 0; n_cu <= chunk; ++n_cu) {
+            check(MtpDrafter::bm_cu_tier(n_cu, 8) <= MtpDrafter::bm_acc_tier(chunk, 8),
+                  "bm_cu_tier <= bm_acc_tier");
+        }
+    }
 
     std::printf("  [PASS] test_tiers_and_flags\n");
 }
