@@ -532,6 +532,247 @@ void run_test_f6_cow_fork_mtp_rollback(const ModelGeometry& g, cudaStream_t cs) 
     std::printf("[PASS] F6 (8x CoW Fork + Tier-0 H_k 0-QSA-H2D + Paced GDN + Non-4-Aligned CoW + MTP K=3 Rollback CRC32C)\n");
 }
 
+// ===========================================================================================================
+// REGRESSION R1: 9..16 rows chunked QsaScoreRowsPaged (MQ=8 bound, 0 stack OOB, 0-ULP parity vs linear ref)
+// ===========================================================================================================
+void run_test_reg_wide_rows_paged(const ModelGeometry& g, cudaStream_t cs) {
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t R = s.idx_block;
+    const int64_t D = s.idx_dim;
+    const int64_t IQ = s.idx_n_head;
+    const int64_t max_cells = 128;
+    const int64_t max_blocks = (max_cells / R) + 2;
+    const int N_ROWS = 12;  // 9 <= N_ROWS <= 16 (exercises 8 + 4 chunking!)
+
+    std::string err;
+    auto arena = shared_kv_create_arena(g, 1, 0, 2048, kKvQ4, true, true, 0, err);
+    REQUIRE(arena != nullptr);
+
+    // Dummy offset binding so every slot's physical page table is non-identity!
+    int32_t* d_pt_off = nullptr;
+    ck(cudaMalloc(&d_pt_off, (size_t) (max_cells / R) * sizeof(int32_t)), "reg wide pt_off");
+    auto b_off = shared_kv_create_binding(arena, d_pt_off, max_cells / R, err);
+    REQUIRE(b_off && shared_kv_prepare_write(*b_off, 0, 19 * R, cs, err));
+
+    std::vector<int32_t*> d_pts(N_ROWS, nullptr);
+    std::vector<std::shared_ptr<SharedKvBinding>> binds(N_ROWS);
+    std::vector<MiniIdxBuffers> paged_idxs(N_ROWS), ref_idxs(N_ROWS);
+    std::vector<float*> d_ref_pooled(N_ROWS, nullptr);
+    std::vector<int64_t> row_lens(N_ROWS);
+
+    RopeScaling rs{};
+    for (int i = 0; i < N_ROWS; ++i) {
+        row_lens[i] = 20 + i * 5;  // mixed aligned & non-aligned lengths across 12 slots
+        ck(cudaMalloc(&d_pts[i], (size_t) (max_cells / R) * sizeof(int32_t)), "reg wide d_pt");
+        binds[i] = shared_kv_create_binding(arena, d_pts[i], max_cells / R, err);
+        REQUIRE(binds[i] && shared_kv_prepare_write(*binds[i], 0, row_lens[i], cs, err));
+        paged_idxs[i].alloc(D, R);
+        ref_idxs[i].alloc(D, R);
+        ck(cudaMalloc(&d_ref_pooled[i], (size_t) max_blocks * D * sizeof(uint16_t)), "reg wide ref_pooled");
+        ck(cudaMemsetAsync(d_ref_pooled[i], 0, (size_t) max_blocks * D * sizeof(uint16_t), cs), "reg wide zero ref");
+
+        std::vector<float> h_raw((size_t) row_lens[i] * D);
+        fill_deterministic_f32(h_raw, 0x55AA0001u + (uint32_t) i * 97u);
+        float* d_raw = nullptr;
+        ck(cudaMalloc(&d_raw, h_raw.size() * sizeof(float)), "reg wide d_raw");
+        ck(cudaMemcpyAsync(d_raw, h_raw.data(), h_raw.size() * sizeof(float), cudaMemcpyHostToDevice, cs), "reg wide H2D raw");
+
+        QsaIndexerBuffers ib_ref{ref_idxs[i].tail, ref_idxs[i].dead, d_ref_pooled[i], ref_idxs[i].block_pos, true, nullptr};
+        QsaIndexerBuffers ib_p{paged_idxs[i].tail, paged_idxs[i].dead, arena->layers[0].idx_pooled, paged_idxs[i].block_pos, true, binds[i]->dev_page_table};
+        native_qsa_indexer_append_batch(d_raw, row_lens[i], 0, 0, ref_idxs[i].gamma, 1e-6f, ib_ref, s, max_cells, rs, cs);
+        native_qsa_indexer_append_batch(d_raw, row_lens[i], 0, 0, paged_idxs[i].gamma, 1e-6f, ib_p, s, max_cells, rs, cs);
+        ck(cudaStreamSynchronize(cs), "reg wide append sync");
+        cudaFree(d_raw);
+    }
+
+    std::vector<float> h_qidx((size_t) N_ROWS * IQ * D);
+    fill_deterministic_f32(h_qidx, 0xABCDEF12u);
+    float* d_qidx = nullptr;
+    ck(cudaMalloc(&d_qidx, h_qidx.size() * sizeof(float)), "reg wide d_qidx");
+    ck(cudaMemcpyAsync(d_qidx, h_qidx.data(), h_qidx.size() * sizeof(float), cudaMemcpyHostToDevice, cs), "reg wide H2D qidx");
+
+    std::vector<int32_t> h_steps((size_t) N_ROWS * kStepCount, 0);
+    for (int i = 0; i < N_ROWS; ++i) {
+        h_steps[i * kStepCount + kStepPos] = (int32_t) (row_lens[i] - 1);
+        h_steps[i * kStepCount + kStepNKv] = (int32_t) row_lens[i];
+        h_steps[i * kStepCount + kStepNBid] = (int32_t) (row_lens[i] / R);
+        h_steps[i * kStepCount + kStepWidth] = 512;
+    }
+    int32_t* d_steps = nullptr;
+    ck(cudaMalloc(&d_steps, h_steps.size() * sizeof(int32_t)), "reg wide d_steps");
+    ck(cudaMemcpyAsync(d_steps, h_steps.data(), h_steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs), "reg wide H2D steps");
+
+    float* d_scores_paged = nullptr;
+    float* d_scores_ref = nullptr;
+    ck(cudaMalloc(&d_scores_paged, (size_t) N_ROWS * max_blocks * sizeof(float)), "reg wide spaged");
+    ck(cudaMalloc(&d_scores_ref, (size_t) N_ROWS * max_blocks * sizeof(float)), "reg wide sref");
+    ck(cudaMemsetAsync(d_scores_paged, 0, (size_t) N_ROWS * max_blocks * sizeof(float), cs), "reg wide zero spaged");
+    ck(cudaMemsetAsync(d_scores_ref, 0, (size_t) N_ROWS * max_blocks * sizeof(float), cs), "reg wide zero sref");
+
+    // Chunked <= kScoreRowsPagedMax (8) launches, matching verify.cpp!
+    for (int t0 = 0; t0 < N_ROWS; t0 += kScoreRowsPagedMax) {
+        const int m = std::min(N_ROWS - t0, kScoreRowsPagedMax);
+        QsaScoreRowsPaged srp;
+        srp.n = m;
+        srp.pooled_fp16 = true;
+        for (int i = 0; i < m; ++i) {
+            srp.pooled[i] = arena->layers[0].idx_pooled;
+            srp.dead[i] = paged_idxs[t0 + i].dead;
+            srp.page_table[i] = binds[t0 + i]->dev_page_table;
+        }
+        qsa_block_scores_rows_paged(srp, d_qidx + (size_t) t0 * IQ * D, d_steps + (size_t) t0 * kStepCount,
+                                    m, max_blocks, s, d_scores_paged + (size_t) t0 * max_blocks, cs);
+    }
+    for (int i = 0; i < N_ROWS; ++i) {
+        qsa_block_scores(d_ref_pooled[i], ref_idxs[i].dead, d_qidx + (size_t) i * IQ * D,
+                         d_steps + (size_t) i * kStepCount, 1, max_blocks, s,
+                         d_scores_ref + (size_t) i * max_blocks, cs, -1, true, nullptr);
+    }
+    ck(cudaStreamSynchronize(cs), "reg wide score sync");
+
+    std::vector<float> h_sp((size_t) N_ROWS * max_blocks), h_sr((size_t) N_ROWS * max_blocks);
+    ck(cudaMemcpy(h_sp.data(), d_scores_paged, h_sp.size() * sizeof(float), cudaMemcpyDeviceToHost), "reg wide D2H sp");
+    ck(cudaMemcpy(h_sr.data(), d_scores_ref, h_sr.size() * sizeof(float), cudaMemcpyDeviceToHost), "reg wide D2H sr");
+    for (int i = 0; i < N_ROWS; ++i) {
+        const int64_t n_chk = h_steps[i * kStepCount + kStepNBid] + 1;
+        for (int64_t b = 0; b < n_chk; ++b) {
+            uint32_t u1 = 0, u2 = 0;
+            std::memcpy(&u1, &h_sp[(size_t) i * max_blocks + b], 4);
+            std::memcpy(&u2, &h_sr[(size_t) i * max_blocks + b], 4);
+            REQUIRE(u1 == u2);
+        }
+    }
+
+    // Exercise ~SharedKvBinding destruction with active pages (Blocking #5 sync check under compute-sanitizer)
+    for (int i = 0; i < N_ROWS; ++i) {
+        binds[i].reset();
+        cudaFree(d_pts[i]);
+        paged_idxs[i].free_all();
+        ref_idxs[i].free_all();
+        cudaFree(d_ref_pooled[i]);
+    }
+    b_off.reset();
+    cudaFree(d_pt_off);
+    cudaFree(d_qidx);
+    cudaFree(d_steps);
+    cudaFree(d_scores_paged);
+    cudaFree(d_scores_ref);
+    REQUIRE(arena->stats().used_pages == 0);
+    std::printf("[PASS] R1 (12-row chunked QsaScoreRowsPaged <= MQ=8 + 0-ULP parity + ~SharedKvBinding teardown sync)\n");
+}
+
+// ===========================================================================================================
+// REGRESSION R2: Partial-page CoW tail zeroing + Tier-0 GDN mismatch fail-closed + multi-stage attach fallback
+// ===========================================================================================================
+void run_test_reg_cow_tail_and_tier0_fallback(const ModelGeometry& g, cudaStream_t cs) {
+    const int64_t R = 4;
+    const int64_t n_qsa_stage = 3;
+    const int64_t lo = 0, hi = 12;
+    const int64_t max_cells = 128;
+    std::string err;
+
+    auto arena0 = shared_kv_create_arena(g, n_qsa_stage, 0, 512, kKvQ4, true, true, 0, err);
+    auto arena1 = shared_kv_create_arena(g, n_qsa_stage, 0, 512, kKvQ4, true, true, 0, err);
+    REQUIRE(arena0 && arena1);
+
+    auto make_ss = [&](const std::shared_ptr<SharedKvArena>& ar, void*& buf_out) {
+        auto u = std::make_unique<SessionState>();
+        const uint64_t bytes = session_bytes(g, max_cells, 10, lo, hi, false, false, false, ar);
+        ck(cudaMalloc(&buf_out, bytes), "reg2 ss malloc");
+        ck(cudaMemset(buf_out, 0, bytes), "reg2 ss zero");
+        REQUIRE(session_init(g, max_cells, 10, buf_out, *u, lo, hi, nullptr, false, false, ar) > 0);
+        session_zero(*u, g, nullptr, cs);
+        return u;
+    };
+
+    void *b_d0 = nullptr, *b_d1 = nullptr, *b_f0 = nullptr, *b_f1 = nullptr;
+    auto d0 = make_ss(arena0, b_d0);
+    auto d1 = make_ss(arena1, b_d1);
+    auto f0 = make_ss(arena0, b_f0);
+    auto f1 = make_ss(arena1, b_f1);
+
+    // 1. Partial-page CoW donor tail zeroing:
+    // Donor writes full page 0 (tokens 0..3) filled with non-zero 0x5A bytes + non-zero idx_pooled.
+    REQUIRE(shared_kv_prepare_write(*d0, 0, 4, cs, err));
+    const int32_t donor_p0 = d0->shared_kv->host_page_table[0];
+    REQUIRE(donor_p0 >= 0);
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        for (int arr = 0; arr < 5; ++arr) {
+            const size_t pb = arena0->array_page_bytes[arr];
+            if (pb == 0) continue;
+            uint8_t* base = static_cast<uint8_t*>(arena0->layer_array_ptr(l, arr));
+            ck(cudaMemsetAsync(base + (size_t) donor_p0 * pb, 0x5A, pb, cs), "reg2 fill donor page");
+        }
+    }
+    ck(cudaStreamSynchronize(cs), "reg2 donor sync");
+    const uint32_t donor_crc_before = hash_physical_page(*arena0, 0, donor_p0);
+
+    // Follower shares [0..2) (page 0) and writes 1 token at pos0=2 (pos0+n_tokens=3 -> rem=3, cell 3 + idx_pooled MUST be zeroed!)
+    REQUIRE(shared_kv_share_prefix(*d0->shared_kv, *f0->shared_kv, 2, cs, err));
+    REQUIRE(shared_kv_prepare_write(*f0, 2, 1, cs, err));
+    ck(cudaStreamSynchronize(cs), "reg2 cow tail sync");
+    const int32_t cow_p0 = f0->shared_kv->host_page_table[0];
+    REQUIRE(cow_p0 >= 0 && cow_p0 != donor_p0);
+    REQUIRE(hash_physical_page(*arena0, 0, donor_p0) == donor_crc_before);
+
+    // Verify cell 3 (rem=3) of every KV array + entire idx_pooled on cow_p0 are ZERO across all stage layers!
+    const int64_t kh = arena0->n_head_kv;
+    const size_t page_rows = (size_t) kh * (size_t) R;
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        for (int arr = 0; arr < arena0->n_kv_arrays; ++arr) {
+            const size_t pb = arena0->array_page_bytes[arr];
+            const size_t rb = pb / page_rows;
+            std::vector<uint8_t> hbuf(rb, 0xFF);
+            uint8_t* base = static_cast<uint8_t*>(arena0->layer_array_ptr(l, arr));
+            for (int64_t h = 0; h < kh; ++h) {
+                const size_t row = (size_t) ((cow_p0 * kh + h) * R + 3);
+                ck(cudaMemcpy(hbuf.data(), base + row * rb, rb, cudaMemcpyDeviceToHost), "reg2 D2H cow tail");
+                for (uint8_t v : hbuf) REQUIRE(v == 0);
+            }
+        }
+        const size_t idx_pb = arena0->array_page_bytes[kSharedKvIdxPooledArray];
+        std::vector<uint8_t> hidx(idx_pb, 0xFF);
+        uint8_t* idx_base = static_cast<uint8_t*>(arena0->layer_array_ptr(l, kSharedKvIdxPooledArray));
+        ck(cudaMemcpy(hidx.data(), idx_base + (size_t) cow_p0 * idx_pb, idx_pb, cudaMemcpyDeviceToHost), "reg2 D2H cow idx");
+        for (uint8_t v : hidx) REQUIRE(v == 0);
+    }
+
+    // 2. Tier-0 GDN size mismatch fail-closed (must NOT mutate dst page table or refcounts!)
+    REQUIRE(shared_kv_prepare_write(*d0, 0, 16, cs, err));
+    REQUIRE(shared_kv_prepare_write(*d1, 0, 16, cs, err));
+    ck(cudaStreamSynchronize(cs), "reg2 prep t0 sync");
+    SharedKvTier0StageAnchor anc0, anc1;
+    REQUIRE(shared_kv_tier0_capture_stage(*d0, g, 16, 0, cs, anc0, err));
+    REQUIRE(shared_kv_tier0_capture_stage(*d1, g, 16, 0, cs, anc1, err));
+
+    SharedKvTier0StageAnchor bad_gdn = anc0;
+    bad_gdn.gdn_state.resize(bad_gdn.gdn_state.size() > 16 ? bad_gdn.gdn_state.size() - 16 : 1);
+    const int32_t f0_p0_before = f0->shared_kv->host_page_table[0];
+    const int64_t used_before_bad = arena0->stats().used_pages;
+    REQUIRE(!shared_kv_tier0_attach_stage(bad_gdn, *f0, g, cs, err));
+    REQUIRE(f0->shared_kv->host_page_table[0] == f0_p0_before);
+    REQUIRE(arena0->stats().used_pages == used_before_bad);
+
+    // 3. Multi-stage Tier-0 attach fallback: stage 0 attaches, stage 1 fails epoch (donor1 freed) -> truncate both cleanly
+    shared_kv_truncate(*d1, 0, cs);
+    ck(cudaStreamSynchronize(cs), "reg2 d1 trunc sync");
+    bool s0_ok = shared_kv_tier0_attach_stage(anc0, *f0, g, cs, err);
+    bool s1_ok = shared_kv_tier0_attach_stage(anc1, *f1, g, cs, err);
+    REQUIRE(s0_ok && !s1_ok);
+    // Clean fallback: truncate all stages & verify 0 leaked pages on both arenas after donor0 release
+    shared_kv_truncate(*f0, 0, cs);
+    shared_kv_truncate(*f1, 0, cs);
+    shared_kv_truncate(*d0, 0, cs);
+    ck(cudaStreamSynchronize(cs), "reg2 fallback trunc sync");
+    REQUIRE(arena0->stats().used_pages == 0);
+    REQUIRE(arena1->stats().used_pages == 0);
+
+    session_release(*d0); session_release(*d1); session_release(*f0); session_release(*f1);
+    d0.reset(); d1.reset(); f0.reset(); f1.reset();
+    cudaFree(b_d0); cudaFree(b_d1); cudaFree(b_f0); cudaFree(b_f1);
+    std::printf("[PASS] R2 (Partial-page CoW tail zeroing + Tier-0 GDN mismatch fail-closed + multi-stage attach fallback)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -543,6 +784,8 @@ int main() {
     run_test_f1_copaged_parity(g, cs);
     run_test_f3_12_needles(g, cs);
     run_test_f6_cow_fork_mtp_rollback(g, cs);
+    run_test_reg_wide_rows_paged(g, cs);
+    run_test_reg_cow_tail_and_tier0_fallback(g, cs);
 
     ck(cudaStreamDestroy(cs), "cudaStreamDestroy");
     std::printf("cache_p2_shared_kv_falsifier_test: ALL PASS\n");

@@ -3457,33 +3457,40 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     strata::kernels::QsaAttnPoolsRows pr;
                     pr.n = n_rows;
                     bool any_sr_skv = false;
-                    for (int t = tb; t < te; ++t)
-                        if (slot_ss(t).qsa_states[qi].shared_kv != nullptr) { any_sr_skv = true; break; }
+                    for (int t = tb; t < te; ++t) {
+                        const QsaState& sx = slot_ss(t).qsa_states[qi];
+                        pr.p[t - tb] = qsa_attn_pools(sx);
+                        if (sx.shared_kv != nullptr) any_sr_skv = true;
+                    }
                     if (any_sr_skv) {
-                        strata::kernels::QsaScoreRowsPaged srp;
-                        srp.n = n_rows;
-                        for (int t = tb; t < te; ++t) {
-                            const QsaState& sx = slot_ss(t).qsa_states[qi];
-                            srp.pooled[t - tb] = sx.idx_pooled;
-                            srp.pooled_fp16 = sx.idx_pooled_fp16;
-                            srp.dead[t - tb] = sx.idx_dead;
-                            srp.page_table[t - tb] = sx.shared_kv ? sx.page_table : nullptr;
-                            pr.p[t - tb] = qsa_attn_pools(sx);
+                        for (int t0 = tb; t0 < te; t0 += strata::kernels::kScoreRowsPagedMax) {
+                            const int m = std::min(te - t0, strata::kernels::kScoreRowsPagedMax);
+                            strata::kernels::QsaScoreRowsPaged srp;
+                            srp.n = m;
+                            for (int i = 0; i < m; ++i) {
+                                const QsaState& sx = slot_ss(t0 + i).qsa_states[qi];
+                                srp.pooled[i] = sx.idx_pooled;
+                                srp.pooled_fp16 = sx.idx_pooled_fp16;
+                                srp.dead[i] = sx.idx_dead;
+                                srp.page_table[i] = sx.shared_kv ? sx.page_table : nullptr;
+                            }
+                            qsa_block_scores_rows_paged(srp, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m, max_blocks_, s,
+                                                        scores_ + (size_t) t0 * max_blocks_, cs);
                         }
-                        qsa_block_scores_rows_paged(srp, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
-                                                    scores_ + (size_t) tb * max_blocks_, cs);
                     } else {
-                        strata::kernels::QsaScoreRows sr;
-                        sr.n = n_rows;
-                        for (int t = tb; t < te; ++t) {
-                            const QsaState& sx = slot_ss(t).qsa_states[qi];
-                            sr.pooled[t - tb] = sx.idx_pooled;
-                            sr.pooled_fp16 = sx.idx_pooled_fp16;
-                            sr.dead[t - tb] = sx.idx_dead;
-                            pr.p[t - tb] = qsa_attn_pools(sx);
+                        for (int t0 = tb; t0 < te; t0 += strata::kernels::kScoreRowsPagedMax) {
+                            const int m = std::min(te - t0, strata::kernels::kScoreRowsPagedMax);
+                            strata::kernels::QsaScoreRows sr;
+                            sr.n = m;
+                            for (int i = 0; i < m; ++i) {
+                                const QsaState& sx = slot_ss(t0 + i).qsa_states[qi];
+                                sr.pooled[i] = sx.idx_pooled;
+                                sr.pooled_fp16 = sx.idx_pooled_fp16;
+                                sr.dead[i] = sx.idx_dead;
+                            }
+                            qsa_block_scores_rows(sr, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m, max_blocks_, s,
+                                                  scores_ + (size_t) t0 * max_blocks_, cs);
                         }
-                        qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
-                                              scores_ + (size_t) tb * max_blocks_, cs);
                     }
 #else
                     strata::kernels::QsaScoreRows sr;
@@ -3515,33 +3522,40 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     strata::kernels::QsaAttnPoolsRows pr;
                     pr.n = n_rows;
                     bool any_sr_skv = false;
-                    for (int t = tb; t < te; ++t)
-                        if (slot_ss(t).qsa_states[qi].shared_kv != nullptr) { any_sr_skv = true; break; }
+                    for (int t = tb; t < te; ++t) {
+                        const QsaState& sx = slot_ss(t).qsa_states[qi];
+                        pr.p[t - tb] = qsa_attn_pools(sx);
+                        if (sx.shared_kv != nullptr) any_sr_skv = true;
+                    }
                     if (any_sr_skv) {
-                        strata::kernels::QsaScoreRowsPaged srp;
-                        srp.n = n_rows;
-                        for (int t = tb; t < te; ++t) {
-                            const QsaState& sx = slot_ss(t).qsa_states[qi];
-                            srp.pooled[t - tb] = sx.idx_pooled;
-                            srp.pooled_fp16 = sx.idx_pooled_fp16;
-                            srp.dead[t - tb] = sx.idx_dead;
-                            srp.page_table[t - tb] = sx.shared_kv ? sx.page_table : nullptr;
-                            pr.p[t - tb] = qsa_attn_pools(sx);
+                        for (int t0 = tb; t0 < te; t0 += strata::kernels::kScoreRowsPagedMax) {
+                            const int m = std::min(te - t0, strata::kernels::kScoreRowsPagedMax);
+                            strata::kernels::QsaScoreRowsPaged srp;
+                            srp.n = m;
+                            for (int i = 0; i < m; ++i) {
+                                const QsaState& sx = slot_ss(t0 + i).qsa_states[qi];
+                                srp.pooled[i] = sx.idx_pooled;
+                                srp.pooled_fp16 = sx.idx_pooled_fp16;
+                                srp.dead[i] = sx.idx_dead;
+                                srp.page_table[i] = sx.shared_kv ? sx.page_table : nullptr;
+                            }
+                            qsa_block_scores_rows_paged(srp, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m, max_blocks_, s,
+                                                        scores_ + (size_t) t0 * max_blocks_, cs);
                         }
-                        qsa_block_scores_rows_paged(srp, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
-                                                    scores_ + (size_t) tb * max_blocks_, cs);
                     } else {
-                        strata::kernels::QsaScoreRows sr;
-                        sr.n = n_rows;
-                        for (int t = tb; t < te; ++t) {
-                            const QsaState& sx = slot_ss(t).qsa_states[qi];
-                            sr.pooled[t - tb] = sx.idx_pooled;
-                            sr.pooled_fp16 = sx.idx_pooled_fp16;
-                            sr.dead[t - tb] = sx.idx_dead;
-                            pr.p[t - tb] = qsa_attn_pools(sx);
+                        for (int t0 = tb; t0 < te; t0 += strata::kernels::kScoreRowsPagedMax) {
+                            const int m = std::min(te - t0, strata::kernels::kScoreRowsPagedMax);
+                            strata::kernels::QsaScoreRows sr;
+                            sr.n = m;
+                            for (int i = 0; i < m; ++i) {
+                                const QsaState& sx = slot_ss(t0 + i).qsa_states[qi];
+                                sr.pooled[i] = sx.idx_pooled;
+                                sr.pooled_fp16 = sx.idx_pooled_fp16;
+                                sr.dead[i] = sx.idx_dead;
+                            }
+                            qsa_block_scores_rows(sr, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m, max_blocks_, s,
+                                                  scores_ + (size_t) t0 * max_blocks_, cs);
                         }
-                        qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows, max_blocks_, s,
-                                              scores_ + (size_t) tb * max_blocks_, cs);
                     }
 #else
                     strata::kernels::QsaScoreRows sr;

@@ -35,10 +35,11 @@ struct QsaScoreRows {
     bool pooled_fp16 = false;
 };
 #ifdef STRATA_Q4_OPT
+inline constexpr int kScoreRowsPagedMax = 8;
 struct QsaScoreRowsPaged {
-    const float* pooled[8] = {};
-    const float* dead[8] = {};
-    const int32_t* page_table[8] = {};
+    const float* pooled[kScoreRowsPagedMax] = {};
+    const float* dead[kScoreRowsPagedMax] = {};
+    const int32_t* page_table[kScoreRowsPagedMax] = {};
     int n = 0;
     bool pooled_fp16 = false;
 };
