@@ -80,7 +80,7 @@ All results below were measured on `4× NVIDIA RTX 4090` (`96 GiB` VRAM, PCIe Ge
 
 ### 2. `Qwen3.8-Flash-Next` Standalone (`Upstream Vanilla` vs. `Strata-AGX`)
 
-<sub>Provenance: `Strata-AGX` vs. `Upstream Vanilla` (`58ee32277`), identical `125B IQ3_S` weights (`8` slots, `512K` max context). Full 23-row serving breakdown and 9-suite paired McNemar table in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#2-qwen38-flash-next-standalone-benchmarks).</sub>
+<sub>Provenance: `Strata-AGX` vs. `Upstream Vanilla` (`58ee32277`), identical `125B IQ3_S` weights (`8` slots, `512K` max context). Full 23-row serving breakdown and 9-suite paired McNemar table in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#2-qwen38-flash-next-standalone-benchmarks-upstream-vanilla-vs-strata-agx).</sub>
 
 | Metric | Upstream Vanilla | Strata-AGX | Improvement |
 | --- | ---: | ---: | ---: |
