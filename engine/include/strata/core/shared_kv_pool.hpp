@@ -1,0 +1,236 @@
+// include/strata/core/shared_kv_pool.hpp - Opt-in Shared Paged KV Pool, Co-Paged idx_pooled, CoW, and Tier-0 H_k Index.
+//
+// Design:
+//   - One SharedKvArena per GPU stage owns a single physical KV + co-paged idx_pooled buffer for all
+//     QSA layers on that device (`total_pages` physical 4-token pages; 2,560 B/page under q4_0 + FP16 idx_pooled).
+//   - Every SessionState (main session + all --batch slots) binds to the stage's SharedKvArena via its own
+//     SharedKvBinding (distinct host_page_table + fixed-address device page_table) so captured CUDA graphs
+//     stay 100% valid across CoW splits and prefix shares.
+//   - Prefix CoW (STRATA_PREFIX_COW=1, default=0): aliases shared 4-token page_table entries (refcount++),
+//     uploads only int32 page_table indices (0 KV/idx_pooled D2D bytes).
+//   - Tier-0 Merkle H_k Index: maps 2K Merkle H_k -> (arena_page_ids[0..T*/4), page_gens, private GDN anchor).
+//     Hydration validates page epochs atomically, increments refcounts (0 QSA H2D bytes), and H2D-DMAs only
+//     the stage's GDN Anchor Snapshot in <= 8 MiB paced slices.
+#pragma once
+
+#include "strata/core/geometry.hpp"
+#include "strata/core/shared_kv_plan.hpp"
+#include "strata/kernels/kv_stream.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace strata::core {
+
+struct QsaState;
+struct SessionState;
+
+/// Opt-in gate: STRATA_SHARED_KV_POOL=1 (default: 0).
+bool shared_kv_pool_enabled();
+/// Opt-in gate: STRATA_PREFIX_COW=1 (default: 0; requires STRATA_SHARED_KV_POOL=1).
+bool prefix_cow_enabled();
+/// Optional pool size override in cells: STRATA_SHARED_KV_CELLS=N (0 = auto).
+int64_t shared_kv_pool_cells_env();
+
+/// Default per-stage VRAM headroom floor enforced by eager boot dry-run (768 MiB).
+constexpr uint64_t kSharedKvMinHeadroomBytes = 768ull * 1024ull * 1024ull;
+/// Default paced H2D slice cap for GDN anchor transfers on PCIe x4 links (8 MiB).
+constexpr size_t kSharedKvGdnPacedSliceBytes = 8ull * 1024ull * 1024ull;
+/// Array slot index of co-paged idx_pooled inside SharedKvArena::array_page_bytes / layer_array_ptr.
+constexpr int kSharedKvIdxPooledArray = 4;
+
+struct SharedKvStats {
+    int64_t total_pages = 0;
+    int64_t used_pages = 0;
+    int64_t peak_used_pages = 0;
+    int64_t page_size = 4;
+    uint64_t pool_bytes = 0;
+    uint64_t bytes_per_page_per_layer = 0;
+    uint64_t alloc_ops = 0;
+    uint64_t free_ops = 0;
+    uint64_t cow_page_copies = 0;
+    uint64_t prefix_share_calls = 0;
+    uint64_t prefix_shared_pages = 0;
+    uint64_t tier0_attach_hits = 0;
+    uint64_t tier0_attach_pages = 0;
+    uint64_t tier0_attach_misses = 0;
+    uint64_t evict_ops = 0;
+    uint64_t evicted_pages = 0;
+};
+
+struct SharedKvLayer {
+    uint16_t* k_pool = nullptr;
+    uint16_t* v_pool = nullptr;
+    int8_t*   k_q = nullptr;
+    int8_t*   v_q = nullptr;
+    uint16_t* k_scale = nullptr;
+    uint16_t* v_scale = nullptr;
+    uint8_t*  k_q4 = nullptr;
+    uint8_t*  v_q4 = nullptr;
+    float*    idx_pooled = nullptr;  // Co-paged: (total_pages, idx_dim) in FP16 (256 B/page) or FP32 (512 B/page)
+};
+
+struct SharedKvArena {
+    int device = 0;
+    int kv_format = strata::kernels::kKvInt8;
+    bool kv_rot = false;
+    bool idx_pooled_fp16 = false;
+    int64_t n_qsa_layers = 0;
+    int64_t qsa_ord0 = 0;
+    int64_t total_pages = 0;
+    int64_t page_size = 4;
+    int64_t n_head_kv = 2;
+    int64_t head_dim = 256;
+    int64_t idx_dim = 128;
+
+    void* device_buf = nullptr;
+    uint64_t device_bytes = 0;
+    std::vector<SharedKvLayer> layers;
+
+    // Active KV array count (2..4) plus optional co-paged idx_pooled at array index 4 (kSharedKvIdxPooledArray).
+    int n_kv_arrays = 0;
+    size_t array_page_bytes[5] = {};
+
+    std::mutex mu;
+    SharedKvPageCore core;
+
+    SharedKvArena() = default;
+    SharedKvArena(const SharedKvArena&) = delete;
+    SharedKvArena& operator=(const SharedKvArena&) = delete;
+    ~SharedKvArena();
+
+    SharedKvStats stats();
+    int64_t free_pages();
+    void note_eviction(int64_t pages_freed);
+    void* layer_array_ptr(int64_t local_layer, int array_idx) const;
+    size_t page_bytes_per_layer() const;
+};
+
+struct SharedKvBinding {
+    std::shared_ptr<SharedKvArena> arena;
+    int32_t* host_page_table = nullptr;  // pinned if possible, else heap
+    bool host_pinned = false;
+    int32_t* dev_page_table = nullptr;   // owned by SessionState arena (fixed address)
+    int64_t max_pages = 0;
+    int64_t active_pages = 0;
+
+    SharedKvBinding() = default;
+    SharedKvBinding(const SharedKvBinding&) = delete;
+    SharedKvBinding& operator=(const SharedKvBinding&) = delete;
+    ~SharedKvBinding();
+};
+
+/// Per-stage Tier-0 Merkle H_k anchor: active SharedKvArena page IDs + generation epochs + private GDN state.
+struct SharedKvTier0StageAnchor {
+    int device = 0;
+    int64_t prefix_tokens = 0;
+    std::vector<int32_t> phys_pages;
+    std::vector<uint64_t> page_gens;
+    // Stage-private recurrent GDN state (S + conv4 FP32; 62.8125 MiB total across 30 Qwen4 GDN layers).
+    std::vector<uint8_t> gdn_state;
+    // Stage-private QSA indexer metadata per stage QSA layer (idx_tail, idx_dead, idx_block_pos).
+    std::vector<std::vector<uint8_t>> qsa_idx_tail;
+    std::vector<std::vector<uint8_t>> qsa_idx_dead;
+    std::vector<int32_t> qsa_idx_block_pos;
+    // Stage-private PLE history if present.
+    std::vector<uint8_t> ple_hist;
+};
+
+/// Multi-stage Tier-0 Merkle H_k index entry (bounded LRU; holds 0 pinned VRAM refcounts so eviction never leaks).
+struct SharedKvTier0Entry {
+    uint64_t merkle_key64 = 0;
+    int64_t prefix_tokens = 0;
+    uint64_t last_tick = 0;
+    std::vector<SharedKvTier0StageAnchor> stages;
+};
+
+class SharedKvTier0Index {
+public:
+    explicit SharedKvTier0Index(size_t max_entries = 64) : max_entries_(max_entries > 0 ? max_entries : 1) {}
+
+    void put(SharedKvTier0Entry entry);
+    bool find_copy(uint64_t key64, uint64_t now_tick, SharedKvTier0Entry& out);
+    void erase(uint64_t key64);
+    void clear();
+    size_t size() const;
+
+private:
+    size_t max_entries_ = 64;
+    mutable std::mutex mu_;
+    std::unordered_map<uint64_t, SharedKvTier0Entry> map_;
+};
+
+/// Allocate a SharedKvArena on `device` for `n_qsa_layers` layers holding `total_cells` pooled cells
+/// and co-paged `idx_pooled` (FP16 256 B/page when `idx_pooled_fp16` is true, else FP32 512 B/page).
+std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
+                                                      int64_t total_cells, int kv_format, bool kv_rot,
+                                                      bool idx_pooled_fp16, int device, std::string& err);
+
+/// Create a per-session binding backed by `dev_page_table` (length `max_pages` int32s in device memory).
+std::shared_ptr<SharedKvBinding> shared_kv_create_binding(const std::shared_ptr<SharedKvArena>& arena,
+                                                          int32_t* dev_page_table, int64_t max_pages,
+                                                          std::string& err);
+
+/// Release all logical pages >= `first_logical_page`, decrementing refcounts and returning 0-ref pages to free_list.
+void shared_kv_release_from(SharedKvBinding& b, int64_t first_logical_page, void* stream = nullptr);
+
+/// Truncate a session's shared KV pages past `upto_cells` (keeps logical pages [0, ceil(upto_cells / page_size))).
+void shared_kv_truncate(SessionState& s, int64_t upto_cells, void* stream = nullptr);
+
+/// Exact physical pages `shared_kv_prepare_write` would allocate for [pos0, pos0 + n_tokens), or 0 if not shared.
+int64_t shared_kv_estimate_write_pages(const SessionState& s, int64_t pos0, int64_t n_tokens);
+
+/// Count of physical pages currently held exclusively (refcount == 1) by `s`.
+int64_t shared_kv_exclusive_pages(const SessionState& s);
+
+/// Ensure every logical page covering [pos0, pos0 + n_tokens) is mapped with refcount == 1 (alloc + zero-cleanse / CoW).
+bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens, void* stream, std::string& err);
+bool shared_kv_prepare_write(SessionState& s, int64_t pos0, int64_t n_tokens, void* stream, std::string& err);
+
+/// Zero-copy CoW prefix sharing: `to` shares physical pages [0, ceil(upto_cells / page_size)) of `from` (refcount++).
+bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t upto_cells, void* stream,
+                            std::string& err);
+
+/// Physical D2D page clone (used when STRATA_SHARED_KV_POOL=1 and STRATA_PREFIX_COW=0 for A/B).
+bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t upto_cells, void* stream,
+                            std::string& err);
+
+/// Zero unused sub-page KV tail cells [L % page_size .. page_size) on logical page `L / page_size`
+/// ONLY if that physical page is exclusively owned (refcount == 1). Never mutates shared pages.
+bool shared_kv_zero_partial_page_tail(const SharedKvBinding& b, int64_t local_layer, int64_t L, void* stream,
+                                      std::string& err);
+
+/// Capture one stage's Tier-0 Merkle H_k anchor (active page IDs, page epochs, private GDN + QSA idx metadata).
+bool shared_kv_tier0_capture_stage(const SessionState& s, const ModelGeometry& g, int64_t prefix_tokens, int device,
+                                   void* stream, SharedKvTier0StageAnchor& out, std::string& err);
+
+/// Atomically attach a Tier-0 Merkle H_k anchor to `dst`: validates every page epoch under arena mutex,
+/// increments refcounts (0 QSA H2D bytes!), uploads only int32 page_table, and H2D-DMAs only the private
+/// GDN Anchor Snapshot in <= `max_slice_bytes` paced slices plus QSA idx metadata.
+bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, SessionState& dst, const ModelGeometry& g,
+                                  void* stream, std::string& err,
+                                  size_t max_slice_bytes = kSharedKvGdnPacedSliceBytes);
+
+/// Paced H2D upload helper (<= max_slice_bytes per cudaMemcpyAsync) for GDN anchor transfers on PCIe x4 GPUs.
+bool shared_kv_upload_gdn_paced(void* dev_dst, const void* host_src, size_t total_bytes, void* stream,
+                                std::string& err, size_t max_slice_bytes = kSharedKvGdnPacedSliceBytes);
+
+/// Save/restore one layer's logical pages [0, n_pages) through `st.shared_kv` (KV arrays 0..3 or idx_pooled=4).
+bool shared_kv_save_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx, int64_t n_pages,
+                                const std::function<bool(size_t logical_off, const void* dev_src, size_t bytes)>& emit,
+                                std::string& err);
+bool shared_kv_restore_layer_array(const SharedKvBinding& b, int64_t local_layer, int array_idx, int64_t n_pages,
+                                   const std::function<bool(size_t logical_off, void* dev_dst, size_t bytes)>& fill,
+                                   std::string& err);
+
+/// Verify min_g(free_bytes[g]) >= min_free_bytes across all stage GPU devices (e.g. >= 768 MiB post-boot dry-run).
+bool shared_kv_check_vram_headroom(const std::vector<int>& devices, uint64_t min_free_bytes,
+                                   int& worst_dev, uint64_t& worst_free_bytes, std::string& err);
+
+}  // namespace strata::core

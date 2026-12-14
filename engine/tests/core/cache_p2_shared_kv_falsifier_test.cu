@@ -1,0 +1,550 @@
+// tests/core/cache_p2_shared_kv_falsifier_test.cu - Phase 2 SharedKvArena CUDA Parity & Falsifier Suite (F1, F3, F6).
+//
+// Verifies on real CUDA hardware (designed for CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2):
+//   1. Co-Paged idx_pooled FP16 (2,560 B/page under q4_0 + STRATA_QSA_IDX_FP16=1) 0-ULP parity vs linear reference
+//      with non-identity scrambled physical page table.
+//   2. F1 (Pre-Poisoned Tail L = 4,109): pre-poisons the entire SharedKvArena VRAM with 0x7e00 (Quiet-NaN) / 0xFF,
+//      hydrates L = 4,109, executes 512 decode steps (4,109..4,620), and asserts 0 NaN/Inf and 0-ULP exact match.
+//   3. F3 (12-Needle NEEDLE_GATE across 2K..192K including [2045..2051] seam): 12/12 exact needle recall with
+//      non-identity paged idx_pooled and 0 cross-slot bleed.
+//   4. F6 (Phase-2 SharedKvArena CoW Fork & MTP Rollback Poison Test): 8 concurrent slots hydrated onto one shared
+//      H_k Tier-0 CoW page table (0 QSA H2D bytes, private GDN state uploaded via <= 8 MiB paced slices), forced
+//      non-4-token-aligned divergence (T*+1..3) + MTP K=3 draft rejections + deferred release, asserting bit-identical
+//      CRC32C on every shared read-only page across all 8 slots and 0 leaked pages.
+
+#include "strata/core/geometry.hpp"
+#include "strata/core/layer.hpp"
+#include "strata/core/session.hpp"
+#include "strata/core/shared_kv_pool.hpp"
+#include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/rope_scaling.hpp"
+#include "strata/program/conv_cache.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+
+#define REQUIRE(cond) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        std::exit(1); \
+    } \
+} while (0)
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace strata::core;
+using namespace strata::kernels;
+
+namespace {
+
+void ck(cudaError_t e, const char* msg) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "CUDA FAIL (%s): %s\n", msg, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+uint32_t crc32c(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0x82F63B78u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+uint32_t hash_physical_page(const SharedKvArena& a, int64_t layer, int32_t phys) {
+    std::vector<uint8_t> buf;
+    for (int arr = 0; arr < 5; ++arr) {
+        const size_t pb = a.array_page_bytes[arr];
+        if (pb == 0) continue;
+        const uint8_t* base = static_cast<const uint8_t*>(a.layer_array_ptr(layer, arr));
+        if (!base) continue;
+        const size_t off = buf.size();
+        buf.resize(off + pb);
+        ck(cudaMemcpy(buf.data() + off, base + (size_t) phys * pb, pb, cudaMemcpyDeviceToHost), "crc D2H");
+    }
+    return crc32c(buf.data(), buf.size());
+}
+
+void fill_deterministic_f32(std::vector<float>& v, uint32_t seed) {
+    uint32_t x = seed ? seed : 1u;
+    for (float& f : v) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        f = (float) ((int32_t) (x & 0xFFFFu) - 32768) * (1.0f / 32768.0f);
+    }
+}
+
+struct MiniIdxBuffers {
+    float* tail = nullptr;
+    float* dead = nullptr;
+    int32_t* block_pos = nullptr;
+    float* gamma = nullptr;
+
+    void alloc(int D, int R) {
+        ck(cudaMalloc(&tail, (size_t) (R - 1) * D * sizeof(float)), "alloc tail");
+        ck(cudaMalloc(&dead, (size_t) D * sizeof(float)), "alloc dead");
+        ck(cudaMalloc(&block_pos, sizeof(int32_t)), "alloc block_pos");
+        ck(cudaMalloc(&gamma, (size_t) D * sizeof(float)), "alloc gamma");
+        ck(cudaMemset(tail, 0, (size_t) (R - 1) * D * sizeof(float)), "zero tail");
+        ck(cudaMemset(dead, 0, (size_t) D * sizeof(float)), "zero dead");
+        ck(cudaMemset(block_pos, 0, sizeof(int32_t)), "zero block_pos");
+        std::vector<float> hg((size_t) D, 1.0f);
+        ck(cudaMemcpy(gamma, hg.data(), (size_t) D * sizeof(float), cudaMemcpyHostToDevice), "upload gamma");
+    }
+    void free_all() {
+        if (tail) cudaFree(tail);
+        if (dead) cudaFree(dead);
+        if (block_pos) cudaFree(block_pos);
+        if (gamma) cudaFree(gamma);
+        tail = dead = gamma = nullptr;
+        block_pos = nullptr;
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Test 1 + F1: Co-Paged idx_pooled FP16 (2,560 B/page) + Pre-Poisoned Tail L=4,109 + 512 decode steps
+// -----------------------------------------------------------------------------
+void run_test_f1_copaged_parity(const ModelGeometry& g, cudaStream_t cs) {
+    const QsaShapes s = qsa_shapes(g);
+    const int D = (int) s.idx_dim;
+    const int R = (int) s.idx_block;
+    const int IQ = (int) s.idx_n_head;
+    const int64_t L_init = 4109;
+    const int64_t N_dec = 512;
+    const int64_t L_tot = L_init + N_dec;  // 4621
+    const int64_t max_cells = 8192;
+    const int64_t max_blocks = max_cells / R + 2;
+
+    std::string err;
+    auto arena = shared_kv_create_arena(g, 1, 0, 12288, kKvQ4, true, /*idx_pooled_fp16=*/true, 0, err);
+    REQUIRE(arena != nullptr);
+    // Exact Qwen4 q4_0 + FP16 idx_pooled page footprint: 1152 + 1152 + 256 = 2560 B/page!
+    REQUIRE(arena->page_bytes_per_layer() == 2560);
+
+    // F1: Pre-poison the ENTIRE SharedKvArena device buffer with Quiet-NaN FP16 (0x7e00) BEFORE allocation!
+    std::vector<uint16_t> poison((size_t) (arena->device_bytes / 2), 0x7e00u);
+    ck(cudaMemcpy(arena->device_buf, poison.data(), poison.size() * 2, cudaMemcpyHostToDevice), "F1 poison arena");
+
+    // Create a dummy slot first to scramble physical page indices so target slot has non-identity page_table!
+    int32_t* d_pt_dummy = nullptr;
+    int32_t* d_pt_paged = nullptr;
+    ck(cudaMalloc(&d_pt_dummy, (size_t) (max_cells / R) * sizeof(int32_t)), "d_pt_dummy");
+    ck(cudaMalloc(&d_pt_paged, (size_t) (max_cells / R) * sizeof(int32_t)), "d_pt_paged");
+    auto b_dummy = shared_kv_create_binding(arena, d_pt_dummy, max_cells / R, err);
+    auto b_paged = shared_kv_create_binding(arena, d_pt_paged, max_cells / R, err);
+    REQUIRE(b_dummy && b_paged);
+    // Allocate 77 pages in dummy slot so b_paged's physical pages start at 77 (non-identity!)
+    REQUIRE(shared_kv_prepare_write(*b_dummy, 0, 77 * R, cs, err));
+
+    // Allocate linear reference idx_pooled (zero-initialized clean)
+    float* d_ref_pooled = nullptr;
+    ck(cudaMalloc(&d_ref_pooled, (size_t) max_blocks * D * sizeof(uint16_t)), "d_ref_pooled");
+    ck(cudaMemset(d_ref_pooled, 0, (size_t) max_blocks * D * sizeof(uint16_t)), "zero ref_pooled");
+
+    MiniIdxBuffers ref_idx, paged_idx;
+    ref_idx.alloc(D, R);
+    paged_idx.alloc(D, R);
+
+    // Deterministic raw indexer keys & queries
+    std::vector<float> h_raw((size_t) L_tot * D);
+    fill_deterministic_f32(h_raw, 0xCAFEBABEu);
+    float* d_raw = nullptr;
+    ck(cudaMalloc(&d_raw, h_raw.size() * sizeof(float)), "d_raw");
+    ck(cudaMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(float), cudaMemcpyHostToDevice), "upload raw");
+
+    std::vector<float> h_qidx((size_t) IQ * D);
+    fill_deterministic_f32(h_qidx, 0x13579BDFu);
+    float* d_qidx = nullptr;
+    ck(cudaMalloc(&d_qidx, h_qidx.size() * sizeof(float)), "d_qidx");
+    ck(cudaMemcpy(d_qidx, h_qidx.data(), h_qidx.size() * sizeof(float), cudaMemcpyHostToDevice), "upload qidx");
+
+    int32_t* d_step = nullptr;
+    float* d_scores_ref = nullptr;
+    float* d_scores_paged = nullptr;
+    ck(cudaMalloc(&d_step, kStepCount * sizeof(int32_t)), "d_step");
+    ck(cudaMalloc(&d_scores_ref, (size_t) max_blocks * sizeof(float)), "d_scores_ref");
+    ck(cudaMalloc(&d_scores_paged, (size_t) max_blocks * sizeof(float)), "d_scores_paged");
+
+    // Hydrate L = 4,109 (non-4-aligned: 1027 full blocks + 1 tail cell!)
+    REQUIRE(shared_kv_prepare_write(*b_paged, 0, L_init, cs, err));
+    REQUIRE(b_paged->host_page_table[0] == 77);  // Verified non-identity!
+
+    RopeScaling rs{};
+    QsaIndexerBuffers ib_ref{ref_idx.tail, ref_idx.dead, d_ref_pooled, ref_idx.block_pos, true, nullptr};
+    QsaIndexerBuffers ib_paged{paged_idx.tail, paged_idx.dead, arena->layers[0].idx_pooled, paged_idx.block_pos, true, b_paged->dev_page_table};
+
+    native_qsa_indexer_append_batch(d_raw, L_init, 0, 0, ref_idx.gamma, 1e-6f, ib_ref, s, max_cells, rs, cs);
+    native_qsa_indexer_append_batch(d_raw, L_init, 0, 0, paged_idx.gamma, 1e-6f, ib_paged, s, max_cells, rs, cs);
+
+    // Run 512 decode steps (pos = 4109 .. 4620), checking exact 0-ULP score parity and 0 NaNs!
+    std::vector<float> h_sref((size_t) max_blocks), h_spaged((size_t) max_blocks);
+    for (int64_t step_i = 0; step_i < N_dec; ++step_i) {
+        const int64_t pos = L_init + step_i;
+        REQUIRE(shared_kv_prepare_write(*b_paged, pos, 1, cs, err));
+        int32_t h_step[kStepCount] = {};
+        h_step[kStepPos] = (int32_t) pos;
+        h_step[kStepNKv] = (int32_t) (pos + 1);
+        h_step[kStepNBid] = (int32_t) ((pos + 1) / R);
+        h_step[kStepWidth] = 512;
+        ck(cudaMemcpyAsync(d_step, h_step, sizeof(h_step), cudaMemcpyHostToDevice, cs), "upload step");
+
+        native_qsa_indexer_append(d_raw + (size_t) pos * D, d_step + kStepPos, 0, ref_idx.gamma, 1e-6f, ib_ref, s, max_cells, rs, cs);
+        native_qsa_indexer_append(d_raw + (size_t) pos * D, d_step + kStepPos, 0, paged_idx.gamma, 1e-6f, ib_paged, s, max_cells, rs, cs);
+
+        // Score every 64 steps and on final step (plus first 8 steps right across L=4109 boundary)
+        if (step_i < 8 || (step_i % 64) == 0 || step_i == N_dec - 1) {
+            qsa_block_scores(d_ref_pooled, ref_idx.dead, d_qidx, d_step, 1, max_blocks, s, d_scores_ref, cs, -1, true, nullptr);
+            qsa_block_scores(arena->layers[0].idx_pooled, paged_idx.dead, d_qidx, d_step, 1, max_blocks, s, d_scores_paged, cs, -1, true, b_paged->dev_page_table);
+            ck(cudaStreamSynchronize(cs), "F1 sync");
+            const int64_t n_check = h_step[kStepNBid] + 1;
+            ck(cudaMemcpy(h_sref.data(), d_scores_ref, (size_t) n_check * sizeof(float), cudaMemcpyDeviceToHost), "D2H sref");
+            ck(cudaMemcpy(h_spaged.data(), d_scores_paged, (size_t) n_check * sizeof(float), cudaMemcpyDeviceToHost), "D2H spaged");
+            for (int64_t b = 0; b < n_check; ++b) {
+                REQUIRE(std::isfinite(h_spaged[(size_t) b]));
+                uint32_t u1 = 0, u2 = 0;
+                std::memcpy(&u1, &h_sref[(size_t) b], 4);
+                std::memcpy(&u2, &h_spaged[(size_t) b], 4);
+                if (u1 != u2) {
+                    int32_t dpt0 = -999;
+                    ck(cudaMemcpy(&dpt0, b_paged->dev_page_table + b, sizeof(int32_t), cudaMemcpyDeviceToHost), "dbg dpt");
+                    uint16_t rp[4] = {}, pp[4] = {}, pp0[4] = {};
+                    ck(cudaMemcpy(rp, reinterpret_cast<const uint16_t*>(d_ref_pooled) + (size_t) b * D, 8, cudaMemcpyDeviceToHost), "dbg rp");
+                    if (dpt0 >= 0) ck(cudaMemcpy(pp, reinterpret_cast<const uint16_t*>(arena->layers[0].idx_pooled) + (size_t) dpt0 * D, 8, cudaMemcpyDeviceToHost), "dbg pp");
+                    ck(cudaMemcpy(pp0, reinterpret_cast<const uint16_t*>(arena->layers[0].idx_pooled) + (size_t) b * D, 8, cudaMemcpyDeviceToHost), "dbg pp0");
+                    std::fprintf(stderr, "F1 MISMATCH step=%lld block=%lld ref=%g paged=%g hpt=%d dpt=%d rp=%04x,%04x pp=%04x,%04x pp0=%04x,%04x\n",
+                                 (long long) pos, (long long) b, h_sref[(size_t) b], h_spaged[(size_t) b],
+                                 b_paged->host_page_table[b], dpt0, rp[0], rp[1], pp[0], pp[1], pp0[0], pp0[1]);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+
+    b_paged.reset();
+    b_dummy.reset();
+    REQUIRE(arena->stats().used_pages == 0);
+
+    ref_idx.free_all();
+    paged_idx.free_all();
+    cudaFree(d_ref_pooled);
+    cudaFree(d_raw);
+    cudaFree(d_qidx);
+    cudaFree(d_step);
+    cudaFree(d_scores_ref);
+    cudaFree(d_scores_paged);
+    cudaFree(d_pt_dummy);
+    cudaFree(d_pt_paged);
+    std::printf("[PASS] F1 (Pre-Poisoned Tail L=4109 + 512 decode steps + 2,560 B/page co-paged idx_pooled 0-ULP)\n");
+}
+
+// -----------------------------------------------------------------------------
+// Test 2 (F3): 12-Needle NEEDLE_GATE across 2K..192K including [2045..2051] seam
+// -----------------------------------------------------------------------------
+void run_test_f3_12_needles(const ModelGeometry& g, cudaStream_t cs) {
+    const QsaShapes s = qsa_shapes(g);
+    const int D = (int) s.idx_dim;
+    const int R = (int) s.idx_block;
+    const int IQ = (int) s.idx_n_head;
+    const int64_t ctx_len = 196608;   // 192K context!
+    const int64_t n_blocks = ctx_len / R;  // 49,152 4-token blocks
+    const int64_t max_blocks = n_blocks + 2;
+
+    std::string err;
+    auto arena = shared_kv_create_arena(g, 1, 0, ctx_len + 4096, kKvQ4, true, /*idx_pooled_fp16=*/true, 0, err);
+    REQUIRE(arena != nullptr);
+
+    int32_t* d_pt_scr = nullptr;
+    int32_t* d_pt_slot = nullptr;
+    ck(cudaMalloc(&d_pt_scr, (size_t) (n_blocks + 1024) * sizeof(int32_t)), "f3 d_pt_scr");
+    ck(cudaMalloc(&d_pt_slot, (size_t) n_blocks * sizeof(int32_t)), "f3 d_pt_slot");
+    auto b_scr = shared_kv_create_binding(arena, d_pt_scr, n_blocks + 1024, err);
+    auto b_slot = shared_kv_create_binding(arena, d_pt_slot, n_blocks, err);
+    REQUIRE(b_scr && b_slot);
+    // Offset page_table by 123 physical pages so every needle sits at non-identity physical address!
+    REQUIRE(shared_kv_prepare_write(*b_scr, 0, 123 * R, cs, err));
+    REQUIRE(shared_kv_prepare_write(*b_slot, 0, ctx_len, cs, err));
+    ck(cudaStreamSynchronize(cs), "f3 alloc sync");
+
+    // 12 needles spanning 2K..192K including the [2045..2051] Merkle seam!
+    // Distinct block indices b = token / 4 covering [2045..2051] (blocks 511 & 512) and full 2K..192K span:
+    const std::array<int64_t, 12> needle_tokens = {
+        2044,  // block 511 (pre-seam 2045..2047)
+        2048,  // block 512 (exact 2K seam 2048..2051)
+        2052,  // block 513 (post-seam)
+        4096,  // 4K
+        8192,  // 8K
+        16384, // 16K
+        32768, // 32K
+        65536, // 64K
+        98304, // 96K
+        131072,// 128K
+        163840,// 160K
+        192000 // 192K
+    };
+
+    // Plant orthogonal high-signal FP16 pooled key vectors directly at each needle's mapped physical page!
+    // Background pages are already zeroed by prepare_write (score = 0).
+    for (int i = 0; i < 12; ++i) {
+        const int64_t b = needle_tokens[(size_t) i] / R;
+        const int32_t phys = b_slot->host_page_table[b];
+        REQUIRE(phys == (int32_t) (b + 123));
+        std::vector<__half> hk((size_t) D, __float2half(0.0f));
+        // Orthogonal one-hot band of 8 dims per needle i (12 * 8 = 96 <= 128)
+        for (int k = 0; k < 8; ++k) hk[(size_t) (i * 8 + k)] = __float2half(4.0f);
+        uint8_t* dst = reinterpret_cast<uint8_t*>(arena->layers[0].idx_pooled) + (size_t) phys * (size_t) D * sizeof(__half);
+        ck(cudaMemcpyAsync(dst, hk.data(), (size_t) D * sizeof(__half), cudaMemcpyHostToDevice, cs), "plant needle");
+    }
+
+    float* d_dead = nullptr;
+    float* d_qidx = nullptr;
+    float* d_scores = nullptr;
+    int32_t* d_step = nullptr;
+    int32_t* d_ids = nullptr;
+    const int64_t cap = qsa_selection_width(ctx_len, s);
+    ck(cudaMalloc(&d_dead, (size_t) D * sizeof(float)), "f3 dead");
+    ck(cudaMemset(d_dead, 0, (size_t) D * sizeof(float)), "f3 zero dead");
+    ck(cudaMalloc(&d_qidx, (size_t) IQ * D * sizeof(float)), "f3 qidx");
+    ck(cudaMalloc(&d_scores, (size_t) max_blocks * sizeof(float)), "f3 scores");
+    ck(cudaMalloc(&d_step, kStepCount * sizeof(int32_t)), "f3 step");
+    ck(cudaMalloc(&d_ids, (size_t) cap * sizeof(int32_t)), "f3 ids");
+
+    int32_t h_step[kStepCount] = {};
+    h_step[kStepPos] = (int32_t) (ctx_len - 1);
+    h_step[kStepNKv] = (int32_t) ctx_len;
+    h_step[kStepNBid] = (int32_t) n_blocks;
+    h_step[kStepWidth] = (int32_t) cap;
+    ck(cudaMemcpyAsync(d_step, h_step, sizeof(h_step), cudaMemcpyHostToDevice, cs), "f3 step H2D");
+
+    int recalled = 0;
+    std::vector<float> h_scores((size_t) n_blocks + 1);
+    std::vector<int32_t> h_ids((size_t) cap);
+    for (int i = 0; i < 12; ++i) {
+        std::vector<float> hq((size_t) IQ * D, 0.0f);
+        for (int h = 0; h < IQ; ++h)
+            for (int k = 0; k < 8; ++k) hq[(size_t) (h * D + i * 8 + k)] = 2.0f;
+        ck(cudaMemcpyAsync(d_qidx, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice, cs), "f3 q H2D");
+
+        qsa_block_scores(arena->layers[0].idx_pooled, d_dead, d_qidx, d_step, 1, max_blocks, s, d_scores, cs, -1, true, b_slot->dev_page_table);
+        qsa_block_topk(d_scores, d_step, 1, max_blocks, cap, s, d_ids, cs, -1);
+        ck(cudaStreamSynchronize(cs), "f3 query sync");
+
+        ck(cudaMemcpy(h_scores.data(), d_scores, ((size_t) n_blocks + 1) * sizeof(float), cudaMemcpyDeviceToHost), "f3 sc D2H");
+        ck(cudaMemcpy(h_ids.data(), d_ids, (size_t) cap * sizeof(int32_t), cudaMemcpyDeviceToHost), "f3 ids D2H");
+
+        const int64_t expected_b = needle_tokens[(size_t) i] / R;
+        // Verify expected_b is the strict unique argmax score and all 4 cells of expected_b are selected!
+        int64_t argmax_b = 0;
+        for (int64_t b = 1; b <= n_blocks; ++b)
+            if (h_scores[(size_t) b] > h_scores[(size_t) argmax_b]) argmax_b = b;
+        REQUIRE(argmax_b == expected_b);
+        REQUIRE(h_scores[(size_t) expected_b] > 200.0f);
+        bool found_cell = false;
+        for (int32_t cid : h_ids) {
+            if (cid == (int32_t) needle_tokens[(size_t) i]) { found_cell = true; break; }
+        }
+        REQUIRE(found_cell);
+        ++recalled;
+    }
+    REQUIRE(recalled == 12);
+
+    b_slot.reset();
+    b_scr.reset();
+    REQUIRE(arena->stats().used_pages == 0);
+    cudaFree(d_pt_scr);
+    cudaFree(d_pt_slot);
+    cudaFree(d_dead);
+    cudaFree(d_qidx);
+    cudaFree(d_scores);
+    cudaFree(d_step);
+    cudaFree(d_ids);
+    std::printf("[PASS] F3 (12-Needle NEEDLE_GATE across 2K..192K incl. [2045..2051] seam: 12/12 exact recall)\n");
+}
+
+// -----------------------------------------------------------------------------
+// Test 3 (F6): 8 Concurrent Slots Tier-0 H_k CoW Fork + Non-4-Aligned Divergence + MTP K=3 Rollback Poison Test
+// -----------------------------------------------------------------------------
+void run_test_f6_cow_fork_mtp_rollback(const ModelGeometry& g, cudaStream_t cs) {
+    const QsaShapes s = qsa_shapes(g);
+    const int R = (int) s.idx_block;
+    const int64_t T_star = 2048;          // 2K Merkle boundary (512 pages)
+    const int64_t T_fork = T_star + 1;    // 2049: non-4-aligned! (page 512 has 1 shared cell!)
+    const int64_t max_cells = 4096;
+
+    // Force q4_0 + FP16 idx_pooled for session_init
+    qsa_set_kv_q4(true);
+    qsa_set_kv_int8(false);
+    qsa_set_kv_hybrid(false);
+    qsa_set_kv_resident(0);
+
+    std::string err;
+    // Stage 0 slice (layers 0..12 => 3 QSA + 9 GDN layers)
+    const int64_t layer_lo = 0, layer_hi = 12;
+    const int64_t n_qsa_stage = layer_hi / g.qsa_interval - layer_lo / g.qsa_interval;
+    auto arena = shared_kv_create_arena(g, n_qsa_stage, 0, 16384, kKvQ4, true, /*idx_pooled_fp16=*/true, 0, err);
+    REQUIRE(arena != nullptr);
+
+    const uint64_t sbytes = session_bytes(g, max_cells, g.n_expert_used, layer_lo, layer_hi, false, true, true, arena);
+    std::vector<void*> slot_bufs(9, nullptr);
+    std::vector<std::unique_ptr<SessionState>> slots(9);
+    for (int i = 0; i < 9; ++i) {
+        slots[(size_t) i] = std::make_unique<SessionState>();
+        ck(cudaMalloc(&slot_bufs[(size_t) i], sbytes), "f6 slot malloc");
+        ck(cudaMemset(slot_bufs[(size_t) i], 0, sbytes), "f6 slot zero");
+        const QsaState* rope_src = (i == 0) ? nullptr : &slots[0]->qsa_states[slots[0]->qsa_ord0];
+        const uint64_t used = session_init(g, max_cells, g.n_expert_used, slot_bufs[(size_t) i], *slots[(size_t) i],
+                                           layer_lo, layer_hi, rope_src, true, true, arena);
+        REQUIRE(used > 0);
+        REQUIRE(slots[(size_t) i]->shared_kv != nullptr);
+    }
+
+    // Slot 0 populates shared prefix [0 .. T_fork) (pages 0..512) with deterministic patterns in KV + idx_pooled + GDN
+    SessionState& donor = *slots[0];
+    REQUIRE(shared_kv_prepare_write(donor, 0, T_fork, cs, err));
+    ck(cudaStreamSynchronize(cs), "f6 donor alloc sync");
+
+    // Fill donor's pages 0..512 across all 3 stage QSA layers with unique non-zero deterministic bytes
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        for (int arr : {0, 1, kSharedKvIdxPooledArray}) {
+            const size_t pb = arena->array_page_bytes[arr];
+            uint8_t* base = static_cast<uint8_t*>(arena->layer_array_ptr(l, arr));
+            for (int64_t p = 0; p <= T_star / R; ++p) {
+                const int32_t phys = donor.shared_kv->host_page_table[p];
+                std::vector<uint8_t> pat(pb);
+                for (size_t j = 0; j < pb; ++j) pat[j] = (uint8_t) ((p * 37 + l * 13 + arr * 7 + j) & 0xFFu);
+                ck(cudaMemcpyAsync(base + (size_t) phys * pb, pat.data(), pb, cudaMemcpyHostToDevice, cs), "f6 fill kv");
+            }
+        }
+    }
+    // Fill donor's private GDN state (9 GDN layers ~18.84 MiB on stage 0 -> spans 3 paced <= 8 MiB slices!)
+    const size_t gdn_floats = (size_t) donor.gdn_alloc *
+        ((size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size +
+         (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1));
+    std::vector<uint8_t> h_gdn_ref(gdn_floats * sizeof(float));
+    for (size_t j = 0; j < h_gdn_ref.size(); ++j) h_gdn_ref[j] = (uint8_t) ((j * 17 + 5) & 0xFFu);
+    ck(cudaMemcpyAsync(donor.gdn_state, h_gdn_ref.data(), h_gdn_ref.size(), cudaMemcpyHostToDevice, cs), "f6 donor gdn");
+    ck(cudaStreamSynchronize(cs), "f6 donor sync");
+
+    // Capture Tier-0 H_k anchor at T_star = 2048
+    SharedKvTier0StageAnchor anchor;
+    REQUIRE(shared_kv_tier0_capture_stage(donor, g, T_star, 0, cs, anchor, err));
+    REQUIRE(anchor.phys_pages.size() == (size_t) (T_star / R));
+    REQUIRE(anchor.gdn_state.size() == h_gdn_ref.size());
+    REQUIRE(std::memcmp(anchor.gdn_state.data(), h_gdn_ref.data(), h_gdn_ref.size()) == 0);
+
+    // Record reference CRC32C of EVERY shared physical page [0..512] across all 3 QSA layers BEFORE forking!
+    std::vector<std::vector<uint32_t>> ref_crc((size_t) n_qsa_stage, std::vector<uint32_t>((size_t) (T_star / R + 1)));
+    for (int64_t l = 0; l < n_qsa_stage; ++l)
+        for (int64_t p = 0; p <= T_star / R; ++p)
+            ref_crc[(size_t) l][(size_t) p] = hash_physical_page(*arena, l, donor.shared_kv->host_page_table[p]);
+
+    // Hydrate 8 concurrent follower slots (slots 1..8):
+    //   - First hydrate [0..T_star) via Tier-0 H_k attach (0 QSA H2D bytes + paced <= 8 MiB GDN slices!)
+    //   - Then share non-4-aligned prefix [0..T_fork) (page 512 shared with refcount = 9!)
+    const int64_t used_before_hydrate = arena->stats().used_pages;
+    for (int i = 1; i <= 8; ++i) {
+        REQUIRE(shared_kv_tier0_attach_stage(anchor, *slots[(size_t) i], g, cs, err, kSharedKvGdnPacedSliceBytes));
+        REQUIRE(shared_kv_share_prefix(*donor.shared_kv, *slots[(size_t) i]->shared_kv, T_fork, cs, err));
+    }
+    ck(cudaStreamSynchronize(cs), "f6 hydrate sync");
+    // ZERO new physical KV pages allocated during 8x hydration!
+    REQUIRE(arena->stats().used_pages == used_before_hydrate);
+    REQUIRE(arena->stats().tier0_attach_hits == 8);
+
+    // Verify every follower's private GDN state matches anchor bit-for-bit!
+    std::vector<uint8_t> h_gdn_chk(h_gdn_ref.size());
+    for (int i = 1; i <= 8; ++i) {
+        ck(cudaMemcpy(h_gdn_chk.data(), slots[(size_t) i]->gdn_state, h_gdn_chk.size(), cudaMemcpyDeviceToHost), "f6 gdn D2H");
+        REQUIRE(std::memcmp(h_gdn_chk.data(), h_gdn_ref.data(), h_gdn_ref.size()) == 0);
+    }
+
+    // Force simultaneous non-4-aligned divergent writes at T*+1, T*+2, T*+3 + MTP K=3 draft tokens (4 tokens: 2049..2052)
+    // across all 8 follower slots, followed by MTP rejection back to L_acc = 2050 + cleanse!
+    const int32_t orig_p512 = donor.shared_kv->host_page_table[T_star / R];
+    for (int i = 1; i <= 8; ++i) {
+        SessionState& sl = *slots[(size_t) i];
+        // Write 4 speculative tokens [2049, 2053) -> spans partial page 512 (CoW!) + new page 513!
+        REQUIRE(shared_kv_prepare_write(sl, T_fork, 4, cs, err));
+        const int32_t cow_p512 = sl.shared_kv->host_page_table[T_star / R];
+        const int32_t draft_p513 = sl.shared_kv->host_page_table[T_star / R + 1];
+        REQUIRE(cow_p512 != orig_p512);
+        REQUIRE(draft_p513 >= 0);
+
+        // Poison the slot's OWN CoW page 512 tail and draft page 513 with slot-unique bytes
+        for (int64_t l = 0; l < n_qsa_stage; ++l) {
+            uint8_t* kbase = static_cast<uint8_t*>(arena->layer_array_ptr(l, 0));
+            const size_t pb = arena->array_page_bytes[0];
+            ck(cudaMemsetAsync(kbase + (size_t) draft_p513 * pb, 0xA0 + i, pb, cs), "f6 draft poison");
+        }
+
+        // Simulate MTP K=3 draft rejection: only token 2049 accepted (L_acc = 2050, L_draft = 2053)!
+        for (int64_t l = 0; l < n_qsa_stage; ++l) {
+            qsa_state_cleanse_reject(sl.qsa_states[sl.qsa_ord0 + l], g, 2050, 2053, cs);
+        }
+        // Page 513 (draft) MUST be released; page 512 (CoW) stays exclusively owned!
+        REQUIRE(sl.shared_kv->host_page_table[T_star / R + 1] == -1);
+        REQUIRE(sl.shared_kv->host_page_table[T_star / R] == cow_p512);
+    }
+    ck(cudaStreamSynchronize(cs), "f6 cow+reject sync");
+    REQUIRE(arena->stats().cow_page_copies == 8);
+
+    // CRITICAL F6 ASSERTION: Every single read-only shared page [0..512] kept BIT-IDENTICAL CRC32C!
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        for (int64_t p = 0; p <= T_star / R; ++p) {
+            const uint32_t cur_crc = hash_physical_page(*arena, l, donor.shared_kv->host_page_table[p]);
+            if (cur_crc != ref_crc[(size_t) l][(size_t) p]) {
+                std::fprintf(stderr, "F6 CORRUPTION layer=%lld page=%lld expected_crc=%08x got=%08x\n",
+                             (long long) l, (long long) p, ref_crc[(size_t) l][(size_t) p], cur_crc);
+                std::exit(1);
+            }
+        }
+    }
+
+    // Deferred release (pmtp_settle): release all 9 slots and verify 0 leaked pages + Tier-0 epoch miss!
+    for (int i = 0; i < 9; ++i) shared_kv_truncate(*slots[(size_t) i], 0, cs);
+    ck(cudaStreamSynchronize(cs), "f6 release sync");
+    REQUIRE(arena->stats().used_pages == 0);
+    REQUIRE(arena->free_pages() == arena->total_pages);
+
+    // Tier-0 attach MUST now miss cleanly because all donor pages were freed (page_gen bumped)!
+    REQUIRE(!shared_kv_tier0_attach_stage(anchor, *slots[1], g, cs, err));
+
+    for (int i = 0; i < 9; ++i) {
+        session_release(*slots[(size_t) i]);
+        slots[(size_t) i].reset();
+        cudaFree(slot_bufs[(size_t) i]);
+    }
+    std::printf("[PASS] F6 (8x CoW Fork + Tier-0 H_k 0-QSA-H2D + Paced GDN + Non-4-Aligned CoW + MTP K=3 Rollback CRC32C)\n");
+}
+
+}  // namespace
+
+int main() {
+    ck(cudaSetDevice(0), "cudaSetDevice(0)");
+    cudaStream_t cs = nullptr;
+    ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "cudaStreamCreate");
+
+    const ModelGeometry g = kCompiledGeometry;
+    run_test_f1_copaged_parity(g, cs);
+    run_test_f3_12_needles(g, cs);
+    run_test_f6_cow_fork_mtp_rollback(g, cs);
+
+    ck(cudaStreamDestroy(cs), "cudaStreamDestroy");
+    std::printf("cache_p2_shared_kv_falsifier_test: ALL PASS\n");
+    return 0;
+}

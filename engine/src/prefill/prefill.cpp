@@ -5722,6 +5722,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         return true;
     };
     const core::OnDevice on_device(m.device);
+#ifdef STRATA_Q4_OPT
+    if (m.ss && m.ss->shared_kv && !core::shared_kv_prepare_write(*m.ss, pos0, n, (void*) m.cs, err)) return false;
+#endif
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
@@ -7890,7 +7893,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
+#ifdef STRATA_Q4_OPT
+                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_fp16, st.shared_kv ? st.page_table : nullptr};
+#else
                     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_fp16};
+#endif
                     pt.mark(kPfQsaIdx, cs);
                     // C-2: the chunk's appends in three launches instead of one per token (the same end state:
                     // the queries below read it only after the whole chunk is appended). STRATA_INDEXER_PER_TOKEN=1: the old
@@ -7950,6 +7957,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_SELECT_OLD=1: the warp kernel
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                         bool tp_call = false;
+#ifdef STRATA_Q4_OPT
+                        const int32_t* idx_pt = st.shared_kv ? st.page_table : nullptr;
+#if !defined(STRATA_GPU_METAL)
+                        tp_call = !idx_pt && tp_ok && !old_sel && active >= tp_min &&
+                                  strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                                                                             steps0, nb, m.sel_batch, m.max_blocks, s,
+                                                                             m.sel_scores, m.attn, tp_bytes, m.cs, active,
+                                                                             st.idx_pooled_fp16);
+#endif
+                        if (!tp_call && (idx_pt || old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                             m.cs, active, st.idx_pooled_fp16)))
+                            strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
+                                                              m.max_blocks, s, m.sel_scores, m.cs, active, st.idx_pooled_fp16, idx_pt);
+#else
 #if !defined(STRATA_GPU_METAL)
                         tp_call = tp_ok && !old_sel && active >= tp_min &&
                                   strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
@@ -7962,6 +7984,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                              m.cs, active, st.idx_pooled_fp16)))
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active, st.idx_pooled_fp16);
+#endif
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
 #if !defined(STRATA_GPU_METAL)
@@ -13624,6 +13647,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     // stage before it, and a stage before the last writes its final rows into the next stage's R_host, then runs
     // the next stage on that super-chunk on a thread while it reads its own next super-chunk (one hand-off buffer:
     // its final pass waits until the next stage has finished the previous one)
+#ifdef STRATA_Q4_OPT
+    for (size_t si = 0; si < segs.size(); ++si) {
+        core::SessionState* target = ss_of(si);
+        if (target && target->shared_kv && !core::shared_kv_prepare_write(*target, segs[si].pos0, segs[si].n, (void*) cs, err))
+            return false;
+    }
+#endif
     const int64_t LB = stage_lb_, LE = stage_le_;
     if (!has_hand_in()) stopped_at_ = -1;   // (stop_at_chunk is declined: this run reads every token)
     strata::kernels::QsaShapes s = core::qsa_shapes(g);   // as 0.2.2's run_impl
@@ -15301,8 +15331,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 rms_rows(q_idx_c, (const float*) wiqn->data, T * 4, 128, 128, EPS, cs);
                                 rope(q_idx_c, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), cs);
                             }
+#ifdef STRATA_Q4_OPT
+                            const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled,
+                                                                       st.idx_block_pos, st.idx_pooled_fp16,
+                                                                       st.shared_kv ? st.page_table : nullptr};
+#else
                             const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled,
                                                                        st.idx_block_pos, st.idx_pooled_fp16};
+#endif
                             pt.mark(kPfQsaIdx, cs);
                             try {
                                 static const bool per_token = std::getenv("STRATA_INDEXER_PER_TOKEN") != nullptr;
@@ -15330,12 +15366,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                      strata::kernels::kStepNBid)] +
                                     1;
                                 static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+#ifdef STRATA_Q4_OPT
+                                const int32_t* idx_pt = st.shared_kv ? st.page_table : nullptr;
+                                if (idx_pt || old_sel || !strata::kernels::qsa_block_scores_tc(
+                                                   st.idx_pooled, st.idx_dead, q_idx_c + q0 * 512, steps0, nb,
+                                                   m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16))
+                                    strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, q_idx_c + q0 * 512,
+                                                                      steps0, nb, m.max_blocks, s, m.sel_scores, cs,
+                                                                      active, st.idx_pooled_fp16, idx_pt);
+#else
                                 if (old_sel || !strata::kernels::qsa_block_scores_tc(
                                                    st.idx_pooled, st.idx_dead, q_idx_c + q0 * 512, steps0, nb,
                                                    m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16))
                                     strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, q_idx_c + q0 * 512,
                                                                       steps0, nb, m.max_blocks, s, m.sel_scores, cs,
                                                                       active, st.idx_pooled_fp16);
+#endif
                                 strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                                 sel_ids_c + q0 * m.cap, cs, active);
                             }
@@ -16216,7 +16262,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, cs);
                             rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
+#ifdef STRATA_Q4_OPT
+                        const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_fp16, st.shared_kv ? st.page_table : nullptr};
+#else
                         const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_fp16};
+#endif
                         pt.mark(kPfQsaIdx, cs);
                         try {
                             static const bool per_token = std::getenv("STRATA_INDEXER_PER_TOKEN") != nullptr;
@@ -16239,11 +16289,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             const int64_t active = (int64_t) m.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] + 1;
                             static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
+#ifdef STRATA_Q4_OPT
+                            const int32_t* idx_pt = st.shared_kv ? st.page_table : nullptr;
+                            if (idx_pt || old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
+                                                                                 steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                                 cs, active, st.idx_pooled_fp16))
+                                strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
+                                                                  m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16, idx_pt);
+#else
                             if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                                  cs, active, st.idx_pooled_fp16))
                                 strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
                                                                   m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16);
+#endif
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);
                         }

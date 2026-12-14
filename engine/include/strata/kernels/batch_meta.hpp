@@ -55,7 +55,11 @@ struct alignas(16) SlotQsaPtrs {
     int32_t idx_pooled_fp16 = 0;
     int32_t kv_hybrid = 0;
     int32_t kv_mode = 0;
+#ifdef STRATA_Q4_OPT
+    int32_t idx_pooled_paged = 0;
+#else
     int32_t _pad_qsa = 0;
+#endif
 };
 
 struct alignas(16) PairChainCtrl {
@@ -69,14 +73,22 @@ struct alignas(16) PairChainCtrl {
     int32_t* idx0_block_pos = nullptr;
     int64_t max_cells0 = 0;
     int32_t idx0_fp16 = 0;
+#ifdef STRATA_Q4_OPT
+    int32_t idx0_paged = 0;
+#else
     int32_t _pad0 = 0;
+#endif
     const float* idx1_pooled = nullptr;
     const float* idx1_dead = nullptr;
     float* idx1_tail = nullptr;
     int32_t* idx1_block_pos = nullptr;
     int64_t max_cells1 = 0;
     int32_t idx1_fp16 = 0;
+#ifdef STRATA_Q4_OPT
+    int32_t idx1_paged = 0;
+#else
     int32_t _pad1 = 0;
+#endif
     const int32_t* m_floor1 = nullptr;
     int32_t* m_out1 = nullptr;
     float* m_prob1 = nullptr;
