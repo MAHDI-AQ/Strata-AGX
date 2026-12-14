@@ -70312,6 +70312,32 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_PF_ASYNC_RING_WINS",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 880,
+          "backend": "cuda",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default": "",
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (q4_lite CUDA, default 0): prefill-only async PP4 ring with 2-4 pinned host buffers (<= 128 MiB/stage), dedicated copy_d2h/copy_h2d streams chained via cudaStreamWaitEvent, and per-slot FIFO worker futures eliminating host cudaStreamSynchronize between 2048-tok micro-chunks.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_PF_COMBINE_GR_FUSE",
       "backends": [
         "cuda-hip"
@@ -86357,5 +86383,6 @@
         "terminal/setup.py": "ap.add_argument(\"--ple\""
       }
     }
-  ]
+  ],
+  "count": 2155
 }
