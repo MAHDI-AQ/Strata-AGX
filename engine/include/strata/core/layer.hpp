@@ -309,6 +309,11 @@ struct QsaState {
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
+#ifdef STRATA_Q4_OPT
+    mutable bool frontier_boot_zeroed = false; ///< STRATA_QWEN4_FRONTIER_ZERO=1: full pool zeroed once at boot
+    mutable int64_t dirty_hwm = 0;             ///< STRATA_QWEN4_FRONTIER_ZERO=1: highest cell dirtied on this slot
+    mutable int64_t clean_frontier = 0;        ///< STRATA_QWEN4_FRONTIER_ZERO=1: cells [live_end .. clean_frontier) zeroed
+#endif
 };
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
@@ -370,6 +375,25 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+#ifdef STRATA_Q4_OPT
+/// Full-pool boot zero (STRATA_QWEN4_FRONTIER_ZERO=1): zeroes all mapped KV pools + indexer once at boot
+/// so every cell holds finite bit patterns forever, and resets dirty_hwm=0 / clean_frontier=live_cells.
+void qsa_state_boot_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+/// Frontier-guarded reset/hydrate/truncate at sequence length `L`: zeroes only
+/// [L .. min(live_cells, ceil(L, 256) + 256)) (clamped to dirty_hwm unless force_guard=true), preserving
+/// live sub-page cells [0 .. L % page_size), live idx_pooled[0 .. L / idx_block], and (when
+/// preserve_idx_tail && L > 0) live idx_tail[0 .. L % idx_block).
+void qsa_state_zero_frontier(const QsaState& st, const ModelGeometry& g, int64_t L, void* stream,
+                             bool preserve_idx_tail = false, bool force_guard = false);
+/// Rolling advance zeroing: ensures [L_new .. min(dirty_hwm, ceil(L_new, 256) + 256)) is zeroed
+/// whenever L_new advances toward dirty_hwm, and updates dirty_hwm = max(dirty_hwm, L_new).
+void qsa_state_advance_frontier(const QsaState& st, const ModelGeometry& g, int64_t L_new, void* stream);
+/// Per-step MTP rejection cleanse: zeroes rejected KV cells [L_acc .. min(live_cells, L_draft + 8)),
+/// restores the moving spare row idx_pooled[L_acc / idx_block] from idx_dead if overwritten, and
+/// zeroes rejected idx_pooled rows beyond it while preserving live idx_tail[0 .. L_acc % idx_block).
+void qsa_state_cleanse_reject(const QsaState& st, const ModelGeometry& g, int64_t L_acc, int64_t L_draft,
+                              void* stream);
+#endif
 bool kv_host_lazy_enabled();
 struct SessionState;
 bool session_ensure_host(SessionState& ss, const ModelGeometry& g, int64_t upto, bool& allocated, std::string& error,

@@ -5107,6 +5107,21 @@ bool Verifier::capture_commit(std::string& err) {
     return upload_window_or_commit(commit_exec_, 0, "verify: commit upload: ", err, false, {});
 }
 
+#ifdef STRATA_Q4_OPT
+static void frontier_advance_session(SessionState& ss, const ModelGeometry& g, int64_t l_new, void* cs) {
+    if (!qwen4_frontier_zero_enabled() || ss.qsa_states == nullptr || l_new <= 0) return;
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+        qsa_state_advance_frontier(ss.qsa_states[ss.qsa_ord0 + j], g, l_new, cs);
+}
+
+static void frontier_cleanse_session_reject(SessionState& ss, const ModelGeometry& g, int64_t l_acc, int64_t l_draft,
+                                            void* cs) {
+    if (!qwen4_frontier_zero_enabled() || ss.qsa_states == nullptr || l_draft <= l_acc) return;
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+        qsa_state_cleanse_reject(ss.qsa_states[ss.qsa_ord0 + j], g, l_acc, l_draft, cs);
+}
+#endif
+
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -5303,6 +5318,9 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     const Clock::time_point t0 = Clock::now();
     stage_inputs(T, tokens, pos0);
+#ifdef STRATA_Q4_OPT
+    frontier_advance_session(*ss_, *g_, pos0 + T, cs_);
+#endif
     if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW-PRE", -1, -1, pos0 * 16 + T);
@@ -5454,6 +5472,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
+#ifdef STRATA_Q4_OPT
+    if (!pre) frontier_advance_session(*ss_, *g_, pos0 + T, cs_);
+#endif
     staged_ = false;
 #ifdef STRATA_WITH_LOOP
     const bool do_ple = ss.ple.ready() && ple_stage() && (cvis == nullptr || cvis->ple);
@@ -6413,6 +6434,11 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
         err = std::string("verify: tree commit launch: ") + cudaGetErrorString(le);
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    if (n_keep < last_t_) {
+        frontier_cleanse_session_reject(*ss_, *g_, last_pos0_ + n_keep, last_pos0_ + last_t_, cs_);
+    }
+#endif
     // If non-linear path compacted tap_dev_, sync before DFlash2's separate stream reads tap_dev_.
     const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
     if (!g_commit_async || next_ != nullptr || non_linear_taps) {
@@ -6489,6 +6515,11 @@ bool Verifier::commit(int n_keep, std::string& err) {
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+#ifdef STRATA_Q4_OPT
+        if (n_keep < last_t_) {
+            frontier_cleanse_session_reject(*ss_, *g_, last_pos0_ + n_keep, last_pos0_ + last_t_, cs_);
+        }
+#endif
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
@@ -6867,9 +6898,18 @@ bool Verifier::flush_pending_commit(std::string& err) {
     }
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
     if (le != cudaSuccess) {
+        pending_dcommit_nrejects_ = 0;
         err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(le);
         return false;
     }
+    if (qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
+        for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
+            const auto& r = pending_dcommit_rejects_[i];
+            if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr)
+                frontier_cleanse_session_reject(*slots_[(size_t) r.slot], *g_, r.l_acc, r.l_draft, cs_);
+        }
+    }
+    pending_dcommit_nrejects_ = 0;
     return true;
 }
 #endif
@@ -7705,6 +7745,7 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
         cm.hbase = hbase;
         cm.active_S = S;
         int nr = 0;
+        int nrej = 0;
         for (int t = 0; t < S;) {
             const int first = t;
             while (t < S && rows[t] == rows[first]) ++t;
@@ -7717,10 +7758,14 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
             cm.run_slot[nr] = rows[first];
             cm.run_first[nr] = first;
             cm.run_ntok[nr] = t - first;
+            if (n < t - first && nrej < strata::kernels::kBatchMaxRuns) {
+                pending_dcommit_rejects_[nrej++] = {rows[first], pos[first + n - 1] + 1, pos[t - 1] + 1};
+            }
             ++nr;
         }
         cm.n_runs = nr;
         pending_dcommit_meta_ = cm;
+        pending_dcommit_nrejects_ = nrej;
         pending_dcommit_pkey_ = pkey;
         pending_dcommit_ = true;
         if (ple_stage())
@@ -7774,6 +7819,19 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
+#ifdef STRATA_Q4_OPT
+    if (qwen4_frontier_zero_enabled()) {
+        for (int t = 0; t < S;) {
+            const int first = t;
+            while (t < S && rows[t] == rows[first]) ++t;
+            const int n = keep[rows[first]];
+            if (n < t - first) {
+                frontier_cleanse_session_reject(*slots_[(size_t) rows[first]], *g_, pos[first + n - 1] + 1,
+                                                pos[t - 1] + 1, cs_);
+            }
+        }
+    }
+#endif
     #ifdef _WIN32
     (void) cudaStreamQuery(cs_);
     #endif
@@ -8430,6 +8488,15 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
             return false;
         }
+#ifdef STRATA_Q4_OPT
+    if (qwen4_frontier_zero_enabled()) {
+        for (int t = 0; t < S;) {
+            const int first = t;
+            while (t < S && rows[t] == rows[first]) ++t;
+            frontier_advance_session(*slots_[(size_t) rows[first]], g, pos[t - 1] + 1, cs_);
+        }
+    }
+#endif
     refresh_ar();
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
@@ -8821,6 +8888,19 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
         const cudaError_t le = cudaGraphLaunch(commit_bm_[legacy_bkey(last_rows_, S, row_base_)], cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
+#ifdef STRATA_Q4_OPT
+        if (qwen4_frontier_zero_enabled()) {
+            for (int t = 0; t < S;) {
+                const int first = t;
+                while (t < S && last_rows_[t] == last_rows_[first]) ++t;
+                const int n = keep[last_rows_[first]];
+                if (n < t - first) {
+                    frontier_cleanse_session_reject(*slots_[(size_t) last_rows_[first]], *g_,
+                                                    last_pos_b_[first + n - 1] + 1, last_pos_b_[t - 1] + 1, cs_);
+                }
+            }
+        }
+#endif
         if (g_commit_async && async_stage_wait_on()) {
             const cudaError_t re = cudaEventRecord(commit_done_, cs_);
             if (re != cudaSuccess) { err = std::string("verify: batch commit event: ") + cudaGetErrorString(re); return false; }
@@ -9699,6 +9779,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         staged = pl_prev_[0] == ss.ple_prev[0] && pl_prev_[1] == ss.ple_prev[1];
     pl_prestaged_ = false;
     if (!staged) pl_stage(T, tokens, pos0, ss.ple_prev);
+#ifdef STRATA_Q4_OPT
+    frontier_advance_session(ss, *g_, pos0 + T, cs_);
+#endif
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     fl_T_ = T;
     fl_k_ = 0;
@@ -9923,6 +10006,11 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+#ifdef STRATA_Q4_OPT
+    if (n_keep < last_t_) {
+        frontier_cleanse_session_reject(*ss_, *g_, last_pos0_ + n_keep, last_pos0_ + last_t_, cs_);
+    }
+#endif
     if (cudaEventRecord(ev_commit_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     #ifdef _WIN32
     (void) cudaStreamQuery(cs_);
