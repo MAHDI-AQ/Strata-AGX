@@ -32,100 +32,106 @@ PYTHONPATH=terminal python3 terminal/benchmarks/serving_eval/agx_gateway_contrac
 
 ---
 
-## 2026-12-13: `Qwen4-35B-A3B` (`v0.2.29-agx`) Phase 5 Dual-Model Showcase &amp; Track A/B Verification
+## 2026-12-14 &amp; 2026-12-13: `Qwen4-35B-A3B` (`v0.2.29-agx`) Fair Apples-to-Apples Showcase &amp; Track A/B Verification
 
-Compiled JSON receipts (complete, zero missing cells): [results/2026-12-13/stage5_final_receipts.json](results/2026-12-13/stage5_final_receipts.json) and [results/2026-12-13/qwen4_summary.json](results/2026-12-13/qwen4_summary.json). All 5 dual-theme `@2x` Bento visuals below combine the `2026-12-13` `Qwen4-35B-A3B` (`Pure c=16 512K`, Stage 5 Final Qualification `a754e3e24`) campaign with the `2026-12-08` `Qwen3.8-Flash-Next` (`125B`) flagship receipt.
+Compiled JSON receipts (complete, zero missing cells): [results/2026-12-14/fair_bench_summary.json](results/2026-12-14/fair_bench_summary.json), [results/2026-12-13/stage5_final_receipts.json](results/2026-12-13/stage5_final_receipts.json), and [results/2026-12-13/qwen4_summary.json](results/2026-12-13/qwen4_summary.json). All 5 dual-theme `@2x` Bento visuals below combine the `2026-12-13/14` `Qwen4-35B-A3B` (`Pure c=16 512K`, `a754e3e24`, **Emerald**) campaign with the `2026-12-08/14` `Qwen3.8-Flash-Next` (`125B`, **Cyan**) flagship receipt using one locked 5-entity color palette (`AGX Qwen4 = Emerald`, `AGX Qwen3.8 = Cyan`, `Vanilla = Slate Gray`, `Cited BF16 = Amber`, `Cited ISTA = Violet`).
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/strata_agx_welcome_highlights_dark.png">
-  <img src="assets/strata_agx_welcome_highlights_light.png" alt="Strata-AGX Dual-Model Welcome & Highlights Banner" width="100%">
-</picture>
+![Strata-AGX Dual-Model Welcome & Highlights Banner](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/strata_agx_welcome_highlights_dark.png#gh-dark-mode-only)![Strata-AGX Dual-Model Welcome & Highlights Banner](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/strata_agx_welcome_highlights_light.png#gh-light-mode-only)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/serving_prefill_and_latency_dark.png">
-  <img src="assets/serving_prefill_and_latency_light.png" alt="Prefill Scaling and Tail Latency: Qwen4-35B-A3B and Qwen3.8-Flash-Next" width="100%">
-</picture>
+![Prefill Scaling and Tail Latency: Qwen4-35B-A3B and Qwen3.8-Flash-Next](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/serving_prefill_and_latency_dark.png#gh-dark-mode-only)![Prefill Scaling and Tail Latency: Qwen4-35B-A3B and Qwen3.8-Flash-Next](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/serving_prefill_and_latency_light.png#gh-light-mode-only)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/serving_goodput_and_footprint_dark.png">
-  <img src="assets/serving_goodput_and_footprint_light.png" alt="Dual-Model Serving Goodput, Host VmRSS Footprint, Fairness, and BaseClone" width="100%">
-</picture>
+![Dual-Model Serving Goodput, Host VmRSS Footprint, Fairness, and BaseClone](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/serving_goodput_and_footprint_dark.png#gh-dark-mode-only)![Dual-Model Serving Goodput, Host VmRSS Footprint, Fairness, and BaseClone](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/serving_goodput_and_footprint_light.png#gh-light-mode-only)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/quality_anchor_and_paired_forest_dark.png">
-  <img src="assets/quality_anchor_and_paired_forest_light.png" alt="Cited Quantization Reference Anchor, Qwen4 Track A Parity, and Qwen3.8 Paired Equivalence" width="100%">
-</picture>
+![Cited Quantization Reference Anchor, Qwen4 Track A Parity, and Qwen3.8 Paired Equivalence](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/quality_anchor_and_paired_forest_dark.png#gh-dark-mode-only)![Cited Quantization Reference Anchor, Qwen4 Track A Parity, and Qwen3.8 Paired Equivalence](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/quality_anchor_and_paired_forest_light.png#gh-light-mode-only)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/frontier_capability_bento_dark.png">
-  <img src="assets/frontier_capability_bento_light.png" alt="Strata-AGX Dual-Model Frontier Capability Dashboard" width="100%">
-</picture>
+![Strata-AGX Dual-Model Frontier Capability Dashboard](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/frontier_capability_bento_dark.png#gh-dark-mode-only)![Strata-AGX Dual-Model Frontier Capability Dashboard](https://raw.githubusercontent.com/MAHDI-AQ/Strata-AGX/main/docs/assets/frontier_capability_bento_light.png#gh-light-mode-only)
 
 ### Track A: `Qwen4-35B-A3B` Head-to-Head (`Vanilla v0.2.29` vs. `Strata-AGX v0.2.29-agx`)
 
-Measured on `4× NVIDIA RTX 4090` (`sm_89`, PCIe Gen4, `0` P2P) serving `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `mmproj-BF16` + `ngram-BF16`.
+Measured on `4× NVIDIA RTX 4090` (`sm_89`, PCIe Gen4, `0` P2P) serving `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` + `mmproj-BF16` + `ngram-Q8_0`. **Primary serving comparator is Best Safe 320K Vanilla** (`1,867–2,194 MiB` free VRAM); matched Pure 512K Vanilla (`125–135 MiB` free, `HW FAIL`) is shown alongside for completeness.
 
-| Workload / Suite | Vanilla `v0.2.29` (`c6957016d`, Pure 512K) | Vanilla `v0.2.29` (`c6957016d`, Best 320K) | Strata-AGX (`decc11570`, Pure 512K) | Strata-AGX (`a754e3e24`, Pure 512K) | AGX (`a754e3e24`) vs. Vanilla |
+| Workload / Suite | Vanilla `v0.2.29` (`c6957016d`, Best Safe 320K) | Vanilla `v0.2.29` (`c6957016d`, Pure 512K) | Strata-AGX (`decc11570`, Pure 512K) | Strata-AGX (`a754e3e24`, Pure 512K) | AGX (`a754e3e24`) vs. Best Safe 320K (vs. 512K) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **AIPerf W1 Goodput (`c=16`)** | 0.3373 QPS (26.67% SLO) | 0.6283 QPS (43.33% SLO) | 1.7457 QPS (86.67% SLO) | **2.4564 QPS (100.00% SLO)** | **7.28×** vs 512K · **3.91×** vs 320K |
-| **AIPerf W1 Completed QPS (`c=16`)** | 1.2648 QPS | 1.4499 QPS | 2.0143 QPS | **2.4564 QPS** | **+94.2%** vs 512K · **+69.4%** vs 320K |
-| **AIPerf W1 Output Throughput (`c=16`)** | 141.81 tok/s | 161.74 tok/s | 231.46 tok/s | **265.95 tok/s** | **+87.5%** vs 512K · **+64.4%** vs 320K |
-| **AIPerf W1 TTFT p50 / p95 (`c=16`)** | 1,353.49 / 6,517.47 ms | 511.73 / 2,128.88 ms | 308.64 / 1,368.48 ms | **141.07 / 387.72 ms** | **-89.6% / -94.1%** vs 512K |
-| **AIPerf W1 ITL p50 / p95 (`c=16`)** | 28.75 / 103.88 ms | 14.19 / 42.87 ms | 3.89 / 4.96 ms | **3.95 / 9.18 ms** | **-86.3% / -91.2%** vs 512K |
-| **Min Free VRAM &amp; HW Safety** | 125 MiB (HW FAIL) | 1,867 MiB (PASS) | 1,239 MiB (PASS) | **629 MiB (PASS)** | **Safe &ge; 600 MiB floor (`VmSwap=0`, `0` Xids)** |
-| **`inspect_mrcr` (400K)** | Timed out (0/96) | 86.32% (95/96) | 89.58% (96/96) | **94.40% (72/72)** | **+8.08 pp** vs best Vanilla |
-| **`inspect_livebench` (n = 200)** | 83.00% (200/200) | 86.50% (200/200) | 87.00% (200/200) | **82.50% (200/200)** | **KL = 0.0** (`30/30`, `6/6`) |
-| **`inspect_coding` (`HumanEval+`, n = 164)** | 75.61% (164/164) | 79.27% (164/164) | **80.49% (164/164)** | **KL = 0.0** (`5/5` behav) | **+4.88 pp** vs 512K · **+1.22 pp** vs 320K |
+| **AIPerf W1 Goodput (`c=16`, `n=30`)** | 0.6283 QPS (43.33% SLO) | 0.3373 QPS (26.67% SLO) | 1.7457 QPS (86.67% SLO) | **2.4564 QPS (100.00% SLO)** | **3.91×** vs Safe 320K (**7.28×** vs 512K) |
+| **AIPerf W1 Completed QPS (`c=16`)** | 1.4499 QPS | 1.2648 QPS | 2.0143 QPS | **2.4564 QPS** | **+69.4%** vs Safe 320K (**+94.2%** vs 512K) |
+| **AIPerf W1 Output Throughput (`c=16`)** | 161.74 tok/s | 141.81 tok/s | 231.46 tok/s | **265.95 tok/s** | **+64.4%** vs Safe 320K (**+87.5%** vs 512K) |
+| **AIPerf W1 TTFT p50 / p95 (`c=16`)** | 511.73 / 2,128.88 ms | 1,353.49 / 6,517.47 ms | 308.64 / 1,368.48 ms | **141.07 / 387.72 ms** | **-72.4% / -81.8%** vs Safe (**-89.6% / -94.1%** vs 512K) |
+| **AIPerf W1 ITL p50 / p95 (`c=16`)** | 14.19 / 42.87 ms | 28.75 / 103.88 ms | 3.89 / 4.96 ms | **3.95 / 9.18 ms** | **-72.2% / -78.6%** vs Safe (**-86.3% / -91.2%** vs 512K) |
+| **Cold Boot · Idle / Peak `VmRSS`** | 99.07 s · 61.25 / 64.41 GiB | 69.99 s · 13.71 / 34.63 GiB (HW FAIL) | Pre-boot gate | **39.38 s · 35.51 / 50.48 GiB** | **-60.3% boot (`2.52×`) · -42.0% idle / -21.6% peak RAM** |
+| **Fairness 4D+4P &amp; BaseClone 16w 350K** | FAIL (`mpd=35.74`) · FAIL (`28.45 s`) | HW FAIL (`132 MiB` free) | Pre-gate | **PASS (`J=0.9976/0.9946`, `mpd=519.75`) · PASS (`10.54 s`)** | **14.5×** interactive MPD · **-93.0%** TTFT p95 |
+| **Stateful Goodput W1 (`qps=0.5`, `n=24`)** | See AIPerf W1 `c=4` FAIL (`36.7%`) | HW FAIL (`125 MiB` free) | Pre-gate | **PASS (`95.83%` SLO, `23/24`, `0.4774 QPS`)** | `TTFT p50 = 134.25 ms · ITL p95 = 6.38 ms` |
+| **Min Free VRAM &amp; HW Safety** | 1,867–2,194 MiB (PASS) | 125–135 MiB (**HW FAIL**) | 1,239 MiB (PASS) | **629–1,530 MiB (PASS)** | **Safe &ge; 600 MiB floor (`VmSwap=0`, `0` Xids)** |
+| **`inspect_mrcr` (400K, matched `n = 96`)** | 86.32% (`95/96`) | Timed out (`0/96`) | 89.58% (`96/96`) | **87.50% (`96/96`)** | **+1.18 pp** vs Safe 320K (vs 512K Timeout) |
+| **`inspect_livebench` (`n = 200`, `T = 0.0`)** | 86.50% (`200/200`) | 83.00% (`200/200`) | 87.00% (`200/200`) | **86.50% (`200/200`)** | **+0.00 pp** exact parity vs Safe (**+3.50 pp** vs 512K) |
+| **`inspect_coding` (`HumanEval+`, `n = 164`)** | 79.27% (`164/164`) | 75.61% (`164/164`) | 80.49% (`164/164`) | **79.27% (`164/164`)** | **+0.00 pp** exact parity vs Safe (**+3.66 pp** vs 512K) |
+| **`inspect_evals/gpqa_diamond` (`16K`, `n = 198`)** | 81.31% (`161/198`) | HW FAIL | Pre-16K cap | **82.83% (`164/198`)** | **+1.52 pp** vs Safe 320K (McNemar `p = 0.6636`) |
+| **`inspect_bfcl` (`n = 5,051`)** | Not run on Vanilla | Not run on Vanilla | Pre-gate | **84.08% (`5,051/5,051`)** | Deterministic schema scorer |
 
-### Stage 5 Final Qualification (`perf/qwen4-final`, `a754e3e24`) &amp; Dual-Model Non-Regression
+### Matched 4-Arm `Qwen4-35B-A3B` Cold Prefill Curve (`4K–320K`, `c=1`, 3 reps, `0` cached tokens)
 
-| Gate / Regime | `Qwen4-35B-A3B IQ3_XXS` (`build-q4lite/strata`) | `Qwen3.8-Flash-Next IQ3_S` (`build/strata`) | Hardware &amp; Parity Status |
-| --- | ---: | ---: | --- |
-| **Cold Prefill `8K`** | **19,535.7 tok/s** (`422.1 ms` TTFT, **2.23×**) | Covered by 64K non-regression | `min_vram = 748 MiB` · `48°C` |
-| **Cold Prefill `64K`** | **38,711.9 tok/s** (`1,695.8 ms` TTFT, **+93.2%**) | **15,735.9 tok/s** (`4,171.0 ms` TTFT) | `min_vram = 1,286 MiB` (Q3.8) · `41°C` |
-| **Cold Prefill `256K`** | **40,097.5 tok/s** (`6,545.2 ms` TTFT, **+79.3%**) | `17,669.5 tok/s` (`2026-12-08` flagship) | `VmSwap = 0` · `0` Xids |
-| **Decode `c=1` / `c=4`** | **258.9 tok/s** (`4.72 ms` ITL) / **826.6 tok/s** (`5.55 ms` ITL) | **150.2 tok/s** (`c=1`) | `1/1` &amp; `4/4` PASS |
-| **Decode `c=16` (10-Run `512`-tok Gate)** | **2,490.32 tok/s** median · **2,452.90 tok/s** mean (`itl_p50 = 8.271 ms`, `steady = 1,934.64 tok/s`) | Verified via `2026-12-08` 8-slot suite | `16/16` × 10 reps · `630 MiB` free · `54°C` |
-| **Suite A Logit Parity &amp; Behavioral** | **KL = 0.0** (`30/30` top-1, `6/6` gen exact) · **5/5** behavioral PASS | **KL = 0.0** (`30/30` top-1, `6/6` gen exact, `0` empty) | Dual-Model Non-Regression **PASS** |
-| **BaseClone `16w 350K`** | **PASS** (`leader = 13,550.6 ms`, `follower p50 = 10,543.3 ms`, `p95 = 15,308.5 ms`, `0` bleed, `1.0` recall) | `BaseClone 4×100K PASS` (`960.8 ms` p50, `0` bleed) | `min_vram = 747 MiB` · `47°C` |
+All four arms ran identically through the TLS gateway on `2026-12-14` (`fair_bench_summary.json`):
 
-### `Qwen4-35B-A3B` Full AIPerf `W1–W4 × c={1, 4, 16}` Serving Matrix (`Strata-AGX`, `0` HTTP 5xx, `VmSwap = 0`, `0` Xids)
+| Rung | Vanilla `v0.2.29` Safe 320K (`c6957016d`) | Vanilla `v0.2.29` Pure 512K (`HW FAIL`, 135 MiB) | Strata-AGX `a754e3e24` (`STRATA_QWEN4_*=0`) | Strata-AGX `a754e3e24` (`flags=1`, Prod) | AGX vs Safe 320K (vs `flags=0` / vs 512K) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`4K`** | 8,445.9 tok/s (`642.1 ms`) | 2,028.6 tok/s (`2.67 s`) | 8,143.8 tok/s (`666.1 ms`) | **14,278.7 tok/s** (`379.9 ms`) | **1.69×** (`1.75×` / `7.04×`) |
+| **`8K`** | 11,935.7 tok/s (`904.8 ms`) | 2,664.8 tok/s (`4.05 s`) | 11,485.8 tok/s (`940.4 ms`) | **20,815.7 tok/s** (`518.8 ms`) | **1.74×** (`1.81×` / `7.81×`) |
+| **`16K`** | 15,256.9 tok/s (`1,412.7 ms`) | 2,925.2 tok/s (`7.37 s`) | 15,560.1 tok/s (`1,385.3 ms`) | **26,943.6 tok/s** (`800.0 ms`) | **1.77×** (`1.73×` / `9.21×`) |
+| **`64K`** | 19,099.0 tok/s (`4,506.3 ms`) | 3,295.7 tok/s (`26.11 s`) | 22,028.1 tok/s (`3,907.1 ms`) | **36,012.5 tok/s** (`2,389.9 ms`) | **1.89×** (`1.64×` / `10.93×`) |
+| **`128K`** | 20,328.0 tok/s (`8,465.3 ms`) | 3,350.2 tok/s (`51.37 s`) | 22,903.4 tok/s (`7,513.5 ms`) | **36,191.0 tok/s** (`4,754.9 ms`) | **1.78×** (`1.58×` / `10.80×`) |
+| **`256K`** | 17,721.3 tok/s (`19,418.1 ms`) | 3,397.9 tok/s (`101.27 s`) | 22,787.2 tok/s (`15,101.4 ms`) | **34,802.2 tok/s** (`9,887.8 ms`) | **1.96×** (`1.53×` / `10.24×`) |
+| **`320K`** | 16,504.2 tok/s (`26,061.9 ms`) | 3,434.0 tok/s (`125.26 s`) | 22,193.2 tok/s (`19,381.3 ms`) | **33,153.2 tok/s** (`12,974.1 ms`) | **2.01×** (`1.49×` / `9.65×`) |
 
-| Workload × Concurrency | Goodput QPS | Completed QPS | Output tok/s | SLO Attainment | TTFT p50 / p95 | ITL p50 / p95 | Max Temp / Min Free VRAM |
+### Matched Decode Concurrency Ladder (`128`-tok &amp; `512`-tok) &amp; Block C Dual-Model Non-Regression (`a754e3e24`)
+
+| Regime | Vanilla Safe 320K (`Qwen4`) | Vanilla Pure 512K (`Qwen4`, HW FAIL) | Strata-AGX `Qwen4` (`a754e3e24`) | AGX Q4 vs Safe 320K | Strata-AGX `Qwen3.8` (`build/strata`, Block C) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`128`-tok · `c=1`** | 147.67 tok/s | 87.73 tok/s | **186.04 tok/s** | **1.26×** | **127.59 tok/s** (`min_vram=1,008 MiB`) |
+| **`128`-tok · `c=4`** | 338.19 tok/s | 202.27 tok/s | **434.16 tok/s** | **1.28×** | **356.55 tok/s** |
+| **`128`-tok · `c=8`** | 514.19 tok/s | 409.64 tok/s | **1,326.34 tok/s** | **2.58×** | **749.58 tok/s** (`8`-slot cap) |
+| **`128`-tok · `c=16`** | 711.77 tok/s | 518.46 tok/s | **1,359.07 tok/s** | **1.91×** | `8`-slot model (see `c=8` above) |
+| **`512`-tok · `c=1`** | 177.96 tok/s | 125.11 tok/s | **297.05 tok/s** | **1.67×** | **173.01 tok/s** |
+| **`512`-tok · `c=4`** | 530.00 tok/s | 366.18 tok/s | **974.28 tok/s** | **1.84×** | **502.04 tok/s** |
+| **`512`-tok · `c=8`** | 882.57 tok/s | 640.28 tok/s | **1,567.08 tok/s** | **1.78×** | **888.47 tok/s** (`8`-slot cap) |
+| **`512`-tok · `c=16`** | 1,387.91 tok/s | 858.72 tok/s | **2,339.53 tok/s** (`10`-run: `2,490.32`) | **1.69×** | `8`-slot model (see `c=8` above) |
+| **Block C Prefill `8K / 64K / 256K`** | `11.9K / 19.1K / 17.7K` | `2.66K / 3.30K / 3.40K` | **`20.8K / 36.0K / 34.8K`** | **`1.74×–1.96×`** | **`10.68K / 16.89K / 14.77K tok/s`** (`58°C`, `1,021 MiB`) |
+| **Suite A Parity &amp; BaseClone** | BaseClone FAIL (`28.5 s`) | HW FAIL (`132 MiB`) | **KL = 0.0 (`30/30`, `6/6`) · 5/5 behav · BaseClone PASS** | **PASS vs FAIL** | **KL = 0.0 (`30/30`, `6/6`) · BaseClone 4×100K PASS** |
+
+> **Note on `agg_tok_s` vs. `steady_tok_s` (`itl_p50`):** Under MTP + n-gram/lookup speculative drafting (`--spec 4 --suffix-draft 3 --lookup-chain 3`), accepted multi-token drafts emit multiple tokens per SSE event; client `itl_p50` measures inter-SSE-event interval rather than single-token step time, so `agg_tok_s = total_completion_tokens / wall_s` can exceed `steady_tok_s = c / itl_p50` (e.g., `2,339.5` vs `1,927.5 tok/s` at `c=16` `512`-tok; `2,490.32` vs `1,934.59 tok/s` on the `10`-run gate).
+
+### `Qwen4-35B-A3B` Matched Head-to-Head AIPerf `W1–W4 × c={4, 16}` Matrix (`2026-12-14`, `a754e3e24` vs. `Vanilla Safe 320K`)
+
+Every row below compares **Strata-AGX `a754e3e24` (`Pure c=16 512K`)** directly against **Vanilla `v0.2.29` (`c6957016d`, Best Safe 320K)** on the exact same `2026-12-14` off-box AIPerf container (`0` HTTP 5xx, `VmSwap = 0`, `0` Xids). Note that `W4 (320K–400K)` uses an `80/20` warm-prefix cache profile (`94%+` reuse), and all `c=16` saturation regimes (`W3 c=16 = 16.7%` SLO, `W4 c=16 = 20.0%` SLO on AGX vs **`0.0%` SLO / `0.0000 QPS`** on Vanilla 320K) are disclosed transparently.
+
+| Workload × Concurrency | AGX Goodput QPS (SLO) | Vanilla 320K Goodput QPS (SLO) | AGX vs. Vanilla Goodput | AGX Output tok/s (vs. Van) | AGX TTFT p50 / p95 (vs. Van p95) | AGX ITL p50 / p95 (vs. Van p95) | AGX Temp / Min VRAM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `W1 × c=1` | 0.2372 | 0.2372 | 27.14 | **100.00%** (30/30) | 277.4 / 826.9 ms | 3.50 / 3.78 ms | 32°C / 1,217 MiB |
-| `W1 × c=4` | 0.9672 | 1.0006 | 115.65 | **96.67%** (29/30) | 316.9 / 807.2 ms | 3.70 / 4.83 ms | 38°C / 1,217 MiB |
-| `W1 × c=16` (`a754e3e24`) | **2.4564** | **2.4564** | **265.95** | **100.00%** (30/30) | 141.1 / 387.7 ms | 3.95 / 9.18 ms | 36°C / 629 MiB |
-| `W1 × c=16` (`decc11570`) | 1.7457 | 2.0143 | 231.46 | 86.67% (26/30) | 308.6 / 1,368.5 ms | 3.89 / 4.96 ms | 37°C / 1,239 MiB |
-| `W2 × c=1` (65K) | 0.2100 | 0.2100 | 34.21 | **100.00%** (30/30) | 364.1 / 2,817.2 ms | 3.80 / 4.22 ms | 40°C / 1,217 MiB |
-| `W2 × c=4` (65K) | 0.7473 | 0.8007 | 148.32 | **93.33%** (28/30) | 538.7 / 2,590.3 ms | 4.53 / 6.10 ms | 42°C / 1,217 MiB |
-| `W2 × c=16` (65K) | 0.8820 | 1.8900 | **395.44** | 46.67% (14/30) | 1,720.7 / 7,719.3 ms | 6.01 / 8.31 ms | 49°C / 1,217 MiB |
-| `W3 × c=1` (131K) | 0.1329 | 0.1595 | 32.81 | 83.33% (25/30) | 591.8 / 11,182.8 ms | 3.73 / 4.13 ms | 52°C / 1,217 MiB |
-| `W3 × c=4` (131K) | 0.3296 | 0.4708 | 92.55 | 70.00% (21/30) | 1,590.9 / 14,147.6 ms | 5.43 / 6.56 ms | 55°C / 1,217 MiB |
-| `W3 × c=16` (131K) | 0.1914 | 0.8203 | 175.73 | 23.33% (7/30) | 9,418.8 / 17,101.9 ms | 6.75 / 10.76 ms | 55°C / 1,217 MiB |
-| `W4 × c=1` (320K–400K) | 0.2858 | 0.2858 | 48.02 | **100.00%** (30/30) | 398.5 / 13,498.7 ms | 4.00 / 4.39 ms | 56°C / 1,211 MiB |
-| `W4 × c=4` (320K–400K) | **1.1302** | **1.1692** | **201.96** | **96.67%** (29/30) | 944.7 / 3,200.6 ms | 5.58 / 8.00 ms | 46°C / 1,211 MiB |
-| `W4 × c=16` (320K–400K) | 0.1470 | 0.4411 | 96.28 | 33.33% (10/30) | 18,662.3 / 41,188.8 ms | 6.26 / 8.39 ms | 57°C / 1,209 MiB |
+| `W1 × c=4` (16K) | **0.9697** (**100.0%**, 30/30) | 0.2354 (36.7%, 11/30) | **4.12×** | **116.97** (vs 73.63) | **134.6 / 465.4 ms** (vs 1,784.7) | **3.58 / 4.42 ms** (vs 22.95) | 42°C / 773 MiB |
+| `W1 × c=16` (16K) | **1.6883** (**100.0%**, 30/30) | 0.8191 (43.3%, 13/30) | **2.06×** (`2026-12-13`: **3.91×**) | **207.19** (vs 208.86) | **134.9 / 351.0 ms** (vs 2,738.9) | **3.40 / 5.86 ms** (vs 48.44) | 52°C / 773 MiB |
+| `W2 × c=4` (65K) | **0.8096** (**93.3%**, 28/30) | 0.0671 (20.0%, 6/30) | **12.06×** | **160.04** (vs 63.62) | **238.2 / 4,210.5 ms** (vs 11,100.8) | **4.31 / 8.14 ms** (vs 59.51) | 54°C / 773 MiB |
+| `W2 × c=16` (65K) | **1.2877** (56.7%, 17/30) | 0.0000 (**0.0%**, 0/30) | **AGX PASS vs 0% Van** | **395.61** (vs 134.66) | **1,400.6 / 5,605.5 ms** (vs 20,459.1) | **8.18 / 21.66 ms** (vs 90.43) | 58°C / 773 MiB |
+| `W3 × c=4` (131K) | **0.4138** (76.7%, 23/30) | 0.0462 (23.3%, 7/30) | **8.97×** | **111.18** (vs 36.30) | **648.0 / 16,187.2 ms** (vs 28,517.5) | **4.31 / 8.88 ms** (vs 123.66) | 59°C / 773 MiB |
+| `W3 × c=16` (131K) | **0.1356** (16.7%, 5/30) | 0.0000 (**0.0%**, 0/30) | **AGX > 0% Van** | **188.77** (vs 44.57) | **12,281.9 / 29,978.8 ms** (vs 66,595.0) | **11.16 / 13.05 ms** (vs 341.77) | 62°C / 773 MiB |
+| `W4 × c=4` (320K–400K warm) | **0.9205** (83.3%, 25/30) | 0.0303 (20.0%, 6/30) | **30.41×** | **130.59** (vs 25.95) | **550.9 / 14,518.5 ms** (vs 34,722.5) | **5.24 / 9.33 ms** (vs 310.59) | 63°C / 773 MiB |
+| `W4 × c=16` (320K–400K warm) | **0.2152** (20.0%, 6/30) | 0.0000 (**0.0%**, 0/30) | **AGX > 0% Van** | **251.27** (vs 32.48) | **7,974.7 / 18,613.4 ms** (vs 105,726.1) | **11.47 / 18.77 ms** (vs 432.20) | 64°C / 771 MiB |
 
 ### Track B: Cross-Arm Reference Anchor &amp; Dual-Model Frontier Comparison
 
-#### B1. Cited Quantization Anchor (`Qwen4 BF16` vs. `ISTA-DASLab IQ3_XXS` vs. `Vanilla` vs. `Strata-AGX`)
+#### B1. Cited Quantization Anchor (`BF16` vs. `ISTA-DASLab Quant` vs. `Vanilla` vs. `Strata-AGX`, Matched Harnesses)
 
-| Benchmark | Qwen4 BF16 (ISTA Card) | ISTA-DASLab `IQ3_XXS` | Vanilla (`58ee32277`, Qwen3.8) | Strata-AGX Qwen4 (`IQ3_XXS`) | Strata-AGX Qwen3.8-Flash-Next (`IQ3_S`) | Protocol &amp; Split Disclosure |
+| Benchmark | Qwen4 BF16 (ISTA Card) | ISTA Qwen4 `IQ3_XXS` | Vanilla `v0.2.29` Qwen4 | Strata-AGX Qwen4 (`IQ3_XXS`) | Strata-AGX Qwen3.8 (`IQ3_S`) | Protocol &amp; Split Disclosure |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **AIME 2025** | 95.33% (10-run) | 95.00% (10-run) | 86.67% (n=30) | **86.67%** (T=0, n=30 · 73.33% e=3) | **90.00%** (T=0 · 98.89% 3-ep) | Cited: `xhigh` 10-run · AGX: `T=0.0` &amp; 3-ep `T=0.7` |
-| **GPQA-Diamond** | 88.72% (3-run) | 87.54% (3-run) | 87.88% (n=198) | **74.75%** (n=198) | **88.38%** (T=0 · 91.08% 3-ep) | Cited: `xhigh` 3-run · AGX: `n=198` |
-| **LiveCodeBench** | 70.86% (v6, 3-run) | 71.24% (v6, 3-run) | 70.00% (n=50) | **54.25%** (Lite 400) | **71.50%** (Lite 400 · 80.00% n=50) | Cited: v6 · AGX: Code Generation Lite `n=400` |
+| **AIME 2025** | 95.33% (10-run) | 95.00% (10-run) | See Q3.8 paired (`86.67%`) | **86.67%** (`T=0`, `n=30`) | **90.00%** (`T=0` · 98.89% 3-ep) | Cited: `xhigh` · AGX: `T=0.0` (`n=30`); Q3.8 BF16/ISTA: `100%` |
+| **GPQA-Diamond (`16K` cap)** | 88.72% (`xhigh`) | 87.54% (`xhigh`) | **81.31%** (`161/198`, `16K`) | **82.83%** (`164/198`, `16K`) | **88.38%** (`175/198`, `16K`) | Identical `inspect_evals/gpqa_diamond` (`16K`, `0.25` res); Q4 vs Van McNemar `p=0.6636`. Matched tight `AA-GPQA`: **Q4 74.75% > Q3.8 72.22%** |
+| **LiveCodeBench** | 70.86% (`v6`, 3-run) | 71.24% (`v6`, 3-run) | See Q3.8 `n=50` (`70.0%`) | **54.25%** (`Lite 400`, `T=0`) | **71.50%** (`Lite 400`, `T=0`) | Split disclosure: Cited = `v6` `xhigh`; AGX = `Code Gen Lite n=400` (`T=0`, `6144` tok); Q3.8 BF16 `v6`: `91.9%` |
 
 #### B2. Dual-Model Frontier Scorecard (`Strata-AGX Qwen4-35B-A3B` vs. `Strata-AGX Qwen3.8-Flash-Next`)
 
-| Domain | Strata-AGX `Qwen4-35B-A3B` (`IQ3_XXS`, 2026-12-13) | Strata-AGX `Qwen3.8-Flash-Next` (`IQ3_S`, 2026-12-08) | Verification Notes |
+| Domain | Strata-AGX `Qwen4-35B-A3B` (`IQ3_XXS`, 2026-12-13/14) | Strata-AGX `Qwen3.8-Flash-Next` (`IQ3_S`, 2026-12-08) | Matched-Formula Notes |
 | --- | --- | --- | --- |
-| **Harbor Terminal-Bench 2.0** | **83.33%** (25/30 full suite, 94.45% cache hit, 21.58M in / 3.42M out) | **100.0%** (10/10 1h wall-bounded slice, 91.9% cache hit) | Full Docker sandboxed agentic benchmark (`0` leaked containers) |
-| **Vision-5 (Multimodal)** | **83.97%** micro (529/630) · 84.62% macro (MM-NIAH 98.75%, Hallusion 94.0%, OCRv2 81.33%, MathVista 76.0%, MMMU-Pro 73.0%) | **85.40%** micro (538/630) · 84.82% macro (Hallusion 96.0%, OCRv2 84.67%, MM-NIAH 83.75%, MathVista 80.67%, MMMU-Pro 79.0%) | Real HF images attached (`mmproj` BF16), `0` truncations |
-| **Long-Context (64K–400K)** | **83.16%** 6-suite macro (GraphWalks 99.0%, MRCR 94.40%, RULER 88.89%, BABILong 86.67%, NoLiMa 80.0%, LongBench v2 50.0%) | **73.00%** 6-suite macro (RULER 100.0%, GraphWalks 82.0%, BABILong 74.17%, MRCR 62.5%, LongBench v2 60.0%, NoLiMa 59.33%) | Zero-radix session lease + `O_DIRECT` NVMe streaming |
-| **Agentic &amp; Safety** | XSTest 81.33% · MultiChallenge 72.67% (109/150) · tau2-bench 65.00% macro (Telecom 77.5%, Airline 66.25%, Retail 51.25%) · SecCodeBench 37.0% | XSTest 85.33% · AgentDojo 83.0% (0.5% ASR) · tau2-bench 72.92% Pass^1 · MultiChallenge 71.33% · SecCodeBench 60.0% | Independent offline judge (`Ornith-1.5-35B-Q4_K_M`, `T=0.0`) |
-| **Coding &amp; Reasoning** | BFCL Multi-Turn 98.67% · GSM8K 96.8% · BBH 91.6% · LiveBench 82.5% (Stage 5) / 87.0% (decc11570) · MultiPL-E C++ 86.88% · HumanEval+ 80.49% · IFEval 77.63% · AA-5 70.35% | HumanEval 98.17% · GSM8K 98.0% · ARC-C 97.6% · BFCL 97.33% · MultiPL-E C++ 93.75% · IFEval 88.35% · MATH-500 87.07% · AA-5 81.23% | Sandboxed Docker/g++ exec · `KL = 0.0` verified |
+| **Harbor Terminal-Bench 2.0** | **83.33%** (`25/30` full suite, `94.45%` cache hit) · **`100.0%` (`10/10`)** on Q3.8's exact 10 tasks | **100.0%** (`10/10` 1h wall-bounded slice, `91.9%` cache hit) | Full Docker sandbox (`0` leaked containers); exact 10-task common tie (`10/10` vs `10/10`) |
+| **Vision-5 (Multimodal)** | **83.97%** micro (`529/630`) · `84.62%` macro (MM-NIAH 98.75%, Hallusion 94.0%, OCRv2 81.33%, MathVista 76.0%, MMMU-Pro 73.0%) | **85.40%** micro (`538/630`) · `84.82%` macro (Hallusion 96.0%, OCRv2 84.67%, MM-NIAH 83.75%, MathVista 80.67%, MMMU-Pro 79.0%) | Real HF images attached (`mmproj` BF16), `0` truncations |
+| **Long-Context (64K–400K)** | **82.01%** 6-suite macro (GraphWalks 99.0%, MRCR `n=96` 87.50% [`a754e3e24`], RULER 88.89%, BABILong 86.67%, NoLiMa 80.0%, LongBench v2 50.0%) | **73.00%** 6-suite macro (RULER 100.0%, GraphWalks 82.0%, BABILong 74.17%, MRCR 62.5%, LongBench v2 60.0%, NoLiMa 59.33%) | Identical 6-suite macro (+9.01 pp Q4 lead); zero-radix session lease + `O_DIRECT` NVMe |
+| **Agentic &amp; Safety** | **70.33%** matched 5-suite macro (TB2 c10 100% [25/30 full 83.3% → 67.0%], AgentDojo 77.0% [3.5% ASR], MultiChallenge 72.67%, tau2 65.00%, SecCodeBench 37.0%) · XSTest 81.33% | **77.45%** matched 5-suite macro (TB2 100% 10/10, AgentDojo 83.0% [0.5% ASR], tau2 72.92%, MultiChallenge 71.33%, SecCodeBench 60.0%) · XSTest 85.33% | Identical 5-suite radar macro (offline judge `Ornith-1.5-35B-Q4_K_M`, `T=0.0`) |
+| **Coding &amp; Reasoning** | **58.91%** 6-suite Code Exec (`HumanEval+` 79.27% [`a754e3e24`], MultiPL-E 86.88%, LCB Lite 54.25%, CRUXEval 54.75%, BigOBench 45.0%, Aider 33.33%) · BFCL-MT 98.67% · BFCL-5K 84.08% · GSM8K 96.8% · BBH 91.6% · LiveBench 86.50% · AA-5 70.35% | **69.33%** matched 6-suite Code Exec (**`HumanEval+` 93.29%**, MultiPL-E 93.75%, LCB Lite 71.50%, CRUXEval 52.75%, BigOBench 43.0%, Aider 61.67%) · BFCL-MT 97.33% · GSM8K 98.0% · BBH 76.0% · LiveBench 94.50% · AA-5 81.23% | Identical 6-suite `HumanEval+` formula on radar (`KL = 0.0` verified) |
 
 ---
 

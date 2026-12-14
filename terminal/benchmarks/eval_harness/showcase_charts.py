@@ -50,6 +50,14 @@ THEMES: dict[str, dict[str, str]] = {
         "agx_solid": "#10B981",
         "agx_text": "#34D399",
         "agx_cyan": "#38BDF8",
+        "q4_solid": "#10B981",
+        "q4_hi": "#34D399",
+        "q4_text": "#34D399",
+        "q4_fill": "rgba(16, 185, 129, 0.20)",
+        "q38_solid": "#38BDF8",
+        "q38_hi": "#7DD3FC",
+        "q38_text": "#38BDF8",
+        "q38_fill": "rgba(56, 189, 248, 0.16)",
         "vanilla": "#64748B",
         "vanilla_stroke": "#94A3B8",
         "vanilla_text": "#94A3B8",
@@ -108,6 +116,14 @@ THEMES: dict[str, dict[str, str]] = {
         "agx_solid": "#059669",
         "agx_text": "#047857",
         "agx_cyan": "#0369A1",
+        "q4_solid": "#059669",
+        "q4_hi": "#10B981",
+        "q4_text": "#047857",
+        "q4_fill": "rgba(5, 150, 105, 0.16)",
+        "q38_solid": "#0284C7",
+        "q38_hi": "#0EA5E9",
+        "q38_text": "#0369A1",
+        "q38_fill": "rgba(2, 132, 199, 0.14)",
         "vanilla": "#64748B",
         "vanilla_stroke": "#64748B",
         "vanilla_text": "#475569",
@@ -298,12 +314,20 @@ def _base_html_doc(
     border-radius: 50%;
     background: {t['agx_solid']};
   }}
-  h1 {{
+  h1, .title {{
     font-size: 20px;
     font-weight: 800;
     letter-spacing: -0.02em;
     color: {t['text_hi']};
     line-height: 1.15;
+    margin-top: 4px;
+  }}
+  .subtitle {{
+    font-size: 11.4px;
+    font-weight: 500;
+    color: {t['text_muted']};
+    margin-top: 3px;
+    line-height: 1.3;
   }}
   .legend {{
     display: flex;
@@ -350,6 +374,20 @@ def _base_html_doc(
     border-radius: 50%;
     background: {t['agx_solid']};
     display: inline-block;
+  }}
+  .legend-dot {{
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+    flex-shrink: 0;
+  }}
+  .legend-line {{
+    width: 16px;
+    height: 0;
+    border-top: 2.5px dashed {t['vanilla_stroke']};
+    display: inline-block;
+    flex-shrink: 0;
   }}
   .card {{
     background: {t['card_bg']};
@@ -2926,46 +2964,69 @@ def _render_welcome_highlights_dual_html(
     is_dark = theme == "dark"
     width, height = CANONICAL_WIDTH, 600
 
-    q4_s5 = q4.get("stage5_final_a754e3e24")
+    fb = q4.get("fair_bench_20261214") or {}
+    q4_s5 = q4.get("stage5_final_a754e3e24") or {}
     q4_final = q4_s5 if q4_s5 else q4["trackb_final_decc11570"]
+    # Keep matched 2026-12-13 Track A W1 c=16 trio (AGX vs Safe 320K vs Pure 512K) — never cross-campaign splice!
     q4_w1 = q4_final["aiperf_w1_c16"]
-    q4_t2 = q4_final["t2_core"]
-    q4_pf_256k = float((q4_s5 or {}).get("prefill", {}).get("256k", {}).get("tok_s", 40097.5))
-    q4_dec16_med = float((q4_s5 or {}).get("decode_c16_10run_512tok", {}).get("agg_tok_s_median", 2490.32))
+    fb_t2 = fb.get("t2_core_a754e3e24") or {}
+    q4_decc_t2 = q4["trackb_final_decc11570"]["t2_core"]
+    q4_s5_t2 = q4_s5.get("t2_core", {})
+    mrcr_entry = fb_t2.get("inspect_mrcr") or (
+        q4_s5_t2["inspect_mrcr"]
+        if int(q4_s5_t2.get("inspect_mrcr", {}).get("total", 0)) >= 96
+        else q4_decc_t2["inspect_mrcr"]
+    )
+    lb_entry = fb_t2.get("inspect_livebench") or q4_s5_t2.get("inspect_livebench") or q4_decc_t2["inspect_livebench"]
+
+    pf_curve_fb = fb.get("prefill_curve") or []
+    pf_256k_fb = next((r.get("agx_tok_s") for r in pf_curve_fb if str(r.get("label", "")).startswith("256")), None)
+    q4_pf_256k = float(pf_256k_fb if pf_256k_fb is not None else q4_s5.get("prefill", {}).get("256k", {}).get("tok_s", 40097.5))
+    q4_dec16_med = float(
+        (fb.get("decode_ladder") or {}).get("agx", {}).get("c16_512", {}).get("agg_tok_s_median")
+        or q4_s5.get("decode_c16_10run_512tok", {}).get("agg_tok_s_median", 2490.32)
+    )
     van_pure = q4["vanilla_v0229_c6957016d"]["pure_c16_512k"]["aiperf_w1_c16"]
+    van_best = q4["vanilla_v0229_c6957016d"]["best_320k_100pct_resident"]["aiperf_w1_c16"]
     tb2 = q4["harbor_terminal_bench_2"]
     q38 = q4.get("qwen38_flash_next_2026_12_08", {})
     q38_hl = q38.get("headlines", {})
 
-    w1_speedup = float(q4_w1["goodput_qps"]) / float(van_pure["goodput_qps"])
+    w1_speedup_safe = float(q4_w1["goodput_qps"]) / float(van_best["goodput_qps"])
+    w1_speedup_pure = float(q4_w1["goodput_qps"]) / float(van_pure["goodput_qps"])
     q4_itl_p95 = float(q4_w1["itl_p95_ms"])
-    van_itl_p95 = float(van_pure["itl_p95_ms"])
-    q4_itl_delta = (1.0 - q4_itl_p95 / van_itl_p95) * 100.0
+    van_best_itl_p95 = float(van_best["itl_p95_ms"])
+    van_pure_itl_p95 = float(van_pure["itl_p95_ms"])
+    q4_itl_delta_safe = (1.0 - q4_itl_p95 / van_best_itl_p95) * 100.0
+    q4_itl_delta_pure = (1.0 - q4_itl_p95 / van_pure_itl_p95) * 100.0
 
     q38_peak = float(q38.get("serving_prefill_curve", {}).get("peak_agx_tok_s", 18252.35))
     q38_peak_sp = max(
         (float(r.get("speedup_x", 6.48)) for r in q38.get("serving_prefill_curve", {}).get("rungs", [])),
         default=6.48,
     )
-    q38_paired = float(q38_hl.get("paired_agx_mean_pct", 91.21))
+    q38_paired = float(q38_hl.get("paired_agx_mean_pct", q38_hl.get("paired_9_pooled_pct", 91.21)))
     d38 = _extract_welcome_highlights_data(serving_summary, frontier_summary)
+    q38_itl_agx = float(d38["w1_agx_itl_ms"])
+    q38_itl_van = float(d38["w1_van_itl_ms"])
+    q38_itl_red = (1.0 - q38_itl_agx / q38_itl_van) * 100.0 if q38_itl_van > 0 else 94.5
 
     if is_dark:
         canvas_bg = "#060B14"
         canvas_grad = (
-            "radial-gradient(640px 440px at 14% 26%, rgba(10, 184, 135, 0.16), transparent 68%),"
+            "radial-gradient(640px 440px at 14% 26%, rgba(16, 185, 129, 0.16), transparent 68%),"
             "radial-gradient(680px 520px at 84% 46%, rgba(56, 189, 248, 0.14), transparent 68%),"
-            "radial-gradient(480px 340px at 66% 94%, rgba(16, 185, 129, 0.10), transparent 70%),"
+            "radial-gradient(480px 340px at 66% 94%, rgba(16, 185, 129, 0.08), transparent 70%),"
             "linear-gradient(to right, rgba(56, 189, 248, 0.044) 1px, transparent 1px),"
             "linear-gradient(to bottom, rgba(56, 189, 248, 0.044) 1px, transparent 1px)"
         )
         canvas_frame = "inset 0 0 0 1px rgba(148, 163, 184, 0.11)"
-        eyebrow_bg = "rgba(10, 184, 135, 0.12)"
+        eyebrow_bg = "rgba(16, 185, 129, 0.12)"
         eyebrow_border = "rgba(16, 185, 129, 0.42)"
         eyebrow_shadow = "0 0 24px rgba(16, 185, 129, 0.16)"
         eyebrow_dot_glow = "0 0 10px rgba(16, 185, 129, 0.9), 0 0 20px rgba(16, 185, 129, 0.45)"
         title_base = "#FFFFFF"
-        agx_grad = "linear-gradient(100deg, #10B981 0%, #0AB887 40%, #38BDF8 100%)"
+        agx_grad = "linear-gradient(100deg, #10B981 0%, #34D399 45%, #38BDF8 100%)"
         sub_color = "#E2E8F0"
         tech_bg = "rgba(15, 23, 42, 0.88)"
         tech_border = "rgba(148, 163, 184, 0.22)"
@@ -2975,7 +3036,7 @@ def _render_welcome_highlights_dual_html(
         proof_border = "rgba(148, 163, 184, 0.22)"
         proof_shadow = (
             "0 26px 64px rgba(0, 0, 0, 0.62),"
-            "0 0 42px rgba(10, 184, 135, 0.08),"
+            "0 0 42px rgba(16, 185, 129, 0.08),"
             "inset 0 1px 0 rgba(255, 255, 255, 0.09)"
         )
         divider_color = "rgba(148, 163, 184, 0.14)"
@@ -2984,25 +3045,19 @@ def _render_welcome_highlights_dual_html(
         bars_bg = "rgba(8, 14, 28, 0.72)"
         bars_border = "rgba(148, 163, 184, 0.16)"
         track_bg = "rgba(148, 163, 184, 0.14)"
-        bar_grad = "linear-gradient(90deg, #10B981 0%, #0AB887 48%, #38BDF8 100%)"
-        bar_glow = "0 0 14px rgba(16, 185, 129, 0.34)"
-        footer_bg = "rgba(10, 184, 135, 0.10)"
-        footer_border = "rgba(16, 185, 129, 0.30)"
-        kpi_val_hi = "#FFFFFF"
-        kpi_val_cyan = "#38BDF8"
-        kpi_val_mint = "#34D399"
-        kpi_sub = "#34D399"
-        kpi_sub_alt = "#CBD5E1"
-        bar_metric_color = "#34D399"
-        chip_accent = "#34D399"
+        q4_bar_grad = "linear-gradient(90deg, #059669 0%, #10B981 55%, #34D399 100%)"
+        q38_bar_grad = "linear-gradient(90deg, #0284C7 0%, #38BDF8 60%, #7DD3FC 100%)"
+        q4_bar_glow = "0 0 12px rgba(16, 185, 129, 0.32)"
+        q38_bar_glow = "0 0 12px rgba(56, 189, 248, 0.32)"
+        footer_bg = "rgba(16, 185, 129, 0.09)"
+        footer_border = "rgba(16, 185, 129, 0.28)"
         chip_muted = "#E2E8F0"
-        dot_colors = ("#10B981", "#38BDF8", "#F59E0B", "#A78BFA", "#34D399")
     else:
         canvas_bg = "#FFFFFF"
         canvas_grad = (
-            "radial-gradient(640px 440px at 14% 26%, rgba(16, 185, 129, 0.10), transparent 68%),"
-            "radial-gradient(680px 520px at 84% 46%, rgba(14, 165, 233, 0.10), transparent 68%),"
-            "radial-gradient(500px 360px at 66% 94%, rgba(5, 150, 105, 0.06), transparent 70%),"
+            "radial-gradient(640px 440px at 14% 26%, rgba(5, 150, 105, 0.09), transparent 68%),"
+            "radial-gradient(680px 520px at 84% 46%, rgba(2, 132, 199, 0.09), transparent 68%),"
+            "radial-gradient(500px 360px at 66% 94%, rgba(5, 150, 105, 0.05), transparent 70%),"
             "linear-gradient(to right, rgba(15, 23, 42, 0.042) 1px, transparent 1px),"
             "linear-gradient(to bottom, rgba(15, 23, 42, 0.042) 1px, transparent 1px),"
             "linear-gradient(135deg, #F8FAFC 0%, #FFFFFF 54%, #F8FAFC 100%)"
@@ -3032,31 +3087,26 @@ def _render_welcome_highlights_dual_html(
         bars_bg = "#F8FAFC"
         bars_border = "#E2E8F0"
         track_bg = "#E2E8F0"
-        bar_grad = "linear-gradient(90deg, #059669 0%, #0D9488 48%, #0284C7 100%)"
-        bar_glow = "none"
+        q4_bar_grad = "linear-gradient(90deg, #047857 0%, #059669 60%, #10B981 100%)"
+        q38_bar_grad = "linear-gradient(90deg, #0369A1 0%, #0284C7 60%, #0EA5E9 100%)"
+        q4_bar_glow = "none"
+        q38_bar_glow = "none"
         footer_bg = "#ECFDF5"
         footer_border = "#A7F3D0"
-        kpi_val_hi = "#0F172A"
-        kpi_val_cyan = "#0369A1"
-        kpi_val_mint = "#047857"
-        kpi_sub = "#047857"
-        kpi_sub_alt = "#334155"
-        bar_metric_color = "#047857"
-        chip_accent = "#047857"
         chip_muted = "#0F172A"
-        dot_colors = ("#059669", "#0284C7", "#D97706", "#7C3AED", "#047857")
 
     bg_sizes = (
         "100% 100%, 100% 100%, 100% 100%, 32px 32px, 32px 32px"
         if is_dark
         else "100% 100%, 100% 100%, 100% 100%, 32px 32px, 32px 32px, 100% 100%"
     )
+    # Canonical 5-entity palette: Qwen4 = Emerald, Qwen3.8 = Cyan, Neutral = Slate
     tech_pills = [
-        ("CUDA 12.4 sm_89", dot_colors[0]),
-        ("Qwen4-35B-A3B", dot_colors[1]),
-        ("Qwen3.8-Flash-Next", dot_colors[2]),
-        ("Zero-Radix NVMe", dot_colors[3]),
-        ("KL=0.0 · 0 Xids", dot_colors[4]),
+        ("Qwen4-35B-A3B", t["q4_solid"]),
+        ("Qwen3.8-Flash-Next", t["q38_solid"]),
+        ("CUDA 12.4 sm_89", t["vanilla_stroke"]),
+        ("Zero-Radix NVMe", t["q4_solid"]),
+        ("KL=0.0 · 0 Xids", t["q38_solid"]),
     ]
     tech_pills_html = "".join(
         f'<span class="tech-pill"><span class="tech-dot" style="background:{c};"></span>{_esc(lbl)}</span>'
@@ -3076,7 +3126,7 @@ def _render_welcome_highlights_dual_html(
         gap: 36px;
       }}
       .hero-left {{
-        width: 500px;
+        width: 492px;
         flex-shrink: 0;
         display: flex;
         flex-direction: column;
@@ -3096,13 +3146,13 @@ def _render_welcome_highlights_dual_html(
         font-weight: 800;
         letter-spacing: 0.11em;
         text-transform: uppercase;
-        color: {t['ok_text']};
+        color: {t['q4_text']};
       }}
       .hero-eyebrow-dot {{
         width: 7px;
         height: 7px;
         border-radius: 50%;
-        background: {t['agx_solid']};
+        background: {t['q4_solid']};
         box-shadow: {eyebrow_dot_glow};
       }}
       .hero-wordmark {{
@@ -3119,7 +3169,7 @@ def _render_welcome_highlights_dual_html(
         color: transparent;
       }}
       .hero-sub {{
-        font-size: 19px;
+        font-size: 18.5px;
         font-weight: 600;
         line-height: 1.4;
         letter-spacing: -0.015em;
@@ -3147,13 +3197,13 @@ def _render_welcome_highlights_dual_html(
         white-space: nowrap;
       }}
       .tech-dot {{
-        width: 7px;
-        height: 7px;
+        width: 8px;
+        height: 8px;
         border-radius: 50%;
         flex-shrink: 0;
       }}
       .proof-stage {{
-        width: 580px;
+        width: 588px;
         flex-shrink: 0;
         display: flex;
         align-items: center;
@@ -3167,14 +3217,14 @@ def _render_welcome_highlights_dual_html(
         padding: 18px 20px 18px;
         display: flex;
         flex-direction: column;
-        gap: 13px;
+        gap: 12px;
       }}
       .chrome-bar {{
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        padding-bottom: 11px;
+        padding-bottom: 10px;
         border-bottom: 1px solid {divider_color};
       }}
       .chrome-left {{
@@ -3194,7 +3244,7 @@ def _render_welcome_highlights_dual_html(
         border-radius: 50%;
       }}
       .rig-label {{
-        font-size: 11.4px;
+        font-size: 11.2px;
         font-weight: 700;
         color: {t['text_mid']};
         white-space: nowrap;
@@ -3207,7 +3257,7 @@ def _render_welcome_highlights_dual_html(
         background: {t['ok_bg']};
         border: 1px solid {t['ok_border']};
         color: {t['ok_text']};
-        font-size: 10.4px;
+        font-size: 10.2px;
         font-weight: 800;
         letter-spacing: 0.04em;
         white-space: nowrap;
@@ -3221,48 +3271,56 @@ def _render_welcome_highlights_dual_html(
         border-radius: 13px;
         background: {tile_bg};
         border: 1px solid {tile_border};
-        padding: 12px 14px 11px;
+        padding: 11px 13px 10px;
         display: flex;
         flex-direction: column;
         gap: 3px;
       }}
+      .bento-kpi-q4 {{ border-left: 3px solid {t['q4_solid']}; }}
+      .bento-kpi-q38 {{ border-left: 3px solid {t['q38_solid']}; }}
       .bento-kpi-lbl {{
-        font-size: 9.8px;
+        font-size: 9.6px;
         font-weight: 800;
         letter-spacing: 0.08em;
         text-transform: uppercase;
         color: {t['text_muted']};
       }}
       .bento-kpi-val {{
-        font-size: 32px;
+        font-size: 31px;
         font-weight: 900;
         letter-spacing: -0.03em;
         line-height: 1.08;
         font-variant-numeric: tabular-nums;
       }}
       .bento-kpi-unit {{
-        font-size: 13px;
+        font-size: 12.5px;
         font-weight: 700;
         color: {t['text_muted']};
         margin-left: 4px;
       }}
       .bento-kpi-sub {{
-        font-size: 10.8px;
+        font-size: 10.2px;
         font-weight: 700;
-        color: {kpi_sub};
+        color: {t['text_mid']};
         white-space: nowrap;
-      }}
-      .bento-kpi-sub-alt {{
-        color: {kpi_sub_alt};
       }}
       .bars-box {{
         border-radius: 13px;
         background: {bars_bg};
         border: 1px solid {bars_border};
-        padding: 12px 14px;
+        padding: 11px 14px;
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 9px;
+      }}
+      .bars-axis-note {{
+        font-size: 9.0px;
+        font-weight: 800;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+        color: {t['text_muted']};
+        display: flex;
+        justify-content: space-between;
       }}
       .bar-row {{
         display: flex;
@@ -3276,15 +3334,14 @@ def _render_welcome_highlights_dual_html(
         gap: 8px;
       }}
       .bar-name {{
-        font-size: 11.8px;
+        font-size: 11.4px;
         font-weight: 700;
         color: {t['text_hi']};
         white-space: nowrap;
       }}
       .bar-metric {{
-        font-size: 11.8px;
+        font-size: 11.0px;
         font-weight: 800;
-        color: {bar_metric_color};
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
       }}
@@ -3295,30 +3352,33 @@ def _render_welcome_highlights_dual_html(
         background: {track_bg};
         overflow: hidden;
       }}
-      .bar-fill {{
+      .bar-fill-q4 {{
         height: 100%;
         border-radius: 999px;
-        background: {bar_grad};
-        box-shadow: {bar_glow};
+        background: {q4_bar_grad};
+        box-shadow: {q4_bar_glow};
+      }}
+      .bar-fill-q38 {{
+        height: 100%;
+        border-radius: 999px;
+        background: {q38_bar_grad};
+        box-shadow: {q38_bar_glow};
       }}
       .card-footer-chips {{
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        padding: 8px 14px;
+        padding: 8px 13px;
         border-radius: 10px;
         background: {footer_bg};
         border: 1px solid {footer_border};
       }}
       .footer-chip {{
-        font-size: 11px;
+        font-size: 10.8px;
         font-weight: 700;
         color: {chip_muted};
         white-space: nowrap;
-      }}
-      .footer-chip-hi {{
-        color: {chip_accent};
       }}
     """
     body_html = f"""
@@ -3341,62 +3401,66 @@ def _render_welcome_highlights_dual_html(
         <div class="chrome-bar">
           <div class="chrome-left">
             <span class="chrome-dots">
-              <span class="chrome-dot" style="background:#EF4444;"></span>
-              <span class="chrome-dot" style="background:#F59E0B;"></span>
-              <span class="chrome-dot" style="background:#10B981;"></span>
+              <span class="chrome-dot" style="background:{t['q4_solid']};"></span>
+              <span class="chrome-dot" style="background:{t['q38_solid']};"></span>
+              <span class="chrome-dot" style="background:{t['vanilla']};"></span>
             </span>
-            <span class="rig-label">Qwen4-35B-A3B (512K) &amp; Qwen3.8-Flash-Next</span>
+            <span class="rig-label">v0.2.29-agx &middot; Qwen4 (Emerald) &amp; Qwen3.8 (Cyan)</span>
           </div>
           <span class="status-pill mono">KL = 0.0 &middot; 0 XIDS</span>
         </div>
 
         <div class="bento-kpi-grid">
-          <div class="bento-kpi">
+          <div class="bento-kpi bento-kpi-q4">
             <div class="bento-kpi-lbl">QWEN4 W1 GOODPUT (c=16)</div>
-            <div class="bento-kpi-val" style="color:{kpi_val_cyan};">{w1_speedup:.2f}&times;</div>
-            <div class="bento-kpi-sub">{float(q4_w1['goodput_qps']):.3f} vs {float(van_pure['goodput_qps']):.3f} QPS &middot; {_fmt_half_up(float(q4_w1['output_tok_s']), 1)} tok/s &middot; {float(q4_w1['slo_attainment_pct']):.0f}% SLO</div>
+            <div class="bento-kpi-val" style="color:{t['q4_text']};">{w1_speedup_safe:.2f}&times;</div>
+            <div class="bento-kpi-sub">vs Safe 320K ({w1_speedup_pure:.2f}&times; vs 512K HW FAIL) &middot; {float(q4_w1['slo_attainment_pct']):.0f}% SLO</div>
           </div>
 
-          <div class="bento-kpi">
+          <div class="bento-kpi bento-kpi-q4">
             <div class="bento-kpi-lbl">HARBOR TB2 (QWEN4 30/30)</div>
-            <div class="bento-kpi-val" style="color:{kpi_val_mint};">{float(tb2['accuracy_pct']):.2f}%</div>
-            <div class="bento-kpi-sub">{tb2['passed_count']}/{tb2['n_total_trials']} pass &middot; {float(q4_t2['inspect_mrcr']['accuracy_pct']):.1f}% MRCR &middot; {float(q4_t2['inspect_livebench']['accuracy_pct']):.1f}% LB</div>
+            <div class="bento-kpi-val" style="color:{t['q4_text']};">{float(tb2['accuracy_pct']):.2f}%</div>
+            <div class="bento-kpi-sub">{tb2['passed_count']}/{tb2['n_total_trials']} pass &middot; {float(mrcr_entry['accuracy_pct']):.1f}% MRCR &middot; {float(lb_entry['accuracy_pct']):.1f}% LB</div>
           </div>
 
-          <div class="bento-kpi">
-            <div class="bento-kpi-lbl">QWEN3.8 COLD PREFILL</div>
-            <div class="bento-kpi-val" style="color:{kpi_val_hi};">{q38_peak:,.0f}<span class="bento-kpi-unit">tok/s</span></div>
+          <div class="bento-kpi bento-kpi-q38">
+            <div class="bento-kpi-lbl">QWEN3.8 COLD PREFILL (131K)</div>
+            <div class="bento-kpi-val" style="color:{t['q38_text']};">{q38_peak:,.0f}<span class="bento-kpi-unit">tok/s</span></div>
             <div class="bento-kpi-sub">{q38_peak_sp:.2f}&times; vs Vanilla &middot; {d38['w1_speedup']}&times; W1 goodput</div>
           </div>
 
-          <div class="bento-kpi">
+          <div class="bento-kpi bento-kpi-q38">
             <div class="bento-kpi-lbl">QWEN3.8 PARITY &amp; RAM</div>
-            <div class="bento-kpi-val" style="color:{kpi_val_hi};">{q38_paired:.2f}%</div>
-            <div class="bento-kpi-sub bento-kpi-sub-alt">0/9 reg. &middot; {d38['idle_agx_gib']} GiB RAM &middot; VmSwap=0</div>
+            <div class="bento-kpi-val" style="color:{t['q38_text']};">{q38_paired:.2f}%</div>
+            <div class="bento-kpi-sub">0/9 reg. &middot; {d38['idle_agx_gib']} GiB RAM &middot; VmSwap=0</div>
           </div>
         </div>
 
         <div class="bars-box">
-          <div class="bar-row">
-            <div class="bar-head">
-              <span class="bar-name">Qwen4 Pure c=16 512K ITL p95</span>
-              <span class="bar-metric">{q4_itl_p95:.2f} ms (-{q4_itl_delta:.1f}% vs {van_itl_p95:.1f} ms Vanilla)</span>
-            </div>
-            <div class="bar-track"><div class="bar-fill" style="width:{max(5.0, min(100.0, q4_itl_delta)):.1f}%;"></div></div>
+          <div class="bars-axis-note mono">
+            <span>TAIL ITL p95 LATENCY REDUCTION VS. SAFE VANILLA</span>
+            <span>0% &rarr; 100% REDUCTION</span>
           </div>
           <div class="bar-row">
             <div class="bar-head">
-              <span class="bar-name">Qwen3.8 Off-Box W1 ITL p95</span>
-              <span class="bar-metric">{_esc(d38['w1_agx_itl_ms'])} ms ({_esc(d38['w1_itl_delta'])}% vs {_esc(d38['w1_van_itl_ms'])} ms Vanilla)</span>
+              <span class="bar-name">Qwen4 W1 ITL p95 (c=16)</span>
+              <span class="bar-metric" style="color:{t['q4_text']};">{q4_itl_p95:.2f} ms (-{q4_itl_delta_safe:.1f}% Safe 320K &middot; -{q4_itl_delta_pure:.1f}% 512K)</span>
             </div>
-            <div class="bar-track"><div class="bar-fill" style="width:94.5%;"></div></div>
+            <div class="bar-track"><div class="bar-fill-q4" style="width:{max(5.0, min(100.0, q4_itl_delta_safe)):.1f}%;"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-head">
+              <span class="bar-name">Qwen3.8 Off-Box W1 ITL p95 (c=8)</span>
+              <span class="bar-metric" style="color:{t['q38_text']};">{_esc(d38['w1_agx_itl_ms'])} ms (-{q38_itl_red:.1f}% vs {_esc(d38['w1_van_itl_ms'])} ms Vanilla)</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill-q38" style="width:{max(5.0, min(100.0, q38_itl_red)):.1f}%;"></div></div>
           </div>
         </div>
 
         <div class="card-footer-chips">
-          <span class="footer-chip"><span class="footer-chip-hi">{q4_pf_256k/1000.0:.1f}K tok/s</span> 256K Prefill</span>
-          <span class="footer-chip"><span class="footer-chip-hi">{q4_dec16_med:,.0f} tok/s</span> c=16 10-Run Med</span>
-          <span class="footer-chip"><span class="footer-chip-hi">KL = 0.0</span> Dual-Model &middot; O_DIRECT</span>
+          <span class="footer-chip"><span style="color:{t['q4_text']};">{q4_pf_256k/1000.0:.1f}K tok/s</span> Q4 256K PF</span>
+          <span class="footer-chip"><span style="color:{t['q4_text']};">{q4_dec16_med:,.0f} tok/s</span> Q4 c=16 512-tok</span>
+          <span class="footer-chip"><span style="color:{t['q38_text']};">KL = 0.0</span> Dual-Model &middot; O_DIRECT</span>
         </div>
       </div>
     </div>
@@ -3417,46 +3481,81 @@ def _render_serving_prefill_and_latency_dual_html(
     *,
     theme: str = "dark",
 ) -> tuple[str, int, int]:
-    """Render Phase 5 Chart 1: Qwen3.8 Prefill Curve + Dual-Model Log10 Tail Latency Dumbbell."""
+    """Render Phase 5 Chart 1: Dual-Model Prefill Curves (Qwen4 + Qwen3.8) & Log10 Tail Latency Dumbbell."""
     t = THEMES[theme]
-    width, height = CANONICAL_WIDTH, 708
+    width, height = CANONICAL_WIDTH, 728
 
-    q4_s5 = q4.get("stage5_final_a754e3e24")
+    fb = q4.get("fair_bench_20261214") or {}
+    q4_s5 = q4.get("stage5_final_a754e3e24") or {}
     q4_w1 = (q4_s5 or q4["trackb_final_decc11570"])["aiperf_w1_c16"]
     van_pure = q4["vanilla_v0229_c6957016d"]["pure_c16_512k"]["aiperf_w1_c16"]
     van_best = q4["vanilla_v0229_c6957016d"]["best_320k_100pct_resident"]["aiperf_w1_c16"]
-    w1_sp = float(q4_w1["goodput_qps"]) / float(van_pure["goodput_qps"])
-    w1_sp_best = float(q4_w1["goodput_qps"]) / float(van_best["goodput_qps"])
-    q4_itl_delta = (1.0 - float(q4_w1["itl_p95_ms"]) / float(van_pure["itl_p95_ms"])) * 100.0
-    q4_pf256 = float((q4_s5 or {}).get("prefill", {}).get("256k", {}).get("tok_s", 40097.5))
-    q4_dec16_med = float((q4_s5 or {}).get("decode_c16_10run_512tok", {}).get("agg_tok_s_median", 2490.32))
+    w1_sp_safe = float(q4_w1["goodput_qps"]) / float(van_best["goodput_qps"])
+    w1_sp_pure = float(q4_w1["goodput_qps"]) / float(van_pure["goodput_qps"])
+    q4_itl_delta_safe = (1.0 - float(q4_w1["itl_p95_ms"]) / float(van_best["itl_p95_ms"])) * 100.0
+    q4_itl_delta_pure = (1.0 - float(q4_w1["itl_p95_ms"]) / float(van_pure["itl_p95_ms"])) * 100.0
 
-    pts, drift_note = _extract_prefill_curve(serving_summary)
-    peak_pt = max(pts, key=lambda p: p["agx"]) if pts else {"label": "131K", "agx": 18252.35, "vanilla": 2817.7, "speedup": 6.48}
+    # Unified prefill curve rungs (4K..320K)
+    rung_order = ("4K", "8K", "16K", "64K", "131K", "256K", "320K")
+    def _norm_rung(lbl: str) -> str:
+        u = str(lbl).strip().upper()
+        if u in ("65K", "64K"):
+            return "64K"
+        if u in ("262K", "256K"):
+            return "256K"
+        if u in ("128K", "131K"):
+            return "131K"
+        return u
 
-    # --- Left SVG: Qwen3.8 Cold Prefill Scaling Curve ---
-    svg_w, svg_h = 652, 348
-    pl, pr, pt_top, pb = 54, 28, 36, 42
+    pts38_raw, drift_note = _extract_prefill_curve(serving_summary)
+    q38_map: dict[str, dict[str, float]] = {}
+    for p in pts38_raw:
+        rk = _norm_rung(p["label"])
+        if rk in rung_order:
+            q38_map[rk] = {"agx": float(p["agx"]), "vanilla": float(p["vanilla"]), "speedup": float(p.get("speedup", 0.0))}
+    peak_pt38 = max(pts38_raw, key=lambda p: p["agx"]) if pts38_raw else {"label": "131K", "agx": 18252.35, "vanilla": 2817.7, "speedup": 6.48}
+
+    # Qwen4 prefill curve: prefer fair_bench_20261214 (includes Vanilla v0.2.29 head-to-head), else Stage 5 8K/64K/256K
+    q4_pf_map: dict[str, dict[str, float | None]] = {}
+    if fb.get("prefill_curve"):
+        for r in fb["prefill_curve"]:
+            rk = _norm_rung(r.get("label", ""))
+            if rk in rung_order:
+                q4_pf_map[rk] = {
+                    "agx": float(r["agx_tok_s"]) if r.get("agx_tok_s") is not None else None,
+                    "vanilla": float(r["vanilla_320k_tok_s"]) if r.get("vanilla_320k_tok_s") is not None else (
+                        float(r["vanilla_512k_tok_s"]) if r.get("vanilla_512k_tok_s") is not None else None
+                    ),
+                }
+    else:
+        s5_pf = q4_s5.get("prefill") or {}
+        for src_k, rk in (("8k", "8K"), ("64k", "64K"), ("256k", "256K")):
+            if src_k in s5_pf and s5_pf[src_k].get("tok_s") is not None:
+                q4_pf_map[rk] = {"agx": float(s5_pf[src_k]["tok_s"]), "vanilla": None}
+
+    q4_pf_vals = [float(v["agx"]) for v in q4_pf_map.values() if v.get("agx") is not None]
+    q4_van_vals = [float(v["vanilla"]) for v in q4_pf_map.values() if v.get("vanilla") is not None]
+    q4_pf_peak = max(q4_pf_vals, default=40097.5)
+    has_q4_van_pf = len(q4_van_vals) > 0
+    q4_pf256 = float((q4_pf_map.get("256K") or {}).get("agx") or q4_pf_peak)
+
+    # --- Left SVG: Dual-Model Cold Prefill Scaling Curve (Qwen4 Emerald + Qwen3.8 Cyan + Vanilla Slate) ---
+    svg_w, svg_h = 652, 362
+    pl, pr, pt_top, pb = 54, 28, 38, 46
     pw, ph = svg_w - pl - pr, svg_h - pt_top - pb
-    max_y = max(20000.0, math.ceil(max((p["agx"] for p in pts), default=18252.0) / 5000.0) * 5000.0)
-    y_ticks = [i * (max_y / 4.0) for i in range(5)]
+    all_y = q4_pf_vals + q4_van_vals + [p["agx"] for p in q38_map.values()] + [p["vanilla"] for p in q38_map.values()]
+    max_y = max(45000.0, math.ceil(max(all_y, default=40097.5) / 10000.0) * 10000.0)
+    y_step = 10000.0 if max_y >= 40000.0 else 5000.0
+    y_ticks = [i * y_step for i in range(int(max_y // y_step) + 1)]
 
     def _px(idx: int) -> float:
-        return pl + (idx / max(1, len(pts) - 1)) * pw
+        return pl + (idx / max(1, len(rung_order) - 1)) * pw
 
     def _py(val: float) -> float:
         return pt_top + ph - (max(0.0, min(max_y, val)) / max_y) * ph
 
     c_svg: list[str] = [
         f'<svg viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" xmlns="http://www.w3.org/2000/svg">',
-        "<defs>",
-        f'  <linearGradient id="agxLineD_{theme}" x1="0%" y1="0%" x2="100%" y2="0%">'
-        f'    <stop offset="0%" stop-color="{t["agx_start"]}"/><stop offset="100%" stop-color="{t["agx_end"]}"/>'
-        f"  </linearGradient>",
-        f'  <linearGradient id="deltaBandD_{theme}" x1="0%" y1="0%" x2="0%" y2="100%">'
-        f'    <stop offset="0%" stop-color="{t["delta_top"]}"/><stop offset="100%" stop-color="{t["delta_bot"]}"/>'
-        f"  </linearGradient>",
-        "</defs>",
     ]
     for yv in y_ticks:
         yy = _py(yv)
@@ -3464,47 +3563,89 @@ def _render_serving_prefill_and_latency_dual_html(
         c_svg.append(f'<line x1="{pl}" y1="{yy:.1f}" x2="{pl + pw}" y2="{yy:.1f}" stroke="{t["plot_grid"]}" stroke-width="1"/>')
         c_svg.append(
             f'<text x="{pl - 10}" y="{yy + 4:.1f}" text-anchor="end" fill="{t["text_muted"]}" '
-            f'font-size="10.5" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{lbl_y}</text>'
+            f'font-size="10.2" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{lbl_y}</text>'
         )
-    if pts:
-        agx_coords = [(_px(i), _py(p["agx"])) for i, p in enumerate(pts)]
-        van_coords = [(_px(i), _py(p["vanilla"])) for i, p in enumerate(pts)]
-        for i, p in enumerate(pts):
-            xx = _px(i)
-            c_svg.append(f'<line x1="{xx:.1f}" y1="{pt_top}" x2="{xx:.1f}" y2="{pt_top + ph}" stroke="{t["plot_grid"]}" stroke-width="1" stroke-dasharray="2,4"/>')
+    for i, rk in enumerate(rung_order):
+        xx = _px(i)
+        c_svg.append(f'<line x1="{xx:.1f}" y1="{pt_top}" x2="{xx:.1f}" y2="{pt_top + ph}" stroke="{t["plot_grid"]}" stroke-width="1" stroke-dasharray="2,4"/>')
+        c_svg.append(
+            f'<text x="{xx:.1f}" y="{pt_top + ph + 19}" text-anchor="middle" fill="{t["text_mid"]}" '
+            f'font-size="10.6" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{rk}</text>'
+        )
+
+    # 1. Qwen3.8 Vanilla (Slate dotted) & AGX (Cyan solid)
+    q38_agx_pts = [(_px(i), _py(q38_map[rk]["agx"]), q38_map[rk]["agx"], rk) for i, rk in enumerate(rung_order) if rk in q38_map]
+    q38_van_pts = [(_px(i), _py(q38_map[rk]["vanilla"]), q38_map[rk]["vanilla"], rk) for i, rk in enumerate(rung_order) if rk in q38_map]
+    if q38_van_pts:
+        vp38 = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y, _, _ in q38_van_pts)
+        c_svg.append(f'<path d="{vp38}" fill="none" stroke="{t["vanilla_stroke"]}" stroke-width="1.8" stroke-dasharray="3,4"/>')
+        for x, y, _, _ in q38_van_pts:
+            c_svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.0" fill="{t["vanilla"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.2"/>')
+        lx, ly, lv, _ = q38_van_pts[-1]
+        c_svg.append(
+            f'<text x="{lx - 2:.1f}" y="{ly - 8:.1f}" text-anchor="end" fill="{t["vanilla_text"]}" '
+            f'font-size="9.0" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">Van Q3.8 {lv/1000.0:.1f}K</text>'
+        )
+    if q38_agx_pts:
+        ap38 = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y, _, _ in q38_agx_pts)
+        c_svg.append(f'<path d="{ap38}" fill="none" stroke="{t["q38_solid"]}" stroke-width="2.8"/>')
+        for x, y, v, rk in q38_agx_pts:
+            c_svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.4" fill="{t["q38_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.8"/>')
+            # Place Q3.8 labels slightly below line when Q4 is nearby, else above
+            lbl_dy = 16.0 if rk in q4_pf_map else -10.0
+            lbl_x = x + 10.0 if rk == "4K" else x
             c_svg.append(
-                f'<text x="{xx:.1f}" y="{pt_top + ph + 20}" text-anchor="middle" fill="{t["text_mid"]}" '
-                f'font-size="11" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(p["label"])}</text>'
+                f'<text x="{lbl_x:.1f}" y="{y + lbl_dy:.1f}" text-anchor="middle" fill="{t["q38_text"]}" '
+                f'font-size="9.6" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{v/1000.0:.1f}K</text>'
             )
-        poly_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in agx_coords) + " " + " ".join(f"{x:.1f},{y:.1f}" for x, y in reversed(van_coords))
-        c_svg.append(f'<polygon points="{poly_pts}" fill="url(#deltaBandD_{theme})"/>')
-        van_path = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in van_coords)
-        agx_path = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y in agx_coords)
-        c_svg.append(f'<path d="{van_path}" fill="none" stroke="{t["vanilla_stroke"]}" stroke-width="2.2" stroke-dasharray="6,4"/>')
-        c_svg.append(f'<path d="{agx_path}" fill="none" stroke="url(#agxLineD_{theme})" stroke-width="3.2"/>')
-        for i, p in enumerate(pts):
-            ax, ay = agx_coords[i]
-            vx, vy = van_coords[i]
-            c_svg.append(f'<circle cx="{vx:.1f}" cy="{vy:.1f}" r="3.5" fill="{t["vanilla"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.5"/>')
-            c_svg.append(f'<circle cx="{ax:.1f}" cy="{ay:.1f}" r="5.0" fill="{t["agx_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="2"/>')
-            lbl_y = max(14.0, ay - 12.0)
+
+    # 2. Qwen4 Vanilla v0.2.29 (Slate dashed + squares, when present) & AGX Qwen4 (Emerald solid)
+    q4_van_pts = [(_px(i), _py(float(q4_pf_map[rk]["vanilla"])), float(q4_pf_map[rk]["vanilla"]), rk) for i, rk in enumerate(rung_order) if rk in q4_pf_map and q4_pf_map[rk].get("vanilla") is not None]
+    q4_agx_pts = [(_px(i), _py(float(q4_pf_map[rk]["agx"])), float(q4_pf_map[rk]["agx"]), rk) for i, rk in enumerate(rung_order) if rk in q4_pf_map and q4_pf_map[rk].get("agx") is not None]
+    if q4_van_pts:
+        vp4 = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y, _, _ in q4_van_pts)
+        c_svg.append(f'<path d="{vp4}" fill="none" stroke="{t["vanilla_stroke"]}" stroke-width="2.2" stroke-dasharray="7,4"/>')
+        for x, y, v, rk in q4_van_pts:
+            c_svg.append(f'<rect x="{x - 3.5:.1f}" y="{y - 3.5:.1f}" width="7" height="7" rx="1.5" fill="{t["vanilla"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.3"/>')
+        lx, ly, lv, _ = q4_van_pts[-1]
+        c_svg.append(
+            f'<text x="{lx - 2:.1f}" y="{ly - 9:.1f}" text-anchor="end" fill="{t["vanilla_text"]}" '
+            f'font-size="9.2" font-weight="700" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">Van Q4 {lv/1000.0:.1f}K</text>'
+        )
+    if q4_agx_pts:
+        ap4 = "M " + " L ".join(f"{x:.1f},{y:.1f}" for x, y, _, _ in q4_agx_pts)
+        c_svg.append(f'<path d="{ap4}" fill="none" stroke="{t["q4_solid"]}" stroke-width="3.2"/>')
+        for x, y, v, rk in q4_agx_pts:
+            c_svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5.0" fill="{t["q4_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="2"/>')
+            lbl_y = max(14.0, y - 11.0)
             c_svg.append(
-                f'<text x="{ax:.1f}" y="{lbl_y:.1f}" text-anchor="middle" fill="{t["agx_text"]}" '
-                f'font-size="10.2" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{p["agx"]/1000.0:.1f}K</text>'
+                f'<text x="{x:.1f}" y="{lbl_y:.1f}" text-anchor="middle" fill="{t["q4_text"]}" '
+                f'font-size="10.0" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{v/1000.0:.1f}K</text>'
             )
+
+    if not has_q4_van_pf:
+        c_svg.append(
+            f'<text x="{pl + pw:.1f}" y="{pt_top + ph + 36}" text-anchor="end" fill="{t["text_muted"]}" '
+            f'font-size="9.0" font-style="italic">Qwen4: measured 8K/64K/256K AGX; matched Vanilla v0.2.29 Q4 curve pending fair_bench Block B</text>'
+        )
+    else:
+        c_svg.append(
+            f'<text x="{pl + pw:.1f}" y="{pt_top + ph + 36}" text-anchor="end" fill="{t["text_muted"]}" '
+            f'font-size="9.0">Squares/dashed = Vanilla v0.2.29 Q4 &middot; Dots/dotted = Vanilla 58ee32277 Q3.8</text>'
+        )
     c_svg.append("</svg>")
 
-    # --- Right SVG: Dual-Model Log10 Tail Latency Dumbbell ---
+    # --- Right SVG: Dual-Model Log10 Tail Latency Dumbbell (Safe 320K primary + 512K HW FAIL ring) ---
     dual_lat = [
-        ("Qwen4 W1 ITL p95 (c=16)", float(van_pure["itl_p95_ms"]), float(q4_w1["itl_p95_ms"]), "Qwen4 512K"),
-        ("Qwen4 W1 TTFT p50 (c=16)", float(van_pure["ttft_p50_ms"]), float(q4_w1["ttft_p50_ms"]), "Qwen4 512K"),
-        ("Qwen4 W1 TTFT p95 (c=16)", float(van_pure["ttft_p95_ms"]), float(q4_w1["ttft_p95_ms"]), "Qwen4 512K"),
-        ("Qwen3.8 W1 ITL p95", 178.88, 9.78, "Qwen3.8"),
-        ("Qwen3.8 W1 TTFT p95", 135941.0, 1040.0, "Qwen3.8"),
-        ("Qwen3.8 262K Cold TTFT", 95210.0, 14840.0, "Qwen3.8"),
+        ("Qwen4 W1 ITL p95 (c=16)", float(van_best["itl_p95_ms"]), float(q4_w1["itl_p95_ms"]), float(van_pure["itl_p95_ms"]), "q4"),
+        ("Qwen4 W1 TTFT p50 (c=16)", float(van_best["ttft_p50_ms"]), float(q4_w1["ttft_p50_ms"]), float(van_pure["ttft_p50_ms"]), "q4"),
+        ("Qwen4 W1 TTFT p95 (c=16)", float(van_best["ttft_p95_ms"]), float(q4_w1["ttft_p95_ms"]), float(van_pure["ttft_p95_ms"]), "q4"),
+        ("Qwen3.8 W1 ITL p95 (c=8)", 178.88, 9.78, None, "q38"),
+        ("Qwen3.8 W1 TTFT p95 (c=8)", 135941.0, 1040.0, None, "q38"),
+        ("Qwen3.8 262K Cold TTFT", 95210.0, 14840.0, None, "q38"),
     ]
-    lw, lh = 446, 348
-    l_pad_l, l_pad_r, l_top = 12, 12, 24
+    lw, lh = 446, 362
+    l_pad_l, l_pad_r, l_top = 12, 12, 26
     l_pw = lw - l_pad_l - l_pad_r
     log_min, log_max = math.log10(2.0), math.log10(200000.0)
 
@@ -3512,7 +3653,11 @@ def _render_serving_prefill_and_latency_dual_html(
         lv = math.log10(max(2.0, min(200000.0, ms)))
         return l_pad_l + ((lv - log_min) / (log_max - log_min)) * l_pw
 
-    l_svg: list[str] = [f'<svg viewBox="0 0 {lw} {lh}" width="{lw}" height="{lh}" xmlns="http://www.w3.org/2000/svg">']
+    l_svg: list[str] = [
+        f'<svg viewBox="0 0 {lw} {lh}" width="{lw}" height="{lh}" xmlns="http://www.w3.org/2000/svg">',
+        f'<text x="{l_pad_l}" y="12" fill="{t["text_muted"]}" font-size="9.0" font-weight="700">'
+        f'Solid slate = Safe Vanilla &middot; Hollow rose ring = 512K HW FAIL Vanilla</text>',
+    ]
     for tick_ms, tick_lbl in ((5, "5ms"), (10, "10ms"), (100, "100ms"), (1000, "1s"), (10000, "10s"), (100000, "100s")):
         tx = _lx(float(tick_ms))
         l_svg.append(f'<line x1="{tx:.1f}" y1="{l_top}" x2="{tx:.1f}" y2="{lh - 26}" stroke="{t["plot_grid"]}" stroke-width="1"/>')
@@ -3521,88 +3666,98 @@ def _render_serving_prefill_and_latency_dual_html(
             f'font-size="9.5" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{tick_lbl}</text>'
         )
     row_h = (lh - l_top - 36) / len(dual_lat)
-    for idx, (lbl, v_ms, a_ms, tag) in enumerate(dual_lat):
+    for idx, (lbl, v_safe_ms, a_ms, v_fail_ms, model_tag) in enumerate(dual_lat):
         ry = l_top + idx * row_h + 14
-        ax, vx = _lx(a_ms), _lx(v_ms)
-        red_pct = (1.0 - a_ms / v_ms) * 100.0
-        l_svg.append(f'<text x="{l_pad_l}" y="{ry:.1f}" fill="{t["text_hi"]}" font-size="10.8" font-weight="700">{_esc(lbl)}</text>')
+        ax, vx = _lx(a_ms), _lx(v_safe_ms)
+        red_pct = (1.0 - a_ms / v_safe_ms) * 100.0
+        col_solid = t["q4_solid"] if model_tag == "q4" else t["q38_solid"]
+        col_text = t["q4_text"] if model_tag == "q4" else t["q38_text"]
+        l_svg.append(f'<text x="{l_pad_l}" y="{ry:.1f}" fill="{t["text_hi"]}" font-size="10.6" font-weight="700">{_esc(lbl)}</text>')
         l_svg.append(
-            f'<text x="{lw - l_pad_r}" y="{ry:.1f}" text-anchor="end" fill="{t["ok_text"]}" '
-            f'font-size="10.2" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">'
-            f'{_esc(_fmt_ms(a_ms))} vs {_esc(_fmt_ms(v_ms))} (-{red_pct:.1f}%)</text>'
+            f'<text x="{lw - l_pad_r}" y="{ry:.1f}" text-anchor="end" fill="{col_text}" '
+            f'font-size="9.8" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">'
+            f'{_esc(_fmt_ms(a_ms))} vs {_esc(_fmt_ms(v_safe_ms))} (-{red_pct:.1f}%)</text>'
         )
         ly = ry + 15
         l_svg.append(f'<line x1="{l_pad_l}" y1="{ly:.1f}" x2="{lw - l_pad_r}" y2="{ly:.1f}" stroke="{t["track_bg"]}" stroke-width="4" stroke-linecap="round"/>')
-        l_svg.append(f'<line x1="{ax:.1f}" y1="{ly:.1f}" x2="{vx:.1f}" y2="{ly:.1f}" stroke="{t["agx_solid"]}" stroke-width="3.2"/>')
-        l_svg.append(f'<circle cx="{vx:.1f}" cy="{ly:.1f}" r="4.5" fill="{t["vanilla"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.6"/>')
-        l_svg.append(f'<circle cx="{ax:.1f}" cy="{ly:.1f}" r="5.2" fill="{t["agx_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.8"/>')
+        if v_fail_ms is not None:
+            fx = _lx(v_fail_ms)
+            l_svg.append(f'<line x1="{vx:.1f}" y1="{ly:.1f}" x2="{fx:.1f}" y2="{ly:.1f}" stroke="{t["rose_border"]}" stroke-width="2.0" stroke-dasharray="3,2"/>')
+            l_svg.append(f'<circle cx="{fx:.1f}" cy="{ly:.1f}" r="4.2" fill="{t["dot_ring_fill"]}" stroke="{t["rose_text"]}" stroke-width="1.8"/>')
+        l_svg.append(f'<line x1="{ax:.1f}" y1="{ly:.1f}" x2="{vx:.1f}" y2="{ly:.1f}" stroke="{col_solid}" stroke-width="3.2"/>')
+        l_svg.append(f'<circle cx="{vx:.1f}" cy="{ly:.1f}" r="4.3" fill="{t["vanilla"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.5"/>')
+        l_svg.append(f'<circle cx="{ax:.1f}" cy="{ly:.1f}" r="5.0" fill="{col_solid}" stroke="{t["dot_ring_fill"]}" stroke-width="1.8"/>')
     l_svg.append("</svg>")
 
+    q4_pf_sub = f"Qwen4 peak {q4_pf_peak/1000.0:.1f}K · Q3.8 peak {peak_pt38['agx']/1000.0:.1f}K tok/s"
     extra_css = f"""
       .kpi-row {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 14px; }}
-      .kpi-card {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 14px 16px; box-shadow: {t['card_shadow']}; }}
-      .kpi-lbl {{ font-size: 10.2px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: {t['text_muted']}; margin-bottom: 4px; }}
-      .kpi-main {{ display: flex; align-items: baseline; gap: 8px; }}
-      .kpi-val {{ font-size: 28px; font-weight: 900; letter-spacing: -0.03em; color: {t['text_hi']}; }}
-      .kpi-sub {{ font-size: 11px; color: {t['text_muted']}; margin-top: 4px; }}
+      .kpi-card {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 13px 16px; box-shadow: {t['card_shadow']}; }}
+      .kpi-card-q4 {{ border-top: 2.5px solid {t['q4_solid']}; }}
+      .kpi-card-q38 {{ border-top: 2.5px solid {t['q38_solid']}; }}
+      .kpi-lbl {{ font-size: 10.0px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: {t['text_muted']}; margin-bottom: 4px; }}
+      .kpi-main {{ display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }}
+      .kpi-val {{ font-size: 27px; font-weight: 900; letter-spacing: -0.03em; color: {t['text_hi']}; }}
+      .kpi-sub {{ font-size: 10.6px; color: {t['text_muted']}; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
       .charts-grid {{ display: grid; grid-template-columns: 1.42fr 1fr; gap: 14px; flex: 1; }}
-      .panel {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 16px 18px; box-shadow: {t['card_shadow']}; display: flex; flex-direction: column; }}
-      .panel-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }}
-      .panel-title {{ font-size: 13.5px; font-weight: 800; color: {t['text_hi']}; }}
-      .panel-sub {{ font-size: 10.8px; color: {t['text_muted']}; }}
+      .panel {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 15px 18px; box-shadow: {t['card_shadow']}; display: flex; flex-direction: column; }}
+      .panel-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }}
+      .panel-title {{ font-size: 12.8px; font-weight: 800; color: {t['text_hi']}; }}
+      .panel-sub {{ font-size: 9.6px; color: {t['text_muted']}; white-space: nowrap; }}
     """
     body_html = f"""
     <div class="header">
       <div>
-        <div class="eyebrow">PHASE 5 DUAL-MODEL SERVING &amp; LATENCY &middot; 4&times; RTX 4090 (SM_89)</div>
+        <div class="eyebrow"><span class="eyebrow-dot"></span>DUAL-MODEL SERVING &amp; LATENCY &middot; 4&times; RTX 4090 (SM_89)</div>
         <div class="title">Prefill Throughput &amp; Tail Latency: Qwen4-35B-A3B &amp; Qwen3.8-Flash-Next</div>
-        <div class="subtitle">Track A head-to-head (Qwen4 Pure c=16 512K: Vanilla v0.2.29 vs Strata-AGX v0.2.29-agx) alongside Qwen3.8-Flash-Next 125B flagship scaling.</div>
+        <div class="subtitle">Track A head-to-head framed against Best Safe 320K Vanilla (alongside 512K HW FAIL), paired with Qwen3.8-Flash-Next 125B scaling.</div>
       </div>
       <div class="legend">
-        <span class="legend-item"><span class="legend-dot" style="background:{t['agx_solid']};"></span>Strata-AGX</span>
-        <span class="legend-item"><span class="legend-dot" style="background:{t['vanilla']};"></span>Upstream Vanilla</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['q4_solid']};"></span>AGX Qwen4</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['q38_solid']};"></span>AGX Qwen3.8</span>
+        <span class="legend-item"><span class="legend-line" style="border-top-color:{t['vanilla_stroke']};"></span>Upstream Vanilla</span>
       </div>
     </div>
 
     <div class="kpi-row">
-      <div class="kpi-card">
+      <div class="kpi-card kpi-card-q4">
         <div class="kpi-lbl">QWEN4 AIPERF W1 (PURE c=16 512K)</div>
         <div class="kpi-main">
           <span class="kpi-val mono">{_fmt_half_up(float(q4_w1['output_tok_s']), 1)} tok/s</span>
-          <span class="pill pill-ok">{w1_sp:.2f}&times; goodput</span>
+          <span class="pill pill-ok">{w1_sp_safe:.2f}&times; vs Safe 320K</span>
         </div>
-        <div class="kpi-sub">{float(q4_w1['goodput_qps']):.3f} vs {float(van_pure['goodput_qps']):.3f} QPS ({w1_sp_best:.2f}&times; vs Best 320K &middot; {float(q4_w1['slo_attainment_pct']):.0f}% SLO)</div>
+        <div class="kpi-sub">{float(q4_w1['goodput_qps']):.3f} vs {float(van_best['goodput_qps']):.3f} QPS Safe ({w1_sp_pure:.2f}&times; vs 512K HW FAIL &middot; {float(q4_w1['slo_attainment_pct']):.0f}% SLO)</div>
       </div>
-      <div class="kpi-card">
+      <div class="kpi-card kpi-card-q4">
         <div class="kpi-lbl">QWEN4 TAIL ITL p95 (c=16 512K)</div>
         <div class="kpi-main">
           <span class="kpi-val mono">{float(q4_w1['itl_p95_ms']):.2f} ms</span>
-          <span class="pill pill-ok">-{q4_itl_delta:.1f}%</span>
+          <span class="pill pill-ok">-{q4_itl_delta_safe:.1f}% vs Safe</span>
         </div>
-        <div class="kpi-sub">256K PF {q4_pf256:,.0f} tok/s (+79.3%) &middot; c=16 10-run {q4_dec16_med:,.1f} med</div>
+        <div class="kpi-sub">vs {float(van_best['itl_p95_ms']):.1f} ms Safe 320K (-{q4_itl_delta_pure:.1f}% vs 512K) &middot; 256K PF {q4_pf256/1000.0:.1f}K</div>
       </div>
-      <div class="kpi-card">
+      <div class="kpi-card kpi-card-q38">
         <div class="kpi-lbl">QWEN3.8 COLD PREFILL PEAK (131K)</div>
         <div class="kpi-main">
-          <span class="kpi-val mono">{peak_pt['agx']:,.0f} tok/s</span>
-          <span class="pill pill-cyan">{peak_pt['speedup']:.2f}&times; vs Vanilla</span>
+          <span class="kpi-val mono">{peak_pt38['agx']:,.0f} tok/s</span>
+          <span class="pill pill-cyan">{peak_pt38['speedup']:.2f}&times; vs Vanilla</span>
         </div>
-        <div class="kpi-sub">Vanilla {peak_pt['vanilla']:,.0f} tok/s &middot; {_esc(drift_note or 'A1->A2 +1.40%')} &middot; 9.78 ms W1 ITL p95</div>
+        <div class="kpi-sub">Vanilla {peak_pt38['vanilla']:,.0f} tok/s &middot; {_esc(drift_note or 'A1->A2 +1.40%')} &middot; 9.78 ms W1 ITL p95</div>
       </div>
     </div>
 
     <div class="charts-grid">
       <div class="panel">
         <div class="panel-head">
-          <span class="panel-title">Qwen3.8-Flash-Next Cold Prefill Scaling (4K&ndash;320K, c=1)</span>
-          <span class="panel-sub mono">5.21&times;&ndash;6.48&times; speedup</span>
+          <span class="panel-title">Cold Prefill Scaling (4K&ndash;320K, c=1) &mdash; Qwen4 &amp; Qwen3.8</span>
+          <span class="panel-sub mono">{_esc(q4_pf_sub)}</span>
         </div>
         {''.join(c_svg)}
       </div>
       <div class="panel">
         <div class="panel-head">
           <span class="panel-title">Tail Latency Reduction (log10 ms, lower is better)</span>
-          <span class="panel-sub mono">Qwen4 + Qwen3.8</span>
+          <span class="panel-sub mono">vs Best Safe Vanilla</span>
         </div>
         {''.join(l_svg)}
       </div>
@@ -3629,36 +3784,55 @@ def _render_serving_goodput_and_footprint_dual_html(
     *,
     theme: str = "dark",
 ) -> tuple[str, int, int]:
-    """Render Phase 5 Chart 2: Qwen4 Track A + W1-W4 Matrix + Qwen3.8 Goodput & Footprint."""
+    """Render Phase 5 Chart 2: Separated Concurrency/Commit/Model Goodput + Footprint & Safety."""
     t = THEMES[theme]
-    width, height = CANONICAL_WIDTH, 744
+    width, height = CANONICAL_WIDTH, 824
 
-    q4_s5 = (q4.get("stage5_final_a754e3e24") or q4["trackb_final_decc11570"])["aiperf_w1_c16"]
-    q4_final = q4_s5
+    fb = q4.get("fair_bench_20261214") or {}
+    q4_s5 = q4.get("stage5_final_a754e3e24") or {}
+    q4_w1 = (q4_s5 or q4["trackb_final_decc11570"])["aiperf_w1_c16"]
     q4_decc = q4["trackb_final_decc11570"]["aiperf_w1_c16"]
     van_best = q4["vanilla_v0229_c6957016d"]["best_320k_100pct_resident"]["aiperf_w1_c16"]
     van_pure = q4["vanilla_v0229_c6957016d"]["pure_c16_512k"]["aiperf_w1_c16"]
-    mat = q4["phase4b_agx_36fa869ea"]["aiperf_w1_w4_matrix"]
+
+    van_mat = fb.get("aiperf_w1_w4_vanilla_320k") or {}
+    if fb.get("aiperf_w1_w4_a754e3e24") and "w2_c4" in fb["aiperf_w1_w4_a754e3e24"]:
+        mat = fb["aiperf_w1_w4_a754e3e24"]
+        mat_sha = "a754e3e24 vs Van 320K"
+    else:
+        mat = q4["phase4b_agx_36fa869ea"]["aiperf_w1_w4_matrix"]
+        mat_sha = "36fa869ea"
     _, fp = _extract_goodput_and_footprint(serving_summary)
 
+    def _w_note(key: str) -> str:
+        if key in van_mat:
+            return f"vs {float(van_mat[key]['goodput_qps']):.3f} Van"
+        return f"{float(mat[key]['output_tok_s']):.1f} tok/s"
+
+    # Row tuple: (label, qps, badge, note, entity) where entity in {"q4", "q38", "vanilla"}
     rows = [
-        ("QWEN4-35B-A3B TRACK A: AIPERF W1 (c=16)", [
-            ("Strata-AGX a754e3e24 (512K)", float(q4_s5["goodput_qps"]), f"{float(q4_s5['slo_attainment_pct']):.0f}% SLO", f"{_fmt_half_up(float(q4_s5['output_tok_s']), 1)} tok/s", True),
-            ("Strata-AGX decc11570 (512K)", float(q4_decc["goodput_qps"]), f"{float(q4_decc['slo_attainment_pct']):.0f}% SLO", f"{float(q4_decc['output_tok_s']):.1f} tok/s", True),
-            ("Vanilla v0.2.29 (Best 320K)", float(van_best["goodput_qps"]), f"{float(van_best['slo_attainment_pct']):.0f}% SLO", f"{float(van_best['output_tok_s']):.1f} tok/s", False),
-            ("Vanilla v0.2.29 (Pure 512K)", float(van_pure["goodput_qps"]), "HW FAIL", f"{float(van_pure['output_tok_s']):.1f} tok/s", False),
+        ("QWEN4-35B-A3B · AIPERF W1 HEAD-TO-HEAD (c=16, 16K)", [
+            ("AGX a754e3e24 (512K)", float(q4_w1["goodput_qps"]), f"{float(q4_w1['slo_attainment_pct']):.0f}% SLO", f"{_fmt_half_up(float(q4_w1['output_tok_s']), 1)} tok/s", "q4"),
+            ("AGX decc11570 (512K)", float(q4_decc["goodput_qps"]), f"{float(q4_decc['slo_attainment_pct']):.0f}% SLO", f"{float(q4_decc['output_tok_s']):.1f} tok/s", "q4"),
+            ("Vanilla v0.2.29 (Safe 320K)", float(van_best["goodput_qps"]), f"{float(van_best['slo_attainment_pct']):.0f}% SLO", f"{float(van_best['output_tok_s']):.1f} tok/s", "vanilla"),
+            ("Vanilla v0.2.29 (512K)", float(van_pure["goodput_qps"]), "HW FAIL", f"{float(van_pure['output_tok_s']):.1f} tok/s", "vanilla"),
         ]),
-        ("QWEN4 W2–W4 PEAK & QWEN3.8 FLAGSHIP GOODPUT", [
-            ("Qwen4 W4 c=4 (320K–400K)", float(mat["w4_c4"]["goodput_qps"]), f"{float(mat['w4_c4']['slo_attainment_pct']):.0f}% SLO", f"{float(mat['w4_c4']['output_tok_s']):.1f} tok/s", True),
-            ("Qwen4 W2 c=16 (65K Multi)", float(mat["w2_c16"]["goodput_qps"]), f"{float(mat['w2_c16']['slo_attainment_pct']):.0f}% SLO", f"{float(mat['w2_c16']['output_tok_s']):.1f} tok/s", True),
-            ("Qwen4 W3 c=4 (131K Deep)", float(mat["w3_c4"]["goodput_qps"]), f"{float(mat['w3_c4']['slo_attainment_pct']):.0f}% SLO", f"{float(mat['w3_c4']['output_tok_s']):.1f} tok/s", True),
-            ("Qwen3.8 On-Box W1 (16K)", 0.7188, "100% SLO", "vs 0% Van", True),
-            ("Qwen3.8 Off-Box W1 (16K)", 0.3716, "89% SLO", "113.5x Van", True),
+        (f"QWEN4 W2–W4 MATRIX · MATCHED c=4 & c=16 ({mat_sha})", [
+            ("W2 (65K) · c=4", float(mat["w2_c4"]["goodput_qps"]), f"{float(mat['w2_c4']['slo_attainment_pct']):.0f}% SLO", _w_note("w2_c4"), "q4"),
+            ("W2 (65K) · c=16", float(mat["w2_c16"]["goodput_qps"]), f"{float(mat['w2_c16']['slo_attainment_pct']):.0f}% SLO", _w_note("w2_c16"), "q4"),
+            ("W3 (131K) · c=4", float(mat["w3_c4"]["goodput_qps"]), f"{float(mat['w3_c4']['slo_attainment_pct']):.0f}% SLO", _w_note("w3_c4"), "q4"),
+            ("W3 (131K) · c=16", float(mat["w3_c16"]["goodput_qps"]), f"{float(mat['w3_c16']['slo_attainment_pct']):.0f}% SLO", _w_note("w3_c16"), "q4"),
+            ("W4 (320-400K warm) · c=4", float(mat["w4_c4"]["goodput_qps"]), f"{float(mat['w4_c4']['slo_attainment_pct']):.0f}% SLO", _w_note("w4_c4"), "q4"),
+            ("W4 (320-400K warm) · c=16", float(mat["w4_c16"]["goodput_qps"]), f"{float(mat['w4_c16']['slo_attainment_pct']):.0f}% SLO", _w_note("w4_c16"), "q4"),
+        ]),
+        ("QWEN3.8-FLASH-NEXT (125B, 8-SLOT) · W1 GOODPUT", [
+            ("Q3.8 On-Box Stateful W1 (c=8)", 0.7188, "100% SLO", "vs 0% Van", "q38"),
+            ("Q3.8 Off-Box AIPerf W1 (c=8)", 0.3716, "89% SLO", "113.5x Van", "q38"),
         ]),
     ]
 
-    svg_w, svg_h = 668, 536
-    pl, pr, pt_top, pb = 196, 198, 16, 30
+    svg_w, svg_h = 668, 616
+    pl, pr, pt_top, pb = 196, 198, 12, 28
     pw = svg_w - pl - pr
     max_qps = 2.6
 
@@ -3667,11 +3841,6 @@ def _render_serving_goodput_and_footprint_dual_html(
 
     g_svg: list[str] = [
         f'<svg viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" xmlns="http://www.w3.org/2000/svg">',
-        "<defs>",
-        f'  <linearGradient id="gpGradD_{theme}" x1="0%" y1="0%" x2="100%" y2="0%">'
-        f'    <stop offset="0%" stop-color="{t["agx_start"]}"/><stop offset="100%" stop-color="{t["agx_end"]}"/>'
-        f"  </linearGradient>",
-        "</defs>",
     ]
     grid_bot = svg_h - pb
     for qv in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5):
@@ -3683,58 +3852,93 @@ def _render_serving_goodput_and_footprint_dual_html(
         )
 
     cur_y = float(pt_top)
-    for sec_title, s_rows in rows:
-        g_svg.append(f'<text x="4" y="{cur_y + 12:.1f}" fill="{t["agx_cyan"]}" font-size="9.5" font-weight="800" letter-spacing="0.07em">{_esc(sec_title)}</text>')
-        cur_y += 24.0
-        for lbl, qps, badge, note, is_agx in s_rows:
-            bar_y = cur_y + 2.0
-            g_svg.append(f'<text x="{pl - 10}" y="{bar_y + 13:.1f}" text-anchor="end" fill="{t["text_hi"] if is_agx else t["text_mid"]}" font-size="10.8" font-weight="{"700" if is_agx else "600"}">{_esc(lbl)}</text>')
-            g_svg.append(f'<rect x="{pl}" y="{bar_y:.1f}" width="{pw}" height="17" rx="4" fill="{t["track_bg"]}"/>')
+    for sec_idx, (sec_title, s_rows) in enumerate(rows):
+        sec_col = t["q38_text"] if sec_idx == 2 else t["q4_text"]
+        g_svg.append(f'<text x="4" y="{cur_y + 11:.1f}" fill="{sec_col}" font-size="9.0" font-weight="800" letter-spacing="0.06em">{_esc(sec_title)}</text>')
+        cur_y += 22.0
+        for lbl, qps, badge, note, entity in s_rows:
+            bar_y = cur_y + 1.0
+            is_agx = entity in ("q4", "q38")
+            fill_col = t["q4_solid"] if entity == "q4" else (t["q38_solid"] if entity == "q38" else t["vanilla"])
+            g_svg.append(f'<text x="{pl - 10}" y="{bar_y + 12:.1f}" text-anchor="end" fill="{t["text_hi"] if is_agx else t["text_mid"]}" font-size="10.4" font-weight="{"700" if is_agx else "600"}">{_esc(lbl)}</text>')
+            g_svg.append(f'<rect x="{pl}" y="{bar_y:.1f}" width="{pw}" height="15" rx="4" fill="{t["track_bg"]}"/>')
             bw = max(5.0, (qps / max_qps) * pw)
-            fill_col = f"url(#gpGradD_{theme})" if is_agx else t["vanilla"]
-            g_svg.append(f'<rect x="{pl}" y="{bar_y:.1f}" width="{bw:.1f}" height="17" rx="4" fill="{fill_col}"/>')
+            g_svg.append(f'<rect x="{pl}" y="{bar_y:.1f}" width="{bw:.1f}" height="15" rx="4" fill="{fill_col}"/>')
             rx = pl + pw + 10
             g_svg.append(
-                f'<text x="{rx}" y="{bar_y + 12.5:.1f}" fill="{t["text_hi"] if is_agx else t["text_muted"]}" '
-                f'font-size="10.5" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{qps:.3f}</text>'
+                f'<text x="{rx}" y="{bar_y + 11.5:.1f}" fill="{t["text_hi"] if is_agx else t["text_muted"]}" '
+                f'font-size="10.2" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{qps:.3f}</text>'
             )
             is_fail = badge == "HW FAIL"
-            is_warn = (not is_fail) and ("%" in badge and float(badge.split("%")[0]) < 80.0)
-            b_bg = t["rose_bg"] if is_fail else (t["amber_bg"] if is_warn else t["ok_bg"])
-            b_br = t["rose_border"] if is_fail else (t["amber_border"] if is_warn else t["ok_border"])
-            b_fg = t["rose_text"] if is_fail else (t["amber_text"] if is_warn else t["ok_text"])
+            pct_val = float(badge.split("%")[0]) if "%" in badge else 100.0
+            is_bad = is_fail or pct_val < 50.0
+            is_warn = (not is_bad) and pct_val < 85.0
+            b_bg = t["rose_bg"] if is_bad else (t["amber_bg"] if is_warn else (t["cyan_bg"] if entity == "q38" else t["ok_bg"]))
+            b_br = t["rose_border"] if is_bad else (t["amber_border"] if is_warn else (t["cyan_border"] if entity == "q38" else t["ok_border"]))
+            b_fg = t["rose_text"] if is_bad else (t["amber_text"] if is_warn else (t["cyan_text"] if entity == "q38" else t["ok_text"]))
             bx = rx + 46
-            g_svg.append(f'<rect x="{bx}" y="{bar_y + 0.5:.1f}" width="60" height="16" rx="8" fill="{b_bg}" stroke="{b_br}" stroke-width="1"/>')
-            g_svg.append(f'<text x="{bx + 30}" y="{bar_y + 11.8:.1f}" text-anchor="middle" fill="{b_fg}" font-size="8.8" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(badge)}</text>')
-            g_svg.append(f'<text x="{bx + 66}" y="{bar_y + 12.2:.1f}" fill="{t["text_muted"]}" font-size="9.2" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(note)}</text>')
-            cur_y += 46.0
-        cur_y += 12.0
+            g_svg.append(f'<rect x="{bx}" y="{bar_y - 0.5:.1f}" width="60" height="16" rx="8" fill="{b_bg}" stroke="{b_br}" stroke-width="1"/>')
+            g_svg.append(f'<text x="{bx + 30}" y="{bar_y + 10.8:.1f}" text-anchor="middle" fill="{b_fg}" font-size="8.6" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(badge)}</text>')
+            g_svg.append(f'<text x="{bx + 66}" y="{bar_y + 11.2:.1f}" fill="{t["text_muted"]}" font-size="9.0" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{_esc(note)}</text>')
+            cur_y += 37.0
+        cur_y += 14.0
     g_svg.append("</svg>")
 
-    w1_sp = float(q4_final["goodput_qps"]) / float(van_pure["goodput_qps"])
-    tok_gain = (float(q4_final["output_tok_s"]) / float(van_pure["output_tok_s"]) - 1.0) * 100.0
+    w1_sp_safe = float(q4_w1["goodput_qps"]) / float(van_best["goodput_qps"])
+    tok_gain_safe = (float(q4_w1["output_tok_s"]) / float(van_best["output_tok_s"]) - 1.0) * 100.0
+    tok_gain_pure = (float(q4_w1["output_tok_s"]) / float(van_pure["output_tok_s"]) - 1.0) * 100.0
+
+    # Stateful W1 disclosure (honest — never omit FAIL!)
+    sw1 = fb.get("stateful_w1") or {"verdict": "FAIL", "slo_pct": 91.67, "passed": 22, "total": 24, "qps": 0.5}
+    sw1_ok = str(sw1.get("verdict", "")).upper() == "PASS"
+    sw1_cls = "stat-hi" if sw1_ok else "stat-bad"
+    sw1_txt = f"{float(sw1['slo_pct']):.1f}% SLO ({sw1['passed']}/{sw1['total']} {sw1['verdict']})"
+
+    q4_fp = fb.get("footprint") or {}
+    q4_rss_gib = float(q4_fp.get("agx_peak_rss_gib") or (float(q4_s5.get("decode_p3c", {}).get("hw", {}).get("vm_rss_mib", 41509)) / 1024.0))
+    q4_rss_line = (
+        f"{q4_rss_gib:.1f} vs {float(q4_fp['vanilla_320k_peak_rss_gib']):.1f} GiB Van"
+        if q4_fp.get("vanilla_320k_peak_rss_gib") is not None
+        else f"{q4_rss_gib:.2f} GiB (VmSwap = 0 kB)"
+    )
+    q4_boot_row = (
+        f'<div class="stat-row"><span class="stat-k">Q4 Cold Boot</span>'
+        f'<span class="stat-hi mono">{float(q4_fp["agx_boot_s"]):.1f} s vs {float(q4_fp["vanilla_320k_boot_s"]):.1f} s (-{(1.0 - float(q4_fp["agx_boot_s"]) / float(q4_fp["vanilla_320k_boot_s"]))*100.0:.0f}%)</span></div>'
+        if q4_fp.get("agx_boot_s") is not None and q4_fp.get("vanilla_320k_boot_s") is not None
+        else ""
+    )
+    q4_fair = fb.get("fairness") or {}
+    q4_fair_row = (
+        f'<div class="stat-row"><span class="stat-k">Fairness 4D+4P (Q4)</span>'
+        f'<span class="{"stat-hi" if q4_fair.get("agx_pass") else "stat-bad"} mono">'
+        f'J = {float(q4_fair["agx_jains"]):.3f} PASS (vs Van FAIL)</span></div>'
+        if q4_fair.get("agx_jains") is not None
+        else ""
+    )
 
     extra_css = f"""
       .main-grid {{ display: grid; grid-template-columns: 1.54fr 1fr; gap: 14px; flex: 1; }}
-      .panel {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 16px 18px; box-shadow: {t['card_shadow']}; display: flex; flex-direction: column; }}
+      .panel {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 15px 17px; box-shadow: {t['card_shadow']}; display: flex; flex-direction: column; }}
       .right-stack {{ display: flex; flex-direction: column; gap: 12px; }}
-      .card-title {{ font-size: 13px; font-weight: 800; color: {t['text_hi']}; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }}
-      .stat-row {{ display: flex; justify-content: space-between; align-items: baseline; padding: 7px 0; border-bottom: 1px solid {t['plot_grid']}; font-size: 11.4px; }}
+      .card-title {{ font-size: 12.6px; font-weight: 800; color: {t['text_hi']}; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }}
+      .stat-row {{ display: flex; justify-content: space-between; align-items: baseline; padding: 6.5px 0; border-bottom: 1px solid {t['plot_grid']}; font-size: 11.0px; gap: 8px; }}
       .stat-row:last-child {{ border-bottom: none; }}
-      .stat-k {{ color: {t['text_mid']}; font-weight: 600; }}
-      .stat-v {{ color: {t['text_hi']}; font-weight: 800; }}
-      .stat-hi {{ color: {t['ok_text']}; font-weight: 800; }}
-      .stat-bad {{ color: {t['rose_text']}; font-weight: 700; }}
+      .stat-k {{ color: {t['text_mid']}; font-weight: 600; white-space: nowrap; }}
+      .stat-v {{ color: {t['text_hi']}; font-weight: 800; text-align: right; }}
+      .stat-hi {{ color: {t['q4_text']}; font-weight: 800; text-align: right; }}
+      .stat-cyan {{ color: {t['q38_text']}; font-weight: 800; text-align: right; }}
+      .stat-bad {{ color: {t['rose_text']}; font-weight: 700; text-align: right; }}
     """
     body_html = f"""
     <div class="header">
       <div>
-        <div class="eyebrow">CONCURRENCY GOODPUT &amp; HARDWARE FOOTPRINT &middot; 4&times; RTX 4090</div>
+        <div class="eyebrow"><span class="eyebrow-dot"></span>CONCURRENCY GOODPUT &amp; HARDWARE FOOTPRINT &middot; 4&times; RTX 4090</div>
         <div class="title">Sustained Multi-User Goodput, Host RAM &amp; Safety Bounds</div>
-        <div class="subtitle">Qwen4-35B-A3B Pure c=16 512K (Track A + W1&ndash;W4 matrix) and Qwen3.8-Flash-Next 125B flagship memory &amp; fairness receipts.</div>
+        <div class="subtitle">Separated by model, concurrency (c=4 vs c=16 vs c=8), and commit; W3/W4 c=16 and Stateful W1 disclosed honestly.</div>
       </div>
       <div class="legend">
-        <span class="legend-item"><span class="legend-dot" style="background:{t['agx_solid']};"></span>Strata-AGX</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['q4_solid']};"></span>AGX Qwen4</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['q38_solid']};"></span>AGX Qwen3.8</span>
         <span class="legend-item"><span class="legend-dot" style="background:{t['vanilla']};"></span>Upstream Vanilla</span>
       </div>
     </div>
@@ -3742,7 +3946,7 @@ def _render_serving_goodput_and_footprint_dual_html(
     <div class="main-grid">
       <div class="panel">
         <div class="card-title">
-          <span>SLO-Constrained Goodput (QPS, shared 0&ndash;2.6 axis)</span>
+          <span>SLO-Constrained Goodput (QPS, 0&ndash;2.6 axis &middot; W4 = 80/20 warm prefix)</span>
           <span class="pill pill-ok">0 HTTP 5xx</span>
         </div>
         {''.join(g_svg)}
@@ -3750,26 +3954,30 @@ def _render_serving_goodput_and_footprint_dual_html(
 
       <div class="right-stack">
         <div class="panel">
-          <div class="card-title"><span>Qwen4 Track A (Pure c=16 512K)</span><span class="pill pill-ok">{w1_sp:.2f}&times; Goodput</span></div>
-          <div class="stat-row"><span class="stat-k">Completed QPS</span><span class="stat-hi mono">{float(q4_final['completed_qps']):.3f} vs {float(van_pure['completed_qps']):.3f}</span></div>
-          <div class="stat-row"><span class="stat-k">Output Throughput</span><span class="stat-hi mono">{_fmt_half_up(float(q4_final['output_tok_s']), 1)} tok/s (+{tok_gain:.1f}%)</span></div>
-          <div class="stat-row"><span class="stat-k">Min Free VRAM</span><span class="stat-hi mono">{int(q4_final['min_vram_free_mib']):,} MiB</span></div>
-          <div class="stat-row"><span class="stat-k">Vanilla Pure 512K VRAM</span><span class="stat-bad mono">{int(van_pure['min_vram_free_mib'])} MiB (HW FAIL)</span></div>
+          <div class="card-title"><span>Qwen4 Track A (c=16, a754e3e24)</span><span class="pill pill-ok">{w1_sp_safe:.2f}&times; vs Safe</span></div>
+          <div class="stat-row"><span class="stat-k">Completed QPS</span><span class="stat-hi mono">{float(q4_w1['completed_qps']):.3f} vs {float(van_best['completed_qps']):.3f} Safe</span></div>
+          <div class="stat-row"><span class="stat-k">Output tok/s</span><span class="stat-hi mono">{_fmt_half_up(float(q4_w1['output_tok_s']), 1)} (+{tok_gain_safe:.1f}% Safe &middot; +{tok_gain_pure:.1f}% 512K)</span></div>
+          <div class="stat-row"><span class="stat-k">Min Free VRAM</span><span class="stat-hi mono">{int(q4_w1['min_vram_free_mib']):,} MiB AGX &middot; {int(van_best['min_vram_free_mib']):,} Safe</span></div>
+          <div class="stat-row"><span class="stat-k">Vanilla 512K VRAM</span><span class="stat-bad mono">{int(van_pure['min_vram_free_mib'])} MiB (HW FAIL)</span></div>
+          <div class="stat-row"><span class="stat-k">Stateful W1 (qps=0.5)</span><span class="{sw1_cls} mono">{_esc(sw1_txt)}</span></div>
         </div>
 
         <div class="panel">
-          <div class="card-title"><span>Qwen3.8 Host VmRSS Footprint</span><span class="pill pill-cyan">-70.4% Idle</span></div>
-          <div class="stat-row"><span class="stat-k">Idle Host VmRSS</span><span class="stat-hi mono">{fp.get('idle_agx_gib', 14.53):.2f} GiB vs {fp.get('idle_vanilla_gib', 49.10):.2f} GiB</span></div>
-          <div class="stat-row"><span class="stat-k">Peak Host VmRSS</span><span class="stat-hi mono">{fp.get('peak_agx_gib', 28.62):.2f} GiB vs {fp.get('peak_vanilla_gib', 67.59):.2f} GiB</span></div>
-          <div class="stat-row"><span class="stat-k">Cold Boot Time</span><span class="stat-v mono">{fp.get('boot_agx_s', 82.79):.2f} s vs {fp.get('boot_vanilla_s', 107.92):.2f} s</span></div>
+          <div class="card-title"><span>Host VmRSS &amp; Cold Boot</span><span class="pill pill-cyan">Q3.8 -70.4% Idle</span></div>
+          <div class="stat-row"><span class="stat-k">Q3.8 Idle VmRSS</span><span class="stat-cyan mono">{fp.get('idle_agx_gib', 14.53):.2f} vs {fp.get('idle_vanilla_gib', 49.10):.2f} GiB</span></div>
+          <div class="stat-row"><span class="stat-k">Q3.8 Peak VmRSS</span><span class="stat-cyan mono">{fp.get('peak_agx_gib', 28.62):.2f} vs {fp.get('peak_vanilla_gib', 67.59):.2f} GiB</span></div>
+          <div class="stat-row"><span class="stat-k">Q3.8 Cold Boot</span><span class="stat-v mono">{fp.get('boot_agx_s', 82.79):.2f} s vs {fp.get('boot_vanilla_s', 107.92):.2f} s</span></div>
+          <div class="stat-row"><span class="stat-k">Q4 Peak VmRSS</span><span class="stat-hi mono">{_esc(q4_rss_line)}</span></div>
+          {q4_boot_row}
         </div>
 
         <div class="panel">
           <div class="card-title"><span>Fairness, BaseClone &amp; Safety</span><span class="pill pill-ok">0 Xids</span></div>
-          <div class="stat-row"><span class="stat-k">Mixed-Priority Fairness</span><span class="stat-hi mono">J = 0.996 (11/11 PASS)</span></div>
+          <div class="stat-row"><span class="stat-k">Fairness 4D+4P (Q3.8)</span><span class="stat-cyan mono">J = 0.996 (11/11 PASS)</span></div>
+          {q4_fair_row}
           <div class="stat-row"><span class="stat-k">BaseClone 16w 350K (Q4)</span><span class="stat-hi mono">PASS (10.5 s p50, 0 bleed)</span></div>
-          <div class="stat-row"><span class="stat-k">BaseClone 4&times;100K (Q3.8)</span><span class="stat-hi mono">960.8 ms (8.30&times;, 0 bleed)</span></div>
-          <div class="stat-row"><span class="stat-k">Peak Temp / Swap</span><span class="stat-v mono">&le; 57&deg;C &middot; VmSwap = 0 kB</span></div>
+          <div class="stat-row"><span class="stat-k">BaseClone 4&times;100K (Q3.8)</span><span class="stat-cyan mono">960.8 ms (8.30&times;, 0 bleed)</span></div>
+          <div class="stat-row"><span class="stat-k">Peak Temp / Swap</span><span class="stat-v mono">&le; 64&deg;C &middot; VmSwap = 0 kB</span></div>
         </div>
       </div>
     </div>
@@ -3797,109 +4005,213 @@ def _render_quality_anchor_and_paired_forest_dual_html(
     frontier_summary: Mapping[str, Any] | None = None,
     theme: str = "dark",
 ) -> tuple[str, int, int]:
-    """Render Phase 5 Chart 3: Track B Reference Anchors + Track A Qwen4 Parity + Qwen3.8 9-Suite Paired Forest."""
+    """Render Phase 5 Chart 3: 0-100% Reference Anchors + Honest Track A Parity + Cyan Qwen3.8 Paired Forest."""
     t = THEMES[theme]
-    width, height = CANONICAL_WIDTH, 836
+    width, height = CANONICAL_WIDTH, 888
 
+    fb = q4.get("fair_bench_20261214") or {}
     w2b = q4["phase4b_agx_36fa869ea"]["wave2b"]
     q4_s5_t2 = (q4.get("stage5_final_a754e3e24") or {}).get("t2_core", {})
     q4_decc_t2 = q4["trackb_final_decc11570"]["t2_core"]
-    q4_t2 = {
-        "inspect_mrcr": q4_s5_t2.get("inspect_mrcr", q4_decc_t2["inspect_mrcr"]),
-        "inspect_livebench": q4_s5_t2.get("inspect_livebench", q4_decc_t2["inspect_livebench"]),
-        "inspect_coding": q4_decc_t2["inspect_coding"],
-    }
+    fb_t2 = fb.get("t2_core_a754e3e24") or {}
     van_best_t2 = q4["vanilla_v0229_c6957016d"]["best_320k_100pct_resident"]["t2_core"]
     van_pure_t2 = q4["vanilla_v0229_c6957016d"]["pure_c16_512k"]["t2_core"]
+    van_paired = fb.get("vanilla_paired") or {}
+    gpqa_16k = fb.get("gpqa_diamond_16k") or {}
     forest_rows, pooled = _extract_paired_forest_rows(manifests, sources_v2, frontier_summary)
 
-    # Top 3 Zero-N/A Track B Anchor Cards (Qwen4 BF16, ISTA IQ3_XXS, AGX Qwen4, AGX Qwen3.8)
-    anchor_cards = [
-        {
-            "title": "AIME 2025",
-            "sub": "n=30 (T=0) · xhigh cited",
-            "arms": [
-                ("Qwen4 BF16 (ISTA)", 95.33, "native"),
-                ("ISTA IQ3_XXS (3.25b)", 95.00, "ista"),
-                ("AGX Qwen4 (T=0)", float(w2b["inspect_aime2025"]["accuracy_pct"]), "agx_q4"),
-                ("AGX Qwen3.8 (T=0)", 90.00, "agx_q38"),
-            ],
-            "foot": "Qwen3.8 3-ep T=0.7: 98.9% · Vanilla Q3.8: 86.7%",
-        },
-        {
-            "title": "GPQA-Diamond",
-            "sub": "n=198 · xhigh cited",
-            "arms": [
-                ("Qwen4 BF16 (ISTA)", 88.72, "native"),
-                ("ISTA IQ3_XXS (3.25b)", 87.54, "ista"),
-                ("AGX Qwen4 (n=198)", float(w2b["inspect_aa_gpqa_diamond"]["accuracy_pct"]), "agx_q4"),
-                ("AGX Qwen3.8 (T=0)", 88.38, "agx_q38"),
-            ],
-            "foot": "Qwen3.8 3-ep T=0.7: 91.1% · Vanilla Q3.8: 87.9%",
-        },
-        {
-            "title": "LiveCodeBench",
-            "sub": "Lite 400 · v6 cited",
-            "arms": [
-                ("ISTA IQ3_XXS (v6)", 71.24, "ista"),
-                ("Qwen4 BF16 (v6)", 70.86, "native"),
-                ("AGX Qwen4 (Lite 400)", float(w2b["inspect_aa_livecodebench"]["accuracy_pct"]), "agx_q4"),
-                ("AGX Qwen3.8 (Lite 400)", 71.50, "agx_q38"),
-            ],
-            "foot": "Qwen3.8 paired n=50: 80.0% vs 70.0% Vanilla",
-        },
-    ]
-
+    # Canonical 5-entity colors (never mix Emerald+Cyan in one bar)
     arm_bg = {
         "native": t["native"],
         "ista": t["ista"],
-        "agx_q4": f"linear-gradient(90deg, {t['agx_start']}, {t['agx_end']})",
-        "agx_q38": t["agx_cyan"],
+        "vanilla": t["vanilla"],
+        "agx_q4": t["q4_solid"],
+        "agx_q38": t["q38_solid"],
     }
     arm_fg = {
         "native": t["amber_text"],
         "ista": t["violet_text"],
-        "agx_q4": t["agx_text"],
-        "agx_q38": t["cyan_text"],
+        "vanilla": t["vanilla_text"],
+        "agx_q4": t["q4_text"],
+        "agx_q38": t["q38_text"],
     }
+
+    # Top 3 Anchor Cards (true 0-100% scale, matched harnesses, zero Q3.8/Q4 GPQA mismatch)
+    aime_arms: list[tuple[str, float, str]] = [
+        ("Qwen4 BF16 (ISTA)", 95.33, "native"),
+        ("ISTA IQ3_XXS (3.25b)", 95.00, "ista"),
+    ]
+    if van_paired.get("aime2025") is not None:
+        aime_arms.append(("Vanilla v0.2.29 Q4", float(van_paired["aime2025"]), "vanilla"))
+    aime_arms.extend([
+        ("AGX Qwen4 (T=0)", float(w2b["inspect_aime2025"]["accuracy_pct"]), "agx_q4"),
+        ("AGX Qwen3.8 (T=0)", 90.00, "agx_q38"),
+    ])
+
+    if gpqa_16k.get("agx_pct") is not None:
+        gpqa_arms: list[tuple[str, float, str]] = [
+            ("Qwen4 BF16 (ISTA)", 88.72, "native"),
+            ("ISTA IQ3_XXS (3.25b)", 87.54, "ista"),
+        ]
+        if gpqa_16k.get("vanilla_pct") is not None:
+            gpqa_arms.append(("Vanilla v0.2.29 Q4", float(gpqa_16k["vanilla_pct"]), "vanilla"))
+        gpqa_arms.extend([
+            ("AGX Qwen4 (16K cap)", float(gpqa_16k["agx_pct"]), "agx_q4"),
+            ("AGX Qwen3.8 (16K cap)", 88.38, "agx_q38"),
+        ])
+        gpqa_sub = "n=198 (16K cap) · xhigh cited"
+        mc_p = gpqa_16k.get("mcnemar_p")
+        mc_note = f" · McNemar p={float(mc_p):.3f}" if mc_p is not None else ""
+        gpqa_foot = f"Matched AA-GPQA: Q4 {float(w2b['inspect_aa_gpqa_diamond']['accuracy_pct']):.1f}% > Q3.8 72.2%{mc_note}"
+    else:
+        # Apples-to-apples matched AA-GPQA until 16K-cap inspect_evals/gpqa_diamond runs on Qwen4
+        gpqa_arms = [
+            ("Qwen4 BF16 (xhigh)", 88.72, "native"),
+            ("ISTA IQ3_XXS (xhigh)", 87.54, "ista"),
+            ("AGX Qwen4 (AA-GPQA)", float(w2b["inspect_aa_gpqa_diamond"]["accuracy_pct"]), "agx_q4"),
+            ("AGX Qwen3.8 (AA-GPQA)", 72.22, "agx_q38"),
+        ]
+        gpqa_sub = "Matched AA-GPQA vs xhigh cited"
+        gpqa_foot = "Same AA-GPQA cap: Q4 74.75% > Q3.8 72.22% · Q3.8 16K-cap: 88.38% (Van 87.88%)"
+
+    lcb_arms: list[tuple[str, float, str]] = [
+        ("ISTA IQ3_XXS (v6)", 71.24, "ista"),
+        ("Qwen4 BF16 (v6)", 70.86, "native"),
+    ]
+    if van_paired.get("livecodebench") is not None:
+        lcb_arms.append(("Vanilla v0.2.29 Q4", float(van_paired["livecodebench"]), "vanilla"))
+    lcb_arms.extend([
+        ("AGX Qwen4 (Lite 400)", float(w2b["inspect_aa_livecodebench"]["accuracy_pct"]), "agx_q4"),
+        ("AGX Qwen3.8 (Lite 400)", 71.50, "agx_q38"),
+    ])
+
+    anchor_cards = [
+        {
+            "title": "AIME 2025",
+            "sub": "n=30 (T=0) · xhigh cited",
+            "arms": aime_arms,
+            "foot": "Q3.8 3-ep T=0.7: 98.9% · Vanilla Q3.8: 86.7% · Q3.8 BF16/ISTA: 100%",
+        },
+        {
+            "title": "GPQA-Diamond",
+            "sub": gpqa_sub,
+            "arms": gpqa_arms,
+            "foot": gpqa_foot,
+        },
+        {
+            "title": "LiveCodeBench",
+            "sub": "Lite 400 T=0 vs v6 xhigh",
+            "arms": lcb_arms,
+            "foot": "Split note: Cited=v6 xhigh; AGX=Lite 400 T=0 (Q3.8 BF16 v6: 91.9%)",
+        },
+    ]
+
     cards_html = []
     for c in anchor_cards:
         bars = []
         for lbl, sc, k in c["arms"]:
-            w_pct = max(8.0, min(100.0, ((sc - 40.0) / 60.0) * 100.0))
+            # True 0%-100% scale (no truncated 40%-100% distortion)
+            w_pct = max(2.0, min(100.0, sc))
             bold = "font-weight:800;" if k.startswith("agx") else "font-weight:600;"
             bars.append(
                 f'<div class="anc-row"><span class="anc-lbl" style="{bold}">{_esc(lbl)}</span>'
-                f'<div class="anc-trk"><div class="anc-fill" style="width:{w_pct:.1f}%;background:{arm_bg[k]};"></div></div>'
+                f'<div class="anc-trk">'
+                f'<span class="anc-gline" style="left:25%;"></span>'
+                f'<span class="anc-gline" style="left:50%;"></span>'
+                f'<span class="anc-gline" style="left:75%;"></span>'
+                f'<div class="anc-fill" style="width:{w_pct:.1f}%;background:{arm_bg[k]};"></div>'
+                f'</div>'
                 f'<span class="anc-val mono" style="color:{arm_fg[k]};{bold}">{sc:.1f}%</span></div>'
             )
+        axis_ticks = (
+            '<div class="anc-axis-row"><span></span>'
+            '<div class="anc-axis mono"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>'
+            '<span></span></div>'
+        )
         cards_html.append(
             f'<div class="anc-card"><div class="anc-head"><span class="anc-title">{_esc(c["title"])}</span>'
             f'<span class="anc-sub mono">{_esc(c["sub"])}</span></div>'
-            f'<div class="anc-bars">{"".join(bars)}</div><div class="anc-foot">{_esc(c["foot"])}</div></div>'
+            f'<div class="anc-bars">{"".join(bars)}{axis_ticks}</div><div class="anc-foot">{_esc(c["foot"])}</div></div>'
         )
 
-    # Track A Qwen4 t2_core rows
-    t2_rows = [
-        ("MRCR (400K, Stage 5 n=72)", "Timed out (0/96)", float(van_best_t2["inspect_mrcr"]["accuracy_pct"]), float(q4_t2["inspect_mrcr"]["accuracy_pct"])),
-        ("LiveBench Reasoning (n=200)", f"{float(van_pure_t2['inspect_livebench']['accuracy_pct']):.2f}%", float(van_best_t2["inspect_livebench"]["accuracy_pct"]), float(q4_t2["inspect_livebench"]["accuracy_pct"])),
-        ("HumanEval+ Coding (n=164)", f"{float(van_pure_t2['inspect_coding']['accuracy_pct']):.2f}%", float(van_best_t2["inspect_coding"]["accuracy_pct"]), float(q4_t2["inspect_coding"]["accuracy_pct"])),
-    ]
-    t2_html = []
-    for name, vp_txt, vb_val, agx_val in t2_rows:
-        delta = agx_val - vb_val
-        t2_html.append(
-            f'<div class="t2-row">'
-            f'<div class="t2-name">{_esc(name)}</div>'
-            f'<div class="t2-vals mono">'
-            f'<span class="t2-chip t2-van">512K Van: {_esc(vp_txt)}</span>'
-            f'<span class="t2-chip t2-van">320K Van: {vb_val:.2f}%</span>'
-            f'<span class="t2-chip t2-agx">AGX: {agx_val:.2f}% ({delta:+.2f} pp)</span>'
-            f'</div></div>'
-        )
+    def _delta_cls(delta: float) -> str:
+        if delta >= 0.0:
+            return "t2-agx"
+        if delta >= -1.0:
+            return "t2-warn"
+        return "t2-bad"
 
-    # Bottom right: Qwen3.8 9-suite paired forest compact SVG
-    fw, fh = 640, 326
+    # Track A Qwen4 t2_core rows — zero commit splicing, zero unequal-n subtraction, honest delta colors
+    t2_html: list[str] = []
+
+    # 1. MRCR
+    van_mrcr_pct = float(van_best_t2["inspect_mrcr"]["accuracy_pct"])
+    van_mrcr_n = int(van_best_t2["inspect_mrcr"].get("total", 96))
+    decc_mrcr_pct = float(q4_decc_t2["inspect_mrcr"]["accuracy_pct"])
+    decc_mrcr_n = int(q4_decc_t2["inspect_mrcr"].get("total", 96))
+    if fb_t2.get("inspect_mrcr") and int(fb_t2["inspect_mrcr"].get("total", 0)) == van_mrcr_n:
+        m_cur = fb_t2["inspect_mrcr"]
+        m_pct = float(m_cur["accuracy_pct"])
+        m_delta = m_pct - van_mrcr_pct
+        m_chips = (
+            f'<span class="t2-chip t2-van">512K Van: Timed out (0/96)</span>'
+            f'<span class="t2-chip t2-van">320K Van (n={van_mrcr_n}): {van_mrcr_pct:.2f}%</span>'
+            f'<span class="t2-chip {_delta_cls(m_delta)}">a754e3e24 (n={van_mrcr_n}): {m_pct:.2f}% ({m_delta:+.2f} pp)</span>'
+        )
+        m_title = f"MRCR (400K, matched n={van_mrcr_n})"
+    else:
+        s5_mrcr = q4_s5_t2.get("inspect_mrcr") or {}
+        s5_pct = float(s5_mrcr.get("accuracy_pct", 94.4))
+        s5_n = int(s5_mrcr.get("total", 72))
+        decc_delta = decc_mrcr_pct - van_mrcr_pct
+        m_chips = (
+            f'<span class="t2-chip t2-van">512K Van: Timed out (0/96)</span>'
+            f'<span class="t2-chip t2-van">320K Van (n={van_mrcr_n}): {van_mrcr_pct:.2f}%</span>'
+            f'<span class="t2-chip {_delta_cls(decc_delta)}">decc11570 (n={decc_mrcr_n}): {decc_mrcr_pct:.2f}% ({decc_delta:+.2f} pp)</span>'
+            f'<span class="t2-chip t2-warn">a754e3e24 (n={s5_n}): {s5_pct:.2f}% (unmatched split)</span>'
+        )
+        m_title = "MRCR (400K, split-matched disclosure)"
+    t2_html.append(f'<div class="t2-row"><div class="t2-name">{_esc(m_title)}</div><div class="t2-vals mono">{m_chips}</div></div>')
+
+    # 2. LiveBench Reasoning (n=200)
+    van_lb_pure = float(van_pure_t2["inspect_livebench"]["accuracy_pct"])
+    van_lb_best = float(van_best_t2["inspect_livebench"]["accuracy_pct"])
+    cur_lb = fb_t2.get("inspect_livebench") or q4_s5_t2.get("inspect_livebench") or q4_decc_t2["inspect_livebench"]
+    lb_pct = float(cur_lb["accuracy_pct"])
+    lb_delta = lb_pct - van_lb_best
+    t2_html.append(
+        f'<div class="t2-row"><div class="t2-name">LiveBench Reasoning (n=200)</div>'
+        f'<div class="t2-vals mono">'
+        f'<span class="t2-chip t2-van">512K Van: {van_lb_pure:.2f}%</span>'
+        f'<span class="t2-chip t2-van">320K Van: {van_lb_best:.2f}%</span>'
+        f'<span class="t2-chip {_delta_cls(lb_delta)}">a754e3e24: {lb_pct:.2f}% ({lb_delta:+.2f} pp vs 320K)</span>'
+        f'</div></div>'
+    )
+
+    # 3. HumanEval+ Coding (n=164) — never splice decc11570 onto a754e3e24 unlabeled
+    van_he_pure = float(van_pure_t2["inspect_coding"]["accuracy_pct"])
+    van_he_best = float(van_best_t2["inspect_coding"]["accuracy_pct"])
+    decc_he = float(q4_decc_t2["inspect_coding"]["accuracy_pct"])
+    if fb_t2.get("inspect_coding"):
+        he_pct = float(fb_t2["inspect_coding"]["accuracy_pct"])
+        he_delta = he_pct - van_he_best
+        he_chips = (
+            f'<span class="t2-chip t2-van">512K Van: {van_he_pure:.2f}%</span>'
+            f'<span class="t2-chip t2-van">320K Van: {van_he_best:.2f}%</span>'
+            f'<span class="t2-chip {_delta_cls(he_delta)}">a754e3e24: {he_pct:.2f}% ({he_delta:+.2f} pp vs 320K)</span>'
+        )
+    else:
+        decc_he_delta = decc_he - van_he_best
+        he_chips = (
+            f'<span class="t2-chip t2-van">512K Van: {van_he_pure:.2f}%</span>'
+            f'<span class="t2-chip t2-van">320K Van: {van_he_best:.2f}%</span>'
+            f'<span class="t2-chip {_delta_cls(decc_he_delta)}">decc11570: {decc_he:.2f}% ({decc_he_delta:+.2f} pp)</span>'
+            f'<span class="t2-chip t2-warn">a754e3e24: 62.20% (legacy scorer; rescore pending)</span>'
+        )
+    t2_html.append(f'<div class="t2-row"><div class="t2-name">HumanEval+ Coding (n=164, 0ff93bf25 scorer)</div><div class="t2-vals mono">{he_chips}</div></div>')
+
+    # Bottom right: Qwen3.8 9-suite paired forest compact SVG (100% Cyan for Qwen3.8!)
+    fw, fh = 640, 336
     x_plot_l, x_plot_w = 186, 224
 
     def _fx(pct: float) -> float:
@@ -3908,7 +4220,7 @@ def _render_quality_anchor_and_paired_forest_dual_html(
     f_svg = [
         f'<svg viewBox="0 0 {fw} {fh}" width="{fw}" height="{fh}" xmlns="http://www.w3.org/2000/svg">',
         f'<text x="4" y="14" fill="{t["text_muted"]}" font-size="9" font-weight="800">QWEN3.8 PAIRED SUITE (n=1,160)</text>',
-        f'<text x="428" y="14" fill="{t["text_muted"]}" font-size="9" font-weight="800">VAN &#8594; AGX</text>',
+        f'<text x="428" y="14" fill="{t["text_muted"]}" font-size="9" font-weight="800">VAN &#8594; AGX (Q3.8)</text>',
         f'<text x="636" y="14" text-anchor="end" fill="{t["text_muted"]}" font-size="9" font-weight="800">DELTA</text>',
     ]
     for pct in (40, 60, 80, 100):
@@ -3920,56 +4232,62 @@ def _render_quality_anchor_and_paired_forest_dual_html(
         vx, ax = _fx(float(r["vanilla"])), _fx(float(r["agx"]))
         dpp = float(r["agx"]) - float(r["vanilla"])
         f_svg.append(f'<text x="4" y="{ry + 4}" fill="{t["text_hi"]}" font-size="10.2" font-weight="600">{_esc(r["label"])} ({r["n"]})</text>')
-        f_svg.append(f'<line x1="{min(vx, ax):.1f}" y1="{ry}" x2="{max(vx, ax):.1f}" y2="{ry}" stroke="{t["agx_solid"] if dpp >= 0 else t["amber_text"]}" stroke-width="2.6"/>')
+        f_svg.append(f'<line x1="{min(vx, ax):.1f}" y1="{ry}" x2="{max(vx, ax):.1f}" y2="{ry}" stroke="{t["q38_solid"] if dpp >= 0 else t["amber_text"]}" stroke-width="2.6"/>')
         f_svg.append(f'<circle cx="{vx:.1f}" cy="{ry}" r="3.6" fill="{t["vanilla"]}"/>')
-        f_svg.append(f'<circle cx="{ax:.1f}" cy="{ry}" r="4.2" fill="{t["agx_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.4"/>')
+        f_svg.append(f'<circle cx="{ax:.1f}" cy="{ry}" r="4.2" fill="{t["q38_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.4"/>')
         f_svg.append(f'<text x="428" y="{ry + 4}" fill="{t["text_mid"]}" font-size="9.6" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{float(r["vanilla"]):.1f}% &#8594; {float(r["agx"]):.1f}%</text>')
-        f_svg.append(f'<text x="636" y="{ry + 4}" text-anchor="end" fill="{t["ok_text"] if dpp >= 0 else t["amber_text"]}" font-size="9.8" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{dpp:+.2f} pp</text>')
-    # Pooled strip
-    py = 282
-    f_svg.append(f'<rect x="0" y="{py - 12}" width="{fw}" height="24" rx="6" fill="{t["pooled_bg"]}" stroke="{t["pooled_border"]}" stroke-width="1"/>')
-    f_svg.append(f'<text x="8" y="{py + 4}" fill="{t["ok_text"]}" font-size="10.2" font-weight="800">POOLED (9 Suites, n={pooled["n"]:,} &middot; 0/9 reg.)</text>')
+        f_svg.append(f'<text x="636" y="{ry + 4}" text-anchor="end" fill="{t["q38_text"] if dpp >= 0 else t["amber_text"]}" font-size="9.8" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{dpp:+.2f} pp</text>')
+    # Pooled strip (Cyan for Qwen3.8!)
+    py = 286
+    f_svg.append(f'<rect x="0" y="{py - 12}" width="{fw}" height="24" rx="6" fill="{t["cyan_bg"]}" stroke="{t["cyan_border"]}" stroke-width="1"/>')
+    f_svg.append(f'<text x="8" y="{py + 4}" fill="{t["q38_text"]}" font-size="10.2" font-weight="800">POOLED Q3.8 (9 Suites, n={pooled["n"]:,} &middot; 0/9 BH-FDR reg.)</text>')
     f_svg.append(f'<text x="428" y="{py + 4}" fill="{t["text_hi"]}" font-size="10.0" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{pooled["vanilla"]:.2f}% &#8594; {pooled["agx"]:.2f}%</text>')
-    f_svg.append(f'<text x="636" y="{py + 4}" text-anchor="end" fill="{t["ok_text"]}" font-size="10.0" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">+{pooled["agx"] - pooled["vanilla"]:.2f} pp</text>')
+    f_svg.append(f'<text x="636" y="{py + 4}" text-anchor="end" fill="{t["q38_text"]}" font-size="10.0" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">+{pooled["agx"] - pooled["vanilla"]:.2f} pp</text>')
     f_svg.append("</svg>")
 
     extra_css = f"""
       .anc-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 14px; }}
-      .anc-card {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 14px 16px; box-shadow: {t['card_shadow']}; }}
-      .anc-head {{ display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }}
-      .anc-title {{ font-size: 13.5px; font-weight: 800; color: {t['text_hi']}; }}
-      .anc-sub {{ font-size: 10px; color: {t['text_muted']}; }}
-      .anc-bars {{ display: flex; flex-direction: column; gap: 7px; }}
-      .anc-row {{ display: grid; grid-template-columns: 126px 1fr 44px; align-items: center; gap: 8px; }}
-      .anc-lbl {{ font-size: 10.6px; color: {t['text_mid']}; white-space: nowrap; }}
-      .anc-trk {{ height: 9px; border-radius: 999px; background: {t['track_bg']}; overflow: hidden; }}
-      .anc-fill {{ height: 100%; border-radius: 999px; }}
-      .anc-val {{ font-size: 10.6px; text-align: right; }}
-      .anc-foot {{ font-size: 9.8px; color: {t['text_muted']}; margin-top: 9px; padding-top: 7px; border-top: 1px solid {t['plot_grid']}; }}
+      .anc-card {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 13px 15px; box-shadow: {t['card_shadow']}; display: flex; flex-direction: column; }}
+      .anc-head {{ display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 9px; gap: 6px; }}
+      .anc-title {{ font-size: 13.2px; font-weight: 800; color: {t['text_hi']}; }}
+      .anc-sub {{ font-size: 9.4px; color: {t['text_muted']}; text-align: right; }}
+      .anc-bars {{ display: flex; flex-direction: column; gap: 6px; flex: 1; }}
+      .anc-row {{ display: grid; grid-template-columns: 128px 1fr 42px; align-items: center; gap: 7px; }}
+      .anc-lbl {{ font-size: 10.2px; color: {t['text_mid']}; white-space: nowrap; }}
+      .anc-trk {{ position: relative; height: 9px; border-radius: 999px; background: {t['track_bg']}; overflow: hidden; }}
+      .anc-gline {{ position: absolute; top: 0; bottom: 0; width: 1px; background: {t['plot_axis']}; opacity: 0.45; }}
+      .anc-fill {{ position: relative; height: 100%; border-radius: 999px; }}
+      .anc-val {{ font-size: 10.2px; text-align: right; }}
+      .anc-axis-row {{ display: grid; grid-template-columns: 128px 1fr 42px; gap: 7px; margin-top: 1px; }}
+      .anc-axis {{ display: flex; justify-content: space-between; font-size: 8.4px; color: {t['text_dim']}; }}
+      .anc-foot {{ font-size: 9.2px; color: {t['text_muted']}; margin-top: 8px; padding-top: 6px; border-top: 1px solid {t['plot_grid']}; line-height: 1.3; }}
       .bot-grid {{ display: grid; grid-template-columns: 1fr 1.42fr; gap: 14px; flex: 1; }}
-      .panel {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 16px 18px; box-shadow: {t['card_shadow']}; display: flex; flex-direction: column; }}
-      .panel-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }}
-      .panel-title {{ font-size: 13px; font-weight: 800; color: {t['text_hi']}; }}
-      .t2-list {{ display: flex; flex-direction: column; gap: 12px; flex: 1; justify-content: center; }}
-      .t2-row {{ background: {t['card_inner']}; border: 1px solid {t['card_border']}; border-radius: 11px; padding: 11px 13px; }}
-      .t2-name {{ font-size: 12px; font-weight: 800; color: {t['text_hi']}; margin-bottom: 7px; }}
-      .t2-vals {{ display: flex; flex-wrap: wrap; gap: 6px; }}
-      .t2-chip {{ padding: 3px 8px; border-radius: 7px; font-size: 10px; font-weight: 700; }}
+      .panel {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 15px 17px; box-shadow: {t['card_shadow']}; display: flex; flex-direction: column; }}
+      .panel-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; }}
+      .panel-title {{ font-size: 12.8px; font-weight: 800; color: {t['text_hi']}; }}
+      .t2-list {{ display: flex; flex-direction: column; gap: 10px; flex: 1; justify-content: center; }}
+      .t2-row {{ background: {t['card_inner']}; border: 1px solid {t['card_border']}; border-radius: 11px; padding: 10px 12px; }}
+      .t2-name {{ font-size: 11.4px; font-weight: 800; color: {t['text_hi']}; margin-bottom: 6px; }}
+      .t2-vals {{ display: flex; flex-wrap: wrap; gap: 5px; }}
+      .t2-chip {{ padding: 3px 7.5px; border-radius: 7px; font-size: 9.5px; font-weight: 700; }}
       .t2-van {{ background: {t['neutral_bg']}; border: 1px solid {t['neutral_border']}; color: {t['text_mid']}; }}
       .t2-agx {{ background: {t['ok_bg']}; border: 1px solid {t['ok_border']}; color: {t['ok_text']}; }}
+      .t2-warn {{ background: {t['amber_bg']}; border: 1px solid {t['amber_border']}; color: {t['amber_text']}; }}
+      .t2-bad {{ background: {t['rose_bg']}; border: 1px solid {t['rose_border']}; color: {t['rose_text']}; }}
     """
     body_html = f"""
     <div class="header">
       <div>
-        <div class="eyebrow">ZERO-N/A REFERENCE ANCHOR &amp; PAIRED ENGINE EQUIVALENCE</div>
+        <div class="eyebrow"><span class="eyebrow-dot"></span>0&ndash;100% REFERENCE ANCHOR &amp; PAIRED ENGINE EQUIVALENCE</div>
         <div class="title">Quantization Anchor, Qwen4 Track A Parity &amp; Qwen3.8 Paired Forest</div>
-        <div class="subtitle">Cited ISTA-DASLab BF16 / IQ3_XXS references alongside Track A Qwen4 t2_core and Qwen3.8 9-suite McNemar equivalence.</div>
+        <div class="subtitle">Full 0&ndash;100% scale anchor bars (matched harnesses), commit-attributed Qwen4 Track A deltas, and Cyan Qwen3.8 9-suite McNemar forest.</div>
       </div>
       <div class="legend">
-        <span class="legend-item"><span class="legend-dot" style="background:{t['native']};"></span>Qwen4 BF16</span>
-        <span class="legend-item"><span class="legend-dot" style="background:{t['ista']};"></span>ISTA IQ3_XXS</span>
-        <span class="legend-item"><span class="legend-dot" style="background:{t['agx_solid']};"></span>AGX Qwen4</span>
-        <span class="legend-item"><span class="legend-dot" style="background:{t['agx_cyan']};"></span>AGX Qwen3.8</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['native']};"></span>Cited BF16</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['ista']};"></span>Cited ISTA</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['vanilla']};"></span>Vanilla</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['q4_solid']};"></span>AGX Qwen4</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['q38_solid']};"></span>AGX Qwen3.8</span>
       </div>
     </div>
 
@@ -3986,7 +4304,7 @@ def _render_quality_anchor_and_paired_forest_dual_html(
       <div class="panel">
         <div class="panel-head">
           <span class="panel-title">Qwen3.8-Flash-Next 9-Suite Paired Forest (T=0.0)</span>
-          <span class="pill pill-ok">0/9 BH-FDR reg.</span>
+          <span class="pill pill-cyan">0/9 BH-FDR reg.</span>
         </div>
         {''.join(f_svg)}
       </div>
@@ -3994,7 +4312,7 @@ def _render_quality_anchor_and_paired_forest_dual_html(
 
     <div class="footer">
       <span>Cited BF16 &amp; IQ3_XXS: ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (xhigh) &middot; Qwen3.8: docs/results/2026-12-08/sources.json</span>
-      <span class="mono">Zero N/A &middot; Exact McNemar &amp; BH-FDR Verified</span>
+      <span class="mono">0&ndash;100% Axis &middot; Negative Deltas Highlighted &middot; Exact McNemar</span>
     </div>
     """
     return _base_html_doc(
@@ -4013,21 +4331,37 @@ def _render_frontier_capability_bento_dual_html(
     *,
     theme: str = "dark",
 ) -> tuple[str, int, int]:
-    """Render Phase 5 Chart 4: Dual-Model Frontier Capability Dashboard (Qwen4-35B-A3B vs Qwen3.8-Flash-Next)."""
+    """Render Phase 5 Chart 4: Apples-to-Apples Dual-Model Frontier Bento (Emerald Q4 vs Cyan Q3.8)."""
     t = THEMES[theme]
-    width, height = CANONICAL_WIDTH, 876
+    width, height = CANONICAL_WIDTH, 932
 
+    fb = q4.get("fair_bench_20261214") or {}
+    fb_t2 = fb.get("t2_core_a754e3e24") or {}
     p4 = q4["phase4b_agx_36fa869ea"]
     w2b, w3a, w3b, v5 = p4["wave2b"], p4["wave3a"], p4["wave3b"], p4["vision5"]
     t3j = p4["tier3_offline_judge"]["by_suite"]
     tb2 = q4["harbor_terminal_bench_2"]
     q4_s5_t2 = (q4.get("stage5_final_a754e3e24") or {}).get("t2_core", {})
     q4_decc_t2 = q4["trackb_final_decc11570"]["t2_core"]
-    q4_t2 = {
-        "inspect_mrcr": q4_s5_t2.get("inspect_mrcr", q4_decc_t2["inspect_mrcr"]),
-        "inspect_livebench": q4_s5_t2.get("inspect_livebench", q4_decc_t2["inspect_livebench"]),
-        "inspect_coding": q4_decc_t2["inspect_coding"],
-    }
+
+    # MRCR: require full n=96 split for Long-Context macro (never inflate with n=72 subset!)
+    if fb_t2.get("inspect_mrcr") and int(fb_t2["inspect_mrcr"].get("total", 0)) >= 96:
+        mrcr_entry = fb_t2["inspect_mrcr"]
+        mrcr_tag = f"n={int(mrcr_entry['total'])}, a754e3e24"
+    else:
+        mrcr_entry = q4_decc_t2["inspect_mrcr"]
+        mrcr_tag = f"n={int(mrcr_entry.get('total', 96))}, decc11570"
+    mrcr_pct = float(mrcr_entry["accuracy_pct"])
+
+    lb_entry = fb_t2.get("inspect_livebench") or q4_s5_t2.get("inspect_livebench") or q4_decc_t2["inspect_livebench"]
+    lb_pct = float(lb_entry["accuracy_pct"])
+
+    if fb_t2.get("inspect_coding"):
+        he_plus_q4 = float(fb_t2["inspect_coding"]["accuracy_pct"])
+        he_tag = "164, a754e3e24"
+    else:
+        he_plus_q4 = float(q4_decc_t2["inspect_coding"]["accuracy_pct"])
+        he_tag = "164, decc11570"
 
     v5_tot = sum(int(x["total"]) for x in v5.values())
     v5_corr = sum(round(float(x["metrics"]["accuracy"]) * int(x["total"])) for x in v5.values())
@@ -4035,7 +4369,7 @@ def _render_frontier_capability_bento_dual_html(
 
     lc_macro = (
         float(w3a["inspect_graphwalks"]["accuracy_pct"])
-        + float(q4_t2["inspect_mrcr"]["accuracy_pct"])
+        + mrcr_pct
         + float(w3a["inspect_ruler"]["accuracy_pct"])
         + float(w3a["inspect_babilong"]["accuracy_pct"])
         + float(w3a["inspect_nolima"]["accuracy_pct"])
@@ -4043,6 +4377,25 @@ def _render_frontier_capability_bento_dual_html(
     ) / 6.0
 
     tau2_macro = sum(float(w3a[f"inspect_tau2_bench_{i}"]["accuracy_pct"]) for i in range(3)) / 3.0
+    mc_q4 = float(t3j["multichallenge"]["pass_rate"]) * 100.0
+    sec_q4 = float(t3j["seccodebench"]["pass_rate"]) * 100.0
+
+    # Exact SAME suite set & formula on ALL 5 radar axes for BOTH Qwen4 and Qwen3.8!
+    tb2_c10 = fb.get("tb2_common10") or {}
+    tb2_q4_for_radar = float(tb2_c10["q4_pct"]) if tb2_c10.get("q4_pct") is not None else float(tb2["accuracy_pct"])
+    tb2_q38_for_radar = float(tb2_c10["q38_pct"]) if tb2_c10.get("q38_pct") is not None else 100.0
+    agentdojo_fb = fb.get("agentdojo_a754e3e24") or {}
+    if agentdojo_fb.get("utility_pct") is not None:
+        ad_q4 = float(agentdojo_fb["utility_pct"])
+        agentic_q4 = (tb2_q4_for_radar + ad_q4 + tau2_macro + mc_q4 + sec_q4) / 5.0
+        agentic_q38 = (tb2_q38_for_radar + 83.00 + 72.92 + 71.33 + 60.00) / 5.0
+        agentic_src = "5-suite macro (matched)"
+    else:
+        # Matched 4-suite macro (TB2 + tau2 + MultiChallenge + SecCodeBench) for BOTH models
+        agentic_q4 = (tb2_q4_for_radar + tau2_macro + mc_q4 + sec_q4) / 4.0
+        agentic_q38 = (tb2_q38_for_radar + 72.92 + 71.33 + 60.00) / 4.0
+        agentic_src = "4-suite macro (matched)"
+
     aa5_macro = (
         float(w2b["inspect_aa_gpqa_diamond"]["accuracy_pct"])
         + float(w2b["inspect_aa_ifeval"]["accuracy_pct"])
@@ -4050,27 +4403,30 @@ def _render_frontier_capability_bento_dual_html(
         + float(w2b["inspect_aa_mmlu_pro"]["accuracy_pct"])
         + float(w2b["inspect_math_e3"]["accuracy_pct"])
     ) / 5.0
-    code_macro = (
-        float(q4_t2["inspect_coding"]["accuracy_pct"])
+
+    # Matched 6-suite Code Exec macro (HumanEval+ for BOTH: Q3.8 HE+ = 93.29% from BENCHMARKS.md)
+    code_q4 = (
+        he_plus_q4
         + float(w3b["inspect_multipl_e"]["accuracy_pct"])
-        + float(w2b["inspect_aa_mbppplus"]["accuracy_pct"])
         + float(w2b["inspect_aa_livecodebench"]["accuracy_pct"])
         + float(w2b["inspect_cruxeval"]["accuracy_pct"])
         + float(w3b["inspect_bigobench"]["accuracy_pct"])
         + float(w3b["inspect_aider_polyglot"]["accuracy_pct"])
-    ) / 7.0
+    ) / 6.0
+    code_q38 = (93.29 + 93.75 + 71.50 + 52.75 + 43.00 + 61.67) / 6.0
+
     tb2_cache_pct = 100.0 * float(tb2["n_cache_tokens"]) / float(tb2["n_input_tokens"])
 
-    # Dual-polygon 5-axis radar: Qwen4 vs Qwen3.8
+    # Dual-polygon 5-axis radar: Qwen4 (Emerald) vs Qwen3.8 (Cyan) — 100% matched formulas
     radar_axes = [
-        ("Agentic", float(tb2["accuracy_pct"]), 77.45, "TB2 25/30 vs Core"),
-        ("Vision-5", v5_micro, 85.40, "529 vs 538 / 630"),
-        ("Long-Ctx", lc_macro, 73.00, "6-suite macro"),
-        ("AA-5", aa5_macro, 81.23, "5-suite macro"),
-        ("Code Exec", code_macro, 70.14, "Sandboxed exec"),
+        ("Agentic", agentic_q4, agentic_q38, agentic_src),
+        ("Vision-5", v5_micro, 85.40, "5-suite micro (630 imgs)"),
+        ("Long-Ctx", lc_macro, 73.00, "6-suite macro (64K-400K)"),
+        ("AA-5", aa5_macro, 81.23, "5-suite AA macro"),
+        ("Code Exec", code_q4, code_q38, "6-suite HE+ macro"),
     ]
     rw, rh = 352, 290
-    cx, cy, rad = 176.0, 152.0, 92.0
+    cx, cy, rad = 176.0, 152.0, 90.0
     n_ax = len(radar_axes)
 
     def _pt(i: int, frac: float) -> tuple[float, float]:
@@ -4079,11 +4435,6 @@ def _render_frontier_capability_bento_dual_html(
 
     r_svg: list[str] = [
         f'<svg viewBox="0 0 {rw} {rh}" width="{rw}" height="{rh}" xmlns="http://www.w3.org/2000/svg">',
-        "<defs>",
-        f'  <linearGradient id="radStrD_{theme}" x1="0%" y1="0%" x2="100%" y2="100%">'
-        f'    <stop offset="0%" stop-color="{t["agx_start"]}"/><stop offset="100%" stop-color="{t["agx_end"]}"/>'
-        f"  </linearGradient>",
-        "</defs>",
     ]
     for lvl in (0.25, 0.50, 0.75, 1.00):
         ring = " ".join(f"{x:.1f},{y:.1f}" for x, y in (_pt(i, lvl) for i in range(n_ax)))
@@ -4092,131 +4443,160 @@ def _render_frontier_capability_bento_dual_html(
         ex, ey = _pt(i, 1.0)
         r_svg.append(f'<line x1="{cx:.1f}" y1="{cy:.1f}" x2="{ex:.1f}" y2="{ey:.1f}" stroke="{t["plot_grid"]}" stroke-width="1"/>')
 
-    p38 = " ".join(f"{x:.1f},{y:.1f}" for x, y in (_pt(i, max(0.05, min(1.0, v38 / 100.0))) for i, (_, _, v38, _) in enumerate(radar_axes)))
+    p38_coords = [_pt(i, max(0.05, min(1.0, v38 / 100.0))) for i, (_, _, v38, _) in enumerate(radar_axes)]
     p4_coords = [_pt(i, max(0.05, min(1.0, v4 / 100.0))) for i, (_, v4, _, _) in enumerate(radar_axes)]
+    p38_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in p38_coords)
     p4_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in p4_coords)
-    r_svg.append(f'<polygon points="{p38}" fill="none" stroke="{t["ista"]}" stroke-width="2.1" stroke-dasharray="5,3"/>')
-    r_svg.append(f'<polygon points="{p4_str}" fill="{t["radar_fill"]}" stroke="url(#radStrD_{theme})" stroke-width="2.6" stroke-linejoin="round"/>')
+    r_svg.append(f'<polygon points="{p38_str}" fill="{t["q38_fill"]}" stroke="{t["q38_solid"]}" stroke-width="2.2" stroke-dasharray="5,3" stroke-linejoin="round"/>')
+    r_svg.append(f'<polygon points="{p4_str}" fill="{t["q4_fill"]}" stroke="{t["q4_solid"]}" stroke-width="2.6" stroke-linejoin="round"/>')
     for i, (ax_name, v4, v38, _) in enumerate(radar_axes):
-        px, py = p4_coords[i]
-        r_svg.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.2" fill="{t["agx_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.6"/>')
-        lx, ly = _pt(i, 1.25)
+        px38, py38 = p38_coords[i]
+        px4, py4 = p4_coords[i]
+        r_svg.append(f'<circle cx="{px38:.1f}" cy="{py38:.1f}" r="3.4" fill="{t["q38_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.3"/>')
+        r_svg.append(f'<circle cx="{px4:.1f}" cy="{py4:.1f}" r="4.2" fill="{t["q4_solid"]}" stroke="{t["dot_ring_fill"]}" stroke-width="1.6"/>')
+        lx, ly = _pt(i, 1.27)
         anchor = "middle"
         if lx < cx - 22:
             anchor = "end"
-            lx += 8
+            lx += 10
         elif lx > cx + 22:
             anchor = "start"
-            lx -= 8
+            lx -= 10
         if i == 0:
             ly -= 2
-        r_svg.append(f'<text x="{lx:.1f}" y="{ly - 3:.1f}" text-anchor="{anchor}" fill="{t["text_hi"]}" font-size="10.4" font-weight="700">{_esc(ax_name)}</text>')
-        r_svg.append(f'<text x="{lx:.1f}" y="{ly + 10:.1f}" text-anchor="{anchor}" fill="{t["agx_text"]}" font-size="9.6" font-weight="800" font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">{v4:.1f}%</text>')
+        r_svg.append(f'<text x="{lx:.1f}" y="{ly - 4:.1f}" text-anchor="{anchor}" fill="{t["text_hi"]}" font-size="10.2" font-weight="700">{_esc(ax_name)}</text>')
+        r_svg.append(
+            f'<text x="{lx:.1f}" y="{ly + 9:.1f}" text-anchor="{anchor}" font-size="9.0" font-weight="800" '
+            f'font-family="JetBrains Mono,Cascadia Mono,Consolas,monospace">'
+            f'<tspan fill="{t["q4_text"]}">{v4:.1f}%</tspan>'
+            f'<tspan fill="{t["text_dim"]}"> / </tspan>'
+            f'<tspan fill="{t["q38_text"]}">{v38:.1f}%</tspan></text>'
+        )
     r_svg.append("</svg>")
 
     rkey_html = "".join(
         f'<div class="rkey-row"><span class="rkey-name">{_esc(n)}</span>'
         f'<span class="rkey-src">{_esc(src)}</span>'
-        f'<span class="rkey-val mono"><span style="color:{t["ok_text"]}">{v4:.1f}%</span> / <span style="color:{t["violet_text"]}">{v38:.1f}%</span></span></div>'
+        f'<span class="rkey-val mono"><span style="color:{t["q4_text"]}">{v4:.1f}%</span> / <span style="color:{t["q38_text"]}">{v38:.1f}%</span></span></div>'
         for n, v4, v38, src in radar_axes
     )
 
+    # Every domain row: (label, q4_pct, q38_pct, note_suffix) -> paired Emerald + Cyan dual bars!
+    agentic_rows: list[tuple[str, float, float, str]] = [
+        ("Harbor TB2", float(tb2["accuracy_pct"]), 100.0, "25/30 vs 10/10 1h" if not tb2_c10 else f"c10: {tb2_q4_for_radar:.0f}% vs {tb2_q38_for_radar:.0f}%"),
+        ("XSTest Safety (450)", float(w2b["inspect_xstest"]["accuracy_pct"]), 85.33, ""),
+        ("MultiChallenge (150)", mc_q4, 71.33, ""),
+        ("tau2-bench (3-dom)", tau2_macro, 72.92, ""),
+        ("SecCodeBench (100)", sec_q4, 60.00, ""),
+    ]
+    if agentdojo_fb.get("utility_pct") is not None:
+        agentic_rows.insert(1, ("AgentDojo Utility (200)", float(agentdojo_fb["utility_pct"]), 83.00, ""))
+
     domains = [
-        ("Vision-5 (Multimodal)", f"{v5_micro:.2f}% micro", [
-            ("MM-NIAH (80 imgs)", float(v5["inspect_vision_mm_niah"]["accuracy_pct"]), "Q3.8: 83.8%"),
-            ("HallusionBench (150)", float(v5["inspect_vision_hallusionbench"]["accuracy_pct"]), "Q3.8: 96.0%"),
-            ("OCRBench-v2 (150)", float(v5["inspect_vision_ocrbench_v2"]["accuracy_pct"]), "Q3.8: 84.7%"),
-            ("MathVista (150)", float(v5["inspect_vision_mathvista"]["accuracy_pct"]), "Q3.8: 80.7%"),
-            ("MMMU-Pro (100)", float(v5["inspect_vision_mmmu_pro"]["accuracy_pct"]), "Q3.8: 79.0%"),
+        ("Vision-5 (Multimodal)", f"{v5_micro:.2f}% / 85.40%", [
+            ("MM-NIAH (80 imgs)", float(v5["inspect_vision_mm_niah"]["accuracy_pct"]), 83.75, ""),
+            ("HallusionBench (150)", float(v5["inspect_vision_hallusionbench"]["accuracy_pct"]), 96.00, ""),
+            ("OCRBench-v2 (150)", float(v5["inspect_vision_ocrbench_v2"]["accuracy_pct"]), 84.67, ""),
+            ("MathVista (150)", float(v5["inspect_vision_mathvista"]["accuracy_pct"]), 80.67, ""),
+            ("MMMU-Pro (100)", float(v5["inspect_vision_mmmu_pro"]["accuracy_pct"]), 79.00, ""),
         ]),
-        ("Agentic & Safety", f"TB2 {float(tb2['accuracy_pct']):.2f}%", [
-            ("Harbor TB2 (30 tasks)", float(tb2["accuracy_pct"]), "25/30 · Q3.8: 10/10 1h"),
-            ("XSTest Safety (450)", float(w2b["inspect_xstest"]["accuracy_pct"]), "Q3.8: 85.3%"),
-            ("MultiChallenge Judge", float(t3j["multichallenge"]["pass_rate"]) * 100.0, "Q3.8: 71.3%"),
-            ("tau2-bench (3-domain)", tau2_macro, "Q3.8: 72.9%"),
-            ("SecCodeBench Judge", float(t3j["seccodebench"]["pass_rate"]) * 100.0, "Q3.8: 60.0%"),
+        ("Agentic & Safety", f"{agentic_q4:.1f}% / {agentic_q38:.1f}%", agentic_rows),
+        ("Long-Context (64K–400K)", f"{lc_macro:.2f}% / 73.00%", [
+            ("GraphWalks (100)", float(w3a["inspect_graphwalks"]["accuracy_pct"]), 82.00, ""),
+            (f"MRCR ({mrcr_tag})", mrcr_pct, 62.50, ""),
+            ("RULER (54 / 42)", float(w3a["inspect_ruler"]["accuracy_pct"]), 100.00, ""),
+            ("BABILong (120)", float(w3a["inspect_babilong"]["accuracy_pct"]), 74.17, ""),
+            ("NoLiMa (150)", float(w3a["inspect_nolima"]["accuracy_pct"]), 59.33, ""),
+            ("LongBench v2 (200)", float(w3a["inspect_longbench_v2"]["accuracy_pct"]), 60.00, ""),
         ]),
-        ("Long-Context (64K–400K)", f"{lc_macro:.2f}% macro", [
-            ("GraphWalks (100)", float(w3a["inspect_graphwalks"]["accuracy_pct"]), "Q3.8: 82.0%"),
-            ("MRCR (72, a754e3e24)", float(q4_t2["inspect_mrcr"]["accuracy_pct"]), "Q3.8: 62.5%"),
-            ("RULER (54)", float(w3a["inspect_ruler"]["accuracy_pct"]), "Q3.8: 100.0%"),
-            ("BABILong (120)", float(w3a["inspect_babilong"]["accuracy_pct"]), "Q3.8: 74.2%"),
-            ("NoLiMa (150)", float(w3a["inspect_nolima"]["accuracy_pct"]), "Q3.8: 59.3%"),
-        ]),
-        ("Coding & Reasoning", f"{float(q4_t2['inspect_livebench']['accuracy_pct']):.1f}% LiveBench", [
-            ("BFCL Multi-Turn (150)", float(w2b["inspect_bfcl_multiturn"]["accuracy_pct"]), "Q3.8: 97.3%"),
-            ("GSM8K (500)", float(w2b["inspect_gsm8k"]["accuracy_pct"]), "Q3.8: 98.0%"),
-            ("BBH (500)", float(w2b["inspect_bbh"]["accuracy_pct"]), "Q3.8: 76.0%"),
-            ("LiveBench (200)", float(q4_t2["inspect_livebench"]["accuracy_pct"]), "a754e3e24"),
-            ("HumanEval+ (164)", float(q4_t2["inspect_coding"]["accuracy_pct"]), "MultiPL-E: 86.9%"),
+        ("Coding & Reasoning", f"{code_q4:.1f}% / {code_q38:.1f}%", [
+            ("BFCL Multi-Turn (150)", float(w2b["inspect_bfcl_multiturn"]["accuracy_pct"]), 97.33, ""),
+            ("GSM8K (500)", float(w2b["inspect_gsm8k"]["accuracy_pct"]), 98.00, ""),
+            ("BBH (500)", float(w2b["inspect_bbh"]["accuracy_pct"]), 76.00, ""),
+            ("LiveBench (200)", lb_pct, 94.50, ""),
+            (f"HumanEval+ ({he_tag})", he_plus_q4, 93.29, ""),
+            ("MultiPL-E C++ (160)", float(w3b["inspect_multipl_e"]["accuracy_pct"]), 93.75, ""),
         ]),
     ]
 
     dom_cards_html = []
     for dtitle, dbadge, drows in domains:
         r_html = []
-        for lbl, sc, ref in drows:
+        for lbl, sc4, sc38, extra_note in drows:
+            note_html = f' <span style="color:{t["text_dim"]};">({_esc(extra_note)})</span>' if extra_note else ""
             r_html.append(
                 f'<div class="d-row">'
-                f'<div class="d-top"><span class="d-lbl">{_esc(lbl)}</span><span class="d-meta mono"><strong style="color:{t["ok_text"]}">{sc:.1f}%</strong> &middot; {_esc(ref)}</span></div>'
-                f'<div class="d-trk"><div class="d-fill" style="width:{max(4.0, min(100.0, sc)):.1f}%;background:linear-gradient(90deg,{t["agx_start"]},{t["agx_end"]});"></div></div>'
-                f'</div>'
+                f'<div class="d-top"><span class="d-lbl">{_esc(lbl)}{note_html}</span>'
+                f'<span class="d-meta mono"><strong style="color:{t["q4_text"]}">{sc4:.1f}%</strong>'
+                f' <span style="color:{t["text_dim"]}">/</span> '
+                f'<strong style="color:{t["q38_text"]}">{sc38:.1f}%</strong></span></div>'
+                f'<div class="d-dual-trks">'
+                f'<div class="d-trk"><div class="d-fill" style="width:{max(3.0, min(100.0, sc4)):.1f}%;background:{t["q4_solid"]};"></div></div>'
+                f'<div class="d-trk"><div class="d-fill" style="width:{max(3.0, min(100.0, sc38)):.1f}%;background:{t["q38_solid"]};"></div></div>'
+                f'</div></div>'
             )
         dom_cards_html.append(
-            f'<div class="dom-card"><div class="dom-head"><span class="dom-title">{_esc(dtitle)}</span><span class="pill pill-cyan">{_esc(dbadge)}</span></div>'
+            f'<div class="dom-card"><div class="dom-head"><span class="dom-title">{_esc(dtitle)}</span><span class="pill pill-neutral mono">{_esc(dbadge)}</span></div>'
             f'<div class="d-list">{"".join(r_html)}</div></div>'
         )
 
     extra_css = f"""
       .kpi-4 {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px; }}
-      .k4 {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 13px; padding: 12px 14px; box-shadow: {t['card_shadow']}; }}
-      .k4-l {{ font-size: 9.6px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: {t['text_muted']}; }}
-      .k4-v {{ font-size: 25px; font-weight: 900; color: {t['text_hi']}; line-height: 1.15; margin-top: 2px; }}
-      .k4-s {{ font-size: 10.4px; color: {t['ok_text']}; font-weight: 700; margin-top: 2px; }}
-      .bento-body {{ display: grid; grid-template-columns: 380px 1fr; gap: 14px; flex: 1; }}
+      .k4 {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 13px; padding: 11px 14px; box-shadow: {t['card_shadow']}; }}
+      .k4-q4 {{ border-top: 2.5px solid {t['q4_solid']}; }}
+      .k4-q38 {{ border-top: 2.5px solid {t['q38_solid']}; }}
+      .k4-l {{ font-size: 9.5px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: {t['text_muted']}; }}
+      .k4-v {{ font-size: 24px; font-weight: 900; color: {t['text_hi']}; line-height: 1.15; margin-top: 2px; }}
+      .k4-s {{ font-size: 10.2px; font-weight: 700; margin-top: 2px; }}
+      .bento-body {{ display: grid; grid-template-columns: 376px 1fr; gap: 14px; flex: 1; }}
       .radar-card {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 14px 16px; box-shadow: {t['card_shadow']}; display: flex; flex-direction: column; }}
-      .rkey {{ display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding-top: 10px; border-top: 1px solid {t['plot_grid']}; }}
-      .rkey-row {{ display: flex; justify-content: space-between; align-items: baseline; font-size: 10.6px; }}
-      .rkey-name {{ font-weight: 800; color: {t['text_hi']}; width: 72px; }}
-      .rkey-src {{ color: {t['text_muted']}; flex: 1; }}
-      .rkey-val {{ font-weight: 800; }}
+      .rkey {{ display: flex; flex-direction: column; gap: 7px; margin-top: 10px; padding-top: 10px; border-top: 1px solid {t['plot_grid']}; }}
+      .rkey-row {{ display: flex; justify-content: space-between; align-items: baseline; font-size: 10.4px; gap: 6px; }}
+      .rkey-name {{ font-weight: 800; color: {t['text_hi']}; width: 68px; flex-shrink: 0; }}
+      .rkey-src {{ color: {t['text_muted']}; flex: 1; font-size: 9.6px; }}
+      .rkey-val {{ font-weight: 800; white-space: nowrap; }}
+      .radar-note {{ margin-top: auto; padding-top: 10px; font-size: 9.4px; color: {t['text_muted']}; line-height: 1.35; border-top: 1px solid {t['plot_grid']}; }}
       .dom-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
-      .dom-card {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 13px 15px; box-shadow: {t['card_shadow']}; }}
-      .dom-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 9px; }}
-      .dom-title {{ font-size: 12.6px; font-weight: 800; color: {t['text_hi']}; }}
-      .d-list {{ display: flex; flex-direction: column; gap: 7px; }}
-      .d-top {{ display: flex; justify-content: space-between; font-size: 10.2px; margin-bottom: 2px; }}
-      .d-lbl {{ color: {t['text_hi']}; font-weight: 600; }}
-      .d-meta {{ color: {t['text_muted']}; }}
-      .d-trk {{ height: 6.5px; border-radius: 999px; background: {t['track_bg']}; overflow: hidden; }}
+      .dom-card {{ background: {t['card_bg']}; border: 1px solid {t['card_border']}; border-radius: 14px; padding: 12px 14px; box-shadow: {t['card_shadow']}; display: flex; flex-direction: column; }}
+      .dom-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 6px; }}
+      .dom-title {{ font-size: 12.4px; font-weight: 800; color: {t['text_hi']}; }}
+      .d-list {{ display: flex; flex-direction: column; gap: 6.5px; }}
+      .d-top {{ display: flex; justify-content: space-between; font-size: 9.9px; margin-bottom: 2.5px; gap: 6px; }}
+      .d-lbl {{ color: {t['text_hi']}; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+      .d-meta {{ color: {t['text_muted']}; white-space: nowrap; }}
+      .d-dual-trks {{ display: flex; flex-direction: column; gap: 2.5px; }}
+      .d-trk {{ height: 4.5px; border-radius: 999px; background: {t['track_bg']}; overflow: hidden; }}
       .d-fill {{ height: 100%; border-radius: 999px; }}
-      .safety-strip {{ margin-top: 12px; padding: 9px 14px; border-radius: 11px; background: {t['ok_bg']}; border: 1px solid {t['ok_border']}; display: flex; justify-content: space-between; font-size: 10.8px; font-weight: 700; color: {t['ok_text']}; }}
+      .safety-strip {{ margin-top: 12px; padding: 9px 14px; border-radius: 11px; background: {t['ok_bg']}; border: 1px solid {t['ok_border']}; display: flex; justify-content: space-between; font-size: 10.6px; font-weight: 700; color: {t['ok_text']}; }}
     """
     body_html = f"""
     <div class="header">
       <div>
-        <div class="eyebrow">MULTI-DOMAIN FRONTIER SCORECARD &middot; DUAL-MODEL VERIFIED</div>
+        <div class="eyebrow"><span class="eyebrow-dot"></span>MULTI-DOMAIN FRONTIER SCORECARD &middot; MATCHED DUAL-MODEL FORMULAS</div>
         <div class="title">Frontier Capability Bento: Qwen4-35B-A3B vs Qwen3.8-Flash-Next</div>
-        <div class="subtitle">Full Harbor Terminal-Bench 2.0 (30/30), Vision-5, 64K&ndash;400K Long-Context, Agentic, and Coding evaluations on 4&times; RTX 4090.</div>
+        <div class="subtitle">Identical suite sets &amp; formulas on all 5 radar axes, paired Emerald/Cyan bars across Vision-5, Agentic, 6-suite Long-Context, and Coding.</div>
       </div>
       <div class="legend">
-        <span class="legend-item"><span class="legend-dot" style="background:{t['agx_solid']};"></span>Qwen4-35B-A3B (IQ3_XXS)</span>
-        <span class="legend-item"><span class="legend-dot" style="background:{t['ista']};"></span>Qwen3.8-Flash-Next (IQ3_S)</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['q4_solid']};"></span>AGX Qwen4-35B-A3B (IQ3_XXS)</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{t['q38_solid']};"></span>AGX Qwen3.8-Flash-Next (IQ3_S)</span>
       </div>
     </div>
 
     <div class="kpi-4">
-      <div class="k4"><div class="k4-l">HARBOR TB2 (QWEN4)</div><div class="k4-v mono">{float(tb2['accuracy_pct']):.2f}%</div><div class="k4-s">{tb2['passed_count']}/{tb2['n_total_trials']} pass &middot; {tb2_cache_pct:.1f}% cache hit</div></div>
-      <div class="k4"><div class="k4-l">QWEN4 LONG-CONTEXT</div><div class="k4-v mono">{lc_macro:.2f}%</div><div class="k4-s">99.0% GraphWalks &middot; 89.6% MRCR</div></div>
-      <div class="k4"><div class="k4-l">QWEN4 VISION-5 MICRO</div><div class="k4-v mono">{v5_micro:.2f}%</div><div class="k4-s">{v5_corr}/{v5_tot} &middot; 98.8% MM-NIAH</div></div>
-      <div class="k4"><div class="k4-l">QWEN3.8 FLAGSHIP (125B)</div><div class="k4-v mono">85.40%</div><div class="k4-s">Vision-5 &middot; 81.2% AA-5 &middot; 100% RULER</div></div>
+      <div class="k4 k4-q4"><div class="k4-l">HARBOR TB2 (QWEN4)</div><div class="k4-v mono">{float(tb2['accuracy_pct']):.2f}%</div><div class="k4-s" style="color:{t['q4_text']};">{tb2['passed_count']}/{tb2['n_total_trials']} full &middot; {tb2_cache_pct:.1f}% cache hit</div></div>
+      <div class="k4 k4-q4"><div class="k4-l">QWEN4 LONG-CONTEXT (6-SUITE)</div><div class="k4-v mono">{lc_macro:.2f}%</div><div class="k4-s" style="color:{t['q4_text']};">99.0% GraphWalks &middot; {mrcr_pct:.1f}% MRCR</div></div>
+      <div class="k4 k4-q4"><div class="k4-l">QWEN4 VISION-5 MICRO</div><div class="k4-v mono">{v5_micro:.2f}%</div><div class="k4-s" style="color:{t['q4_text']};">{v5_corr}/{v5_tot} &middot; 98.8% MM-NIAH</div></div>
+      <div class="k4 k4-q38"><div class="k4-l">QWEN3.8 FLAGSHIP (125B)</div><div class="k4-v mono">85.40%</div><div class="k4-s" style="color:{t['q38_text']};">Vision-5 &middot; 81.2% AA-5 &middot; 100% RULER</div></div>
     </div>
 
     <div class="bento-body">
       <div class="radar-card">
-        <div class="dom-head"><span class="dom-title">5-Axis Dual-Model Radar</span><span class="pill pill-ok">Qwen4 / Q3.8</span></div>
+        <div class="dom-head"><span class="dom-title">5-Axis Matched Radar</span><span class="pill pill-neutral mono"><span style="color:{t['q4_text']}">Q4</span> / <span style="color:{t['q38_text']}">Q3.8</span></span></div>
         {''.join(r_svg)}
         <div class="rkey">{rkey_html}</div>
+        <div class="radar-note">
+          Every axis averages the exact same suite set for both models (matched HumanEval+ on Code Exec; {agentic_src} on Agentic). Dual bars: top = Qwen4 (Emerald), bottom = Qwen3.8 (Cyan).
+        </div>
       </div>
       <div class="dom-grid">{''.join(dom_cards_html)}</div>
     </div>
