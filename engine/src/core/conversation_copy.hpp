@@ -249,8 +249,14 @@ inline cudaError_t record_private_stream_event(cudaEvent_t ev) {
     if (e != cudaSuccess) return e;
     return cudaEventRecord(ev, s);
 }
-#endif
+inline cudaError_t wait_private_stream_event(cudaEvent_t ev) {
+    cudaStream_t s = nullptr;
+    cudaError_t e = private_stream(s);
+    if (e != cudaSuccess) return e;
+    return cudaStreamWaitEvent(s, ev, 0);
+}
 
+#endif
 inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bool queued = false) {
     if (const long at = test_copy_fail_at(); at > 0) {
         static std::atomic<long> copies{0};
