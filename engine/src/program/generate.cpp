@@ -27901,6 +27901,7 @@ int main(int argc, char** argv) {
             std::vector<uint16_t> req_merkle_hits;
             std::shared_ptr<strata::program::conv_cache::InflightMerkleCapture> req_inflight_cap;
             std::mutex merkle_part_mu;
+            std::mutex merkle_dev0_mu;
             std::map<int64_t, bool> merkle_stage_want;
             std::map<int64_t, std::vector<std::optional<strata::core::SavedConversation>>> merkle_stage_parts;
             struct MerkleHookGuard {
@@ -27996,12 +27997,21 @@ int main(int argc, char** argv) {
                         const auto b_imgs = imgs_below(req_imgs, mdone);
                         std::vector<ConvCheckpoint> no_bcks;
                         const strata::core::ConversationView bview{base_ids, b_imgs, no_bcks, cvec_cached};
-                        const bool owns_draft = use_mtp && ((si == 0 && (stages.empty() || mtp_first)) ||
+                        const bool deferred_mtp_first = use_mtp && mtp_first && !stages.empty();
+                        const bool owns_draft = use_mtp && ((si == 0 && stages.empty()) ||
                                                             (si > 0 && !mtp_first && si == stages.size()));
                         const strata::core::QsaState* bdi = owns_draft ? &mtp.kv_state() : nullptr;
                         strata::core::SavedConversation part;
                         std::string berr;
-                        if (!strata::core::conversation_snapshot_save(part, bview, stage_ss, g, bdi, berr)) {
+                        bool snap_ok = false;
+                        if (deferred_mtp_first && si == 0) {
+                            std::lock_guard<std::mutex> dlk(merkle_dev0_mu);
+                            snap_ok = strata::core::conversation_snapshot_save(part, bview, stage_ss, g, bdi, berr);
+                            if (snap_ok) part.wait_all_pending();
+                        } else {
+                            snap_ok = strata::core::conversation_snapshot_save(part, bview, stage_ss, g, bdi, berr);
+                        }
+                        if (!snap_ok) {
                             std::lock_guard<std::mutex> lk(merkle_part_mu);
                             merkle_stage_want[mdone] = false;
                             merkle_stage_parts.erase(mdone);
@@ -28025,16 +28035,35 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (!assembled.empty()) {
-                            const std::string hkey = strata::program::conv_cache::sha256_hex(req_merkle_ladder[kidx]);
-                            auto base_img = std::make_shared<strata::core::SavedConversation>(std::move(*assembled[0]));
-                            base_img->stage_images.reserve(total_stages - 1);
-                            for (size_t j = 1; j < total_stages; ++j) {
-                                base_img->stage_images.push_back(std::move(*assembled[j]));
+                            bool draft_ok = true;
+                            if (deferred_mtp_first) {
+                                // Multi-stage mtp_first: stages.back()->sp.on_chunk just completed mtp.prefill(...)
+                                // up to mdone on GPU 0 (synced cs_). Capture draft KV now on GPU 0 under merkle_dev0_mu
+                                // (no stale KV and no race with Stage 0 snapshot) and attach into assembled[0]->kv.
+                                std::lock_guard<std::mutex> dlk(merkle_dev0_mu);
+                                const strata::core::OnDevice on_d0(0);
+                                assembled[0]->wait_all_pending();
+                                strata::core::ConversationKv draft_kv;
+                                std::string derr;
+                                if (!strata::core::conversation_kv_save(draft_kv, mtp.kv_state(), g, mdone, false, derr,
+                                                                        0, nullptr, ss.bounce_slot)) {
+                                    draft_ok = false;
+                                } else {
+                                    assembled[0]->kv.push_back(std::move(draft_kv));
+                                }
                             }
-                            base_img->is_immutable_base = true;
-                            base_img->nvme_key = hkey;
-                            nvme_mgr.enqueue_write(base_img, hkey, true);
-                            merkle_ring->mark_captured(k64, strata::program::conv_cache::kMerkleFlagCapturedRam);
+                            if (draft_ok) {
+                                const std::string hkey = strata::program::conv_cache::sha256_hex(req_merkle_ladder[kidx]);
+                                auto base_img = std::make_shared<strata::core::SavedConversation>(std::move(*assembled[0]));
+                                base_img->stage_images.reserve(total_stages - 1);
+                                for (size_t j = 1; j < total_stages; ++j) {
+                                    base_img->stage_images.push_back(std::move(*assembled[j]));
+                                }
+                                base_img->is_immutable_base = true;
+                                base_img->nvme_key = hkey;
+                                nvme_mgr.enqueue_write(base_img, hkey, true);
+                                merkle_ring->mark_captured(k64, strata::program::conv_cache::kMerkleFlagCapturedRam);
+                            }
                         }
                         return true;
                     };
