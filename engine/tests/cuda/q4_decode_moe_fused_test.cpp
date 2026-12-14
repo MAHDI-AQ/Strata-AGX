@@ -301,7 +301,7 @@ void verify_case(const Pair& pr, const ExpertPool& pool, int T, int E, const std
     int64_t bit_diff_m2_16 = 0, elems_m2_16 = 0;
     for (int e = 0; e < E; ++e) {
         const int m_e = h_off[(size_t) e + 1] - h_off[(size_t) e];
-        if (m_e >= 2 && m_e <= 16) {
+        if (m_e >= 1 && m_e <= 64) {
             for (int r = h_off[(size_t) e]; r < h_off[(size_t) e + 1]; ++r) {
                 for (int c = 0; c < N; ++c) {
                     const size_t idx = (size_t) r * N + c;
@@ -319,7 +319,7 @@ void verify_case(const Pair& pr, const ExpertPool& pool, int T, int E, const std
     const std::vector<float> got2 = run_fused(pool, E, rows, scratch.p, xa_dev.p, x16_dev.as<uint16_t>(),
                                               src_dev.as<int32_t>(), ha16_dev.p, h16_bytes, dm_dev.as<float>(), s);
     const DiffStats st2 = compare_vecs(ref, got2);
-    std::printf("  [PARITY] %-16s %-14s T=%-3d E=%-3d m1(max=%.2e rms=%.2e m2_16_bdiff=%lld/%lld) m2(max=%.2e rms=%.2e) nans=%d\n",
+    std::printf("  [PARITY] %-16s %-14s T=%-3d E=%-3d m1(max=%.2e rms=%.2e m1_64_bdiff=%lld/%lld) m2(max=%.2e rms=%.2e) nans=%d\n",
                 pr.name, label, T, E, st.max_abs, st.rel_rms, (long long) bit_diff_m2_16, (long long) elems_m2_16,
                 st2.max_abs, st2.rel_rms, st.nans + st2.nans);
     if (st.nans != 0 || st.max_abs > 1e-4 || st.rel_rms > 1e-4) {

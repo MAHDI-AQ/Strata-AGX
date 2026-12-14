@@ -1805,9 +1805,17 @@ native_f16a_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, con
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int2 tl = tb.tiles[t0 + w / NFB];
         const int fb = w % NFB, e = tl.x, row0 = tl.y;
+        int sk_mask = 31;
         if constexpr (EXACT_SMALLM) {
             const int m_exp = tb.off[e + 1] - tb.off[e];
-            if (m_exp < 2 || m_exp > 16) continue;
+            if (m_exp < 2) continue;
+            if constexpr (GU) {
+                // Match cuBLAS sm_89 CUBLAS_COMPUTE_32F split-K accumulation order:
+                // M in [2,16]: splitK=1 (no flush); M in [17,32]: splitK=8 (every 4 stages = 256 cols);
+                // M >= 33: splitK=4 (every 8 stages = 512 cols). Down (K=512) uses splitK=1 for all M>=2.
+                if (m_exp >= 33) sk_mask = 7;
+                else if (m_exp >= 17) sk_mask = 3;
+            }
         }
         const int nrows = min(TR, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
@@ -1884,6 +1892,17 @@ native_f16a_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, con
             for (int n = 0; n < 2; ++n)
 #pragma unroll
                 for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
+        float tot[4][2][4];
+        if constexpr (EXACT_SMALLM && GU) {
+            if (sk_mask < 31) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int n = 0; n < 2; ++n)
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) tot[i][n][q] = 0.0f;
+            }
+        }
 
         for (int s = 0; s < NS; ++s) {
             cp_wait<AST - 2>();
@@ -1906,6 +1925,19 @@ native_f16a_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, con
                         ldsm4(a, W + a_off + 16 * i * WLDH + 32 * kk);
                         mma16h(acc[i][0], a, bv[0], bv[1]);
                         if (on1) mma16h(acc[i][1], a, bv[2], bv[3]);
+                    }
+                }
+                if constexpr (EXACT_SMALLM && GU) {
+                    if (sk_mask < 31 && ((s & sk_mask) == sk_mask)) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+#pragma unroll
+                            for (int n = 0; n < 2; ++n)
+#pragma unroll
+                                for (int q = 0; q < 4; ++q) {
+                                    tot[i][n][q] += acc[i][n][q];
+                                    acc[i][n][q] = 0.0f;
+                                }
                     }
                 }
             }
@@ -1931,7 +1963,8 @@ native_f16a_kernel(const WideBatch b, const NativeGeom geo, const Tables tb, con
                             uint16_t* oh = out + (size_t) (row0 + r) * D_ROWS_K + (WR / 2) * fb + 32 * wf + g;
 #pragma unroll
                             for (int i = 0; i < 4; ++i) {
-                                const float gt = acc[i][n][c], up = acc[i][n][2 + c];
+                                const float gt = (EXACT_SMALLM && sk_mask < 31) ? tot[i][n][c] : acc[i][n][c];
+                                const float up = (EXACT_SMALLM && sk_mask < 31) ? tot[i][n][2 + c] : acc[i][n][2 + c];
                                 const float hv = (EXACT_SMALLM ? __fdiv_rn(gt, 1.0f + __expf(-gt)) : (gt / (1.0f + expf(-gt)))) * up;
                                 oh[8 * i] = __half_as_ushort(__float2half(isfinite(hv) ? fminf(fmaxf(hv, -65504.0f), 65504.0f) : 0.0f));
                             }
@@ -2775,9 +2808,10 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
 //   all K = D_ROWS_K on Down); handles arbitrary nrows up to kTileRows (64) via outer BM-chunk loop with L1 reuse.
 // - __launch_bounds__(256, 2) guarantees 0 spills across all 5 signed IQ formats on sm_86/sm_89.
 __host__ __device__ constexpr size_t q4_f16a_smallm_smem_bytes(int t) {
-    // BM = 8 rows: GU double-buffered (2 x 8 x 256 half = 8192 B), Down full K (8 x D_ROWS_K half = 8192 B for K=512).
+    // Max of BM=8 rows (8 x max(512, D_ROWS_K) half = 8192 B) and M==1 exact (512 act + 8 warps x 512 weight half = 9216 B) + codebook.
     constexpr size_t kActCols = 512 > D_ROWS_K ? 512 : D_ROWS_K;
-    return (size_t) 8 * kActCols * sizeof(uint16_t) + (size_t) grid_bytes(t);
+    constexpr size_t kDataHalfs = (8 * kActCols) > (512 + 8 * 512) ? (8 * kActCols) : (512 + 8 * 512);
+    return kDataHalfs * sizeof(uint16_t) + (size_t) grid_bytes(t);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -2871,6 +2905,79 @@ __device__ __forceinline__ void q4_smallm_dot8_pair(const float (&w0)[8],
     a0 = fmaf(w0[7], xf.y, a0); a1 = fmaf(w1[7], xf.y, a1);
 }
 
+__device__ __forceinline__ uint4 q4_i8x8_to_h8(uint32_t q0, uint32_t q1, float sc) {
+    constexpr float kBias = 8388736.0f;
+    const uint32_t u0 = q0 ^ 0x80808080u;
+    const uint32_t u1 = q1 ^ 0x80808080u;
+    const __half2 h0 = __floats2half2_rn(
+        (__uint_as_float(__byte_perm(u0, 0x4B000000u, 0x7650u)) - kBias) * sc,
+        (__uint_as_float(__byte_perm(u0, 0x4B000000u, 0x7651u)) - kBias) * sc);
+    const __half2 h1 = __floats2half2_rn(
+        (__uint_as_float(__byte_perm(u0, 0x4B000000u, 0x7652u)) - kBias) * sc,
+        (__uint_as_float(__byte_perm(u0, 0x4B000000u, 0x7653u)) - kBias) * sc);
+    const __half2 h2 = __floats2half2_rn(
+        (__uint_as_float(__byte_perm(u1, 0x4B000000u, 0x7650u)) - kBias) * sc,
+        (__uint_as_float(__byte_perm(u1, 0x4B000000u, 0x7651u)) - kBias) * sc);
+    const __half2 h3 = __floats2half2_rn(
+        (__uint_as_float(__byte_perm(u1, 0x4B000000u, 0x7652u)) - kBias) * sc,
+        (__uint_as_float(__byte_perm(u1, 0x4B000000u, 0x7653u)) - kBias) * sc);
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                      *reinterpret_cast<const uint32_t*>(&h1),
+                      *reinterpret_cast<const uint32_t*>(&h2),
+                      *reinterpret_cast<const uint32_t*>(&h3));
+}
+
+template <int WT>
+__device__ __forceinline__ uint4 q4_smallm_decode_8_h8(const uint8_t* __restrict__ bp, int lane,
+                                                       const uint8_t* __restrict__ sgrid) {
+    const int ib = lane >> 2;
+    const int sub8 = lane & 3;
+    const float d = half_at(ld16(bp));
+    uint32_t q0 = 0, q1 = 0;
+    float sc = 0.0f;
+    if constexpr (WT == T_IQ3_XXS) {
+        const uint32_t qs16 = ld16(bp + 2 + 2 * lane);
+        const uint32_t aux = ld32(bp + 66 + 4 * ib);
+        const uint32_t* g = (const uint32_t*) sgrid;
+        signed8(g[qs16 & 255u], g[qs16 >> 8], unpack_ksigns(aux >> (7 * sub8)), q0, q1);
+        sc = d * (float) (2 * (aux >> 28) + 1) * 0.25f;
+    } else if constexpr (WT == T_IQ3_S) {
+        const uint32_t qs16 = ld16(bp + 2 + 2 * lane);
+        const uint32_t qh = (uint32_t) bp[66 + ib];
+        const uint32_t sg = (uint32_t) bp[74 + lane];
+        const uint32_t sc4 = ((uint32_t) bp[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15u;
+        const uint32_t* g = (const uint32_t*) sgrid;
+        const uint32_t i0 = (qs16 & 255u) | ((qh << (8 - 2 * sub8)) & 256u);
+        const uint32_t i1 = (qs16 >> 8) | ((qh << (7 - 2 * sub8)) & 256u);
+        signed8(g[i0], g[i1], sg * 0x01010101u, q0, q1);
+        sc = d * (float) (1 + 2 * sc4);
+    } else if constexpr (WT == T_IQ2_XXS) {
+        const uint32_t idx = (uint32_t) bp[2 + 8 * ib + sub8];
+        const uint32_t aux = ld32(bp + 6 + 8 * ib);
+        const uint2 e = ((const uint2*) sgrid)[idx];
+        signed8(e.x, e.y, unpack_ksigns(aux >> (7 * sub8)), q0, q1);
+        sc = d * (float) ((aux >> 27) | 1u) * 0.125f;
+    } else if constexpr (WT == T_IQ2_XS) {
+        const uint32_t c = ld16(bp + 2 + 2 * lane);
+        const uint32_t sc_b = (uint32_t) bp[66 + ib];
+        const uint2 e = ((const uint2*) sgrid)[c & 511u];
+        signed8(e.x, e.y, unpack_ksigns(c >> 9), q0, q1);
+        const uint32_t sc4 = (sub8 >= 2) ? ((sc_b >> 4) & 15u) : (sc_b & 15u);
+        sc = d * (float) (2 * sc4 + 1) * 0.125f;
+    } else {
+        static_assert(WT == T_IQ2_S, "signed IQ small-M formats");
+        const uint32_t qs8 = (uint32_t) bp[2 + lane];
+        const uint32_t sg8 = (uint32_t) bp[34 + lane];
+        const uint32_t qh = (uint32_t) bp[66 + ib];
+        const uint32_t sc_b = (uint32_t) bp[74 + ib];
+        const uint2 e = ((const uint2*) sgrid)[qs8 | ((qh << (8 - 2 * sub8)) & 0x300u)];
+        signed8(e.x, e.y, sg8 * 0x01010101u, q0, q1);
+        const uint32_t sc4 = (sub8 >= 2) ? ((sc_b >> 4) & 15u) : (sc_b & 15u);
+        sc = d * (float) (2 * sc4 + 1) * 0.125f;
+    }
+    return q4_i8x8_to_h8(q0, q1, sc);
+}
+
 __device__ __forceinline__ float q4_warp_sum(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
@@ -2895,7 +3002,8 @@ native_f16a_smallm_kernel(const WideBatch b, const NativeGeom geo, const Tables 
         constexpr int NSB = (GU ? GU_ROWS_K : D_ROWS_K) / 256;
         constexpr int BS = block_bytes(WT);
         constexpr size_t kActCols = 512 > D_ROWS_K ? 512 : D_ROWS_K;
-        constexpr size_t kActBytes = (size_t) BM * kActCols * sizeof(uint16_t);
+        constexpr size_t kDataHalfs = (BM * kActCols) > (512 + NW * 512) ? (BM * kActCols) : (512 + NW * 512);
+        constexpr size_t kActBytes = kDataHalfs * sizeof(uint16_t);
 
         const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
         if ((int) blockIdx.x >= nwork) return;
@@ -2917,7 +3025,134 @@ native_f16a_smallm_kernel(const WideBatch b, const NativeGeom geo, const Tables 
             const int fb = w % NFB, e = tl.x, row0 = tl.y;
             if (m_filter == 1) {
                 const int m_exp = tb.off[e + 1] - tb.off[e];
-                if (m_exp >= 2 && m_exp <= 16) continue;
+                if (m_exp != 1) continue;
+                // 0-ULP bit-exact M==1 GEMV matching cuBLAS sm_89 CUBLAS_COMPUTE_32F:
+                // - GU (N=1024, K=2048): 16-lane strided (k = lk + 16*j), 4-step half-warp tree reduce (s=8,4,2,1).
+                //   Lanes 0..15 accumulate gate, lanes 16..31 accumulate up in parallel (100% warp utilization).
+                // - Down (N=2048, K=512): 32-lane contiguous (k = 16*lane + 0..15), 5-step warp tree reduce (s=16..1).
+                const uint8_t* blob = b.blob[e - b.e0];
+                uint16_t* w_sm = act_sm + 512 + (size_t) warp * 512;
+                if constexpr (GU) {
+                    const int f0 = fb * (2 * NW) + 2 * warp;
+                    const uint8_t* wg0 = blob + (size_t) f0 * geo.gu_row;
+                    const uint8_t* wg1 = wg0 + geo.gu_row;
+                    const uint8_t* wu0 = wg0 + geo.up_off;
+                    const uint8_t* wu1 = wg1 + geo.up_off;
+                    if (lane == 0) { pf_l2(wg0); pf_l2(wu0); pf_l2(wg1); pf_l2(wu1); }
+                    const uint16_t* pA = (warp == 0) ? (act + (size_t) src[row0] * GU_ROWS_K + 8 * lane) : nullptr;
+                    if (need_sync) __syncthreads();
+                    need_sync = true;
+                    if (pA != nullptr) cp16(act_sm + 8 * lane, pA);
+                    cp_commit();
+                    const int lk = lane & 15;
+                    const int is_up = lane >> 4;
+                    float v0 = 0.0f, v1 = 0.0f;
+                    for (int sb = 0; sb < NSB; ++sb) {
+                        cp_wait<0>();
+                        __syncthreads();
+                        if (sb + 1 < NSB) {
+                            if (pA != nullptr) cp16(act_sm + (size_t) ((sb + 1) & 1) * 256 + 8 * lane, pA + (sb + 1) * 256);
+                            cp_commit();
+                        }
+                        if (lane == 0 && sb + 2 < NSB) {
+                            const size_t pf_off = (size_t) (sb + 2) * BS;
+                            pf_l2(wg0 + pf_off); pf_l2(wu0 + pf_off); pf_l2(wg1 + pf_off); pf_l2(wu1 + pf_off);
+                        }
+                        const size_t sb_off = (size_t) sb * BS;
+                        const uint16_t* a_sb = act_sm + (size_t) (sb & 1) * 256;
+                        const uint16_t* wp = w_sm + (size_t) is_up * 256;
+                        *(uint4*) (w_sm + 8 * lane) = q4_smallm_decode_8_h8<WT>(wg0 + sb_off, lane, sgrid_sm);
+                        *(uint4*) (w_sm + 256 + 8 * lane) = q4_smallm_decode_8_h8<WT>(wu0 + sb_off, lane, sgrid_sm);
+                        __syncwarp();
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            const int idx = j * 16 + lk;
+                            v0 = fmaf(__half2float(__ushort_as_half(wp[idx])),
+                                      __half2float(__ushort_as_half(a_sb[idx])), v0);
+                        }
+                        __syncwarp();
+                        *(uint4*) (w_sm + 8 * lane) = q4_smallm_decode_8_h8<WT>(wg1 + sb_off, lane, sgrid_sm);
+                        *(uint4*) (w_sm + 256 + 8 * lane) = q4_smallm_decode_8_h8<WT>(wu1 + sb_off, lane, sgrid_sm);
+                        __syncwarp();
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            const int idx = j * 16 + lk;
+                            v1 = fmaf(__half2float(__ushort_as_half(wp[idx])),
+                                      __half2float(__ushort_as_half(a_sb[idx])), v1);
+                        }
+                        __syncwarp();
+                    }
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) {
+                        v0 += __shfl_down_sync(0xffffffffu, v0, off, 16);
+                        v1 += __shfl_down_sync(0xffffffffu, v1, off, 16);
+                    }
+                    const float up0 = __shfl_sync(0xffffffffu, v0, 16);
+                    const float up1 = __shfl_sync(0xffffffffu, v1, 16);
+                    if (lane == 0) {
+                        const float hv0 = __fdiv_rn(v0, 1.0f + __expf(-v0)) * up0;
+                        const float hv1 = __fdiv_rn(v1, 1.0f + __expf(-v1)) * up1;
+                        const __half2 h2 = __floats2half2_rn(
+                            isfinite(hv0) ? fminf(fmaxf(hv0, -65504.0f), 65504.0f) : 0.0f,
+                            isfinite(hv1) ? fminf(fmaxf(hv1, -65504.0f), 65504.0f) : 0.0f);
+                        *(uint32_t*) (out + (size_t) row0 * D_ROWS_K + f0) = *reinterpret_cast<const uint32_t*>(&h2);
+                    }
+                } else {
+                    const int r0_out = fb * (4 * NW) + 4 * warp;
+                    const uint8_t* wd0 = blob + geo.down_off + (size_t) r0_out * geo.d_row;
+                    const uint8_t* wd1 = wd0 + geo.d_row;
+                    const uint8_t* wd2 = wd1 + geo.d_row;
+                    const uint8_t* wd3 = wd2 + geo.d_row;
+                    if (lane == 0) { pf_l2(wd0); pf_l2(wd1); pf_l2(wd2); pf_l2(wd3); }
+                    if (need_sync) __syncthreads();
+                    need_sync = true;
+                    if (warp == 0) {
+                        const uint16_t* pA = act + (size_t) row0 * D_ROWS_K + 8 * lane;
+#pragma unroll
+                        for (int sb = 0; sb < NSB; ++sb)
+                            cp16(act_sm + sb * 256 + 8 * lane, pA + sb * 256);
+                    }
+                    cp_commit();
+                    cp_wait<0>();
+                    __syncthreads();
+                    const uint4 a0v = *(const uint4*) (act_sm + 16 * lane);
+                    const uint4 a1v = *(const uint4*) (act_sm + 16 * lane + 8);
+                    auto dot_row_exact = [&](const uint8_t* wd) -> float {
+                        *(uint4*) (w_sm + 8 * lane) = q4_smallm_decode_8_h8<WT>(wd, lane, sgrid_sm);
+                        *(uint4*) (w_sm + 256 + 8 * lane) = q4_smallm_decode_8_h8<WT>(wd + BS, lane, sgrid_sm);
+                        __syncwarp();
+                        const uint4 w0v = *(const uint4*) (w_sm + 16 * lane);
+                        const uint4 w1v = *(const uint4*) (w_sm + 16 * lane + 8);
+                        float acc = 0.0f;
+                        auto acc_u4 = [&](const uint4& wv, const uint4& av) {
+                            const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&wv.x));
+                            const float2 af0 = __half22float2(*reinterpret_cast<const __half2*>(&av.x));
+                            acc = fmaf(wf0.x, af0.x, acc); acc = fmaf(wf0.y, af0.y, acc);
+                            const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&wv.y));
+                            const float2 af1 = __half22float2(*reinterpret_cast<const __half2*>(&av.y));
+                            acc = fmaf(wf1.x, af1.x, acc); acc = fmaf(wf1.y, af1.y, acc);
+                            const float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&wv.z));
+                            const float2 af2 = __half22float2(*reinterpret_cast<const __half2*>(&av.z));
+                            acc = fmaf(wf2.x, af2.x, acc); acc = fmaf(wf2.y, af2.y, acc);
+                            const float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&wv.w));
+                            const float2 af3 = __half22float2(*reinterpret_cast<const __half2*>(&av.w));
+                            acc = fmaf(wf3.x, af3.x, acc); acc = fmaf(wf3.y, af3.y, acc);
+                        };
+                        acc_u4(w0v, a0v);
+                        acc_u4(w1v, a1v);
+                        const float res = q4_warp_sum(acc);
+                        __syncwarp();
+                        return res;
+                    };
+                    const float r0 = dot_row_exact(wd0);
+                    const float r1 = dot_row_exact(wd1);
+                    const float r2 = dot_row_exact(wd2);
+                    const float r3 = dot_row_exact(wd3);
+                    if (lane == 0) {
+                        *(float4*) (dm + (size_t) row0 * D_ROWS_N + r0_out) = make_float4(r0, r1, r2, r3);
+                    }
+                }
+                continue;
             }
             const int nrows = min(kTileRows, tb.off[e + 1] - row0);
             const uint8_t* blob = b.blob[e - b.e0];
@@ -5611,7 +5846,9 @@ template <int T, bool GU>
 void launch_f16a(unsigned grid, const WideBatch& b, const NativeGeom& g, const Tables& tb, const uint16_t* act,
                  const int32_t* src, uint16_t* out, float* dm, cudaStream_t s, int f16a_mode = 0, unsigned grid2 = 0) {
 #if STRATA_PF_WIDE_PARAMS
-    if (f16a_mode == 5) {
+    if (f16a_mode == 6) {
+        native_f16a_smallm_kernel<T, GU><<<grid, 256, q4_f16a_smallm_smem_bytes(T), s>>>(b, g, tb, act, src, out, dm, 1);
+    } else if (f16a_mode == 5) {
         native_f16a_kernel<T, GU, true><<<grid, 256, q4_f16a_smem_bytes(T), s>>>(b, g, tb, act, src, out, dm);
         native_f16a_smallm_kernel<T, GU><<<grid2, 256, q4_f16a_smallm_smem_bytes(T), s>>>(b, g, tb, act, src, out, dm, 1);
     } else if (f16a_mode == 4)
@@ -6328,6 +6565,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                          iq_down_format(g.gu_type) && iq_down_format(g.d_type) &&
                          g_q4_f16a_x16 != nullptr &&
                          g_q4_f16a_h_bytes >= (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t);
+    if (q4_decode_moe_fused_iq() && !f16a_ok && iq_down_format(g.gu_type) && iq_down_format(g.d_type)) {
+        int dev_id = -1;
+        (void) cudaGetDevice(&dev_id);
+        std::fprintf(stderr,
+                     "[QWEN4-MOE-F16A-FALLBACK] batch dev=%d n=%lld gu=%d d=%d x16=%p h_bytes=%zu need=%zu occ=%d/%d/%d\n",
+                     dev_id, (long long) n, g.gu_type, g.d_type, g_q4_f16a_x16, g_q4_f16a_h_bytes,
+                     (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t),
+                     d.occ_f16a, d.occ_f16a_smallm, d.occ_f16a_exact);
+    }
     const bool use_wide = f16a_ok || (d.occ_nt > 0 && (!iq_down_format(g.d_type) || (q4_iq_down_nt256(g.d_type) && d.occ_nt_iq_down > 0))) || d.ws;
     if (use_wide) {
 #else
@@ -6503,10 +6749,21 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     g_dm16_used = false;
     if constexpr (kKqDownGeo) {
-        if ((q4_pf_moe_grouped() || q4_decode_moe_fused_iq()) && (d.occ_f16a > 0 || d.occ_f16a_smallm > 0) && !d.ws &&
+        const bool f16a_ok =
+            (q4_pf_moe_grouped() || q4_decode_moe_fused_iq()) && (d.occ_f16a > 0 || d.occ_f16a_smallm > 0) && !d.ws &&
             iq_down_format(g.gu_type) && iq_down_format(g.d_type) &&
             g_q4_f16a_x16 != nullptr &&
-            g_q4_f16a_h_bytes >= (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t)) {
+            g_q4_f16a_h_bytes >= (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t);
+        if (q4_decode_moe_fused_iq() && !f16a_ok && iq_down_format(g.gu_type) && iq_down_format(g.d_type)) {
+            int dev_id = -1;
+            (void) cudaGetDevice(&dev_id);
+            std::fprintf(stderr,
+                         "[QWEN4-MOE-F16A-FALLBACK] wide dev=%d n=%lld gu=%d d=%d x16=%p h_bytes=%zu need=%zu ws=%d occ=%d/%d/%d\n",
+                         dev_id, (long long) n, g.gu_type, g.d_type, g_q4_f16a_x16, g_q4_f16a_h_bytes,
+                         (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t), (int) d.ws,
+                         d.occ_f16a, d.occ_f16a_smallm, d.occ_f16a_exact);
+        }
+        if (f16a_ok) {
             const cudaStream_t sf = (cudaStream_t) stream;
             const Tables tbf = tables(const_cast<void*>(scratch), n_expert);
             const int64_t tilesf = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
@@ -6519,8 +6776,8 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
             const int fast_env = large_t ? q4_pf_f16a_fast() : 0;
             int f16a_mode = 0;
             if (smallm_on) {
-                if (dec_mode == 1 && !dec_m1_only && d.occ_f16a_exact > 0) {
-                    f16a_mode = 5;
+                if (dec_mode == 1) {
+                    f16a_mode = (!dec_m1_only && d.occ_f16a_exact > 0) ? 5 : 6;
                 } else {
                     f16a_mode = 4;
                 }
@@ -6533,18 +6790,18 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
             }
             auto pick_occ = [&](int wt, int gu_idx, int mode_sel) -> int {
                 if (wt >= 0 && wt < 64) {
-                    if (mode_sel == 4 && d.occ_f16a_smallm_type[wt][gu_idx] > 0) return d.occ_f16a_smallm_type[wt][gu_idx];
+                    if ((mode_sel == 4 || mode_sel == 6) && d.occ_f16a_smallm_type[wt][gu_idx] > 0) return d.occ_f16a_smallm_type[wt][gu_idx];
                     if (mode_sel == 3 && d.occ_f16a_i8tc_type[wt][gu_idx] > 0) return d.occ_f16a_i8tc_type[wt][gu_idx];
                     if (mode_sel == 2 && d.occ_f16a_fast_type[wt][gu_idx] > 0) return d.occ_f16a_fast_type[wt][gu_idx];
                     if (mode_sel == 1 && d.occ_f16a_opt_type[wt][gu_idx] > 0) return d.occ_f16a_opt_type[wt][gu_idx];
                 }
                 if (mode_sel == 5) return d.occ_f16a_exact;
-                return mode_sel == 4 ? d.occ_f16a_smallm : d.occ_f16a;
+                return (mode_sel == 4 || mode_sel == 6) ? d.occ_f16a_smallm : d.occ_f16a;
             };
             const int occ_gu_f = pick_occ(g.gu_type, 1, f16a_mode);
             const int occ_d_f = pick_occ(g.d_type, 0, f16a_mode);
-            const int64_t nfb_gu = f16a_mode == 4 ? (D_ROWS_K / 16) : (GU_ROWS_N / weight_rows(2));
-            const int64_t nfb_d = f16a_mode == 4 ? (D_ROWS_N / 32) : (D_ROWS_N / weight_rows(2));
+            const int64_t nfb_gu = (f16a_mode == 4 || f16a_mode == 6) ? (D_ROWS_K / 16) : (GU_ROWS_N / weight_rows(2));
+            const int64_t nfb_d = (f16a_mode == 4 || f16a_mode == 6) ? (D_ROWS_N / 32) : (D_ROWS_N / weight_rows(2));
             const unsigned g_gu_f = (unsigned) std::min<int64_t>(tilesf * nfb_gu, (int64_t) d.sms * occ_gu_f);
             const unsigned g_d_f = (unsigned) std::min<int64_t>(tilesf * nfb_d, (int64_t) d.sms * occ_d_f);
             const unsigned g_gu_sm = f16a_mode == 5
