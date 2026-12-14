@@ -461,6 +461,22 @@ inline bool qwen4_nan_flush_slot_running(bool active, bool pending_gpu) {
 inline bool qwen4_prefill_done_events_complete(int n_rec, size_t expected_stages, bool all_nonnull) {
     return all_nonnull && expected_stages > 0 && n_rec == static_cast<int>(expected_stages);
 }
+
+inline std::atomic<uint64_t>& qwen4_boot_prewarm_vram_slot(int dev) {
+    static std::atomic<uint64_t> slots[16]{};
+    return slots[(dev >= 0 && dev < 16) ? dev : 0];
+}
+
+inline uint64_t qwen4_boot_prewarm_vram_bytes(int dev) {
+    if (dev < 0 || dev >= 16) return 0;
+    return qwen4_boot_prewarm_vram_slot(dev).load(std::memory_order_relaxed);
+}
+
+inline void qwen4_add_boot_prewarm_vram_bytes(int dev, uint64_t delta) {
+    if (dev >= 0 && dev < 16 && delta > 0) {
+        qwen4_boot_prewarm_vram_slot(dev).fetch_add(delta, std::memory_order_relaxed);
+    }
+}
 #endif
 
 }  // namespace strata::core
