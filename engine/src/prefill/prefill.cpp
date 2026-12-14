@@ -5783,19 +5783,37 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     }
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
-    const bool single_chunk = is_first ? ((forced > 0 && !micro_chunked) ? forced_single : n <= C) : single_chunk_;
+    const int64_t merkle_first_T = (is_first && merkle_active)
+        ? merkle_next_run_chunk(pos0, n, C, merkle_chunk_tokens, merkle_semantic_roots,
+                                m.fused_bufs, stream_all_min(), tail_room())
+        : std::min(C, n);
+    const bool merkle_multi_chunk = is_first && merkle_active && (merkle_first_T < n);
+    const bool single_chunk = is_first ? (!merkle_multi_chunk && ((forced > 0 && !micro_chunked) ? forced_single : n <= C)) : single_chunk_;
     // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
     // pool would decide which experts the CPU computed (other bits) - timing, where the chunks are a function of n
-    const bool pipe_chunked = is_first ? (micro_chunked || (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T)))
+    const bool pipe_chunked = is_first ? ((merkle_multi_chunk && next_ != nullptr) || micro_chunked || (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T)))
                                                   : pipe_chunked_;
 #else
     const int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
+#ifdef STRATA_Q4_OPT
+    const int64_t merkle_first_T = (is_first && merkle_active)
+        ? merkle_next_run_chunk(pos0, n, C, merkle_chunk_tokens, merkle_semantic_roots,
+                                m.fused_bufs, stream_all_min(), tail_room())
+        : std::min(C, n);
+    const bool merkle_multi_chunk = is_first && merkle_active && (merkle_first_T < n);
+    const bool single_chunk = is_first ? (!merkle_multi_chunk && (forced > 0 ? forced_single : n <= C)) : single_chunk_;
+    // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
+    // pool would decide which experts the CPU computed (other bits) - timing, where the chunks are a function of n
+    const bool pipe_chunked = is_first ? ((merkle_multi_chunk && next_ != nullptr) || (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T)))
+                                                  : pipe_chunked_;
+#else
     const bool single_chunk = is_first ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
     // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
     // pool would decide which experts the CPU computed (other bits) - timing, where the chunks are a function of n
     const bool pipe_chunked = is_first ? (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T))
                                                   : pipe_chunked_;
+#endif
 #endif
 #ifdef STRATA_WITH_LOOP
     const bool helped = single_chunk && cyc_vis_ == nullptr && bind_stage_helper(n);
@@ -5837,8 +5855,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
+#ifdef STRATA_Q4_OPT
+    auto run_chunk_len = [&](int64_t off) -> int64_t {
+        const int64_t rem = n - off;
+        if (rem <= 0) return 0;
+        if (is_first && merkle_active) {
+            return merkle_next_run_chunk(pos0 + off, rem, C, merkle_chunk_tokens, merkle_semantic_roots,
+                                         m.fused_bufs, stream_all_min(), tail_room());
+        }
+        return std::min(C, rem);
+    };
+    auto ple_gather = [&m, &ss, tokens, prev0](int64_t c0, int64_t T, int buf, std::string& e) -> bool {
+#else
     auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
         const int64_t T = std::min(C, n - c0);
+#endif
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -5907,9 +5938,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     bool chunk_think_state = loop_cd_in_thinking_;
 #endif
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    int64_t step_T_prev = C;
-    for (int64_t c0 = 0; c0 < n; c0 += step_T_prev) {
+#ifdef STRATA_Q4_OPT
+    for (int64_t c0 = 0, step_T = 0; c0 < n; c0 += step_T) {
 #else
     for (int64_t c0 = 0; c0 < n; c0 += C) {
 #endif
@@ -5930,11 +5960,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::fflush(stderr);
         }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        const int64_t merkle_T = run_chunk_len(c0);
         const int64_t T = (adaptive_byield && micro_chunked && is_first)
-            ? resolve_adaptive_chunk_step(n - c0, C, base_C)
-            : std::min(C, n - c0);
-        step_T_prev = T;
+            ? resolve_adaptive_chunk_step(n - c0, merkle_T, base_C)
+            : merkle_T;
+        step_T = T;
         const int64_t p0 = pos0 + c0;
+#elif defined(STRATA_Q4_OPT)
+        step_T = run_chunk_len(c0);
+        const int64_t T = step_T, p0 = pos0 + c0;
 #else
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
 #endif
@@ -6536,11 +6570,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
+#ifdef STRATA_Q4_OPT
+        if (ple_on && !ple_next.valid())
+            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, T, b = ple_buf] {
+                strata::aux_cpus::pin_current_thread();
+                return ple_gather(c0, T, b, ple_next_err);
+            });
+#else
         if (ple_on && !ple_next.valid())
             ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
                 strata::aux_cpus::pin_current_thread();
                 return ple_gather(c0, b, ple_next_err);
             });
+#endif
         bool ple_pending = ple_on;
         // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
         auto ple_land = [&]() -> bool {
@@ -6610,6 +6652,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
             }
 #endif
+#ifdef STRATA_Q4_OPT
+            if (c0 + T < n) {
+                // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
+                if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
+                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                const int64_t c1 = c0 + T;
+                const int64_t T1 = run_chunk_len(c1);
+                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1, T1, b = ple_buf ^ 1] {
+                    strata::aux_cpus::pin_current_thread();
+                    return ple_gather(c1, T1, b, ple_next_err);
+                });
+            }
+#else
             if (c0 + C < n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
                 if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
@@ -6621,6 +6678,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return ple_gather(c1, b, ple_next_err);
                 });
             }
+#endif
             ple_buf ^= 1;
             stats_.ms_ple += ms_since(tp);
             return true;
@@ -13604,6 +13662,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             for (int64_t p0s = 0; p0s < segs[si].n; p0s += S) {
                 const int64_t piece = std::min(S, segs[si].n - p0s);
 #endif
+#endif
                 if (!cur.empty() && cur_rows + piece > S) {
                     supers_own.push_back(std::move(cur));
                     cur.clear();
@@ -16352,32 +16411,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         }
                     }
                 }
-#else
-#ifdef STRATA_Q4_OPT
-                const bool lm_merkle_active = merkle_cache_enabled() && static_cast<bool>(on_merkle_boundary);
-                if ((on_stage_chunk || lm_merkle_active) && last_seg0 >= 0) {
-                    if (cudaStreamSynchronize(cs) != cudaSuccess) {
-                        err = std::string("prefill (layer-major): the layer split's hand-off: ") +
-                              cudaGetErrorString(cudaGetLastError());
-                        return false;
-                    }
-                    const int64_t mdone = segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T;
-                    if (on_stage_chunk && !on_stage_chunk(mdone, err))
-                        return false;
-                    if (lm_merkle_active) {
-                        const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
-                        bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
-                        if (!at_boundary && !merkle_semantic_roots.empty()) {
-                            for (int64_t sr : merkle_semantic_roots)
-                                if (sr == mdone) { at_boundary = true; break; }
-                        }
-                        if (at_boundary) {
-                            const bool fbit = inflight_base_capture != nullptr &&
-                                              inflight_base_capture->exchange(false, std::memory_order_acq_rel);
-                            if (!on_merkle_boundary(mdone, fbit, err)) return false;
-                        }
-                    }
-                }
                 if (noblock_sync) {
                     // Join only the 3-super-chunk-old future on this ring slot; no immediate next_run_.get() stall!
                     if (lb.lm_ring_next_run[lm_out_slot].valid()) {
@@ -16443,6 +16476,32 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                 }
 #else
+#ifdef STRATA_Q4_OPT
+                const bool lm_merkle_active = merkle_cache_enabled() && static_cast<bool>(on_merkle_boundary);
+                if ((on_stage_chunk || lm_merkle_active) && last_seg0 >= 0) {
+                    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                        err = std::string("prefill (layer-major): the layer split's hand-off: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    const int64_t mdone = segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T;
+                    if (on_stage_chunk && !on_stage_chunk(mdone, err))
+                        return false;
+                    if (lm_merkle_active) {
+                        const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
+                        bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
+                        if (!at_boundary && !merkle_semantic_roots.empty()) {
+                            for (int64_t sr : merkle_semantic_roots)
+                                if (sr == mdone) { at_boundary = true; break; }
+                        }
+                        if (at_boundary) {
+                            const bool fbit = inflight_base_capture != nullptr &&
+                                              inflight_base_capture->exchange(false, std::memory_order_acq_rel);
+                            if (!on_merkle_boundary(mdone, fbit, err)) return false;
+                        }
+                    }
+                }
+#else
                 if (on_stage_chunk && last_seg0 >= 0) {
                     if (cudaStreamSynchronize(cs) != cudaSuccess) {
                         err = std::string("prefill (layer-major): the layer split's hand-off: ") +
@@ -16452,6 +16511,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (!on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err))
                         return false;
                 }
+#endif
                 if (next_run_.valid() && !next_run_.get()) {
                     err = next_err_;
                     return false;

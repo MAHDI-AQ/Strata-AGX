@@ -257,7 +257,99 @@ int main() {
             std::fprintf(stderr, "F5 FAIL: semantic root {512} super split mismatch (hits=%zu)\n", hits.size());
             return 1;
         }
-        std::printf("F5 lm_run Merkle super-chunk split (4608/5000/resumed/small-S/semantic): PASS\n");
+        std::printf("F5a lm_run Merkle super-chunk split (4608/5000/resumed/small-S/semantic): PASS\n");
+
+        // F5b: Verify Prefill::merkle_next_run_chunk for Prefill::run_impl across cold/resumed/PP4 C
+        // geometries and fused_bufs tail-room safety (prefill.cpp:5768).
+        auto collect_run = [](int64_t pos0, int64_t n, int64_t C, int64_t mstep,
+                              const std::vector<int64_t>& roots,
+                              bool fused_bufs, int64_t stream_all_min_tok, int64_t tail_room_tok,
+                              std::vector<int64_t>& chunks,
+                              std::vector<int64_t>& ends,
+                              std::vector<int64_t>& hits) {
+            chunks.clear();
+            ends.clear();
+            hits.clear();
+            for (int64_t c0 = 0; c0 < n; ) {
+                const int64_t T = strata::prefill::Prefill::merkle_next_run_chunk(
+                    pos0 + c0, n - c0, C, mstep, roots, fused_bufs, stream_all_min_tok, tail_room_tok);
+                if (T <= 0 || T > C || T > n - c0) {
+                    std::fprintf(stderr, "F5b FAIL: invalid run chunk T=%lld (C=%lld rem=%lld)\n",
+                                 (long long) T, (long long) C, (long long) (n - c0));
+                    std::exit(1);
+                }
+                if (fused_bufs && T < stream_all_min_tok && T > tail_room_tok) {
+                    std::fprintf(stderr, "F5b FAIL: fused_bufs tail-room violation T=%lld (min=%lld tail=%lld)\n",
+                                 (long long) T, (long long) stream_all_min_tok, (long long) tail_room_tok);
+                    std::exit(1);
+                }
+                chunks.push_back(T);
+                c0 += T;
+                const int64_t mdone = pos0 + c0;
+                ends.push_back(mdone);
+                if (strata::prefill::Prefill::merkle_is_boundary(mdone, mstep, roots)) hits.push_back(mdone);
+            }
+        };
+        std::vector<int64_t> chunks;
+        // 1) Cold 2048 < n <= 4096 (n=3500, C=4096) -> splits [2048, 1452], single_chunk must be false, hits [2048]
+        collect_run(0, 3500, 4096, 2048, {}, false, 0, 0, chunks, ends, hits);
+        if (chunks != std::vector<int64_t>({2048, 1452}) ||
+            ends != std::vector<int64_t>({2048, 3500}) ||
+            hits != std::vector<int64_t>({2048}) ||
+            !(chunks.front() < 3500)) {
+            std::fprintf(stderr, "F5b FAIL: n=3500/C=4096 mismatch (hits=%zu)\n", hits.size());
+            return 1;
+        }
+        // 2) Default PP4 n=4608, C=2304 -> [2048, 2048, 512], hits [2048, 4096]
+        collect_run(0, 4608, 2304, 2048, {}, false, 0, 0, chunks, ends, hits);
+        if (chunks != std::vector<int64_t>({2048, 2048, 512}) ||
+            ends != std::vector<int64_t>({2048, 4096, 4608}) ||
+            hits != std::vector<int64_t>({2048, 4096})) {
+            std::fprintf(stderr, "F5b FAIL: n=4608/C=2304 mismatch (hits=%zu)\n", hits.size());
+            return 1;
+        }
+        // 3) Default PP4 n=5000, C=2560 -> [2048, 2048, 904], hits [2048, 4096]
+        collect_run(0, 5000, 2560, 2048, {}, false, 0, 0, chunks, ends, hits);
+        if (chunks != std::vector<int64_t>({2048, 2048, 904}) ||
+            ends != std::vector<int64_t>({2048, 4096, 5000}) ||
+            hits != std::vector<int64_t>({2048, 4096})) {
+            std::fprintf(stderr, "F5b FAIL: n=5000/C=2560 mismatch (hits=%zu)\n", hits.size());
+            return 1;
+        }
+        // 4) Resumed pos0=517, n=5000, C=2048 -> [1531, 2048, 1421], ends [2048, 4096, 5517], hits [2048, 4096]
+        collect_run(517, 5000, 2048, 2048, {}, false, 0, 0, chunks, ends, hits);
+        if (chunks != std::vector<int64_t>({1531, 2048, 1421}) ||
+            ends != std::vector<int64_t>({2048, 4096, 5517}) ||
+            hits != std::vector<int64_t>({2048, 4096})) {
+            std::fprintf(stderr, "F5b FAIL: resumed pos0=517/n=5000/C=2048 mismatch (hits=%zu)\n", hits.size());
+            return 1;
+        }
+        // 5a) fused_bufs safety: cand=1531 violates tail_room=1024 (< stream_all_min=2048) -> refuses shrink, stays safe
+        collect_run(517, 5000, 2048, 2048, {}, true, 2048, 1024, chunks, ends, hits);
+        if (chunks != std::vector<int64_t>({2048, 2048, 904})) {
+            std::fprintf(stderr, "F5b FAIL: fused_bufs cand rejection mismatch (chunks=%zu)\n", chunks.size());
+            return 1;
+        }
+        // 5b) fused_bufs safety: n=3500/C=4096 tail=1452 violates tail_room=1024 (< stream_all_min=2048) -> stays [3500]
+        collect_run(0, 3500, 4096, 2048, {}, true, 2048, 1024, chunks, ends, hits);
+        if (chunks != std::vector<int64_t>({3500})) {
+            std::fprintf(stderr, "F5b FAIL: fused_bufs tail rejection mismatch (chunks=%zu)\n", chunks.size());
+            return 1;
+        }
+        // 5c) fused_bufs safety: multi-chunk tail trap n=5050/C=2560 (min=1024, tail=400) -> stays [2560, 2490]
+        collect_run(0, 5050, 2560, 2048, {}, true, 1024, 400, chunks, ends, hits);
+        if (chunks != std::vector<int64_t>({2560, 2490})) {
+            std::fprintf(stderr, "F5b FAIL: fused_bufs multi-chunk tail trap mismatch (chunks=%zu)\n", chunks.size());
+            return 1;
+        }
+        // 5d) fused_bufs safety: safe shrink n=5000/C=2560 (min=1024, tail=950) -> aligns [2048, 2048, 904], hits [2048, 4096]
+        collect_run(0, 5000, 2560, 2048, {}, true, 1024, 950, chunks, ends, hits);
+        if (chunks != std::vector<int64_t>({2048, 2048, 904}) ||
+            hits != std::vector<int64_t>({2048, 4096})) {
+            std::fprintf(stderr, "F5b FAIL: fused_bufs safe shrink mismatch (hits=%zu)\n", hits.size());
+            return 1;
+        }
+        std::printf("F5b run_impl Merkle chunk alignment & fused_bufs tail-room safety: PASS\n");
     }
 #endif
     std::printf("cache_p1b_merkle_falsifier_test: PASS\n");

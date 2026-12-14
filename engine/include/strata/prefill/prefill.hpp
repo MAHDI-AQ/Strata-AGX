@@ -305,6 +305,45 @@ public:
         }
         return cap;
     }
+    static int64_t merkle_next_run_chunk(int64_t pos, int64_t rem, int64_t C,
+                                         int64_t merkle_step,
+                                         const std::vector<int64_t>& semantic_roots,
+                                         bool fused_bufs,
+                                         int64_t stream_all_min_tok,
+                                         int64_t tail_room_tok) {
+        const int64_t def_T = C < rem ? C : rem;
+        if (def_T <= 0) return 0;
+        const int64_t cand = merkle_next_super_piece(pos, rem, C, merkle_step, semantic_roots);
+        if (cand <= 0 || cand >= def_T) return def_T;
+        if (!fused_bufs) return cand;
+        const int64_t mstep = merkle_step > 0 ? merkle_step : 2048;
+        auto fused_ok = [&](int64_t t) -> bool {
+            return t <= 0 || t >= stream_all_min_tok || t <= tail_room_tok;
+        };
+        auto cand_safe = [&](int64_t t) -> bool {
+            if (t <= 0 || t >= def_T || !fused_ok(t)) return false;
+            const int64_t after = rem - t;
+            if (after <= 0) return true;
+            if (after <= C ? fused_ok(after) : (fused_ok(C) && fused_ok(after % C))) return true;
+            const int64_t next_pos = pos + t;
+            if (mstep <= C && next_pos >= 0 && (next_pos % mstep) == 0 &&
+                fused_ok(mstep) && fused_ok(after % mstep)) {
+                for (int64_t sr : semantic_roots) {
+                    if (sr > next_pos && sr < next_pos + after) return false;
+                }
+                return true;
+            }
+            return false;
+        };
+        if (cand_safe(cand)) return cand;
+        if (!semantic_roots.empty()) {
+            const int64_t mod = pos >= 0 ? (pos % mstep) : 0;
+            int64_t to_next = mstep - mod;
+            if (to_next <= 0) to_next = mstep;
+            if (to_next < def_T && to_next != cand && cand_safe(to_next)) return to_next;
+        }
+        return def_T;
+    }
     std::function<bool(int64_t done, bool follower_triggered, std::string& err)> on_merkle_boundary;
     std::atomic<bool>* inflight_base_capture = nullptr;
     int64_t merkle_chunk_tokens = 2048;
