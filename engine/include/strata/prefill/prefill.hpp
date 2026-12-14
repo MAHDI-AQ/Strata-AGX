@@ -275,6 +275,9 @@ public:
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    /// STRATA_QWEN4_PF_ASYNC_RING_WINS: max ring depth (2..4 pinned host buffers) and pinned-memory cap (128 MiB/stage).
+    static constexpr int kMaxAsyncRingWins = 4;
+    static constexpr std::size_t kMaxAsyncRingPinnedBytes = std::size_t(128) << 20;
     /// STRATA_QWEN4_PF_PIPELINE_OVERLAP=1: synchronize this stage's compute stream before a periodic checkpoint save.
     bool sync_compute_stream(std::string& err);
     /// STRATA_QWEN4_PF_MICRO_CHUNK: read opt-in PP4 micro-chunk token size (0 when unset/disabled).
@@ -283,6 +286,11 @@ public:
     static int64_t resolve_pf_micro_chunk(int64_t n, int64_t chunk_size, int64_t micro_chunk,
                                           bool is_first, bool has_next,
                                           bool fused_bufs, int64_t stream_all_min_tok, int64_t tail_room_tok);
+    /// STRATA_QWEN4_PF_ASYNC_RING_WINS: read opt-in PP4 async ring window count (0 when off; clamped to [2, 4]).
+    static int pf_async_ring_wins_env();
+    /// STRATA_QWEN4_PF_ASYNC_RING_WINS: resolve safe ring window count (0 or 2..4) within the <= 128 MiB pinned budget.
+    static int resolve_pf_async_ring_wins(int requested_wins, std::size_t slot_bytes,
+                                          std::size_t budget_bytes = kMaxAsyncRingPinnedBytes);
 #endif
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
@@ -460,8 +468,10 @@ private:
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const uint8_t* q8_hand_in_ = nullptr; ///< Path D: Block-32 Q8_0 handoff pinned host buffer
     const void* q8_hand_ev_ = nullptr;    ///< STRATA_QWEN4_HANDOFF_Q8=1: side-stream D2H completion event
-    int hand_in_buf_ = -1;                ///< STRATA_QWEN4_PF_ASYNC_PP4=1: producer's hand_buf_ slot (0 or 1; -1 unset)
-    int hand_prefetched_slot_ = -1;       ///< STRATA_QWEN4_PF_PIPELINE_OVERLAP=1: >= 0 when producer prefetched H2D into recv slot
+    int hand_in_buf_ = -1;                ///< STRATA_QWEN4_PF_ASYNC_PP4=1: producer's hand_buf_ slot (0..3; -1 unset)
+    int hand_prefetched_slot_ = -1;       ///< STRATA_QWEN4_PF_PIPELINE_OVERLAP=1 / ASYNC_RING: >= 0 when producer prefetched H2D
+    void* hand_prefetched_dev_ = nullptr; ///< STRATA_QWEN4_PF_ASYNC_RING_WINS>=2: prefetched device recv slice pointer
+    bool hand_in_ring_ = false;           ///< STRATA_QWEN4_PF_ASYNC_RING_WINS>=2: chunk arrived on async PP4 ring
     bool hand_final_chunk_ = true;        ///< STRATA_QWEN4_PF_ASYNC_PP4=1: true on final chunk or single-stage run
     bool lm_final_super_ = true;          ///< STRATA_QWEN4_PF_ASYNC_PP4=1: true on final super-chunk in lm_run
 #endif
@@ -520,6 +530,8 @@ private:
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     static bool ensure_h2d_side_handles(Impl& m);
     static bool open_h2d_side(Impl& m);
+    static bool open_async_ring_d2h(Impl& m);
+    static bool open_async_ring_h2d(Impl& m);
 #endif
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
