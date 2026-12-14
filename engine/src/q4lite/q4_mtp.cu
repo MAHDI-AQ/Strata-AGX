@@ -1781,8 +1781,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             if (!eng_.forward(&win[0], 1, 1, nullptr, err, &am0)) return false;
             keep = 1;
             next_tok = am0;
-            const bool next_is_eos = std::find(eos_ids_.begin(), eos_ids_.end(), next_tok) != eos_ids_.end();
-            if (made + 1 < limit && !next_is_eos && eng_.pos() < eng_.opt.max_ctx) {
+            if (made + 1 < limit && eng_.pos() < eng_.opt.max_ctx) {
                 int d1 = 0;
                 if (!mtp_.step(eng_.streams_dev(), &next_tok, 1, pos0, &d1, err)) return false;
                 mtp_pos_ = eng_.pos();
