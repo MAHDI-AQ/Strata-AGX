@@ -5,6 +5,9 @@
 //   F4: Split-seam cosine >= 0.9995 between uninterrupted GPU linear recurrence (GDN-style) and
 //       2,048-chunk internal boundary capture across 4,109 tokens.
 #include "strata/program/conv_cache.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/prefill/prefill.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #include <cmath>
@@ -195,6 +198,68 @@ int main() {
     CU_CHECK(cudaFree(d_out_ref));
     CU_CHECK(cudaFree(d_state_split));
     CU_CHECK(cudaFree(d_out_split));
+#ifdef STRATA_Q4_OPT
+    // F5: Verify Prefill::merkle_next_super_piece & merkle_is_boundary never skip 2,048-token boundaries
+    // even when lm_run's default super-chunk S is 8,192 or 32,768 (4608 / 5000 / resumed pos0=1024 / semantic root).
+    {
+        auto collect_supers = [](int64_t pos0, int64_t n, int64_t S, int64_t mstep,
+                                 const std::vector<int64_t>& roots,
+                                 std::vector<int64_t>& ends,
+                                 std::vector<int64_t>& hits) {
+            ends.clear();
+            hits.clear();
+            for (int64_t p0s = 0; p0s < n; ) {
+                const int64_t piece = strata::prefill::Prefill::merkle_next_super_piece(
+                    pos0 + p0s, n - p0s, S, mstep, roots);
+                if (piece <= 0) {
+                    std::fprintf(stderr, "F5 FAIL: non-positive super piece=%lld\n", (long long) piece);
+                    std::exit(1);
+                }
+                p0s += piece;
+                const int64_t mdone = pos0 + p0s;
+                ends.push_back(mdone);
+                if (strata::prefill::Prefill::merkle_is_boundary(mdone, mstep, roots)) hits.push_back(mdone);
+            }
+        };
+        std::vector<int64_t> ends, hits;
+        // 4608-token prompt with S=32768 -> ends [2048, 4096, 4608], hits [2048, 4096]
+        collect_supers(0, 4608, 32768, 2048, {}, ends, hits);
+        if (ends != std::vector<int64_t>({2048, 4096, 4608}) ||
+            hits != std::vector<int64_t>({2048, 4096})) {
+            std::fprintf(stderr, "F5 FAIL: 4608/32768 super split mismatch (hits=%zu)\n", hits.size());
+            return 1;
+        }
+        // 5000-token prompt with S=8192 -> ends [2048, 4096, 5000], hits [2048, 4096]
+        collect_supers(0, 5000, 8192, 2048, {}, ends, hits);
+        if (ends != std::vector<int64_t>({2048, 4096, 5000}) ||
+            hits != std::vector<int64_t>({2048, 4096})) {
+            std::fprintf(stderr, "F5 FAIL: 5000/8192 super split mismatch (hits=%zu)\n", hits.size());
+            return 1;
+        }
+        // Resumed pos0=1024, n=4000, S=8192 -> ends [2048, 4096, 5024], hits [2048, 4096]
+        collect_supers(1024, 4000, 8192, 2048, {}, ends, hits);
+        if (ends != std::vector<int64_t>({2048, 4096, 5024}) ||
+            hits != std::vector<int64_t>({2048, 4096})) {
+            std::fprintf(stderr, "F5 FAIL: resumed 1024+4000 super split mismatch (hits=%zu)\n", hits.size());
+            return 1;
+        }
+        // Small VRAM S=1024, n=4096 -> ends [1024, 2048, 3072, 4096], hits [2048, 4096]
+        collect_supers(0, 4096, 1024, 2048, {}, ends, hits);
+        if (ends != std::vector<int64_t>({1024, 2048, 3072, 4096}) ||
+            hits != std::vector<int64_t>({2048, 4096})) {
+            std::fprintf(stderr, "F5 FAIL: small-S 1024 super split mismatch (hits=%zu)\n", hits.size());
+            return 1;
+        }
+        // Semantic root {512} on 4608-token prompt -> ends [512, 2048, 4096, 4608], hits [512, 2048, 4096]
+        collect_supers(0, 4608, 32768, 2048, {512}, ends, hits);
+        if (ends != std::vector<int64_t>({512, 2048, 4096, 4608}) ||
+            hits != std::vector<int64_t>({512, 2048, 4096})) {
+            std::fprintf(stderr, "F5 FAIL: semantic root {512} super split mismatch (hits=%zu)\n", hits.size());
+            return 1;
+        }
+        std::printf("F5 lm_run Merkle super-chunk split (4608/5000/resumed/small-S/semantic): PASS\n");
+    }
+#endif
     std::printf("cache_p1b_merkle_falsifier_test: PASS\n");
     return 0;
 }

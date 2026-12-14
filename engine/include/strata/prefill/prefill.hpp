@@ -278,10 +278,33 @@ public:
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
 #ifdef STRATA_Q4_OPT
-    /// Opt-in (STRATA_MERKLE_CACHE=1, default 0): fired inside Prefill::lm_run at completed 2,048-token
-    /// micro-chunk boundaries (zero chunk-size drift -> exact KL == 0.0) or <2K 4-tok semantic roots.
+    /// Opt-in (STRATA_MERKLE_CACHE=1, default 0): fired inside Prefill::run_impl and Prefill::lm_run at
+    /// completed 2,048-token chunk boundaries (zero chunk-size drift -> exact KL == 0.0) or <2K semantic roots.
     /// `follower_triggered` is true when a mid-flight follower flipped `inflight_base_capture`.
     static bool merkle_cache_enabled();
+    static bool merkle_is_boundary(int64_t mdone, int64_t merkle_step,
+                                   const std::vector<int64_t>& semantic_roots) {
+        const int64_t mstep = merkle_step > 0 ? merkle_step : 2048;
+        if (mdone >= mstep && (mdone % mstep) == 0) return true;
+        for (int64_t sr : semantic_roots)
+            if (sr == mdone) return true;
+        return false;
+    }
+    static int64_t merkle_next_super_piece(int64_t pos, int64_t rem, int64_t max_S,
+                                           int64_t merkle_step,
+                                           const std::vector<int64_t>& semantic_roots) {
+        const int64_t mstep = merkle_step > 0 ? merkle_step : 2048;
+        int64_t cap = max_S < rem ? max_S : rem;
+        if (cap <= 0) return 0;
+        const int64_t mod = pos >= 0 ? (pos % mstep) : 0;
+        int64_t to_next = mstep - mod;
+        if (to_next <= 0) to_next = mstep;
+        if (to_next < cap) cap = to_next;
+        for (int64_t sr : semantic_roots) {
+            if (sr > pos && sr - pos < cap) cap = sr - pos;
+        }
+        return cap;
+    }
     std::function<bool(int64_t done, bool follower_triggered, std::string& err)> on_merkle_boundary;
     std::atomic<bool>* inflight_base_capture = nullptr;
     int64_t merkle_chunk_tokens = 2048;
