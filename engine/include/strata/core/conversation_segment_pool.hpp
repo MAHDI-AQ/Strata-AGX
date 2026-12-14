@@ -138,7 +138,7 @@ public:
     virtual size_t shrink(size_t want) = 0;
 };
 
-/// Anti-sawtooth host RAM governor for SegPool V2 (Lessons L332):
+/// Anti-sawtooth host RAM governor for SegPool V2:
 ///   effective_budget = clamp((MemAvailable + segpool_resident) - floor_bytes, min_budget, max_budget)
 /// Strictly keyed on MemAvailable (NEVER host /proc/meminfo VmSwap, which carries idle Docker swap, and NEVER
 /// post-failure /proc/self/status VmSwap).  2 GiB hysteresis band prevents sawtooth thrashing:
@@ -233,7 +233,7 @@ public:
     class IoExtentPin {
     public:
         IoExtentPin() = default;
-        IoExtentPin(SegmentPool* pool, const void* p, size_t bytes) noexcept { reset(pool, p, bytes); }
+        IoExtentPin(SegmentPool* pool, const void* p, size_t bytes) { reset(pool, p, bytes); }
         ~IoExtentPin() { release(); }
         IoExtentPin(const IoExtentPin&) = delete;
         IoExtentPin& operator=(const IoExtentPin&) = delete;
@@ -248,7 +248,7 @@ public:
             }
             return *this;
         }
-        void reset(SegmentPool* pool, const void* p, size_t bytes) noexcept {
+        void reset(SegmentPool* pool, const void* p, size_t bytes) {
             release();
             if (pool != nullptr && p != nullptr && bytes > 0 && pool->pin_io(p, bytes)) {
                 pool_ = pool; p_ = p; bytes_ = bytes; pinned_ = true;
@@ -293,9 +293,11 @@ public:
     }
 
     /// Increment per-2 MiB-extent `io_pins` for every extent overlapping [p, p + bytes).
+    /// Serializes with `shrink()` via `mu_` so `MADV_DONTNEED` can never race a concurrent `pin_io()`.
     /// Returns true if `p` belongs to this pool and was pinned, false otherwise.
-    bool pin_io(const void* p, size_t bytes) noexcept {
+    bool pin_io(const void* p, size_t bytes) {
         if (bytes == 0 || !contains(p)) return false;
+        std::lock_guard<std::mutex> lk(mu_);
         const uintptr_t off = static_cast<const uint8_t*>(p) - base_;
         const size_t cap = n_ * granule;
         if (off >= cap) return false;

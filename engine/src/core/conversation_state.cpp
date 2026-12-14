@@ -380,21 +380,25 @@ DeviceDmaRing& device_dma_ring(int dev) {
     return rings[(size_t) std::clamp(dev, 0, 7)];
 }
 
-bool dma_ring_d2h(int dev, uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
+bool dma_ring_d2h(int dev, int slot, uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
     if (segpool_v2_enabled()) {
-        return global_pinned_bounce_ring().d2h_paced(dev, dst_host, src_dev, n, error);
+        return global_pinned_bounce_ring().d2h_paced(dev, slot, dst_host, src_dev, n, error);
     }
+#else
+    (void) slot;
 #endif
     conversation_detail::DmaRingBatch batch(dev);
     return batch.enqueue_d2h(dst_host, src_dev, n, error) && batch.finish(error);
 }
 
-bool dma_ring_h2d(int dev, void* dst_dev, const uint8_t* src_host, size_t n, std::string& error) {
+bool dma_ring_h2d(int dev, int slot, void* dst_dev, const uint8_t* src_host, size_t n, std::string& error) {
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
     if (segpool_v2_enabled()) {
-        return global_pinned_bounce_ring().h2d_paced(dev, 0, dst_dev, src_host, n, error);
+        return global_pinned_bounce_ring().h2d_paced(dev, slot, dst_dev, src_host, n, error);
     }
+#else
+    (void) slot;
 #endif
     DeviceDmaRing& r = device_dma_ring(dev);
     std::lock_guard<std::mutex> lk(r.mu);
@@ -731,14 +735,14 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             if (!gdn_t2_save_to_host(c.gdn, ss, g, error)) return false;
         } else {
             const bool via_ring = conv_ckpt_pool_on() && c.gdn.size() >= (size_t(1) << 20) &&
-                                  dma_ring_d2h(dev, c.gdn.data(), ss.gdn_state, c.gdn.size(), error);
+                                  dma_ring_d2h(dev, ss.bounce_slot, c.gdn.data(), ss.gdn_state, c.gdn.size(), error);
             if (!via_ring && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
             if (ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0 &&
                 !gdn_bf16_expand_host_inplace(c.gdn, ss, g, error)) return false;
         }
 #else
         const bool via_ring = conv_ckpt_pool_on() && c.gdn.size() >= (size_t(1) << 20) &&
-                              dma_ring_d2h(dev, c.gdn.data(), ss.gdn_state, c.gdn.size(), error);
+                              dma_ring_d2h(dev, 0, c.gdn.data(), ss.gdn_state, c.gdn.size(), error);
         if (!via_ring && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
 #endif
     }
@@ -828,7 +832,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             std::vector<uint8_t> packed;
             gdn_bf16_pack_host_copy(c.gdn, packed, ss.gdn_alloc, g);
             const bool via_ring = pool_opt && packed.size() >= (size_t(1) << 20) &&
-                                  dma_ring_h2d(dev, ss.gdn_state, packed.data(), packed.size(), error);
+                                  dma_ring_h2d(dev, ss.bounce_slot, ss.gdn_state, packed.data(), packed.size(), error);
             if (!via_ring && !copy(ss.gdn_state, packed.data(), packed.size(), error)) return false;
             cudaStream_t pst = nullptr;
             if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
@@ -837,13 +841,13 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
                 return fail(error, "bf16 parity zero failed");
         } else {
             const bool via_ring = pool_opt && c.gdn.size() >= (size_t(1) << 20) &&
-                                  dma_ring_h2d(dev, ss.gdn_state, c.gdn.data(), c.gdn.size(), error);
+                                  dma_ring_h2d(dev, ss.bounce_slot, ss.gdn_state, c.gdn.data(), c.gdn.size(), error);
             if (!via_ring && !copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
             if (!gdn_t2_zero_parity(ss, error)) return false;
         }
 #else
         const bool via_ring = pool_opt && c.gdn.size() >= (size_t(1) << 20) &&
-                              dma_ring_h2d(dev, ss.gdn_state, c.gdn.data(), c.gdn.size(), error);
+                              dma_ring_h2d(dev, 0, ss.gdn_state, c.gdn.data(), c.gdn.size(), error);
         if (!via_ring && !copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
 #endif
     }
@@ -1598,6 +1602,11 @@ bool DmaRingBatch::flush_active_slot(std::string& error) {
 
 bool DmaRingBatch::enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
     if (n == 0) return true;
+#if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
+    if (segpool_v2_enabled()) {
+        return global_pinned_bounce_ring().d2h_paced(dev_, 0, dst_host, src_dev, n, error);
+    }
+#endif
     if (!ensure_locked()) return false;
     DeviceDmaRing* r = static_cast<DeviceDmaRing*>(ring_);
     const uint8_t* src = static_cast<const uint8_t*>(src_dev);

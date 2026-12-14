@@ -712,7 +712,7 @@ std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, c
 /// freed on the writer thread: it is handed back (take_done) to be freed - or reused, it is still in RAM - on the caller's
 /// thread, the one that owns the cache's allocators.  `write` runs on the writer thread and returns the SSD serial (0: failed).
 
-/// Phase 1A Unified 1.5 MiB (65,536 x 24 B) Flat Open-Addressed Ring Table + Integer Decay Score (#909 audit):
+/// Phase 1A Unified 1.5 MiB (65,536 x 24 B) Flat Open-Addressed Ring Table + Integer Decay Score:
 /// Collapses TinyLFU (CMS + Bloom), 1 MiB Ghost Ring, and exp() GDSF into one deterministic O(1) structure.
 /// - hits == 1: one-shot ghost (blocked from mutable leaf NVMe spill).
 /// - hits >= 2: eligible for capture / mutable leaf NVMe spill (hits >= 3 under TBW Soft Throttle).
@@ -1165,6 +1165,637 @@ inline size_t slot_unpinned_checkpoint_cap(int prompt_cache_count, bool direct_o
     return direct_on ? static_cast<size_t>(std::clamp(prompt_cache_count, 4, 64)) : 4u;
 }
 
+
+#ifdef STRATA_Q4_OPT
+namespace spill_v2_detail {
+
+inline std::array<uint8_t, 32> key_to_bytes32(const std::string& k) noexcept {
+    std::array<uint8_t, 32> out{};
+    if (k.size() == 64) {
+        auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+            return -1;
+        };
+        bool ok = true;
+        for (size_t i = 0; i < 32; ++i) {
+            int hi = hex(k[2 * i]), lo = hex(k[2 * i + 1]);
+            if (hi < 0 || lo < 0) { ok = false; break; }
+            out[i] = static_cast<uint8_t>((hi << 4) | lo);
+        }
+        if (ok) return out;
+    }
+    uint64_t h1 = FlatCacheRingTable::hash_key(k);
+    uint64_t h2 = FlatCacheRingTable::hash_key(k + "#1");
+    uint64_t h3 = FlatCacheRingTable::hash_key(k + "#2");
+    uint64_t h4 = FlatCacheRingTable::hash_key(k + "#3");
+    std::memcpy(out.data() + 0,  &h1, 8);
+    std::memcpy(out.data() + 8,  &h2, 8);
+    std::memcpy(out.data() + 16, &h3, 8);
+    std::memcpy(out.data() + 24, &h4, 8);
+    return out;
+}
+
+inline bool gdn_layout_for(const SavedConversation& sc, size_t raw_gdn_bytes,
+                           size_t& n_layers, size_t& s_floats, size_t& conv_floats) noexcept {
+    const int64_t ssm_state = sc.geometry[3];
+    const int64_t ssm_vh    = sc.geometry[5];
+    const int64_t ssm_dconv = sc.geometry[6];
+    const int64_t ssm_cch   = sc.geometry[7];
+    if (ssm_state <= 0 || ssm_vh <= 0 || ssm_dconv <= 1 || ssm_cch <= 0) return false;
+    s_floats = static_cast<size_t>(ssm_state) * static_cast<size_t>(ssm_vh) * static_cast<size_t>(ssm_state);
+    conv_floats = static_cast<size_t>(ssm_cch) * static_cast<size_t>(ssm_dconv - 1);
+    const size_t row_bytes = (s_floats + conv_floats) * sizeof(float);
+    if (row_bytes == 0 || raw_gdn_bytes == 0 || (raw_gdn_bytes % row_bytes) != 0) return false;
+    n_layers = raw_gdn_bytes / row_bytes;
+    return n_layers > 0;
+}
+
+inline bool compress_gdn_bytes(const SavedConversation& sc, const std::vector<uint8_t>& raw_gdn,
+                               GdnCompressMode mode, bool is_base, uint64_t session_hash,
+                               uint64_t turn_seq, uint32_t layer_offset, size_t max_bytes,
+                               std::vector<uint8_t>& out_blob, GdnCompressMode& out_mode, std::string& err) {
+    out_mode = GdnCompressMode::None;
+    if (mode == GdnCompressMode::None || raw_gdn.empty()) {
+        out_blob = raw_gdn;
+        return true;
+    }
+    size_t n_layers = 0, s_floats = 0, conv_floats = 0;
+    if (!gdn_layout_for(sc, raw_gdn.size(), n_layers, s_floats, conv_floats)) {
+        out_blob = raw_gdn;
+        return true;
+    }
+    GdnCompressParams params{};
+    params.mode = mode;
+    params.use_stochastic_rounding = !is_base;
+    params.session_hash = session_hash;
+    params.turn_seq = turn_seq;
+    params.layer_offset = layer_offset;
+    params.max_output_bytes = max_bytes;
+    GdnCompressedBlob blob;
+    const bool force_lossless = (mode == GdnCompressMode::Fp32ExpSplitLz4);
+    if (!gdn_compress_with_auto_fallback(reinterpret_cast<const float*>(raw_gdn.data()),
+                                         n_layers, s_floats, conv_floats, params,
+                                         force_lossless, blob, err)) {
+        return false;
+    }
+    out_mode = blob.mode;
+    out_blob = std::move(blob.data);
+    return true;
+}
+
+inline bool is_gdn1_blob_for(const SavedConversation& sc, const std::vector<uint8_t>& buf) noexcept {
+    if (buf.size() < 26) return false;
+    uint32_t magic = 0;
+    std::memcpy(&magic, buf.data(), 4);
+    if (magic != GdnCompressedBlob::kMagic) return false;
+    uint32_t nl = 0;
+    uint64_t sf = 0, cf = 0;
+    std::memcpy(&nl, buf.data() + 6, 4);
+    std::memcpy(&sf, buf.data() + 10, 8);
+    std::memcpy(&cf, buf.data() + 18, 8);
+    const size_t expected_raw = static_cast<size_t>(nl) * static_cast<size_t>(sf + cf) * sizeof(float);
+    size_t check_nl = 0, check_sf = 0, check_cf = 0;
+    if (!gdn_layout_for(sc, expected_raw, check_nl, check_sf, check_cf)) return false;
+    return check_nl == nl && check_sf == sf && check_cf == cf;
+}
+
+inline bool decompress_gdn_inplace(const SavedConversation& sc, std::vector<uint8_t>& gdn_buf, std::string& err) {
+    if (!is_gdn1_blob_for(sc, gdn_buf)) return true;
+    std::vector<float> fp32;
+    GdnCompressMode mode = GdnCompressMode::None;
+    if (!gdn_decompress_state(gdn_buf.data(), gdn_buf.size(), fp32, &mode, err)) {
+        return false;
+    }
+    gdn_buf.resize(fp32.size() * sizeof(float));
+    if (!fp32.empty()) std::memcpy(gdn_buf.data(), fp32.data(), gdn_buf.size());
+    return true;
+}
+
+inline bool decompress_conv_gdn_inplace(SavedConversation& conv, std::string& err) {
+    if (!decompress_gdn_inplace(conv, conv.live.gdn, err)) return false;
+    for (auto& cp : conv.checkpoints) {
+        if (!decompress_gdn_inplace(conv, cp.gdn, err)) return false;
+    }
+    for (auto& stg : conv.stage_images) {
+        if (!decompress_conv_gdn_inplace(stg, err)) return false;
+    }
+    return true;
+}
+
+inline void append_u32(std::vector<uint8_t>& out, uint32_t v) {
+    const size_t at = out.size(); out.resize(at + 4); std::memcpy(out.data() + at, &v, 4);
+}
+inline void append_u64(std::vector<uint8_t>& out, uint64_t v) {
+    const size_t at = out.size(); out.resize(at + 8); std::memcpy(out.data() + at, &v, 8);
+}
+inline void append_i64(std::vector<uint8_t>& out, int64_t v) {
+    const size_t at = out.size(); out.resize(at + 8); std::memcpy(out.data() + at, &v, 8);
+}
+inline void append_bytes(std::vector<uint8_t>& out, const void* p, size_t n) {
+    append_u64(out, n);
+    if (n) {
+        const size_t at = out.size(); out.resize(at + n); std::memcpy(out.data() + at, p, n);
+    }
+}
+inline bool read_u32(const uint8_t* p, size_t n, size_t& off, uint32_t& v) {
+    if (off + 4 > n) return false;
+    std::memcpy(&v, p + off, 4);
+    off += 4;
+    return true;
+}
+inline bool read_u64(const uint8_t* p, size_t n, size_t& off, uint64_t& v) {
+    if (off + 8 > n) return false;
+    std::memcpy(&v, p + off, 8);
+    off += 8;
+    return true;
+}
+inline bool read_i64(const uint8_t* p, size_t n, size_t& off, int64_t& v) {
+    if (off + 8 > n) return false;
+    std::memcpy(&v, p + off, 8);
+    off += 8;
+    return true;
+}
+inline bool read_vec_u8(const uint8_t* p, size_t n, size_t& off, std::vector<uint8_t>& v) {
+    uint64_t len = 0;
+    if (!read_u64(p, n, off, len) || off + len > n) return false;
+    v.resize(static_cast<size_t>(len));
+    if (len) std::memcpy(v.data(), p + off, static_cast<size_t>(len));
+    off += static_cast<size_t>(len);
+    return true;
+}
+
+inline void copy_buf_slice(const ConversationBuffer& src, size_t off, size_t len, uint8_t* dst) {
+    if (len == 0) return;
+    (void) src.visit(off, len, [&](const uint8_t* sp, size_t sn, size_t sat) {
+        std::memcpy(dst + (sat - off), sp, sn);
+        return true;
+    });
+}
+inline void write_buf_slice(ConversationBuffer& dst, size_t off, size_t len, const uint8_t* src) {
+    if (len == 0) return;
+    (void) dst.visit(off, len, [&](uint8_t* dp, size_t dn, size_t dat) {
+        std::memcpy(dp, src + (dat - off), dn);
+        return true;
+    });
+}
+
+inline uint64_t tokens_prefix64_hash(const std::vector<int32_t>& ids) noexcept {
+    const size_t n = std::min<size_t>(ids.size(), 64);
+    if (n == 0) return 0;
+    return session_hash64(ids.data(), n * sizeof(int32_t), 0x5354524154415036ULL);
+}
+
+struct DeltaSessionState {
+    uint64_t commit_seq = 0;
+    uint64_t committed_chunks = 0;
+    uint64_t qsa_chunk_bytes = 0;
+    uint32_t qsa_crc32c = 0;
+    uint64_t prefix64_hash64 = 0;
+};
+
+inline void serialize_checkpoint_meta_and_state(const ConversationCheckpoint& c, bool include_gdn, std::vector<uint8_t>& out) {
+    append_u64(out, c.ids.size());
+    if (!c.ids.empty()) {
+        const size_t at = out.size(); out.resize(at + c.ids.size() * sizeof(int32_t));
+        std::memcpy(out.data() + at, c.ids.data(), c.ids.size() * sizeof(int32_t));
+    }
+    append_u64(out, c.imgs.size());
+    for (const auto& im : c.imgs) { append_i64(out, im.start); append_u64(out, im.hash); }
+    append_bytes(out, include_gdn ? c.gdn.data() : nullptr, include_gdn ? c.gdn.size() : 0);
+    append_bytes(out, c.ple.data(), c.ple.size());
+    append_bytes(out, c.tails.data(), c.tails.size());
+    append_bytes(out, c.dead.data(), c.dead.size());
+    append_bytes(out, c.block_pos.data(), c.block_pos.size());
+    append_u64(out, c.used);
+}
+
+inline bool deserialize_checkpoint_meta_and_state(const uint8_t* p, size_t n, size_t& off,
+                                                  ConversationCheckpoint& c) {
+    uint64_t nids = 0, nimgs = 0;
+    if (!read_u64(p, n, off, nids) || off + nids * sizeof(int32_t) > n) return false;
+    c.ids.resize(static_cast<size_t>(nids));
+    if (nids) std::memcpy(c.ids.data(), p + off, static_cast<size_t>(nids) * sizeof(int32_t));
+    off += static_cast<size_t>(nids) * sizeof(int32_t);
+    if (!read_u64(p, n, off, nimgs)) return false;
+    c.imgs.resize(static_cast<size_t>(nimgs));
+    for (size_t i = 0; i < static_cast<size_t>(nimgs); ++i) {
+        if (!read_i64(p, n, off, c.imgs[i].start) || !read_u64(p, n, off, c.imgs[i].hash)) return false;
+    }
+    if (!read_vec_u8(p, n, off, c.gdn) ||
+        !read_vec_u8(p, n, off, c.ple) ||
+        !read_vec_u8(p, n, off, c.tails) ||
+        !read_vec_u8(p, n, off, c.dead) ||
+        !read_vec_u8(p, n, off, c.block_pos) ||
+        !read_u64(p, n, off, c.used)) return false;
+    return true;
+}
+
+inline bool write_conversation_delta_v2(const std::string& base_prefix,
+                                        const std::string& shard_lock_path,
+                                        const SavedConversation& img,
+                                        const SessionFileIdentity& id,
+                                        const std::string& session_key,
+                                        const std::string& parent_base_key,
+                                        DeltaSessionState& st,
+                                        std::atomic<bool>* cancel,
+                                        std::atomic<bool>* cancel2,
+                                        size_t& bytes_written,
+                                        std::string& err) {
+    bytes_written = 0;
+    const uint64_t total_toks = img.live.ids.size();
+    const uint64_t full_chunks = total_toks / kDeltaV2QsaChunkTokens;
+    const uint64_t p64 = tokens_prefix64_hash(img.live.ids);
+
+    // Collect all stage pointers: [0] = img, [1..N] = img.stage_images
+    std::vector<const SavedConversation*> stages;
+    stages.reserve(1 + img.stage_images.size());
+    stages.push_back(&img);
+    for (const auto& s : img.stage_images) stages.push_back(&s);
+
+    // Compute per-64-token QSA chunk stride across all stages and KV layers
+    size_t raw_chunk_bytes = 0;
+    struct KvStride {
+        size_t k_per64 = 0, v_per64 = 0, ks_per64 = 0, vs_per64 = 0;
+        size_t k_tot = 0, v_tot = 0, ks_tot = 0, vs_tot = 0;
+    };
+    std::vector<std::vector<KvStride>> strides(stages.size());
+    for (size_t si = 0; si < stages.size(); ++si) {
+        strides[si].resize(stages[si]->kv.size());
+        for (size_t li = 0; li < stages[si]->kv.size(); ++li) {
+            const ConversationKv& kv = stages[si]->kv[li];
+            KvStride& ks = strides[si][li];
+            ks.k_tot = kv.k.size(); ks.v_tot = kv.v.size();
+            ks.ks_tot = kv.k_scale.size(); ks.vs_tot = kv.v_scale.size();
+            if (kv.cells > 0 && full_chunks > 0 && static_cast<uint64_t>(kv.cells) >= full_chunks * kDeltaV2QsaChunkTokens) {
+                ks.k_per64  = (ks.k_tot  / static_cast<size_t>(kv.cells)) * kDeltaV2QsaChunkTokens;
+                ks.v_per64  = (ks.v_tot  / static_cast<size_t>(kv.cells)) * kDeltaV2QsaChunkTokens;
+                ks.ks_per64 = (ks.ks_tot / static_cast<size_t>(kv.cells)) * kDeltaV2QsaChunkTokens;
+                ks.vs_per64 = (ks.vs_tot / static_cast<size_t>(kv.cells)) * kDeltaV2QsaChunkTokens;
+            }
+            raw_chunk_bytes += ks.k_per64 + ks.v_per64 + ks.ks_per64 + ks.vs_per64;
+        }
+    }
+    const uint64_t aligned_chunk_bytes =
+        raw_chunk_bytes > 0 ? delta_v2_detail::align_up_4k(raw_chunk_bytes) : kDeltaV2AlignBytes;
+
+    // Reset delta baseline if geometry/prefix/rewind changed
+    if (st.committed_chunks > full_chunks || st.qsa_chunk_bytes != aligned_chunk_bytes ||
+        (st.prefix64_hash64 != 0 && p64 != st.prefix64_hash64)) {
+        st.committed_chunks = 0;
+        st.qsa_crc32c = 0;
+    }
+
+    // Build ONLY new 64-tok QSA delta chunks [st.committed_chunks .. full_chunks)
+    std::vector<std::vector<uint8_t>> owned_chunks;
+    std::vector<const uint8_t*> chunk_ptrs;
+    if (raw_chunk_bytes > 0 && full_chunks > st.committed_chunks) {
+        const size_t n_new = static_cast<size_t>(full_chunks - st.committed_chunks);
+        owned_chunks.resize(n_new);
+        chunk_ptrs.reserve(n_new);
+        for (size_t i = 0; i < n_new; ++i) {
+            const uint64_t ci = st.committed_chunks + i;
+            owned_chunks[i].assign(static_cast<size_t>(aligned_chunk_bytes), 0);
+            uint8_t* dst = owned_chunks[i].data();
+            size_t at = 0;
+            for (size_t si = 0; si < stages.size(); ++si) {
+                for (size_t li = 0; li < stages[si]->kv.size(); ++li) {
+                    const ConversationKv& kv = stages[si]->kv[li];
+                    const KvStride& ks = strides[si][li];
+                    copy_buf_slice(kv.k,       static_cast<size_t>(ci) * ks.k_per64,  ks.k_per64,  dst + at); at += ks.k_per64;
+                    copy_buf_slice(kv.v,       static_cast<size_t>(ci) * ks.v_per64,  ks.v_per64,  dst + at); at += ks.v_per64;
+                    copy_buf_slice(kv.k_scale, static_cast<size_t>(ci) * ks.ks_per64, ks.ks_per64, dst + at); at += ks.ks_per64;
+                    copy_buf_slice(kv.v_scale, static_cast<size_t>(ci) * ks.vs_per64, ks.vs_per64, dst + at); at += ks.vs_per64;
+                }
+            }
+            chunk_ptrs.push_back(owned_chunks[i].data());
+        }
+    }
+
+    // Pack <64-tok QSA remainder tail across all stages & layers
+    std::vector<uint8_t> qsa_tail;
+    for (size_t si = 0; si < stages.size(); ++si) {
+        for (size_t li = 0; li < stages[si]->kv.size(); ++li) {
+            const ConversationKv& kv = stages[si]->kv[li];
+            const KvStride& ks = strides[si][li];
+            auto append_tail = [&](const ConversationBuffer& b, size_t per64) {
+                const size_t covered = static_cast<size_t>(full_chunks) * per64;
+                const size_t rem = b.size() > covered ? b.size() - covered : 0;
+                append_u64(qsa_tail, rem);
+                if (rem) {
+                    const size_t at = qsa_tail.size();
+                    qsa_tail.resize(at + rem);
+                    copy_buf_slice(b, covered, rem, qsa_tail.data() + at);
+                }
+            };
+            append_tail(kv.k, ks.k_per64);
+            append_tail(kv.v, ks.v_per64);
+            append_tail(kv.k_scale, ks.ks_per64);
+            append_tail(kv.v_scale, ks.vs_per64);
+            // Pooled indexer rows always travel in qsa_tail
+            append_u64(qsa_tail, kv.pooled.size());
+            if (kv.pooled.size()) {
+                const size_t at = qsa_tail.size();
+                qsa_tail.resize(at + kv.pooled.size());
+                copy_buf_slice(kv.pooled, 0, kv.pooled.size(), qsa_tail.data() + at);
+            }
+        }
+    }
+
+    // Compress per-stage live GDN using gdn_compress_with_auto_fallback
+    GdnCompressMode req_mode = gdn_park_compress_mode();
+    if (req_mode == GdnCompressMode::None) req_mode = GdnCompressMode::Fp32ExpSplitLz4;
+    const uint64_t shash = FlatCacheRingTable::hash_key(session_key);
+    const uint64_t next_seq = st.commit_seq + 1;
+
+    std::vector<uint8_t> gdn_payload;
+    append_u32(gdn_payload, static_cast<uint32_t>(stages.size()));
+    GdnCompressMode eff_mode = req_mode;
+    uint32_t layer_off = 0;
+    for (size_t si = 0; si < stages.size(); ++si) {
+        std::vector<uint8_t> cblob;
+        GdnCompressMode smode = GdnCompressMode::None;
+        if (!compress_gdn_bytes(*stages[si], stages[si]->live.gdn, req_mode, false, shash, next_seq, layer_off,
+                                0, cblob, smode, err)) {
+            return false;
+        }
+        if (si == 0) eff_mode = smode;
+        append_bytes(gdn_payload, cblob.data(), cblob.size());
+        size_t nl = 0, sf = 0, cf = 0;
+        if (gdn_layout_for(*stages[si], stages[si]->live.gdn.size(), nl, sf, cf)) layer_off += static_cast<uint32_t>(nl);
+    }
+
+    // Serialize per-stage metadata, idx tails, checkpoints, and KV headers into idx_tail
+    std::vector<uint8_t> idx_tail;
+    append_u32(idx_tail, 1u);  // schema version
+    append_u32(idx_tail, static_cast<uint32_t>(stages.size()));
+    append_u64(idx_tail, p64);
+    for (size_t si = 0; si < stages.size(); ++si) {
+        const SavedConversation& sc = *stages[si];
+        for (int64_t gv : sc.geometry) append_i64(idx_tail, gv);
+        append_i64(idx_tail, sc.layer_lo);
+        append_i64(idx_tail, sc.layer_hi);
+        append_u32(idx_tail, sc.cvec ? 1u : 0u);
+        serialize_checkpoint_meta_and_state(sc.live, false, idx_tail);
+        append_u32(idx_tail, static_cast<uint32_t>(sc.checkpoints.size()));
+        for (const auto& cp : sc.checkpoints) {
+            // Compress checkpoint GDN too when enabled
+            ConversationCheckpoint ctmp = cp;
+            if (!cp.gdn.empty()) {
+                std::vector<uint8_t> cg;
+                GdnCompressMode cm = GdnCompressMode::None;
+                if (compress_gdn_bytes(sc, cp.gdn, req_mode, false, shash, next_seq, 0, 0, cg, cm, err)) {
+                    ctmp.gdn = std::move(cg);
+                }
+            }
+            serialize_checkpoint_meta_and_state(ctmp, true, idx_tail);
+        }
+        append_u32(idx_tail, static_cast<uint32_t>(sc.kv.size()));
+        for (size_t li = 0; li < sc.kv.size(); ++li) {
+            const ConversationKv& kv = sc.kv[li];
+            const KvStride& ks = strides[si][li];
+            append_i64(idx_tail, kv.format);
+            append_i64(idx_tail, kv.cells);
+            append_i64(idx_tail, kv.heads);
+            append_i64(idx_tail, kv.head_dim);
+            append_i64(idx_tail, kv.page_size);
+            append_i64(idx_tail, kv.pooled_rows);
+            append_i64(idx_tail, kv.idx_dim);
+            append_u64(idx_tail, ks.k_tot);
+            append_u64(idx_tail, ks.v_tot);
+            append_u64(idx_tail, ks.ks_tot);
+            append_u64(idx_tail, ks.vs_tot);
+            append_u64(idx_tail, ks.k_per64);
+            append_u64(idx_tail, ks.v_per64);
+            append_u64(idx_tail, ks.ks_per64);
+            append_u64(idx_tail, ks.vs_per64);
+        }
+    }
+
+    const size_t total_slot_payload =
+        gdn_payload.size() + idx_tail.size() + qsa_tail.size() + img.live.ids.size() * sizeof(int32_t);
+    uint64_t slot_bytes = kDeltaV2PingPongSlotDef;
+    if (kDeltaV2SlotHeaderBytes + total_slot_payload > slot_bytes) {
+        slot_bytes = delta_v2_detail::align_up_4k(kDeltaV2SlotHeaderBytes + total_slot_payload + (size_t(1) << 20));
+    }
+
+    DeltaV2CommitRequest req{};
+    req.base_path_prefix = base_prefix;
+    req.shard_lock_path = shard_lock_path;
+    req.commit_seq = next_seq;
+    req.t_leaf = total_toks;
+    req.already_committed_chunks = st.committed_chunks;
+    req.qsa_chunk_bytes = aligned_chunk_bytes;
+    req.slot_bytes = slot_bytes;
+    req.model_fp = id.model;
+    req.config_fp = id.config;
+    req.session_key = key_to_bytes32(session_key);
+    if (!parent_base_key.empty()) req.parent_base_key = key_to_bytes32(parent_base_key);
+    req.gdn_mode = eff_mode;
+    req.delta_qsa_chunks = chunk_ptrs.empty() ? nullptr : &chunk_ptrs;
+    req.gdn_payload = gdn_payload.data();
+    req.gdn_payload_bytes = gdn_payload.size();
+    req.idx_tail = idx_tail.data();
+    req.idx_tail_bytes = idx_tail.size();
+    req.qsa_tail = qsa_tail.data();
+    req.qsa_tail_bytes = qsa_tail.size();
+    req.token_ids = img.live.ids.data();
+    req.token_count = img.live.ids.size();
+    req.prev_qsa_crc32c = st.qsa_crc32c;
+    req.has_prev_qsa_crc32c = true;
+    req.cancel = cancel;
+    req.cancel2 = cancel2;
+    req.durable = true;
+
+    const DeltaV2CommitResult cres = nvme_delta_v2_commit(req);
+    if (!cres.ok) {
+        err = cres.error;
+        return false;
+    }
+    st.commit_seq = next_seq;
+    st.committed_chunks = st.committed_chunks + cres.qsa_chunks_appended;
+    st.qsa_chunk_bytes = aligned_chunk_bytes;
+    st.qsa_crc32c = cres.qsa_crc32c;
+    st.prefix64_hash64 = p64;
+    bytes_written = static_cast<size_t>(cres.bytes_written_qsa + cres.bytes_written_gdn);
+    return true;
+}
+
+inline bool read_conversation_delta_v2(const std::string& base_prefix,
+                                       const std::string& shard_lock_path,
+                                       const SessionFileIdentity& id,
+                                       const std::string& session_key,
+                                       const SessionV2ReadOptions& ro,
+                                       SavedConversation& out,
+                                       size_t& bytes_read,
+                                       std::string& err) {
+    bytes_read = 0;
+    const auto skey32 = key_to_bytes32(session_key);
+    DeltaV2RestoreResult r = nvme_delta_v2_restore(
+        base_prefix, id.model, id.config, &skey32, kDeltaV2PingPongSlotDef, ro.cancel, shard_lock_path);
+    if (!r.ok) {
+        err = r.error;
+        return false;
+    }
+    bytes_read = static_cast<size_t>(r.bytes_read);
+    if (ro.expect_seq >= 0 && static_cast<int64_t>(r.t_leaf) != ro.expect_seq) {
+        err = "nvme_delta_v2_restore: expect_seq mismatch";
+        return false;
+    }
+
+    // Parse idx_tail
+    const uint8_t* ip = r.idx_tail.data();
+    const size_t in = r.idx_tail.size();
+    size_t ioff = 0;
+    uint32_t schema = 0, n_stages = 0;
+    uint64_t p64 = 0;
+    if (!read_u32(ip, in, ioff, schema) || schema != 1u ||
+        !read_u32(ip, in, ioff, n_stages) || n_stages == 0 ||
+        !read_u64(ip, in, ioff, p64)) {
+        err = "nvme_delta_v2_restore: corrupt idx_tail header";
+        return false;
+    }
+    if (ro.expect_prefix_hash64 != 0 && p64 != 0 && p64 != ro.expect_prefix_hash64) {
+        err = "nvme_delta_v2_restore: prefix64 mismatch";
+        return false;
+    }
+
+    // Parse gdn_payload header
+    const uint8_t* gp = r.gdn_payload.data();
+    const size_t gn = r.gdn_payload.size();
+    size_t goff = 0;
+    uint32_t g_stages = 0;
+    if (!read_u32(gp, gn, goff, g_stages) || g_stages != n_stages) {
+        err = "nvme_delta_v2_restore: gdn_payload stage count mismatch";
+        return false;
+    }
+
+    const uint8_t* qp = r.qsa_tail.data();
+    const size_t qn = r.qsa_tail.size();
+    size_t qoff = 0;
+
+    out = SavedConversation{};
+    out.stage_images.resize(n_stages - 1);
+    struct KvSpec {
+        size_t k_tot = 0, v_tot = 0, ks_tot = 0, vs_tot = 0;
+        size_t k_per64 = 0, v_per64 = 0, ks_per64 = 0, vs_per64 = 0;
+    };
+    std::vector<std::vector<KvSpec>> specs(n_stages);
+
+    for (uint32_t si = 0; si < n_stages; ++si) {
+        SavedConversation& sc = (si == 0) ? out : out.stage_images[si - 1];
+        for (int64_t& gv : sc.geometry) {
+            if (!read_i64(ip, in, ioff, gv)) { err = "corrupt geometry"; return false; }
+        }
+        uint32_t cvec_u = 0;
+        if (!read_i64(ip, in, ioff, sc.layer_lo) || !read_i64(ip, in, ioff, sc.layer_hi) ||
+            !read_u32(ip, in, ioff, cvec_u)) {
+            err = "corrupt stage header";
+            return false;
+        }
+        sc.cvec = (cvec_u != 0);
+        if (!deserialize_checkpoint_meta_and_state(ip, in, ioff, sc.live)) {
+            err = "corrupt live checkpoint";
+            return false;
+        }
+        // Decompress stage live GDN
+        if (!read_vec_u8(gp, gn, goff, sc.live.gdn) || !decompress_gdn_inplace(sc, sc.live.gdn, err)) {
+            return false;
+        }
+        uint32_t ncp = 0;
+        if (!read_u32(ip, in, ioff, ncp)) { err = "corrupt checkpoint count"; return false; }
+        sc.checkpoints.resize(ncp);
+        for (uint32_t ci = 0; ci < ncp; ++ci) {
+            if (!deserialize_checkpoint_meta_and_state(ip, in, ioff, sc.checkpoints[ci]) ||
+                !decompress_gdn_inplace(sc, sc.checkpoints[ci].gdn, err)) {
+                return false;
+            }
+        }
+        uint32_t nkv = 0;
+        if (!read_u32(ip, in, ioff, nkv)) { err = "corrupt kv count"; return false; }
+        sc.kv.resize(nkv);
+        specs[si].resize(nkv);
+        for (uint32_t li = 0; li < nkv; ++li) {
+            ConversationKv& kv = sc.kv[li];
+            KvSpec& sp = specs[si][li];
+            int64_t fmt = 0;
+            uint64_t kt = 0, vt = 0, kst = 0, vst = 0, kp = 0, vp = 0, ksp = 0, vsp = 0;
+            if (!read_i64(ip, in, ioff, fmt) || !read_i64(ip, in, ioff, kv.cells) ||
+                !read_i64(ip, in, ioff, kv.heads) || !read_i64(ip, in, ioff, kv.head_dim) ||
+                !read_i64(ip, in, ioff, kv.page_size) || !read_i64(ip, in, ioff, kv.pooled_rows) ||
+                !read_i64(ip, in, ioff, kv.idx_dim) ||
+                !read_u64(ip, in, ioff, kt) || !read_u64(ip, in, ioff, vt) ||
+                !read_u64(ip, in, ioff, kst) || !read_u64(ip, in, ioff, vst) ||
+                !read_u64(ip, in, ioff, kp) || !read_u64(ip, in, ioff, vp) ||
+                !read_u64(ip, in, ioff, ksp) || !read_u64(ip, in, ioff, vsp)) {
+                err = "corrupt kv header";
+                return false;
+            }
+            kv.format = static_cast<int>(fmt);
+            sp = {static_cast<size_t>(kt), static_cast<size_t>(vt), static_cast<size_t>(kst), static_cast<size_t>(vst),
+                  static_cast<size_t>(kp), static_cast<size_t>(vp), static_cast<size_t>(ksp), static_cast<size_t>(vsp)};
+            kv.k.resize_for_overwrite(sp.k_tot);
+            kv.v.resize_for_overwrite(sp.v_tot);
+            kv.k_scale.resize_for_overwrite(sp.ks_tot);
+            kv.v_scale.resize_for_overwrite(sp.vs_tot);
+        }
+    }
+
+    // Unpack committed 64-tok chunks from qsa_chunks_flat into ConversationKv buffers
+    for (uint64_t ci = 0; ci < r.committed_qsa_chunks; ++ci) {
+        const uint8_t* src = r.qsa_chunks_flat.data() + static_cast<size_t>(ci * r.qsa_chunk_bytes);
+        size_t at = 0;
+        for (uint32_t si = 0; si < n_stages; ++si) {
+            SavedConversation& sc = (si == 0) ? out : out.stage_images[si - 1];
+            for (size_t li = 0; li < sc.kv.size(); ++li) {
+                const KvSpec& sp = specs[si][li];
+                ConversationKv& kv = sc.kv[li];
+                if (at + sp.k_per64 + sp.v_per64 + sp.ks_per64 + sp.vs_per64 > r.qsa_chunk_bytes) {
+                    err = "corrupt qsa chunk stride";
+                    return false;
+                }
+                write_buf_slice(kv.k,       static_cast<size_t>(ci) * sp.k_per64,  sp.k_per64,  src + at); at += sp.k_per64;
+                write_buf_slice(kv.v,       static_cast<size_t>(ci) * sp.v_per64,  sp.v_per64,  src + at); at += sp.v_per64;
+                write_buf_slice(kv.k_scale, static_cast<size_t>(ci) * sp.ks_per64, sp.ks_per64, src + at); at += sp.ks_per64;
+                write_buf_slice(kv.v_scale, static_cast<size_t>(ci) * sp.vs_per64, sp.vs_per64, src + at); at += sp.vs_per64;
+            }
+        }
+    }
+
+    // Unpack <64-tok QSA remainder tail + pooled rows
+    for (uint32_t si = 0; si < n_stages; ++si) {
+        SavedConversation& sc = (si == 0) ? out : out.stage_images[si - 1];
+        for (size_t li = 0; li < sc.kv.size(); ++li) {
+            const KvSpec& sp = specs[si][li];
+            ConversationKv& kv = sc.kv[li];
+            auto read_tail = [&](ConversationBuffer& b, size_t per64) -> bool {
+                uint64_t rem = 0;
+                if (!read_u64(qp, qn, qoff, rem) || qoff + rem > qn) return false;
+                const size_t covered = static_cast<size_t>(r.committed_qsa_chunks) * per64;
+                if (covered + rem > b.size()) return false;
+                write_buf_slice(b, covered, static_cast<size_t>(rem), qp + qoff);
+                qoff += static_cast<size_t>(rem);
+                return true;
+            };
+            if (!read_tail(kv.k, sp.k_per64) || !read_tail(kv.v, sp.v_per64) ||
+                !read_tail(kv.k_scale, sp.ks_per64) || !read_tail(kv.v_scale, sp.vs_per64)) {
+                err = "corrupt qsa_tail";
+                return false;
+            }
+            uint64_t plen = 0;
+            if (!read_u64(qp, qn, qoff, plen) || qoff + plen > qn) { err = "corrupt pooled tail"; return false; }
+            kv.pooled.resize_for_overwrite(static_cast<size_t>(plen));
+            write_buf_slice(kv.pooled, 0, static_cast<size_t>(plen), qp + qoff);
+            qoff += static_cast<size_t>(plen);
+        }
+    }
+    return true;
+}
+
+}  // namespace spill_v2_detail
+#endif
+
 class NvmeIoManager {
 public:
     using HydrateDoneCallback = std::function<void(const std::string& req_id, bool ok, size_t toks)>;
@@ -1597,6 +2228,8 @@ public:
         std::filesystem::path target;
         uint64_t fbytes = 0;
         bool using_base = false;
+        bool found_delta_v2 = false;
+        std::string delta_lock_path;
         if (is_base_clone) {
             if (bk.empty()) return "MISS";
             target = store_.base_path(bk);
@@ -1605,7 +2238,18 @@ public:
         } else {
             if (!k.empty()) {
                 target = store_.session_path(k);
-                if (!store_.file_exists(target, &fbytes)) target.clear();
+#ifdef STRATA_Q4_OPT
+                if (nvme_delta_v2_enabled()) {
+                    const std::filesystem::path gdn_p = target.string() + ".gdn.slots";
+                    uint64_t gbytes = 0;
+                    if (store_.file_exists(gdn_p, &gbytes)) {
+                        found_delta_v2 = true;
+                        fbytes = gbytes;
+                        delta_lock_path = store_.session_shard_lock(k).string();
+                    }
+                }
+#endif
+                if (!found_delta_v2 && !store_.file_exists(target, &fbytes)) target.clear();
             }
             if (target.empty() && !bk.empty()) {
                 if (bcache_on) {
@@ -1663,6 +2307,28 @@ public:
             }
         }
 
+#ifdef STRATA_Q4_OPT
+        if (found_delta_v2 && !strict_base) {
+            PingPongGdnSlotHeader dhdr{};
+            std::string perr;
+            const auto skey32 = spill_v2_detail::key_to_bytes32(k);
+            SessionFileIdentity cur_id;
+            { std::lock_guard<std::mutex> lk(mu_); cur_id = id_; }
+            if (!nvme_delta_v2_probe(target.string(), cur_id.model, cur_id.config, &skey32, dhdr, perr,
+                                     kDeltaV2PingPongSlotDef, delta_lock_path)) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+            if (expect_seq >= 0 && static_cast<int64_t>(dhdr.t_leaf) != expect_seq) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+            if (prompt_len >= 0 && prompt_len < 64) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+        } else
+#endif
         // Fast fail-closed 12 KiB header check before allocating SegmentPool slabs or queueing I/O.
         if (prompt_len >= 0 || expect_seq >= 0 || expect_prefix_hash64 != 0 || expect_hash64 != 0) {
             if (!got_hinfo) {
@@ -1709,6 +2375,10 @@ public:
         task->path = target;
         task->file_bytes = fbytes;
         task->is_base_clone = strict_base;
+#ifdef STRATA_Q4_OPT
+        task->use_delta_v2 = (!strict_base && found_delta_v2);
+        if (task->use_delta_v2) task->shard_lock_path = delta_lock_path;
+#endif
         task->expect_seq = expect_seq;
         task->prompt_len = prompt_len;
         task->expect_prefix_hash64 = expect_prefix_hash64;
@@ -1858,6 +2528,8 @@ private:
         uint64_t file_bytes = 0;
         bool is_base_clone = false;
         bool is_base_leader = false;
+        bool use_delta_v2 = false;
+        std::string shard_lock_path;
         int64_t expect_seq = -1;
         int64_t prompt_len = -1;
         uint64_t expect_prefix_hash64 = 0;
@@ -2183,7 +2855,52 @@ private:
                         for (const auto& stg : job.image->stage_images) pin_conv(stg);
                     }
                     size_t written = 0;
-                    const bool write_ok = session_file_write_v2(dst.string(), *job.image, id, written, err, wo);
+                    bool write_ok = false;
+#ifdef STRATA_Q4_OPT
+                    if (!job.is_base && nvme_delta_v2_enabled()) {
+                        spill_v2_detail::DeltaSessionState dst_state{};
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            auto it = delta_sessions_.find(job.key);
+                            if (it != delta_sessions_.end()) dst_state = it->second;
+                        }
+                        write_ok = spill_v2_detail::write_conversation_delta_v2(
+                            dst.string(), lock_p.string(), *job.image, id, job.key, job.parent_base_key,
+                            dst_state, &cancel_writes_, &job.image->ensure_io_guard().io_cancel, written, err);
+                        if (write_ok) {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            delta_sessions_[job.key] = dst_state;
+                        }
+                    } else if (gdn_park_compress_mode() != GdnCompressMode::None) {
+                        const GdnCompressMode gmode = gdn_park_compress_mode();
+                        const uint64_t shash = FlatCacheRingTable::hash_key(job.key);
+                        const uint64_t tseq = job.image->live.ids.size();
+                        SavedConversation compressed = *job.image;
+                        bool comp_ok = true;
+                        auto compress_one = [&](SavedConversation& sc, uint32_t loff) {
+                            if (!sc.live.gdn.empty()) {
+                                std::vector<uint8_t> cblob;
+                                GdnCompressMode amode = GdnCompressMode::None;
+                                std::string cerr;
+                                if (spill_v2_detail::compress_gdn_bytes(
+                                        sc, sc.live.gdn, gmode, job.is_base, shash, tseq, loff, 0, cblob, amode, cerr) &&
+                                    cblob.size() < sc.live.gdn.size()) {
+                                    sc.live.gdn = std::move(cblob);
+                                }
+                            }
+                        };
+                        compress_one(compressed, 0);
+                        for (size_t si = 0; si < compressed.stage_images.size(); ++si) {
+                            compress_one(compressed.stage_images[si], static_cast<uint32_t>((si + 1) * 16));
+                        }
+                        if (comp_ok) {
+                            write_ok = session_file_write_v2(dst.string(), compressed, id, written, err, wo);
+                        }
+                    } else
+#endif
+                    {
+                        write_ok = session_file_write_v2(dst.string(), *job.image, id, written, err, wo);
+                    }
                     ext_pins.clear();
                     if (write_ok) {
                         const uint64_t seq = job.image->live.ids.size();
@@ -2296,13 +3013,36 @@ private:
             ro.cancel = &stop_;
             ro.active_readers = nullptr; // already counted above
 
-            bool ok = session_file_read_v2(task->path.string(), id, *loaded, read_bytes, err, task->limits, ro);
+            bool ok = false;
+#ifdef STRATA_Q4_OPT
+            if (task->use_delta_v2) {
+                ok = spill_v2_detail::read_conversation_delta_v2(
+                    task->path.string(), task->shard_lock_path, id, task->session_key, ro, *loaded, read_bytes, err);
+            } else
+#endif
+            {
+                ok = session_file_read_v2(task->path.string(), id, *loaded, read_bytes, err, task->limits, ro);
+#ifdef STRATA_Q4_OPT
+                if (ok) {
+                    std::string derr;
+                    if (!spill_v2_detail::decompress_conv_gdn_inplace(*loaded, derr)) {
+                        ok = false;
+                        err = derr;
+                    }
+                }
+#endif
+            }
 
             if (ok) {
                 spill_read_bytes_.fetch_add(read_bytes, std::memory_order_relaxed);
                 emit_metrics_log();
 #ifndef _WIN32
-                (void) ::utimensat(AT_FDCWD, task->path.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
+                if (task->use_delta_v2) {
+                    const std::string gdn_p = task->path.string() + ".gdn.slots";
+                    (void) ::utimensat(AT_FDCWD, gdn_p.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
+                } else {
+                    (void) ::utimensat(AT_FDCWD, task->path.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
+                }
 #endif
             }
 
@@ -2418,6 +3158,9 @@ private:
     std::deque<std::shared_ptr<HydrateTask>> hydrate_queue_;
     std::unordered_map<std::string, std::shared_ptr<HydrateTask>> tasks_;
     std::unordered_map<std::string, uint64_t> committed_seq_;
+#ifdef STRATA_Q4_OPT
+    std::unordered_map<std::string, spill_v2_detail::DeltaSessionState> delta_sessions_;
+#endif
     std::unordered_map<std::string, std::shared_ptr<SavedConversation>> in_flight_writes_;
     std::unordered_map<std::string, InflightBaseRead> inflight_base_reads_;
     std::vector<BaseCacheEntry> base_cache_;
