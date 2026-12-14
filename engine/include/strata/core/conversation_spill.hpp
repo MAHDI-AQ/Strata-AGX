@@ -1353,6 +1353,7 @@ struct DeltaSessionState {
     uint64_t qsa_chunk_bytes = 0;
     uint32_t qsa_crc32c = 0;
     uint64_t prefix64_hash64 = 0;
+    uint64_t slot_bytes = 0;
 };
 
 inline void serialize_checkpoint_meta_and_state(const ConversationCheckpoint& c, bool include_gdn, std::vector<uint8_t>& out) {
@@ -1404,6 +1405,19 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
                                         size_t& bytes_written,
                                         std::string& err) {
     bytes_written = 0;
+    // On delta_sessions_ miss (e.g. after server restart), probe on-disk .gdn.slots so next_seq is
+    // strictly > max on-disk commit_seq (preventing stale-slot resurrection) and slot_bytes stays fixed.
+    if (st.commit_seq == 0 || st.slot_bytes == 0) {
+        PingPongGdnSlotHeader disk_hdr{};
+        std::string probe_err;
+        if (nvme_delta_v2_probe(base_prefix, 0, 0, nullptr, disk_hdr, probe_err,
+                                kDeltaV2PingPongSlotDef, shard_lock_path)) {
+            if (disk_hdr.commit_seq > st.commit_seq) st.commit_seq = disk_hdr.commit_seq;
+            if (st.slot_bytes == 0 && disk_hdr.slot_bytes >= kDeltaV2SlotHeaderBytes * 2) {
+                st.slot_bytes = disk_hdr.slot_bytes;
+            }
+        }
+    }
     const uint64_t total_toks = img.live.ids.size();
     const uint64_t full_chunks = total_toks / kDeltaV2QsaChunkTokens;
     const uint64_t p64 = tokens_prefix64_hash(img.live.ids);
@@ -1575,7 +1589,7 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
 
     const size_t total_slot_payload =
         gdn_payload.size() + idx_tail.size() + qsa_tail.size() + img.live.ids.size() * sizeof(int32_t);
-    uint64_t slot_bytes = kDeltaV2PingPongSlotDef;
+    uint64_t slot_bytes = (st.slot_bytes >= kDeltaV2SlotHeaderBytes * 2) ? st.slot_bytes : kDeltaV2PingPongSlotDef;
     if (kDeltaV2SlotHeaderBytes + total_slot_payload > slot_bytes) {
         slot_bytes = delta_v2_detail::align_up_4k(kDeltaV2SlotHeaderBytes + total_slot_payload + (size_t(1) << 20));
     }
@@ -1618,6 +1632,7 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
     st.qsa_chunk_bytes = aligned_chunk_bytes;
     st.qsa_crc32c = cres.qsa_crc32c;
     st.prefix64_hash64 = p64;
+    st.slot_bytes = cres.slot_bytes_used ? cres.slot_bytes_used : slot_bytes;
     bytes_written = static_cast<size_t>(cres.bytes_written_qsa + cres.bytes_written_gdn);
     return true;
 }
@@ -1629,7 +1644,8 @@ inline bool read_conversation_delta_v2(const std::string& base_prefix,
                                        const SessionV2ReadOptions& ro,
                                        SavedConversation& out,
                                        size_t& bytes_read,
-                                       std::string& err) {
+                                       std::string& err,
+                                       DeltaSessionState* out_state = nullptr) {
     bytes_read = 0;
     const auto skey32 = key_to_bytes32(session_key);
     DeltaV2RestoreResult r = nvme_delta_v2_restore(
@@ -1789,6 +1805,14 @@ inline bool read_conversation_delta_v2(const std::string& base_prefix,
             write_buf_slice(kv.pooled, 0, static_cast<size_t>(plen), qp + qoff);
             qoff += static_cast<size_t>(plen);
         }
+    }
+    if (out_state != nullptr) {
+        out_state->commit_seq = r.commit_seq;
+        out_state->committed_chunks = r.committed_qsa_chunks;
+        out_state->qsa_chunk_bytes = r.qsa_chunk_bytes;
+        out_state->qsa_crc32c = r.qsa_crc32c;
+        out_state->prefix64_hash64 = p64;
+        out_state->slot_bytes = r.slot_bytes;
     }
     return true;
 }
@@ -2875,9 +2899,9 @@ private:
                         const GdnCompressMode gmode = gdn_park_compress_mode();
                         const uint64_t shash = FlatCacheRingTable::hash_key(job.key);
                         const uint64_t tseq = job.image->live.ids.size();
-                        SavedConversation compressed = *job.image;
-                        bool comp_ok = true;
-                        auto compress_one = [&](SavedConversation& sc, uint32_t loff) {
+                        const size_t n_stages = 1 + job.image->stage_images.size();
+                        std::vector<std::vector<uint8_t>> gdn_overrides(n_stages);
+                        auto compress_one = [&](const SavedConversation& sc, size_t sidx, uint32_t loff) {
                             if (!sc.live.gdn.empty()) {
                                 std::vector<uint8_t> cblob;
                                 GdnCompressMode amode = GdnCompressMode::None;
@@ -2885,17 +2909,17 @@ private:
                                 if (spill_v2_detail::compress_gdn_bytes(
                                         sc, sc.live.gdn, gmode, job.is_base, shash, tseq, loff, 0, cblob, amode, cerr) &&
                                     cblob.size() < sc.live.gdn.size()) {
-                                    sc.live.gdn = std::move(cblob);
+                                    gdn_overrides[sidx] = std::move(cblob);
                                 }
                             }
                         };
-                        compress_one(compressed, 0);
-                        for (size_t si = 0; si < compressed.stage_images.size(); ++si) {
-                            compress_one(compressed.stage_images[si], static_cast<uint32_t>((si + 1) * 16));
+                        compress_one(*job.image, 0, 0);
+                        for (size_t si = 0; si < job.image->stage_images.size(); ++si) {
+                            compress_one(job.image->stage_images[si], si + 1, static_cast<uint32_t>((si + 1) * 16));
                         }
-                        if (comp_ok) {
-                            write_ok = session_file_write_v2(dst.string(), compressed, id, written, err, wo);
-                        }
+                        wo.stage_live_gdn_overrides = &gdn_overrides;
+                        write_ok = session_file_write_v2(dst.string(), *job.image, id, written, err, wo);
+                        wo.stage_live_gdn_overrides = nullptr;
                     } else
 #endif
                     {
@@ -3016,8 +3040,17 @@ private:
             bool ok = false;
 #ifdef STRATA_Q4_OPT
             if (task->use_delta_v2) {
+                spill_v2_detail::DeltaSessionState restored_st{};
                 ok = spill_v2_detail::read_conversation_delta_v2(
-                    task->path.string(), task->shard_lock_path, id, task->session_key, ro, *loaded, read_bytes, err);
+                    task->path.string(), task->shard_lock_path, id, task->session_key, ro, *loaded, read_bytes, err,
+                    &restored_st);
+                if (ok && !task->session_key.empty()) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto& cur = delta_sessions_[task->session_key];
+                    if (restored_st.commit_seq >= cur.commit_seq) {
+                        cur = restored_st;
+                    }
+                }
             } else
 #endif
             {

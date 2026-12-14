@@ -208,7 +208,7 @@ bool kv_park_ring_on();
 /// pipelined D2H copies across ConversationBuffer segments and checkpoint state.
 class DmaRingBatch {
 public:
-    explicit DmaRingBatch(int dev) noexcept;
+    explicit DmaRingBatch(int dev, int bounce_slot = 0) noexcept;
     ~DmaRingBatch();
     DmaRingBatch(const DmaRingBatch&) = delete;
     DmaRingBatch& operator=(const DmaRingBatch&) = delete;
@@ -227,6 +227,7 @@ private:
     };
     void* ring_ = nullptr;
     int dev_ = 0;
+    int bounce_slot_ = 0;
     int slot_ = 0;
     size_t fill_[2] = {0, 0};
     std::vector<Item> items_[2];

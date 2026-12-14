@@ -278,6 +278,7 @@ struct DeltaV2CommitResult {
     bool used_direct = false;
     uint32_t slot_written = 0;
     uint32_t qsa_crc32c = 0;
+    uint64_t slot_bytes_used = 0;
     uint64_t qsa_chunks_appended = 0;
     uint64_t bytes_written_qsa = 0;
     uint64_t bytes_written_gdn = 0;
@@ -288,10 +289,12 @@ struct DeltaV2RestoreResult {
     bool ok = false;
     bool rolled_back_to_prev_slot = false;
     uint32_t slot_used = 0;
+    uint32_t qsa_crc32c = 0;
     uint64_t commit_seq = 0;
     uint64_t t_leaf = 0;
     uint64_t committed_qsa_chunks = 0;
     uint64_t qsa_chunk_bytes = 0;
+    uint64_t slot_bytes = 0;
     uint64_t bytes_read = 0;
     GdnCompressMode gdn_mode = GdnCompressMode::None;
     std::array<uint8_t, 32> parent_base_key{};
@@ -461,6 +464,10 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
             ++total_chunks;
             strata::core::progress_beat();  // #9000: write-progress beat on every 64-tok chunk!
         }
+        if (req.already_committed_chunks == 0) {
+            const uint64_t qsa_exact = kDeltaV2SlotHeaderBytes + total_chunks * req.qsa_chunk_bytes;
+            if (::ftruncate(qfd, static_cast<off_t>(qsa_exact)) != 0) { res.error = std::string("nvme_delta_v2_commit ftruncate qsa.delta failed: ") + std::strerror(errno); ::close(qfd); return res; }
+        }
         if (req.durable && ::fdatasync(qfd) != 0) {
             res.error = std::string("nvme_delta_v2_commit fdatasync qsa.delta failed: ") + std::strerror(errno);
             ::close(qfd);
@@ -475,29 +482,86 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
         return res;
     }
 
-    // Step 2: Write Ping-Pong GDN+tail Slot (commit_seq & 1) in one 4 KiB-aligned O_DIRECT transfer.
+    // Step 2: Keep slot_bytes fixed per .gdn.slots file!
+    // If the file already exists on disk, inspect its fixed stride:
+    //   - If slot_write_bytes fits within existing_slot_bytes: ping-pong in-place at existing_slot_bytes.
+    //   - If slot_write_bytes exceeds existing_slot_bytes: atomic tmp+rename rewrite with larger fixed stride
+    //     so Slot 1 is never hidden beyond Slot 0's stride and Slot 0 never overwrites Slot 1's header.
+    uint64_t existing_slot_bytes = 0;
+    {
+        struct stat est{};
+        if (::stat(gdn_path.c_str(), &est) == 0 && static_cast<uint64_t>(est.st_size) >= kDeltaV2SlotHeaderBytes * 2) {
+            const uint64_t fsz = static_cast<uint64_t>(est.st_size);
+            bool ro_direct = false;
+            int ro_fd = delta_v2_detail::open_odirect_ro(gdn_path, ro_direct);
+            if (ro_fd >= 0) {
+                delta_v2_detail::Aligned4KBuf hb(kDeltaV2SlotHeaderBytes);
+                std::string perr;
+                if (hb.ptr && delta_v2_detail::pread_all(ro_fd, hb.ptr, kDeltaV2SlotHeaderBytes, 0, perr)) {
+                    PingPongGdnSlotHeader h0{};
+                    std::memcpy(&h0, hb.ptr, sizeof(h0));
+                    const uint32_t scrc = h0.header_crc32c;
+                    h0.header_crc32c = 0;
+                    if (std::memcmp(h0.magic, "STRGDN02", 8) == 0 && h0.version == 2 && h0.commit_seq > 0 &&
+                        delta_v2_detail::crc32c(&h0, sizeof(h0)) == scrc &&
+                        h0.slot_bytes >= kDeltaV2SlotHeaderBytes * 2 &&
+                        (h0.slot_bytes % kDeltaV2AlignBytes) == 0) {
+                        existing_slot_bytes = h0.slot_bytes;
+                    }
+                }
+                ::close(ro_fd);
+            }
+            if (existing_slot_bytes == 0 && (fsz % (2ULL * kDeltaV2AlignBytes)) == 0) {
+                existing_slot_bytes = fsz / 2ULL;
+            }
+        }
+    }
+
+    const bool need_atomic_resize = (existing_slot_bytes > 0 && slot_write_bytes > existing_slot_bytes);
+    uint64_t eff_slot_bytes = req.slot_bytes;
+    if (existing_slot_bytes >= kDeltaV2SlotHeaderBytes * 2) {
+        if (!need_atomic_resize) {
+            eff_slot_bytes = existing_slot_bytes;
+        } else {
+            const uint64_t grown = delta_v2_detail::align_up_4k(static_cast<size_t>(slot_write_bytes) + (size_t(1) << 20));
+            eff_slot_bytes = std::max<uint64_t>(req.slot_bytes, grown);
+        }
+    }
+
+    const std::string target_gdn_path = need_atomic_resize
+        ? (gdn_path + ".resize." + std::to_string(::getpid()) + ".tmp")
+        : gdn_path;
+    if (need_atomic_resize) (void) ::unlink(target_gdn_path.c_str());
+
     bool gdn_direct = false;
-    int gfd = delta_v2_detail::open_odirect_rw(gdn_path, true, gdn_direct);
+    int gfd = delta_v2_detail::open_odirect_rw(target_gdn_path, true, gdn_direct);
     if (gfd < 0) {
         res.error = std::string("nvme_delta_v2_commit open gdn.slots failed: ") + std::strerror(errno);
         return res;
     }
     res.used_direct = res.used_direct || gdn_direct;
 
-    // Ensure pre-allocated 2 * slot_bytes file size once.
+    auto cleanup_tmp_on_fail = [&]() {
+        if (gfd >= 0) { ::close(gfd); gfd = -1; }
+        if (need_atomic_resize) (void) ::unlink(target_gdn_path.c_str());
+    };
+
+    // Ensure pre-allocated 2 * eff_slot_bytes file size once.
     struct stat st{};
-    const uint64_t total_slots_bytes = req.slot_bytes * 2ULL;
-    if (::fstat(gfd, &st) == 0 && static_cast<uint64_t>(st.st_size) < total_slots_bytes) {
-        if (::ftruncate(gfd, static_cast<off_t>(total_slots_bytes)) != 0) {
-            ::close(gfd);
-            res.error = std::string("nvme_delta_v2_commit ftruncate failed: ") + std::strerror(errno);
-            return res;
+    const uint64_t total_slots_bytes = eff_slot_bytes * 2ULL;
+    if (::fstat(gfd, &st) == 0 && static_cast<uint64_t>(st.st_size) != total_slots_bytes) {
+        if (need_atomic_resize || static_cast<uint64_t>(st.st_size) < total_slots_bytes) {
+            if (::ftruncate(gfd, static_cast<off_t>(total_slots_bytes)) != 0) {
+                cleanup_tmp_on_fail();
+                res.error = std::string("nvme_delta_v2_commit ftruncate failed: ") + std::strerror(errno);
+                return res;
+            }
         }
     }
 
     delta_v2_detail::Aligned4KBuf slot_buf(static_cast<size_t>(slot_write_bytes));
     if (!slot_buf.ptr) {
-        ::close(gfd);
+        cleanup_tmp_on_fail();
         res.error = "nvme_delta_v2_commit: aligned ping-pong buffer alloc failed";
         return res;
     }
@@ -537,7 +601,7 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
     hdr.qsa_tail_bytes = req.qsa_tail_bytes;
     hdr.tokens_bytes = tokens_bytes;
     hdr.total_payload_bytes = total_payload;
-    hdr.slot_bytes = req.slot_bytes;
+    hdr.slot_bytes = eff_slot_bytes;
     hdr.session_key = req.session_key;
     hdr.parent_base_key = req.parent_base_key;
     hdr.qsa_crc32c = running_qsa_crc;
@@ -547,21 +611,21 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
     std::memcpy(slot_buf.ptr, &hdr, sizeof(hdr));
 
     const uint32_t slot_idx = static_cast<uint32_t>(req.commit_seq & 1ULL);
-    const uint64_t slot_off = uint64_t(slot_idx) * req.slot_bytes;
+    const uint64_t slot_off = uint64_t(slot_idx) * eff_slot_bytes;
 
     // Write in bounded 4 MiB chunks checking cancel-on-resume & beating watchdog (#9000)
     constexpr size_t kWriteStep = size_t(4) << 20;
     size_t woff = 0;
     while (woff < slot_write_bytes) {
         if (delta_v2_is_cancelled(req.cancel, req.cancel2)) {
-            ::close(gfd);
+            cleanup_tmp_on_fail();
             res.cancelled = true;
             res.error = "cancelled";
             return res;
         }
         const size_t chunk = std::min<size_t>(kWriteStep, static_cast<size_t>(slot_write_bytes - woff));
         if (!delta_v2_detail::pwrite_all(gfd, slot_buf.ptr + woff, chunk, slot_off + woff, res.error)) {
-            ::close(gfd);
+            cleanup_tmp_on_fail();
             return res;
         }
         woff += chunk;
@@ -571,14 +635,31 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
 
     if (req.durable && ::fdatasync(gfd) != 0) {
         res.error = std::string("nvme_delta_v2_commit fdatasync gdn.slots failed: ") + std::strerror(errno);
-        ::close(gfd);
+        cleanup_tmp_on_fail();
         return res;
     }
     ::close(gfd);
+    gfd = -1;
+
+    if (need_atomic_resize) {
+        if (::rename(target_gdn_path.c_str(), gdn_path.c_str()) != 0) {
+            res.error = std::string("nvme_delta_v2_commit rename resized gdn.slots failed: ") + std::strerror(errno);
+            (void) ::unlink(target_gdn_path.c_str());
+            return res;
+        }
+        if (req.durable) {
+            const std::filesystem::path parent = std::filesystem::path(gdn_path).parent_path();
+            if (!parent.empty()) {
+                int dfd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (dfd >= 0) { (void) ::fsync(dfd); ::close(dfd); }
+            }
+        }
+    }
 
     res.ok = true;
     res.slot_written = slot_idx;
     res.qsa_crc32c = running_qsa_crc;
+    res.slot_bytes_used = eff_slot_bytes;
     return res;
 #endif
 }
@@ -637,11 +718,18 @@ inline bool nvme_delta_v2_probe(const std::string& base_path_prefix,
         return true;
     };
     const bool s0 = probe_at(0);
-    const uint64_t stride = (s0 && best.slot_bytes >= kDeltaV2SlotHeaderBytes * 2)
-                                ? best.slot_bytes
-                                : (file_size >= slot_bytes_hint * 2 ? slot_bytes_hint : (file_size / 2));
-    if (stride >= kDeltaV2SlotHeaderBytes && (stride % kDeltaV2AlignBytes) == 0) {
-        (void) probe_at(stride);
+    if (s0 && best.slot_bytes >= kDeltaV2SlotHeaderBytes * 2 && (best.slot_bytes % kDeltaV2AlignBytes) == 0) {
+        (void) probe_at(best.slot_bytes);
+    } else {
+        const uint64_t half = file_size / 2ULL;
+        bool s1 = false;
+        if (half >= kDeltaV2SlotHeaderBytes * 2 && (half % kDeltaV2AlignBytes) == 0) {
+            s1 = probe_at(half);
+        }
+        if (!s1 && slot_bytes_hint >= kDeltaV2SlotHeaderBytes * 2 &&
+            (slot_bytes_hint % kDeltaV2AlignBytes) == 0 && slot_bytes_hint != half) {
+            (void) probe_at(slot_bytes_hint);
+        }
     }
     ::close(gfd);
     if (!found) { error = "nvme_delta_v2_probe: no valid slot header"; return false; }
@@ -718,11 +806,18 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(const std::string& base_path_p
     };
 
     probe_slot(0, 0);
-    const uint64_t stride = (cands[0].hdr_valid && cands[0].hdr.slot_bytes >= kDeltaV2SlotHeaderBytes * 2)
-                                ? cands[0].hdr.slot_bytes
-                                : (file_size >= slot_bytes_hint * 2 ? slot_bytes_hint : (file_size / 2));
-    if (stride >= kDeltaV2SlotHeaderBytes && (stride % kDeltaV2AlignBytes) == 0) {
-        probe_slot(1, stride);
+    if (cands[0].hdr_valid && cands[0].hdr.slot_bytes >= kDeltaV2SlotHeaderBytes * 2 &&
+        (cands[0].hdr.slot_bytes % kDeltaV2AlignBytes) == 0) {
+        probe_slot(1, cands[0].hdr.slot_bytes);
+    } else {
+        const uint64_t half = file_size / 2ULL;
+        if (half >= kDeltaV2SlotHeaderBytes * 2 && (half % kDeltaV2AlignBytes) == 0) {
+            probe_slot(1, half);
+        }
+        if (!cands[1].hdr_valid && slot_bytes_hint >= kDeltaV2SlotHeaderBytes * 2 &&
+            (slot_bytes_hint % kDeltaV2AlignBytes) == 0 && slot_bytes_hint != half) {
+            probe_slot(1, slot_bytes_hint);
+        }
     }
 
     // Order candidates highest commit_seq first; if highest fails payload CRC, roll back to previous slot!
@@ -783,10 +878,12 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(const std::string& base_path_p
     const Candidate& win = cands[chosen];
     res.rolled_back_to_prev_slot = any_higher_corrupt && (chosen == order[1] || !cands[order[0]].hdr_valid);
     res.slot_used = win.slot;
+    res.qsa_crc32c = win.hdr.qsa_crc32c;
     res.commit_seq = win.hdr.commit_seq;
     res.t_leaf = win.hdr.t_leaf;
     res.committed_qsa_chunks = win.hdr.committed_qsa_chunks;
     res.qsa_chunk_bytes = win.hdr.qsa_chunk_bytes;
+    res.slot_bytes = win.hdr.slot_bytes;
     res.gdn_mode = static_cast<GdnCompressMode>(win.hdr.gdn_mode);
     res.parent_base_key = win.hdr.parent_base_key;
 

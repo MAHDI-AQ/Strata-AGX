@@ -292,6 +292,7 @@ class NvmeCatalogEntry:
     size: int
     mtime: float
     ino: int
+    extra_files: tuple[tuple[str, str, int, int], ...] = ()  # linked delta V2 sidecars: ((name, path, size, ino), ...)
 
 
 class NvmeReaper:
@@ -462,10 +463,21 @@ class NvmeReaper:
                             continue
                         lock_path = os.path.join(shard.path, ".shard.lock")
                         try:
+                            # Group legacy .strsess and Delta V2 (.strsess.gdn.slots, .strsess.qsa.delta)
+                            # files by normalized 64-hex session key so disk accounting, TTL, and LRU
+                            # reaping treat all linked files for a session atomically.
+                            grouped: dict[str, list[tuple[int, str, str, int, float, int]]] = {}
                             with os.scandir(shard.path) as file_it:
                                 for f in file_it:
                                     name = f.name
-                                    if len(name) != 72 or not name.endswith(".strsess"):
+                                    prio = -1
+                                    if len(name) == 72 and name.endswith(".strsess"):
+                                        prio = 0
+                                    elif len(name) == 82 and name.endswith(".strsess.gdn.slots"):
+                                        prio = 1
+                                    elif len(name) == 82 and name.endswith(".strsess.qsa.delta"):
+                                        prio = 2
+                                    else:
                                         continue
                                     key = name[:64]
                                     if not _HEX64_RE.match(key):
@@ -474,20 +486,30 @@ class NvmeReaper:
                                         st = f.stat(follow_symlinks=False)
                                     except OSError:
                                         continue
-                                    entries.append(
-                                        NvmeCatalogEntry(
-                                            key=key.lower(),
-                                            kind="session",
-                                            path=f.path,
-                                            shard_dir=shard.path,
-                                            shard_lock_path=lock_path,
-                                            name=name,
-                                            size=int(st.st_size),
-                                            mtime=float(st.st_mtime),
-                                            ino=int(st.st_ino),
-                                        )
+                                    grouped.setdefault(key.lower(), []).append(
+                                        (prio, name, f.path, int(st.st_size), float(st.st_mtime), int(st.st_ino))
                                     )
-                                    total_bytes += int(st.st_size)
+                            for k_low, parts in grouped.items():
+                                parts.sort(key=lambda item: item[0])
+                                _, p_name, p_path, _, _, p_ino = parts[0]
+                                grp_size = sum(it[3] for it in parts)
+                                grp_mtime = max(it[4] for it in parts)
+                                extras = tuple((it[1], it[2], it[3], it[5]) for it in parts[1:])
+                                entries.append(
+                                    NvmeCatalogEntry(
+                                        key=k_low,
+                                        kind="session",
+                                        path=p_path,
+                                        shard_dir=shard.path,
+                                        shard_lock_path=lock_path,
+                                        name=p_name,
+                                        size=grp_size,
+                                        mtime=grp_mtime,
+                                        ino=p_ino,
+                                        extra_files=extras,
+                                    )
+                                )
+                                total_bytes += grp_size
                         except OSError:
                             continue
             except OSError:
@@ -547,13 +569,19 @@ class NvmeReaper:
                 self._last_touch.pop(oldest, None)
 
         path = base_path(self.root_dir, k) if is_base else session_path(self.root_dir, k)
-        if not path or not os.path.exists(path):
+        if not path:
             return False
-        try:
-            os.utime(path, None)
-            return True
-        except OSError:
-            return False
+        candidates = (path,) if is_base else (path, f"{path}.gdn.slots", f"{path}.qsa.delta")
+        touched = False
+        for cp in candidates:
+            if not os.path.exists(cp):
+                continue
+            try:
+                os.utime(cp, None)
+                touched = True
+            except OSError:
+                continue
+        return touched
 
     def probe_key_header(self, raw_key: str, *, is_base: bool = False) -> StrsessV2HeaderInfo | None:
         """Cached os.stat + 12 KiB STRSESS v2 header probe keyed by (ino, mtime_ns, size)."""
@@ -591,47 +619,58 @@ class NvmeReaper:
         5. unlink(entry.path) + fsync(shard_dir)
         """
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        fd = -1
+        targets: list[tuple[str, str]] = [(entry.name, entry.path)]
+        for ex_name, ex_path, _, _ in entry.extra_files:
+            targets.append((ex_name, ex_path))
+        fds: list[int] = []
         lock_fd = -1
         dir_fd = -1
         try:
-            try:
-                fd = os.open(entry.path, flags)
-            except OSError:
-                return False
-            if fcntl is not None:
+            for _, t_path in targets:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    t_fd = os.open(t_path, flags)
                 except OSError:
                     return False
+                fds.append(t_fd)
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(t_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        return False
 
             lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
             lock_fd = os.open(entry.shard_lock_path, lock_flags, 0o600)
             if fcntl is not None:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-            st_fd = os.fstat(fd)
             try:
                 dir_fd = os.open(entry.shard_dir, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-                st_path = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
             except OSError:
                 return False
 
-            if st_fd.st_ino != st_path.st_ino or st_fd.st_dev != st_path.st_dev:
-                # A writer replaced the path with a new inode; never delete the new file.
-                return False
-            if verify_expired_before is not None and st_fd.st_mtime >= verify_expired_before:
-                # Touched concurrently before lock acquired.
-                return False
+            for (t_name, _), t_fd in zip(targets, fds):
+                st_fd = os.fstat(t_fd)
+                try:
+                    st_path = os.stat(t_name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    return False
+                if st_fd.st_ino != st_path.st_ino or st_fd.st_dev != st_path.st_dev:
+                    # A writer replaced the path with a new inode; never delete the new file.
+                    return False
+                if verify_expired_before is not None and st_fd.st_mtime >= verify_expired_before:
+                    # Touched concurrently before lock acquired.
+                    return False
 
+            for t_name, t_path in targets:
+                if dir_fd >= 0:
+                    os.unlink(t_name, dir_fd=dir_fd)
+                else:
+                    os.unlink(t_path)
             if dir_fd >= 0:
-                os.unlink(entry.name, dir_fd=dir_fd)
                 try:
                     os.fsync(dir_fd)
                 except OSError:
                     pass
-            else:
-                os.unlink(entry.path)
             return True
         except OSError:
             return False
@@ -651,16 +690,17 @@ class NvmeReaper:
                     os.close(dir_fd)
                 except OSError:
                     pass
-            if fd >= 0:
-                if fcntl is not None:
+            for t_fd in reversed(fds):
+                if t_fd >= 0:
+                    if fcntl is not None:
+                        try:
+                            fcntl.flock(t_fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        os.close(t_fd)
                     except OSError:
                         pass
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
 
     def run_reap_pass(
         self,

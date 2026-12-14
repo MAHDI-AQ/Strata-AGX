@@ -2230,12 +2230,22 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
     auto stage_at = [&](uint32_t s) -> const SavedConversation& {
         return s == 0 ? image : image.stage_images[s - 1];
     };
+    auto live_gdn_for = [&](uint32_t s) -> const std::vector<uint8_t>& {
+#ifdef STRATA_Q4_OPT
+        if (options.stage_live_gdn_overrides != nullptr &&
+            s < options.stage_live_gdn_overrides->size() &&
+            !(*options.stage_live_gdn_overrides)[s].empty()) {
+            return (*options.stage_live_gdn_overrides)[s];
+        }
+#endif
+        return stage_at(s).live.gdn;
+    };
 
     const bool has_idx_fp16 = detect_idx_fp16(image);
     bool has_mtp_draft = false, has_tail_state = false, has_gdn = false;
     for (uint32_t s = 0; s < n_stages; ++s) {
         const auto& stg = stage_at(s);
-        if (!stg.live.gdn.empty()) has_gdn = true;
+        if (!live_gdn_for(s).empty()) has_gdn = true;
         if (!stg.live.ple.empty() || !stg.live.tails.empty() || !stg.live.dead.empty() || !stg.live.block_pos.empty())
             has_tail_state = true;
         for (size_t l = 0; l < stg.kv.size(); ++l)
@@ -2284,12 +2294,12 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
 
     BufWriter meta_w;
     meta_w.u32(n_stages);
-    auto write_cp_meta = [&](const ConversationCheckpoint& c, size_t dead_fp16_elems) {
+    auto write_cp_meta = [&](const ConversationCheckpoint& c, size_t dead_fp16_elems, size_t gdn_bytes) {
         meta_w.i32s(c.ids);
         meta_w.imgs(c.imgs);
         meta_w.u64(c.used);
         meta_w.u8(c.pinned ? 1 : 0);
-        meta_w.u64(c.gdn.size());
+        meta_w.u64(gdn_bytes);
         meta_w.u64(c.ple.size());
         meta_w.u64(c.tails.size());
         meta_w.u64(c.dead.size());
@@ -2302,10 +2312,10 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
         meta_w.i64(stg.layer_lo);
         meta_w.i64(stg.layer_hi);
         meta_w.u8(stg.cvec ? 1 : 0);
-        write_cp_meta(stg.live, mat_dead[s].live.size());
+        write_cp_meta(stg.live, mat_dead[s].live.size(), live_gdn_for(s).size());
         meta_w.u64(stg.checkpoints.size());
         for (size_t ci = 0; ci < stg.checkpoints.size(); ++ci)
-            write_cp_meta(stg.checkpoints[ci], mat_dead[s].cps[ci].size());
+            write_cp_meta(stg.checkpoints[ci], mat_dead[s].cps[ci].size(), stg.checkpoints[ci].gdn.size());
         meta_w.u64(stg.kv.size());
         for (const auto& k : stg.kv) {
             meta_w.i64(k.format); meta_w.i64(k.cells); meta_w.i64(k.heads);
@@ -2350,7 +2360,8 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
 
         // GdnState: live + checkpoints
         const uint64_t gdn_s = pay_off;
-        add_const_span(spans, pay_off, stg.live.gdn.data(), stg.live.gdn.size());
+        const auto& lgdn = live_gdn_for(s);
+        add_const_span(spans, pay_off, lgdn.data(), lgdn.size());
         for (const auto& c : stg.checkpoints) add_const_span(spans, pay_off, c.gdn.data(), c.gdn.size());
         push_sec(SessV2SectionKind::GdnState, s, gdn_s, pay_off, 0);
 

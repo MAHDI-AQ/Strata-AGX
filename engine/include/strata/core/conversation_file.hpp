@@ -315,6 +315,11 @@ struct SessionV2WriteOptions {
     std::atomic<int>* preempt_readers = nullptr;// >0 => background writer pauses between chunks
     std::atomic<bool>* bypass_preempt = nullptr;// true => ignore preempt_readers (shutdown/high-water)
     bool is_background = false;                 // if true, lowers OS priority & respects preempt_readers
+#ifdef STRATA_Q4_OPT
+    // Optional per-stage compressed live GDN overrides (stage 0 = root image, stage s = stage_images[s-1]).
+    // Non-empty entry replaces stg.live.gdn during serialization with zero KV deep-copy.
+    const std::vector<std::vector<uint8_t>>* stage_live_gdn_overrides = nullptr;
+#endif
 };
 
 struct SessionV2ReadOptions {

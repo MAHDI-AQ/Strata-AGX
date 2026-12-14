@@ -16241,15 +16241,56 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 const bool lm_next_final = (given_super == nullptr) ? (sci + 1 >= supers.size()) : lm_is_final;
-                const bool lm_defer_stage_cb = (pipe_overlap || noblock_sync) && !lm_next_final;
-                if (!lm_defer_stage_cb && on_stage_chunk && last_seg0 >= 0) {
+                const bool lm_merkle_active = merkle_cache_enabled() && static_cast<bool>(on_merkle_boundary);
+                const bool lm_defer_stage_cb = (pipe_overlap || noblock_sync) && !lm_next_final && !lm_merkle_active;
+                if (!lm_defer_stage_cb && (on_stage_chunk || lm_merkle_active) && last_seg0 >= 0) {
                     if (cudaStreamSynchronize(cs) != cudaSuccess) {
                         err = std::string("prefill (layer-major): the layer split's hand-off: ") +
                               cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
-                    if (!on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err))
+                    const int64_t mdone = segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T;
+                    if (on_stage_chunk && !on_stage_chunk(mdone, err))
                         return false;
+                    if (lm_merkle_active) {
+                        const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
+                        bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
+                        if (!at_boundary && !merkle_semantic_roots.empty()) {
+                            for (int64_t sr : merkle_semantic_roots)
+                                if (sr == mdone) { at_boundary = true; break; }
+                        }
+                        if (at_boundary) {
+                            const bool fbit = inflight_base_capture != nullptr &&
+                                              inflight_base_capture->exchange(false, std::memory_order_acq_rel);
+                            if (!on_merkle_boundary(mdone, fbit, err)) return false;
+                        }
+                    }
+                }
+#else
+#ifdef STRATA_Q4_OPT
+                const bool lm_merkle_active = merkle_cache_enabled() && static_cast<bool>(on_merkle_boundary);
+                if ((on_stage_chunk || lm_merkle_active) && last_seg0 >= 0) {
+                    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                        err = std::string("prefill (layer-major): the layer split's hand-off: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    const int64_t mdone = segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T;
+                    if (on_stage_chunk && !on_stage_chunk(mdone, err))
+                        return false;
+                    if (lm_merkle_active) {
+                        const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
+                        bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
+                        if (!at_boundary && !merkle_semantic_roots.empty()) {
+                            for (int64_t sr : merkle_semantic_roots)
+                                if (sr == mdone) { at_boundary = true; break; }
+                        }
+                        if (at_boundary) {
+                            const bool fbit = inflight_base_capture != nullptr &&
+                                              inflight_base_capture->exchange(false, std::memory_order_acq_rel);
+                            if (!on_merkle_boundary(mdone, fbit, err)) return false;
+                        }
+                    }
                 }
                 if (noblock_sync) {
                     // Join only the 3-super-chunk-old future on this ring slot; no immediate next_run_.get() stall!
@@ -16347,9 +16388,26 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                           cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                if (on_stage_chunk && last_seg0 >= 0 &&
-                    !on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err))
-                    return false;
+                if (last_seg0 >= 0) {
+                    const int64_t mdone = segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T;
+                    if (on_stage_chunk && !on_stage_chunk(mdone, err))
+                        return false;
+#ifdef STRATA_Q4_OPT
+                    if (merkle_cache_enabled() && on_merkle_boundary) {
+                        const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
+                        bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
+                        if (!at_boundary && !merkle_semantic_roots.empty()) {
+                            for (int64_t sr : merkle_semantic_roots)
+                                if (sr == mdone) { at_boundary = true; break; }
+                        }
+                        if (at_boundary) {
+                            const bool fbit = inflight_base_capture != nullptr &&
+                                              inflight_base_capture->exchange(false, std::memory_order_acq_rel);
+                            if (!on_merkle_boundary(mdone, fbit, err)) return false;
+                        }
+                    }
+#endif
+                }
                 next_err_.clear();
                 next_run_ = std::async(std::launch::async, [this, segs_c = std::make_shared<std::vector<Seg>>(segs), depth,
                                                             sp_super = std::make_shared<std::vector<LmSub>>(supers[sci])] {
@@ -16367,7 +16425,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     if (ple_next.valid()) ple_next.wait();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const bool lm_defer_drain = async_pp4 && given_super != nullptr && !lm_is_final && next_ != nullptr &&
-                                !any_seg_cb && !on_chunk && (pipe_overlap || noblock_sync || !on_stage_chunk) && !ple_on && m.stager == nullptr &&
+                                !any_seg_cb && !on_chunk && (pipe_overlap || noblock_sync || !on_stage_chunk) &&
+                                !(merkle_cache_enabled() && on_merkle_boundary) && !ple_on && m.stager == nullptr &&
 #if defined(STRATA_HAVE_DFLASH2)
                                 !tap_on &&
 #endif
