@@ -1173,7 +1173,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     for (size_t j = 0; j < layers; ++j) {
         const auto k0 = now();
         if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
-                                  unchanged, reused_bytes, ss.bounce_slot)) return false;
+                                  unchanged, reused_bytes, session_bounce_slot(ss))) return false;
         const double kt = ms(k0, now());
         kv_sum += kt; kv_max = std::max(kv_max, kt);
     }
@@ -1209,7 +1209,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // The draft's final cell may not have been computed when the output cap was
     // reached. Refresh that page even when the main prefix continued unchanged.
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
-                                       std::max<int64_t>(0, unchanged - 1), reused_bytes, ss.bounce_slot)) return false;
+                                       std::max<int64_t>(0, unchanged - 1), reused_bytes, session_bounce_slot(ss))) return false;
     abandon.on = false;
     if (staged && !conversation_park_async_launch(error)) return false;
     if (staged) {

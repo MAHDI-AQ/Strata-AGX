@@ -108,6 +108,15 @@ struct SessionState {
     PleRun ple;
 };
 
+inline int session_bounce_slot(const SessionState& ss) noexcept {
+#ifdef STRATA_Q4_OPT
+    return ss.bounce_slot;
+#else
+    (void) ss;
+    return 0;
+#endif
+}
+
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
 /// requires ZERO token-path allocations - a `cudaMalloc` that happened on the first token of a longer sequence
 /// would satisfy every test here and fail that one.

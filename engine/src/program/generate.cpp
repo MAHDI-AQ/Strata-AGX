@@ -19702,7 +19702,7 @@ int main(int argc, char** argv) {
                 for (int64_t j = 0; j < from.qsa_alloc; ++j) {
                     strata::core::ConversationKv img;
                     if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e,
-                                                            0, nullptr, from.bounce_slot))
+                                                            0, nullptr, strata::core::session_bounce_slot(from)))
                         return false;
                     if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
                     if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
@@ -19892,7 +19892,7 @@ int main(int argc, char** argv) {
                 for (int64_t j = 0; j < from.qsa_alloc; ++j) {
                     strata::core::ConversationKv img;
                     if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e,
-                                                            0, nullptr, from.bounce_slot))
+                                                            0, nullptr, strata::core::session_bounce_slot(from)))
                         return false;
                     if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
                     if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
@@ -28046,7 +28046,7 @@ int main(int argc, char** argv) {
                                 strata::core::ConversationKv draft_kv;
                                 std::string derr;
                                 if (!strata::core::conversation_kv_save(draft_kv, mtp.kv_state(), g, mdone, false, derr,
-                                                                        0, nullptr, ss.bounce_slot)) {
+                                                                        0, nullptr, strata::core::session_bounce_slot(ss))) {
                                     draft_ok = false;
                                 } else {
                                     assembled[0]->kv.push_back(std::move(draft_kv));

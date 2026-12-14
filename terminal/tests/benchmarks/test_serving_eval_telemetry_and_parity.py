@@ -262,6 +262,7 @@ class TestTier2ShadowAdmission(unittest.TestCase):
             "_tier2_shadow_reconcile_evictions",
             "_tier2_shadow_lookup_lcp",
             "_estimate_uncached_len",
+            "_adaptive_byield_enabled",
             "_shorter_waiting",
         ):
             setattr(eng, name, getattr(strata_server.StrataEngine, name).__get__(eng, SimpleNamespace))

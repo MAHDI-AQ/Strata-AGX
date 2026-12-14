@@ -740,6 +740,7 @@ int main() {
         id.config = 0x55667788ULL;
         const std::string skey(64, 'a');
 
+#ifdef STRATA_Q4_OPT
         strata::core::spill_v2_detail::DeltaSessionState st{};
         size_t bw = 0;
         std::string err;
@@ -781,6 +782,7 @@ int main() {
                   pfx, lock_p, conv4, id, skey, "", seeded, nullptr, nullptr, bw, err),
               "B4: Turn 4 commit using seeded state succeeds");
         check(seeded.commit_seq == 4 && seeded.committed_chunks == 4, "B4: Turn 4 seq=4 chunks=4");
+#endif
 
         // Atomic resize test on raw nvme_delta_v2_commit: small 64 KiB fixed slot grows to >64 KiB
         // cleanly via atomic tmp+rename without hiding Slot 1 or clobbering Slot 1's header!
