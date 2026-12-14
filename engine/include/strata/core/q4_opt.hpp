@@ -176,6 +176,21 @@ inline bool qwen4_split_head_host_enabled() {
     return q4_opt_enabled() && on;
 }
 
+/// Opt-in (STRATA_QWEN4_FRONTIER_ZERO=1, default 0): boot-zero full QSA KV + idx_pooled pools once
+/// at init, then on slot reset/hydrate/truncate/advance zero only the [L .. ceil(L, 256) + 256)
+/// frontier guard band (with per-slot dirty high-water-mark tracking and per-step MTP reject cleanse).
+inline bool qwen4_frontier_zero_enabled() {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_FRONTIER_ZERO");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+#endif
+}
+
 inline std::atomic<uint64_t>& qwen4_split_head_peer_vram_slot(int dev) {
     static std::atomic<uint64_t> slots[16]{};
     return slots[(dev >= 0 && dev < 16) ? dev : 0];

@@ -863,6 +863,15 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
                 if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error, pool_opt)) return false;
             }
         }
+#ifdef STRATA_Q4_OPT
+        if (qwen4_frontier_zero_enabled() && st.kv_mode == 0) {
+            cudaStream_t pst = nullptr;
+            if (pool_opt && conversation_detail::private_stream(pst) != cudaSuccess)
+                return fail(error, "private stream failed");
+            qsa_state_zero_frontier(st, g, (int64_t) c.ids.size(), pool_opt ? (void*) pst : nullptr,
+                                    /*preserve_idx_tail=*/true, /*force_guard=*/true);
+        }
+#endif
     }
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
@@ -933,6 +942,15 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
                 if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
             }
         }
+#ifdef STRATA_Q4_OPT
+        if (qwen4_frontier_zero_enabled() && b.kv_mode == 0) {
+            cudaStream_t pst = nullptr;
+            if (conversation_detail::private_stream(pst) != cudaSuccess)
+                return fail(error, "private stream failed");
+            qsa_state_zero_frontier(b, g, (int64_t) ids.size(), (void*) pst,
+                                    /*preserve_idx_tail=*/true, /*force_guard=*/true);
+        }
+#endif
     }
     const size_t tokens = ids.size();
     to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;

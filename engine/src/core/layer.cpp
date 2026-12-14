@@ -1047,11 +1047,280 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
+#ifdef STRATA_Q4_OPT
+    st.frontier_boot_zeroed = false;
+    st.dirty_hwm = 0;
+    st.clean_frontier = 0;
+    if (qwen4_frontier_zero_enabled()) {
+        qsa_state_boot_zero(st, g, nullptr);
+    }
+#endif
     cudaDeviceSynchronize();
     return c.used;
 }
 
+#ifdef STRATA_Q4_OPT
+namespace {
+
+void qsa_state_full_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+    const QsaShapes s = qsa_shapes(g);
+    cudaStream_t cs = (cudaStream_t) stream;
+    // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
+    const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
+    const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
+    if (st.kv_hybrid) {
+        cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
+        cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+        cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
+    } else if (st.kv_q4) {
+        cudaMemsetAsync(st.k_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
+        cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
+    } else if (st.kv_int8) {
+        cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);
+        cudaMemsetAsync(st.v_q, 0, rows * s.head_dim, cs);
+        cudaMemsetAsync(st.k_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+        cudaMemsetAsync(st.v_scale, 0, rows * (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2, cs);
+    } else {
+        cudaMemsetAsync(st.k_pool, 0, rows * s.head_dim * 2, cs);
+        cudaMemsetAsync(st.v_pool, 0, rows * s.head_dim * 2, cs);
+    }
+    if (st.kv_mode == 1) {
+        strata::kernels::kv_stream_reset(st.map, stream);
+        if (!st.host.present()) strata::kernels::kv_stream_init_identity(st.map, stream);
+    }
+    cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
+    cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+    cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * (st.idx_pooled_fp16 ? 2 : 4), cs);
+}
+constexpr int64_t kQsaFrontierGuardTokens = 256;
+
+inline int64_t qsa_live_cells(const QsaState& st, const QsaShapes& s) {
+    const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
+    const int64_t mapped_cells = live_slots * s.page_size;
+    return st.max_cells > 0 ? std::min<int64_t>(mapped_cells, st.max_cells) : mapped_cells;
+}
+
+inline int64_t qsa_frontier_end(int64_t L, int64_t live_cells) {
+    if (L < 0) L = 0;
+    const int64_t aligned = ((L + kQsaFrontierGuardTokens - 1) / kQsaFrontierGuardTokens) * kQsaFrontierGuardTokens;
+    const int64_t end = aligned + kQsaFrontierGuardTokens;
+    return end < live_cells ? end : live_cells;
+}
+
+void qsa_zero_array_cells(uint8_t* ptr, size_t row_bytes, const QsaShapes& s, int64_t c0, int64_t c1,
+                          cudaStream_t cs) {
+    if (ptr == nullptr || row_bytes == 0 || c0 >= c1) return;
+    const int64_t ps = s.page_size;
+    const int64_t kh = s.n_head_kv;
+    const int64_t p0 = c0 / ps, r0 = c0 % ps;
+    const int64_t p1 = c1 / ps, r1 = c1 % ps;
+    if (p0 == p1) {
+        for (int64_t h = 0; h < kh; ++h) {
+            const size_t row = (size_t) ((p0 * kh + h) * ps + r0);
+            cudaMemsetAsync(ptr + row * row_bytes, 0, (size_t) (r1 - r0) * row_bytes, cs);
+        }
+        return;
+    }
+    int64_t full_begin = p0;
+    if (r0 > 0) {
+        for (int64_t h = 0; h < kh; ++h) {
+            const size_t row = (size_t) ((p0 * kh + h) * ps + r0);
+            cudaMemsetAsync(ptr + row * row_bytes, 0, (size_t) (ps - r0) * row_bytes, cs);
+        }
+        full_begin = p0 + 1;
+    }
+    if (full_begin < p1) {
+        const size_t row = (size_t) (full_begin * kh * ps);
+        const size_t nrows = (size_t) ((p1 - full_begin) * kh * ps);
+        cudaMemsetAsync(ptr + row * row_bytes, 0, nrows * row_bytes, cs);
+    }
+    if (r1 > 0) {
+        for (int64_t h = 0; h < kh; ++h) {
+            const size_t row = (size_t) ((p1 * kh + h) * ps);
+            cudaMemsetAsync(ptr + row * row_bytes, 0, (size_t) r1 * row_bytes, cs);
+        }
+    }
+}
+
+void qsa_zero_kv_cell_range(const QsaState& st, const QsaShapes& s, int64_t cell_begin, int64_t cell_end,
+                            cudaStream_t cs) {
+    const int64_t live_cells = qsa_live_cells(st, s);
+    const int64_t c0 = std::max<int64_t>(0, cell_begin);
+    const int64_t c1 = std::min<int64_t>(live_cells, cell_end);
+    if (c0 >= c1) return;
+    const size_t q4_row = (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+    const size_t scale_row = (size_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+    if (st.kv_hybrid) {
+        qsa_zero_array_cells(reinterpret_cast<uint8_t*>(st.k_q), (size_t) s.head_dim, s, c0, c1, cs);
+        qsa_zero_array_cells(reinterpret_cast<uint8_t*>(st.k_scale), scale_row, s, c0, c1, cs);
+        qsa_zero_array_cells(st.v_q4, q4_row, s, c0, c1, cs);
+    } else if (st.kv_q4) {
+        qsa_zero_array_cells(st.k_q4, q4_row, s, c0, c1, cs);
+        qsa_zero_array_cells(st.v_q4, q4_row, s, c0, c1, cs);
+    } else if (st.kv_int8) {
+        qsa_zero_array_cells(reinterpret_cast<uint8_t*>(st.k_q), (size_t) s.head_dim, s, c0, c1, cs);
+        qsa_zero_array_cells(reinterpret_cast<uint8_t*>(st.v_q), (size_t) s.head_dim, s, c0, c1, cs);
+        qsa_zero_array_cells(reinterpret_cast<uint8_t*>(st.k_scale), scale_row, s, c0, c1, cs);
+        qsa_zero_array_cells(reinterpret_cast<uint8_t*>(st.v_scale), scale_row, s, c0, c1, cs);
+    } else {
+        qsa_zero_array_cells(reinterpret_cast<uint8_t*>(st.k_pool), (size_t) s.head_dim * 2, s, c0, c1, cs);
+        qsa_zero_array_cells(reinterpret_cast<uint8_t*>(st.v_pool), (size_t) s.head_dim * 2, s, c0, c1, cs);
+    }
+}
+
+void qsa_zero_idx_pooled_rows(const QsaState& st, const QsaShapes& s, int64_t row_begin, int64_t row_end,
+                              cudaStream_t cs) {
+    if (st.idx_pooled == nullptr || st.idx_pooled_rows <= 0) return;
+    const int64_t r0 = std::max<int64_t>(0, row_begin);
+    const int64_t r1 = std::min<int64_t>(st.idx_pooled_rows, row_end);
+    if (r0 >= r1) return;
+    const size_t row_bytes = (size_t) s.idx_dim * (st.idx_pooled_fp16 ? 2 : 4);
+    cudaMemsetAsync(reinterpret_cast<uint8_t*>(st.idx_pooled) + (size_t) r0 * row_bytes, 0,
+                    (size_t) (r1 - r0) * row_bytes, cs);
+}
+
+void qsa_restore_idx_spare_row(const QsaState& st, const QsaShapes& s, int64_t spare_row, cudaStream_t cs) {
+    if (st.idx_pooled == nullptr || st.idx_dead == nullptr || spare_row < 0 || spare_row >= st.idx_pooled_rows) return;
+    if (st.idx_pooled_fp16) {
+        uint16_t* dst16 = reinterpret_cast<uint16_t*>(st.idx_pooled) + (size_t) spare_row * (size_t) s.idx_dim;
+        strata::kernels::copy_f32_to_f16(st.idx_dead, dst16, s.idx_dim, (void*) cs);
+    } else {
+        cudaMemcpyAsync(st.idx_pooled + (size_t) spare_row * (size_t) s.idx_dim, st.idx_dead,
+                        (size_t) s.idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+    }
+}
+}  // namespace
+void qsa_state_boot_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+    const QsaShapes s = qsa_shapes(g);
+    qsa_state_full_zero(st, g, stream);
+    st.frontier_boot_zeroed = true;
+    st.dirty_hwm = 0;
+    st.clean_frontier = qsa_live_cells(st, s);
+}
+
+void qsa_state_zero_frontier(const QsaState& st, const ModelGeometry& g, int64_t L, void* stream,
+                             bool preserve_idx_tail, bool force_guard) {
+    if (st.kv_mode != 0) {
+        qsa_state_full_zero(st, g, stream);
+        return;
+    }
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t live_cells = qsa_live_cells(st, s);
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (L < 0) L = 0;
+    if (L > live_cells) L = live_cells;
+    if (!st.frontier_boot_zeroed) {
+        if (L == 0) {
+            qsa_state_boot_zero(st, g, stream);
+            return;
+        }
+        // Synthetic or externally initialized state at L > 0: assume full range above L may be dirty.
+        st.frontier_boot_zeroed = true;
+        st.dirty_hwm = live_cells;
+    }
+    const int64_t guard_end = qsa_frontier_end(L, live_cells);
+    const int64_t hwm_eff = force_guard ? live_cells : std::max<int64_t>(st.dirty_hwm, L);
+    const int64_t zero_end = std::min<int64_t>(hwm_eff, guard_end);
+    if (L < zero_end) {
+        qsa_zero_kv_cell_range(st, s, L, zero_end, cs);
+        const int64_t b0 = (L > 0) ? (L / s.idx_block + 1) : 0;
+        const int64_t b1 = (zero_end + s.idx_block - 1) / s.idx_block + 1;
+        qsa_zero_idx_pooled_rows(st, s, b0, b1, cs);
+    }
+    if (L == 0) {
+        if (st.idx_tail != nullptr)
+            cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
+        if (st.idx_dead != nullptr)
+            cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+    } else if (st.idx_tail != nullptr) {
+        const int64_t keep_slots = preserve_idx_tail ? (L % s.idx_block) : 0;
+        if (keep_slots < s.idx_block - 1) {
+            cudaMemsetAsync(st.idx_tail + (size_t) keep_slots * s.idx_dim, 0,
+                            (size_t) (s.idx_block - 1 - keep_slots) * s.idx_dim * 4, cs);
+        }
+    }
+    if (L > st.dirty_hwm) st.dirty_hwm = L;
+    st.clean_frontier = (st.dirty_hwm <= guard_end) ? live_cells : guard_end;
+}
+
+void qsa_state_advance_frontier(const QsaState& st, const ModelGeometry& g, int64_t L_new, void* stream) {
+    if (st.kv_mode != 0 || L_new <= 0) return;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t live_cells = qsa_live_cells(st, s);
+    if (L_new > live_cells) L_new = live_cells;
+    if (!st.frontier_boot_zeroed) {
+        st.frontier_boot_zeroed = true;
+        st.dirty_hwm = live_cells;
+        st.clean_frontier = 0;
+    }
+    const int64_t guard_end = qsa_frontier_end(L_new, live_cells);
+    if (guard_end > st.clean_frontier && st.clean_frontier < st.dirty_hwm) {
+        cudaStream_t cs = (cudaStream_t) stream;
+        const int64_t z0 = std::max<int64_t>(L_new, st.clean_frontier);
+        const int64_t z1 = std::min<int64_t>(st.dirty_hwm, guard_end);
+        if (z0 < z1) {
+            qsa_zero_kv_cell_range(st, s, z0, z1, cs);
+            const int64_t b0 = (z0 > 0) ? (z0 / s.idx_block + 1) : 0;
+            const int64_t b1 = (z1 + s.idx_block - 1) / s.idx_block + 1;
+            qsa_zero_idx_pooled_rows(st, s, b0, b1, cs);
+        }
+        st.clean_frontier = (guard_end >= st.dirty_hwm) ? live_cells : guard_end;
+    }
+    if (L_new > st.dirty_hwm) st.dirty_hwm = L_new;
+}
+
+void qsa_state_cleanse_reject(const QsaState& st, const ModelGeometry& g, int64_t L_acc, int64_t L_draft,
+                              void* stream) {
+    if (st.kv_mode != 0 || L_acc < 0 || L_draft <= L_acc) return;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t live_cells = qsa_live_cells(st, s);
+    cudaStream_t cs = (cudaStream_t) stream;
+    const int64_t c0 = std::min<int64_t>(L_acc, live_cells);
+    const int64_t c1 = std::min<int64_t>(live_cells, L_draft + 8);
+    if (c0 < c1) {
+        qsa_zero_kv_cell_range(st, s, c0, c1, cs);
+    }
+    if (L_acc > 0) {
+        const int64_t spare_row = L_acc / s.idx_block;
+        // If any rejected draft token completed block `spare_row` and overwrote pooled[spare_row],
+        // restore the moving spare row back to idx_dead so native_qsa_score reads exact dead key.
+        if ((L_draft / s.idx_block) > spare_row) {
+            qsa_restore_idx_spare_row(st, s, spare_row, cs);
+        }
+        const int64_t b0 = spare_row + 1;
+        const int64_t b1 = (c1 + s.idx_block - 1) / s.idx_block + 1;
+        qsa_zero_idx_pooled_rows(st, s, b0, b1, cs);
+        // Preserve live idx_tail[0 .. L_acc % idx_block); zero only unused suffix slots.
+        if (st.idx_tail != nullptr) {
+            const int64_t keep_slots = L_acc % s.idx_block;
+            if (keep_slots < s.idx_block - 1) {
+                cudaMemsetAsync(st.idx_tail + (size_t) keep_slots * s.idx_dim, 0,
+                                (size_t) (s.idx_block - 1 - keep_slots) * s.idx_dim * 4, cs);
+            }
+        }
+    } else {
+        const int64_t b1 = (c1 + s.idx_block - 1) / s.idx_block + 1;
+        qsa_zero_idx_pooled_rows(st, s, 0, b1, cs);
+        if (st.idx_tail != nullptr)
+            cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
+    }
+    if (L_draft > st.dirty_hwm) st.dirty_hwm = std::min<int64_t>(L_draft, live_cells);
+}
+#endif
+
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+#ifdef STRATA_Q4_OPT
+    if (qwen4_frontier_zero_enabled() && st.kv_mode == 0) {
+        if (!st.frontier_boot_zeroed) {
+            qsa_state_boot_zero(st, g, stream);
+            return;
+        }
+        qsa_state_zero_frontier(st, g, 0, stream, /*preserve_idx_tail=*/false, /*force_guard=*/false);
+        return;
+    }
+    qsa_state_full_zero(st, g, stream);
+    return;
+#endif
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
@@ -1369,6 +1638,9 @@ void stage_timing_report(int64_t n_layers) {
 static void dump_slot(float* dump, const ModelGeometry& g, int64_t layer, const float* src, uint64_t off,
                       uint64_t n, void* stream);
 bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if ((int64_t) pos_base + pos >= st.max_cells || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
+#ifdef STRATA_Q4_OPT
+    if (qwen4_frontier_zero_enabled()) qsa_state_advance_frontier(st, g, n_kv, stream);
+#endif
 const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, int cols) {
     try {
         if (native_qsa_enabled()) native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, RMS_EPS, stream);

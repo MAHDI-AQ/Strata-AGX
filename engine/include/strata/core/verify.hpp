@@ -738,6 +738,13 @@ private:
     bool pending_dcommit_ = false;
     BatchKey pending_dcommit_pkey_{};
     strata::kernels::BatchCommitMeta pending_dcommit_meta_{};
+    struct PendingFrontierReject {
+        int slot = -1;
+        int64_t l_acc = 0;
+        int64_t l_draft = 0;
+    };
+    PendingFrontierReject pending_dcommit_rejects_[strata::kernels::kBatchMaxRuns]{};
+    int pending_dcommit_nrejects_ = 0;
 #endif
     int cmeta_ring_idx_ = 0;
     strata::kernels::SlotGdnPtrs* d_slot_gdn_table_ = nullptr;

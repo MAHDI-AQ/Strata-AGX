@@ -200,6 +200,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_slots_parity_lanecell COMMAND qsa_slots_parity)
     set_tests_properties(qsa_slots_parity qsa_slots_parity_lanecell PROPERTIES SKIP_RETURN_CODE 77)
     set_tests_properties(qsa_slots_parity_lanecell PROPERTIES ENVIRONMENT "STRATA_ATTN_LANECELL=1")
+
+    add_executable(qsa_frontier_zero_test tests/core/qsa_frontier_zero_test.cpp)
+    target_include_directories(qsa_frontier_zero_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_frontier_zero_test PRIVATE strata_engine strata_core strata_kernels CUDA::cudart)
+    add_test(NAME qsa_frontier_zero_test COMMAND qsa_frontier_zero_test)
+    add_test(NAME qsa_frontier_zero_test_fp16 COMMAND qsa_frontier_zero_test)
+    set_tests_properties(qsa_frontier_zero_test qsa_frontier_zero_test_fp16 PROPERTIES LABELS "tier0;sanitizer" TIMEOUT 90 SKIP_RETURN_CODE 77)
+    set_tests_properties(qsa_frontier_zero_test_fp16 PROPERTIES ENVIRONMENT "STRATA_QSA_IDX_FP16=1")
     # fork: the Daily's decode attention (STRATA_ATTN_DAILY=1: PR #540's chunk kernel on every card and the bounded
     # merge) against upstream's kernels, bitwise; the production entries checked with the variable off and on
     add_executable(qsa_merge_daily_parity src/kernels/qsa_merge_daily_parity.cpp)

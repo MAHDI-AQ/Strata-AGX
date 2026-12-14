@@ -1,4 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
@@ -943,6 +946,11 @@ bool refresh_residency_from(const QsaState& st, const ModelGeometry& g, int64_t 
                                             start, end, st.n_slots, shapes, nullptr);
         }
     }
+#ifdef STRATA_Q4_OPT
+    if (qwen4_frontier_zero_enabled() && st.kv_mode == 0) {
+        qsa_state_zero_frontier(st, g, upto, nullptr, /*preserve_idx_tail=*/true, /*force_guard=*/true);
+    }
+#endif
     const auto status = cudaGetLastError();
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);

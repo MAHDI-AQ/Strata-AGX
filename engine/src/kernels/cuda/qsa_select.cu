@@ -2461,7 +2461,11 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
         // srow.n > 0: each query reads its own sequence's keys; else one set of keys for every query
         const bool own = srow.n > 0;
+#ifdef STRATA_Q4_OPT
+        const float4 kp = (own || b >= top) ? float4{} : load_pooled_f4<FP16>(pooled, (size_t) b * (IDX_DIM / 4) + lane);
+#else
         const float4 kp = own ? float4{} : load_pooled_f4<FP16>(pooled, (size_t) b * (IDX_DIM / 4) + lane);
+#endif
         const float4 kd = own ? float4{} : *reinterpret_cast<const float4*>(dead + lane * 4);
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
@@ -2592,7 +2596,11 @@ __device__ __forceinline__ void block_scores_rows_body(const float* __restrict__
     const bool hi16 = (lane & 16) != 0, hi8 = (lane & 8) != 0;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
+#ifdef STRATA_Q4_OPT
+        const float4 kp = (b < top) ? load_pooled_f4<FP16>(pooled, (size_t) b * (IDX_DIM / 4) + lane) : make_float4(0.f, 0.f, 0.f, 0.f);
+#else
         const float4 kp = load_pooled_f4<FP16>(pooled, (size_t) b * (IDX_DIM / 4) + lane);
+#endif
 #pragma unroll
         for (int qi = 0; qi < NQ; ++qi) {
             if (qi >= nq) break;
@@ -3629,7 +3637,11 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_halve_kernel(co
 #pragma unroll
     for (int qi = 0; qi < NQ; ++qi) s_nbid_r[qi] = (int) s_nbid[qi];
     for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
+#ifdef STRATA_Q4_OPT
+        const float4 kp = (b < top) ? load_pooled_f4<FP16>(pooled, (size_t) b * (IDX_DIM / 4) + lane) : make_float4(0.f, 0.f, 0.f, 0.f);
+#else
         const float4 kp = load_pooled_f4<FP16>(pooled, (size_t) b * (IDX_DIM / 4) + lane);
+#endif
         float v[V];
 #pragma unroll
         for (int qi = 0; qi < NQ; ++qi) {

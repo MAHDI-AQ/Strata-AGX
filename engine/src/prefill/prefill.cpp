@@ -4131,6 +4131,9 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             strata::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
             strata::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
         }
+#ifdef STRATA_Q4_OPT
+        if (core::qwen4_frontier_zero_enabled()) core::qsa_state_advance_frontier(st, g, c0 + nb, m.cs);
+#endif
         if (st.kv_q4) {
             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, st.host.present() ? &st.host : nullptr);
         } else {
@@ -7225,6 +7228,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
 #endif
                     const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
+#ifdef STRATA_Q4_OPT
+                    if (core::qwen4_frontier_zero_enabled()) core::qsa_state_advance_frontier(st, g, p0 + T, m.cs);
+#endif
                     const strata::kernels::KvHostPools* host_w = (host_by_dma || !st.host.present()) ? nullptr : &st.host;
                     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
@@ -13483,6 +13489,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
 #endif
                             const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
+#ifdef STRATA_Q4_OPT
+                            if (core::qwen4_frontier_zero_enabled()) core::qsa_state_advance_frontier(st, g, p0 + T, cs);
+#endif
                             const strata::kernels::KvHostPools* host_w =
                                 (host_by_dma || !st.host.present()) ? nullptr : &st.host;
                             if (st.kv_hybrid) {
@@ -14192,6 +14201,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
 #endif
                         const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
+#ifdef STRATA_Q4_OPT
+                        if (core::qwen4_frontier_zero_enabled()) core::qsa_state_advance_frontier(st, g, p0 + T, cs);
+#endif
                         const strata::kernels::KvHostPools* host_w = (host_by_dma || !st.host.present()) ? nullptr : &st.host;
                         if (st.kv_hybrid) {
                             // streamed: each half writes its part of the host copy and of the staging pool
