@@ -84,6 +84,15 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& checkpoint, 
                                       const ModelGeometry& g, std::string& error);
 bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const SessionState& session,
                                   const ModelGeometry& g, std::string& error);
+#ifdef STRATA_Q4_OPT
+/// Stream-ordered checkpoint save (zero cudaDeviceSynchronize()):
+/// waits for `compute_stream` on the device's non-blocking copy stream via a non-timing CUDA event
+/// (preventing torn-GDN races without freezing other active streams), saves the checkpoint, and
+/// optionally records `done_event` on the copy stream.
+bool conversation_checkpoint_save_after_stream(ConversationCheckpoint& checkpoint, const SessionState& session,
+                                               const ModelGeometry& g, void* compute_stream,
+                                               void* done_event, std::string& error);
+#endif
 void conversation_checkpoint_prefault(ConversationCheckpoint& checkpoint);
 /// STRATA_CKPT_ASYNC=1 (CUDA, opt-in): conversation_checkpoint_save copies the GDN state into a device staging buffer
 /// and moves it into the checkpoint's host vector on a background thread (the PCIe copy overlaps what follows: the

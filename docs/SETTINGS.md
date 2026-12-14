@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (765)
+## Switches you can turn on (767)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -615,6 +615,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_BADMIT_COLD_CAP` | number | NVIDIA | - |
 | `STRATA_QWEN4_BADMIT_COLD_MAX_DELTA` | number | NVIDIA | - |
 | `STRATA_QWEN4_BADMIT_CONC_PREFILL` | on / off | NVIDIA | - |
+| `STRATA_QWEN4_BATCH_GROUP_GRAPHS` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_BOOT_WARMUP` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_C1_ROUTE_PLAN` | number | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_DECODE_MOE_FUSED_IQ` | on / off | NVIDIA and AMD | - |
@@ -661,7 +662,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PP4_GROUP_BALANCE` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_QSA_IDX_Q32` | on / off | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_QSA_TPSCORE_FP16_TC` | on / off | NVIDIA and AMD | - |
-| `STRATA_QWEN4_SHORT_CKPT_GATE` | on / off | NVIDIA | - |
+| `STRATA_QWEN4_SHORT_CKPT_GATE` | number | NVIDIA and AMD | - |
+| `STRATA_QWEN4_SHORT_CKPT_MIN_TOKENS` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_SPLIT_HEAD_HOST` | number | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_W8_RESERVE_MIB` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_W8_SAFE` | number | NVIDIA and AMD | [README.md](../README.md) |

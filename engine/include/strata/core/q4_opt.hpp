@@ -207,6 +207,47 @@ inline bool qwen4_pf_ckpt_async_d2h_enabled() {
 #endif
 }
 
+/// Opt-in (STRATA_QWEN4_BATCH_GROUP_GRAPHS=1, default 0): bounded batch-group CUDA graphs
+/// across Verifier (tiered verify + single standalone collapsed commit), 1D indirect Batch-MTP
+/// on GPU1 via mtp_gather_R_meta + sentinel page, dummy-row expert_id=-1 / slot_id=-1 masking,
+/// boot PinnedPool, and >= 768 MiB per-device tier pre-warm.
+inline bool qwen4_batch_group_graphs_enabled() {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_BATCH_GROUP_GRAPHS");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_SHORT_CKPT_GATE=512 or =1 with STRATA_QWEN4_SHORT_CKPT_MIN_TOKENS=512, default 0):
+/// returns the minimum token threshold (0 = disabled) below which non-pinned turn_at/message_at
+/// checkpoints and short-slot checkpoints/eviction parks are skipped (0 D2H), while deleting the
+/// serial 4-GPU cudaDeviceSynchronize() loop in slot_checkpoint and tracking gpu_pos vs ckpt_pos.
+inline int64_t qwen4_short_ckpt_gate_tokens() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int64_t thresh = []() -> int64_t {
+        const char* v = std::getenv("STRATA_QWEN4_SHORT_CKPT_GATE");
+        if (v == nullptr || v[0] == '\0') return 0;
+        const int64_t gate = std::atoll(v);
+        if (gate <= 0) return 0;
+        if (gate > 1) return gate;
+        const char* mv = std::getenv("STRATA_QWEN4_SHORT_CKPT_MIN_TOKENS");
+        if (mv != nullptr && mv[0] != '\0') {
+            const int64_t m = std::atoll(mv);
+            if (m > 0) return m;
+        }
+        return 512;
+    }();
+    return q4_opt_enabled() ? thresh : 0;
+#endif
+}
+
 inline std::atomic<uint64_t>& qwen4_split_head_peer_vram_slot(int dev) {
     static std::atomic<uint64_t> slots[16]{};
     return slots[(dev >= 0 && dev < 16) ? dev : 0];

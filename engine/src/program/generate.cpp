@@ -82,6 +82,9 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/q4_opt.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/pinned_pool.hpp"
+#endif
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
@@ -9146,6 +9149,11 @@ int main(int argc, char** argv) {
                              "one group\n", o.batch_groups, o.batch);
         o.batch_groups = 1;
     }
+#ifdef STRATA_Q4_OPT
+    if (strata::core::qwen4_batch_group_graphs_enabled()) {
+        (void) strata::core::PinnedPool::global().prewarm(8u << 20);
+    }
+#endif
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
@@ -16677,9 +16685,15 @@ int main(int argc, char** argv) {
         }();
         std::string live_nvme_key;
         uint64_t live_nvme_committed = 0;
+#ifdef STRATA_Q4_OPT
+        const int64_t q4_short_ckpt_min = strata::core::qwen4_short_ckpt_gate_tokens();
+#endif
         auto park_current_body = [&](size_t held) -> bool {
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
             if (skip_short_park_max > 0 && (int64_t) live.size() <= skip_short_park_max) return true;
+#ifdef STRATA_Q4_OPT
+            if (q4_short_ckpt_min > 0 && (int64_t) live.size() < q4_short_ckpt_min) return true;
+#endif
             const size_t n_st = stages.size();
 #ifdef STRATA_WITH_LOOP
             ParkSource src{live, live_imgs, checks, cvec_cached, loop_key_cached, ss, {},
@@ -17613,6 +17627,26 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: the adaptive tier's evictions reach the device's table before the next "
                                      "window (STRATA_ADAPT_EVICT_SYNC=0: when its copies land)\n");
         }
+#ifdef STRATA_Q4_OPT
+        if (o.batch > 0 && strata::core::qwen4_batch_group_graphs_enabled()) {
+            const int bg = std::max(1, o.batch / std::max(1, o.batch_groups));
+            const int tm = std::max(1, std::max(1 + o.spec, (pm_group_rows() + bg - 1) / bg));
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                if (!vk.prewarm_batch_group_graphs(bg, tm, piped_mtp && bslot_ss.size() > 1, err)) {
+                    std::fprintf(stderr, "strata serve: batch-group prewarm stage %zu warning: %s\n", k + 1, err.c_str());
+                    err.clear();
+                }
+            }
+            if (!slot_mtp.empty()) {
+                if (!slot_mtp[0]->prewarm_batch_slots(bg, err)) {
+                    std::fprintf(stderr, "strata serve: batch-group MTP prewarm warning: %s\n", err.c_str());
+                    err.clear();
+                }
+            }
+        }
+#endif
         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
         std::function<void()> adapt_fence;
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
@@ -19336,6 +19370,17 @@ int main(int argc, char** argv) {
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
             std::vector<ConvCheckpoint> checks;
+#ifdef STRATA_Q4_OPT
+            int64_t gpu_pos = 0;           ///< VRAM-resident token count (slot position vs checkpoint invariant)
+            int64_t ckpt_pos = 0;          ///< highest host-backed checkpoint token count in `checks` (0 = none)
+            void sync_pos_tracking() noexcept {
+                gpu_pos = (int64_t) ids.size();
+                ckpt_pos = 0;
+                for (const ConvCheckpoint& ck : checks) {
+                    if ((int64_t) ck.ids.size() > ckpt_pos) ckpt_pos = (int64_t) ck.ids.size();
+                }
+            }
+#endif
             // a prompt read that gave way to a waiting request (BYIELD): `ids` is the part read so far, and the same
             // request continues from it (the read goes on with the same chunks; `from0`: it had started at token 0)
             bool partial = false, partial_from0 = false;
@@ -20516,6 +20561,10 @@ int main(int argc, char** argv) {
             const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
             if (skip_short_park_max > 0 && (int64_t) sl.ids.size() <= skip_short_park_max) return;
+#ifdef STRATA_Q4_OPT
+            sl.sync_pos_tracking();
+            if (q4_short_ckpt_min > 0 && sl.gpu_pos < q4_short_ckpt_min) return;
+#endif
             if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
             if (skip_small_gain_park_env() && o.conversation_cache_park_gain > 0) {
                 const size_t held = conversations.parked_covered_tokens(sl.ids, {}, sl.checks, sl.cvec);
@@ -21941,6 +21990,12 @@ int main(int argc, char** argv) {
         // goes on without it (the turn after it reads more).
         auto slot_checkpoint = [&](int b) {
             BSlot& sl = bs[(size_t) b];
+#ifdef STRATA_Q4_OPT
+            sl.sync_pos_tracking();
+            if (q4_short_ckpt_min > 0 && sl.gpu_pos < q4_short_ckpt_min) {
+                return;
+            }
+#endif
             const Clock::time_point t0 = Clock::now();
             ConvCheckpoint c = ckpt_pool.take();   // (STRATA_CKPT_POOL: a dropped checkpoint's vectors, their pages in)
             pool_topup();
@@ -21951,6 +22006,24 @@ int main(int argc, char** argv) {
             c.stage_parts.resize(stages.size());
             for (ConvCheckpoint& part : c.stage_parts) part.ids = c.ids;
             bool ok = true;
+#ifdef STRATA_Q4_OPT
+            if (q4_short_ckpt_min > 0) {
+                // Avoid serial multi-GPU cudaDeviceSynchronize() loop; order private D2H
+                // stream behind each stage's compute stream via non-timing CUDA event in parallel.
+                std::vector<uint8_t> ck_ok(bslot_ss.size(), 0);
+                ckpt_threads.run(bslot_ss.size(), [&](size_t k) {
+                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    strata::core::Verifier& vk = (k == 0) ? ver : stages[k - 1]->ver;
+                    std::string cerr;
+                    if (strata::core::conversation_checkpoint_save_after_stream(
+                            k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) b], g,
+                            (void*) vk.stream(), nullptr, cerr)) {
+                        ck_ok[k] = 1;
+                    }
+                });
+                for (uint8_t ok_k : ck_ok) if (!ok_k) { ok = false; break; }
+            } else
+#endif
             for (size_t k = 0; k < bslot_ss.size() && ok; ++k) {
                 const strata::core::OnDevice on_k(k == 0 ? -1 : stages[k - 1]->dev);
                 ok = cudaDeviceSynchronize() == cudaSuccess &&
@@ -21970,6 +22043,9 @@ int main(int argc, char** argv) {
                 for (ConvCheckpoint& old : sl.checks) ckpt_pool.give(std::move(old));
             sl.checks.clear();
             sl.checks.push_back(std::move(c));
+#ifdef STRATA_Q4_OPT
+            sl.sync_pos_tracking();
+#endif
             if (trace)
                 std::fprintf(stderr, "strata trace: slot %d: checkpoint at %zu (its own read) in %.1f ms\n", b, sl.ids.size(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -25241,9 +25317,12 @@ int main(int argc, char** argv) {
                     // Turn-2 rewinds work identically for BADMIT-admitted turns as for BGEN/slot_read turns,
                     // while retaining <= t.pfx checkpoints under a bounded unpinned cap (protecting earliest root).
 #ifdef STRATA_Q4_OPT
-                    if (t.ckpt && o.prompt_cache > 0 && !was_img && n_i > 1 &&
-                        !strata::core::qwen4_short_ckpt_should_skip(
-                            short_ckpt_gate_on, n_i, o.conversation_cache_min_tokens)) {
+                    sl.sync_pos_tracking();
+                    const bool skip_short_badmit_ckpt =
+                        strata::core::qwen4_short_ckpt_should_skip(
+                            short_ckpt_gate_on, n_i, o.conversation_cache_min_tokens) ||
+                        (q4_short_ckpt_min > 0 && (int64_t) sl.ids.size() < q4_short_ckpt_min);
+                    if (!skip_short_badmit_ckpt && t.ckpt && o.prompt_cache > 0 && !was_img && n_i > 1) {
 #else
                     if (t.ckpt && o.prompt_cache > 0 && !was_img && n_i > 1) {
 #endif
@@ -25368,18 +25447,42 @@ int main(int argc, char** argv) {
                             badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
                                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                                bool pre_ok = false;
                                 if ((pf_noblock_sync_on || badmit_conc_prefill_on) && piped && pipe_inflight()) {
                                     std::string se;
                                     cudaStream_t ms = (k == 0) ? main_stream : stages[k - 1]->stream;
                                     cudaStream_t sp_cp = reinterpret_cast<cudaStream_t>(sp.stage_copy_stream((int) k));
-                                    pre_ok = (ms == nullptr || cudaStreamSynchronize(ms) == cudaSuccess) &&
-                                             (sp_cp == nullptr || sp_cp == ms || cudaStreamSynchronize(sp_cp) == cudaSuccess) &&
-                                             strata::core::conversation_sync_copy_stream(se);
-                                } else {
-                                    pre_ok = (cudaDeviceSynchronize() == cudaSuccess);
+                                    const bool pre_ok =
+                                        (ms == nullptr || cudaStreamSynchronize(ms) == cudaSuccess) &&
+                                        (sp_cp == nullptr || sp_cp == ms || cudaStreamSynchronize(sp_cp) == cudaSuccess) &&
+                                        strata::core::conversation_sync_copy_stream(se);
+                                    if (pre_ok &&
+                                        checkpoint_save(k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) t.b], g)) {
+                                        ck_ok[k] = 1;
+                                    }
+                                } else if (q4_short_ckpt_min > 0) {
+                                    strata::core::Verifier& vk = (k == 0) ? ver : stages[k - 1]->ver;
+                                    std::string cerr;
+                                    if (strata::core::conversation_checkpoint_save_after_stream(
+                                            k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) t.b], g,
+                                            (void*) vk.stream(), nullptr, cerr)) {
+                                        ck_ok[k] = 1;
+                                    }
+                                } else if (cudaDeviceSynchronize() == cudaSuccess &&
+                                           checkpoint_save(k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) t.b], g)) {
+                                    ck_ok[k] = 1;
                                 }
-                                if (pre_ok &&
+#elif defined(STRATA_Q4_OPT)
+                                if (q4_short_ckpt_min > 0) {
+                                    strata::core::Verifier& vk = (k == 0) ? ver : stages[k - 1]->ver;
+                                    std::string cerr;
+                                    if (strata::core::conversation_checkpoint_save_after_stream(
+                                            k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) t.b], g,
+                                            (void*) vk.stream(), nullptr, cerr)) {
+                                        ck_ok[k] = 1;
+                                    }
+                                    return;
+                                }
+                                if (cudaDeviceSynchronize() == cudaSuccess &&
                                     checkpoint_save(k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) t.b], g)) {
                                     ck_ok[k] = 1;
                                 }
@@ -25395,6 +25498,9 @@ int main(int argc, char** argv) {
                             if (all_ck_ok) {
                                 c.used = ++check_clock;
                                 sl.checks.push_back(std::move(c));
+#ifdef STRATA_Q4_OPT
+                                sl.sync_pos_tracking();
+#endif
                                 const size_t max_slot_unpinned_checks =
                                     strata::core::slot_unpinned_checkpoint_cap(
                                         o.prompt_cache, strata::core::base_clone_direct_enabled());
@@ -26728,6 +26834,9 @@ int main(int argc, char** argv) {
                                     if (ids[(size_t) i + 1] == o.tail_role_token) turn_at = i;
                                     break;
                                 }
+#ifdef STRATA_Q4_OPT
+                        if (q4_short_ckpt_min > 0 && turn_at > 0 && turn_at < q4_short_ckpt_min) turn_at = -1;
+#endif
                         sl.rd_ck = turn_at;
                     }
                     if (plk) {
@@ -29291,6 +29400,9 @@ int main(int argc, char** argv) {
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             const int64_t warm_ckpt_min = warm_delta_ckpt_min_env();
             if (!req_ckpt || (warm_ckpt_min > 0 && resume > 0 && n - resume < warm_ckpt_min)) turn_at = -1;
+#ifdef STRATA_Q4_OPT
+            if (q4_short_ckpt_min > 0 && turn_at > 0 && turn_at < q4_short_ckpt_min) turn_at = -1;
+#endif
             int64_t root_at = -1;
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0)) {
 #ifdef STRATA_Q4_OPT
@@ -29710,8 +29822,16 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
+#ifdef STRATA_Q4_OPT
+                const bool q4_skip_short_turn_ckpt =
+                    (q4_short_ckpt_min > 0 && to < q4_short_ckpt_min && to != root_at && to != pin_at);
+                if (!q4_skip_short_turn_ckpt &&
+                    (to == turn_at || to == root_at || to == message_at || to == pin_at) &&
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {
+#else
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {
+#endif   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         serve_printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;

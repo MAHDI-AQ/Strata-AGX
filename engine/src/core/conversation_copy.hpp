@@ -213,7 +213,7 @@ public:
     DmaRingBatch(const DmaRingBatch&) = delete;
     DmaRingBatch& operator=(const DmaRingBatch&) = delete;
 
-    bool enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error);
+    bool enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error, void* wait_ev = nullptr);
     bool finish(std::string& error);
     bool fallback_needed() const noexcept { return fallback_; }
 

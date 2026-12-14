@@ -380,16 +380,24 @@ DeviceDmaRing& device_dma_ring(int dev) {
     return rings[(size_t) std::clamp(dev, 0, 7)];
 }
 
-bool dma_ring_d2h(int dev, int slot, uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
+bool dma_ring_d2h(int dev, int slot, uint8_t* dst_host, const void* src_dev, size_t n, std::string& error,
+                  void* wait_ev = nullptr) {
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
     if (segpool_v2_enabled()) {
+        if (wait_ev != nullptr) {
+            const cudaError_t we = cudaEventSynchronize(static_cast<cudaEvent_t>(wait_ev));
+            if (we != cudaSuccess) {
+                error = std::string("conversation dma ring wait event: ") + cudaGetErrorString(we);
+                return false;
+            }
+        }
         return global_pinned_bounce_ring().d2h_paced(dev, slot, dst_host, src_dev, n, error);
     }
 #else
     (void) slot;
 #endif
     conversation_detail::DmaRingBatch batch(dev, slot);
-    return batch.enqueue_d2h(dst_host, src_dev, n, error) && batch.finish(error);
+    return batch.enqueue_d2h(dst_host, src_dev, n, error, wait_ev) && batch.finish(error);
 }
 
 bool dma_ring_h2d(int dev, int slot, void* dst_dev, const uint8_t* src_host, size_t n, std::string& error) {
@@ -620,7 +628,7 @@ bool gdn_t2_save_to_host(std::vector<uint8_t>& dst_host, const SessionState& ss,
 #endif
 
 bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const ModelGeometry& g, std::string& error,
-                     bool& staged) {
+                     bool& staged, void* wait_ev = nullptr) {
     staged = false;
     const auto j0 = std::chrono::steady_clock::now();
     {
@@ -735,14 +743,14 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             if (!gdn_t2_save_to_host(c.gdn, ss, g, error)) return false;
         } else {
             const bool via_ring = conv_ckpt_pool_on() && c.gdn.size() >= (size_t(1) << 20) &&
-                                  dma_ring_d2h(dev, ss.bounce_slot, c.gdn.data(), ss.gdn_state, c.gdn.size(), error);
+                                  dma_ring_d2h(dev, ss.bounce_slot, c.gdn.data(), ss.gdn_state, c.gdn.size(), error, wait_ev);
             if (!via_ring && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
             if (ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0 &&
                 !gdn_bf16_expand_host_inplace(c.gdn, ss, g, error)) return false;
         }
 #else
         const bool via_ring = conv_ckpt_pool_on() && c.gdn.size() >= (size_t(1) << 20) &&
-                              dma_ring_d2h(dev, 0, c.gdn.data(), ss.gdn_state, c.gdn.size(), error);
+                              dma_ring_d2h(dev, 0, c.gdn.data(), ss.gdn_state, c.gdn.size(), error, wait_ev);
         if (!via_ring && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
 #endif
     }
@@ -773,6 +781,47 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     bool staged = false;
     return checkpoint_save(c, ss, g, error, staged);
 }
+
+#ifdef STRATA_Q4_OPT
+bool conversation_checkpoint_save_after_stream(ConversationCheckpoint& c, const SessionState& ss,
+                                               const ModelGeometry& g, void* compute_stream,
+                                               void* done_event, std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    (void) compute_stream; (void) done_event;
+    return conversation_checkpoint_save(c, ss, g, error);
+#else
+    cudaStream_t pst = nullptr;
+    cudaEvent_t ev = nullptr;
+    struct EvGuard {
+        cudaEvent_t& e;
+        ~EvGuard() { if (e != nullptr) { (void) cudaEventDestroy(e); e = nullptr; } }
+    } ev_guard{ev};
+    if (compute_stream != nullptr) {
+        if (conversation_detail::private_stream(pst) != cudaSuccess || pst == nullptr) {
+            error = "conversation_checkpoint_save_after_stream: private stream failed";
+            return false;
+        }
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            error = "conversation_checkpoint_save_after_stream: event create failed";
+            return false;
+        }
+        const cudaError_t re = cudaEventRecord(ev, static_cast<cudaStream_t>(compute_stream));
+        const cudaError_t we = (re == cudaSuccess) ? cudaStreamWaitEvent(pst, ev, 0) : re;
+        if (we != cudaSuccess) {
+            error = std::string("conversation_checkpoint_save_after_stream: stream wait failed: ") + cudaGetErrorString(we);
+            return false;
+        }
+    }
+    bool staged = false;
+    const bool ok = checkpoint_save(c, ss, g, error, staged, static_cast<void*>(ev));
+    if (ok && done_event != nullptr) {
+        if (pst == nullptr) (void) conversation_detail::private_stream(pst);
+        if (pst != nullptr) (void) cudaEventRecord(static_cast<cudaEvent_t>(done_event), pst);
+    }
+    return ok;
+#endif
+}
+#endif
 
 void conversation_checkpoint_prefault(ConversationCheckpoint& c) {
     if (!conv_ckpt_pool_on()) return;
@@ -1600,15 +1649,30 @@ bool DmaRingBatch::flush_active_slot(std::string& error) {
     return true;
 }
 
-bool DmaRingBatch::enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
+bool DmaRingBatch::enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error,
+                               void* wait_ev) {
     if (n == 0) return true;
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HAS_CUDA_BOUNCE_RING)
     if (segpool_v2_enabled()) {
+        if (wait_ev != nullptr) {
+            const cudaError_t we = cudaEventSynchronize(static_cast<cudaEvent_t>(wait_ev));
+            if (we != cudaSuccess) {
+                error = std::string("conversation dma ring wait event: ") + cudaGetErrorString(we);
+                return false;
+            }
+        }
         return global_pinned_bounce_ring().d2h_paced(dev_, bounce_slot_, dst_host, src_dev, n, error);
     }
 #endif
     if (!ensure_locked()) return false;
     DeviceDmaRing* r = static_cast<DeviceDmaRing*>(ring_);
+    if (wait_ev != nullptr) {
+        const cudaError_t we = cudaStreamWaitEvent(r->stream, static_cast<cudaEvent_t>(wait_ev), 0);
+        if (we != cudaSuccess) {
+            error = std::string("conversation dma ring wait event: ") + cudaGetErrorString(we);
+            return false;
+        }
+    }
     const uint8_t* src = static_cast<const uint8_t*>(src_dev);
     size_t off = 0;
     while (off < n) {
