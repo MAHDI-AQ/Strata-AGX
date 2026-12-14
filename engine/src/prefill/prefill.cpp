@@ -3063,9 +3063,9 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
             return v != nullptr && v[0] == '1';
         }();
         if ((q4_moe_grp_fz || decode_moe_fused_iq_enabled()) && !mmq::built()) {
-            // Ensure FP16-H scratch in fused layouts always covers at least min(T, 128) routed tokens (<= 1 MiB)
-            // even when a lent layout sets tail=0 (preventing silent INT8 fallback under F16A).
-            const size_t h_f16_min = (std::min<size_t>(T, 128) * K * kFF * sizeof(uint16_t) + 3) / 4;
+            // Ensure FP16-H scratch in fused layouts always covers at least min(T, 160) routed tokens (<= 1.25 MiB)
+            // even when a lent layout sets tail=0 (covering both dec_mode==1 [T<128] and dec_mode==2 [T<=160]).
+            const size_t h_f16_min = (std::min<size_t>(T, 160) * K * kFF * sizeof(uint16_t) + 3) / 4;
             h_p1a = std::max<size_t>(h_p1a, h_f16_min);
         }
     }
