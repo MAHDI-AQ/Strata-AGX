@@ -885,6 +885,15 @@ bool conversation_sync_copy_stream(std::string& error) {
     return true;
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+bool conversation_record_copy_event(void* ev, std::string& error) {
+    if (ev == nullptr) { error = "conversation copy event: null event"; return false; }
+    const cudaError_t e = conversation_detail::record_private_stream_event(reinterpret_cast<cudaEvent_t>(ev));
+    if (e != cudaSuccess) { error = std::string("conversation copy event: ") + cudaGetErrorString(e); return false; }
+    return true;
+}
+#endif
+
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
                                   const ModelGeometry& g, std::string& error, bool queued) {
     // conversation_checkpoint_save(from) + conversation_checkpoint_restore(to) without the host image, for two

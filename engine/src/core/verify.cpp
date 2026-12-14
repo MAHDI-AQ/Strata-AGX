@@ -1670,7 +1670,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         static const bool hi = [] {   // (STRATA_PIPED_CONCURRENT_PRIO=0: the default priority)
             const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
             const char* p = std::getenv("STRATA_PIPED_CONCURRENT_PRIO");
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            return (v != nullptr && std::atoi(v) != 0 && (p == nullptr || std::atoi(p) != 0)) ||
+                   strata::core::qwen4_adaptive_byield_enabled();
+#else
             return v != nullptr && std::atoi(v) != 0 && (p == nullptr || std::atoi(p) != 0);
+#endif
         }();
         int lo = 0, top = 0;
         if (hi) {

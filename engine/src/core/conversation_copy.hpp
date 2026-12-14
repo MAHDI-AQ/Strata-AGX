@@ -2,6 +2,9 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/progress.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/home_cpus.hpp"
 
@@ -102,7 +105,20 @@ inline cudaError_t private_stream(cudaStream_t& s) {
             streams[(size_t) dev] = p.streams[(size_t) dev].back();
             p.streams[(size_t) dev].pop_back();
         } else {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (strata::core::qwen4_adaptive_byield_enabled()) {
+                int lo = 0, hi = 0;
+                if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && lo != hi) {
+                    e = cudaStreamCreateWithPriority(&streams[(size_t) dev], cudaStreamNonBlocking, lo);
+                } else {
+                    e = cudaStreamCreateWithFlags(&streams[(size_t) dev], cudaStreamNonBlocking);
+                }
+            } else {
+                e = cudaStreamCreateWithFlags(&streams[(size_t) dev], cudaStreamNonBlocking);
+            }
+#else
             e = cudaStreamCreateWithFlags(&streams[(size_t) dev], cudaStreamNonBlocking);
+#endif
             if (e != cudaSuccess) { streams[(size_t) dev] = nullptr; return e; }
             ++p.streams_created;
         }
@@ -225,6 +241,15 @@ inline cudaError_t sync_private_stream() {
     if (e != cudaSuccess) return e;
     return cudaStreamSynchronize(s);
 }
+
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+inline cudaError_t record_private_stream_event(cudaEvent_t ev) {
+    cudaStream_t s = nullptr;
+    cudaError_t e = private_stream(s);
+    if (e != cudaSuccess) return e;
+    return cudaEventRecord(ev, s);
+}
+#endif
 
 inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bool queued = false) {
     if (const long at = test_copy_fail_at(); at > 0) {

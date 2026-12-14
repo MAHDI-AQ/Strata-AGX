@@ -204,6 +204,47 @@ inline uint64_t qwen4_split_head_peer_vram_bytes(int dev) {
 inline void qwen4_set_split_head_peer_vram_bytes(int dev, uint64_t bytes) {
     if (dev >= 0 && dev < 16) qwen4_split_head_peer_vram_slot(dev).store(bytes, std::memory_order_relaxed);
 }
+
+/// Opt-in (STRATA_QWEN4_PF_NOBLOCK_SYNC=1, default 0): non-blocking 3-slot q8_host/bf16_host
+/// ring with ev_h2d_consumed cudaEventQuery guards, double-buffered Sn<128 host scratch, and
+/// drainless concurrent BGENB/BADMIT entry with 2-phase lock-free READY_PENDING_GPU + 4-GPU event polling.
+inline bool qwen4_pf_noblock_sync_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_PF_NOBLOCK_SYNC");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_ADAPTIVE_BYIELD=1, default 0): adaptive BYIELD micro-chunking
+/// (n >= 2048, C_eff % 256 == 0, <256 tail-merge, lm_run stop_at_chunk 4-stage drain, stream priorities,
+/// and uncapped decode interleaving decoupled from request-level yield cap).
+inline bool qwen4_adaptive_byield_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_ADAPTIVE_BYIELD");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE=N, default 0): active-decode PP4 micro-chunk token size
+/// when STRATA_QWEN4_ADAPTIVE_BYIELD=1 and active_decode >= 4 (recommended 1024; clamped >= 512, % 256 == 0).
+inline int64_t qwen4_pf_micro_chunk_active_size() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return 0;
+#else
+    if (!q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE");
+    if (!v || !*v) return 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed < 512) return 0;
+    const int64_t aligned = (static_cast<int64_t>(parsed) / 256) * 256;
+    return aligned >= 512 ? aligned : 0;
+#endif
+}
 #endif
 
 }  // namespace strata::core
