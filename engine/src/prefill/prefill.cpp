@@ -898,6 +898,15 @@ inline int64_t pf_micro_chunk_active_size() {
     return strata::core::qwen4_pf_micro_chunk_active_size();
 }
 #endif
+#ifdef STRATA_Q4_OPT
+inline bool decode_moe_fused_iq_enabled() {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    return strata::core::q4_opt_enabled() && env_exactly_1("STRATA_QWEN4_DECODE_MOE_FUSED_IQ");
+#else
+    return false;
+#endif
+}
+#endif
 inline bool lm_handoff_bf16_enabled() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
@@ -8279,10 +8288,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
                         return v != nullptr && v[0] == '1';
                     }();
+                    static const bool q4_dec_moe_fz_f = decode_moe_fused_iq_enabled();
 #endif
                     const bool fused_nat = (use_mmq || fused_only) && known_all && no_peer && lay.native &&
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
-                                           (!q4_moe_grp_f128 || T >= 128) &&
+                                           (!q4_moe_grp_f128 || T >= 128 || q4_dec_moe_fz_f) &&
 #endif
                                            ((((!had_gu && !had_d) || fold_ok) && fused::native_supported(mmq_gt, mmq_dt)) || fp8_supported);
 #if defined(STRATA_PF_OWN_ONLY)
@@ -9070,7 +9080,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                !nib_l.on &&
 #endif
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
-                                               (!q4_moe_grp_t128 || T >= 128) &&
+                                               (!q4_moe_grp_t128 || T >= 128 || decode_moe_fused_iq_enabled()) &&
 #endif
                                                fused::native_supported(mmq_gt, mmq_dt);
                         // OWN-I8 (STRATA_EXPERT_I8=1 on any card; unset: the default of the HIP cards gfx1030 / 1031 / 1032, i8_expert_rule.hpp; =0 off): the MMQ groups of a native layer on our own
@@ -13866,7 +13876,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
             return v != nullptr && v[0] == '1';
         }();
-        const bool q4_lm_t_ok = !q4_moe_grp_lm_t128 || Sn >= 128;
+        static const bool q4_dec_moe_fz_lm = decode_moe_fused_iq_enabled();
+        const bool q4_lm_t_ok = !q4_moe_grp_lm_t128 || Sn >= 128 || q4_dec_moe_fz_lm;
         if (q4_lm_t_ok && lm_gpu_group_eligible(l)) {
 #else
         if (lm_gpu_group_eligible(l)) {

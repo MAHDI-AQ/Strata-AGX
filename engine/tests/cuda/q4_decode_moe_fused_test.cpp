@@ -1,0 +1,499 @@
+// q4_decode_moe_fused_test.cpp - Parity, invariance, sanitizer, and timing test for
+// STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1 (small-M register-level IQ LUT dequant + indirect-indexed grouped GEMM).
+//
+// Compares fused::experts_native with STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1 directly against the engine's unfused
+// FP16 fallback path (iq_dequant_gu_f16 + iq_dequant_f16 + gather_rows16 + Gemm::f16 (cutlass_80_wmma) +
+// swiglu_interleaved + Gemm::f16), checking max_abs <= 1e-3 across all 5 signed IQ formats, small-M shapes
+// (T = 1..127), skewed boundary m_e in {0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 64}, all-zero tokens, and
+// 2-byte aligned (non-4-byte aligned) expert blobs.
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/prefill/gemm.hpp"
+#include "strata/prefill/kernels.hpp"
+#include "strata/prefill/moe_fused_iq.hpp"
+
+#include "ggml.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+namespace fused = strata::prefill::fused;
+namespace kern = strata::kernels;
+namespace pf = strata::prefill;
+
+constexpr int N = fused::kMoeEmbd;
+constexpr int FF = fused::kMoeFF;
+constexpr int FF2 = fused::kMoeGuRows;
+constexpr int K = (int) strata::core::kCompiledGeometry.n_expert_used;
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+void set_env_s(const char* name, const char* val) {
+    if (val == nullptr) unsetenv(name);
+    else setenv(name, val, 1);
+}
+
+struct Dev {
+    void* p = nullptr;
+    explicit Dev(size_t n) { ck(cudaMalloc(&p, std::max<size_t>(n, 16)), "cudaMalloc"); }
+    ~Dev() { (void) cudaFree(p); }
+    Dev(const Dev&) = delete;
+    Dev& operator=(const Dev&) = delete;
+    template <typename T> T* as() const { return reinterpret_cast<T*>(p); }
+};
+
+struct Pair {
+    ggml_type gu, d;
+    const char* name;
+};
+
+size_t row_bytes(ggml_type t, int cols) {
+    return (size_t) (cols / ggml_blck_size(t)) * ggml_type_size(t);
+}
+
+void fill_iq_matrix(ggml_type t, int rows, int cols, float scale_d, std::mt19937& rng, uint8_t* dst) {
+    const int nb_row = cols / (int) ggml_blck_size(t);
+    const size_t bs = ggml_type_size(t);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_real_distribution<float> scale_u(0.4f * scale_d, 1.0f * scale_d);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb_row; ++b) {
+            uint8_t* bp = dst + ((size_t) r * (size_t) nb_row + (size_t) b) * bs;
+            for (size_t i = 2; i < bs; ++i) bp[i] = (uint8_t) byte_d(rng);
+            const uint16_t dh = ggml_fp32_to_fp16(scale_u(rng));
+            std::memcpy(bp, &dh, 2);
+        }
+    }
+}
+
+struct ExpertPool {
+    fused::NativeGeom geo{};
+    size_t blob_bytes = 0;
+    size_t stride = 0;
+    Dev mem;
+    std::vector<const uint8_t*> ptrs;
+
+    ExpertPool(const Pair& pr, int E, size_t shift, std::mt19937& rng)
+        : mem(16) {
+        geo.gu_type = (int) pr.gu;
+        geo.d_type = (int) pr.d;
+        geo.gu_row = row_bytes(pr.gu, N);
+        geo.d_row = row_bytes(pr.d, FF);
+        const size_t g_bytes = (size_t) FF * geo.gu_row;
+        const size_t u_bytes = (size_t) FF * geo.gu_row;
+        const size_t d_bytes = (size_t) N * geo.d_row;
+        geo.up_off = (g_bytes + 15u) & ~15u;
+        geo.down_off = (geo.up_off + u_bytes + 15u) & ~15u;
+        blob_bytes = (geo.down_off + d_bytes + 15u) & ~15u;
+        stride = ((blob_bytes + shift + 255u) & ~255u);
+
+        // Scales calibrated so gate/up/down outputs are O(1), matching real Qwen4 layer activations.
+        // IQ3_XXS grid magnitudes average ~20 -> d ~ 1 / (20 * sqrt(K)).
+        auto scale_for = [](ggml_type t) -> float {
+            switch (t) {
+                case GGML_TYPE_IQ3_XXS: return 2.5e-4f;
+                case GGML_TYPE_IQ3_S:   return 2.5e-4f;
+                case GGML_TYPE_IQ2_XXS: return 5.0e-4f;
+                case GGML_TYPE_IQ2_XS:  return 5.0e-4f;
+                case GGML_TYPE_IQ2_S:   return 5.0e-4f;
+                default:                return 2.5e-4f;
+            }
+        };
+        const float d_gu = scale_for(pr.gu);
+        const float d_dn = scale_for(pr.d);
+
+        std::vector<uint8_t> host((size_t) E * stride, 0);
+        for (int e = 0; e < E; ++e) {
+            uint8_t* b = host.data() + (size_t) e * stride + shift;
+            fill_iq_matrix(pr.gu, FF, N, d_gu, rng, b);
+            fill_iq_matrix(pr.gu, FF, N, d_gu, rng, b + geo.up_off);
+            fill_iq_matrix(pr.d, N, FF, d_dn, rng, b + geo.down_off);
+        }
+        cudaFree(mem.p);
+        mem.p = nullptr;
+        ck(cudaMalloc(&mem.p, host.size()), "pool malloc");
+        ck(cudaMemcpy(mem.p, host.data(), host.size(), cudaMemcpyHostToDevice), "pool h2d");
+        ptrs.resize((size_t) E);
+        for (int e = 0; e < E; ++e) ptrs[(size_t) e] = mem.as<uint8_t>() + (size_t) e * stride + shift;
+    }
+};
+
+std::vector<float> make_x(int T, std::mt19937& rng, int zero_tok) {
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<float> x((size_t) T * N);
+    for (int t = 0; t < T; ++t) {
+        for (int c = 0; c < N; ++c) x[(size_t) t * N + c] = (t == zero_tok) ? 0.0f : nd(rng);
+    }
+    return x;
+}
+
+std::vector<int32_t> make_uniform_ids(int T, int E, std::mt19937& rng) {
+    std::vector<int32_t> ids((size_t) T * K);
+    std::vector<int32_t> perm((size_t) E);
+    for (int e = 0; e < E; ++e) perm[(size_t) e] = e;
+    for (int t = 0; t < T; ++t) {
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (int k = 0; k < K; ++k) ids[(size_t) t * K + k] = perm[(size_t) k];
+    }
+    return ids;
+}
+
+// Explicit skewed routing hitting exact edge counts {0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 64}.
+std::vector<int32_t> make_skewed_ids(int& T_out, int& E_out) {
+    const int counts[] = {0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 64, 0, 2, 16, 0};
+    E_out = 16;
+    int total = 0;
+    for (int c : counts) total += c;
+    // Pad total to a multiple of K on expert 15
+    const int rem = (K - (total % K)) % K;
+    const int rows = total + rem;
+    T_out = rows / K;
+    std::vector<int32_t> ids;
+    ids.reserve((size_t) rows);
+    for (int e = 0; e < E_out; ++e) {
+        const int c = counts[e] + (e == 15 ? rem : 0);
+        for (int i = 0; i < c; ++i) ids.push_back(e);
+    }
+    return ids;
+}
+
+struct DiffStats {
+    double max_abs = 0.0;
+    double max_ref = 0.0;
+    double rel_rms = 0.0;
+    int nans = 0;
+};
+
+DiffStats compare_vecs(const std::vector<float>& ref, const std::vector<float>& got) {
+    DiffStats st;
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) {
+            ++st.nans;
+            continue;
+        }
+        const double ar = std::abs((double) ref[i]);
+        if (ar > st.max_ref) st.max_ref = ar;
+        const double d = std::abs((double) ref[i] - (double) got[i]);
+        if (d > st.max_abs) st.max_abs = d;
+        num += d * d;
+        den += (double) ref[i] * (double) ref[i];
+    }
+    st.rel_rms = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    return st;
+}
+
+// Run unfused dequant+wmma (exact prefill.cpp fp16_l sequence) into the same row layout as fused::group.
+std::vector<float> run_dequant_wmma(const Pair& pr, const ExpertPool& pool, int E, int64_t rows,
+                                    const std::vector<int32_t>& h_off, const uint16_t* x16_dev,
+                                    const int32_t* src_dev, pf::Gemm& gemm, cudaStream_t s) {
+    Dev dq_gu((size_t) FF2 * N * sizeof(uint16_t));
+    Dev dq_d((size_t) N * FF * sizeof(uint16_t));
+    Dev xs((size_t) rows * N * sizeof(uint16_t));
+    Dev gu((size_t) rows * FF2 * sizeof(float));
+    Dev hh((size_t) rows * FF * sizeof(uint16_t));
+    Dev dm((size_t) rows * N * sizeof(float));
+    ck(cudaMemsetAsync(dm.p, 0, (size_t) rows * N * sizeof(float), s), "ref zero dm");
+
+    for (int e = 0; e < E; ++e) {
+        const int64_t r0 = h_off[(size_t) e];
+        const int64_t nr = h_off[(size_t) e + 1] - r0;
+        if (nr <= 0) continue;
+        const uint8_t* bl = pool.ptrs[(size_t) e];
+        kern::iq_dequant_gu_f16((int) pr.gu, bl, bl + pool.geo.up_off, FF, N, dq_gu.as<uint16_t>(), s, nullptr);
+        kern::iq_dequant_f16((int) pr.d, bl + pool.geo.down_off, (int64_t) N * FF, dq_d.as<uint16_t>(), s, nullptr);
+        pf::gather_rows16(x16_dev, src_dev + r0, xs.as<uint16_t>() + r0 * N, nr, N, s);
+        gemm.f16(xs.as<uint16_t>() + r0 * N, dq_gu.as<uint16_t>(), gu.as<float>() + r0 * FF2, nr, FF2, N);
+        pf::swiglu_interleaved(gu.as<float>() + r0 * FF2, hh.as<uint16_t>() + r0 * FF, nr, s);
+        gemm.f16(hh.as<uint16_t>() + r0 * FF, dq_d.as<uint16_t>(), dm.as<float>() + r0 * N, nr, N, FF);
+    }
+    ck(cudaStreamSynchronize(s), "ref sync");
+    std::vector<float> out((size_t) rows * N);
+    ck(cudaMemcpy(out.data(), dm.p, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "ref d2h");
+    return out;
+}
+
+std::vector<float> run_fused(const ExpertPool& pool, int E, int64_t rows, const void* scratch, const void* xa,
+                             const uint16_t* x16_dev, const int32_t* src_dev, void* ha16, size_t h16_bytes,
+                             float* dm_dev, cudaStream_t s) {
+    ck(cudaMemsetAsync(dm_dev, 0, (size_t) rows * N * sizeof(float), s), "fused zero dm");
+    fused::p1a_input(x16_dev, h16_bytes);
+    for (int e0 = 0; e0 < E; e0 += fused::kBatchRoom) {
+        fused::WideBatch wb;
+        wb.e0 = e0;
+        wb.e1 = std::min(E, e0 + fused::kBatchRoom);
+        for (int e = wb.e0; e < wb.e1; ++e) wb.blob[e - wb.e0] = pool.ptrs[(size_t) e];
+        fused::experts_native(wb, pool.geo, E, rows, scratch, xa, src_dev, ha16, dm_dev, s);
+    }
+    fused::p1a_input(nullptr, 0);
+    ck(cudaStreamSynchronize(s), "fused sync");
+    std::vector<float> out((size_t) rows * N);
+    ck(cudaMemcpy(out.data(), dm_dev, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "fused d2h");
+    return out;
+}
+
+void verify_case(const Pair& pr, const ExpertPool& pool, int T, int E, const std::vector<int32_t>& ids,
+                 const char* label, std::mt19937& rng, pf::Gemm& gemm, cudaStream_t s, bool check_invariance) {
+    const int64_t rows = (int64_t) T * K;
+    const std::vector<float> xf = make_x(T, rng, T > 2 ? 1 : -1);
+    std::vector<uint16_t> xh(xf.size());
+    for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+
+    Dev x16_dev(xh.size() * sizeof(uint16_t));
+    Dev ids_dev(ids.size() * sizeof(int32_t));
+    Dev scratch(fused::group_bytes(rows, E));
+    Dev slot_dev((size_t) rows * sizeof(int32_t));
+    Dev src_dev((size_t) rows * sizeof(int32_t));
+    Dev xa_dev(fused::act_bytes(T, N));
+    const size_t h16_bytes = (size_t) rows * FF * sizeof(uint16_t);
+    Dev ha16_dev(h16_bytes);
+    Dev dm_dev((size_t) rows * N * sizeof(float));
+
+    ck(cudaMemcpy(x16_dev.p, xh.data(), xh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "x16 h2d");
+    ck(cudaMemcpy(ids_dev.p, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "ids h2d");
+
+    fused::group(ids_dev.as<int32_t>(), rows, K, E, scratch.p, slot_dev.as<int32_t>(), src_dev.as<int32_t>(), s);
+    ck(cudaStreamSynchronize(s), "group sync");
+
+    // Read tb.off = scratch + E ints (length E + 1)
+    std::vector<int32_t> h_off((size_t) E + 1);
+    ck(cudaMemcpy(h_off.data(), scratch.as<int32_t>() + E, ((size_t) E + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost), "off d2h");
+
+    // 1. Unfused dequant+wmma reference
+    const std::vector<float> ref = run_dequant_wmma(pr, pool, E, rows, h_off, x16_dev.as<uint16_t>(), src_dev.as<int32_t>(), gemm, s);
+
+    // 2. STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1
+    set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "1");
+    const std::vector<float> got = run_fused(pool, E, rows, scratch.p, xa_dev.p, x16_dev.as<uint16_t>(),
+                                             src_dev.as<int32_t>(), ha16_dev.p, h16_bytes, dm_dev.as<float>(), s);
+    const DiffStats st = compare_vecs(ref, got);
+    std::printf("  [PARITY] %-16s %-14s T=%-3d E=%-3d max_ref=%.2f max_abs=%.3e rel_rms=%.3e nans=%d\n",
+                pr.name, label, T, E, st.max_ref, st.max_abs, st.rel_rms, st.nans);
+    if (st.nans != 0 || st.max_abs > 1e-3) {
+        throw std::runtime_error(std::string("PARITY FAIL: ") + pr.name + " " + label +
+                                 " max_abs=" + std::to_string(st.max_abs) + " nans=" + std::to_string(st.nans));
+    }
+
+    // 3. Byte-identical default=0 invariance check
+    if (check_invariance) {
+        set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", nullptr);
+        const std::vector<float> base_unset = run_fused(pool, E, rows, scratch.p, xa_dev.p, x16_dev.as<uint16_t>(),
+                                                        src_dev.as<int32_t>(), ha16_dev.p, h16_bytes, dm_dev.as<float>(), s);
+        set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "0");
+        const std::vector<float> base_zero = run_fused(pool, E, rows, scratch.p, xa_dev.p, x16_dev.as<uint16_t>(),
+                                                       src_dev.as<int32_t>(), ha16_dev.p, h16_bytes, dm_dev.as<float>(), s);
+        if (std::memcmp(base_unset.data(), base_zero.data(), base_unset.size() * sizeof(float)) != 0) {
+            throw std::runtime_error(std::string("INVARIANCE FAIL: unset != 0 on ") + pr.name);
+        }
+        // Also verify smallm matches native_f16a_kernel within 1e-3
+        const DiffStats st0 = compare_vecs(base_zero, got);
+        if (st0.nans != 0 || st0.max_abs > 1e-3) {
+            throw std::runtime_error(std::string("VS-F16A FAIL: ") + pr.name + " max_abs=" + std::to_string(st0.max_abs));
+        }
+    }
+    set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "0");
+}
+
+void run_bench(pf::Gemm& gemm, cudaStream_t s) {
+    const Pair pr{GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS/IQ3_XXS"};
+    const int E = 256;
+    std::mt19937 rng(4242);
+    ExpertPool pool(pr, E, 0, rng);
+    const int Ts[] = {1, 4, 8, 16, 32, 64, 115, 128, 200, 255};
+    std::printf("\n=== Benchmark: IQ3_XXS/IQ3_XXS (E=256, K=%d, N=%d, FF=%d) ===\n", K, N, FF);
+    std::printf("  %-5s  %-11s  %-11s  %-11s  %-10s  %-10s\n", "T", "deq+wmma", "f16a(m=0)", "smallm(m=4)", "vs_wmma", "vs_f16a");
+    cudaEvent_t ea, eb;
+    ck(cudaEventCreate(&ea), "ea");
+    ck(cudaEventCreate(&eb), "eb");
+
+    for (int T : Ts) {
+        const int64_t rows = (int64_t) T * K;
+        const std::vector<float> xf = make_x(T, rng, -1);
+        std::vector<uint16_t> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+        const std::vector<int32_t> ids = make_uniform_ids(T, E, rng);
+
+        Dev x16_dev(xh.size() * sizeof(uint16_t));
+        Dev ids_dev(ids.size() * sizeof(int32_t));
+        Dev scratch(fused::group_bytes(rows, E));
+        Dev slot_dev((size_t) rows * sizeof(int32_t));
+        Dev src_dev((size_t) rows * sizeof(int32_t));
+        Dev xa_dev(fused::act_bytes(T, N));
+        const size_t h16_bytes = (size_t) rows * FF * sizeof(uint16_t);
+        Dev ha16_dev(h16_bytes);
+        Dev dm_dev((size_t) rows * N * sizeof(float));
+
+        ck(cudaMemcpy(x16_dev.p, xh.data(), xh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "x16");
+        ck(cudaMemcpy(ids_dev.p, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "ids");
+        fused::group(ids_dev.as<int32_t>(), rows, K, E, scratch.p, slot_dev.as<int32_t>(), src_dev.as<int32_t>(), s);
+        ck(cudaStreamSynchronize(s), "group");
+        std::vector<int32_t> h_off((size_t) E + 1);
+        ck(cudaMemcpy(h_off.data(), scratch.as<int32_t>() + E, ((size_t) E + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost), "off");
+
+        auto time_fn = [&](auto fn) -> float {
+            fn(); fn();
+            ck(cudaStreamSynchronize(s), "warm");
+            std::vector<float> ms_v;
+            for (int it = 0; it < 9; ++it) {
+                ck(cudaEventRecord(ea, s), "ea");
+                fn();
+                ck(cudaEventRecord(eb, s), "eb");
+                ck(cudaEventSynchronize(eb), "eb");
+                float ms = 0.0f;
+                ck(cudaEventElapsedTime(&ms, ea, eb), "elapsed");
+                ms_v.push_back(ms);
+            }
+            std::sort(ms_v.begin(), ms_v.end());
+            return ms_v[ms_v.size() / 2];
+        };
+
+        // 1. dequant + wmma
+        Dev dq_gu((size_t) FF2 * N * sizeof(uint16_t));
+        Dev dq_d((size_t) N * FF * sizeof(uint16_t));
+        Dev xs((size_t) rows * N * sizeof(uint16_t));
+        Dev gu((size_t) rows * FF2 * sizeof(float));
+        Dev hh((size_t) rows * FF * sizeof(uint16_t));
+        const float ms_wmma = time_fn([&] {
+            for (int e = 0; e < E; ++e) {
+                const int64_t r0 = h_off[(size_t) e], nr = h_off[(size_t) e + 1] - r0;
+                if (nr <= 0) continue;
+                const uint8_t* bl = pool.ptrs[(size_t) e];
+                kern::iq_dequant_gu_f16((int) pr.gu, bl, bl + pool.geo.up_off, FF, N, dq_gu.as<uint16_t>(), s, nullptr);
+                kern::iq_dequant_f16((int) pr.d, bl + pool.geo.down_off, (int64_t) N * FF, dq_d.as<uint16_t>(), s, nullptr);
+                pf::gather_rows16(x16_dev.as<uint16_t>(), src_dev.as<int32_t>() + r0, xs.as<uint16_t>() + r0 * N, nr, N, s);
+                gemm.f16(xs.as<uint16_t>() + r0 * N, dq_gu.as<uint16_t>(), gu.as<float>() + r0 * FF2, nr, FF2, N);
+                pf::swiglu_interleaved(gu.as<float>() + r0 * FF2, hh.as<uint16_t>() + r0 * FF, nr, s);
+                gemm.f16(hh.as<uint16_t>() + r0 * FF, dq_d.as<uint16_t>(), dm_dev.as<float>() + r0 * N, nr, N, FF);
+            }
+        });
+
+        auto launch_f = [&](const char* env_v) {
+            set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", env_v);
+            fused::p1a_input(x16_dev.as<uint16_t>(), h16_bytes);
+            fused::WideBatch wb;
+            wb.e0 = 0;
+            wb.e1 = E;
+            for (int e = 0; e < E; ++e) wb.blob[e] = pool.ptrs[(size_t) e];
+            fused::experts_native(wb, pool.geo, E, rows, scratch.p, xa_dev.p, src_dev.as<int32_t>(), ha16_dev.p, dm_dev.as<float>(), s);
+            fused::p1a_input(nullptr, 0);
+        };
+
+        const float ms_f0 = time_fn([&] { launch_f("0"); });
+        const float ms_sm = time_fn([&] { launch_f("1"); });
+        std::printf("  %-5d  %8.3f ms  %8.3f ms  %8.3f ms  %8.2fx  %8.2fx\n",
+                    T, ms_wmma, ms_f0, ms_sm, ms_wmma / ms_sm, ms_f0 / ms_sm);
+    }
+    ck(cudaEventDestroy(ea), "da");
+    ck(cudaEventDestroy(eb), "db");
+    set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "0");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+#ifndef STRATA_Q4_OPT
+    std::printf("q4_decode_moe_fused_test: skipped (STRATA_Q4_OPT not defined)\n");
+    return 77;
+#else
+    try {
+        bool sanitizer = false, bench = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--sanitizer") == 0) sanitizer = true;
+            else if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        }
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) {
+            std::printf("q4_decode_moe_fused_test: skipped (no CUDA device)\n");
+            return 77;
+        }
+        cudaDeviceProp prop{};
+        ck(cudaGetDeviceProperties(&prop, 0), "props");
+        if (prop.major * 10 + prop.minor < 80) {
+            std::printf("q4_decode_moe_fused_test: skipped (sm_%d%d < sm_80)\n", prop.major, prop.minor);
+            return 77;
+        }
+        std::printf("q4_decode_moe_fused_test on %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+
+        set_env_s("STRATA_PF_FUSED", "1");
+        set_env_s("STRATA_PF_FUSED_NT", "256");
+        set_env_s("STRATA_QWEN4_PF_MOE_GROUPED", "1");
+        set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "0");
+
+        cudaStream_t s = nullptr;
+        ck(cudaStreamCreate(&s), "stream");
+        {
+        pf::Gemm gemm;
+        std::string err;
+        if (!gemm.init(s, 1024, err)) throw std::runtime_error("gemm.init: " + err);
+
+        std::mt19937 rng(12345);
+        std::vector<Pair> pairs;
+        if (sanitizer) {
+            pairs = {
+                {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS/IQ3_XXS"},
+                {GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_S,   "IQ3_S/IQ3_S"},
+                {GGML_TYPE_IQ2_S,   GGML_TYPE_IQ2_S,   "IQ2_S/IQ2_S"},
+            };
+        } else {
+            pairs = {
+                {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "IQ3_XXS/IQ3_XXS"},
+                {GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_S,   "IQ3_S/IQ3_S"},
+                {GGML_TYPE_IQ2_S,   GGML_TYPE_IQ2_S,   "IQ2_S/IQ2_S"},
+                {GGML_TYPE_IQ2_XS,  GGML_TYPE_IQ2_XS,  "IQ2_XS/IQ2_XS"},
+                {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, "IQ2_XXS/IQ2_XXS"},
+                {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,   "IQ3_XXS/IQ3_S"},
+            };
+        }
+
+        for (size_t pi = 0; pi < pairs.size(); ++pi) {
+            const Pair& pr = pairs[pi];
+            // Skewed boundary test with 2-byte aligned (non-4-byte aligned!) blob pointers
+            {
+                int T_sk = 0, E_sk = 0;
+                const std::vector<int32_t> ids_sk = make_skewed_ids(T_sk, E_sk);
+                ExpertPool pool_sk(pr, E_sk, /*shift=*/2, rng);
+                verify_case(pr, pool_sk, T_sk, E_sk, ids_sk, "skewed+align2", rng, gemm, s, pi == 0);
+            }
+
+            if (sanitizer) {
+                const int E_sm = 16;
+                ExpertPool pool_sm(pr, E_sm, 2, rng);
+                for (int T : {1, 4, 16}) {
+                    verify_case(pr, pool_sm, T, E_sm, make_uniform_ids(T, E_sm, rng), "uniform", rng, gemm, s, false);
+                }
+            } else {
+                const int E_full = (pi == 0) ? 256 : 64;
+                ExpertPool pool_full(pr, E_full, 0, rng);
+                const std::vector<int> Ts = (pi == 0)
+                    ? std::vector<int>{1, 4, 16, 32, 64, 115, 127}
+                    : std::vector<int>{1, 16, 64};
+                for (int T : Ts) {
+                    verify_case(pr, pool_full, T, E_full, make_uniform_ids(T, E_full, rng), "uniform", rng, gemm, s, pi == 0 && T == 16);
+                }
+            }
+        }
+
+        if (bench) run_bench(gemm, s);
+        }
+
+        ck(cudaStreamDestroy(s), "destroy stream");
+        std::printf("ALL PASSED\n");
+        return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "FAIL: %s\n", ex.what());
+        return 1;
+    }
+#endif
+}
