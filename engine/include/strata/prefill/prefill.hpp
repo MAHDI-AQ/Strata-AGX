@@ -291,6 +291,22 @@ public:
     /// STRATA_QWEN4_PF_ASYNC_RING_WINS: resolve safe ring window count (0 or 2..4) within the <= 128 MiB pinned budget.
     static int resolve_pf_async_ring_wins(int requested_wins, std::size_t slot_bytes,
                                           std::size_t budget_bytes = kMaxAsyncRingPinnedBytes);
+    /// Opt-in (STRATA_QWEN4_PF_NOBLOCK_SYNC=1): 3-slot lm_run handoff ring depth.
+    static constexpr int kLmRingSlots = 3;
+    static bool pf_noblock_sync_env();
+    /// Opt-in (STRATA_QWEN4_ADAPTIVE_BYIELD=1 + STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE=1024):
+    /// adaptive PP4 micro-chunking (n >= 2048, C_eff % 256 == 0, <256 tail merge into <= C_eff+256).
+    static bool adaptive_byield_env();
+    static int64_t pf_micro_chunk_active_env();
+    static int64_t resolve_adaptive_pf_micro_chunk(int64_t n, int64_t chunk_size, int64_t micro_chunk,
+                                                   int64_t active_micro_chunk, int active_decodes, bool want_yield,
+                                                   bool is_first, bool has_next,
+                                                   bool fused_bufs, int64_t stream_all_min_tok, int64_t tail_room_tok);
+    static int64_t resolve_adaptive_chunk_step(int64_t rem, int64_t c_eff, int64_t max_cap);
+    /// Optional live active-decode count callback (set by generate.cpp under STRATA_QWEN4_ADAPTIVE_BYIELD=1).
+    std::function<int()> active_decode_count_fn;
+    /// Opt-in non-blocking sync: record per-stage prefill completion events across the stage chain (ordered after compute + copy).
+    bool record_stage_done_events(void** evs, int max_stages, int& n_recorded, std::string& err);
 #endif
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
@@ -427,6 +443,16 @@ private:
     bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     struct LmSub { int seg = 0; int64_t c0 = 0, T = 0, t0 = 0; };   ///< a sub-chunk: prompt, first token, tokens, row in the super-chunk
     bool lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    struct LmHandIn {
+        int slot = 0;
+        const void* ev = nullptr;
+        std::shared_ptr<std::promise<void>> prom;
+        bool is_final = true;
+    };
+    bool lm_run_with_handin(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super,
+                            const LmHandIn* hand_in, std::string& err);
+#endif
     void lm_release();
     bool lm_mid_ = false;
     bool lm_force_ = false;        ///< run_multi: the walk even for a short total

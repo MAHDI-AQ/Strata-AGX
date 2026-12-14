@@ -69652,6 +69652,40 @@
       "retired_in": "0.2.16"
     },
     {
+      "name": "STRATA_QWEN4_ADAPTIVE_BYIELD",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 227,
+          "backend": "cuda",
+          "fn": "getenv"
+        },
+        {
+          "file": "terminal/serve/server.py",
+          "line": 4156,
+          "backend": "all",
+          "fn": "environ.get"
+        }
+      ],
+      "parse": "flag-1",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Qwen4 CUDA + server, default 0): adaptive BYIELD micro-chunking down to n >= 2048 (C_eff % 256 == 0, <256 tail-merge into <=1280 final chunk), lm_run stop_at_chunk with full 4-stage GDN/QSA drain, CUDA stream priorities (decode high, prefill low), uncapped decode interleaving decoupled from request-level cap<=8 yield, and mid-yield disconnect unsealed prefix invalidation (0-ULP bitwise).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_BOOT_WARMUP",
       "backends": [
         "cuda"
@@ -70559,6 +70593,34 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 239,
+          "backend": "cuda",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Qwen4 CUDA, default 0): active-decode PP4 micro-chunk token size (e.g. 1024; >= 512 and % 256 == 0) selected when STRATA_QWEN4_ADAPTIVE_BYIELD=1 and active_decode >= 4 or want_yield is armed (0-ULP bitwise).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_PF_MOE_GROUPED",
       "backends": [
         "cuda-hip"
@@ -70636,6 +70698,34 @@
       "status": "opt-in",
       "owner": "prefill",
       "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enable fused INT8 tensor-core prefill MoE for signed IQ down formats (NT=256 WideBatch for IQ3_XXS/IQ3_S, NT=512 Batch for IQ2_*) even when STRATA_PF_FUSED_NT=256 is set, plus compact Xq/H/Hq sizing in STRATA_PF_OWN_ONLY builds.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PF_NOBLOCK_SYNC",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 215,
+          "backend": "cuda",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag-1",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (Qwen4 CUDA, default 0): non-blocking 3-slot lm_run q8_host/bf16_host ring with ev_h2d_consumed cudaEventQuery guards, double-buffered Sn<128 host routing scratch, and drainless concurrent BGENB/BADMIT entry with 2-phase lock-free READY_PENDING_GPU + 4-GPU ev_prefill_done event polling in pump() (0-ULP bitwise).",
       "retire_after": "",
       "retired_in": ""
     },

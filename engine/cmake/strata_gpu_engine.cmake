@@ -985,6 +985,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(handoff_bf16_parity tests/cuda/handoff_bf16_parity.cu)
     target_link_libraries(handoff_bf16_parity PRIVATE strata_prefill)
     add_test(NAME handoff_bf16_parity COMMAND handoff_bf16_parity)
+    add_executable(prefill_noblock_sync_byield_parity tests/cuda/prefill_noblock_sync_byield_parity.cu)
+    target_link_libraries(prefill_noblock_sync_byield_parity PRIVATE strata_prefill)
+    add_test(NAME prefill_noblock_sync_byield_parity COMMAND prefill_noblock_sync_byield_parity)
     # Pascal, opt-in STRATA_DENSE_F32=1: the dense projections' FP16 GEMMs as cublasSgemm on FP32 copies, bitwise vs
     # the cuBLAS FP16 call over a sweep of chunk sizes (GPU, synthetic, no model; --full sweeps every size, --bench
     # adds timings).  Not a ctest: whether the two agree is a property of the cuBLAS build, which this checks.

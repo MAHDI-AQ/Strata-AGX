@@ -629,7 +629,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PF_F16A_FAST` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_F16A_OPT` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_GDN_FUSE` | on / off | NVIDIA and AMD | - |
+| `STRATA_QWEN4_ADAPTIVE_BYIELD` | `0` / `1` | NVIDIA | - |
 | `STRATA_QWEN4_PF_MICRO_CHUNK` | number | NVIDIA | - |
+| `STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE` | number | NVIDIA | - |
+| `STRATA_QWEN4_PF_NOBLOCK_SYNC` | `0` / `1` | NVIDIA | - |
 | `STRATA_QWEN4_PF_MOE_GROUPED` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_PIPELINE_OVERLAP` | text | NVIDIA | - |
 | `STRATA_QWEN4_PF_POOL_BARRIERS` | on / off | NVIDIA and AMD | - |

@@ -4152,8 +4152,25 @@ class StrataEngine:
                                                     self.slot_used[b]))
             return 0
 
+    def _adaptive_byield_enabled(self) -> bool:
+        v = os.environ.get("STRATA_QWEN4_ADAPTIVE_BYIELD")
+        if v is None:
+            v = (getattr(self, "env", None) or {}).get("STRATA_QWEN4_ADAPTIVE_BYIELD")
+        return str(v or "").strip() == "1"
+
+    def _yield_cap_for(self, init_l_rem: int) -> int:
+        """Opt-in adaptive BYIELD: request-level BYIELD preemption cap (<=8), strictly decoupled from uncapped decode interleaving."""
+        if not self._adaptive_byield_enabled():
+            return self.YIELDS_MAX
+        return min(8, max(2, (max(1, int(init_l_rem)) + 4095) // 4096))
+
     def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+        """#656 / Opt-in adaptive BYIELD: someone waits for the control lines with a significantly shorter uncached prompt."""
+        if self._adaptive_byield_enabled():
+            if plen < 2048:
+                return False
+            with self.slot_cv:
+                return any(e[0] * 100 <= plen * 65 for e in self.wait_lens)
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
@@ -5041,6 +5058,8 @@ class StrataEngine:
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused = 0, 0, 0
+        init_eff_plen = None
+        yielded_unsealed = False
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
@@ -5049,6 +5068,8 @@ class StrataEngine:
                 hyd_loop = int(getattr(cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
                 if 0 < hyd_loop < len(prompt):
                     eff_plen = min(eff_plen, max(1, len(prompt) - hyd_loop))
+                if init_eff_plen is None:
+                    init_eff_plen = eff_plen
                 if not holding and not skip_take:
                     ok = yield from self._take_control(cancel, eff_plen)
                     if not ok:
@@ -5106,7 +5127,8 @@ class StrataEngine:
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                        if (reserved is None and not out and not embeddings and
+                                yields < self._yield_cap_for(init_eff_plen or eff_plen) and
                                 self._shorter_waiting(max(1, eff_plen - (self.progress[0] if self.progress else 0)))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt, session_id=session_id)
@@ -5215,6 +5237,7 @@ class StrataEngine:
                                 lines_q, sq = getattr(self, "lines", None), getattr(self, "slot_q", None)   # (a slot is claimed below, on this engine)
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         self._set_slot_held(slot, list(prompt[:self._yielded[1]]))
+                        yielded_unsealed = True
                         self._yielded = None
                         yields += 1
                         self._release_control()
@@ -5300,7 +5323,8 @@ class StrataEngine:
 
                         def ask():        # as give_way above, for the slot this admission reads into
                             nonlocal asked
-                            if (not asked and not embeddings and yields < self.YIELDS_MAX and
+                            if (not asked and not embeddings and
+                                    yields < self._yield_cap_for(init_eff_plen or eff_plen) and
                                     self._shorter_waiting(max(1, eff_plen - (self.progress[0] if self.progress else 0)))):
                                 self._send_for(born, f"BYIELD {slot}")
                                 asked = True
@@ -5366,8 +5390,10 @@ class StrataEngine:
                         if not cont:
                             self._raise_if_closed_under(self._done_finish(), cancel)   # #6055
                         if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
+                            yielded_unsealed = True
                             yielded_legs.append(self.last)
                             continue                            # gave way: again once the shorter request is in
+                        yielded_unsealed = False
                         self._release_base_singleflight(self, cancel)
                         break
                     else:
@@ -5602,6 +5628,16 @@ class StrataEngine:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     self._release_slot_when_done(slot, stream, born)    # freed at its BDONE
                 else:
+                    if yielded_unsealed and self._adaptive_byield_enabled():
+                        # Opt-in adaptive BYIELD mid-yield abort hygiene: drop unsealed partial prefix state (no sealed checkpoint).
+                        self._set_slot_held(slot, [])
+                        for _hook_name in ("_invalidate_unsealed_merkle", "_merkle_invalidate_slot"):
+                            _hook = getattr(self, _hook_name, None)
+                            if callable(_hook):
+                                try:
+                                    _hook(slot)
+                                except Exception:
+                                    pass
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)

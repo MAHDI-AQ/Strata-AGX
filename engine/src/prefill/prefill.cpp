@@ -366,7 +366,11 @@ static cudaError_t create_prefill_stream(cudaStream_t* s) {
         const char* v = std::getenv("STRATA_PREFILL_LOW_PRIO");
         return v != nullptr && std::atoi(v) != 0;
     }();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!low_prio && !strata::core::qwen4_adaptive_byield_enabled()) return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
+#else
     if (!low_prio) return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
+#endif
     int lo = 0, hi = 0;
     if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && lo != hi)
         return cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, lo);
@@ -883,6 +887,15 @@ inline int pf_async_ring_wins() {
     const long long parsed = std::strtoll(v, &end, 10);
     if (end == v || *end != '\0' || parsed < 2) return 0;
     return static_cast<int>(std::min<long long>(parsed, strata::prefill::Prefill::kMaxAsyncRingWins));
+}
+inline bool pf_noblock_sync_enabled() {
+    return strata::core::qwen4_pf_noblock_sync_enabled();
+}
+inline bool adaptive_byield_enabled() {
+    return strata::core::qwen4_adaptive_byield_enabled();
+}
+inline int64_t pf_micro_chunk_active_size() {
+    return strata::core::qwen4_pf_micro_chunk_active_size();
 }
 #endif
 inline bool lm_handoff_bf16_enabled() {
@@ -2133,9 +2146,14 @@ struct Prefill::Impl {
         cudaEvent_t ev_bf16_pack = nullptr, ev_bf16_d2h_slice = nullptr;
         cudaEvent_t ev_bf16_h2d_slice = nullptr, ev_bf16_unpack_done = nullptr;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-        uint8_t* q8_host[2] = {};
-        size_t q8_host_n[2] = {};
-        bool q8_host_owned[2] = {};
+        uint8_t* q8_host[kLmRingSlots] = {};
+        size_t q8_host_n[kLmRingSlots] = {};
+        bool q8_host_owned[kLmRingSlots] = {};
+        uint16_t* bf16_host_ext = nullptr;
+        size_t bf16_host_ext_n = 0;
+        cudaEvent_t ev_bf16_out_ext = nullptr, ev_bf16_in_done_ext = nullptr;
+        cudaEvent_t ev_h2d_consumed[kLmRingSlots] = {};
+        bool ev_h2d_consumed_recorded[kLmRingSlots] = {};
         uint8_t* q8_dev = nullptr;
         int64_t q8_dev_rows = 0;
         uint16_t* bf16_dev_db[2] = {};
@@ -2146,10 +2164,24 @@ struct Prefill::Impl {
         cudaEvent_t ev_db_h2d[2] = {}, ev_db_unpack[2] = {};
         int db_slot = 0;
         bool db_d2h_pending[2] = {}, db_unpack_pending[2] = {};
+        // Opt-in non-blocking sync: double-buffered Sn < 128 host routing scratch across stage edges
+        int32_t* idsw_host_db[2] = {};
+        size_t idsw_host_db_n[2] = {};
+        cudaEvent_t ev_idsw_ready[2] = {};
+        int idsw_db_slot = 0;
+        std::future<bool> lm_ring_next_run[kLmRingSlots];
+        std::string lm_ring_next_err[kLmRingSlots];
+        int lm_ring_slot = 0;
 #endif
         std::shared_future<void> h2d_slot_futs[2];
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-        bool ev_bf16_in_recorded[2] = {};
+        std::shared_future<void> h2d_slot_fut_ext;
+        bool ev_bf16_in_recorded[kLmRingSlots] = {};
+        uint16_t*& bf16_host_at(int s) { return s < 2 ? bf16_host[s] : bf16_host_ext; }
+        size_t& bf16_host_n_at(int s) { return s < 2 ? bf16_host_n[s] : bf16_host_ext_n; }
+        cudaEvent_t& ev_bf16_out_at(int s) { return s < 2 ? ev_bf16_out[s] : ev_bf16_out_ext; }
+        cudaEvent_t& ev_bf16_in_done_at(int s) { return s < 2 ? ev_bf16_in_done[s] : ev_bf16_in_done_ext; }
+        std::shared_future<void>& h2d_slot_fut_at(int s) { return s < 2 ? h2d_slot_futs[s] : h2d_slot_fut_ext; }
 #endif
     } lm;
 };
@@ -2427,8 +2459,16 @@ void Prefill::release() {
     for (int b = 0; b < 2; ++b)
         if (impl_->lm.bf16_host[b]) cudaFreeHost(impl_->lm.bf16_host[b]);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    for (int b = 0; b < 2; ++b)
+    if (impl_->lm.bf16_host_ext) { cudaFreeHost(impl_->lm.bf16_host_ext); impl_->lm.bf16_host_ext = nullptr; impl_->lm.bf16_host_ext_n = 0; }
+    for (int b = 0; b < kLmRingSlots; ++b) {
         if (impl_->lm.q8_host_owned[b] && impl_->lm.q8_host[b]) cudaFreeHost(impl_->lm.q8_host[b]);
+        impl_->lm.q8_host[b] = nullptr;
+        impl_->lm.q8_host_n[b] = 0;
+        impl_->lm.q8_host_owned[b] = false;
+    }
+    for (int b = 0; b < 2; ++b) {
+        if (impl_->lm.idsw_host_db[b]) { cudaFreeHost(impl_->lm.idsw_host_db[b]); impl_->lm.idsw_host_db[b] = nullptr; impl_->lm.idsw_host_db_n[b] = 0; }
+    }
 #endif
     if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
     if (impl_->lm.idsw_host) cudaFreeHost(impl_->lm.idsw_host);
@@ -2440,6 +2480,17 @@ void Prefill::release() {
                           impl_->lm.ev_bf16_h2d_slice, impl_->lm.ev_bf16_unpack_done})
         if (e) cudaEventDestroy(e);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    for (cudaEvent_t e : {impl_->lm.ev_bf16_out_ext, impl_->lm.ev_bf16_in_done_ext})
+        if (e) cudaEventDestroy(e);
+    impl_->lm.ev_bf16_out_ext = nullptr;
+    impl_->lm.ev_bf16_in_done_ext = nullptr;
+    for (int b = 0; b < kLmRingSlots; ++b) {
+        if (impl_->lm.ev_h2d_consumed[b]) { cudaEventDestroy(impl_->lm.ev_h2d_consumed[b]); impl_->lm.ev_h2d_consumed[b] = nullptr; }
+        impl_->lm.ev_h2d_consumed_recorded[b] = false;
+    }
+    for (int b = 0; b < 2; ++b) {
+        if (impl_->lm.ev_idsw_ready[b]) { cudaEventDestroy(impl_->lm.ev_idsw_ready[b]); impl_->lm.ev_idsw_ready[b] = nullptr; }
+    }
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t e : {impl_->lm.ev_db_pack[b], impl_->lm.ev_db_d2h[b],
                               impl_->lm.ev_db_h2d[b], impl_->lm.ev_db_unpack[b]})
@@ -5484,6 +5535,87 @@ int64_t Prefill::resolve_pf_micro_chunk(int64_t n, int64_t chunk_size, int64_t m
     }
     return eff;
 }
+
+bool Prefill::pf_noblock_sync_env() {
+    return pf_noblock_sync_enabled();
+}
+
+bool Prefill::adaptive_byield_env() {
+    return adaptive_byield_enabled();
+}
+
+int64_t Prefill::pf_micro_chunk_active_env() {
+    return pf_micro_chunk_active_size();
+}
+
+int64_t Prefill::resolve_adaptive_chunk_step(int64_t rem, int64_t c_eff, int64_t max_cap) {
+    if (c_eff <= 0 || rem <= c_eff) return rem;
+    const int64_t tail = rem - c_eff;
+    if (tail > 0 && tail < 256 && rem <= max_cap && rem <= c_eff + 256) {
+        return rem;
+    }
+    return c_eff;
+}
+
+int64_t Prefill::resolve_adaptive_pf_micro_chunk(int64_t n, int64_t chunk_size, int64_t micro_chunk,
+                                                 int64_t active_micro_chunk, int active_decodes, bool want_yield,
+                                                 bool is_first, bool has_next,
+                                                 bool fused_bufs, int64_t stream_all_min_tok, int64_t tail_room_tok) {
+    if (!is_first || !has_next || chunk_size <= 0) return chunk_size;
+    if (!adaptive_byield_enabled()) {
+        return resolve_pf_micro_chunk(n, chunk_size, micro_chunk, is_first, has_next,
+                                      fused_bufs, stream_all_min_tok, tail_room_tok);
+    }
+    if (n < 2048) return chunk_size;
+    int64_t target = 0;
+    if (active_decodes >= 4 || want_yield) {
+        target = active_micro_chunk >= 512 ? active_micro_chunk : (micro_chunk >= 512 ? std::min<int64_t>(micro_chunk, 1024) : 1024);
+    } else if (micro_chunk >= 512) {
+        target = micro_chunk;
+    } else if (active_micro_chunk >= 512) {
+        target = std::min<int64_t>(chunk_size, 2048);
+    }
+    if (target < 512) return chunk_size;
+    target = (target / 256) * 256;
+    if (target < 512 || target >= chunk_size) return chunk_size;
+    const int64_t eff = std::min(chunk_size, target);
+    if (fused_bufs) {
+        int64_t rem_walk = n;
+        while (rem_walk > 0) {
+            const int64_t step = resolve_adaptive_chunk_step(rem_walk, eff, chunk_size);
+            if (step < stream_all_min_tok && step > tail_room_tok) return chunk_size;
+            rem_walk -= step;
+        }
+    }
+    return eff;
+}
+
+bool Prefill::record_stage_done_events(void** evs, int max_stages, int& n_recorded, std::string& err) {
+    n_recorded = 0;
+    if (evs == nullptr || max_stages <= 0) return true;
+    int idx = 0;
+    for (Prefill* p = this; p != nullptr && idx < max_stages; p = p->next_, ++idx) {
+        if (p->impl_ == nullptr || evs[idx] == nullptr) continue;
+        Impl& m = *p->impl_;
+        const core::OnDevice on_device(m.device);
+        const cudaEvent_t ev = reinterpret_cast<cudaEvent_t>(evs[idx]);
+        if (m.copy != nullptr && m.cs != nullptr && m.lm.ev_done[0] != nullptr) {
+            // Ensure copy stream work (e.g. KV/handoff copies) precedes the done event on cs
+            if (cudaEventRecord(m.lm.ev_done[0], m.copy) != cudaSuccess ||
+                cudaStreamWaitEvent(m.cs, m.lm.ev_done[0], 0) != cudaSuccess) {
+                err = std::string("prefill: stage done copy order failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        const cudaStream_t rec_s = m.cs != nullptr ? (cudaStream_t) m.cs : m.copy;
+        if (cudaEventRecord(ev, rec_s) != cudaSuccess) {
+            err = std::string("prefill: stage done event record failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        ++n_recorded;
+    }
+    return true;
+}
 #endif
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
@@ -5599,14 +5731,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const int64_t base_C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
     const int64_t micro_cfg = pf_micro_chunk_size();
-    const int64_t C = resolve_pf_micro_chunk(n, base_C, micro_cfg, is_first, next_ != nullptr,
-                                             m.fused_bufs, stream_all_min(), tail_room());
+    const int64_t active_micro_cfg = pf_micro_chunk_active_size();
+    const bool adaptive_byield = adaptive_byield_enabled();
+    const int active_dec_n = (adaptive_byield && active_decode_count_fn) ? active_decode_count_fn() : 0;
+    const bool want_yield_now = (adaptive_byield && stop_at_chunk) ? stop_at_chunk() : false;
+    const int64_t C = adaptive_byield
+        ? resolve_adaptive_pf_micro_chunk(n, base_C, micro_cfg, active_micro_cfg, active_dec_n, want_yield_now,
+                                          is_first, next_ != nullptr, m.fused_bufs, stream_all_min(), tail_room())
+        : resolve_pf_micro_chunk(n, base_C, micro_cfg, is_first, next_ != nullptr,
+                                 m.fused_bufs, stream_all_min(), tail_room());
     const bool micro_chunked = (C < base_C);
     if (micro_chunked) {
         static std::atomic<bool> pf_micro_logged{false};
         if (!pf_micro_logged.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr, "strata prefill: PP4 micro-chunking enabled (STRATA_QWEN4_PF_MICRO_CHUNK=%lld, chunk %lld -> %lld)\n",
-                         (long long) micro_cfg, (long long) base_C, (long long) C);
+            std::fprintf(stderr, "strata prefill: PP4 micro-chunking enabled (STRATA_QWEN4_PF_MICRO_CHUNK=%lld, ACTIVE=%lld, adaptive=%d, chunk %lld -> %lld)\n",
+                         (long long) micro_cfg, (long long) active_micro_cfg, adaptive_byield ? 1 : 0, (long long) base_C, (long long) C);
         }
     }
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
@@ -5734,7 +5873,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     bool chunk_think_state = loop_cd_in_thinking_;
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    int64_t step_T_prev = C;
+    for (int64_t c0 = 0; c0 < n; c0 += step_T_prev) {
+#else
     for (int64_t c0 = 0; c0 < n; c0 += C) {
+#endif
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
         // waits for the later stages to read them)
@@ -5751,7 +5895,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
             std::fflush(stderr);
         }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        const int64_t T = (adaptive_byield && micro_chunked && is_first)
+            ? resolve_adaptive_chunk_step(n - c0, C, base_C)
+            : std::min(C, n - c0);
+        step_T_prev = T;
+        const int64_t p0 = pos0 + c0;
+#else
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+#endif
         // A fused layout carved with a tail (relayout's `tail`, loan_rules.hpp) holds MMQ's rows for that many tokens of a
         // chunk below the stream floor: a longer one would overrun GU / H / Xq / Hq (an illegal access, or a hang).  The
         // lend sizes the tail from the segment, so this is the clean error for anything that drifts from it.
@@ -12174,7 +12326,11 @@ void Prefill::lm_release() {
     m.lm.db_slot = 0;
     m.lm.db_d2h_pending[0] = m.lm.db_d2h_pending[1] = false;
     m.lm.db_unpack_pending[0] = m.lm.db_unpack_pending[1] = false;
-    m.lm.ev_bf16_in_recorded[0] = m.lm.ev_bf16_in_recorded[1] = false;
+    for (int b = 0; b < kLmRingSlots; ++b) {
+        m.lm.ev_bf16_in_recorded[b] = false;
+        m.lm.ev_h2d_consumed_recorded[b] = false;
+    }
+    m.lm.h2d_slot_fut_ext = {};
 #endif
     m.lm.h2d_slot_futs[0] = {};
     m.lm.h2d_slot_futs[1] = {};
@@ -12214,7 +12370,11 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // The DFlash2 drafter's prompt taps it carries for one stage and one prompt (DF-08: lm_run taps a layer's completed output when the next layer starts)
     if (!tap_layers_.empty() && (split || !on_taps || tap_cap_ <= 0)) { why = "the DFlash2 drafter's prompt taps on a layer split"; return 0; }
     if (kva_config().on) { why = "STRATA_KVA is on"; return 0; }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (stop_at_chunk && !adaptive_byield_enabled()) { why = "a batch read that yields at chunk boundaries"; return 0; }
+#else
     if (stop_at_chunk) { why = "a batch read that yields at chunk boundaries"; return 0; }
+#endif
     if (force_chunk_ > 0) { why = "a --prefill-pipe plan sets the chunks of this read"; return 0; }   // (left set for run_impl)
 #if STRATA_EXPERT_NIBBLE_BUILT   // the 4-bit expert slots (STRATA_EXPERT_NIBBLE) are gathered for MMQ only by run_impl
     for (int64_t l = 0; l < g.n_layers; ++l)
@@ -12376,25 +12536,36 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         lb.R_host = (float*) rh;
     }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (pf_noblock_sync_enabled()) {
+        for (int b = 0; b < 2; ++b) {
+            if (!host_grow(lb.idsw_host_db[b], lb.idsw_host_db_n[b], idsw)) {
+                why = "no pinned RAM for double-buffered routing scratch";
+                return 0;
+            }
+        }
+    }
     if (lm_bf16 && stage_lb_ > 0) {
         const size_t want_u16 = (size_t) s_use * (size_t) D;
-        for (int b = 0; b < 2; ++b) {
-            if (lb.bf16_host_n[b] < want_u16) {
-                if (lb.bf16_host[b]) cudaFreeHost(lb.bf16_host[b]);
-                lb.bf16_host[b] = nullptr;
-                lb.bf16_host_n[b] = 0;
-                if (cudaHostAlloc((void**) &lb.bf16_host[b], want_u16 * sizeof(uint16_t),
+        const int n_slots = pf_noblock_sync_enabled() ? kLmRingSlots : 2;
+        for (int b = 0; b < n_slots; ++b) {
+            uint16_t*& bh = lb.bf16_host_at(b);
+            size_t& bn = lb.bf16_host_n_at(b);
+            if (bn < want_u16) {
+                if (bh) cudaFreeHost(bh);
+                bh = nullptr;
+                bn = 0;
+                if (cudaHostAlloc((void**) &bh, want_u16 * sizeof(uint16_t),
                                   cudaHostAllocPortable) != cudaSuccess) {
                     cudaGetLastError();
-                    lb.bf16_host[b] = nullptr;
+                    bh = nullptr;
                     why = "no pinned RAM for BF16 stage handoff";
                     return 0;
                 }
-                lb.bf16_host_n[b] = want_u16;
+                bn = want_u16;
             }
             if (lm_q8_init) {
                 if (lb.q8_host_owned[b] && lb.q8_host[b]) cudaFreeHost(lb.q8_host[b]);
-                lb.q8_host[b] = reinterpret_cast<uint8_t*>(lb.bf16_host[b]);
+                lb.q8_host[b] = reinterpret_cast<uint8_t*>(bh);
                 lb.q8_host_n[b] = want_u16 * sizeof(uint16_t);
                 lb.q8_host_owned[b] = false;
             }
@@ -12546,8 +12717,37 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
                 }
             }
         }
+        if (pf_noblock_sync_enabled()) {
+            if (!mk_ev(&lb.ev_bf16_out_ext, cudaEventDisableTiming) ||
+                !mk_ev(&lb.ev_bf16_in_done_ext, cudaEventDisableTiming)) {
+                why = "the 3-slot handoff stage events";
+                lm_release();
+                return 0;
+            }
+            for (int b = 0; b < kLmRingSlots; ++b) {
+                if (!mk_ev(&lb.ev_h2d_consumed[b], cudaEventDisableTiming)) {
+                    why = "the h2d_consumed ring events";
+                    lm_release();
+                    return 0;
+                }
+            }
+        }
 #endif
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (pf_noblock_sync_enabled()) {
+        for (int b = 0; b < 2; ++b) {
+            if (lb.ev_idsw_ready[b] == nullptr &&
+                cudaEventCreateWithFlags(&lb.ev_idsw_ready[b], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                lb.ev_idsw_ready[b] = nullptr;
+                why = "the double-buffered idsw events";
+                lm_release();
+                return 0;
+            }
+        }
+    }
+#endif
     lb.r_dev = r_dev;
     lb.S = s_use;
     return s_use;
@@ -12566,6 +12766,9 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why, int64_t max_super
         if (p->impl_ != nullptr) {
             for (int b = 0; b < kMaxAsyncRingWins; ++b) {
                 if (p->impl_->ring_next_run[b].valid()) { why = "a layer split's async ring hand-off is in flight"; return 0; }
+            }
+            for (int b = 0; b < kLmRingSlots; ++b) {
+                if (p->impl_->lm.lm_ring_next_run[b].valid()) { why = "a layer split's lm 3-slot hand-off is in flight"; return 0; }
             }
         }
     }
@@ -12593,7 +12796,11 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why, int64_t max_super
         p->impl_->lm.h2d_slot_futs[0] = {};
         p->impl_->lm.h2d_slot_futs[1] = {};
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-        p->impl_->lm.ev_bf16_in_recorded[0] = p->impl_->lm.ev_bf16_in_recorded[1] = false;
+        for (int b = 0; b < kLmRingSlots; ++b) {
+            p->impl_->lm.ev_bf16_in_recorded[b] = false;
+            p->impl_->lm.ev_h2d_consumed_recorded[b] = false;
+        }
+        p->impl_->lm.h2d_slot_fut_ext = {};
         p->lm_final_super_ = true;
 #endif
     }
@@ -12809,7 +13016,7 @@ bool Prefill::lm_bf16_send_slice(const float* dev_R, uint16_t* dst_host, int64_t
             }
             lb.db_d2h_pending[b] = true;
         }
-        if (is_last && cudaEventRecord(lb.ev_bf16_out[slot], m.copy) != cudaSuccess) {
+        if (is_last && cudaEventRecord(lb.ev_bf16_out_at(slot), m.copy) != cudaSuccess) {
             err = std::string("prefill (layer-major): BF16 hand-off event record failed: ") +
                   cudaGetErrorString(cudaGetLastError());
             return false;
@@ -12839,7 +13046,11 @@ bool Prefill::lm_bf16_send_slice(const float* dev_R, uint16_t* dst_host, int64_t
             }
         }
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (is_last && cudaEventRecord(lb.ev_bf16_out_at(slot), m.copy) != cudaSuccess) {
+#else
     if (is_last && cudaEventRecord(lb.ev_bf16_out[slot], m.copy) != cudaSuccess) {
+#endif
         err = std::string("prefill (layer-major): BF16 hand-off event record failed: ") +
               cudaGetErrorString(cudaGetLastError());
         return false;
@@ -12891,12 +13102,20 @@ bool Prefill::lm_bf16_recv_slice(float* dev_R, const uint16_t* src_host, int64_t
             lb.db_unpack_pending[b] = true;
         }
         if (is_last) {
-            if (cudaEventRecord(lb.ev_bf16_in_done[slot], m.copy) != cudaSuccess) {
+            if (cudaEventRecord(lb.ev_bf16_in_done_at(slot), m.copy) != cudaSuccess) {
                 err = std::string("prefill (layer-major): BF16 H2D completion event failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 return false;
             }
             lb.ev_bf16_in_recorded[slot] = true;
+            if (pf_noblock_sync_enabled() && lb.ev_h2d_consumed[slot] != nullptr) {
+                if (cudaEventRecord(lb.ev_h2d_consumed[slot], m.copy) != cudaSuccess) {
+                    err = std::string("prefill (layer-major): BF16 ev_h2d_consumed record failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                lb.ev_h2d_consumed_recorded[slot] = true;
+            }
         }
         return true;
     }
@@ -12923,13 +13142,27 @@ bool Prefill::lm_bf16_recv_slice(float* dev_R, const uint16_t* src_host, int64_t
             }
         }
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (is_last && cudaEventRecord(lb.ev_bf16_in_done_at(slot), m.copy) != cudaSuccess) {
+#else
     if (is_last && cudaEventRecord(lb.ev_bf16_in_done[slot], m.copy) != cudaSuccess) {
+#endif
         err = std::string("prefill (layer-major): BF16 H2D completion event failed: ") +
               cudaGetErrorString(cudaGetLastError());
         return false;
     }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (is_last) lb.ev_bf16_in_recorded[slot] = true;
+    if (is_last) {
+        lb.ev_bf16_in_recorded[slot] = true;
+        if (pf_noblock_sync_enabled() && lb.ev_h2d_consumed[slot] != nullptr) {
+            if (cudaEventRecord(lb.ev_h2d_consumed[slot], m.copy) != cudaSuccess) {
+                err = std::string("prefill (layer-major): BF16 ev_h2d_consumed record failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            lb.ev_h2d_consumed_recorded[slot] = true;
+        }
+    }
 #endif
     return true;
 }
@@ -12968,7 +13201,7 @@ bool Prefill::lm_q8_send_slice(const float* dev_R, uint8_t* dst_host, int64_t ro
             }
             lb.db_d2h_pending[b] = true;
         }
-        if (is_last && cudaEventRecord(lb.ev_bf16_out[slot], m.copy) != cudaSuccess) {
+        if (is_last && cudaEventRecord(lb.ev_bf16_out_at(slot), m.copy) != cudaSuccess) {
             err = std::string("prefill (layer-major): Q8_0 hand-off event record failed: ") +
                   cudaGetErrorString(cudaGetLastError());
             return false;
@@ -12997,7 +13230,7 @@ bool Prefill::lm_q8_send_slice(const float* dev_R, uint8_t* dst_host, int64_t ro
             }
         }
     }
-    if (is_last && cudaEventRecord(lb.ev_bf16_out[slot], m.copy) != cudaSuccess) {
+    if (is_last && cudaEventRecord(lb.ev_bf16_out_at(slot), m.copy) != cudaSuccess) {
         err = std::string("prefill (layer-major): Q8_0 hand-off event record failed: ") +
               cudaGetErrorString(cudaGetLastError());
         return false;
@@ -13049,12 +13282,20 @@ bool Prefill::lm_q8_recv_slice(float* dev_R, const uint8_t* src_host, int64_t ro
             lb.db_unpack_pending[b] = true;
         }
         if (is_last) {
-            if (cudaEventRecord(lb.ev_bf16_in_done[slot], m.copy) != cudaSuccess) {
+            if (cudaEventRecord(lb.ev_bf16_in_done_at(slot), m.copy) != cudaSuccess) {
                 err = std::string("prefill (layer-major): Q8_0 H2D completion event failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 return false;
             }
             lb.ev_bf16_in_recorded[slot] = true;
+            if (pf_noblock_sync_enabled() && lb.ev_h2d_consumed[slot] != nullptr) {
+                if (cudaEventRecord(lb.ev_h2d_consumed[slot], m.copy) != cudaSuccess) {
+                    err = std::string("prefill (layer-major): Q8_0 ev_h2d_consumed record failed: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                lb.ev_h2d_consumed_recorded[slot] = true;
+            }
         }
         return true;
     }
@@ -13081,18 +13322,35 @@ bool Prefill::lm_q8_recv_slice(float* dev_R, const uint8_t* src_host, int64_t ro
         }
     }
     if (is_last) {
-        if (cudaEventRecord(lb.ev_bf16_in_done[slot], m.copy) != cudaSuccess) {
+        if (cudaEventRecord(lb.ev_bf16_in_done_at(slot), m.copy) != cudaSuccess) {
             err = std::string("prefill (layer-major): Q8_0 H2D completion event failed: ") +
                   cudaGetErrorString(cudaGetLastError());
             return false;
         }
         lb.ev_bf16_in_recorded[slot] = true;
+        if (pf_noblock_sync_enabled() && lb.ev_h2d_consumed[slot] != nullptr) {
+            if (cudaEventRecord(lb.ev_h2d_consumed[slot], m.copy) != cudaSuccess) {
+                err = std::string("prefill (layer-major): Q8_0 ev_h2d_consumed record failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            lb.ev_h2d_consumed_recorded[slot] = true;
+        }
     }
     return true;
 }
-#endif
 
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
+    return lm_run_with_handin(segs, depth, given_super, nullptr, err);
+}
+#endif
+
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+bool Prefill::lm_run_with_handin(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super,
+                                 const LmHandIn* hand_in, std::string& err) {
+#else
+bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
+#endif
     err.clear();
     struct H2dSignalGuard {
         std::shared_ptr<std::promise<void>> prom;
@@ -13103,16 +13361,43 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             }
         }
         ~H2dSignalGuard() { signal_now(); }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    } h2d_guard{hand_in != nullptr ? hand_in->prom : std::move(lm_hand_prom_)};
+#else
     } h2d_guard{std::move(lm_hand_prom_)};
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const int lm_in_slot = hand_in != nullptr ? hand_in->slot : lm_hand_slot_;
+    const void* lm_in_ev = hand_in != nullptr ? hand_in->ev : lm_hand_ev_;
+    if (hand_in == nullptr) {
+        lm_hand_ev_ = nullptr;
+        lm_hand_slot_ = 0;
+    }
+    bool lm_h2d_signalled = false;
+    const bool noblock_sync = pf_noblock_sync_enabled();
+    const bool adaptive_byield = adaptive_byield_enabled();
+    const bool pipe_overlap = pf_pipeline_overlap_enabled();
+    const bool async_pp4 = pf_async_pp4_enabled() || pipe_overlap || noblock_sync;
+    const bool lm_is_final = (given_super == nullptr) ? true : (hand_in != nullptr ? hand_in->is_final : std::exchange(lm_final_super_, true));
+    auto poll_h2d_consumed_noblock = [&](cudaEvent_t ev, std::string& e_out) -> bool {
+        if (ev == nullptr) return true;
+        for (;;) {
+            const cudaError_t q = cudaEventQuery(ev);
+            if (q == cudaSuccess) return true;
+            if (q != cudaErrorNotReady) {
+                e_out = std::string("prefill (layer-major): ev_h2d_consumed query failed: ") + cudaGetErrorString(q);
+                return false;
+            }
+            if (should_stop && should_stop()) { e_out = "cancelled"; return false; }
+            std::this_thread::yield();
+        }
+    };
+#else
     const int lm_in_slot = lm_hand_slot_;
     const void* lm_in_ev = lm_hand_ev_;
     lm_hand_ev_ = nullptr;
     lm_hand_slot_ = 0;
     bool lm_h2d_signalled = false;
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    const bool pipe_overlap = pf_pipeline_overlap_enabled();
-    const bool async_pp4 = pf_async_pp4_enabled() || pipe_overlap;
-    const bool lm_is_final = (given_super == nullptr) ? true : std::exchange(lm_final_super_, true);
 #endif
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
@@ -13174,9 +13459,34 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     } else {
         std::vector<LmSub> cur;
         int64_t cur_rows = 0;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        int64_t lm_step_cap = S;
+        bool lm_adaptive_step = false;
+        if (adaptive_byield && segs.size() == 1 && segs[0].n >= 2048 && (stop_at_chunk || (next_ != nullptr))) {
+            const int active_dec_n = active_decode_count_fn ? active_decode_count_fn() : 0;
+            const bool want_yield_now = stop_at_chunk ? stop_at_chunk() : false;
+            const int64_t c_eff = resolve_adaptive_pf_micro_chunk(
+                segs[0].n, S, pf_micro_chunk_size(), pf_micro_chunk_active_size(),
+                active_dec_n, want_yield_now, true, next_ != nullptr || (bool) stop_at_chunk,
+                false, 0, 0);
+            if (c_eff > 0 && c_eff < S) {
+                lm_step_cap = c_eff;
+                lm_adaptive_step = true;
+            }
+        }
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        for (size_t si = 0; si < segs.size(); ++si) {
+            int64_t piece = 0;
+            for (int64_t p0s = 0; p0s < segs[si].n; p0s += piece) {
+                piece = lm_adaptive_step
+                    ? resolve_adaptive_chunk_step(segs[si].n - p0s, lm_step_cap, S)
+                    : std::min(S, segs[si].n - p0s);
+#else
         for (size_t si = 0; si < segs.size(); ++si)
             for (int64_t p0s = 0; p0s < segs[si].n; p0s += S) {
                 const int64_t piece = std::min(S, segs[si].n - p0s);
+#endif
                 if (!cur.empty() && cur_rows + piece > S) {
                     supers_own.push_back(std::move(cur));
                     cur.clear();
@@ -13191,7 +13501,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     cur.push_back(sb);
                 }
                 cur_rows += piece;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (lm_adaptive_step && !cur.empty()) {
+                    supers_own.push_back(std::move(cur));
+                    cur.clear();
+                    cur_rows = 0;
+                }
             }
+        }
+#else
+            }
+#endif
         if (!cur.empty()) supers_own.push_back(std::move(cur));
     }
     const std::vector<std::vector<LmSub>>& supers = *supers_p;
@@ -13421,6 +13741,31 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             return true;
         }
         const int64_t rows = Sn * K;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        int32_t* idsw = lb.idsw_host;
+        if (noblock_sync && lb.idsw_host_db[0] != nullptr && lb.idsw_host_db[1] != nullptr &&
+            lb.ev_idsw_ready[0] != nullptr && lb.ev_idsw_ready[1] != nullptr) {
+            const int db = lb.idsw_db_slot;
+            lb.idsw_db_slot ^= 1;
+            idsw = lb.idsw_host_db[db];
+            cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
+            core::progress_at("reading the prompt (layer-major): waiting for the GPU (attention, router) at layer", l, pos0);
+            if (cudaEventRecord(lb.ev_idsw_ready[db], cs) != cudaSuccess) {
+                err = std::string("prefill (layer-major): idsw event record failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            if (!poll_h2d_consumed_noblock(lb.ev_idsw_ready[db], err)) return false;
+        } else {
+            cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
+            core::progress_at("reading the prompt (layer-major): waiting for the GPU (attention, router) at layer", l, pos0);
+            if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                err = std::string("prefill (layer-major): ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+#else
         int32_t* idsw = lb.idsw_host;
         cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
         cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
@@ -13429,6 +13774,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             err = std::string("prefill (layer-major): ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+#endif
         core::progress_at("reading the prompt (layer-major): the experts of layer", l, pos0);
         pt.fold();
         ms_wait_a += ms_since(th0);
@@ -13872,7 +14218,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const size_t lm_q8_row_b = lm_q8_cap ? strata::kernels::cuda::handoff_q8_row_bytes(D) : 0;
 #endif
     for (size_t sci = 0; sci < supers.size(); ++sci) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (sci > 0 && given_super == nullptr && stage_lb_ == 0 && segs.size() == 1 &&
+            adaptive_byield && stop_at_chunk && stop_at_chunk()) {
+            int64_t completed_rows = 0;
+            for (size_t pi = 0; pi < sci; ++pi) {
+                for (const LmSub& sb : supers[pi]) completed_rows += sb.T;
+            }
+            stopped_at_ = completed_rows;
+            break;
+        }
+        const int lm_ring_n = noblock_sync ? kLmRingSlots : 2;
+        const int lm_out_slot = (int) (sci % (size_t) lm_ring_n);
+#else
         const int lm_out_slot = (int) (sci & 1);
+#endif
         const std::vector<LmSub>& subs = supers[sci];
         int64_t Sn = 0;
         for (const LmSub& sb : subs) Sn = std::max(Sn, sb.t0 + sb.T);
@@ -13963,9 +14323,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             return false;
                     } else
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (lm_bf16 && lb.bf16_host_at(lm_in_slot) != nullptr) {
+                        if (!lm_bf16_recv_slice(lb.R, lb.bf16_host_at(lm_in_slot), Sn, lm_in_ev, true, lm_in_slot, err))
+                            return false;
+#else
                     if (lm_bf16 && lb.bf16_host[lm_in_slot] != nullptr) {
                         if (!lm_bf16_recv_slice(lb.R, lb.bf16_host[lm_in_slot], Sn, lm_in_ev, true, lm_in_slot, err))
                             return false;
+#endif
                     } else {
                         if (cudaMemcpyAsync(lb.R, lb.R_host, (size_t) Sn * D * 4, cudaMemcpyHostToDevice, m.copy) !=
                             cudaSuccess) {
@@ -14115,11 +14481,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     stats_.chunks += nc;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     if (lm_q8 && next_->impl_->lm.q8_host[lm_out_slot] != nullptr) {
-                        if (next_->impl_->lm.h2d_slot_futs[lm_out_slot].valid()) {
-                            next_->impl_->lm.h2d_slot_futs[lm_out_slot].wait();
-                            if (async_pp4 && next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] &&
-                                next_->impl_->lm.ev_bf16_in_done[lm_out_slot] != nullptr) {
-                                if (cudaStreamWaitEvent(m.copy, next_->impl_->lm.ev_bf16_in_done[lm_out_slot], 0) != cudaSuccess) {
+                        if (next_->impl_->lm.h2d_slot_fut_at(lm_out_slot).valid()) {
+                            next_->impl_->lm.h2d_slot_fut_at(lm_out_slot).wait();
+                            if (noblock_sync && next_->impl_->lm.ev_h2d_consumed_recorded[lm_out_slot] &&
+                                next_->impl_->lm.ev_h2d_consumed[lm_out_slot] != nullptr) {
+                                if (!poll_h2d_consumed_noblock(next_->impl_->lm.ev_h2d_consumed[lm_out_slot], err))
+                                    return false;
+                                next_->impl_->lm.ev_h2d_consumed_recorded[lm_out_slot] = false;
+                                next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] = false;
+                            } else if (async_pp4 && next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] &&
+                                       next_->impl_->lm.ev_bf16_in_done_at(lm_out_slot) != nullptr) {
+                                if (cudaStreamWaitEvent(m.copy, next_->impl_->lm.ev_bf16_in_done_at(lm_out_slot), 0) != cudaSuccess) {
                                     err = std::string("prefill (layer-major): Q8_0 cross-stage H2D reuse wait failed: ") +
                                           cudaGetErrorString(cudaGetLastError());
                                     return false;
@@ -14132,24 +14504,38 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             return false;
                     } else
 #endif
-                    if (lm_bf16 && next_->impl_->lm.bf16_host[lm_out_slot] != nullptr) {
-                        if (next_->impl_->lm.h2d_slot_futs[lm_out_slot].valid()) {
-                            next_->impl_->lm.h2d_slot_futs[lm_out_slot].wait();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                            if (async_pp4 && next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] &&
-                                next_->impl_->lm.ev_bf16_in_done[lm_out_slot] != nullptr) {
-                                if (cudaStreamWaitEvent(m.copy, next_->impl_->lm.ev_bf16_in_done[lm_out_slot], 0) != cudaSuccess) {
+                    if (lm_bf16 && next_->impl_->lm.bf16_host_at(lm_out_slot) != nullptr) {
+                        if (next_->impl_->lm.h2d_slot_fut_at(lm_out_slot).valid()) {
+                            next_->impl_->lm.h2d_slot_fut_at(lm_out_slot).wait();
+                            if (noblock_sync && next_->impl_->lm.ev_h2d_consumed_recorded[lm_out_slot] &&
+                                next_->impl_->lm.ev_h2d_consumed[lm_out_slot] != nullptr) {
+                                if (!poll_h2d_consumed_noblock(next_->impl_->lm.ev_h2d_consumed[lm_out_slot], err))
+                                    return false;
+                                next_->impl_->lm.ev_h2d_consumed_recorded[lm_out_slot] = false;
+                                next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] = false;
+                            } else if (async_pp4 && next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] &&
+                                       next_->impl_->lm.ev_bf16_in_done_at(lm_out_slot) != nullptr) {
+                                if (cudaStreamWaitEvent(m.copy, next_->impl_->lm.ev_bf16_in_done_at(lm_out_slot), 0) != cudaSuccess) {
                                     err = std::string("prefill (layer-major): BF16 cross-stage H2D reuse wait failed: ") +
                                           cudaGetErrorString(cudaGetLastError());
                                     return false;
                                 }
                                 next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] = false;
                             }
-#endif
+                        }
+                        if (!lm_bf16_send_slice(lb.R, next_->impl_->lm.bf16_host_at(lm_out_slot), Sn, true, lm_out_slot,
+                                                err))
+                            return false;
+#else
+                    if (lm_bf16 && next_->impl_->lm.bf16_host[lm_out_slot] != nullptr) {
+                        if (next_->impl_->lm.h2d_slot_futs[lm_out_slot].valid()) {
+                            next_->impl_->lm.h2d_slot_futs[lm_out_slot].wait();
                         }
                         if (!lm_bf16_send_slice(lb.R, next_->impl_->lm.bf16_host[lm_out_slot], Sn, true, lm_out_slot,
                                                 err))
                             return false;
+#endif
                     } else {
                         if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
                         cudaEventRecord(lb.ev_done[0], cs);
@@ -14841,7 +15227,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 if (stage_lb_ > 0 && l == LB && (lm_bf16 || lm_q8) && !lm_h2d_signalled) {
-                    if (!async_pp4 && cudaEventSynchronize(lb.ev_bf16_in_done[lm_in_slot]) != cudaSuccess) {
+                    if (!async_pp4 && cudaEventSynchronize(lb.ev_bf16_in_done_at(lm_in_slot)) != cudaSuccess) {
                         err = std::string("prefill (layer-major): BF16 H2D sync failed: ") +
                               cudaGetErrorString(cudaGetLastError());
                         return false;
@@ -14889,12 +15275,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
             } else
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (lm_bf16 && stage_lb_ > 0 && l == LB && lb.bf16_host_at(lm_in_slot) != nullptr) {
+                if (lb.r_dev) {
+                    if (!lm_bf16_recv_slice(lb.R, lb.bf16_host_at(lm_in_slot), Sn, lm_in_ev, true, lm_in_slot, err))
+                        return false;
+                }
+            } else {
+#else
             if (lm_bf16 && stage_lb_ > 0 && l == LB && lb.bf16_host[lm_in_slot] != nullptr) {
                 if (lb.r_dev) {
                     if (!lm_bf16_recv_slice(lb.R, lb.bf16_host[lm_in_slot], Sn, lm_in_ev, true, lm_in_slot, err))
                         return false;
                 }
             } else {
+#endif
                 if (!lb.r_dev && l > 0) issue_up(0);
                 else if (lb.r_dev && stage_lb_ > 0 && l == LB && !issue_up_dev(0)) return false;
             }
@@ -14928,6 +15323,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                 } else
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (lm_bf16 && stage_lb_ > 0 && l == LB && lb.bf16_host_at(lm_in_slot) != nullptr) {
+                    if (!lb.r_dev) {
+                        if (!lm_bf16_recv_slice(r_buf(c), lb.bf16_host_at(lm_in_slot) + (size_t) t0 * D, T,
+                                                c == 0 ? lm_in_ev : nullptr, c + 1 == nc, lm_in_slot, err))
+                            return false;
+                    }
+                } else if (!lb.r_dev) {
+#else
                 if (lm_bf16 && stage_lb_ > 0 && l == LB && lb.bf16_host[lm_in_slot] != nullptr) {
                     if (!lb.r_dev) {
                         if (!lm_bf16_recv_slice(r_buf(c), lb.bf16_host[lm_in_slot] + (size_t) t0 * D, T,
@@ -14935,6 +15339,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             return false;
                     }
                 } else if (!lb.r_dev) {
+#endif
                     if (l > 0) {
                         if (c + 1 < nc) issue_up(c + 1);
                         cudaStreamWaitEvent(cs, lb.ev_in[c & 1], 0);
@@ -15083,11 +15488,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     ++stats_.chunks;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     if (lm_q8 && next_->impl_->lm.q8_host[lm_out_slot] != nullptr) {
-                        if (c == 0 && next_->impl_->lm.h2d_slot_futs[lm_out_slot].valid()) {
-                            next_->impl_->lm.h2d_slot_futs[lm_out_slot].wait();
-                            if (async_pp4 && next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] &&
-                                next_->impl_->lm.ev_bf16_in_done[lm_out_slot] != nullptr) {
-                                if (cudaStreamWaitEvent(m.copy, next_->impl_->lm.ev_bf16_in_done[lm_out_slot], 0) != cudaSuccess) {
+                        if (c == 0 && next_->impl_->lm.h2d_slot_fut_at(lm_out_slot).valid()) {
+                            next_->impl_->lm.h2d_slot_fut_at(lm_out_slot).wait();
+                            if (noblock_sync && next_->impl_->lm.ev_h2d_consumed_recorded[lm_out_slot] &&
+                                next_->impl_->lm.ev_h2d_consumed[lm_out_slot] != nullptr) {
+                                if (!poll_h2d_consumed_noblock(next_->impl_->lm.ev_h2d_consumed[lm_out_slot], err))
+                                    return false;
+                                next_->impl_->lm.ev_h2d_consumed_recorded[lm_out_slot] = false;
+                                next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] = false;
+                            } else if (async_pp4 && next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] &&
+                                       next_->impl_->lm.ev_bf16_in_done_at(lm_out_slot) != nullptr) {
+                                if (cudaStreamWaitEvent(m.copy, next_->impl_->lm.ev_bf16_in_done_at(lm_out_slot), 0) != cudaSuccess) {
                                     err = std::string("prefill (layer-major): Q8_0 cross-stage H2D reuse wait failed: ") +
                                           cudaGetErrorString(cudaGetLastError());
                                     return false;
@@ -15100,24 +15511,38 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             return false;
                     } else
 #endif
-                    if (lm_bf16 && next_->impl_->lm.bf16_host[lm_out_slot] != nullptr) {
-                        if (c == 0 && next_->impl_->lm.h2d_slot_futs[lm_out_slot].valid()) {
-                            next_->impl_->lm.h2d_slot_futs[lm_out_slot].wait();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                            if (async_pp4 && next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] &&
-                                next_->impl_->lm.ev_bf16_in_done[lm_out_slot] != nullptr) {
-                                if (cudaStreamWaitEvent(m.copy, next_->impl_->lm.ev_bf16_in_done[lm_out_slot], 0) != cudaSuccess) {
+                    if (lm_bf16 && next_->impl_->lm.bf16_host_at(lm_out_slot) != nullptr) {
+                        if (c == 0 && next_->impl_->lm.h2d_slot_fut_at(lm_out_slot).valid()) {
+                            next_->impl_->lm.h2d_slot_fut_at(lm_out_slot).wait();
+                            if (noblock_sync && next_->impl_->lm.ev_h2d_consumed_recorded[lm_out_slot] &&
+                                next_->impl_->lm.ev_h2d_consumed[lm_out_slot] != nullptr) {
+                                if (!poll_h2d_consumed_noblock(next_->impl_->lm.ev_h2d_consumed[lm_out_slot], err))
+                                    return false;
+                                next_->impl_->lm.ev_h2d_consumed_recorded[lm_out_slot] = false;
+                                next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] = false;
+                            } else if (async_pp4 && next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] &&
+                                       next_->impl_->lm.ev_bf16_in_done_at(lm_out_slot) != nullptr) {
+                                if (cudaStreamWaitEvent(m.copy, next_->impl_->lm.ev_bf16_in_done_at(lm_out_slot), 0) != cudaSuccess) {
                                     err = std::string("prefill (layer-major): BF16 cross-stage H2D reuse wait failed: ") +
                                           cudaGetErrorString(cudaGetLastError());
                                     return false;
                                 }
                                 next_->impl_->lm.ev_bf16_in_recorded[lm_out_slot] = false;
                             }
-#endif
+                        }
+                        if (!lm_bf16_send_slice(m.R, next_->impl_->lm.bf16_host_at(lm_out_slot) + (size_t) t0 * D, T,
+                                                c + 1 == nc, lm_out_slot, err))
+                            return false;
+#else
+                    if (lm_bf16 && next_->impl_->lm.bf16_host[lm_out_slot] != nullptr) {
+                        if (c == 0 && next_->impl_->lm.h2d_slot_futs[lm_out_slot].valid()) {
+                            next_->impl_->lm.h2d_slot_futs[lm_out_slot].wait();
                         }
                         if (!lm_bf16_send_slice(m.R, next_->impl_->lm.bf16_host[lm_out_slot] + (size_t) t0 * D, T,
                                                 c + 1 == nc, lm_out_slot, err))
                             return false;
+#endif
                     } else {
                         if (c == 0 && next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
                         cudaEventRecord(lb.ev_done[c & 1], cs);
@@ -15675,7 +16100,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (stage_lb_ > 0 && l == LB && (lm_bf16 || lm_q8) && !lm_h2d_signalled) {
-                if (!async_pp4 && cudaEventSynchronize(lb.ev_bf16_in_done[lm_in_slot]) != cudaSuccess) {
+                if (!async_pp4 && cudaEventSynchronize(lb.ev_bf16_in_done_at(lm_in_slot)) != cudaSuccess) {
                     err = std::string("prefill (layer-major): BF16 H2D sync failed: ") +
                           cudaGetErrorString(cudaGetLastError());
                     return false;
@@ -15697,7 +16122,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (stage_lb_ > 0 && (lm_bf16 || lm_q8) && !lm_h2d_signalled) {
-            if (!async_pp4 && cudaEventSynchronize(lb.ev_bf16_in_done[lm_in_slot]) != cudaSuccess) {
+            if (!async_pp4 && cudaEventSynchronize(lb.ev_bf16_in_done_at(lm_in_slot)) != cudaSuccess) {
                 err = std::string("prefill (layer-major): BF16 H2D sync failed: ") +
                       cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -15725,13 +16150,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (next_ != nullptr) {   // hand off super-chunk rows to next stage
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if ((lm_q8 && next_->impl_->lm.q8_host[lm_out_slot] != nullptr) ||
-                (lm_bf16 && next_->impl_->lm.bf16_host[lm_out_slot] != nullptr)) {
+                (lm_bf16 && next_->impl_->lm.bf16_host_at(lm_out_slot) != nullptr)) {
 #else
             if (lm_bf16 && next_->impl_->lm.bf16_host[lm_out_slot] != nullptr) {
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 const bool lm_next_final = (given_super == nullptr) ? (sci + 1 >= supers.size()) : lm_is_final;
-                const bool lm_defer_stage_cb = pipe_overlap && !lm_next_final;
+                const bool lm_defer_stage_cb = (pipe_overlap || noblock_sync) && !lm_next_final;
                 if (!lm_defer_stage_cb && on_stage_chunk && last_seg0 >= 0) {
                     if (cudaStreamSynchronize(cs) != cudaSuccess) {
                         err = std::string("prefill (layer-major): the layer split's hand-off: ") +
@@ -15740,6 +16165,70 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                     if (!on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err))
                         return false;
+                }
+                if (noblock_sync) {
+                    // Join only the 3-super-chunk-old future on this ring slot; no immediate next_run_.get() stall!
+                    if (lb.lm_ring_next_run[lm_out_slot].valid()) {
+                        if (!lb.lm_ring_next_run[lm_out_slot].get()) {
+                            err = lb.lm_ring_next_err[lm_out_slot];
+                            return false;
+                        }
+                        lb.lm_ring_next_err[lm_out_slot].clear();
+                    }
+                    auto h2d_prom = std::make_shared<std::promise<void>>();
+                    next_->impl_->lm.h2d_slot_fut_at(lm_out_slot) = h2d_prom->get_future().share();
+                    LmHandIn hi{lm_out_slot, static_cast<const void*>(lb.ev_bf16_out_at(lm_out_slot)), std::move(h2d_prom), lm_next_final};
+                    if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
+                    lb.lm_ring_slot = (lm_out_slot + 1) % kLmRingSlots;
+                    lb.lm_ring_next_run[lm_out_slot] = m.hand_worker->submit(std::packaged_task<bool()>(
+                        [this, segs_c = std::make_shared<std::vector<Seg>>(segs), depth,
+                         sp_super = std::make_shared<std::vector<LmSub>>(supers[sci]),
+                         hi = std::move(hi), slot_idx = lm_out_slot]() mutable {
+                            const bool r = next_->lm_run_with_handin(*segs_c, depth + 1, sp_super.get(), &hi,
+                                                                     impl_->lm.lm_ring_next_err[slot_idx]);
+                            (void) cudaGetLastError();
+                            return r;
+                        }));
+                    if (lm_defer_stage_cb && on_stage_chunk && last_seg0 >= 0) {
+                        if (!on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err)) {
+                            for (int k = 0; k < kLmRingSlots; ++k)
+                                if (lb.lm_ring_next_run[k].valid()) (void) lb.lm_ring_next_run[k].get();
+                            return false;
+                        }
+                    }
+                } else {
+                    if (next_run_.valid() && !next_run_.get()) {
+                        err = next_err_;
+                        return false;
+                    }
+                    auto h2d_prom = std::make_shared<std::promise<void>>();
+                    next_->impl_->lm.h2d_slot_fut_at(lm_out_slot) = h2d_prom->get_future().share();
+                    next_->lm_hand_prom_ = std::move(h2d_prom);
+                    next_->lm_hand_slot_ = lm_out_slot;
+                    next_->lm_hand_ev_ = static_cast<const void*>(lb.ev_bf16_out_at(lm_out_slot));
+                    next_->lm_final_super_ = lm_next_final;
+                    next_err_.clear();
+                    if (pipe_overlap && handoff_pipe_worker()) {
+                        if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
+                        next_run_ = m.hand_worker->submit(std::packaged_task<bool()>([this, segs_c = std::make_shared<std::vector<Seg>>(segs), depth,
+                                                                                      sp_super = std::make_shared<std::vector<LmSub>>(supers[sci])] {
+                            const bool r = next_->lm_run(*segs_c, depth + 1, sp_super.get(), next_err_);
+                            (void) cudaGetLastError();
+                            return r;
+                        }));
+                    } else {
+                        next_run_ = std::async(std::launch::async, [this, segs_c = std::make_shared<std::vector<Seg>>(segs), depth,
+                                                                    sp_super = std::make_shared<std::vector<LmSub>>(supers[sci])] {
+                            strata::aux_cpus::pin_current_thread();
+                            return next_->lm_run(*segs_c, depth + 1, sp_super.get(), next_err_);
+                        });
+                    }
+                    if (lm_defer_stage_cb && on_stage_chunk && last_seg0 >= 0) {
+                        if (!on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err)) {
+                            if (next_run_.valid()) (void) next_run_.get();
+                            return false;
+                        }
+                    }
                 }
 #else
                 if (on_stage_chunk && last_seg0 >= 0) {
@@ -15751,7 +16240,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (!on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err))
                         return false;
                 }
-#endif
                 if (next_run_.valid() && !next_run_.get()) {
                     err = next_err_;
                     return false;
@@ -15761,33 +16249,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 next_->lm_hand_prom_ = std::move(h2d_prom);
                 next_->lm_hand_slot_ = lm_out_slot;
                 next_->lm_hand_ev_ = static_cast<const void*>(lb.ev_bf16_out[lm_out_slot]);
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                next_->lm_final_super_ = lm_next_final;
-#endif
                 next_err_.clear();
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                if (pipe_overlap && handoff_pipe_worker()) {
-                    if (!m.hand_worker) m.hand_worker = std::make_unique<HandWorker>();
-                    next_run_ = m.hand_worker->submit(std::packaged_task<bool()>([this, segs_c = std::make_shared<std::vector<Seg>>(segs), depth,
-                                                                                  sp_super = std::make_shared<std::vector<LmSub>>(supers[sci])] {
-                        const bool r = next_->lm_run(*segs_c, depth + 1, sp_super.get(), next_err_);
-                        (void) cudaGetLastError();
-                        return r;
-                    }));
-                } else
-#endif
                 next_run_ = std::async(std::launch::async, [this, segs_c = std::make_shared<std::vector<Seg>>(segs), depth,
                                                             sp_super = std::make_shared<std::vector<LmSub>>(supers[sci])] {
                     strata::aux_cpus::pin_current_thread();
                     return next_->lm_run(*segs_c, depth + 1, sp_super.get(), next_err_);
                 });
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                if (lm_defer_stage_cb && on_stage_chunk && last_seg0 >= 0) {
-                    if (!on_stage_chunk(segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T, err)) {
-                        if (next_run_.valid()) (void) next_run_.get();
-                        return false;
-                    }
-                }
 #endif
             } else {
                 if (cudaStreamSynchronize(cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess) {
@@ -15815,7 +16282,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     if (ple_next.valid()) ple_next.wait();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const bool lm_defer_drain = async_pp4 && given_super != nullptr && !lm_is_final && next_ != nullptr &&
-                                !any_seg_cb && !on_chunk && (pipe_overlap || !on_stage_chunk) && !ple_on && m.stager == nullptr &&
+                                !any_seg_cb && !on_chunk && (pipe_overlap || noblock_sync || !on_stage_chunk) && !ple_on && m.stager == nullptr &&
 #if defined(STRATA_HAVE_DFLASH2)
                                 !tap_on &&
 #endif
@@ -16058,6 +16525,16 @@ bool Prefill::drain_pipeline(std::string& err) {
                 m.ring_next_err[s_ord].clear();
             }
         }
+        for (int k = 0; k < kLmRingSlots; ++k) {
+            const int s_ord = (m.lm.lm_ring_slot + k) % kLmRingSlots;
+            if (m.lm.lm_ring_next_run[s_ord].valid()) {
+                if (!m.lm.lm_ring_next_run[s_ord].get() && ok) {
+                    err = m.lm.lm_ring_next_err[s_ord];
+                    ok = false;
+                }
+                m.lm.lm_ring_next_err[s_ord].clear();
+            }
+        }
         for (int k = 0; k < 2; ++k) {
             const int s_ord = (m.chunk_cb_slot + k) & 1;
             if (m.chunk_cb_run[s_ord].valid()) {
@@ -16069,7 +16546,8 @@ bool Prefill::drain_pipeline(std::string& err) {
             }
         }
     }
-    if ((pf_async_pp4_enabled() || pf_pipeline_overlap_enabled() || pf_async_ring_wins() >= 2) && impl_ != nullptr) {
+    if ((pf_async_pp4_enabled() || pf_pipeline_overlap_enabled() || pf_async_ring_wins() >= 2 ||
+         pf_noblock_sync_enabled() || adaptive_byield_enabled()) && impl_ != nullptr) {
         Impl& m = *impl_;
         const core::OnDevice on_device(m.device);
         if (m.fp8_pack_pending && m.fp8_pack_done != nullptr) {
@@ -16117,7 +16595,10 @@ bool Prefill::drain_pipeline(std::string& err) {
             m.ring_h2d_consumed_pending[b] = false;
             m.ring_unpack_pending[b] = false;
         }
-        m.lm.ev_bf16_in_recorded[0] = m.lm.ev_bf16_in_recorded[1] = false;
+        for (int b = 0; b < kLmRingSlots; ++b) {
+            m.lm.ev_bf16_in_recorded[b] = false;
+            m.lm.ev_h2d_consumed_recorded[b] = false;
+        }
     }
 #endif
 

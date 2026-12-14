@@ -6982,7 +6982,11 @@ int main(int argc, char** argv) {
         return v != nullptr && std::atoi(v) != 0;
     }();
     auto create_main_stream = [&]() -> cudaError_t {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (prefill_low_prio || strata::core::qwen4_adaptive_byield_enabled()) {
+#else
         if (prefill_low_prio) {
+#endif
             int lo = 0, hi = 0;
             if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && lo != hi)
                 return cudaStreamCreateWithPriority(&main_stream, cudaStreamNonBlocking, lo);
@@ -7590,9 +7594,23 @@ int main(int argc, char** argv) {
         // THE SESSION AND THE HEAD WAIT FOR THE SPLIT SEARCH.  `session_bytes` prices a stage's session by its
         // LAYER RANGE (the carve - every stage used to hold all 48 layers' state whatever it ran), so the
         // sessions are allocated after the search below has set `st.lb`/`st.le`; the last stage's head follows.
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        auto create_stage_main_stream = [&](cudaStream_t* s) -> cudaError_t {
+            if (prefill_low_prio || strata::core::qwen4_adaptive_byield_enabled()) {
+                int lo = 0, hi = 0;
+                if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && lo != hi)
+                    return cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, lo);
+            }
+            return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
+        };
+        if (create_stage_main_stream(&st.stream) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&st.adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&st.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
+#else
         if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&st.adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&st.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
+#endif
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: its streams failed\n", st.dev);
             return 1;
         }
@@ -14657,11 +14675,27 @@ int main(int argc, char** argv) {
         };
         if (pipe) {
             bool ok_p = true;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            auto create_decode_pl_stream = [](cudaStream_t* s) -> bool {
+                if (strata::core::qwen4_adaptive_byield_enabled()) {
+                    int lo = 0, hi = 0;
+                    if (cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess && lo != hi)
+                        return cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, hi) == cudaSuccess;
+                }
+                return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking) == cudaSuccess;
+            };
+            ok_p = create_decode_pl_stream(&pl_stream[0]);
+            for (int st = 1; st < n_stages && ok_p; ++st) {
+                const strata::core::OnDevice on(stages[(size_t) st - 1]->dev);
+                ok_p = create_decode_pl_stream(&pl_stream[(size_t) st]);
+            }
+#else
             ok_p = cudaStreamCreateWithFlags(&pl_stream[0], cudaStreamNonBlocking) == cudaSuccess;   // the current card
             for (int st = 1; st < n_stages && ok_p; ++st) {
                 const strata::core::OnDevice on(stages[(size_t) st - 1]->dev);
                 ok_p = cudaStreamCreateWithFlags(&pl_stream[(size_t) st], cudaStreamNonBlocking) == cudaSuccess;
             }
+#endif
             if (!ok_p) { std::fprintf(stderr, "strata serve: --pipeline-windows: stream creation failed\n"); return 1; }
             for (int st = 0; st < n_stages; ++st)
                 for (int par = 0; par < 2; ++par) {
@@ -19074,7 +19108,63 @@ int main(int argc, char** argv) {
                 sl.co_pending = false;
             return sl.co_pending;
         };
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        enum class SlotReadyState : int { IDLE = 0, READY_PENDING_GPU = 1, DECODING = 2 };
+        const bool pf_noblock_sync_on = strata::core::qwen4_pf_noblock_sync_enabled();
+        const bool adaptive_byield_on = strata::core::qwen4_adaptive_byield_enabled();
+        std::vector<std::atomic<int>> slot_ready_state(bs.size());
+        for (auto& st_a : slot_ready_state) st_a.store(static_cast<int>(SlotReadyState::IDLE), std::memory_order_relaxed);
+        const size_t n_ev_stages = bslot_ss.size();
+        std::vector<std::vector<cudaEvent_t>> ev_prefill_done(bs.size());
+        std::vector<int> ev_prefill_done_n(bs.size(), 0);
+        if (pf_noblock_sync_on && !bs.empty() && n_ev_stages > 0) {
+            for (size_t b = 0; b < bs.size(); ++b) {
+                ev_prefill_done[b].assign(n_ev_stages, nullptr);
+                for (size_t k = 0; k < n_ev_stages; ++k) {
+                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    if (cudaEventCreateWithFlags(&ev_prefill_done[b][k], cudaEventDisableTiming) != cudaSuccess) {
+                        cudaGetLastError();
+                        ev_prefill_done[b][k] = nullptr;
+                    }
+                }
+            }
+        }
+        struct EvPrefillDoneGuard {
+            std::vector<std::vector<cudaEvent_t>>& evs;
+            decltype(stages)& stgs;
+            ~EvPrefillDoneGuard() {
+                for (auto& row : evs) {
+                    for (size_t k = 0; k < row.size(); ++k) {
+                        if (row[k] != nullptr) {
+                            const strata::core::OnDevice on_k(k == 0 ? 0 : stgs[k - 1]->dev);
+                            (void) cudaEventDestroy(row[k]);
+                            row[k] = nullptr;
+                        }
+                    }
+                }
+            }
+        } ev_prefill_done_guard{ev_prefill_done, stages};
+        auto slot_is_pending_gpu = [&](size_t b) -> bool {
+            return pf_noblock_sync_on && b < slot_ready_state.size() &&
+                   slot_ready_state[b].load(std::memory_order_acquire) == static_cast<int>(SlotReadyState::READY_PENDING_GPU);
+        };
+        auto slot_is_busy = [&](size_t b) -> bool {
+            return bs[b].active || slot_is_pending_gpu(b);
+        };
+        auto mark_slot_idle_state = [&](size_t b) {
+            if (pf_noblock_sync_on && b < slot_ready_state.size()) {
+                slot_ready_state[b].store(static_cast<int>(SlotReadyState::IDLE), std::memory_order_release);
+                ev_prefill_done_n[b] = 0;
+            }
+        };
+        auto batch_on = [&] {
+            for (size_t b = 0; b < bs.size(); ++b)
+                if (bs[b].active || slot_is_pending_gpu(b)) return true;
+            return false;
+        };
+#else
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
+#endif
         // Fixed graph padding is opt-in and only applies to self-committing, one-row-per-slot windows.
         const int fixed_graph_min = [] {
             const char* v = std::getenv("STRATA_BATCH_FIXED_GRAPH");
@@ -19116,14 +19206,38 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_SLOT_COPY_STREAM_SYNC");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e, int64_t from_token = 0, bool async_record_ev = false) -> bool {
+#else
         auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e, int64_t from_token = 0) -> bool {
+#endif
             const int64_t upto = (int64_t) ids.size();
             const size_t n_dev = bslot_ss.size();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            const bool use_async_ev = pf_noblock_sync_on && async_record_ev && into_slot &&
+                                      (size_t) b < ev_prefill_done.size() && ev_prefill_done[(size_t) b].size() == n_dev;
+            const bool queued = slot_copy_batchsync_env() || use_async_ev;
+#else
             const bool queued = slot_copy_batchsync_env();
+#endif
             std::vector<std::string> errs(n_dev);
             std::vector<uint8_t> oks(n_dev, 0);
             auto do_k = [&](size_t k) {
                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (!use_async_ev) {
+                    if (slot_copy_stream_sync) {
+                        if (!stage_ver((int) k).sync_streams(errs[k]) ||
+                            !strata::core::conversation_sync_copy_stream(errs[k])) {
+                            if (errs[k].empty()) errs[k] = "batch slot copy: stream sync failed";
+                            return;
+                        }
+                    } else if (cudaDeviceSynchronize() != cudaSuccess) {
+                        errs[k] = "batch slot copy: device sync failed";
+                        return;
+                    }
+                }
+#else
                 if (slot_copy_stream_sync) {
                     if (!stage_ver((int) k).sync_streams(errs[k]) ||
                         !strata::core::conversation_sync_copy_stream(errs[k])) {
@@ -19134,6 +19248,7 @@ int main(int argc, char** argv) {
                     errs[k] = "batch slot copy: device sync failed";
                     return;
                 }
+#endif
                 strata::core::SessionState& main_ss = k == 0 ? ss : stages[k - 1]->ss;
                 strata::core::SessionState& slot_ss = *bslot_ss[k][(size_t) b];
                 strata::core::SessionState& from = into_slot ? main_ss : slot_ss;
@@ -19149,6 +19264,26 @@ int main(int argc, char** argv) {
                         return;
                     }
                 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const bool has_streamed_qsa = to.qsa_alloc > 0 && to.qsa_states[to.qsa_ord0].kv_mode != 0;
+                if (use_async_ev && !has_streamed_qsa && ev_prefill_done[(size_t) b][k] != nullptr) {
+                    if (!strata::core::conversation_record_copy_event(ev_prefill_done[(size_t) b][k], errs[k])) {
+                        return;
+                    }
+                } else if (slot_copy_stream_sync || use_async_ev) {
+                    if (!strata::core::conversation_sync_copy_stream(errs[k]) ||
+                        (queued && has_streamed_qsa && cudaStreamSynchronize(nullptr) != cudaSuccess)) {
+                        if (errs[k].empty()) errs[k] = "batch slot copy: stream sync failed";
+                        return;
+                    }
+                    if (use_async_ev && ev_prefill_done[(size_t) b][k] != nullptr) {
+                        (void) strata::core::conversation_record_copy_event(ev_prefill_done[(size_t) b][k], errs[k]);
+                    }
+                } else if (cudaDeviceSynchronize() != cudaSuccess) {
+                    errs[k] = "batch slot copy: device sync failed";
+                    return;
+                }
+#else
                 if (slot_copy_stream_sync) {
                     const bool has_streamed_qsa = to.qsa_alloc > 0 && to.qsa_states[to.qsa_ord0].kv_mode != 0;
                     if (!strata::core::conversation_sync_copy_stream(errs[k]) ||
@@ -19160,6 +19295,7 @@ int main(int argc, char** argv) {
                     errs[k] = "batch slot copy: device sync failed";
                     return;
                 }
+#endif
                 oks[k] = 1;
             };
             ckpt_threads.run(n_dev, do_k);
@@ -19245,7 +19381,11 @@ int main(int argc, char** argv) {
             if (!ok) std::fprintf(stderr, "strata serve: host-KV trim: %s\n", e.c_str());
             return ok;
         };
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e, int64_t from_token = 0, bool async_record_ev = false) -> bool {
+#else
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e, int64_t from_token = 0) -> bool {
+#endif
             const int64_t upto = (int64_t) ids.size();
             if (o.kv_resident > 0 && upto > o.kv_resident) {
                 if (!ensure_all_stages_host(-1, upto, e) || !ensure_all_stages_host(b, upto, e, from_token)) return false;
@@ -19255,7 +19395,11 @@ int main(int argc, char** argv) {
             return strata::metal_engine::window_slot_copy_main(true, b, upto, false, e);
 #endif
             if (slot_copy_direct) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (!direct_slot_copy(true, b, ids, e, from_token, async_record_ev)) return false;
+#else
                 if (!direct_slot_copy(true, b, ids, e, from_token)) return false;
+#endif
             } else
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
@@ -21008,6 +21152,9 @@ int main(int argc, char** argv) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     serve_printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                     sl.active = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    mark_slot_idle_state((size_t) b);
+#endif
                     sl.fly = 0;
                     sl.cached = false;
                     sl.draft_ready = false;
@@ -21023,6 +21170,9 @@ int main(int argc, char** argv) {
                     if (sl.rd_ms > 0.0) std::snprintf(rd_txt, sizeof rd_txt, " read=%.1f", sl.rd_ms);
                     serve_printf("BDONE %d %lld %s %.1f%s%s\n", blk.b, (long long) sl.produced, fin, ms, rd_txt, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                     sl.active = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    mark_slot_idle_state((size_t) blk.b);
+#endif
                     sl.draft_ready = false;
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                     // (pmtp_settle, before anything reads the slot's sessions)
@@ -21361,6 +21511,30 @@ int main(int argc, char** argv) {
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
             ++pipe_tick;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (pf_noblock_sync_on) {
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    if (slot_ready_state[b].load(std::memory_order_acquire) != static_cast<int>(SlotReadyState::READY_PENDING_GPU))
+                        continue;
+                    bool all_done = true;
+                    const int n_ev = ev_prefill_done_n[b];
+                    for (int k = 0; k < n_ev; ++k) {
+                        cudaEvent_t ev = ev_prefill_done[b][(size_t) k];
+                        if (ev == nullptr) continue;
+                        const cudaError_t q = cudaEventQuery(ev);
+                        if (q == cudaErrorNotReady) { all_done = false; break; }
+                        if (q != cudaSuccess) {
+                            serve_printf("ERR slot %zu prefill completion event failed: %s\n", b, cudaGetErrorString(q));
+                            return false;
+                        }
+                    }
+                    if (all_done) {
+                        bs[b].active = true;
+                        slot_ready_state[b].store(static_cast<int>(SlotReadyState::DECODING), std::memory_order_release);
+                    }
+                }
+            }
+#endif
             // Bias cleanup can synchronize, so never do it while the pipeline or a concurrent prompt is running.
             if (fixed_graph && !batch_mtp && !batch_df2 && !pipe_inflight() && !in_prompt_read && !conc_serving) {
                 for (size_t b = 0; b < bs.size(); ++b) {
@@ -21417,6 +21591,9 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         serve_printf("BDONE %d %lld nonfinite %.1f\n", gi * GS + t, (long long) sl.produced, ms);
                         sl.active = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        mark_slot_idle_state((size_t) (gi * GS + t));
+#endif
                         sl.cached = false;
                         sl.checks.clear();
                         nan_flush = true;
@@ -21437,6 +21614,9 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         serve_printf("BDONE %d %lld %s %.1f%s\n", gi * GS + t, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        mark_slot_idle_state((size_t) (gi * GS + t));
+#endif
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
@@ -22071,6 +22251,17 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        auto ensure_pipe_drained = [&]() -> bool {
+            if (piped && pipe_inflight()) return pipe_drain();
+            return true;
+        };
+        auto pr_conc_allowed = [&]() -> bool {
+            const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
+            if (!o.concurrent_prefill && (v == nullptr || std::atoi(v) == 0)) return false;
+            return o.resident_experts_only || strata::prefill::Prefill::resident_experts_only();
+        };
+#endif
         // K21 4C-ii: idle host-KV trim bookkeeping — the last activity (a request in flight or a line consumed) and
         // whether this idle period's trim already ran.  Reset on activity; the trim fires once per idle period.
         Clock::time_point kv_trim_last_active = Clock::now();
@@ -22136,7 +22327,15 @@ int main(int argc, char** argv) {
                 }
                 // a request reads its prompt through every stage: the groups in flight finish first
                 // (STRATA_PIPE_BYIELD_NODRAIN: not for a BYIELD, which is dropped below)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const bool noblock_admit_line =
+                    pf_noblock_sync_on && pr_conc_allowed() &&
+                    (line.rfind("BGENB ", 0) == 0 || line.rfind("BGEN ", 0) == 0 ||
+                     line.rfind("BGEND ", 0) == 0 || line.rfind("BADMIT ", 0) == 0);
+                if (piped && !noblock_admit_line && line.rfind("BSTOP ", 0) != 0 && line.rfind("NVME_", 0) != 0 &&
+#else
                 if (piped && line.rfind("BSTOP ", 0) != 0 && line.rfind("NVME_", 0) != 0 &&
+#endif
                     !(pipe_byield_nodrain_env() && line.rfind("BYIELD", 0) == 0)) {
                     const int in_flight = (trace || pc.on()) ? (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) {
                                                       return G.inflight; }) : 0;
@@ -22663,7 +22862,11 @@ int main(int argc, char** argv) {
                     const long b = std::strtol(be, &se, 10);
                     if (se == be) { slots_bad = true; break; }
                     be = se;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (b < 0 || b >= (long) bs.size() || slot_is_busy((size_t) b)) slots_bad = true;
+#else
                     if (b < 0 || b >= (long) bs.size() || bs[(size_t) b].active) slots_bad = true;
+#endif
                     tk[i].b = (int) b;
                 }
                 if (slots_bad) { badmit_err("a slot is missing or busy"); serve_fflush_stdout(); continue; }
@@ -22854,7 +23057,16 @@ int main(int argc, char** argv) {
                     std::vector<uint8_t> sync_ok(bslot_ss.size(), 0);
                     badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
                         const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (pf_noblock_sync_on && piped && pipe_inflight()) {
+                            std::string se;
+                            sync_ok[k] = strata::core::conversation_sync_copy_stream(se) ? 1 : 0;
+                        } else {
+                            sync_ok[k] = (cudaDeviceSynchronize() == cudaSuccess) ? 1 : 0;
+                        }
+#else
                         sync_ok[k] = (cudaDeviceSynchronize() == cudaSuccess) ? 1 : 0;
+#endif
                     });
                     bool all_sync_ok = true;
                     for (size_t k = 0; k < bslot_ss.size(); ++k) if (!sync_ok[k]) { all_sync_ok = false; break; }
@@ -23314,8 +23526,49 @@ int main(int argc, char** argv) {
 #endif
                     std::vector<bool> ok_out;
                     std::string pe;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (pf_noblock_sync_on && piped && pr_conc_allowed() && (batch_on() || pipe_inflight())) {
+                        std::atomic<bool> ba_done{false};
+                        bool ba_run_ok = false;
+                        in_prompt_read = true;
+                        std::thread ba_reader([&] {
+                            strata::aux_cpus::pin_current_thread();
+                            try {
+                                ba_run_ok = sp.run_batch_slots(segs, ok_out, pe);
+                            } catch (const std::exception& x) {
+                                ba_run_ok = false;
+                                pe = std::string("batch admit failed: ") + x.what();
+                            } catch (...) {
+                                ba_run_ok = false;
+                                pe = "batch admit failed";
+                            }
+                            ba_done.store(true, std::memory_order_release);
+                            { std::lock_guard<std::mutex> lk(in_mu); }
+                            in_cv.notify_all();
+                        });
+                        bool ba_pump_ok = true;
+                        while (!ba_done.load(std::memory_order_acquire)) {
+                            if (ba_pump_ok && (batch_on() || pipe_inflight())) {
+                                ba_pump_ok = pump(true);
+                            } else {
+                                std::unique_lock<std::mutex> lk(in_mu);
+                                in_cv.wait_for(lk, std::chrono::milliseconds(1),
+                                               [&] { return ba_done.load(std::memory_order_acquire); });
+                            }
+                        }
+                        ba_reader.join();
+                        in_prompt_read = false;
+                        if (!ba_pump_ok) return 1;
+                        if (!ba_run_ok)
+                            std::fprintf(stderr, "strata batch: batch admit read declined: %s\n", pe.c_str());
+                    } else {
+                        if (!sp.run_batch_slots(segs, ok_out, pe))
+                            std::fprintf(stderr, "strata batch: batch admit read declined: %s\n", pe.c_str());
+                    }
+#else
                     if (!sp.run_batch_slots(segs, ok_out, pe))
                         std::fprintf(stderr, "strata batch: batch admit read declined: %s\n", pe.c_str());
+#endif
                     for (size_t j = 0; j < seg_owner.size() && j < ok_out.size(); ++j)
                         if (!ok_out[j] && tk[seg_owner[j]].ok) {
                             tk[seg_owner[j]].ok = false;
@@ -23402,10 +23655,19 @@ int main(int argc, char** argv) {
                             std::vector<uint8_t> ck_ok(bslot_ss.size(), 0);
                             badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
                                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                const bool pre_ok = (pf_noblock_sync_on && piped && pipe_inflight())
+                                    ? true : (cudaDeviceSynchronize() == cudaSuccess);
+                                if (pre_ok &&
+                                    checkpoint_save(k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) t.b], g)) {
+                                    ck_ok[k] = 1;
+                                }
+#else
                                 if (cudaDeviceSynchronize() == cudaSuccess &&
                                     checkpoint_save(k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) t.b], g)) {
                                     ck_ok[k] = 1;
                                 }
+#endif
                             });
                             bool all_ck_ok = true;
                             for (uint8_t ok_k : ck_ok) if (!ok_k) { all_ck_ok = false; break; }
@@ -23448,7 +23710,9 @@ int main(int argc, char** argv) {
                     sl.nvme_key = t.nvme_key;
                     sl.nvme_committed_seq = was_nvme_committed;
                     sl.nvme_dirty = false;
+#if !defined(STRATA_Q4_OPT) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
                     sl.active = true;
+#endif
                     sl.x = (int32_t) t.all[(size_t) (n_i - 1)];
                     sl.p = n_i - 1;
                     sl.produced = 0;
@@ -23468,6 +23732,28 @@ int main(int argc, char** argv) {
                     sl.pen_n = t.sp.penalty_last_n > 0 &&
                                (t.sp.penalty_repeat != 1.0f || t.sp.penalty_freq != 0.0f || t.sp.penalty_present != 0.0f)
                                ? std::min(t.sp.penalty_last_n, kPenaltyWindowCap) : 0;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    sl.draft_ready = false;
+                    sl.n_drafts = 1;
+                    if (pf_noblock_sync_on && piped && (size_t) t.b < ev_prefill_done.size() && !ev_prefill_done[(size_t) t.b].empty()) {
+                        std::vector<void*> ev_ptrs(ev_prefill_done[(size_t) t.b].size(), nullptr);
+                        for (size_t k = 0; k < ev_ptrs.size(); ++k) ev_ptrs[k] = static_cast<void*>(ev_prefill_done[(size_t) t.b][k]);
+                        int n_rec = 0;
+                        std::string rec_err;
+                        if (sp.record_stage_done_events(ev_ptrs.data(), (int) ev_ptrs.size(), n_rec, rec_err) && n_rec > 0) {
+                            ev_prefill_done_n[(size_t) t.b] = n_rec;
+                            sl.active = false;
+                            slot_ready_state[(size_t) t.b].store(static_cast<int>(SlotReadyState::READY_PENDING_GPU), std::memory_order_release);
+                        } else {
+                            sl.active = true;
+                            slot_ready_state[(size_t) t.b].store(static_cast<int>(SlotReadyState::DECODING), std::memory_order_release);
+                        }
+                    } else {
+                        sl.active = true;
+                        if (pf_noblock_sync_on && (size_t) t.b < slot_ready_state.size())
+                            slot_ready_state[(size_t) t.b].store(static_cast<int>(SlotReadyState::DECODING), std::memory_order_release);
+                    }
+#endif
                     // draft_ready stays false: the slot's first window produces its first proposal (as in slot_read).
                     {
                         std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
@@ -23477,8 +23763,10 @@ int main(int argc, char** argv) {
                     }
                 }
                 // One initialization pass for all newly admitted slots, then one advance.
+#if !defined(STRATA_Q4_OPT) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
                 for (BaTicket& t : tk)
                     if (t.ok) { bs[(size_t) t.b].draft_ready = false; bs[(size_t) t.b].n_drafts = 1; }
+#endif
                 const auto ba_pump_t0 = Clock::now();
                 if (!(piped ? pump(true) : batch_step())) return 1;
                 const double ba_pump_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_pump_t0).count();
@@ -23505,7 +23793,11 @@ int main(int argc, char** argv) {
                 const long b = std::strtol(line.c_str() + (bimg || bbin || bdelta ? 6 : 5), &e1, 10);
                 char* e2 = nullptr;
                 const long long mn = std::strtoll(e1, &e2, 10);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (bs.empty() || b < 0 || b >= (long) bs.size() || slot_is_busy((size_t) b) || mn < 1 || e2 == e1) {
+#else
                 if (bs.empty() || b < 0 || b >= (long) bs.size() || bs[(size_t) b].active || mn < 1 || e2 == e1) {
+#endif
                     serve_printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
                     serve_fflush_stdout();
                     continue;
@@ -26329,10 +26621,28 @@ int main(int argc, char** argv) {
                 // read ends with e = "yield" (true); false when it cannot give way there (the read goes on).  Only
                 // where the rest is read the same way after it (more than a chunk and more than a short read left),
                 // text only, and into a slot that is not decoding.
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                auto active_decode_count_now = [&]() -> int {
+                    int c = 0;
+                    for (const BSlot& b : bs) if (b.active) ++c;
+                    return c;
+                };
+#endif
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    const int64_t active_mc = strata::core::qwen4_pf_micro_chunk_active_size();
+                    const int64_t yield_floor = adaptive_byield_on
+                        ? (active_mc >= 512 ? active_mc : (int64_t) 1024)
+                        : std::max<int64_t>(C_read, o.short_read);
+                    const bool ys_busy = (ys >= 0 && ys < (int) bs.size()) ? slot_is_busy((size_t) ys) : true;
+                    const bool can = ys >= 0 && ys < (int) bs.size() && !ys_busy &&
+                                     (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
+                                     b0 - q >= yield_floor;
+#else
                     const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
                                      b0 - q > std::max<int64_t>(C_read, o.short_read);
+#endif
                     std::string ye;
                     const auto ty = Clock::now();
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
@@ -26557,8 +26867,18 @@ int main(int argc, char** argv) {
                             const char* v = std::getenv("STRATA_CONC_SUBCHUNK");
                             return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
                         }();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (adaptive_byield_on) {
+                            sp.active_decode_count_fn = active_decode_count_now;
+                            if (b0 - q0 >= 2048 || conc_subchunk_cfg <= 0 || b0 - q0 > conc_subchunk_cfg)
+                                sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
+                        } else if (conc_subchunk_cfg <= 0 || b0 - q0 > conc_subchunk_cfg) {
+                            sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
+                        }
+#else
                         if (conc_subchunk_cfg <= 0 || b0 - q0 > conc_subchunk_cfg)
                             sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
+#endif
                         share_gate();   // on this thread, before the reader starts
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
                         sync_active_decodes();
@@ -26625,12 +26945,22 @@ int main(int argc, char** argv) {
                         }
                         reader.join();   // (a failed window leaves the read to finish: it is not stopped mid-run)
                         sp.stop_at_chunk = nullptr;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        sp.active_decode_count_fn = nullptr;
+                        in_prompt_read = false;
+                        if (!pump_ok || (!pf_noblock_sync_on && !pipe_drain())) {
+                            batch_fatal = true;
+                            e = "a pipelined batch window failed";
+                            return false;
+                        }
+#else
                         in_prompt_read = false;
                         if (!pump_ok || !pipe_drain()) {
                             batch_fatal = true;
                             e = "a pipelined batch window failed";
                             return false;
                         }
+#endif
                         const int64_t q = read_ok && sp.stopped_at() >= 0 ? q0 + sp.stopped_at() : b0;
                         const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - tc).count();
                         std::string per;
@@ -26755,6 +27085,13 @@ int main(int argc, char** argv) {
                     std::lock_guard<std::mutex> lk(in_mu);
                     return !in_lines.empty();
                 };
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (pf_noblock_sync_on && !ensure_pipe_drained()) {
+                    batch_fatal = true;
+                    e = "a pipelined batch window failed";
+                    return false;
+                }
+#endif
                 int64_t piece = piece_now(b0 - a0);
                 if (piece <= 0 && !conc_subchunk_active()) return run(a0, b0);
                 for (int64_t q = a0; q < b0;) {
@@ -27007,6 +27344,12 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (pf_noblock_sync_on && read_to > at && win && !ensure_pipe_drained()) {
+                    serve_printf("ERR pipelined batch drain failed before read_windows\n");
+                    return 1;
+                }
+#endif
                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
                 if (sp_ok) pp_exact = true;
                 if (trace) {
@@ -27288,6 +27631,12 @@ int main(int argc, char** argv) {
             }
             if (pl_want && pl_serial == nullptr && !cancelled && produced_n < cap_now()) {
                 pl_ran = true;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (pf_noblock_sync_on && !ensure_pipe_drained()) {
+                    serve_printf("ERR pipelined batch drain failed before pl_prepare\n");
+                    return 1;
+                }
+#endif
                 if (!pl_prepare(err)) {
                     serve_printf("ERR %s\n", err.c_str());
                     return 1;
@@ -28507,6 +28856,12 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (pf_noblock_sync_on && !ensure_pipe_drained()) {
+                    serve_printf("ERR pipelined batch drain failed before verify\n");
+                    return 1;
+                }
+#endif
                 bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
@@ -29161,7 +29516,14 @@ int main(int argc, char** argv) {
                 const bool continuing_own_slot = (admit_slot == slot_source && resume > 0);
                 if (cont && !continuing_own_slot) park_slot(admit_slot);   // bypass parking when slot continues own session
                 const int64_t delta_from = continuing_own_slot ? resume : 0;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const bool bgenb_async_admit = pf_noblock_sync_on && piped && slot_copy_direct &&
+                                               (size_t) admit_slot < ev_prefill_done.size() &&
+                                               ev_prefill_done[(size_t) admit_slot].size() == bslot_ss.size();
+                if (cont && !copy_to_slot(admit_slot, live, err, delta_from, bgenb_async_admit)) {
+#else
                 if (cont && !copy_to_slot(admit_slot, live, err, delta_from)) {
+#endif
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
                     cont = false;
@@ -29186,7 +29548,11 @@ int main(int argc, char** argv) {
                     sl.reset_keep_cap();
                     sl.pad_bias_free = req_bias.empty();
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    sl.active = !bgenb_async_admit;
+#else
                     sl.active = true;
+#endif
                     sl.req_gen = next_batch_gen++;
                     sl.x = x;
                     sl.p = p;
@@ -29354,6 +29720,16 @@ int main(int argc, char** argv) {
                     rows_wait_t = Clock::now();
                 }
                 adm_drain_ms = 0.0;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (cont && bgenb_async_admit) {
+                    ev_prefill_done_n[(size_t) admit_slot] = (int) ev_prefill_done[(size_t) admit_slot].size();
+                    slot_ready_state[(size_t) admit_slot].store(static_cast<int>(SlotReadyState::READY_PENDING_GPU),
+                                                                std::memory_order_release);
+                } else if (cont && pf_noblock_sync_on && (size_t) admit_slot < slot_ready_state.size()) {
+                    slot_ready_state[(size_t) admit_slot].store(static_cast<int>(SlotReadyState::DECODING),
+                                                                std::memory_order_release);
+                }
+#endif
                 {
                     std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
                     serve_printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
