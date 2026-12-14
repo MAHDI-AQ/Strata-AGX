@@ -70040,6 +70040,50 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_DECODE_MOE_FUSED_IQ",
+      "backends": [
+        "cuda",
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/moe_fused_iq.cu",
+          "line": 4866,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/prefill/prefill.cpp",
+          "line": 870,
+          "backend": "cuda",
+          "fn": "env_exactly_1"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "",
+      "retire_after": "",
+      "retired_in": "",
+      "category": "prefill",
+      "value_kind": "bool",
+      "default": "0",
+      "summary": "Opt-in (q4_lite, STRATA_Q4_OPT): route small-M (Sn < 128, m_e <= 32) grouped signed-IQ MoE decode/short-prompt chunks to a register-level IQ LUT dequant + indirect-indexed grouped GEMM kernel with exact FP32 accumulation and SwiGLU, eliminating the unfused per-expert FP16 dequant+cuBLAS fallback."
+    },
+    {
       "name": "STRATA_QWEN4_DEDUP_QSA_PROJ",
       "backends": [
         "cuda-hip"

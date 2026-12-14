@@ -204,6 +204,10 @@ macro(strata_cuda_prompt_tests)
       if(STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT STRATA_GEOMETRY_FILE)
         add_test(NAME prefill_fused_iq_down COMMAND prefill_fused_iq_test "--only=IQ down" --no-timing)
         set_tests_properties(prefill_fused_iq_down PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+        add_executable(q4_decode_moe_fused_test tests/cuda/q4_decode_moe_fused_test.cpp)
+        target_link_libraries(q4_decode_moe_fused_test PRIVATE strata_prefill ${_strata_pf_tests_lib} $<TARGET_NAME_IF_EXISTS:strata_quant> ggml-base ${_strata_gpu_runtime_target})
+        add_test(NAME q4_decode_moe_fused_test COMMAND q4_decode_moe_fused_test)
+        set_tests_properties(q4_decode_moe_fused_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
       endif()
       # one prompt layer of experts timed on every path the engine can take (MMQ where it is built, the dequantize + FP16 GEMM path with and without
       # the few-row experts, the grouped kernels, the fused kernels where the card has them), hash and error of each against a CPU reference; runs on
