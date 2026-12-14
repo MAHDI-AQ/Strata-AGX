@@ -19262,6 +19262,9 @@ int main(int argc, char** argv) {
         enum class SlotReadyState : int { IDLE = 0, READY_PENDING_GPU = 1, DECODING = 2, ADMITTING = 3 };
         const bool pf_noblock_sync_on = strata::core::qwen4_pf_noblock_sync_enabled();
         const bool adaptive_byield_on = strata::core::qwen4_adaptive_byield_enabled();
+        const bool pp4_group_balance_on = strata::core::qwen4_pp4_group_balance_enabled();
+        const bool badmit_conc_prefill_on = strata::core::qwen4_badmit_conc_prefill_enabled();
+        const bool slot_guard_on = pf_noblock_sync_on || badmit_conc_prefill_on;
         std::vector<std::atomic<int>> slot_ready_state(bs.size());
         for (auto& st_a : slot_ready_state) st_a.store(static_cast<int>(SlotReadyState::IDLE), std::memory_order_relaxed);
         std::atomic<int> active_decode_slots{0};
@@ -19277,6 +19280,7 @@ int main(int argc, char** argv) {
         std::vector<cudaEvent_t> ev_main_ss_copy_done(n_ev_stages, nullptr);
         bool main_ss_copy_inflight = false;
         int64_t pr_conc_reserved_C = 0;
+        std::vector<int64_t> slot_mtp_reserved_C(bs.size(), 0);
         if (pf_noblock_sync_on && !bs.empty() && n_ev_stages > 0) {
             for (size_t b = 0; b < bs.size(); ++b) {
                 ev_prefill_done[b].assign(n_ev_stages, nullptr);
@@ -19336,7 +19340,7 @@ int main(int argc, char** argv) {
                    slot_ready_state[b].load(std::memory_order_acquire) == static_cast<int>(SlotReadyState::READY_PENDING_GPU);
         };
         auto slot_is_protected = [&](size_t b) -> bool {
-            if (!pf_noblock_sync_on || b >= slot_ready_state.size()) return false;
+            if (!slot_guard_on || b >= slot_ready_state.size()) return false;
             const int st_v = slot_ready_state[b].load(std::memory_order_acquire);
             return st_v == static_cast<int>(SlotReadyState::READY_PENDING_GPU) ||
                    st_v == static_cast<int>(SlotReadyState::ADMITTING);
@@ -19345,7 +19349,7 @@ int main(int argc, char** argv) {
             return bs[b].active || slot_is_protected(b);
         };
         auto mark_slot_idle_state = [&](size_t b) {
-            if (pf_noblock_sync_on && b < slot_ready_state.size()) {
+            if (slot_guard_on && b < slot_ready_state.size()) {
                 slot_ready_state[b].store(static_cast<int>(SlotReadyState::IDLE), std::memory_order_release);
                 ev_prefill_done_n[b] = 0;
             }
@@ -21108,6 +21112,11 @@ int main(int argc, char** argv) {
             int rows[strata::kernels::kVerifyMaxT] = {};
             int hbase = 0;
             bool forced = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            int64_t last_launch_tick = 0;
+            Clock::time_point pmtp_stall_since{};
+            bool pmtp_stall_armed = false;
+#endif
         };
         std::vector<PGroup> pg((size_t) (piped ? o.batch_groups : 0));
         std::vector<int> stage_group((size_t) n_pipe, -1);
@@ -22128,6 +22137,117 @@ int main(int argc, char** argv) {
                     // STRATA_PIPE_ADAPT_EVERY: a round is due, the pipeline empties first; STRATA_SLOT_READ: so it does for
                     // a slot's turn checkpoint
                     if (!may_start || pa_due() || rd_ck_pending > 0) continue;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (pp4_group_balance_on) {
+                        int active_groups = 0;
+                        int pipe_inflight_count = 0;
+                        for (int g_i = 0; g_i < (int) pg.size(); ++g_i) {
+                            if (group_active(g_i)) ++active_groups;
+                            if (pg[(size_t) g_i].inflight) ++pipe_inflight_count;
+                        }
+                        const bool deficit_mode = active_groups < 4;
+                        const Clock::time_point now_bal = Clock::now();
+                        int ready_pick = -1;
+                        int ready_best_slots = -1;
+                        int64_t ready_best_wait = -1;
+                        int grace_pick = -1;
+                        int grace_slot = -1;
+                        int grace_best_slots = -1;
+                        int64_t grace_best_wait = -1;
+                        for (int j = 0; j < (int) pg.size(); ++j) {
+                            const int gi = (int) ((rr + j) % (int64_t) pg.size());
+                            PGroup& Gc = pg[(size_t) gi];
+                            if (Gc.inflight || !group_active(gi)) {
+                                Gc.pmtp_stall_armed = false;
+                                continue;
+                            }
+                            int n_act = 0;
+                            int last = -1;
+                            for (int t = 0; t < GS; ++t) {
+                                if (bs[(size_t) (gi * GS + t)].active) {
+                                    ++n_act;
+                                    last = t;
+                                }
+                            }
+                            if (!pmtp) {
+                                bool held = false;
+                                for (int t = 0; t < last; ++t)
+                                    if (!bs[(size_t) (gi * GS + t)].active &&
+                                        (co_held(gi * GS + t) || slot_is_protected((size_t) (gi * GS + t))))
+                                        held = true;
+                                if (held) continue;
+                            }
+                            const int64_t wait_ticks = pipe_tick - Gc.last_launch_tick;
+                            if (pmtp) {
+                                int n_lag = 0;
+                                int lag_b = -1;
+                                bool lag_rd = false;
+                                for (int t = 0; t < GS; ++t) {
+                                    const int b_slot = gi * GS + t;
+                                    const int dr = pmtp_plan(b_slot);
+                                    if (dr < 0) return false;
+                                    if (dr == 0) {
+                                        ++n_lag;
+                                        lag_b = b_slot;
+                                        lag_rd = lag_rd || bs[(size_t) b_slot].rd_on;
+                                    }
+                                }
+                                if (n_lag == 0) {
+                                    Gc.pmtp_stall_armed = false;
+                                    if (deficit_mode) {
+                                        if (ready_pick < 0 || n_act > ready_best_slots ||
+                                            (n_act == ready_best_slots && wait_ticks > ready_best_wait)) {
+                                            ready_pick = gi;
+                                            ready_best_slots = n_act;
+                                            ready_best_wait = wait_ticks;
+                                        }
+                                    } else if (ready_pick < 0) {
+                                        ready_pick = gi;
+                                    }
+                                } else if (n_lag == 1 && !lag_rd && lag_b >= 0) {
+                                    if (!Gc.pmtp_stall_armed) {
+                                        Gc.pmtp_stall_armed = true;
+                                        Gc.pmtp_stall_since = now_bal;
+                                    }
+                                    if (pipe_inflight_count < 2) {
+                                        const double stall_ms =
+                                            std::chrono::duration<double, std::milli>(now_bal - Gc.pmtp_stall_since).count();
+                                        if (stall_ms > 0.5) {
+                                            if (grace_pick < 0 || n_act > grace_best_slots ||
+                                                (n_act == grace_best_slots && wait_ticks > grace_best_wait)) {
+                                                grace_pick = gi;
+                                                grace_slot = lag_b;
+                                                grace_best_slots = n_act;
+                                                grace_best_wait = wait_ticks;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Gc.pmtp_stall_armed = false;
+                                }
+                            } else {
+                                if (deficit_mode) {
+                                    if (ready_pick < 0 || n_act > ready_best_slots ||
+                                        (n_act == ready_best_slots && wait_ticks > ready_best_wait)) {
+                                        ready_pick = gi;
+                                        ready_best_slots = n_act;
+                                        ready_best_wait = wait_ticks;
+                                    }
+                                } else if (ready_pick < 0) {
+                                    ready_pick = gi;
+                                }
+                            }
+                        }
+                        if (ready_pick >= 0) {
+                            pick = ready_pick;
+                        } else if (grace_pick >= 0 && grace_slot >= 0) {
+                            pick = grace_pick;
+                            bs[(size_t) grace_slot].w_n = 0;
+                            bs[(size_t) grace_slot].w_lk = false;
+                            pg[(size_t) pick].pmtp_stall_armed = false;
+                        }
+                    } else
+#endif
                     for (int j = 0; j < (int) pg.size() && pick < 0; ++j) {
                         const int gi = (int) ((rr + j) % (int64_t) pg.size());
                         if (pg[(size_t) gi].inflight || !group_active(gi)) continue;
@@ -22184,6 +22304,12 @@ int main(int argc, char** argv) {
                     }
                     if (pick < 0) continue;
                     if (ahead_b < 0) rr = pick + 1;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (ahead_b < 0 && pp4_group_balance_on) {
+                        pg[(size_t) pick].last_launch_tick = pipe_tick;
+                        pg[(size_t) pick].pmtp_stall_armed = false;
+                    }
+#endif
                     PGroup& G = pg[(size_t) pick];
                     G.S = 0;
                     G.fixed = false;
@@ -22673,10 +22799,27 @@ int main(int argc, char** argv) {
                 // a request reads its prompt through every stage: the groups in flight finish first
                 // (STRATA_PIPE_BYIELD_NODRAIN: not for a BYIELD, which is dropped below)
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                auto badmit_line_disjoint = [&](const std::string& ln) -> bool {
+                    if (ln.rfind("BADMIT ", 0) != 0) return false;
+                    std::istringstream iss(ln.substr(7));
+                    int bn_h = 0;
+                    if (!(iss >> bn_h) || bn_h < 1 || (size_t) bn_h > bs.size()) return false;
+                    std::vector<char> seen(bs.size(), 0);
+                    for (int idx = 0; idx < bn_h; ++idx) {
+                        int sb = -1;
+                        if (!(iss >> sb) || sb < 0 || (size_t) sb >= bs.size()) return false;
+                        if (seen[(size_t) sb]) return false;
+                        seen[(size_t) sb] = 1;
+                        if (bs[(size_t) sb].active || slot_is_protected((size_t) sb)) return false;
+                    }
+                    return true;
+                };
                 const bool noblock_admit_line =
-                    pf_noblock_sync_on && pr_conc_allowed() &&
-                    (line.rfind("BGENB ", 0) == 0 || line.rfind("BGEN ", 0) == 0 ||
-                     line.rfind("BGEND ", 0) == 0 || line.rfind("BADMIT ", 0) == 0);
+                    pr_conc_allowed() &&
+                    ((pf_noblock_sync_on &&
+                      (line.rfind("BGENB ", 0) == 0 || line.rfind("BGEN ", 0) == 0 ||
+                       line.rfind("BGEND ", 0) == 0 || line.rfind("BADMIT ", 0) == 0)) ||
+                     (badmit_conc_prefill_on && badmit_line_disjoint(line)));
                 if (piped && !noblock_admit_line && line.rfind("BSTOP ", 0) != 0 && line.rfind("NVME_", 0) != 0 &&
 #else
                 if (piped && line.rfind("BSTOP ", 0) != 0 && line.rfind("NVME_", 0) != 0 &&
@@ -23417,8 +23560,8 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                } badmit_slot_guard{slot_ready_state, {}, pf_noblock_sync_on};
-                if (pf_noblock_sync_on) {
+                } badmit_slot_guard{slot_ready_state, {}, pf_noblock_sync_on || (badmit_conc_prefill_on && piped && pr_conc_allowed())};
+                if (badmit_slot_guard.active) {
                     for (const BaTicket& t : tk) {
                         if (!t.ok || t.b < 0 || (size_t) t.b >= slot_ready_state.size()) continue;
                         slot_ready_state[(size_t) t.b].store(static_cast<int>(SlotReadyState::ADMITTING), std::memory_order_release);
@@ -23430,6 +23573,20 @@ int main(int argc, char** argv) {
                         if (!wait_slot_group_idle(t.b)) { grp_wait_ok = false; break; }
                     }
                     if (!grp_wait_ok) { badmit_err("pipelined group drain failed"); serve_fflush_stdout(); return 1; }
+                }
+                if (badmit_conc_prefill_on && piped && pipe_inflight()) {
+                    bool badmit_need_setup_drain = (pmtp && !o.resident_experts_only);
+                    for (const BaTicket& t : tk) {
+                        if (!t.ok) continue;
+                        if (t.nvme_restored || !t.base_save_key.empty() || !conv_ckpt_pool_env() ||
+                            (o.kv_resident > 0 && (int64_t) t.all.size() > o.kv_resident)) {
+                            badmit_need_setup_drain = true;
+                            break;
+                        }
+                    }
+                    if (badmit_need_setup_drain && !ensure_pipe_drained()) {
+                        badmit_err("pipelined setup drain failed"); serve_fflush_stdout(); return 1;
+                    }
                 }
 #endif
                 if (pmtp && !pmtp_settle()) { badmit_err("draft settlement failed"); serve_fflush_stdout(); continue; }
@@ -23449,7 +23606,7 @@ int main(int argc, char** argv) {
                     badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
                         const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                        if (pf_noblock_sync_on && piped && pipe_inflight()) {
+                        if ((pf_noblock_sync_on || badmit_conc_prefill_on) && piped && pipe_inflight()) {
                             std::string se;
                             sync_ok[k] = strata::core::conversation_sync_copy_stream(se) ? 1 : 0;
                         } else {
@@ -23921,7 +24078,147 @@ int main(int argc, char** argv) {
                     std::vector<bool> ok_out;
                     std::string pe;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                    if (pf_noblock_sync_on && piped && pr_conc_allowed() && (batch_on() || pipe_inflight())) {
+                    if (badmit_conc_prefill_on && piped && pr_conc_allowed() && (batch_on() || pipe_inflight())) {
+                        int64_t ba_max_seg = 0;
+                        for (const auto& sg_i : segs) ba_max_seg = std::max<int64_t>(ba_max_seg, sg_i.n);
+                        const int64_t ba_chunk_cap = std::max<int64_t>(2048, sp.chunk());
+                        const int64_t ba_reserve_C = std::max<int64_t>(1, std::min<int64_t>(ba_max_seg, ba_chunk_cap));
+                        const int64_t ba_upload_C = std::max<int64_t>(ba_reserve_C, std::max<int64_t>(sp.chunk(), 1));
+                        bool need_ba_reserve = (ba_upload_C > pr_conc_reserved_C);
+                        if (!need_ba_reserve && batch_mtp && !batch_df2) {
+                            for (size_t j = 0; j < seg_owner.size(); ++j) {
+                                const int sb = tk[seg_owner[j]].b;
+                                if (sb >= 0 && (size_t) sb < slot_mtp.size() && slot_mtp[(size_t) sb] &&
+                                    ba_reserve_C > slot_mtp_reserved_C[(size_t) sb]) {
+                                    need_ba_reserve = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (need_ba_reserve) {
+                            if (!ensure_pipe_drained()) return 1;
+                            std::string rerr;
+                            if (batch_mtp && !batch_df2) {
+                                for (size_t j = 0; j < seg_owner.size(); ++j) {
+                                    const int sb = tk[seg_owner[j]].b;
+                                    if (sb >= 0 && (size_t) sb < slot_mtp.size() && slot_mtp[(size_t) sb] &&
+                                        ba_reserve_C > slot_mtp_reserved_C[(size_t) sb]) {
+                                        if (slot_mtp[(size_t) sb]->reserve_prefill(ba_reserve_C, rerr))
+                                            slot_mtp_reserved_C[(size_t) sb] = ba_reserve_C;
+                                    }
+                                }
+                            }
+                            (void) sp.reserve_uploads(ba_upload_C);
+                            if (ba_upload_C > pr_conc_reserved_C) pr_conc_reserved_C = ba_upload_C;
+                        }
+                        if (batch_on() || pipe_inflight()) {
+                            static const bool ba_conc_unpin = [] {
+                                const char* v = std::getenv("STRATA_PIPED_CONCURRENT_UNPIN");
+                                return v == nullptr || std::atoi(v) != 0;
+                            }();
+                            if (ba_conc_unpin && !strata::aux_cpus::enabled())
+                                (void) strata::aux_cpus::release_host_inheritors();
+                            auto ba_conc_cpus = [&] {
+                                strata::aux_cpus::pin_current_thread();
+#if !defined(_WIN32)
+                                if (ba_conc_unpin && !strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
+#endif
+                            };
+                            struct BaDoorbells {
+                                std::atomic<bool> on{true};
+                                std::thread th;
+                                std::function<void()> wake, off;
+                                ~BaDoorbells() {
+                                    on.store(false, std::memory_order_release);
+                                    if (wake) wake();
+                                    if (th.joinable()) th.join();
+                                    if (off) off();
+                                }
+                            } ba_bells;
+                            for (int k = 0; k < n_pipe; ++k) stage_verifier(k).set_external_serve(true);
+                            conc_serving = true;
+                            ba_bells.off = [&] {
+                                for (int k = 0; k < n_pipe; ++k) stage_verifier(k).set_external_serve(false);
+                                conc_serving = false;
+                            };
+                            ba_bells.wake = [&] {
+                                std::lock_guard<std::mutex> lk(bell_mu);
+                                bell_cv.notify_one();
+                            };
+                            ba_bells.th = std::thread([&] {
+                                ba_conc_cpus();
+                                auto any_busy = [&] {
+                                    for (int k = 0; k < n_pipe; ++k)
+                                        if (stage_verifier(k).batch_busy()) return true;
+                                    return false;
+                                };
+                                while (ba_bells.on.load(std::memory_order_acquire)) {
+                                    bool busy = false;
+                                    for (int k = 0; k < n_pipe; ++k) {
+                                        auto& vk = stage_verifier(k);
+                                        if (vk.batch_busy()) {
+                                            busy = true;
+                                            vk.batch_serve(win_pool_fn, win_pool_user);
+                                        }
+                                    }
+                                    if (busy) continue;
+                                    std::unique_lock<std::mutex> lk(bell_mu);
+                                    bell_waiting.store(true, std::memory_order_relaxed);
+                                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                                    bell_cv.wait_for(lk, std::chrono::milliseconds(2),
+                                                     [&] { return !ba_bells.on.load(std::memory_order_acquire) || any_busy(); });
+                                    bell_waiting.store(false, std::memory_order_relaxed);
+                                }
+                            });
+                            bool ba_pump_ok = true;
+                            bool ba_run_ok = false;
+                            {
+                                strata::prefill::Prefill::set_share_blocked(batch_on());
+                                std::atomic<bool> ba_done{false};
+                                in_prompt_read = true;
+                                std::thread ba_reader([&] {
+                                    ba_conc_cpus();
+                                    try {
+                                        ba_run_ok = sp.run_batch_slots(segs, ok_out, pe);
+                                    } catch (const std::exception& x) {
+                                        ba_run_ok = false;
+                                        pe = std::string("batch admit failed: ") + x.what();
+                                    } catch (...) {
+                                        ba_run_ok = false;
+                                        pe = "batch admit failed";
+                                    }
+                                    ba_done.store(true, std::memory_order_release);
+                                    { std::lock_guard<std::mutex> lk(in_mu); }
+                                    in_cv.notify_all();
+                                });
+                                struct BaReadEnd {
+                                    std::thread& t;
+                                    bool& reading;
+                                    ~BaReadEnd() {
+                                        if (t.joinable()) t.join();
+                                        reading = false;
+                                        strata::prefill::Prefill::set_share_blocked(false);
+                                    }
+                                } ba_read_end{ba_reader, in_prompt_read};
+                                while (!ba_done.load(std::memory_order_acquire)) {
+                                    const bool decoding = ba_pump_ok && (batch_on() || pipe_inflight());
+                                    if (decoding) {
+                                        ba_pump_ok = pump(true);
+                                    } else {
+                                        std::unique_lock<std::mutex> lk(in_mu);
+                                        in_cv.wait_for(lk, std::chrono::milliseconds(1),
+                                                       [&] { return ba_done.load(std::memory_order_acquire); });
+                                    }
+                                }
+                            }
+                            if (!ba_pump_ok) return 1;
+                            if (!ba_run_ok)
+                                std::fprintf(stderr, "strata batch: batch admit read declined: %s\n", pe.c_str());
+                        } else {
+                            if (!sp.run_batch_slots(segs, ok_out, pe))
+                                std::fprintf(stderr, "strata batch: batch admit read declined: %s\n", pe.c_str());
+                        }
+                    } else if (pf_noblock_sync_on && piped && pr_conc_allowed() && (batch_on() || pipe_inflight())) {
                         std::atomic<bool> ba_done{false};
                         bool ba_run_ok = false;
                         in_prompt_read = true;
@@ -24051,7 +24348,7 @@ int main(int argc, char** argv) {
                                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                                 bool pre_ok = false;
-                                if (pf_noblock_sync_on && piped && pipe_inflight()) {
+                                if ((pf_noblock_sync_on || badmit_conc_prefill_on) && piped && pipe_inflight()) {
                                     std::string se;
                                     cudaStream_t ms = (k == 0) ? main_stream : stages[k - 1]->stream;
                                     cudaStream_t sp_cp = reinterpret_cast<cudaStream_t>(sp.stage_copy_stream((int) k));
@@ -24174,7 +24471,7 @@ int main(int argc, char** argv) {
                         }
                     } else {
                         sl.active = true;
-                        if (pf_noblock_sync_on && (size_t) t.b < slot_ready_state.size())
+                        if (slot_guard_on && (size_t) t.b < slot_ready_state.size())
                             slot_ready_state[(size_t) t.b].store(static_cast<int>(SlotReadyState::DECODING), std::memory_order_release);
                     }
                     sync_active_decode_count();

@@ -1,0 +1,291 @@
+"""serve/test_pp4_balance_hrrn_cold_badmit.py — Unit tests for opt-in Qwen4 mixed/burst scheduling levers:
+- STRATA_QWEN4_PP4_GROUP_BALANCE (phase-aware pick_slot across PP4 decode groups)
+- STRATA_QWEN4_SCHED_HRRN_LREM (starvation-free HRRN admission scoring on uncached delta L_rem)
+- STRATA_QWEN4_BADMIT_CONC_PREFILL (work-conserving cold BADMIT cohorts with COLD_CAP, COLD_MAX_DELTA, 12288 budget)
+
+No live engine process or GPU required.
+"""
+from __future__ import annotations
+
+import collections
+import os
+import queue
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import serve.server as server  # noqa: E402
+from serve.server import AdmitTicket, SessionLeaseRegistry, StrataEngine  # noqa: E402
+
+
+def _make_pp4_engine(batch: int = 16, groups: int = 4) -> StrataEngine:
+    """Create a 16-slot, 4-group PP4 StrataEngine without spawning a subprocess."""
+    e = StrataEngine("missing-executable", [], lazy=True)
+    e.batch = batch
+    e.slot_groups = groups
+    e.slot_gs = batch // groups
+    e.mtp_piped = True
+    e.slot_group = [b // e.slot_gs for b in range(batch)]
+    e.slot_order = [g * e.slot_gs + k for k in range(e.slot_gs) for g in range(groups)]
+    e.slot_busy = [False] * batch
+    e.slot_q = [queue.Queue() for _ in range(batch)]
+    e.slot_held = [[] for _ in range(batch)]
+    e.slot_used = [float(b) for b in range(batch)]
+    e.slot_live = [None] * batch
+    e.slot_claims = set()
+    e.slot_releasing = set()
+    e._orphan_seen = {}
+    e.slot_cv = threading.Condition()
+    e.session_leases = SessionLeaseRegistry(default_ttl=180.0)
+    e.waiting = 0
+    e.admitting = 0
+    e.wait_lens = []
+    e.ctl_epoch = 0
+    e.arrivals = collections.deque(maxlen=64)
+    e.ctl = threading.Lock()
+    e._admit_tickets = []
+    e.gen = 1
+    e.up = True
+    e.alive = lambda: e.up
+    e.env = {}
+    e.args = []
+    return e
+
+
+class Pp4GroupBalanceTest(unittest.TestCase):
+    def test_short_arrival_fills_zero_decode_group_even_when_prefilling(self):
+        e = _make_pp4_engine()
+        # Group 0: 1 decoding (ctx=2048); Group 1: 1 decoding (ctx=2048);
+        # Group 2: 0 decoding, 1 prefilling (ctx=8192); Group 3: 1 decoding (ctx=2048).
+        for slot, state, ptok in [
+            (0, "decoding", 2048),
+            (4, "decoding", 2048),
+            (8, "reading", 8192),
+            (12, "decoding", 2048),
+        ]:
+            e.slot_busy[slot] = True
+            e.slot_live[slot] = {"slot": slot, "state": state, "prompt_tokens": ptok, "generated": 0}
+
+        # With flag OFF (default): phase-blind busy_in is 1 for all 4 groups -> picks earliest free slot (group 0, slot 1)
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_PP4_GROUP_BALANCE": "0"}):
+            slot_off = e.pick_slot([1] * 512)
+            self.assertEqual(e.slot_group[slot_off], 0)
+
+        # With flag ON: short arrival (L_rem=512 <= 2048) MUST pick Group 2 (the only group with decoding_in == 0)
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_PP4_GROUP_BALANCE": "1"}):
+            slot_on = e.pick_slot([1] * 512, l_rem=512)
+            self.assertEqual(e.slot_group[slot_on], 2)
+
+    def test_short_arrival_balances_ctx_tokens_when_all_groups_decoding(self):
+        e = _make_pp4_engine()
+        # All 4 groups have 1 decoding slot, but Group 3 has the smallest QSA context weight.
+        for g, ctx in [(0, 16384), (1, 8192), (2, 12288), (3, 1024)]:
+            s = g * 4
+            e.slot_busy[s] = True
+            e.slot_live[s] = {"slot": s, "state": "decoding", "prompt_tokens": ctx, "generated": 64}
+
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_PP4_GROUP_BALANCE": "1"}):
+            slot = e.pick_slot([1] * 256, l_rem=256)
+            self.assertEqual(e.slot_group[slot], 3)
+
+    def test_cold_heavy_arrival_isolates_into_low_decode_and_low_prefill_group(self):
+        e = _make_pp4_engine()
+        # Group 0: 2 decoding; Group 1: 1 decoding; Group 2: 0 decoding, 1 prefilling; Group 3: 0 decoding, 0 prefilling.
+        for slot, state, ptok in [
+            (0, "decoding", 2048),
+            (1, "decoding", 2048),
+            (4, "decoding", 2048),
+            (8, "reading", 8192),
+        ]:
+            e.slot_busy[slot] = True
+            e.slot_live[slot] = {"slot": slot, "state": state, "prompt_tokens": ptok, "generated": 0}
+
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_PP4_GROUP_BALANCE": "1"}):
+            slot = e.pick_slot([1] * 4096, l_rem=4096)
+            self.assertEqual(e.slot_group[slot], 3)
+
+            # Now mark Group 3 as prefilling 4096 and Group 2 has prefilling 8192 -> next cold 4K chooses Group 3 (lower ctx_tok)
+            e.slot_busy[slot] = True
+            e.slot_live[slot] = {"slot": slot, "state": "reading", "prompt_tokens": 4096, "generated": 0}
+            slot2 = e.pick_slot([1] * 4096, l_rem=4096)
+            self.assertEqual(e.slot_group[slot2], 3)
+
+    def test_tier1_vram_lease_affinity_preserved(self):
+        e = _make_pp4_engine()
+        # Group 0 has 3 decoding slots, Group 1..3 are empty, but session "sess-a" holds a Tier-1 VRAM lease on slot 3 (Group 0).
+        for s in (0, 1, 2):
+            e.slot_busy[s] = True
+            e.slot_live[s] = {"slot": s, "state": "decoding", "prompt_tokens": 4096, "generated": 0}
+        e.session_leases.acquire(session_id="sess-a", slot=3, ttl=180.0, held_count=2048, token_ids=[1] * 2048)
+
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_PP4_GROUP_BALANCE": "1"}):
+            self.assertEqual(e.pick_slot([1] * 2500, session_id="sess-a", l_rem=452), 3)
+
+
+class SchedHrrnLremTest(unittest.TestCase):
+    def test_smooth_ordering_eliminates_2048_fifo_cliff(self):
+        e = _make_pp4_engine()
+        now = time.monotonic()
+        # Burst arrives while an earlier prefill runs (~50 ms wait): 8K arrives first, then 4K, then 2.5K.
+        e8 = [8192, now - 0.055, True, [1] * 8192, threading.Event(), None]
+        e4 = [4096, now - 0.052, True, [1] * 4096, threading.Event(), None]
+        e2 = [2500, now - 0.051, True, [1] * 2500, threading.Event(), None]
+        e.wait_lens = [e8, e4, e2]
+
+        # With HRRN OFF and ADMIT_SHORT_FIRST=2048: binary cliff collapses 2500/4096/8192 to FIFO -> e8 wins!
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 2048), mock.patch.dict(
+            os.environ, {"STRATA_QWEN4_SCHED_HRRN_LREM": "0"}
+        ):
+            self.assertIs(e._admit_next(), e8)
+
+        # With HRRN ON: 2500 (S_est=71ms) outranks 4096 (117ms) and 8192 (234ms) smoothly!
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 0), mock.patch.dict(
+            os.environ, {"STRATA_QWEN4_SCHED_HRRN_LREM": "1"}
+        ):
+            self.assertIs(e._admit_next(), e2)
+            e.wait_lens.remove(e2)
+            self.assertIs(e._admit_next(), e4)
+
+    def test_tier_hit_bonus_prefers_warm_over_identical_cold(self):
+        e = _make_pp4_engine()
+        now = time.monotonic()
+        # Both have L_rem = 1024, identical arrival; warm has prompt len 8192 (cached prefix hit!).
+        e_cold = [1024, now - 0.010, True, [1] * 1024, threading.Event(), None]
+        e_warm = [1024, now - 0.010, True, [1] * 8192, threading.Event(), None]
+        e.wait_lens = [e_cold, e_warm]
+
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_SCHED_HRRN_LREM": "1"}):
+            self.assertIs(e._admit_next(), e_warm)
+
+    def test_32k_prompt_starvation_free_well_under_12s(self):
+        e = _make_pp4_engine()
+        now = time.monotonic()
+        # 32K prompt waited 3.0s; fresh 2K arrival waited 100ms.
+        # Priority(32K) = (3000 + 936.2) / 936.2 = 4.20 > Priority(2K) = (100 + 58.5) / 58.5 = 2.71.
+        e32 = [32768, now - 3.0, True, [1] * 32768, threading.Event(), None]
+        e2 = [2048, now - 0.1, True, [1] * 2048, threading.Event(), None]
+        e.wait_lens = [e2, e32]
+
+        with mock.patch.dict(os.environ, {"STRATA_QWEN4_SCHED_HRRN_LREM": "1"}):
+            self.assertIs(e._admit_next(), e32)
+
+
+class BadmitConcPrefillCohortTest(unittest.TestCase):
+    def _run_cohort(self, prompts: list[list[int]], env_overrides: dict[str, str], short_first: int = 0):
+        e = _make_pp4_engine(batch=16, groups=4)
+        sent_batches: list[list[tuple[int, int]]] = []
+
+        def fake_send(records):
+            sent_batches.append([(slot, len(ids)) for slot, _head, ids in records])
+
+        def fake_drain(chosen, born, lines_q, ownership=None):
+            for t in chosen:
+                e._set_admit_outcome(t, "cohort")
+            if False:
+                yield None
+
+        e._send_batch_admit = fake_send
+        e._drain_admit_outcomes = fake_drain
+
+        now = time.monotonic()
+        tickets = []
+        for idx, pr in enumerate(prompts):
+            cancel = threading.Event()
+            entry = [len(pr), now + idx * 0.001, True, pr, cancel, None]
+            t = AdmitTicket(entry, cancel, list(pr), len(pr), {}, None, 16, 1)
+            e._admit_tickets.append(t)
+            e.wait_lens.append(entry)
+            tickets.append(t)
+
+        t0 = time.monotonic()
+        with mock.patch.object(server, "BATCH_ADMIT", True), mock.patch.object(
+            server, "BATCH_ADMIT_WINDOW_MS", 50
+        ), mock.patch.object(server, "BATCH_ADMIT_MAX", 8), mock.patch.object(
+            server, "BATCH_ADMIT_MAX_DELTA", 2048
+        ), mock.patch.object(
+            server, "ADMIT_SHORT_FIRST", short_first
+        ), mock.patch.dict(os.environ, env_overrides):
+            gen = e._admit_cohort(tickets[0], 1, collections.deque())
+            try:
+                while True:
+                    next(gen)
+            except StopIteration:
+                pass
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        return sent_batches, tickets, elapsed_ms
+
+    def test_default_off_rejects_4k_cold_prompts(self):
+        sent, _tickets, _ms = self._run_cohort(
+            [[1] * 4096, [2] * 4096],
+            {"STRATA_QWEN4_BADMIT_CONC_PREFILL": "0"},
+        )
+        self.assertEqual(sent, [])
+
+    def test_cold_conc_batches_pair_of_4k_with_zero_hold(self):
+        sent, _tickets, elapsed_ms = self._run_cohort(
+            [[1] * 4096, [2] * 4096, [3] * 4096],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "2",
+                "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": "8192",
+            },
+        )
+        self.assertEqual(len(sent), 1)
+        # COLD_CAP=2 admits 2 x 4K = 8192 <= 12288 and defers the 3rd!
+        self.assertEqual([n for _s, n in sent[0]], [4096, 4096])
+        # 0 ms hold window (BATCH_ADMIT_WINDOW_MS=50 must NOT be waited!)
+        self.assertLess(elapsed_ms, 30.0)
+
+    def test_cold_conc_enforces_12288_budget_vram_guard(self):
+        # Two 8K prompts sum to 16384 > 12288 -> cannot batch both together; falls back to serial BGENB.
+        sent_two_8k, _tickets, _ms = self._run_cohort(
+            [[1] * 8192, [2] * 8192],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "2",
+                "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": "8192",
+            },
+        )
+        self.assertEqual(sent_two_8k, [])
+
+        # Two 6K prompts sum to 12288 <= 12288 -> allowed!
+        sent_two_6k, _tickets, _ms = self._run_cohort(
+            [[1] * 6144, [2] * 6144],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "2",
+                "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": "8192",
+            },
+        )
+        self.assertEqual(len(sent_two_6k), 1)
+        self.assertEqual(sum(n for _s, n in sent_two_6k[0]), 12288)
+
+    def test_cold_conc_rejects_over_cold_max_delta(self):
+        sent, _tickets, _ms = self._run_cohort(
+            [[1] * 10000, [2] * 10000],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "2",
+                "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": "8192",
+            },
+        )
+        self.assertEqual(sent, [])
+
+    def test_short_led_cohort_not_dragged_by_cold_ticket(self):
+        sent, _tickets, _ms = self._run_cohort(
+            [[1] * 1024, [2] * 1024, [3] * 4096],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_SCHED_HRRN_LREM": "1",
+            },
+        )
+        self.assertEqual(len(sent), 1)
+        self.assertEqual([n for _s, n in sent[0]], [1024, 1024])
+
+
+if __name__ == "__main__":
+    unittest.main()
