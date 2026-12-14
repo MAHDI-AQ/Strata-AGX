@@ -973,6 +973,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME gemm_w8i8_parity COMMAND gemm_w8i8_parity)
     set_tests_properties(gemm_w8i8_parity PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(prefill_combine_w8i8_hcdown_parity tests/cuda/prefill_combine_w8i8_hcdown_parity.cu)
+    target_include_directories(prefill_combine_w8i8_hcdown_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+    target_link_libraries(prefill_combine_w8i8_hcdown_parity PRIVATE strata_prefill CUDA::cublasLt)
+    add_test(NAME prefill_combine_w8i8_hcdown_parity COMMAND prefill_combine_w8i8_hcdown_parity)
+    set_tests_properties(prefill_combine_w8i8_hcdown_parity PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(handoff_fp8_parity tests/cuda/handoff_fp8_parity.cu)
     target_link_libraries(handoff_fp8_parity PRIVATE strata_prefill)
     add_test(NAME handoff_fp8_parity COMMAND handoff_fp8_parity)

@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (738)
+## Switches you can turn on (740)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -606,6 +606,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_C1_ROUTE_PLAN` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_DEDUP_QSA_PROJ` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_FP8_FAST_ACCUM` | text | NVIDIA and AMD | - |
+| `STRATA_QWEN4_FRONTIER_ZERO` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GDN_INLINE_COMMIT` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GDN_STATE_BF16` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GDN_T2_SKIP` | number | NVIDIA and AMD | - |
@@ -634,6 +635,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PF_POOL_BARRIERS` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_PREALLOC_HOST` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_W8I8` | number | NVIDIA and AMD | - |
+| `STRATA_QWEN4_PF_W8I8_AUTOTUNE` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_W8I8_G3` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PF_W8I8_T256` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_PLE_COMPACT_Q8` | on / off | NVIDIA and AMD | - |

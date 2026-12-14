@@ -118,6 +118,11 @@ public:
     uint16_t* req8_scratch_for(int64_t elements, bool no_free, std::string& err);
     size_t retired_count_for_test() const { return retired_ptrs_.size(); }
     int64_t x8_bytes_for_test() const { return x8_bytes_; }
+    /// Opt-in (STRATA_QWEN4_PF_W8I8_AUTOTUNE=1): active decode count guard banning live-traffic timing sweeps.
+    static void set_active_decodes(int count) noexcept;
+    static int active_decodes() noexcept;
+    size_t i8_tuned_plan_count_for_test() const;
+    size_t i8_plan_count_for_test() const { return lt_i8_plans_.size(); }
 #endif
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is

@@ -20679,6 +20679,14 @@ int main(int argc, char** argv) {
         std::vector<int> stage_group((size_t) n_pipe, -1);
         int64_t pipe_tick = 0, rr = 0;
         auto pipe_inflight = [&] { for (const PGroup& x : pg) if (x.inflight) return true; return false; };
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+        auto sync_active_decodes = [&]() {
+            int n_act = 0;
+            for (const BSlot& b : bs) if (b.active) ++n_act;
+            for (const PGroup& x : pg) if (x.inflight) ++n_act;
+            strata::prefill::Gemm::set_active_decodes(n_act);
+        };
+#endif
         auto group_active = [&](int gi) {
             for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) return true;
             return false;
@@ -23197,6 +23205,9 @@ int main(int argc, char** argv) {
                         base_segs.push_back(std::move(sg));
                     }
                     if (!base_segs.empty()) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+                        sync_active_decodes();
+#endif
                         std::vector<bool> base_ok;
                         std::string bpe;
                         if (!sp.run_batch_slots(base_segs, base_ok, bpe))
@@ -23298,6 +23309,9 @@ int main(int argc, char** argv) {
                 }
                 const auto ba_batch_t0 = Clock::now();
                 if (!segs.empty()) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+                    sync_active_decodes();
+#endif
                     std::vector<bool> ok_out;
                     std::string pe;
                     if (!sp.run_batch_slots(segs, ok_out, pe))
@@ -26208,6 +26222,9 @@ int main(int argc, char** argv) {
                 };
                 bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+                    sync_active_decodes();
+#endif
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
@@ -26543,6 +26560,9 @@ int main(int argc, char** argv) {
                         if (conc_subchunk_cfg <= 0 || b0 - q0 > conc_subchunk_cfg)
                             sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
                         share_gate();   // on this thread, before the reader starts
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+                        sync_active_decodes();
+#endif
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
@@ -26577,6 +26597,9 @@ int main(int argc, char** argv) {
                         bool pump_ok = true;
                         size_t seen = 0;   // in_lines' length after the last look: a line that comes wakes the wait
                         while (!done.load(std::memory_order_acquire)) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+                            sync_active_decodes();
+#endif
                             const bool decoding = pump_ok && (batch_on() || pipe_inflight());
                             if (decoding) pump_ok = pump(true);
                             std::unique_lock<std::mutex> lk(in_mu);

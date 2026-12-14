@@ -69784,6 +69784,44 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_QWEN4_FRONTIER_ZERO",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/include/strata/core/q4_opt.hpp",
+          "line": 187,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [
+        {
+          "file": "engine/tests/core/qsa_frontier_zero_test.cpp",
+          "line": 336
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "82780462e",
+      "first_date": "2026-12-14",
+      "since": null,
+      "last_commit": "82780462e",
+      "last_date": "2026-12-14",
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): boot-zeroes full QSA KV + idx_pooled pools once and maintains a 256-token frontier guard band to avoid redundant per-reset memset traffic.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_QWEN4_GDN_INLINE_COMMIT",
       "backends": [
         "cuda-hip"
@@ -70754,6 +70792,44 @@
       "status": "opt-in",
       "owner": "",
       "note": "Zone-2 (fb <= total_bytes + 1,400 MiB, 800 MiB reserve) hybrid dense prefill weight cache for Qwen4: =1 caches RMSNorm-input N > K projections in per-row INT8 (CUBLAS_COMPUTE_32I) and K >= N output projections in exact FP16; =2 caches all eligible dense shapes in per-row INT8. Off (0) by default.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_QWEN4_PF_W8I8_AUTOTUNE",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/gemm.cu",
+          "line": 3298,
+          "backend": "cuda-hip",
+          "fn": "env_is_1"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "off",
+      "code_default": null,
+      "engine_sets": [
+        {
+          "file": "engine/tests/cuda/prefill_combine_w8i8_hcdown_parity.cu",
+          "line": 374
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": null,
+      "first_date": null,
+      "since": null,
+      "last_commit": null,
+      "last_date": null,
+      "status": "opt-in",
+      "owner": "",
+      "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enables per-shape top-16 cuBLASLt INT8 heuristic autotuning in Gemm::int8_per_row (T >= 128), strictly capped to existing workspace_ (0 new VRAM), disabled during CUDA graph capture, and banned whenever Gemm::active_decodes() > 0.",
       "retire_after": "",
       "retired_in": ""
     },
@@ -86384,5 +86460,5 @@
       }
     }
   ],
-  "count": 2155
+  "count": 2157
 }

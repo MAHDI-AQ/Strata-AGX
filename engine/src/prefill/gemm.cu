@@ -7,6 +7,7 @@
 #endif
 #include "strata/core/emulate.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/geometry.hpp"
 #include "strata/core/q4_opt.hpp"
 #endif
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
@@ -1298,10 +1299,23 @@ __global__ __launch_bounds__(HCD_NT, 1) void kernel_pf_hcdown_cuda_bf16(
 bool strata_pf_hcdown_cuda_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
                                 int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream) {
     using namespace strata::prefill;   // HCD_* constants and kernel live in its unnamed namespace
+#ifdef STRATA_Q4_OPT
+    constexpr int64_t kGeomD = strata::core::kCompiledGeometry.hc_dim();
+    constexpr int64_t kGeomLR = strata::core::kCompiledGeometry.hc_lr;
+    constexpr int64_t kGeomHC = strata::core::kCompiledGeometry.hc;
+    constexpr int64_t kPad = 64;
+    if (!X || !Wd || !Wi || !lo || !inj) return false;
+    const bool shape_ok = (ni == kGeomHC && K == kGeomD && nd == kGeomLR) ||
+                          (ni == 4 && K == 10240 && nd == 320);
+    if (!shape_ok || ldx != K + kPad || ldx == K) return false;
+    if ((((uintptr_t) X | (uintptr_t) Wd | (uintptr_t) Wi) & 15u) != 0) return false;
+    if (T < 64 || T > (1LL << 30) || K % HCD_BK != 0) return false;
+#else
     constexpr int64_t kD = 10240, kLR = 320, kHC = 4, kPad = 64;   // prefill.cpp's D / LR / HC / XN_PAD
     if (!X || !Wd || !Wi || !lo || !inj) return false;
     if (nd != kLR || ni != kHC || K != kD || ldx != K + kPad || ldx == K) return false;
     if (T < 64 || T > (1LL << 30) || K % HCD_BK != 0) return false;
+#endif
     int dev = 0, cc_major = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
@@ -3278,10 +3292,100 @@ bool Gemm::int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_sca
     const I8AlgoKey key{N, K, c_ldy, T_pad};
     AlgoCacheVal cached_algo{{}, 0, false, false};
     auto it = lt_i8_plans_.find(key);
-    if (it != lt_i8_plans_.end()) {
-        if (it->second.valid && it->second.workspace_bytes <= ws_bytes_) {
-            cached_algo = it->second;
+    // Opt-in (STRATA_QWEN4_PF_W8I8_AUTOTUNE=1, default 0):
+    // Per-shape cuBLASLt INT8 autotune strictly capped to existing workspace_ (ws_bytes_ -> 0 new VRAM),
+    // never during CUDA graph capture, and strictly banned when active_decodes() > 0.
+    const bool want_tune = env_is_1("STRATA_QWEN4_PF_W8I8_AUTOTUNE") &&
+                           T >= 128 &&
+                           !stream_capturing(stream_) &&
+                           Gemm::active_decodes() <= 0;
+    if (want_tune && it != lt_i8_plans_.end() && it->second.tuned && !it->second.valid) return false;
+    if (it != lt_i8_plans_.end() && it->second.valid && (!want_tune || it->second.tuned) &&
+        it->second.workspace_bytes <= ws_bytes_) {
+        cached_algo = it->second;
+    } else if (want_tune) {
+        cublasLtMatmulHeuristicResult_t found[16];
+        int returned = 0;
+        const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+            (cublasLtHandle_t) lt_handle_, &opDesc, &aLayout, &bLayout, &cLayout, &cLayout,
+            (cublasLtMatmulPreference_t) lt_pref_, 16, found, &returned);
+        int valid_i[16];
+        int nvalid = 0;
+        if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
+            for (int i = 0; i < returned && i < 16; ++i) {
+                if (found[i].state == CUBLAS_STATUS_SUCCESS && found[i].workspaceSize <= ws_bytes_) {
+                    valid_i[nvalid++] = i;
+                }
+            }
         }
+        int best = -1;
+        float best_ms = 0.0f;
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        const bool can_time = nvalid > 1 && cudaEventCreate(&ev0) == cudaSuccess &&
+                              cudaEventCreate(&ev1) == cudaSuccess;
+        if (!can_time) {
+            if (ev0 != nullptr) (void) cudaEventDestroy(ev0);
+            if (ev1 != nullptr) (void) cudaEventDestroy(ev1);
+            ev0 = nullptr;
+            ev1 = nullptr;
+        }
+        auto run_one = [&](const cublasLtMatmulAlgo_t& cand_algo) -> cublasStatus_t {
+            const int32_t a1 = 1, b0 = 0;
+            return cublasLtMatmul(
+                (cublasLtHandle_t) lt_handle_, &opDesc,
+                &a1, W8I, &aLayout,
+                d_x_i8_, &bLayout,
+                &b0, matmul_y, &cLayout,
+                matmul_y, &cLayout,
+                &cand_algo, workspace_, ws_bytes_, (cudaStream_t) stream_);
+        };
+        if (can_time) {
+            static bool i8_tune_said = false;
+            if (!i8_tune_said) {
+                i8_tune_said = true;
+                std::fprintf(stderr, "strata prefill: W8I8 cuBLASLt autotune on (STRATA_QWEN4_PF_W8I8_AUTOTUNE=1); "
+                                     "workspace capped to %zu MiB (0 new VRAM), skipped when active_decodes > 0\n",
+                             ws_bytes_ >> 20);
+            }
+            for (int v = 0; v < nvalid; ++v) {
+                if (Gemm::active_decodes() > 0) break;
+                const cublasLtMatmulAlgo_t& cand_algo = found[valid_i[v]].algo;
+                if (run_one(cand_algo) != CUBLAS_STATUS_SUCCESS) continue;
+                float samples[3];
+                bool ok = true;
+                for (int r = 0; ok && r < 3; ++r) {
+                    ok = cudaEventRecord(ev0, (cudaStream_t) stream_) == cudaSuccess &&
+                         run_one(cand_algo) == CUBLAS_STATUS_SUCCESS &&
+                         cudaEventRecord(ev1, (cudaStream_t) stream_) == cudaSuccess &&
+                         cudaEventSynchronize(ev1) == cudaSuccess &&
+                         cudaEventElapsedTime(&samples[r], ev0, ev1) == cudaSuccess;
+                }
+                if (!ok) continue;
+                float a = samples[0], b = samples[1], c = samples[2];
+                if (a > b) { float tmp = a; a = b; b = tmp; }
+                if (b > c) { float tmp = b; b = c; c = tmp; }
+                if (a > b) { float tmp = a; a = b; b = tmp; }
+                if (best < 0 || b < best_ms) { best = v; best_ms = b; }
+            }
+        }
+        if (ev0 != nullptr) (void) cudaEventDestroy(ev0);
+        if (ev1 != nullptr) (void) cudaEventDestroy(ev1);
+        const bool sweep_aborted = (Gemm::active_decodes() > 0);
+        const int pick = best >= 0 ? best : (nvalid > 0 ? 0 : -1);
+        if (pick >= 0) {
+            const cublasLtMatmulHeuristicResult_t& chosen = found[valid_i[pick]];
+            cached_algo.workspace_bytes = chosen.workspaceSize;
+            std::memcpy(cached_algo.algo_data, &chosen.algo, sizeof(cublasLtMatmulAlgo_t));
+            cached_algo.valid = true;
+            cached_algo.tuned = !sweep_aborted;
+            lt_i8_plans_[key] = cached_algo;
+        } else if (!sweep_aborted) {
+            cached_algo.valid = false;
+            cached_algo.tuned = true;
+            lt_i8_plans_[key] = cached_algo;
+        }
+    } else if (it != lt_i8_plans_.end() && it->second.valid && it->second.workspace_bytes <= ws_bytes_) {
+        cached_algo = it->second;
     } else {
         cublasLtMatmulHeuristicResult_t found[4];
         int returned = 0;
@@ -3350,6 +3454,26 @@ bool Gemm::int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_sca
 #endif
 
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+namespace {
+std::atomic<int> g_w8i8_active_decodes{0};
+}  // namespace
+
+void Gemm::set_active_decodes(int count) noexcept {
+    g_w8i8_active_decodes.store(count > 0 ? count : 0, std::memory_order_release);
+}
+
+int Gemm::active_decodes() noexcept {
+    return g_w8i8_active_decodes.load(std::memory_order_acquire);
+}
+
+size_t Gemm::i8_tuned_plan_count_for_test() const {
+    size_t n = 0;
+    for (const auto& kv : lt_i8_plans_) {
+        if (kv.second.valid && kv.second.tuned) ++n;
+    }
+    return n;
+}
+
 bool Gemm::warmup_boot() {
     if (handle_ == nullptr) return false;
     cudaStream_t st = (cudaStream_t) stream_;
