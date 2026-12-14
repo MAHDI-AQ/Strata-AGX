@@ -6,6 +6,9 @@
 #include "strata/core/session.hpp"
 
 #include <string>
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include <memory>
+#endif
 
 namespace strata::core {
 
@@ -270,6 +273,52 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
 // Opt-in (STRATA_QWEN4_PF_PREALLOC_HOST=1): pre-allocate the per-GPU pinned DMA staging ring at init so
 // active prefill chunks do not stall on 2x 17ms cudaHostAlloc calls on the first checkpoint save.
 bool prealloc_device_dma_ring(int dev);
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+/// Opt-in (STRATA_QWEN4_PF_CKPT_ASYNC_D2H=1, default 0): per-stage asynchronous checkpoint capture.
+/// Owns a persistent VRAM shadow buffer, pinned host staging buffer, low-priority non-blocking copy stream,
+/// and two events so each pipeline stage snapshots GDN + small QSA/PLE running state via D2D on its compute
+/// stream and streams <= 4 MiB D2H slices on its private copy stream without draining the compute stream or
+/// contending on the global CkptAsync mutex.
+struct AsyncStageCheckpointPart {
+    ConversationCheckpoint ckpt;
+    size_t gdn_bytes = 0;
+    size_t ple_bytes = 0;
+    size_t tail_bytes = 0;
+    size_t dead_bytes = 0;
+    size_t block_pos_bytes = 0;
+    size_t small_offset = 0;
+    bool materialized = false;
+    bool ok = false;
+};
+
+class AsyncStageCheckpointCapturer {
+public:
+    AsyncStageCheckpointCapturer();
+    ~AsyncStageCheckpointCapturer();
+    AsyncStageCheckpointCapturer(const AsyncStageCheckpointCapturer&) = delete;
+    AsyncStageCheckpointCapturer& operator=(const AsyncStageCheckpointCapturer&) = delete;
+
+    /// Non-blocking D2D snapshot on `compute_stream` + <= 4 MiB sliced D2H on private low-priority copy stream.
+    /// Never calls cudaStreamSynchronize(compute_stream). If VRAM/pinned allocation cannot fit cleanly, sets
+    /// `fallback_to_sync = true` and returns false so the caller falls back to the synchronous checkpoint path.
+    bool capture_async(int device, void* compute_stream, const SessionState& ss, const ModelGeometry& g,
+                       const std::vector<int32_t>& ids, std::shared_ptr<AsyncStageCheckpointPart>& out_part,
+                       bool& fallback_to_sync, std::string& error);
+
+    /// Wait on this stage's D2H completion event (if still pending) and populate `part->ckpt` host vectors.
+    bool materialize(const std::shared_ptr<AsyncStageCheckpointPart>& part, std::string& error);
+
+    /// Wait for any in-flight D2H on this stage and discard unmaterialized pending state (cancellation/reset).
+    void drain_and_discard();
+
+    /// Drain in-flight D2H and free VRAM shadow, pinned host buffer, copy stream, and CUDA events.
+    void release();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 #endif
 
 } // namespace strata::core

@@ -1668,5 +1668,347 @@ bool prealloc_device_dma_ring(int dev) {
     return r.ensure(dev);
 }
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+struct AsyncStageCheckpointCapturer::Impl {
+    static constexpr size_t kAlign = 256;
+    static constexpr size_t kSliceBytes = (size_t) 4 << 20;      // 4 MiB D2H slices (respects X570 Gen4 x4 uplink)
+    static constexpr size_t kMinFreeVramBytes = (size_t) 32 << 20;
+
+    std::mutex mu;
+    int dev = -1;
+    void* d_shadow = nullptr;
+    void* h_pinned = nullptr;
+    size_t cap_bytes = 0;
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t ev_snap_ready = nullptr;
+    cudaEvent_t ev_d2h_done = nullptr;
+    bool in_flight = false;
+    std::shared_ptr<AsyncStageCheckpointPart> pending_part;
+
+    static size_t align_up(size_t n) {
+        return (n + (kAlign - 1)) & ~(kAlign - 1);
+    }
+
+    void free_resources_locked() {
+        if (dev < 0) return;
+        const OnDevice on_dev(dev);
+        if (in_flight && ev_d2h_done != nullptr) {
+            (void) cudaEventSynchronize(ev_d2h_done);
+        }
+        in_flight = false;
+        pending_part.reset();
+        if (ev_snap_ready != nullptr) { (void) cudaEventDestroy(ev_snap_ready); ev_snap_ready = nullptr; }
+        if (ev_d2h_done != nullptr) { (void) cudaEventDestroy(ev_d2h_done); ev_d2h_done = nullptr; }
+        if (copy_stream != nullptr) { (void) cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
+        if (d_shadow != nullptr) { (void) cudaFree(d_shadow); d_shadow = nullptr; }
+        if (h_pinned != nullptr) { (void) cudaFreeHost(h_pinned); h_pinned = nullptr; }
+        cap_bytes = 0;
+        dev = -1;
+        (void) cudaGetLastError();
+    }
+
+    bool flush_pending_locked(std::string& error) {
+        if (!in_flight && !pending_part) return true;
+        const OnDevice on_dev(dev);
+        cudaError_t ce = cudaSuccess;
+        if (in_flight && ev_d2h_done != nullptr) {
+            ce = cudaEventSynchronize(ev_d2h_done);
+        }
+        in_flight = false;
+        std::shared_ptr<AsyncStageCheckpointPart> p = std::move(pending_part);
+        if (!p) {
+            if (ce != cudaSuccess) {
+                error = std::string("async stage checkpoint sync: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            return true;
+        }
+        if (ce != cudaSuccess) {
+            p->materialized = true;
+            p->ok = false;
+            error = std::string("async stage checkpoint D2H sync: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        try {
+            ConversationCheckpoint& c = p->ckpt;
+            const uint8_t* const hbase = static_cast<const uint8_t*>(h_pinned);
+            c.gdn.resize(p->gdn_bytes);
+            if (p->gdn_bytes > 0) std::memcpy(c.gdn.data(), hbase, p->gdn_bytes);
+            c.ple.resize(p->ple_bytes);
+            c.tails.resize(p->tail_bytes);
+            c.dead.resize(p->dead_bytes);
+            c.block_pos.resize(p->block_pos_bytes);
+            c.dead_fp16.clear();
+            c.dev_tag = 0;
+            size_t off = p->small_offset;
+            if (p->ple_bytes > 0) { std::memcpy(c.ple.data(), hbase + off, p->ple_bytes); off += p->ple_bytes; }
+            if (p->tail_bytes > 0) { std::memcpy(c.tails.data(), hbase + off, p->tail_bytes); off += p->tail_bytes; }
+            if (p->dead_bytes > 0) { std::memcpy(c.dead.data(), hbase + off, p->dead_bytes); off += p->dead_bytes; }
+            if (p->block_pos_bytes > 0) { std::memcpy(c.block_pos.data(), hbase + off, p->block_pos_bytes); }
+            p->materialized = true;
+            p->ok = true;
+            return true;
+        } catch (const std::bad_alloc&) {
+            p->materialized = true;
+            p->ok = false;
+            error = "async stage checkpoint host allocation failed";
+            return false;
+        }
+    }
+
+    bool ensure_resources_locked(int target_dev, size_t need_bytes, bool& fallback_to_sync, std::string& error) {
+        fallback_to_sync = false;
+        if (need_bytes == 0) return true;
+        if (dev >= 0 && (dev != target_dev || cap_bytes < need_bytes)) {
+            free_resources_locked();
+        }
+        if (dev == target_dev && d_shadow != nullptr && h_pinned != nullptr &&
+            copy_stream != nullptr && ev_snap_ready != nullptr && ev_d2h_done != nullptr &&
+            cap_bytes >= need_bytes) {
+            return true;
+        }
+        const OnDevice on_dev(target_dev);
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+            free_b < need_bytes + kMinFreeVramBytes) {
+            (void) cudaGetLastError();
+            fallback_to_sync = true;
+            error = "async stage checkpoint: insufficient free VRAM for shadow buffer";
+            return false;
+        }
+        void* d_buf = nullptr;
+        void* h_buf = nullptr;
+        cudaStream_t st = nullptr;
+        cudaEvent_t e_snap = nullptr;
+        cudaEvent_t e_done = nullptr;
+        int prio_lo = 0, prio_hi = 0;
+        (void) cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+        bool ok = cudaMalloc(&d_buf, need_bytes) == cudaSuccess &&
+                  cudaHostAlloc(&h_buf, need_bytes, cudaHostAllocPortable) == cudaSuccess &&
+                  (cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, prio_lo) == cudaSuccess ||
+                   cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess) &&
+                  cudaEventCreateWithFlags(&e_snap, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&e_done, cudaEventDisableTiming | cudaEventBlockingSync) == cudaSuccess;
+        if (!ok) {
+            (void) cudaGetLastError();
+            if (e_done != nullptr) (void) cudaEventDestroy(e_done);
+            if (e_snap != nullptr) (void) cudaEventDestroy(e_snap);
+            if (st != nullptr) (void) cudaStreamDestroy(st);
+            if (h_buf != nullptr) (void) cudaFreeHost(h_buf);
+            if (d_buf != nullptr) (void) cudaFree(d_buf);
+            (void) cudaGetLastError();
+            fallback_to_sync = true;
+            error = "async stage checkpoint: staging allocation failed";
+            return false;
+        }
+        dev = target_dev;
+        d_shadow = d_buf;
+        h_pinned = h_buf;
+        cap_bytes = need_bytes;
+        copy_stream = st;
+        ev_snap_ready = e_snap;
+        ev_d2h_done = e_done;
+        return true;
+    }
+};
+
+AsyncStageCheckpointCapturer::AsyncStageCheckpointCapturer() : impl_(std::make_unique<Impl>()) {}
+AsyncStageCheckpointCapturer::~AsyncStageCheckpointCapturer() { release(); }
+
+bool AsyncStageCheckpointCapturer::capture_async(int device, void* compute_stream, const SessionState& ss,
+                                                 const ModelGeometry& g, const std::vector<int32_t>& ids,
+                                                 std::shared_ptr<AsyncStageCheckpointPart>& out_part,
+                                                 bool& fallback_to_sync, std::string& error) {
+    fallback_to_sync = false;
+    out_part.reset();
+    if (ss.gdn_defer) {
+        fallback_to_sync = true;
+        return false;
+    }
+    ConversationStateSizes z;
+    if (!checkpoint_targets(ss, g, ids.size(), z, error)) return false;
+
+    int target_dev = device;
+    if (target_dev < 0) {
+        if (cudaGetDevice(&target_dev) != cudaSuccess) {
+            error = "async stage checkpoint: cudaGetDevice failed";
+            return false;
+        }
+    }
+
+    const size_t layers = owned_qsa(ss);
+    const size_t gdn_bytes = z.gdn;
+    const size_t ple_bytes = ss.ple_hist ? z.ple : 0;
+    const size_t tail_bytes = layers * z.tail;
+    const size_t dead_bytes = layers * z.dead;
+    const size_t block_pos_bytes = layers * z.block_pos;
+    const size_t small_offset = Impl::align_up(gdn_bytes);
+    const size_t small_total = ple_bytes + tail_bytes + dead_bytes + block_pos_bytes;
+    const size_t need_bytes = small_offset + Impl::align_up(small_total);
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    // Finish any prior unmaterialized capture on this stage before reusing d_shadow / h_pinned.
+    if (!impl_->flush_pending_locked(error)) return false;
+
+    auto part = std::make_shared<AsyncStageCheckpointPart>();
+    part->ckpt.ids = ids;
+    part->gdn_bytes = gdn_bytes;
+    part->ple_bytes = ple_bytes;
+    part->tail_bytes = tail_bytes;
+    part->dead_bytes = dead_bytes;
+    part->block_pos_bytes = block_pos_bytes;
+    part->small_offset = small_offset;
+
+    if (need_bytes == 0) {
+        part->materialized = true;
+        part->ok = true;
+        out_part = std::move(part);
+        return true;
+    }
+
+    if (!impl_->ensure_resources_locked(target_dev, need_bytes, fallback_to_sync, error)) {
+        return false;
+    }
+
+    const OnDevice on_dev(target_dev);
+    cudaStream_t const cs = static_cast<cudaStream_t>(compute_stream);
+    uint8_t* const d_base = static_cast<uint8_t*>(impl_->d_shadow);
+    uint8_t* const h_base = static_cast<uint8_t*>(impl_->h_pinned);
+
+    // 1. Non-blocking D2D snapshot on compute stream (captures exact state at `done` before next chunk).
+    if (gdn_bytes > 0) {
+        if (ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0) {
+            const int64_t ssm_elems = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            const int64_t layer_stride = ssm_elems + (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+            strata::kernels::gdn_state_bf16_to_f32_copy(
+                ss.gdn_state, ss.gdn_bf16_parity, reinterpret_cast<float*>(d_base), ss.gdn_alloc,
+                ssm_elems, layer_stride, cs);
+            const cudaError_t ke = cudaGetLastError();
+            if (ke != cudaSuccess) {
+                error = std::string("async stage checkpoint bf16->f32 D2D: ") + cudaGetErrorString(ke);
+                return false;
+            }
+        } else if (gdn_t2_active(ss)) {
+            const int64_t ssm_elems = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            const int64_t layer_stride = ssm_elems + (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+            strata::kernels::gdn_state_t2_active_copy(
+                ss.gdn_state, ss.gdn_state_alt, ss.gdn_t2_parity, reinterpret_cast<float*>(d_base),
+                ss.gdn_alloc, ssm_elems, layer_stride, cs);
+            const cudaError_t ke = cudaGetLastError();
+            if (ke != cudaSuccess) {
+                error = std::string("async stage checkpoint t2 D2D: ") + cudaGetErrorString(ke);
+                return false;
+            }
+        } else {
+            const cudaError_t ce = cudaMemcpyAsync(d_base, ss.gdn_state, gdn_bytes, cudaMemcpyDeviceToDevice, cs);
+            if (ce != cudaSuccess) {
+                error = std::string("async stage checkpoint gdn D2D: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+    }
+
+    size_t off = small_offset;
+    if (ple_bytes > 0) {
+        const cudaError_t ce = cudaMemcpyAsync(d_base + off, ss.ple_hist, ple_bytes, cudaMemcpyDeviceToDevice, cs);
+        if (ce != cudaSuccess) {
+            error = std::string("async stage checkpoint ple D2D: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        off += ple_bytes;
+    }
+    for (size_t j = 0; j < layers; ++j) {
+        const auto& st = owned(ss, j);
+        if (z.tail > 0) {
+            const cudaError_t ce = cudaMemcpyAsync(d_base + off, st.idx_tail, z.tail, cudaMemcpyDeviceToDevice, cs);
+            if (ce != cudaSuccess) {
+                error = std::string("async stage checkpoint idx_tail D2D: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            off += z.tail;
+        }
+    }
+    for (size_t j = 0; j < layers; ++j) {
+        const auto& st = owned(ss, j);
+        if (z.dead > 0) {
+            const cudaError_t ce = cudaMemcpyAsync(d_base + off, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice, cs);
+            if (ce != cudaSuccess) {
+                error = std::string("async stage checkpoint idx_dead D2D: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            off += z.dead;
+        }
+    }
+    for (size_t j = 0; j < layers; ++j) {
+        const auto& st = owned(ss, j);
+        if (z.block_pos > 0) {
+            const cudaError_t ce = cudaMemcpyAsync(d_base + off, st.idx_block_pos, z.block_pos, cudaMemcpyDeviceToDevice, cs);
+            if (ce != cudaSuccess) {
+                error = std::string("async stage checkpoint idx_block_pos D2D: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            off += z.block_pos;
+        }
+    }
+
+    // 2. Record snapshot-ready event on compute stream and chain low-priority copy stream (zero host sync).
+    cudaError_t ce = cudaEventRecord(impl_->ev_snap_ready, cs);
+    if (ce == cudaSuccess) ce = cudaStreamWaitEvent(impl_->copy_stream, impl_->ev_snap_ready, 0);
+
+    // 3. Stream GDN D2H in <= 4 MiB slices so PP4 handoff DMAs on shared X570 Gen4 x4 are never starved.
+    for (size_t o = 0; ce == cudaSuccess && o < gdn_bytes; o += Impl::kSliceBytes) {
+        const size_t k = std::min(Impl::kSliceBytes, gdn_bytes - o);
+        ce = cudaMemcpyAsync(h_base + o, d_base + o, k, cudaMemcpyDeviceToHost, impl_->copy_stream);
+    }
+    if (ce == cudaSuccess && small_total > 0) {
+        ce = cudaMemcpyAsync(h_base + small_offset, d_base + small_offset, small_total,
+                             cudaMemcpyDeviceToHost, impl_->copy_stream);
+    }
+    if (ce == cudaSuccess) ce = cudaEventRecord(impl_->ev_d2h_done, impl_->copy_stream);
+    if (ce != cudaSuccess) {
+        (void) cudaStreamSynchronize(impl_->copy_stream);
+        (void) cudaGetLastError();
+        error = std::string("async stage checkpoint D2H enqueue: ") + cudaGetErrorString(ce);
+        return false;
+    }
+
+    impl_->in_flight = true;
+    impl_->pending_part = part;
+    out_part = std::move(part);
+    return true;
+}
+
+bool AsyncStageCheckpointCapturer::materialize(const std::shared_ptr<AsyncStageCheckpointPart>& part,
+                                               std::string& error) {
+    if (!part) return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (part->materialized) {
+        if (!part->ok && error.empty()) error = "async stage checkpoint failed earlier";
+        return part->ok;
+    }
+    if (impl_->pending_part == part) {
+        return impl_->flush_pending_locked(error);
+    }
+    error = "async stage checkpoint part was discarded before materialize";
+    return false;
+}
+
+void AsyncStageCheckpointCapturer::drain_and_discard() {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->dev >= 0 && impl_->in_flight && impl_->ev_d2h_done != nullptr) {
+        const OnDevice on_dev(impl_->dev);
+        (void) cudaEventSynchronize(impl_->ev_d2h_done);
+        (void) cudaGetLastError();
+    }
+    impl_->in_flight = false;
+    impl_->pending_part.reset();
+}
+
+void AsyncStageCheckpointCapturer::release() {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->free_resources_locked();
+}
+#endif
 
 } // namespace strata::core

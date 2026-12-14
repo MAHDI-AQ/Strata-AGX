@@ -355,6 +355,9 @@ public:
     static constexpr std::size_t kMaxAsyncRingPinnedBytes = std::size_t(128) << 20;
     /// STRATA_QWEN4_PF_PIPELINE_OVERLAP=1: synchronize this stage's compute stream before a periodic checkpoint save.
     bool sync_compute_stream(std::string& err);
+    /// STRATA_QWEN4_PF_CKPT_ASYNC_D2H=1: expose this stage's compute stream and CUDA device for async D2D checkpoint snapshotting.
+    void* compute_stream() const noexcept;
+    int compute_device() const noexcept;
     /// STRATA_QWEN4_PF_MICRO_CHUNK: read opt-in PP4 micro-chunk token size (0 when unset/disabled).
     static int64_t pf_micro_chunk_env();
     /// STRATA_QWEN4_PF_MICRO_CHUNK: resolve effective PP4 micro-chunk size for a stage-0 prefill run.

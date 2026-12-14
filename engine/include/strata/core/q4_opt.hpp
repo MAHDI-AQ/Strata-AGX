@@ -191,6 +191,20 @@ inline bool qwen4_frontier_zero_enabled() {
 #endif
 }
 
+/// Opt-in (STRATA_QWEN4_PF_CKPT_ASYNC_D2H=1, default 0): per-stage VRAM-shadow + sliced D2H
+/// asynchronous GDN/QSA checkpoint capture during multi-GPU prefill (0-ULP, zero compute-stream drain).
+inline bool qwen4_pf_ckpt_async_d2h_enabled() {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_PF_CKPT_ASYNC_D2H");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+#endif
+}
+
 inline std::atomic<uint64_t>& qwen4_split_head_peer_vram_slot(int dev) {
     static std::atomic<uint64_t> slots[16]{};
     return slots[(dev >= 0 && dev < 16) ? dev : 0];

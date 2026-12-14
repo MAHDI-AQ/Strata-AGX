@@ -979,6 +979,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME prefill_combine_w8i8_hcdown_parity COMMAND prefill_combine_w8i8_hcdown_parity)
     set_tests_properties(prefill_combine_w8i8_hcdown_parity PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(qwen4_ckpt_async_pa_fast_parity tests/cuda/qwen4_ckpt_async_pa_fast_parity.cu)
+    target_link_libraries(qwen4_ckpt_async_pa_fast_parity PRIVATE strata_engine)
+    add_test(NAME qwen4_ckpt_async_pa_fast_parity COMMAND qwen4_ckpt_async_pa_fast_parity)
+    set_tests_properties(qwen4_ckpt_async_pa_fast_parity PROPERTIES
+      ENVIRONMENT "STRATA_PF_FUSE_GATE_ATTN=1;STRATA_QWEN4_PF_CKPT_ASYNC_D2H=1;STRATA_QWEN4_PA_F16TC_FAST=1" SKIP_RETURN_CODE 77 TIMEOUT 180)
+
     add_executable(handoff_fp8_parity tests/cuda/handoff_fp8_parity.cu)
     target_link_libraries(handoff_fp8_parity PRIVATE strata_prefill)
     add_test(NAME handoff_fp8_parity COMMAND handoff_fp8_parity)

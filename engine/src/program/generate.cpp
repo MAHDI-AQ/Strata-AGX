@@ -16558,6 +16558,14 @@ int main(int argc, char** argv) {
         std::mutex part_mu;
         std::map<int64_t, std::vector<ConvCheckpoint>> part_at;   // position -> one part per stage
         std::vector<int64_t> part_next(stages.size() + 1, INT64_MAX);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        std::map<int64_t, std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>>> async_part_at;
+        std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>> stage_ckpt_async;
+        if (multi_gpu && strata::core::qwen4_pf_ckpt_async_d2h_enabled()) {
+            stage_ckpt_async.resize(stages.size() + 1);
+            for (auto& sc : stage_ckpt_async) sc = std::make_unique<strata::core::AsyncStageCheckpointCapturer>();
+        }
+#endif
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed.  `parts`: the stages'
         // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
         // #613: why the last checkpoint_at failed - a failed device sync is the GPU itself (a hang Windows then resets),
@@ -16842,12 +16850,43 @@ int main(int argc, char** argv) {
                 bool saved = false;
                 if (multi_gpu) {   // the stages' parts, saved when each of them read this chunk
                     std::vector<ConvCheckpoint> parts;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>> async_parts;
+#endif
                     {
                         std::lock_guard<std::mutex> lk(part_mu);
                         auto it = part_at.find(done);
                         if (it != part_at.end()) parts = std::move(it->second);
                         part_at.erase(part_at.begin(), part_at.upper_bound(done));
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (!async_part_at.empty()) {
+                            auto ait = async_part_at.find(done);
+                            if (ait != async_part_at.end()) async_parts = std::move(ait->second);
+                            async_part_at.erase(async_part_at.begin(), async_part_at.upper_bound(done));
+                        }
+#endif
                     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (!async_parts.empty()) {
+                        const size_t n_st = stages.size() + 1;
+                        if (parts.size() < n_st) parts.resize(n_st);
+                        for (size_t k = 0; k < async_parts.size() && k < n_st; ++k) {
+                            if (!async_parts[k]) continue;
+                            std::string mat_err;
+                            if (!stage_ckpt_async[k]->materialize(async_parts[k], mat_err)) {
+                                if (!checkpoint_failure_is_survivable()) {
+                                    e = mat_err.empty() ? "materializing an async checkpoint part failed" : mat_err;
+                                    return false;
+                                }
+                                std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: stage %zu async materialize failed (%s); "
+                                                     "the request goes on without it\n", (long long) done, k, mat_err.c_str());
+                                parts[k] = ConvCheckpoint{};
+                            } else {
+                                parts[k] = std::move(async_parts[k]->ckpt);
+                            }
+                        }
+                    }
+#endif
                     bool complete = parts.size() == stages.size() + 1;
 #ifdef STRATA_WITH_LOOP
                     // a saved part holds the prefix's ids (a stage of QSA layers only has no GDN bytes); a failed copy left it empty
@@ -16884,6 +16923,31 @@ int main(int argc, char** argv) {
                     part_next[i] = strata::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
                     if (done < 0 || (size_t) done > cur.size()) return true;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (stage_ckpt_async.size() == stages.size() + 1 && stage_ckpt_async[i]) {
+                        std::vector<int32_t> part_ids(cur.begin(), cur.begin() + done);
+                        std::shared_ptr<strata::core::AsyncStageCheckpointPart> apart;
+                        bool fallback_sync = false;
+                        std::string aerr;
+                        if (stage_ckpt_async[i]->capture_async(stage_sp.compute_device(), stage_sp.compute_stream(),
+                                                               stage_ss, g, part_ids, apart, fallback_sync, aerr)) {
+                            std::lock_guard<std::mutex> lk(part_mu);
+                            auto& av = async_part_at[done];
+                            av.resize(stages.size() + 1);
+                            av[i] = std::move(apart);
+                            return true;
+                        }
+                        if (!fallback_sync) {
+                            if (!checkpoint_failure_is_survivable()) {
+                                e = aerr.empty() ? "saving an async checkpoint part failed" : aerr;
+                                return false;
+                            }
+                            std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: stage %zu async capture failed (%s); "
+                                                 "the request goes on without it\n", (long long) done, i, aerr.c_str());
+                            std::lock_guard<std::mutex> lk(part_mu);
+                            part_at[done].resize(stages.size() + 1);
+                            return true;
+                        }
+                    }
                     if (strata::core::q4_opt_enabled()) {
                         const char* po = std::getenv("STRATA_QWEN4_PF_PIPELINE_OVERLAP");
                         const bool po_on = (po != nullptr && po[0] == '1' && po[1] == '\0');
@@ -26740,8 +26804,14 @@ int main(int argc, char** argv) {
             {
                 std::lock_guard<std::mutex> lk(part_mu);
                 part_at.clear();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                async_part_at.clear();
+#endif
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            for (auto& sc : stage_ckpt_async) if (sc) sc->drain_and_discard();
+#endif
             serve_printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
             strata::core::progress_at("reading the prompt, from token", read_from);
             serve_fflush_stdout();
@@ -28645,7 +28715,15 @@ int main(int argc, char** argv) {
                 // its park, before that, would count their host RAM against the RAM floor.
                 std::lock_guard<std::mutex> lk(part_mu);
                 part_at.clear();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                async_part_at.clear();
+#endif
             }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (multi_gpu) {
+                for (auto& sc : stage_ckpt_async) if (sc) sc->drain_and_discard();
+            }
+#endif
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             const double read_pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_t0).count();
             serve_printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
