@@ -3235,11 +3235,19 @@ class StrataEngine:
             if session_id is None:
                 session_id = getattr(cancel, "_strata_session_id", None)
         if not hit and session_id and hasattr(self, "session_leases") and self.session_leases is not None:
-            if self.session_leases.get_slot(session_id) is not None:
-                hit = True
-            else:
-                tier, _sdata = self.session_leases.get_session_tier(session_id)
-                if tier in ("vram", "ram"):
+            tier, sdata = self.session_leases.get_session_tier(session_id)
+            if tier in ("vram", "ram") and isinstance(sdata, dict):
+                held = int(sdata.get("held_count", 0) or 0)
+                tids = sdata.get("token_ids") or ()
+                if prompt is not None and tids:
+                    lim = min(len(prompt), len(tids))
+                    pfx = 0
+                    while pfx < lim and prompt[pfx] == tids[pfx]:
+                        pfx += 1
+                    if pfx > 0:
+                        l_rem = min(l_rem, max(1, len(prompt) - pfx))
+                        hit = True
+                elif held > 0 and (prompt is None or l_rem < len(prompt)):
                     hit = True
         return l_rem, hit
 

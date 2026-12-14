@@ -21150,6 +21150,9 @@ int main(int argc, char** argv) {
         // STRATA_PIPED_MTP: a slot whose next proposals are drafting (its chain in flight on the drafter's stream), and
         // per slot the event after the copy of its rows on the last stage's stream, which the chain waits for
         std::vector<char> pm_drafting(bs.size(), 0);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        std::vector<char> slot_commit_dirty(bs.size(), 0);
+#endif
         std::vector<int> pm_all_kept(bs.size(), 0);   // (STRATA_SLOT_READ_AHEAD: a forced window's rows per slot, for its commits)
         std::vector<cudaEvent_t> pm_copied(pmtp ? bs.size() : 0, nullptr);
         const bool mtp_kept_round_on = env_flag("STRATA_MTP_KEPT_ROUND");
@@ -21448,6 +21451,13 @@ int main(int argc, char** argv) {
                     serve_printf("ERR %s\n", err.c_str());
                     return false;
                 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (!G.forced) {
+                for (const Blk& blk : blks)
+                    if (blk.b >= 0 && (size_t) blk.b < slot_commit_dirty.size())
+                        slot_commit_dirty[(size_t) blk.b] = 1;
+            }
+#endif
             // #879: a row with non-finite logits: the slot that owns it ends, nothing of it is emitted
             {
             std::lock_guard<std::recursive_mutex> out_lk(g_serve_stdout_mu);
@@ -21768,8 +21778,33 @@ int main(int argc, char** argv) {
                     return false;
                 }
             }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            std::fill(slot_commit_dirty.begin(), slot_commit_dirty.end(), 0);
+#endif
             return true;
         };
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        // Settle queued verifier commits without polling unrelated slots' MTP draft chains
+        // (caller ensures !pipe_inflight() or o.resident_experts_only so syncing vk.stream() cannot deadlock).
+        auto pmtp_settle_commits = [&]() -> bool {
+            if (!pmtp) return true;
+            for (int k = 0; k < n_pipe; ++k) {
+                strata::core::Verifier& vk = stage_verifier(k);
+                std::string ferr;
+                if (!vk.flush_pending_commit(ferr)) {
+                    serve_printf("ERR %s\n", ferr.c_str());
+                    return false;
+                }
+                const strata::core::OnDevice on_k(vk.device());
+                if (cudaStreamSynchronize(vk.stream()) != cudaSuccess) {
+                    serve_printf("ERR a pipelined commit failed on stage %d\n", k + 1);
+                    return false;
+                }
+            }
+            std::fill(slot_commit_dirty.begin(), slot_commit_dirty.end(), 0);
+            return true;
+        };
+#endif
         // STRATA_PIPE_ADAPT_EVERY=N (opt-in; unset or 0: off, as before): the pipelined groups start no adaptive-tier round
         // of their own (batch_step starts one every --adapt-every windows; pump below never does), so under steady parallel
         // load the VRAM tier only moves when the slots go back to the solo path, and a fresh engine keeps its start-up
@@ -22019,6 +22054,11 @@ int main(int argc, char** argv) {
                             serve_printf("ERR %s\n", err.c_str());
                             return false;
                         }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        for (const PmtpBlk& blk : pmtp_blks_buf)
+                            if (blk.b >= 0 && (size_t) blk.b < slot_commit_dirty.size())
+                                slot_commit_dirty[(size_t) blk.b] = 1;
+#endif
                         done_g = gi;
                         done_pmtp_fast = true;
                         G.stage = -1;
@@ -22145,7 +22185,7 @@ int main(int argc, char** argv) {
                             if (group_active(g_i)) ++active_groups;
                             if (pg[(size_t) g_i].inflight) ++pipe_inflight_count;
                         }
-                        const bool deficit_mode = active_groups < 4;
+                        const bool deficit_mode = active_groups < n_pipe;
                         const Clock::time_point now_bal = Clock::now();
                         int ready_pick = -1;
                         int ready_best_slots = -1;
@@ -22566,6 +22606,11 @@ int main(int argc, char** argv) {
                         std::printf("ERR %s\n", err.c_str());
                         return false;
                     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    for (int t = 0; t < G.S; ++t)
+                        if (G.rows[t] >= 0 && (size_t) G.rows[t] < slot_commit_dirty.size())
+                            slot_commit_dirty[(size_t) G.rows[t]] = 1;
+#endif
                 }
                 p4.launched(k, pick, p4_l0);
                 stage_group[(size_t) k] = pick;
@@ -22702,7 +22747,13 @@ int main(int argc, char** argv) {
             while (pg[gi].inflight) {
                 if (!pump(false)) return false;
             }
-            return pmtp ? pmtp_settle() : true;
+            if (!pipe_inflight()) return pmtp ? pmtp_settle() : true;
+            if (!o.resident_experts_only) return ensure_pipe_drained();
+            if (!pmtp) return true;
+            if (pmtp_poll_draft(b, true) < 0) return false;
+            if ((size_t) b < slot_commit_dirty.size() && slot_commit_dirty[(size_t) b])
+                return pmtp_settle_commits();
+            return true;
         };
         auto pr_conc_allowed = [&]() -> bool {
             const char* v = std::getenv("STRATA_PIPED_CONCURRENT");
@@ -23567,6 +23618,28 @@ int main(int argc, char** argv) {
                         slot_ready_state[(size_t) t.b].store(static_cast<int>(SlotReadyState::ADMITTING), std::memory_order_release);
                         badmit_slot_guard.slots.push_back(t.b);
                     }
+                }
+                if ((badmit_conc_prefill_on || pf_noblock_sync_on) && piped && pipe_inflight()) {
+                    // When !o.resident_experts_only, inflight groups hold GPU doorbell kernels waiting for CPU
+                    // batch_serve(); drain BEFORE wait_slot_group_idle() and setup so pmtp_settle, park_slot
+                    // (cudaDeviceSynchronize), and ver.set_slot_logit_bias (cudaMalloc/cudaFree/cudaMemcpy)
+                    // cannot deadlock active doorbells.
+                    bool badmit_need_setup_drain = !o.resident_experts_only;
+                    if (!badmit_need_setup_drain) {
+                        for (const BaTicket& t : tk) {
+                            if (!t.ok) continue;
+                            if (t.nvme_restored || !t.base_save_key.empty() || !conv_ckpt_pool_env() ||
+                                (o.kv_resident > 0 && (int64_t) t.all.size() > o.kv_resident)) {
+                                badmit_need_setup_drain = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (badmit_need_setup_drain && !ensure_pipe_drained()) {
+                        badmit_err("pipelined setup drain failed"); serve_fflush_stdout(); return 1;
+                    }
+                }
+                if (badmit_slot_guard.active) {
                     bool grp_wait_ok = true;
                     for (const BaTicket& t : tk) {
                         if (!t.ok) continue;
@@ -23574,22 +23647,26 @@ int main(int argc, char** argv) {
                     }
                     if (!grp_wait_ok) { badmit_err("pipelined group drain failed"); serve_fflush_stdout(); return 1; }
                 }
-                if (badmit_conc_prefill_on && piped && pipe_inflight()) {
-                    bool badmit_need_setup_drain = (pmtp && !o.resident_experts_only);
-                    for (const BaTicket& t : tk) {
-                        if (!t.ok) continue;
-                        if (t.nvme_restored || !t.base_save_key.empty() || !conv_ckpt_pool_env() ||
-                            (o.kv_resident > 0 && (int64_t) t.all.size() > o.kv_resident)) {
-                            badmit_need_setup_drain = true;
-                            break;
+                if (pmtp) {
+                    if ((badmit_conc_prefill_on || pf_noblock_sync_on) && piped && pipe_inflight() && o.resident_experts_only) {
+                        bool any_dirty = false;
+                        bool poll_ok = true;
+                        for (const BaTicket& t : tk) {
+                            if (!t.ok || t.b < 0 || (size_t) t.b >= bs.size()) continue;
+                            if (pmtp_poll_draft(t.b, true) < 0) { poll_ok = false; break; }
+                            if (slot_commit_dirty[(size_t) t.b]) any_dirty = true;
                         }
-                    }
-                    if (badmit_need_setup_drain && !ensure_pipe_drained()) {
-                        badmit_err("pipelined setup drain failed"); serve_fflush_stdout(); return 1;
+                        if (!poll_ok) { badmit_err("draft settlement failed"); serve_fflush_stdout(); continue; }
+                        if (any_dirty && !pmtp_settle_commits()) {
+                            badmit_err("draft settlement failed"); serve_fflush_stdout(); continue;
+                        }
+                    } else if (!pmtp_settle()) {
+                        badmit_err("draft settlement failed"); serve_fflush_stdout(); continue;
                     }
                 }
-#endif
+#else
                 if (pmtp && !pmtp_settle()) { badmit_err("draft settlement failed"); serve_fflush_stdout(); continue; }
+#endif
                 ba_settle_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_parse_end).count();
                 const auto ba_setup_t0 = Clock::now();
                 // Per-ticket session / drafter setup.  A failure here marks only that ticket as failed.
@@ -24095,23 +24172,44 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
+                        bool ba_reserve_ok = true;
                         if (need_ba_reserve) {
                             if (!ensure_pipe_drained()) return 1;
-                            std::string rerr;
                             if (batch_mtp && !batch_df2) {
                                 for (size_t j = 0; j < seg_owner.size(); ++j) {
                                     const int sb = tk[seg_owner[j]].b;
                                     if (sb >= 0 && (size_t) sb < slot_mtp.size() && slot_mtp[(size_t) sb] &&
                                         ba_reserve_C > slot_mtp_reserved_C[(size_t) sb]) {
-                                        if (slot_mtp[(size_t) sb]->reserve_prefill(ba_reserve_C, rerr))
+                                        std::string rerr;
+                                        if (slot_mtp[(size_t) sb]->reserve_prefill(ba_reserve_C, rerr)) {
                                             slot_mtp_reserved_C[(size_t) sb] = ba_reserve_C;
+                                        } else {
+                                            std::fprintf(stderr,
+                                                         "strata batch: slot %d MTP prefill reserve(%lld) failed: %s "
+                                                         "(falling back to drained non-concurrent BADMIT)\n",
+                                                         sb, (long long) ba_reserve_C,
+                                                         rerr.empty() ? "unknown error" : rerr.c_str());
+                                            (void) cudaGetLastError();
+                                            ba_reserve_ok = false;
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                            (void) sp.reserve_uploads(ba_upload_C);
-                            if (ba_upload_C > pr_conc_reserved_C) pr_conc_reserved_C = ba_upload_C;
+                            if (ba_reserve_ok && ba_upload_C > pr_conc_reserved_C) {
+                                if (sp.reserve_uploads(ba_upload_C)) {
+                                    pr_conc_reserved_C = ba_upload_C;
+                                } else {
+                                    std::fprintf(stderr,
+                                                 "strata batch: prefill reserve_uploads(%lld) failed "
+                                                 "(falling back to drained non-concurrent BADMIT)\n",
+                                                 (long long) ba_upload_C);
+                                    (void) cudaGetLastError();
+                                    ba_reserve_ok = false;
+                                }
+                            }
                         }
-                        if (batch_on() || pipe_inflight()) {
+                        if (ba_reserve_ok && (batch_on() || pipe_inflight())) {
                             static const bool ba_conc_unpin = [] {
                                 const char* v = std::getenv("STRATA_PIPED_CONCURRENT_UNPIN");
                                 return v == nullptr || std::atoi(v) != 0;
@@ -24215,6 +24313,7 @@ int main(int argc, char** argv) {
                             if (!ba_run_ok)
                                 std::fprintf(stderr, "strata batch: batch admit read declined: %s\n", pe.c_str());
                         } else {
+                            if (!ensure_pipe_drained()) return 1;
                             if (!sp.run_batch_slots(segs, ok_out, pe))
                                 std::fprintf(stderr, "strata batch: batch admit read declined: %s\n", pe.c_str());
                         }

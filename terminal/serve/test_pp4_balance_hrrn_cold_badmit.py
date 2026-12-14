@@ -173,6 +173,32 @@ class SchedHrrnLremTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"STRATA_QWEN4_SCHED_HRRN_LREM": "1"}):
             self.assertIs(e._admit_next(), e32)
 
+    def test_session_lease_requires_overlap_or_held_tokens_for_tier_hit(self):
+        e = _make_pp4_engine()
+        # Lease with held_count=0 and no token_ids must NOT earn tier_hit boost on full-length cold prompt.
+        e.session_leases.acquire(session_id="sess-empty", slot=0, ttl=180.0, held_count=0, token_ids=[])
+        c_empty = threading.Event()
+        c_empty._strata_session_id = "sess-empty"
+        l_rem, hit = e._hrrn_lrem_and_hit(1024, [1] * 1024, c_empty)
+        self.assertEqual(l_rem, 1024)
+        self.assertFalse(hit)
+
+        # Lease with disjoint token_ids must NOT earn tier_hit boost.
+        e.session_leases.acquire(session_id="sess-disjoint", slot=1, ttl=180.0, held_count=512, token_ids=[9] * 512)
+        c_dis = threading.Event()
+        c_dis._strata_session_id = "sess-disjoint"
+        l_rem2, hit2 = e._hrrn_lrem_and_hit(1024, [1] * 1024, c_dis)
+        self.assertEqual(l_rem2, 1024)
+        self.assertFalse(hit2)
+
+        # Lease with matching prefix token_ids DOES earn tier_hit and narrows l_rem.
+        e.session_leases.acquire(session_id="sess-hit", slot=2, ttl=180.0, held_count=512, token_ids=[1] * 512)
+        c_hit = threading.Event()
+        c_hit._strata_session_id = "sess-hit"
+        l_rem3, hit3 = e._hrrn_lrem_and_hit(1024, [1] * 1024, c_hit)
+        self.assertEqual(l_rem3, 512)
+        self.assertTrue(hit3)
+
 
 class BadmitConcPrefillCohortTest(unittest.TestCase):
     def _run_cohort(self, prompts: list[list[int]], env_overrides: dict[str, str], short_first: int = 0):
