@@ -7,7 +7,11 @@
 
 namespace strata::kernels {
 
+#ifdef STRATA_Q4_OPT
+static constexpr int kBatchMaxRows = 64;
+#else
 static constexpr int kBatchMaxRows = 32;
+#endif
 static constexpr int kBatchMaxRuns = 16;
 static constexpr int kMetaRingSlots = 16;
 
@@ -127,6 +131,18 @@ struct alignas(16) QuadChainCtrl {
     int32_t n_slots = 4;
     int32_t kv_q4 = 0;
     int32_t kv_int8 = 0;
+};
+
+static constexpr int kMtpBatchMaxM = 8;
+
+/// Indirect device metadata for 1D (n_cu_tier) Batch-MTP graphs (STRATA_QWEN4_BATCH_GROUP_GRAPHS=1).
+struct alignas(16) MtpBatchMeta {
+    int32_t n_cu = 0;        ///< valid catch-up rows [0 .. n_cu)
+    int32_t n_acc = 0;       ///< valid accepted rows [0 .. n_acc)
+    int32_t n_cu_tier = 0;   ///< captured tier for catch-up pass
+    int32_t n_acc_tier = 0;  ///< captured tier for accepted pass (= M)
+    const float* src_R_cu[kMtpBatchMaxM] = {};
+    const float* src_R_acc[kMtpBatchMaxM] = {};
 };
 #endif
 

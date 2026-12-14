@@ -26,6 +26,9 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/q4_opt.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/pinned_pool.hpp"
+#endif
+#ifdef STRATA_Q4_OPT
 #include "strata/kernels/verify_kernels.hpp"
 #endif
 #include "strata/kernels/native_qsa.hpp"
@@ -1058,12 +1061,25 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
+#ifdef STRATA_Q4_OPT
+    auto alloc_step_pin = [&](void** out, size_t bytes) -> cudaError_t {
+        if (strata::core::qwen4_batch_group_graphs_enabled()) {
+            return strata::core::PinnedPool::global().alloc(out, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+        }
+        return strata::core::host_alloc_guarded(out, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    };
+    if (alloc_step_pin((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t)) != cudaSuccess ||
+        alloc_step_pin((void**) &st.host_pos, (size_t) s.n_head * 4) != cudaSuccess) {
+        return 0;   // the caller sees a zero byte count; a half-built state is worse than none
+    }
+#else
     if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
         strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
             cudaSuccess) {
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
+#endif
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};

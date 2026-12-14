@@ -396,12 +396,41 @@ private:
     bool record_front_pair8(int T_cap, int T0_split, const QsaState* st1, cudaStream_t cs, std::string& err);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err);
+#ifdef STRATA_Q4_OPT
+    bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
+                            const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err,
+                            const strata::kernels::BatchStepMeta* step_meta = nullptr,
+                            const strata::kernels::SlotQsaPtrs* qsa_table = nullptr);
+    bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
+                           std::string& err,
+                           const strata::kernels::BatchStepMeta* step_meta = nullptr,
+                           const strata::kernels::SlotQsaPtrs* qsa_table = nullptr,
+                           const int32_t* d_active_S = nullptr);
+#else
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
                             const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err);
     bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
                            std::string& err);
+#endif
     bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
                              QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err);
+#ifdef STRATA_Q4_OPT
+    static int bm_cu_tier(int n_cu, int M) noexcept {
+        if (n_cu <= 0) return 0;
+        if (n_cu <= 1) return 1;
+        if (n_cu <= 2) return 2;
+        if (n_cu <= 4) return M < 4 ? M : 4;
+        if (n_cu <= 6) return M < 6 ? M : 6;
+        return M;
+    }
+    bool capture_batch_slots_meta(int n_cu_tier, int n_acc_tier, cudaGraphExec_t& out_exec, std::string& err);
+public:
+    /// Boot pre-warm of 1D (n_cu_tier) indirect Batch-MTP graphs on GPU1 (<= 6 graphs),
+    /// guarded by cudaMemGetInfo >= 768 MiB and cudaStreamCaptureModeThreadLocal.
+    bool prewarm_batch_slots(int b_group, std::string& err);
+    size_t bm_graph_count() const noexcept { return bm_graphs_.size(); }
+private:
+#endif
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
@@ -577,6 +606,19 @@ private:
     std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
+#ifdef STRATA_Q4_OPT
+    strata::kernels::MtpBatchMeta* d_mtp_meta_ = nullptr;
+    strata::kernels::BatchStepMeta* d_mtp_step_meta_cu_ = nullptr;
+    strata::kernels::BatchStepMeta* d_mtp_step_meta_acc_ = nullptr;
+    strata::kernels::SlotQsaPtrs* d_mtp_qsa_table_ = nullptr;
+    strata::kernels::MtpBatchMeta* h_mtp_meta_ring_ = nullptr;
+    strata::kernels::BatchStepMeta* h_mtp_step_meta_ring_ = nullptr;
+    strata::kernels::SlotQsaPtrs* h_mtp_qsa_ring_ = nullptr;
+    int bm_meta_ring_idx_ = 0;
+    void* bm_sentinel_arena_ = nullptr;
+    strata::kernels::SlotQsaPtrs bm_sentinel_qsa_{};
+    bool bm_indirect_ready_ = false;
+#endif
 };
 
 }  // namespace strata::core

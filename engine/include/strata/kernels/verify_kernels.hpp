@@ -26,6 +26,7 @@ struct SlotQsaPtrs;
 struct PairChainCtrl;
 #ifdef STRATA_Q4_OPT
 struct QuadChainCtrl;
+struct MtpBatchMeta;
 #endif
 
 /// The most rows one verify / batch window holds (8; 16 in the CUDA / HIP builds, window_limits.hpp).  A window of up to
@@ -209,7 +210,8 @@ bool route_and_plan_256x8_supported();
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
-                          long long capx, void* stream, uint32_t* plan_err = nullptr);
+                          long long capx, void* stream, uint32_t* plan_err = nullptr,
+                          const int32_t* d_active_S = nullptr, int row_off = 0);
 /// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
 void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
                             const float* R_src, int64_t R_stride, const int32_t* row_dev,
@@ -393,6 +395,10 @@ void copy_rows_gather_quad(const int32_t* row_dev, int n_slots, const float* R_s
                            float* mix_dst, int64_t mix_stride, void* stream);
 void mtp_select_quad_ctrl(const float* R_src, int64_t R_stride, const int32_t* ids, float* R_dst, int32_t* tok_dst,
                           const QuadChainCtrl* ctrl, int n_slots, int j, void* stream, const float* probs);
+/// STRATA_QWEN4_BATCH_GROUP_GRAPHS=1: single-kernel indirect gather of catch-up + accepted R rows into bm_Rin_{cu,acc}_,
+/// zeroing dummy rows [n_cu..n_cu_tier) and [n_acc..n_acc_tier) without dereferencing nullptr.
+void mtp_gather_R_meta(float* dst_cu, float* dst_acc, const MtpBatchMeta* meta, int n_cu_tier, int n_acc_tier,
+                       int64_t row_elems, void* stream);
 #endif
 
 #ifdef STRATA_Q4_OPT

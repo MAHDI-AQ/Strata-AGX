@@ -1199,6 +1199,62 @@ __global__ void __launch_bounds__(256) down_grouped_t_kernel(const unsigned long
 namespace {
 // Plan v0.3 P6: groups built on the device when every expert is resident at `base + id * blob` (the MTP layer):
 // one block of 128 threads, groups in first-appearance order, entries of a group in routing order.
+#ifdef STRATA_Q4_OPT
+__global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
+                                      long long blob, unsigned long long* __restrict__ grp_ptr,
+                                      int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,
+                                      int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok,
+                                      const int32_t* __restrict__ d_active_S) {
+    __shared__ int e_s[128], first_s[128], size_s[128], gidx_s[128], gstart_s[129];
+    const int i = threadIdx.x;
+    const int n_eff = (d_active_S != nullptr) ? max(0, min(n, (*d_active_S) * k_per_tok)) : n;
+    const int e = i < n_eff ? ids[i] : -1;
+    const bool active = (i < n_eff && e >= 0);
+    e_s[i] = active ? e : -1;
+    s2_sync_lds();
+    int first = i, rank = 0, size = 0;
+    if (active) {
+        for (int j = 0; j < i; ++j)
+            if (e_s[j] == e) { if (first == i) first = j; ++rank; }
+        if (first == i)
+            for (int j = i; j < n_eff; ++j) size += (e_s[j] == e);
+    }
+    first_s[i] = active ? first : -1;
+    size_s[i] = (active && first == i) ? size : 0;
+    s2_sync_lds();
+    if (i == 0) {
+        int gi = 0, acc = 0;
+        for (int j = 0; j < n_eff; ++j)
+            if (first_s[j] == j) {
+                gidx_s[j] = gi;
+                gstart_s[gi] = acc;
+                grp_ptr[gi] = (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+                grp_start[gi] = acc;
+                acc += size_s[j];
+                ++gi;
+            }
+        grp_start[gi] = acc;
+        counts[0] = gi;
+        counts[1] = acc;
+    }
+    s2_sync_lds();
+    if (active) {
+        const int at = gstart_s[gidx_s[first]] + rank;
+        ent_dst[at] = i;
+        ent_tok[at] = i / k_per_tok;
+    }
+}
+}  // namespace
+
+void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
+                        unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
+                        int32_t* ent_tok, void* stream, const int32_t* d_active_S) {
+    if (n < 1 || n > 128) { std::fprintf(stderr, "moe_group_resident: n must be 1..128\n"); std::exit(1); }
+    group_resident_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
+                                                               grp_start, counts, ent_dst, ent_tok, d_active_S);
+    check("moe_group_resident", stream);
+}
+#else
 __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
                                       long long blob, unsigned long long* __restrict__ grp_ptr,
                                       int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,
@@ -1250,6 +1306,7 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
                                                                grp_start, counts, ent_dst, ent_tok);
     check("moe_group_resident", stream);
 }
+#endif
 
 static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                             const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,

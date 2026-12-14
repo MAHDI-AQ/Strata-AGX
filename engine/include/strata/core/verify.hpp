@@ -30,6 +30,9 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
 #include "strata/core/layer.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "strata/core/session.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
@@ -116,6 +119,9 @@ public:
             const char* v = std::getenv("STRATA_GRAPH_KEY_COLLAPSE");
             return v != nullptr && std::atoi(v) != 0;
         }();
+#ifdef STRATA_Q4_OPT
+        if (strata::core::qwen4_batch_group_graphs_enabled()) return true;
+#endif
         return on;
     }
     static bool graph_s_tiers_on() noexcept {
@@ -123,8 +129,36 @@ public:
             const char* v = std::getenv("STRATA_GRAPH_S_TIERS");
             return v != nullptr && std::atoi(v) != 0;
         }();
+#ifdef STRATA_Q4_OPT
+        if (strata::core::qwen4_batch_group_graphs_enabled()) return true;
+#endif
         return graph_key_collapse_on() && on;
     }
+#ifdef STRATA_Q4_OPT
+    static int batch_s_tier(int S, int b_group_max = 4) noexcept {
+        if (strata::core::qwen4_batch_group_graphs_enabled()) {
+            if (S <= 1) return 1;
+            if (S <= 2) return 2;
+            if (S <= 4) return 4;
+            if (S <= 5) return 5;
+            if (S <= 8) return 8;
+            if (S <= 12) return 12;
+            if (S <= 16) return 16;
+            if (S <= 24) return 24;
+            if (S <= 32) return 32;
+            if (b_group_max > 4) {
+                if (S <= 48) return 48;
+                if (S <= 64) return 64;
+            }
+            return S;
+        }
+        if (S <= 1) return 1;
+        if (S <= 4) return 4;
+        if (S <= 8) return 8;
+        if (S <= 16) return 16;
+        return S;
+    }
+#else
     static int batch_s_tier(int S) noexcept {
         if (S <= 1) return 1;
         if (S <= 4) return 4;
@@ -132,6 +166,14 @@ public:
         if (S <= 16) return 16;
         return S;
     }
+#endif
+#ifdef STRATA_Q4_OPT
+    void set_batch_group_size(int b_group) noexcept { b_group_max_ = b_group > 0 ? b_group : 4; }
+    int batch_group_size() const noexcept { return b_group_max_; }
+    /// Boot pre-warm of bounded Verifier batch-group tiers <= b_group * t_max plus 1 masked Commit graph,
+    /// guarded by per-device cudaMemGetInfo >= 768 MiB and cudaStreamCaptureModeThreadLocal.
+    bool prewarm_batch_group_graphs(int b_group, int t_max, bool deferred, std::string& err);
+#endif
     uint32_t* h_seq() const { return h_seq_; }
     float* h_x() const { return h_x_; }
     int32_t* h_ids() const { return h_ids_; }
@@ -650,9 +692,16 @@ private:
     }
     int effective_s_key(int S) const noexcept {
         if (!graph_s_tiers_on()) return S;
+#ifdef STRATA_Q4_OPT
+        const int t = batch_s_tier(S, b_group_max_);
+#else
         const int t = batch_s_tier(S);
+#endif
         return t <= max_t_ ? t : S;
     }
+#ifdef STRATA_Q4_OPT
+    BatchKey bkey(const int* rows, int S, int hbase, bool deferred_exec = false) const noexcept;
+#else
     BatchKey bkey(const int* rows, int S, int hbase) const noexcept {   // #871: the doorbell variant has its own graphs
         if (use_collapsed_batch_key(rows, S)) {
             BatchKey k;
@@ -664,16 +713,39 @@ private:
         }
         return legacy_bkey(rows, S, hbase);
     }
+#endif
     BatchKey persist_bkey(const int* rows, int S, int hbase) const noexcept {
         if (use_collapsed_batch_key(rows, S)) {
             BatchKey k;
             k.data[0] = -2;
+#ifdef STRATA_Q4_OPT
+            k.data[1] = strata::core::qwen4_batch_group_graphs_enabled() ? 0 : effective_s_key(S);
+#else
             k.data[1] = effective_s_key(S);
+#endif
             k.len = 2;
             return k;
         }
         return bkey(rows, S, hbase);
     }
+#ifdef STRATA_Q4_OPT
+    bool use_collapsed_commit_batch(const int* rows, int S) const noexcept {
+        return strata::core::qwen4_batch_group_graphs_enabled() &&
+               use_collapsed_batch_key(rows, S) &&
+               d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr;
+    }
+    BatchKey commit_bkey(const int* rows, int S, int hbase) const noexcept {
+        if (use_collapsed_commit_batch(rows, S)) {
+            BatchKey k;
+            k.data[0] = -3;
+            k.data[1] = 0;
+            k.len = 2;
+            return k;
+        }
+        return legacy_bkey(rows, S, hbase);
+    }
+    bool upload_commit_meta_for_rows(const int* rows, int S, int hbase, std::string& err);
+#endif
     // batch_launch / batch_poll (with external serving, batch_serve runs on another thread: running and the served
     // layer count are atomics, set by batch_launch before running)
     std::atomic<bool> b_running_{false};
@@ -763,6 +835,9 @@ private:
     std::vector<strata::kernels::SlotQsaPtrs> h_slot_qsa_table_;
     bool batch_meta_collapsed_ = false;
     int batch_cap_S_ = 0;
+#ifdef STRATA_Q4_OPT
+    int b_group_max_ = 4;
+#endif
     bool drain_retired_graphs(bool wait_one, std::string& err);
     bool capture_deferred(const int* rows, int S, int hbase, std::string& err);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).

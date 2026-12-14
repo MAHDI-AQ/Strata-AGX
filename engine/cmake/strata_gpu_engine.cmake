@@ -208,6 +208,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_frontier_zero_test_fp16 COMMAND qsa_frontier_zero_test)
     set_tests_properties(qsa_frontier_zero_test qsa_frontier_zero_test_fp16 PROPERTIES LABELS "tier0;sanitizer" TIMEOUT 90 SKIP_RETURN_CODE 77)
     set_tests_properties(qsa_frontier_zero_test_fp16 PROPERTIES ENVIRONMENT "STRATA_QSA_IDX_FP16=1")
+
+    add_executable(batch_group_graphs_ckpt_test tests/core/batch_group_graphs_ckpt_test.cpp)
+    target_include_directories(batch_group_graphs_ckpt_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(batch_group_graphs_ckpt_test PRIVATE strata_engine strata_core strata_kernels CUDA::cudart)
+    add_test(NAME batch_group_graphs_ckpt_test COMMAND batch_group_graphs_ckpt_test)
+    set_tests_properties(batch_group_graphs_ckpt_test PROPERTIES
+      LABELS "tier0;sanitizer" TIMEOUT 90 SKIP_RETURN_CODE 77
+      ENVIRONMENT "STRATA_QWEN4_BATCH_GROUP_GRAPHS=1;STRATA_QWEN4_SHORT_CKPT_GATE=512")
+    add_test(NAME batch_group_graphs_ckpt_test_pool COMMAND batch_group_graphs_ckpt_test)
+    set_tests_properties(batch_group_graphs_ckpt_test_pool PROPERTIES
+      LABELS "tier0;sanitizer" TIMEOUT 90 SKIP_RETURN_CODE 77
+      ENVIRONMENT "STRATA_QWEN4_BATCH_GROUP_GRAPHS=1;STRATA_QWEN4_SHORT_CKPT_GATE=512;STRATA_CONV_CKPT_POOL=1")
     # fork: the Daily's decode attention (STRATA_ATTN_DAILY=1: PR #540's chunk kernel on every card and the bounded
     # merge) against upstream's kernels, bitwise; the production entries checked with the variable off and on
     add_executable(qsa_merge_daily_parity src/kernels/qsa_merge_daily_parity.cpp)
@@ -330,6 +342,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/remote_expert_opt.cu src/core/native_fp8.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
+    src/core/pinned_pool.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/shared_kv_pool.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})

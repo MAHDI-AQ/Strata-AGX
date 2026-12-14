@@ -27,6 +27,9 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/q4_opt.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/pinned_pool.hpp"
+#endif
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -160,6 +163,12 @@ struct Bump {
 };
 
 bool mapped(size_t bytes, void** h, void** d) {
+#ifdef STRATA_Q4_OPT
+    if (strata::core::qwen4_batch_group_graphs_enabled()) {
+        const unsigned int flags = cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0);
+        return strata::core::PinnedPool::global().alloc(h, bytes, flags, d) == cudaSuccess;
+    }
+#endif
     if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
@@ -313,10 +322,14 @@ MtpDrafter::~MtpDrafter() {
     quad_chain_exec_.clear();
     if (q4_quad_arena_) cudaFree(q4_quad_arena_);
     if (d_quad_ctrl_) cudaFree(d_quad_ctrl_);
-    if (h_quad_ctrl_ring_) cudaFreeHost(h_quad_ctrl_ring_);
-    if (h_q4_step_) cudaFreeHost(h_q4_step_);
-    if (h_q4_pos_) cudaFreeHost(h_q4_pos_);
-    if (h_q4_row_) cudaFreeHost(h_q4_row_);
+    if (h_quad_ctrl_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_quad_ctrl_ring_);
+    if (h_q4_step_) strata::core::PinnedPool::global().free_or_cuda_free(h_q4_step_);
+    if (h_q4_pos_) strata::core::PinnedPool::global().free_or_cuda_free(h_q4_pos_);
+    if (h_q4_row_) strata::core::PinnedPool::global().free_or_cuda_free(h_q4_row_);
+    if (h_mtp_meta_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_mtp_meta_ring_);
+    if (h_mtp_step_meta_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_mtp_step_meta_ring_);
+    if (h_mtp_qsa_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_mtp_qsa_ring_);
+    if (bm_sentinel_arena_) cudaFree(bm_sentinel_arena_);
     if (owns_weights_ && hc_q8_buf_) cudaFree(hc_q8_buf_);
 #endif
     for (auto& kv : bm_graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -325,14 +338,24 @@ MtpDrafter::~MtpDrafter() {
     if (p8_arena_) cudaFree(p8_arena_);
     if (bm_arena_) cudaFree(bm_arena_);
     if (d_pair_ctrl_) cudaFree(d_pair_ctrl_);
+#ifdef STRATA_Q4_OPT
+    if (h_pair_ctrl_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_pair_ctrl_ring_);
+#else
     if (h_pair_ctrl_ring_) cudaFreeHost(h_pair_ctrl_ring_);
+#endif
     if (cparams_) cudaFree(cparams_);
     if (cring_) cudaFree(cring_);
     if (dinv_) cudaFree(dinv_);
     if (cscratch_) cudaFree(cscratch_);
+#ifdef STRATA_Q4_OPT
+    if (h_cparams_) strata::core::PinnedPool::global().free_or_cuda_free(h_cparams_);
+    if (h_chist_) strata::core::PinnedPool::global().free_or_cuda_free(h_chist_);
+    if (h_q_) strata::core::PinnedPool::global().free_or_cuda_free(h_q_);
+#else
     if (h_cparams_) cudaFreeHost(h_cparams_);
     if (h_chist_) cudaFreeHost(h_chist_);
     if (h_q_) cudaFreeHost(h_q_);
+#endif
     if (cs_) cudaStreamDestroy(cs_);
     if (side_) cudaStreamDestroy(side_);
     if (sh_fork_) cudaEventDestroy(sh_fork_);
@@ -361,7 +384,11 @@ MtpDrafter::~MtpDrafter() {
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_max_prob_, h_force_, h_floor_,
                      h_p8_tok_, h_p8_step_, h_p8_pos_, h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
+#ifdef STRATA_Q4_OPT
+    for (void* h : hosts) if (h) strata::core::PinnedPool::global().free_or_cuda_free(h);
+#else
     for (void* h : hosts) if (h) cudaFreeHost(h);
+#endif
 }
 
 const float* MtpDrafter::f32(const char* name) const {
@@ -2067,8 +2094,17 @@ static bool pair_chain_ctrl_on() {
 bool MtpDrafter::ensure_pair_ctrl(std::string& err) {
     if (d_pair_ctrl_ != nullptr && h_pair_ctrl_ring_ != nullptr) return true;
     const size_t hb = (size_t) strata::kernels::kMetaRingSlots * sizeof(strata::kernels::PairChainCtrl);
+#ifdef STRATA_Q4_OPT
+    const cudaError_t hpc_err =
+        strata::core::qwen4_batch_group_graphs_enabled()
+            ? strata::core::PinnedPool::global().alloc((void**) &h_pair_ctrl_ring_, hb, cudaHostAllocMapped | cudaHostAllocPortable)
+            : cudaMallocHost(&h_pair_ctrl_ring_, hb);
+    if (cudaMalloc(&d_pair_ctrl_, sizeof(strata::kernels::PairChainCtrl)) != cudaSuccess ||
+        hpc_err != cudaSuccess) {
+#else
     if (cudaMalloc(&d_pair_ctrl_, sizeof(strata::kernels::PairChainCtrl)) != cudaSuccess ||
         cudaMallocHost(&h_pair_ctrl_ring_, hb) != cudaSuccess) {
+#endif
         err = "mtp: failed allocating PairChainCtrl";
         return false;
     }
@@ -3479,7 +3515,11 @@ bool MtpDrafter::ensure_pair8_front_buffers(std::string& err) {
     auto cleanup = [&]() {
         if (p8_arena_) { cudaFree(p8_arena_); p8_arena_ = nullptr; }
         void* hs[] = {h_p8_tok_, h_p8_step_, h_p8_pos_};
+#ifdef STRATA_Q4_OPT
+        for (void* h : hs) if (h) strata::core::PinnedPool::global().free_or_cuda_free(h);
+#else
         for (void* h : hs) if (h) cudaFreeHost(h);
+#endif
         h_p8_tok_ = m_p8_tok_ = nullptr;
         h_p8_step_ = m_p8_step_ = nullptr;
         h_p8_pos_ = m_p8_pos_ = nullptr;
@@ -3735,7 +3775,20 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
     auto cleanup = [&]() {
         if (bm_arena_) { cudaFree(bm_arena_); bm_arena_ = nullptr; }
         void* hs[] = {h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
+#ifdef STRATA_Q4_OPT
+        for (void* h : hs) if (h) strata::core::PinnedPool::global().free_or_cuda_free(h);
+        if (h_mtp_meta_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_mtp_meta_ring_); h_mtp_meta_ring_ = nullptr; }
+        if (h_mtp_step_meta_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_mtp_step_meta_ring_); h_mtp_step_meta_ring_ = nullptr; }
+        if (h_mtp_qsa_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_mtp_qsa_ring_); h_mtp_qsa_ring_ = nullptr; }
+        if (bm_sentinel_arena_) { cudaFree(bm_sentinel_arena_); bm_sentinel_arena_ = nullptr; }
+        d_mtp_meta_ = nullptr;
+        d_mtp_step_meta_cu_ = nullptr;
+        d_mtp_step_meta_acc_ = nullptr;
+        d_mtp_qsa_table_ = nullptr;
+        bm_indirect_ready_ = false;
+#else
         for (void* h : hs) if (h) cudaFreeHost(h);
+#endif
         h_bm_tok_ = m_bm_tok_ = nullptr;
         h_bm_step_ = m_bm_step_ = nullptr;
         h_bm_pos_ = m_bm_pos_ = nullptr;
@@ -3772,6 +3825,14 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
         bm_x_bf16_ = b.take<uint16_t>(M * N);
         bm_dummy_inj_ = b.take<float>(M * HC);
         bm_attn_scratch_ = want_attn_slots ? b.take<float>(M * (uint64_t) attn_scratch_floats_) : nullptr;
+#ifdef STRATA_Q4_OPT
+        if (strata::core::qwen4_batch_group_graphs_enabled()) {
+            d_mtp_meta_ = b.take<strata::kernels::MtpBatchMeta>(1);
+            d_mtp_step_meta_cu_ = b.take<strata::kernels::BatchStepMeta>(1);
+            d_mtp_step_meta_acc_ = b.take<strata::kernels::BatchStepMeta>(1);
+            d_mtp_qsa_table_ = b.take<strata::kernels::SlotQsaPtrs>(2 * strata::kernels::kMtpBatchMaxM);
+        }
+#endif
     };
     Bump count;
     carve(count);
@@ -3787,14 +3848,92 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
     carve(real);
     vram_ += count.used;
     bm_max_t_ = cap_m;
+#ifdef STRATA_Q4_OPT
+    if (strata::core::qwen4_batch_group_graphs_enabled() && (st_.kv_q4 || st_.kv_int8) && bm_attn_scratch_ != nullptr) {
+        const size_t n_ring = (size_t) strata::kernels::kMetaRingSlots;
+        const size_t qsa_ring_elems = n_ring * (size_t) (2 * strata::kernels::kMtpBatchMaxM);
+        const unsigned int pflags = cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0);
+        const bool ok_ring =
+            strata::core::PinnedPool::global().alloc((void**) &h_mtp_meta_ring_,
+                                                     n_ring * sizeof(strata::kernels::MtpBatchMeta), pflags) == cudaSuccess &&
+            strata::core::PinnedPool::global().alloc((void**) &h_mtp_step_meta_ring_,
+                                                     2 * n_ring * sizeof(strata::kernels::BatchStepMeta), pflags) == cudaSuccess &&
+            strata::core::PinnedPool::global().alloc((void**) &h_mtp_qsa_ring_,
+                                                     qsa_ring_elems * sizeof(strata::kernels::SlotQsaPtrs), pflags) == cudaSuccess;
+        if (!ok_ring) {
+            cleanup();
+            err = "mtp batch: indirect meta ring allocation failed";
+            return false;
+        }
+        // Permanent valid zeroed 1-page sentinel QsaState on the drafter device for unused [n_acc..tier) rows.
+        const strata::kernels::QsaShapes s_sent = shapes_of(g);
+        const uint64_t page_elems = (uint64_t) s_sent.page_size * (uint64_t) s_sent.n_head_kv * (uint64_t) s_sent.head_dim;
+        const uint64_t scale_elems = (uint64_t) s_sent.page_size * (uint64_t) s_sent.n_head_kv *
+                                     (uint64_t) std::max<int64_t>(1, s_sent.head_dim / strata::kernels::KV_Q8_GROUP);
+        QsaState sent_st{};
+        sent_st.kv_q4 = st_.kv_q4;
+        sent_st.kv_int8 = st_.kv_int8;
+        sent_st.kv_hybrid = false;
+        sent_st.kv_mode = st_.kv_mode;
+        sent_st.kv_rot = st_.kv_rot;
+        sent_st.max_cells = s_sent.page_size;
+        auto carve_sent = [&](Bump& b) {
+            sent_st.page_table = b.take<int32_t>(4);
+            if (sent_st.kv_q4) {
+                sent_st.k_q4 = b.take<uint8_t>(page_elems);
+                sent_st.v_q4 = b.take<uint8_t>(page_elems);
+            } else if (sent_st.kv_int8) {
+                sent_st.k_q = b.take<int8_t>(page_elems);
+                sent_st.v_q = b.take<int8_t>(page_elems);
+                sent_st.k_scale = b.take<uint16_t>(scale_elems);
+                sent_st.v_scale = b.take<uint16_t>(scale_elems);
+            } else {
+                sent_st.k_pool = b.take<uint16_t>(page_elems);
+                sent_st.v_pool = b.take<uint16_t>(page_elems);
+            }
+        };
+        Bump sc;
+        carve_sent(sc);
+        if (cudaMalloc(&bm_sentinel_arena_, sc.used) != cudaSuccess) {
+            cleanup();
+            err = "mtp batch: sentinel page allocation failed";
+            return false;
+        }
+        cudaMemset(bm_sentinel_arena_, 0, sc.used);
+        Bump sr;
+        sr.base = (uint8_t*) bm_sentinel_arena_;
+        carve_sent(sr);
+        vram_ += sc.used;
+        bm_sentinel_qsa_ = strata::kernels::SlotQsaPtrs{};
+        bm_sentinel_qsa_.attn_pools = qsa_attn_pools(sent_st);
+        bm_sentinel_qsa_.map = sent_st.map;
+        bm_sentinel_qsa_.host = sent_st.host;
+        bm_sentinel_qsa_.max_cells = sent_st.max_cells;
+        bm_sentinel_qsa_.kv_mode = sent_st.kv_mode;
+        bm_indirect_ready_ = true;
+    }
+#endif
     bm_ready_ = true;
+#ifdef STRATA_Q4_OPT
+    std::fprintf(stderr, "strata mtp: STRATA_BATCH_MTP_FUSED=1 active (chunk_cap=%d, staging %.2f MiB, attn_slots=%s%s)\n",
+                 bm_max_t_, (double) count.used / 1048576.0, bm_attn_scratch_ != nullptr ? "on" : "per-row",
+                 bm_indirect_ready_ ? ", indirect-1D-batch-group" : "");
+#else
     std::fprintf(stderr, "strata mtp: STRATA_BATCH_MTP_FUSED=1 active (chunk_cap=%d, staging %.2f MiB, attn_slots=%s)\n",
                  bm_max_t_, (double) count.used / 1048576.0, bm_attn_scratch_ != nullptr ? "on" : "per-row");
+#endif
     return true;
 }
 
+#ifdef STRATA_Q4_OPT
+bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
+                                    const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err,
+                                    const strata::kernels::BatchStepMeta* step_meta,
+                                    const strata::kernels::SlotQsaPtrs* qsa_table) {
+#else
 bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
                                     const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err) {
+#endif
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
@@ -3878,7 +4017,19 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
-        // Each row appends into its own slot's QsaState
+        // Each row appends into its own slot's QsaState (or via indirect BatchStepMeta + SlotQsaPtrs table)
+#ifdef STRATA_Q4_OPT
+        if (step_meta != nullptr && qsa_table != nullptr) {
+            if (st_.kv_q4) {
+                kv_append_q4_meta(step_meta, qsa_table, step_d, 4, T, false, kcur_, vcur_, s, cs);
+            } else if (st_.kv_int8) {
+                kv_append_q8_meta(step_meta, qsa_table, step_d, 4, kcur_, vcur_, (int) (NKV * HD), T, false, s, cs);
+            } else {
+                err = "mtp batch front: indirect meta requires q4 or int8 KV";
+                return false;
+            }
+        } else {
+#endif
         for (int t = 0; t < T; ++t) {
             QsaState& st = *states[t];
             if (st.kv_q4)
@@ -3891,6 +4042,9 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
                 kv_append_step(st.k_pool, st.v_pool, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
                                vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
         }
+#ifdef STRATA_Q4_OPT
+        }
+#endif
     } catch (const std::exception& e) {
         err = std::string("mtp batch front: ") + e.what();
         return false;
@@ -3898,8 +4052,16 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
     return true;
 }
 
+#ifdef STRATA_Q4_OPT
+bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states,
+                                   cudaStream_t cs, std::string& err,
+                                   const strata::kernels::BatchStepMeta* step_meta,
+                                   const strata::kernels::SlotQsaPtrs* qsa_table,
+                                   const int32_t* d_active_S) {
+#else
 bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states,
                                    cudaStream_t cs, std::string& err) {
+#endif
     using namespace strata::kernels;
     if (!decode_ready(err)) return false;
     const ModelGeometry& g = *g_;
@@ -3934,8 +4096,14 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
 
-        // ---- per-slot dense attention (dual-track: fused qsa_decode_attn_slots when available, else sequential per-row on attn_scratch_)
+        // ---- per-slot dense attention (indirect meta path under STRATA_QWEN4_BATCH_GROUP_GRAPHS=1, else legacy)
         if (window_ > 0) window_ids(step_d, T, (int) window_, ident_, cap_, cs);
+#ifdef STRATA_Q4_OPT
+        if (step_meta != nullptr && qsa_table != nullptr) {
+            qsa_decode_attn_batch_meta(qcur_, step_meta, qsa_table, ident_, step_d, cap_, st_.kv_mode, s,
+                                       bm_attn_scratch_, attn_, T, cs);
+        } else {
+#endif
         QsaAttnSlotPools sp{};
         for (int t = 0; t < T; ++t) sp.p[t] = qsa_attn_pools(*states[t]);
         static const bool split_attn = [] {
@@ -3954,6 +4122,9 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                                           step_d + t * 4, cap_, s, attn_scratch_, attn_ + (size_t) t * NH * HD, 1, cs);
             }
         }
+#ifdef STRATA_Q4_OPT
+        }
+#endif
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
@@ -4032,7 +4203,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
 #ifdef STRATA_Q4_OPT   // qwen4-opt: as in record_rest
         else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K)) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_topk_logits(logits_, ids_, w_, T, cs);
+            native_router_topk_logits(logits_, ids_, w_, T, cs, d_active_S, 0);
         }
 #endif
         else {
@@ -4044,8 +4215,13 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }
+#ifdef STRATA_Q4_OPT
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs, d_active_S);
+#else
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+#endif
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                        hit_xs_, hit_scratch_, parts_, cs);
@@ -4214,6 +4390,90 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
     return true;
 }
 
+#ifdef STRATA_Q4_OPT
+bool MtpDrafter::capture_batch_slots_meta(int n_cu_tier, int n_acc_tier, cudaGraphExec_t& out_exec, std::string& err) {
+    const std::vector<uintptr_t> key = {(uintptr_t) 0x4D545001ULL, (uintptr_t) n_cu_tier, (uintptr_t) n_acc_tier};
+    auto it = bm_graphs_.find(key);
+    if (it != bm_graphs_.end()) {
+        bm_used_[key] = ++bm_tick_;
+        out_exec = it->second;
+        return true;
+    }
+    using namespace strata::kernels;
+    const int64_t NH = g_->n_head;
+    const int64_t HCN = g_->hc * g_->n_embd;
+    const int M = bm_max_t_;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "mtp batch meta: begin capture";
+        return false;
+    }
+    if (n_cu_tier > 0) {
+        const MappedCopy in[6] = {
+            {bm_tok_, m_bm_tok_, n_cu_tier},
+            {bm_step_, m_bm_step_, (int64_t) n_cu_tier * 4},
+            {bm_pos_, m_bm_pos_, (int64_t) n_cu_tier * NH},
+            {bm_tok_ + M, m_bm_tok_ + M, n_acc_tier},
+            {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_acc_tier * 4},
+            {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_acc_tier * NH},
+        };
+        copy_from_mapped_multi(in, 6, cs_);
+    } else {
+        const MappedCopy in[3] = {
+            {bm_tok_ + M, m_bm_tok_ + M, n_acc_tier},
+            {bm_step_ + M * 4, m_bm_step_ + M * 4, (int64_t) n_acc_tier * 4},
+            {bm_pos_ + M * NH, m_bm_pos_ + M * NH, (int64_t) n_acc_tier * NH},
+        };
+        copy_from_mapped_multi(in, 3, cs_);
+    }
+    // Single in-graph indirect gather of catch-up + accepted R rows (replaces all host D2D copies).
+    mtp_gather_R_meta(bm_Rin_cu_, bm_Rin_acc_, d_mtp_meta_, n_cu_tier, n_acc_tier, HCN, cs_);
+    bool ok = true;
+    if (n_cu_tier > 0) {
+        ok = record_front_slots(n_cu_tier, bm_tok_, bm_step_, bm_pos_, bm_Rin_cu_, nullptr, cs_, err,
+                                d_mtp_step_meta_cu_, d_mtp_qsa_table_);
+    }
+    if (ok) {
+        ok = record_front_slots(n_acc_tier, bm_tok_ + M, bm_step_ + M * 4, bm_pos_ + M * NH, bm_Rin_acc_, nullptr, cs_,
+                                err, d_mtp_step_meta_acc_, d_mtp_qsa_table_);
+    }
+    if (ok) {
+        ok = record_rest_slots(n_acc_tier, bm_step_ + M * 4, bm_pos_ + M * NH, nullptr, cs_, err,
+                               d_mtp_step_meta_acc_, d_mtp_qsa_table_, &d_mtp_meta_->n_acc);
+    }
+    cudaGraphExec_t exec = nullptr;
+    if (!finish_capture(cs_, ok, exec, "batch slots meta", err)) return false;
+    bm_graphs_[key] = exec;
+    bm_used_[key] = ++bm_tick_;
+    out_exec = exec;
+    return true;
+}
+
+bool MtpDrafter::prewarm_batch_slots(int b_group, std::string& err) {
+    if (!strata::core::qwen4_batch_group_graphs_enabled()) return true;
+    if (g_ == nullptr || head_ == nullptr || wt_ == nullptr || native_experts_ || experts_lent_ || chain_live_) return true;
+    const OnDevice on_device(device_);
+    constexpr size_t kMinFreeBytes = 768ULL << 20;  // keep >= 768 MiB free VRAM headroom
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < kMinFreeBytes) return true;
+    if (!ensure_batch_mtp_buffers(err)) return false;
+    if (!bm_indirect_ready_) return true;
+    const int M = bm_max_t_;
+    const int bg_cap = std::min(M, std::max(1, b_group));
+    static constexpr int kCuTiers[6] = {0, 1, 2, 4, 6, 8};
+    int warmed = 0;
+    for (int t : kCuTiers) {
+        if (t > bg_cap) break;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < kMinFreeBytes) break;
+        cudaGraphExec_t exec = nullptr;
+        if (!capture_batch_slots_meta(t, M, exec, err)) return false;
+        ++warmed;
+    }
+    std::fprintf(stderr, "strata mtp: batch-group prewarmed %d 1D batch-slot graphs on CUDA%d (n_acc_tier=%d, bg_cap=%d)\n",
+                 warmed, device_, M, bg_cap);
+    return true;
+}
+#endif
+
 bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     (void) items; (void) n_items;
@@ -4260,6 +4520,89 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 ++n_cu;
             }
         }
+        cudaGraphExec_t exec = nullptr;
+        const Clock::time_point t0 = Clock::now();
+#ifdef STRATA_Q4_OPT
+        if (bm_indirect_ready_ && strata::core::qwen4_batch_group_graphs_enabled()) {
+            const int n_cu_tier = bm_cu_tier(n_cu, M);
+            const int n_acc_tier = M;
+            if (!capture_batch_slots_meta(n_cu_tier, n_acc_tier, exec, err)) return false;
+
+            for (int c = 0; c < n_cu_tier; ++c) {
+                if (c < n_cu) {
+                    const BatchSlotDraft& it = items[cu_items[c]];
+                    h_bm_tok_[c] = it.tokens[0];
+                    put_step(c, it.pos0);
+                } else {
+                    h_bm_tok_[c] = 0;
+                    put_step(c, 0);
+                }
+            }
+            for (int i = 0; i < n_acc_tier; ++i) {
+                if (i < chunk) {
+                    const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
+                    const int a = it.keep - 1;
+                    h_bm_tok_[M + i] = it.tokens[a];
+                    put_step(M + i, it.pos0 + a);
+                } else {
+                    h_bm_tok_[M + i] = 0;
+                    put_step(M + i, 0);
+                }
+            }
+
+            const int rslot = bm_meta_ring_idx_;
+            bm_meta_ring_idx_ = (bm_meta_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
+            strata::kernels::MtpBatchMeta& mm = h_mtp_meta_ring_[rslot];
+            mm = {};
+            mm.n_cu = n_cu;
+            mm.n_acc = chunk;
+            mm.n_cu_tier = n_cu_tier;
+            mm.n_acc_tier = n_acc_tier;
+            for (int c = 0; c < n_cu; ++c) mm.src_R_cu[c] = items[cu_items[c]].R_rows;
+            for (int i = 0; i < chunk; ++i) {
+                const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
+                mm.src_R_acc[i] = it.R_rows + (size_t) (it.keep - 1) * HCN;
+            }
+
+            strata::kernels::BatchStepMeta& m_cu = h_mtp_step_meta_ring_[2 * rslot];
+            strata::kernels::BatchStepMeta& m_acc = h_mtp_step_meta_ring_[2 * rslot + 1];
+            m_cu = {};
+            m_cu.active_S = n_cu;
+            m_cu.cap_S = n_cu_tier;
+            for (int c = 0; c < n_cu_tier; ++c) m_cu.row_slot[c] = c;
+            m_acc = {};
+            m_acc.active_S = chunk;
+            m_acc.cap_S = n_acc_tier;
+            for (int i = 0; i < n_acc_tier; ++i) m_acc.row_slot[i] = M + i;
+
+            strata::kernels::SlotQsaPtrs* qrow = h_mtp_qsa_ring_ + (size_t) rslot * (size_t) (2 * strata::kernels::kMtpBatchMaxM);
+            auto fill_slot_qsa = [&](strata::kernels::SlotQsaPtrs& dst, const QsaState& src) {
+                dst = strata::kernels::SlotQsaPtrs{};
+                dst.attn_pools = qsa_attn_pools(src);
+                dst.map = src.map;
+                dst.host = src.host;
+                dst.max_cells = src.max_cells;
+                dst.kv_mode = src.kv_mode;
+            };
+            for (int c = 0; c < M; ++c) {
+                if (c < n_cu) fill_slot_qsa(qrow[c], *states_cu[c]);
+                else qrow[c] = bm_sentinel_qsa_;  // permanent valid zeroed sentinel page on drafter device
+            }
+            for (int i = 0; i < M; ++i) {
+                if (i < chunk) fill_slot_qsa(qrow[M + i], *states_acc[i]);
+                else qrow[M + i] = bm_sentinel_qsa_;  // never nullptr or stale slot ptr
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (cudaMemcpyAsync(d_mtp_meta_, &mm, sizeof(mm), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+                cudaMemcpyAsync(d_mtp_step_meta_cu_, &m_cu, sizeof(m_cu), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+                cudaMemcpyAsync(d_mtp_step_meta_acc_, &m_acc, sizeof(m_acc), cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+                cudaMemcpyAsync(d_mtp_qsa_table_, qrow, (size_t) (2 * M) * sizeof(strata::kernels::SlotQsaPtrs),
+                                cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                err = std::string("mtp batch: indirect meta upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } else {
+#endif
         std::vector<uintptr_t> key;
         key.reserve((size_t) (2 + n_cu + chunk));
         key.push_back((uintptr_t) n_cu);
@@ -4267,10 +4610,8 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         for (int c = 0; c < n_cu; ++c) key.push_back((uintptr_t) states_cu[c]);
         for (int i = 0; i < chunk; ++i) key.push_back((uintptr_t) states_acc[i]);
 
-        cudaGraphExec_t exec = nullptr;
         if (!capture_batch_slots(key, n_cu, states_cu, chunk, states_acc, exec, err)) return false;
 
-        const Clock::time_point t0 = Clock::now();
         for (int c = 0; c < n_cu; ++c) {
             const BatchSlotDraft& it = items[cu_items[c]];
             h_bm_tok_[c] = it.tokens[0];
@@ -4301,6 +4642,9 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 return false;
             }
         }
+#ifdef STRATA_Q4_OPT
+        }
+#endif
         if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
             err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -4430,14 +4774,18 @@ bool MtpDrafter::ensure_quad_buffers(std::string& err) {
     auto cleanup = [&]() {
         if (q4_quad_arena_) { cudaFree(q4_quad_arena_); q4_quad_arena_ = nullptr; }
         if (d_quad_ctrl_) { cudaFree(d_quad_ctrl_); d_quad_ctrl_ = nullptr; }
-        if (h_quad_ctrl_ring_) { cudaFreeHost(h_quad_ctrl_ring_); h_quad_ctrl_ring_ = nullptr; }
-        if (h_q4_step_) { cudaFreeHost(h_q4_step_); h_q4_step_ = m_q4_step_ = nullptr; }
-        if (h_q4_pos_) { cudaFreeHost(h_q4_pos_); h_q4_pos_ = m_q4_pos_ = nullptr; }
-        if (h_q4_row_) { cudaFreeHost(h_q4_row_); h_q4_row_ = m_q4_row_ = nullptr; }
+        if (h_quad_ctrl_ring_) { strata::core::PinnedPool::global().free_or_cuda_free(h_quad_ctrl_ring_); h_quad_ctrl_ring_ = nullptr; }
+        if (h_q4_step_) { strata::core::PinnedPool::global().free_or_cuda_free(h_q4_step_); h_q4_step_ = m_q4_step_ = nullptr; }
+        if (h_q4_pos_) { strata::core::PinnedPool::global().free_or_cuda_free(h_q4_pos_); h_q4_pos_ = m_q4_pos_ = nullptr; }
+        if (h_q4_row_) { strata::core::PinnedPool::global().free_or_cuda_free(h_q4_row_); h_q4_row_ = m_q4_row_ = nullptr; }
     };
 
+    const cudaError_t hqc_err =
+        strata::core::qwen4_batch_group_graphs_enabled()
+            ? strata::core::PinnedPool::global().alloc((void**) &h_quad_ctrl_ring_, ctrl_ring_bytes, cudaHostAllocMapped | cudaHostAllocPortable)
+            : cudaMallocHost(&h_quad_ctrl_ring_, ctrl_ring_bytes);
     const bool ok_ctrl = cudaMalloc(&d_quad_ctrl_, sizeof(strata::kernels::QuadChainCtrl)) == cudaSuccess &&
-                         cudaMallocHost(&h_quad_ctrl_ring_, ctrl_ring_bytes) == cudaSuccess;
+                         hqc_err == cudaSuccess;
     const bool ok_map = ok_ctrl &&
                         mapped((size_t) (kQuadSlots * kMaxSteps * 4 * 4 + 64), (void**) &h_q4_step_, (void**) &m_q4_step_) &&
                         mapped((size_t) (kQuadSlots * kMaxSteps * NH * 4 + 64), (void**) &h_q4_pos_, (void**) &m_q4_pos_) &&

@@ -212,13 +212,17 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
 template <int NE, int K>
 __launch_bounds__(256, 1)
 __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                  int n_tok) {
+                                  int n_tok, const int32_t* __restrict__ d_active_S, int row_off) {
     static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
     constexpr int V = NE / 32;
     const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
     if (tk >= n_tok) return;
     logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
     const int lane = threadIdx.x;
+    if (d_active_S != nullptr && (row_off + tk) >= *d_active_S) {
+        if (lane < K) { ids[lane] = -1; weights[lane] = 0.0f; }
+        return;
+    }
     float values[V];
 #pragma unroll
     for (int i = 0; i < V; ++i) {
@@ -304,12 +308,13 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 #ifdef STRATA_Q4_OPT
-void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
+void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream,
+                               const int32_t* d_active_S, int row_off) {
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
         !valid(weights, (size_t) n_tok * 8 * 4))
         throw std::invalid_argument("native_router_topk_logits: a stream and aligned [n,256] / [n,8] buffers");
     route_topk_logits<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, n_tok);
+        logits, ids, weights, n_tok, d_active_S, row_off);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
