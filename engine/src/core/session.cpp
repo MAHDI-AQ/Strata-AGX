@@ -55,8 +55,14 @@ static uint64_t ple_hist_bytes() {
     return (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float);
 }
 
+#ifdef STRATA_Q4_OPT
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
+                       bool share_rope, bool slim_serve_scratch, bool slim_block_scratch,
+                       const std::shared_ptr<SharedKvArena>& shared_arena) {
+#else
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
                        bool share_rope, bool slim_serve_scratch, bool slim_block_scratch) {
+#endif
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
@@ -79,8 +85,14 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
         n += align_up((uint64_t) gdn_n * sizeof(int32_t), SESSION_STATE_ALIGN);
 #endif
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
+#ifdef STRATA_Q4_OPT
+    const bool ext_kv = (shared_arena != nullptr);
+    if (g.n_qsa_layers() > 0)
+        n += qsa_state_bytes(g, max_cells, !share_rope, 0, ext_kv) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, ext_kv);
+#else
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, !share_rope) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
+#endif
     if (!slim_serve_scratch) {
         n += qsa_buffers_bytes(g, max_cells);
         n += moe_buffers_bytes(g, k);
@@ -90,9 +102,16 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
+#ifdef STRATA_Q4_OPT
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                      int64_t layer_lo, int64_t layer_hi, const QsaState* external_rope,
+                      bool slim_serve_scratch, bool slim_block_scratch,
+                      const std::shared_ptr<SharedKvArena>& shared_arena) {
+#else
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo, int64_t layer_hi, const QsaState* external_rope,
                       bool slim_serve_scratch, bool slim_block_scratch) {
+#endif
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -144,8 +163,15 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
+#ifdef STRATA_Q4_OPT
+    const bool ext_kv = (shared_arena != nullptr);
+    s.shared_kv.reset();
+    const uint64_t first = qsa_state_bytes(g, max_cells, external_rope == nullptr, 0, ext_kv);
+    const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, ext_kv);
+#else
     const uint64_t first = qsa_state_bytes(g, max_cells, external_rope == nullptr);
     const uint64_t rest = qsa_state_bytes(g, max_cells, false);
+#endif
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
@@ -163,11 +189,24 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
+#ifdef STRATA_Q4_OPT
+    std::shared_ptr<SharedKvBinding> binding;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
+                           s.qsa_states[s.qsa_ord0 + j],
+                           j == 0 ? external_rope : &s.qsa_states[s.qsa_ord0], 0,
+                           ext_kv ? shared_arena : nullptr, ext_kv ? &binding : nullptr,
+                           ext_kv ? (int32_t) j : -1) == 0)
+            return 0;
+    }
+    s.shared_kv = binding;
+#else
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
                            s.qsa_states[s.qsa_ord0 + j],
                            j == 0 ? external_rope : &s.qsa_states[s.qsa_ord0]) == 0)
             return 0;
+#endif
     if (!slim_serve_scratch) {
         qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
         s.moe_arena = take(moe_buffers_bytes(g, k));

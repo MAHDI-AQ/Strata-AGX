@@ -34,13 +34,30 @@ struct QsaScoreRows {
     int n = 0;
     bool pooled_fp16 = false;
 };
+#ifdef STRATA_Q4_OPT
+struct QsaScoreRowsPaged {
+    const float* pooled[8] = {};
+    const float* dead[8] = {};
+    const int32_t* page_table[8] = {};
+    int n = 0;
+    bool pooled_fp16 = false;
+};
+void qsa_block_scores_rows_paged(const QsaScoreRowsPaged& rows, const float* q_idx, const int32_t* steps, int64_t nq,
+                                 int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+#endif
 /// qsa_block_scores for up to 8 queries of DIFFERENT sequences in one launch (the multi kernel, per query its own
 /// keys; the same arithmetic in the same order: bit-identical scores).
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+#ifdef STRATA_Q4_OPT
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
-                      int64_t active_blocks = -1, bool pooled_fp16 = false);   ///< perf-review C-1: > 0 launches only this many blocks (the
+                      int64_t active_blocks = -1, bool pooled_fp16 = false, const int32_t* page_table = nullptr);
+#else
+void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                      int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                      int64_t active_blocks = -1, bool pooled_fp16 = false);
+#endif   ///< perf-review C-1: > 0 launches only this many blocks (the
                                                      ///< batch's largest n_bid + 1; not for a captured graph)
 
 /// qsa_block_scores for `nq` queries of different slots, query i scoring its own slot's keys (pooled[i], dead[i]; host
@@ -110,9 +127,15 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 /// qsa_block_scores.
 void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch);
+#ifdef STRATA_Q4_OPT
+void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           bool pooled_fp16 = false, const int32_t* page_table = nullptr);
+#else
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
                            bool pooled_fp16 = false);
+#endif
 /// Device ints a qsa_block_topk_long call of `nq` queries may use as multi_scratch (0 on a build without the multi-CTA
 /// path: pass null).
 int64_t qsa_topk_multi_scratch_ints(int64_t nq);
@@ -147,9 +170,15 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 
+#ifdef STRATA_Q4_OPT
+void qsa_block_scores_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,
+                           const int32_t* steps, int64_t cap_S, int cap_runs, int64_t max_blocks, const QsaShapes& s,
+                           float* scores, void* stream, bool pooled_fp16, bool pooled_paged = false);
+#else
 void qsa_block_scores_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,
                            const int32_t* steps, int64_t cap_S, int cap_runs, int64_t max_blocks, const QsaShapes& s,
                            float* scores, void* stream, bool pooled_fp16);
+#endif
 bool qsa_select_long_meta_on();     ///< STRATA_SELECT_LONG_META=1 (CUDA opt-in; HIP: false)
 void qsa_block_topk_meta(const BatchStepMeta* meta, const float* scores, const int32_t* steps, int64_t cap_S,
                          int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids, void* stream);

@@ -82,6 +82,14 @@ __device__ __forceinline__ float load_pooled_f1(const float* p, size_t f1_idx) {
     if constexpr (!FP16) return p[f1_idx];
     else return __half2float(reinterpret_cast<const __half*>(p)[f1_idx]);
 }
+#ifdef STRATA_Q4_OPT
+template <bool FP16>
+__device__ __forceinline__ float4 load_pooled_f4_paged(const float* p, const int32_t* page_table, int64_t b, int lane) {
+    const int32_t pb = page_table ? page_table[b] : (int32_t) b;
+    if (pb < 0) return make_float4(0.f, 0.f, 0.f, 0.f);
+    return load_pooled_f4<FP16>(p, (size_t) pb * (IDX_DIM / 4) + lane);
+}
+#endif
 constexpr int TOPK_T = 256;
 
 __device__ __forceinline__ uint32_t order_key(float s) {
@@ -2517,6 +2525,145 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_tiled_ker
 
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
 // single-query call of block_scores_multi_kernel (qsa_block_scores_slots).
+#ifdef STRATA_Q4_OPT
+template <bool FP16 = false>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_paged_kernel(
+    const float* __restrict__ pooled, const int32_t* __restrict__ page_table,
+    const float* __restrict__ dead, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ steps, int64_t max_blocks, float* __restrict__ out) {
+    const int64_t qi = blockIdx.y;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
+    const int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
+    if (b > n_bid || b >= max_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const float4 k4 = (b == n_bid) ? *reinterpret_cast<const float4*>(dead + lane * 4)
+                                   : load_pooled_f4_paged<FP16>(pooled, page_table, b, lane);
+    const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+        float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        score += d > 0.0f ? d : 0.0f;
+    }
+    if (lane == 0) {
+        if (b == n_bid && n_kv % R != 0) score += 1e9f;
+        out[qi * max_blocks + b] = score;
+    }
+}
+
+template <bool FP16 = false, bool OWN_ROWS = false>
+__device__ __forceinline__ void block_scores_multi_paged_body(
+    const float* __restrict__ pooled, const int32_t* __restrict__ page_table,
+    const float* __restrict__ dead, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+    float* __restrict__ out, bool early_exit,
+    const float* const* __restrict__ s_pooled_sm,
+    const float* const* __restrict__ s_dead_sm,
+    const int32_t* const* __restrict__ s_pt_sm) {
+    __shared__ __align__(16) float qs[MQ * IDX_HEADS * IDX_DIM];
+    __shared__ int64_t s_nkv[MQ], s_nbid[MQ];
+    if (!early_exit)
+        for (int i = threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_idx[i];
+    if (threadIdx.x < nq) {
+        s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
+        s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
+    }
+    __syncthreads();
+    int64_t top = 0;
+    for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
+    if (early_exit) {
+        if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;
+        for (int i = threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_idx[i];
+        __syncthreads();
+    }
+    const int lane = threadIdx.x & 31;
+    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+    for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
+        const float4 kp = (OWN_ROWS || b >= top) ? make_float4(0.f, 0.f, 0.f, 0.f)
+                                                 : load_pooled_f4_paged<FP16>(pooled, page_table, b, lane);
+        const float4 kd = OWN_ROWS ? make_float4(0.f, 0.f, 0.f, 0.f) : *reinterpret_cast<const float4*>(dead + lane * 4);
+        for (int qi = 0; qi < nq; ++qi) {
+            const int64_t n_bid = s_nbid[qi];
+            if (b > n_bid) continue;
+            const float4 k4 = !OWN_ROWS ? ((b == n_bid) ? kd : kp)
+                            : (b == n_bid) ? *reinterpret_cast<const float4*>(s_dead_sm[qi] + lane * 4)
+                                           : load_pooled_f4_paged<FP16>(s_pooled_sm[qi], s_pt_sm[qi], b, lane);
+            const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
+            float score = 0.0f;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+                float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                score += d > 0.0f ? d : 0.0f;
+            }
+            if (lane == 0) {
+                if (b == n_bid && s_nkv[qi] % R != 0) score += 1e9f;
+                out[qi * max_blocks + b] = score;
+            }
+        }
+    }
+}
+
+template <bool FP16 = false>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_paged_kernel(
+    const float* __restrict__ pooled, const int32_t* __restrict__ page_table,
+    const float* __restrict__ dead, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+    float* __restrict__ out, bool early_exit) {
+    block_scores_multi_paged_body<FP16, false>(pooled, page_table, dead, q_idx, steps, nq, max_blocks, out, early_exit,
+                                               nullptr, nullptr, nullptr);
+}
+
+template <bool FP16 = false>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_paged_kernel(
+    QsaScoreRowsPaged srow, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
+    float* __restrict__ out, bool early_exit) {
+    __shared__ const float* sm_pooled[MQ];
+    __shared__ const float* sm_dead[MQ];
+    __shared__ const int32_t* sm_pt[MQ];
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int i = 0; i < MQ; ++i) {
+            sm_pooled[i] = srow.pooled[i];
+            sm_dead[i] = srow.dead[i];
+            sm_pt[i] = srow.page_table[i];
+        }
+    }
+    __syncthreads();
+    block_scores_multi_paged_body<FP16, true>(nullptr, nullptr, nullptr, q_idx, steps, nq, max_blocks, out, early_exit,
+                                              sm_pooled, sm_dead, sm_pt);
+}
+
+template <bool FP16 = false>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_runs_meta_paged_kernel(
+    const BatchStepMeta* __restrict__ meta, const SlotQsaPtrs* __restrict__ slot_qsa,
+    const float* __restrict__ q_idx, const int32_t* __restrict__ steps, int64_t max_blocks,
+    float* __restrict__ out, bool early_exit) {
+    const int r = blockIdx.y;
+    if (r >= meta->n_runs) return;
+    const int first = meta->run_first[r];
+    const int ntok = meta->run_ntok[r];
+    const SlotQsaPtrs& sq = slot_qsa[meta->row_slot[first]];
+    const int32_t* pt = sq.idx_pooled_paged ? sq.attn_pools.page_table : nullptr;
+    for (int off = 0; off < ntok; off += MQ) {
+        const int m = ntok - off < MQ ? (ntok - off) : MQ;
+        block_scores_multi_paged_body<FP16, false>(sq.idx_pooled, pt, sq.idx_dead,
+                                                   q_idx + (size_t) (first + off) * IDX_HEADS * IDX_DIM,
+                                                   steps + (size_t) (first + off) * kStepCount, m, max_blocks,
+                                                   out + (size_t) (first + off) * max_blocks, early_exit,
+                                                   nullptr, nullptr, nullptr);
+        if (off + MQ < ntok) __syncthreads();
+    }
+}
+#endif
+
 template <bool FP16 = false>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_runs_meta_kernel(
     const BatchStepMeta* __restrict__ meta, const SlotQsaPtrs* __restrict__ slot_qsa,
@@ -3738,12 +3885,42 @@ bool scores_halve_on() {
 
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+#ifdef STRATA_Q4_OPT
+                      bool pooled_fp16, const int32_t* page_table) {
+#else
                       bool pooled_fp16) {
+#endif
     if (nq <= 0) return;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535) {
         std::fprintf(stderr, "qsa_block_scores: unsupported indexer geometry\n");
         std::exit(1);
     }
+#ifdef STRATA_Q4_OPT
+    if (page_table != nullptr) {
+        if (scores_multi_on() && nq <= MQ && active_blocks <= 0) {
+            if (pooled_fp16)
+                block_scores_multi_paged_kernel<true><<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+                    pooled, page_table, dead, q_idx, steps, (int) nq, max_blocks, scores, scores_early_exit());
+            else
+                block_scores_multi_paged_kernel<false><<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+                    pooled, page_table, dead, q_idx, steps, (int) nq, max_blocks, scores, scores_early_exit());
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores multi paged: %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return;
+        }
+        const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+        const dim3 grid((unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), (unsigned) nq);
+        if (pooled_fp16)
+            block_scores_paged_kernel<true><<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+                pooled, page_table, dead, q_idx, steps, max_blocks, scores);
+        else
+            block_scores_paged_kernel<false><<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+                pooled, page_table, dead, q_idx, steps, max_blocks, scores);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores paged: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+#endif
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
     if (scores_multi_on() && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
         // QSAROWS: STRATA_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel for calls of up to 4 queries - the same bits
@@ -3876,6 +4053,7 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
         std::fprintf(stderr, "qsa_block_scores_rows: unsupported geometry\n");
         std::exit(1);
     }
+
     static const bool rows_runs_on = [] {
         const char* v = std::getenv("STRATA_QSA_ROWS_RUNS");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -3910,6 +4088,25 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
+#ifdef STRATA_Q4_OPT
+void qsa_block_scores_rows_paged(const QsaScoreRowsPaged& rows, const float* q_idx, const int32_t* steps, int64_t nq,
+                                 int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
+    if (nq <= 0) return;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > MQ || rows.n != nq) {
+        std::fprintf(stderr, "qsa_block_scores_rows_paged: unsupported geometry\n");
+        std::exit(1);
+    }
+    static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
+    if (rows.pooled_fp16)
+        block_scores_rows_paged_kernel<true><<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+            rows, q_idx, steps, (int) nq, max_blocks, scores, early);
+    else
+        block_scores_rows_paged_kernel<false><<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+            rows, q_idx, steps, (int) nq, max_blocks, scores, early);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_rows_paged: %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
+#endif
 
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
@@ -5037,7 +5234,17 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
 
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+#ifdef STRATA_Q4_OPT
+                           bool pooled_fp16, const int32_t* page_table) {
+#else
                            bool pooled_fp16) {
+#endif
+#ifdef STRATA_Q4_OPT
+    if (page_table != nullptr) {
+        qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks, pooled_fp16, page_table);
+        return;
+    }
+#endif
 #if !defined(__HIPCC__)
     if (nq > 0 && s.idx_dim == IDX_DIM && s.idx_n_head == IDX_HEADS && s.idx_block == R && scores_multi_on() &&
         nq <= MQ && active_blocks <= 0 &&
@@ -5804,12 +6011,32 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 
 void qsa_block_scores_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,
                            const int32_t* steps, int64_t cap_S, int cap_runs, int64_t max_blocks, const QsaShapes& s,
+#ifdef STRATA_Q4_OPT
+                           float* scores, void* stream, bool pooled_fp16, bool pooled_paged) {
+#else
                            float* scores, void* stream, bool pooled_fp16) {
+#endif
     if (cap_runs <= 0 || !meta || !slot_qsa) return;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
         std::fprintf(stderr, "qsa_block_scores_meta: unsupported geometry\n");
         std::exit(1);
     }
+#ifdef STRATA_Q4_OPT
+    if (pooled_paged) {
+        const dim3 grid(256u, (unsigned) cap_runs);
+        const cudaStream_t st = (cudaStream_t) stream;
+        const bool early = scores_early_exit();
+        if (pooled_fp16)
+            block_scores_runs_meta_paged_kernel<true><<<grid, SCORE_WARPS * 32, 0, st>>>(
+                meta, slot_qsa, q_idx, steps, max_blocks, scores, early);
+        else
+            block_scores_runs_meta_paged_kernel<false><<<grid, SCORE_WARPS * 32, 0, st>>>(
+                meta, slot_qsa, q_idx, steps, max_blocks, scores, early);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_meta paged: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+#endif
     static const int run_share = [] {
         const char* v = std::getenv("STRATA_QSA_SCORES_META_RUN_SHARE");
         return v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;

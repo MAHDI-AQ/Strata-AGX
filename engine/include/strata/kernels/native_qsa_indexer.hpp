@@ -81,6 +81,9 @@ struct QsaIndexerLayers {
     float* pooled[kMax] = {};
     int32_t* block_pos[kMax] = {};
     bool pooled_fp16 = false;
+#ifdef STRATA_Q4_OPT
+    const int32_t* page_table = nullptr;
+#endif
 };
 
 void copy_f32_to_f16(const float* src, void* dst, int64_t n, void* stream);

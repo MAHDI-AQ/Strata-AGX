@@ -44,6 +44,9 @@
 #include <functional>
 
 #include "strata/core/vmm.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/shared_kv_pool.hpp"
+#endif
 #include <cstdlib>
 #include <cstddef>
 #include <cstdint>
@@ -262,6 +265,11 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+#ifdef STRATA_Q4_OPT
+    /// Opt-in Shared Paged KV Pool: non-null when this state shares physical pages + co-paged idx_pooled.
+    std::shared_ptr<SharedKvBinding> shared_kv;
+    int32_t shared_kv_layer_idx = -1;
+#endif
     strata::kernels::KvHostPools host;
     /// K21 host-KV trim (4C): the single host allocation behind `host` (kv_host_alloc), tracked so an idle dead
     /// session can give its pinned RAM back.  host_registered: pinned with cudaHostRegister over an anonymous mmap
@@ -319,7 +327,12 @@ struct QsaState {
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
+#ifdef STRATA_Q4_OPT
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
+                         bool shared_kv_ext = false);
+#else
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
+#endif
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
@@ -366,8 +379,16 @@ inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
+#ifdef STRATA_Q4_OPT
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
+                        const std::shared_ptr<SharedKvArena>& shared_arena = nullptr,
+                        std::shared_ptr<SharedKvBinding>* shared_binding = nullptr,
+                        int32_t shared_layer_idx = -1);
+#else
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+#endif
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
