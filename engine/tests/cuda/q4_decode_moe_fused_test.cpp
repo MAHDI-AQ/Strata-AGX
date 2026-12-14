@@ -244,8 +244,27 @@ std::vector<float> run_fused(const ExpertPool& pool, int E, int64_t rows, const 
     return out;
 }
 
+std::vector<float> run_fused_batch(const ExpertPool& pool, int E, int64_t rows, const void* scratch, const void* xa,
+                                   const uint16_t* x16_dev, const int32_t* src_dev, void* ha16, size_t h16_bytes,
+                                   float* dm_dev, cudaStream_t s) {
+    ck(cudaMemsetAsync(dm_dev, 0, (size_t) rows * N * sizeof(float), s), "fused_b zero dm");
+    fused::p1a_input(x16_dev, h16_bytes);
+    for (int e0 = 0; e0 < E; e0 += fused::kMaxBatch) {
+        fused::Batch b;
+        b.e0 = e0;
+        b.e1 = std::min(E, e0 + fused::kMaxBatch);
+        for (int e = b.e0; e < b.e1; ++e) b.blob[e - b.e0] = pool.ptrs[(size_t) e];
+        fused::experts_native(b, pool.geo, E, rows, scratch, xa, src_dev, ha16, dm_dev, s);
+    }
+    fused::p1a_input(nullptr, 0);
+    ck(cudaStreamSynchronize(s), "fused_b sync");
+    std::vector<float> out((size_t) rows * N);
+    ck(cudaMemcpy(out.data(), dm_dev, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "fused_b d2h");
+    return out;
+}
+
 void verify_case(const Pair& pr, const ExpertPool& pool, int T, int E, const std::vector<int32_t>& ids,
-                 const char* label, std::mt19937& rng, pf::Gemm& gemm, cudaStream_t s, bool check_invariance) {
+                 const char* label, std::mt19937& rng, pf::Gemm& gemm, cudaStream_t s, bool check_invariance, int sm_ver) {
     const int64_t rows = (int64_t) T * K;
     const std::vector<float> xf = make_x(T, rng, T > 2 ? 1 : -1);
     std::vector<uint16_t> xh(xf.size());
@@ -274,20 +293,56 @@ void verify_case(const Pair& pr, const ExpertPool& pool, int T, int E, const std
     // 1. Unfused dequant+wmma reference
     const std::vector<float> ref = run_dequant_wmma(pr, pool, E, rows, h_off, x16_dev.as<uint16_t>(), src_dev.as<int32_t>(), gemm, s);
 
-    // 2. STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1
+    // 2a. STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1 (Hybrid exact: M in [2,16] 0-ULP HMMA+__fdiv_rn, M==1|M>=17 FMA)
     set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "1");
     const std::vector<float> got = run_fused(pool, E, rows, scratch.p, xa_dev.p, x16_dev.as<uint16_t>(),
                                              src_dev.as<int32_t>(), ha16_dev.p, h16_bytes, dm_dev.as<float>(), s);
     const DiffStats st = compare_vecs(ref, got);
-    std::printf("  [PARITY] %-16s %-14s T=%-3d E=%-3d max_ref=%.2f max_abs=%.3e rel_rms=%.3e nans=%d\n",
-                pr.name, label, T, E, st.max_ref, st.max_abs, st.rel_rms, st.nans);
-    if (st.nans != 0 || st.max_abs > 1e-3) {
-        throw std::runtime_error(std::string("PARITY FAIL: ") + pr.name + " " + label +
-                                 " max_abs=" + std::to_string(st.max_abs) + " nans=" + std::to_string(st.nans));
+    int64_t bit_diff_m2_16 = 0, elems_m2_16 = 0;
+    for (int e = 0; e < E; ++e) {
+        const int m_e = h_off[(size_t) e + 1] - h_off[(size_t) e];
+        if (m_e >= 2 && m_e <= 16) {
+            for (int r = h_off[(size_t) e]; r < h_off[(size_t) e + 1]; ++r) {
+                for (int c = 0; c < N; ++c) {
+                    const size_t idx = (size_t) r * N + c;
+                    uint32_t u0 = 0, u1 = 0;
+                    std::memcpy(&u0, &ref[idx], 4);
+                    std::memcpy(&u1, &got[idx], 4);
+                    if (u0 != u1) ++bit_diff_m2_16;
+                    ++elems_m2_16;
+                }
+            }
+        }
+    }
+    // 2b. STRATA_QWEN4_DECODE_MOE_FUSED_IQ=2 (Pure small-M FMA across all M)
+    set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "2");
+    const std::vector<float> got2 = run_fused(pool, E, rows, scratch.p, xa_dev.p, x16_dev.as<uint16_t>(),
+                                              src_dev.as<int32_t>(), ha16_dev.p, h16_bytes, dm_dev.as<float>(), s);
+    const DiffStats st2 = compare_vecs(ref, got2);
+    std::printf("  [PARITY] %-16s %-14s T=%-3d E=%-3d m1(max=%.2e rms=%.2e m2_16_bdiff=%lld/%lld) m2(max=%.2e rms=%.2e) nans=%d\n",
+                pr.name, label, T, E, st.max_abs, st.rel_rms, (long long) bit_diff_m2_16, (long long) elems_m2_16,
+                st2.max_abs, st2.rel_rms, st.nans + st2.nans);
+    if (st.nans != 0 || st.max_abs > 1e-4 || st.rel_rms > 1e-4) {
+        throw std::runtime_error(std::string("PARITY(m=1) FAIL: ") + pr.name + " " + label +
+                                 " max_abs=" + std::to_string(st.max_abs) + " rms=" + std::to_string(st.rel_rms));
+    }
+    if (sm_ver == 89 && bit_diff_m2_16 != 0) {
+        throw std::runtime_error(std::string("0-ULP M in [2,16] FAIL: ") + pr.name + " " + label +
+                                 " bit_diff=" + std::to_string(bit_diff_m2_16));
+    }
+    if (st2.nans != 0 || st2.max_abs > 3e-4 || st2.rel_rms > 2e-4) {
+        throw std::runtime_error(std::string("PARITY(m=2) FAIL: ") + pr.name + " " + label +
+                                 " max_abs=" + std::to_string(st2.max_abs) + " rms=" + std::to_string(st2.rel_rms));
     }
 
-    // 3. Byte-identical default=0 invariance check
+    // 3. Batch (fz_staged) overload bit-exactness + default=0 invariance check
     if (check_invariance) {
+        set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", "1");
+        const std::vector<float> got_b = run_fused_batch(pool, E, rows, scratch.p, xa_dev.p, x16_dev.as<uint16_t>(),
+                                                         src_dev.as<int32_t>(), ha16_dev.p, h16_bytes, dm_dev.as<float>(), s);
+        if (std::memcmp(got.data(), got_b.data(), got.size() * sizeof(float)) != 0) {
+            throw std::runtime_error(std::string("BATCH-OVERLOAD FAIL: Batch != WideBatch on ") + pr.name);
+        }
         set_env_s("STRATA_QWEN4_DECODE_MOE_FUSED_IQ", nullptr);
         const std::vector<float> base_unset = run_fused(pool, E, rows, scratch.p, xa_dev.p, x16_dev.as<uint16_t>(),
                                                         src_dev.as<int32_t>(), ha16_dev.p, h16_bytes, dm_dev.as<float>(), s);
@@ -311,9 +366,9 @@ void run_bench(pf::Gemm& gemm, cudaStream_t s) {
     const int E = 256;
     std::mt19937 rng(4242);
     ExpertPool pool(pr, E, 0, rng);
-    const int Ts[] = {1, 4, 8, 16, 32, 64, 115, 128, 200, 255};
+    const int Ts[] = {1, 4, 8, 16, 32, 64, 75, 96, 115, 128, 160, 200};
     std::printf("\n=== Benchmark: IQ3_XXS/IQ3_XXS (E=256, K=%d, N=%d, FF=%d) ===\n", K, N, FF);
-    std::printf("  %-5s  %-11s  %-11s  %-11s  %-10s  %-10s\n", "T", "deq+wmma", "f16a(m=0)", "smallm(m=4)", "vs_wmma", "vs_f16a");
+    std::printf("  %-5s  %-10s  %-10s  %-10s  %-10s  %-9s  %-9s\n", "T", "deq+wmma", "f16a(0)", "hyb(=1)", "sm(=2)", "hyb/wmma", "sm/wmma");
     cudaEvent_t ea, eb;
     ck(cudaEventCreate(&ea), "ea");
     ck(cudaEventCreate(&eb), "eb");
@@ -391,9 +446,10 @@ void run_bench(pf::Gemm& gemm, cudaStream_t s) {
         };
 
         const float ms_f0 = time_fn([&] { launch_f("0"); });
-        const float ms_sm = time_fn([&] { launch_f("1"); });
-        std::printf("  %-5d  %8.3f ms  %8.3f ms  %8.3f ms  %8.2fx  %8.2fx\n",
-                    T, ms_wmma, ms_f0, ms_sm, ms_wmma / ms_sm, ms_f0 / ms_sm);
+        const float ms_m1 = time_fn([&] { launch_f("1"); });
+        const float ms_m2 = time_fn([&] { launch_f("2"); });
+        std::printf("  %-5d  %7.3f ms  %7.3f ms  %7.3f ms  %7.3f ms  %7.2fx   %7.2fx\n",
+                    T, ms_wmma, ms_f0, ms_m1, ms_m2, ms_wmma / ms_m1, ms_wmma / ms_m2);
     }
     ck(cudaEventDestroy(ea), "da");
     ck(cudaEventDestroy(eb), "db");
@@ -464,14 +520,14 @@ int main(int argc, char** argv) {
                 int T_sk = 0, E_sk = 0;
                 const std::vector<int32_t> ids_sk = make_skewed_ids(T_sk, E_sk);
                 ExpertPool pool_sk(pr, E_sk, /*shift=*/2, rng);
-                verify_case(pr, pool_sk, T_sk, E_sk, ids_sk, "skewed+align2", rng, gemm, s, pi == 0);
+                verify_case(pr, pool_sk, T_sk, E_sk, ids_sk, "skewed+align2", rng, gemm, s, pi == 0, prop.major * 10 + prop.minor);
             }
 
             if (sanitizer) {
                 const int E_sm = 16;
                 ExpertPool pool_sm(pr, E_sm, 2, rng);
                 for (int T : {1, 4, 16}) {
-                    verify_case(pr, pool_sm, T, E_sm, make_uniform_ids(T, E_sm, rng), "uniform", rng, gemm, s, false);
+                    verify_case(pr, pool_sm, T, E_sm, make_uniform_ids(T, E_sm, rng), "uniform", rng, gemm, s, false, prop.major * 10 + prop.minor);
                 }
             } else {
                 const int E_full = (pi == 0) ? 256 : 64;
@@ -480,7 +536,7 @@ int main(int argc, char** argv) {
                     ? std::vector<int>{1, 4, 16, 32, 64, 115, 127}
                     : std::vector<int>{1, 16, 64};
                 for (int T : Ts) {
-                    verify_case(pr, pool_full, T, E_full, make_uniform_ids(T, E_full, rng), "uniform", rng, gemm, s, pi == 0 && T == 16);
+                    verify_case(pr, pool_full, T, E_full, make_uniform_ids(T, E_full, rng), "uniform", rng, gemm, s, pi == 0 && T == 16, prop.major * 10 + prop.minor);
                 }
             }
         }

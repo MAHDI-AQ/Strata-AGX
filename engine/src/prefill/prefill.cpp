@@ -901,7 +901,9 @@ inline int64_t pf_micro_chunk_active_size() {
 #ifdef STRATA_Q4_OPT
 inline bool decode_moe_fused_iq_enabled() {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    return strata::core::q4_opt_enabled() && env_exactly_1("STRATA_QWEN4_DECODE_MOE_FUSED_IQ");
+    if (!strata::core::q4_opt_enabled()) return false;
+    const char* v = std::getenv("STRATA_QWEN4_DECODE_MOE_FUSED_IQ");
+    return v != nullptr && (v[0] == '1' || v[0] == '2') && v[1] == '\0';
 #else
     return false;
 #endif
