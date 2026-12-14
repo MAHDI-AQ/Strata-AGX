@@ -10,6 +10,13 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 #include "strata/core/conversation_snapshot.hpp"
@@ -1200,6 +1207,551 @@ bool check_pf8_micro_chunk_0ulp(cudaStream_t st, const char* label) {
     return pass;
 }
 
+
+bool check_async_ring_wins_0ulp(cudaStream_t st, const char* label) {
+    bool all_ok = true;
+    auto set_env = [](const char* k, const char* v) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    };
+
+    // 1. Env parsing & default-0 contract
+    const char* prev_ring_raw = std::getenv("STRATA_QWEN4_PF_ASYNC_RING_WINS");
+    const bool had_ring = prev_ring_raw != nullptr;
+    const std::string prev_ring = had_ring ? prev_ring_raw : "";
+    set_env("STRATA_QWEN4_PF_ASYNC_RING_WINS", nullptr);
+    all_ok &= (strata::prefill::Prefill::pf_async_ring_wins_env() == 0);
+    set_env("STRATA_QWEN4_PF_ASYNC_RING_WINS", "0");
+    all_ok &= (strata::prefill::Prefill::pf_async_ring_wins_env() == 0);
+    set_env("STRATA_QWEN4_PF_ASYNC_RING_WINS", "1");
+    all_ok &= (strata::prefill::Prefill::pf_async_ring_wins_env() == 0);
+    set_env("STRATA_QWEN4_PF_ASYNC_RING_WINS", "abc");
+    all_ok &= (strata::prefill::Prefill::pf_async_ring_wins_env() == 0);
+    set_env("STRATA_QWEN4_PF_ASYNC_RING_WINS", "2");
+    all_ok &= (strata::prefill::Prefill::pf_async_ring_wins_env() == 2);
+    set_env("STRATA_QWEN4_PF_ASYNC_RING_WINS", "3");
+    all_ok &= (strata::prefill::Prefill::pf_async_ring_wins_env() == 3);
+    set_env("STRATA_QWEN4_PF_ASYNC_RING_WINS", "4");
+    all_ok &= (strata::prefill::Prefill::pf_async_ring_wins_env() == 4);
+    set_env("STRATA_QWEN4_PF_ASYNC_RING_WINS", "8");
+    all_ok &= (strata::prefill::Prefill::pf_async_ring_wins_env() == strata::prefill::Prefill::kMaxAsyncRingWins);
+    set_env("STRATA_QWEN4_PF_ASYNC_RING_WINS", had_ring ? prev_ring.c_str() : nullptr);
+
+    // 2. Pinned host ring budget clamping (<= 128 MiB/stage invariant)
+    constexpr int64_t kD = 8192;
+    constexpr int64_t kMicroT = 2048;
+    const size_t q8_row_b = strata::kernels::cuda::handoff_q8_row_bytes(kD);
+    const size_t q8_2k_b = (size_t) kMicroT * q8_row_b;             // ~17.0 MiB
+    const size_t q8_4k_b = (size_t) (2 * kMicroT) * q8_row_b;       // ~34.0 MiB
+    const size_t bf16_2k_b = (size_t) kMicroT * kD * sizeof(uint16_t);     // 32.0 MiB
+    const size_t bf16_4k_b = (size_t) (2 * kMicroT) * kD * sizeof(uint16_t); // 64.0 MiB
+    const size_t over_b = (size_t(65) << 20);
+    all_ok &= (strata::prefill::Prefill::resolve_pf_async_ring_wins(0, q8_2k_b) == 0);
+    all_ok &= (strata::prefill::Prefill::resolve_pf_async_ring_wins(1, q8_2k_b) == 0);
+    all_ok &= (strata::prefill::Prefill::resolve_pf_async_ring_wins(2, q8_2k_b) == 2);
+    all_ok &= (strata::prefill::Prefill::resolve_pf_async_ring_wins(3, q8_2k_b) == 3);
+    all_ok &= (strata::prefill::Prefill::resolve_pf_async_ring_wins(4, q8_2k_b) == 4);
+    all_ok &= (strata::prefill::Prefill::resolve_pf_async_ring_wins(4, q8_4k_b) == 3);
+    all_ok &= (strata::prefill::Prefill::resolve_pf_async_ring_wins(4, bf16_2k_b) == 4);
+    all_ok &= (strata::prefill::Prefill::resolve_pf_async_ring_wins(4, bf16_4k_b) == 2);
+    all_ok &= (strata::prefill::Prefill::resolve_pf_async_ring_wins(2, over_b) == 0);
+    all_ok &= (4 * q8_2k_b <= strata::prefill::Prefill::kMaxAsyncRingPinnedBytes);
+    all_ok &= (4 * bf16_2k_b <= strata::prefill::Prefill::kMaxAsyncRingPinnedBytes);
+
+    // 3. Multi-stage (4 PP4 stages, 3 hops), multi-thread FIFO worker stress parity:
+    //    - Exercises 4 independent stage compute streams + 3 D2H side streams + 3 H2D side streams
+    //    - Exercises hp=4 piecewise D2H->H2D producer-side prefetch + sub-sliced send/host/recv buffers
+    //    - Exercises W=2, 3, 4 wrap-around across 6 x 256-tok sub-sliced chunks + 1 x 512-tok full-size chunk
+    //      (dynamic W=4 -> W=2 transition) + 1 x 58-tok tail chunk (Q8_0 ring -> BF16 non-ring aliased buffer transition!)
+    //    - Verifies 0-ULP bit-exact match vs single-stream synchronous reference for both Q8_0+tail and BF16+tail.
+    constexpr int kStages = 4;
+    constexpr int kHops = kStages - 1;
+    constexpr int kPieces = 4;
+    constexpr int64_t kCapRows = 512;  // represents C=4096 scaled 8x for fast sanitizer runs
+    const std::vector<int64_t> chunk_lens = {256, 256, 256, 256, 256, 256, 512, 58};
+    int64_t total_rows = 0;
+    for (int64_t r : chunk_lens) total_rows += r;
+    const size_t total_elems = (size_t) total_rows * kD;
+
+    std::vector<float> h_in(total_elems);
+    uint32_t rng = 0x51a7a229u;
+    for (size_t i = 0; i < total_elems; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        h_in[i] = ((float) ((int32_t) (rng >> 8) - (1 << 23)) / (float) (1 << 23)) * 11.5f;
+    }
+
+    auto piece_range = [](int64_t n, int hp, int idx, int64_t& r0, int64_t& nr) {
+        const int64_t base = n / hp;
+        const int64_t rem = n % hp;
+        r0 = (int64_t) idx * base + std::min<int64_t>(idx, rem);
+        nr = base + (idx < rem ? 1 : 0);
+    };
+
+    const size_t bf16_row_b = (size_t) kD * sizeof(uint16_t);
+    const size_t base_dev_b = (size_t) kCapRows * bf16_row_b;   // aliased BF16/Q8 send & host cap (>= 2 * 256-row Q8)
+    const size_t q8_full_b = (size_t) kCapRows * q8_row_b;      // full Q8 recv cap (>= 2 * 256-row Q8)
+    const size_t send_half_q8 = (base_dev_b / 2) & ~size_t(255);
+    const size_t host_half_q8 = (base_dev_b / 2) & ~size_t(255);
+    const size_t recv_half_q8 = (q8_full_b / 2) & ~size_t(255);
+    const size_t send_half_bf16 = (base_dev_b / 2) & ~size_t(255);
+    const size_t host_half_bf16 = (base_dev_b / 2) & ~size_t(255);
+    const size_t recv_half_bf16 = (base_dev_b / 2) & ~size_t(255);
+
+    struct FifoWorker {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::packaged_task<bool()>> jobs;
+        bool stop = false;
+        std::thread th;
+        int dev = 0;
+        explicit FifoWorker(int device_id) : dev(device_id) {
+            th = std::thread([this] {
+                (void) cudaSetDevice(dev);
+                for (;;) {
+                    std::packaged_task<bool()> job;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [this] { return stop || !jobs.empty(); });
+                        if (jobs.empty()) return;
+                        job = std::move(jobs.front());
+                        jobs.pop_front();
+                    }
+                    job();
+                }
+            });
+        }
+        std::future<bool> submit(std::packaged_task<bool()> job) {
+            std::future<bool> f = job.get_future();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                jobs.push_back(std::move(job));
+            }
+            cv.notify_one();
+            return f;
+        }
+        ~FifoWorker() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv.notify_one();
+            if (th.joinable()) th.join();
+        }
+    };
+
+    int cur_dev = 0;
+    if (!ok(cudaGetDevice(&cur_dev), "ring get device")) return false;
+
+    float* d_in_all = nullptr;
+    float* d_out_all = nullptr;
+    float* d_stage_R[kStages] = {};
+    uint8_t* d_send_alias[kStages] = {};       // aliased bf16_hand_dev / q8_hand_dev
+    uint8_t* d_recv_in[kStages][2] = {};       // q8_hand_in_dev / q8_hand_in_dev2 (or bf16)
+    uint8_t* h_host_alias[kHops][2] = {};      // aliased bf16_hand[0..1] / q8_hand[0..1]
+    cudaStream_t cs[kStages] = {};
+    cudaStream_t s_d2h[kHops] = {};
+    cudaStream_t s_h2d[kStages] = {};
+    cudaEvent_t ev_pack[kHops][4] = {};
+    cudaEvent_t ev_d2h[kHops][4] = {};
+    cudaEvent_t ev_piece[kHops][4][kPieces] = {};
+    cudaEvent_t ev_h2d_ready[kStages][4] = {};
+    cudaEvent_t ev_h2d_consumed[kStages][4] = {};
+    cudaEvent_t ev_unpack[kStages][4] = {};
+    cudaEvent_t ev_fb_d2h[kHops] = {};
+    cudaEvent_t ev_fb_h2d[kStages] = {};
+
+    auto cleanup = [&]() {
+        for (int s = 0; s < kStages; ++s) {
+            if (cs[s]) (void) cudaStreamSynchronize(cs[s]);
+            if (s_h2d[s]) (void) cudaStreamSynchronize(s_h2d[s]);
+        }
+        for (int h = 0; h < kHops; ++h) {
+            if (s_d2h[h]) (void) cudaStreamSynchronize(s_d2h[h]);
+        }
+        for (int s = 0; s < kStages; ++s) {
+            if (d_stage_R[s]) (void) cudaFree(d_stage_R[s]);
+            if (d_send_alias[s]) (void) cudaFree(d_send_alias[s]);
+            for (int b = 0; b < 2; ++b) if (d_recv_in[s][b]) (void) cudaFree(d_recv_in[s][b]);
+            for (int b = 0; b < 4; ++b) {
+                if (ev_h2d_ready[s][b]) (void) cudaEventDestroy(ev_h2d_ready[s][b]);
+                if (ev_h2d_consumed[s][b]) (void) cudaEventDestroy(ev_h2d_consumed[s][b]);
+                if (ev_unpack[s][b]) (void) cudaEventDestroy(ev_unpack[s][b]);
+            }
+            if (ev_fb_h2d[s]) (void) cudaEventDestroy(ev_fb_h2d[s]);
+            if (cs[s]) (void) cudaStreamDestroy(cs[s]);
+            if (s_h2d[s]) (void) cudaStreamDestroy(s_h2d[s]);
+        }
+        for (int h = 0; h < kHops; ++h) {
+            for (int b = 0; b < 2; ++b) if (h_host_alias[h][b]) (void) cudaFreeHost(h_host_alias[h][b]);
+            for (int b = 0; b < 4; ++b) {
+                if (ev_pack[h][b]) (void) cudaEventDestroy(ev_pack[h][b]);
+                if (ev_d2h[h][b]) (void) cudaEventDestroy(ev_d2h[h][b]);
+                for (int i = 0; i < kPieces; ++i) if (ev_piece[h][b][i]) (void) cudaEventDestroy(ev_piece[h][b][i]);
+            }
+            if (ev_fb_d2h[h]) (void) cudaEventDestroy(ev_fb_d2h[h]);
+            if (s_d2h[h]) (void) cudaStreamDestroy(s_d2h[h]);
+        }
+        if (d_in_all) (void) cudaFree(d_in_all);
+        if (d_out_all) (void) cudaFree(d_out_all);
+    };
+
+    if (!ok(cudaMalloc((void**) &d_in_all, total_elems * sizeof(float)), "ring d_in_all") ||
+        !ok(cudaMalloc((void**) &d_out_all, total_elems * sizeof(float)), "ring d_out_all") ||
+        !ok(cudaMemcpy(d_in_all, h_in.data(), total_elems * sizeof(float), cudaMemcpyHostToDevice), "ring h2d in")) {
+        cleanup();
+        return false;
+    }
+    for (int s = 0; s < kStages; ++s) {
+        if (!ok(cudaStreamCreateWithFlags(&cs[s], cudaStreamNonBlocking), "ring cs") ||
+            !ok(cudaStreamCreateWithFlags(&s_h2d[s], cudaStreamNonBlocking), "ring s_h2d") ||
+            !ok(cudaMalloc((void**) &d_stage_R[s], (size_t) kCapRows * kD * sizeof(float)), "ring stage R") ||
+            !ok(cudaMalloc((void**) &d_send_alias[s], base_dev_b), "ring send_alias") ||
+            !ok(cudaMalloc((void**) &d_recv_in[s][0], base_dev_b), "ring recv0") ||
+            !ok(cudaMalloc((void**) &d_recv_in[s][1], base_dev_b), "ring recv1") ||
+            !ok(cudaEventCreateWithFlags(&ev_fb_h2d[s], cudaEventDisableTiming), "ring fb_h2d")) {
+            cleanup();
+            return false;
+        }
+        for (int b = 0; b < 4; ++b) {
+            if (!ok(cudaEventCreateWithFlags(&ev_h2d_ready[s][b], cudaEventDisableTiming), "ring h2d_ready") ||
+                !ok(cudaEventCreateWithFlags(&ev_h2d_consumed[s][b], cudaEventDisableTiming), "ring h2d_consumed") ||
+                !ok(cudaEventCreateWithFlags(&ev_unpack[s][b], cudaEventDisableTiming), "ring unpack")) {
+                cleanup();
+                return false;
+            }
+        }
+    }
+    for (int h = 0; h < kHops; ++h) {
+        if (!ok(cudaStreamCreateWithFlags(&s_d2h[h], cudaStreamNonBlocking), "ring s_d2h") ||
+            !ok(cudaEventCreateWithFlags(&ev_fb_d2h[h], cudaEventDisableTiming), "ring fb_d2h") ||
+            !ok(cudaHostAlloc((void**) &h_host_alias[h][0], base_dev_b, cudaHostAllocPortable), "ring host0") ||
+            !ok(cudaHostAlloc((void**) &h_host_alias[h][1], base_dev_b, cudaHostAllocPortable), "ring host1")) {
+            cleanup();
+            return false;
+        }
+        for (int b = 0; b < 4; ++b) {
+            if (!ok(cudaEventCreateWithFlags(&ev_pack[h][b], cudaEventDisableTiming), "ring pack") ||
+                !ok(cudaEventCreateWithFlags(&ev_d2h[h][b], cudaEventDisableTiming), "ring d2h")) {
+                cleanup();
+                return false;
+            }
+            for (int i = 0; i < kPieces; ++i) {
+                if (!ok(cudaEventCreateWithFlags(&ev_piece[h][b][i], cudaEventDisableTiming), "ring piece")) {
+                    cleanup();
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Build synchronous single-stream references for (Q8_0 ring + BF16 tail) and (BF16 ring + BF16 tail)
+    auto build_ref = [&](bool mode_q8, std::vector<uint32_t>& ref_u32) -> bool {
+        ref_u32.resize(total_elems);
+        int64_t row_off = 0;
+        for (int64_t T : chunk_lens) {
+            const bool use_q8 = mode_q8 && (T >= 256);
+            if (!ok(cudaMemcpyAsync(d_stage_R[0], d_in_all + (size_t) row_off * kD,
+                                    (size_t) T * kD * sizeof(float), cudaMemcpyDeviceToDevice, st), "ref copy in")) {
+                return false;
+            }
+            for (int hop = 0; hop < kHops; ++hop) {
+                if (use_q8) {
+                    const size_t b = (size_t) T * q8_row_b;
+                    strata::kernels::cuda::pack_activations_q8_0(d_stage_R[0], d_send_alias[0], T * kD, st);
+                    if (!ok(cudaMemcpyAsync(h_host_alias[0][0], d_send_alias[0], b, cudaMemcpyDeviceToHost, st), "ref q8 d2h") ||
+                        !ok(cudaMemcpyAsync(d_recv_in[0][0], h_host_alias[0][0], b, cudaMemcpyHostToDevice, st), "ref q8 h2d")) {
+                        return false;
+                    }
+                    strata::kernels::cuda::unpack_activations_q8_0(d_recv_in[0][0], d_stage_R[0], T * kD, st);
+                } else {
+                    const size_t b = (size_t) T * bf16_row_b;
+                    strata::kernels::cuda::pack_activations_bf16(d_stage_R[0], reinterpret_cast<uint16_t*>(d_send_alias[0]), T * kD, st);
+                    if (!ok(cudaMemcpyAsync(h_host_alias[0][0], d_send_alias[0], b, cudaMemcpyDeviceToHost, st), "ref bf16 d2h") ||
+                        !ok(cudaMemcpyAsync(d_recv_in[0][0], h_host_alias[0][0], b, cudaMemcpyHostToDevice, st), "ref bf16 h2d")) {
+                        return false;
+                    }
+                    strata::kernels::cuda::unpack_activations_bf16(reinterpret_cast<uint16_t*>(d_recv_in[0][0]), d_stage_R[0], T * kD, st);
+                }
+            }
+            if (!ok(cudaMemcpyAsync(d_out_all + (size_t) row_off * kD, d_stage_R[0],
+                                    (size_t) T * kD * sizeof(float), cudaMemcpyDeviceToDevice, st), "ref copy out")) {
+                return false;
+            }
+            row_off += T;
+        }
+        return ok(cudaMemcpyAsync(ref_u32.data(), d_out_all, total_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost, st), "ref read") &&
+               ok(cudaStreamSynchronize(st), "ref sync");
+    };
+
+    std::vector<uint32_t> ref_q8_u32, ref_bf16_u32, got_u32(total_elems);
+    if (!build_ref(true, ref_q8_u32) || !build_ref(false, ref_bf16_u32)) {
+        cleanup();
+        return false;
+    }
+
+    // Run 4-stage concurrent FIFO worker pipeline matching prefill.cpp's exact ring + transition protocol
+    auto run_pp4_stress = [&](bool mode_q8, int req_W, int hp, int& mismatches) -> bool {
+        mismatches = 0;
+        std::unique_ptr<FifoWorker> workers[kHops];
+        for (int h = 0; h < kHops; ++h) workers[h] = std::make_unique<FifoWorker>(cur_dev);
+
+        struct StageState {
+            bool d2h_used = false;
+            int send_slot[2] = {-1, -1};
+            int active_wins = 0;
+            bool active_sub_send = false;
+            bool active_sub_recv = false;
+            int ring_slot = 0;
+            bool consumed_pend[4] = {};
+            bool unpack_pend[4] = {};
+            std::future<bool> next_run[4];
+            std::future<bool> fb_next_run;
+        } st_state[kStages];
+
+        auto flush_stage = [&](int s, bool for_fb) -> bool {
+            StageState& ms = st_state[s];
+            StageState& ns = st_state[s + 1];
+            bool any = ms.d2h_used || ms.active_wins > 0;
+            for (int b = 0; b < 4; ++b) if (ms.next_run[b].valid()) any = true;
+            if (!any) return true;
+            for (int k = 0; k < 4; ++k) {
+                const int ord = (ms.ring_slot + k) % 4;
+                if (ms.next_run[ord].valid() && !ms.next_run[ord].get()) return false;
+            }
+            for (int sub = 0; sub < 2; ++sub) {
+                const int ps = ms.send_slot[sub];
+                if (ps >= 0 && cudaStreamWaitEvent(cs[s], ev_d2h[s][ps], 0) != cudaSuccess) return false;
+                ms.send_slot[sub] = -1;
+            }
+            for (int b = 0; b < 4; ++b) {
+                if (ns.consumed_pend[b]) {
+                    if (cudaStreamWaitEvent(s_d2h[s], ev_h2d_consumed[s + 1][b], 0) != cudaSuccess) return false;
+                    if (for_fb && cudaStreamWaitEvent(cs[s], ev_h2d_consumed[s + 1][b], 0) != cudaSuccess) return false;
+                    ns.consumed_pend[b] = false;
+                }
+                if (ns.unpack_pend[b]) {
+                    if (cudaStreamWaitEvent(s_h2d[s + 1], ev_unpack[s + 1][b], 0) != cudaSuccess) return false;
+                    ns.unpack_pend[b] = false;
+                }
+            }
+            ms.d2h_used = false;
+            ms.active_wins = 0;
+            ms.active_sub_send = false;
+            ms.active_sub_recv = false;
+            ms.ring_slot = 0;
+            return true;
+        };
+
+        std::function<bool(int, int64_t, int64_t, bool, int, void*, bool)> run_stage;
+        run_stage = [&](int s, int64_t row_off, int64_t T, bool in_ring, int in_slot, void* in_dev, bool in_q8) -> bool {
+            StageState& ms = st_state[s];
+            // Receive into d_stage_R[s]
+            if (s == 0) {
+                if (cudaMemcpyAsync(d_stage_R[0], d_in_all + (size_t) row_off * kD,
+                                    (size_t) T * kD * sizeof(float), cudaMemcpyDeviceToDevice, cs[0]) != cudaSuccess) {
+                    return false;
+                }
+            } else if (in_ring) {
+                if (cudaStreamWaitEvent(cs[s], ev_h2d_ready[s][in_slot], 0) != cudaSuccess) return false;
+                if (in_q8) {
+                    strata::kernels::cuda::unpack_activations_q8_0(static_cast<const uint8_t*>(in_dev), d_stage_R[s], T * kD, cs[s]);
+                } else {
+                    strata::kernels::cuda::unpack_activations_bf16(static_cast<const uint16_t*>(in_dev), d_stage_R[s], T * kD, cs[s]);
+                }
+                if (cudaEventRecord(ev_unpack[s][in_slot], cs[s]) != cudaSuccess) return false;
+                ms.unpack_pend[in_slot] = true;
+            } else {
+                // Non-ring <512 tail BF16 receive into aliased d_send_alias[s] — MUST wait for stage s's own ring D2H!
+                if (ms.d2h_used) {
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int ps = ms.send_slot[sub];
+                        if (ps >= 0 && cudaStreamWaitEvent(s_h2d[s], ev_d2h[s][ps], 0) != cudaSuccess) return false;
+                    }
+                }
+                if (cudaStreamWaitEvent(s_h2d[s], ev_fb_d2h[s - 1], 0) != cudaSuccess ||
+                    cudaMemcpyAsync(d_send_alias[s], h_host_alias[s - 1][0], (size_t) T * bf16_row_b,
+                                    cudaMemcpyHostToDevice, s_h2d[s]) != cudaSuccess ||
+                    cudaEventRecord(ev_fb_h2d[s], s_h2d[s]) != cudaSuccess ||
+                    cudaStreamWaitEvent(cs[s], ev_fb_h2d[s], 0) != cudaSuccess) {
+                    return false;
+                }
+                strata::kernels::cuda::unpack_activations_bf16(reinterpret_cast<uint16_t*>(d_send_alias[s]), d_stage_R[s], T * kD, cs[s]);
+            }
+
+            if (s == kStages - 1) {
+                return cudaMemcpyAsync(d_out_all + (size_t) row_off * kD, d_stage_R[s],
+                                       (size_t) T * kD * sizeof(float), cudaMemcpyDeviceToDevice, cs[s]) == cudaSuccess;
+            }
+
+            // Send to stage s+1
+            const bool ring_eligible = (T >= 256);
+            if (ring_eligible) {
+                const bool use_q8 = mode_q8;
+                const size_t row_b = use_q8 ? q8_row_b : bf16_row_b;
+                const size_t slot_b = (size_t) T * row_b;
+                const size_t s_half = use_q8 ? send_half_q8 : send_half_bf16;
+                const size_t h_half = use_q8 ? host_half_q8 : host_half_bf16;
+                const size_t r_half = use_q8 ? recv_half_q8 : recv_half_bf16;
+                const bool sub_send = (slot_b <= s_half);
+                const bool sub_host = (slot_b <= h_half);
+                const bool sub_recv = (slot_b <= r_half);
+                int W_eff = req_W;
+                if (!sub_recv || !sub_host) W_eff = std::min(W_eff, 2);
+
+                if (ms.active_wins > 0 &&
+                    (W_eff != ms.active_wins || sub_send != ms.active_sub_send || sub_recv != ms.active_sub_recv)) {
+                    if (!flush_stage(s, false)) return false;
+                }
+                if (ms.fb_next_run.valid() && !ms.fb_next_run.get()) return false;
+
+                const int rs = ms.ring_slot % W_eff;
+                if (ms.next_run[rs].valid() && !ms.next_run[rs].get()) return false;
+
+                const int send_sub = sub_send ? (rs & 1) : 0;
+                uint8_t* send_dev = d_send_alias[s] + (size_t) send_sub * s_half;
+                const int prev_s = ms.send_slot[send_sub];
+                if (prev_s >= 0 && cudaStreamWaitEvent(cs[s], ev_d2h[s][prev_s], 0) != cudaSuccess) return false;
+
+                if (use_q8) {
+                    strata::kernels::cuda::pack_activations_q8_0(d_stage_R[s], send_dev, T * kD, cs[s]);
+                } else {
+                    strata::kernels::cuda::pack_activations_bf16(d_stage_R[s], reinterpret_cast<uint16_t*>(send_dev), T * kD, cs[s]);
+                }
+                if (cudaEventRecord(ev_pack[s][rs], cs[s]) != cudaSuccess ||
+                    cudaStreamWaitEvent(s_d2h[s], ev_pack[s][rs], 0) != cudaSuccess) return false;
+
+                StageState& ns = st_state[s + 1];
+                if (ns.consumed_pend[rs]) {
+                    if (cudaStreamWaitEvent(s_d2h[s], ev_h2d_consumed[s + 1][rs], 0) != cudaSuccess) return false;
+                    ns.consumed_pend[rs] = false;
+                }
+                uint8_t* hbuf = (rs < 2) ? h_host_alias[s][rs] : (h_host_alias[s][rs - 2] + h_half);
+                if (hp > 0) {
+                    for (int i = 0; i < hp; ++i) {
+                        int64_t r0 = 0, nr = 0;
+                        piece_range(T, hp, i, r0, nr);
+                        if (nr > 0 && cudaMemcpyAsync(hbuf + (size_t) r0 * row_b, send_dev + (size_t) r0 * row_b,
+                                                      (size_t) nr * row_b, cudaMemcpyDeviceToHost, s_d2h[s]) != cudaSuccess) {
+                            return false;
+                        }
+                        if (cudaEventRecord(ev_piece[s][rs][i], s_d2h[s]) != cudaSuccess) return false;
+                    }
+                } else if (cudaMemcpyAsync(hbuf, send_dev, slot_b, cudaMemcpyDeviceToHost, s_d2h[s]) != cudaSuccess) {
+                    return false;
+                }
+                if (cudaEventRecord(ev_d2h[s][rs], s_d2h[s]) != cudaSuccess) return false;
+
+                ms.d2h_used = true;
+                ms.send_slot[send_sub] = rs;
+                ms.active_wins = W_eff;
+                ms.active_sub_send = sub_send;
+                ms.active_sub_recv = sub_recv;
+
+                // Producer-side piecewise H2D prefetch into dedicated recv slice
+                uint8_t* dst_slot = (rs < 2) ? d_recv_in[s + 1][rs] : (d_recv_in[s + 1][rs - 2] + r_half);
+                if (ns.unpack_pend[rs]) {
+                    if (cudaStreamWaitEvent(s_h2d[s + 1], ev_unpack[s + 1][rs], 0) != cudaSuccess) return false;
+                    ns.unpack_pend[rs] = false;
+                }
+                if (hp > 0) {
+                    for (int i = 0; i < hp; ++i) {
+                        int64_t r0 = 0, nr = 0;
+                        piece_range(T, hp, i, r0, nr);
+                        if (cudaStreamWaitEvent(s_h2d[s + 1], ev_piece[s][rs][i], 0) != cudaSuccess) return false;
+                        if (nr > 0 && cudaMemcpyAsync(dst_slot + (size_t) r0 * row_b, hbuf + (size_t) r0 * row_b,
+                                                      (size_t) nr * row_b, cudaMemcpyHostToDevice, s_h2d[s + 1]) != cudaSuccess) {
+                            return false;
+                        }
+                    }
+                } else {
+                    if (cudaStreamWaitEvent(s_h2d[s + 1], ev_d2h[s][rs], 0) != cudaSuccess ||
+                        cudaMemcpyAsync(dst_slot, hbuf, slot_b, cudaMemcpyHostToDevice, s_h2d[s + 1]) != cudaSuccess) {
+                        return false;
+                    }
+                }
+                if (cudaEventRecord(ev_h2d_ready[s + 1][rs], s_h2d[s + 1]) != cudaSuccess ||
+                    cudaEventRecord(ev_h2d_consumed[s + 1][rs], s_h2d[s + 1]) != cudaSuccess) return false;
+                ns.consumed_pend[rs] = true;
+
+                ms.next_run[rs] = workers[s]->submit(std::packaged_task<bool()>(
+                    [&run_stage, s, row_off, T, rs, dst_slot, use_q8] {
+                        return run_stage(s + 1, row_off, T, true, rs, dst_slot, use_q8);
+                    }));
+                ms.ring_slot = (rs + 1) % W_eff;
+                return true;
+            }
+
+            // Non-ring <256 tail BF16 fallback sharing aliased host & device buffers
+            if (!flush_stage(s, true)) return false;
+            if (ms.fb_next_run.valid() && !ms.fb_next_run.get()) return false;
+            strata::kernels::cuda::pack_activations_bf16(d_stage_R[s], reinterpret_cast<uint16_t*>(d_send_alias[s]), T * kD, cs[s]);
+            if (cudaEventRecord(ev_pack[s][0], cs[s]) != cudaSuccess ||
+                cudaStreamWaitEvent(s_d2h[s], ev_pack[s][0], 0) != cudaSuccess ||
+                cudaMemcpyAsync(h_host_alias[s][0], d_send_alias[s], (size_t) T * bf16_row_b,
+                                cudaMemcpyDeviceToHost, s_d2h[s]) != cudaSuccess ||
+                cudaEventRecord(ev_fb_d2h[s], s_d2h[s]) != cudaSuccess) {
+                return false;
+            }
+            ms.fb_next_run = workers[s]->submit(std::packaged_task<bool()>(
+                [&run_stage, s, row_off, T] {
+                    return run_stage(s + 1, row_off, T, false, -1, nullptr, false);
+                }));
+            return true;
+        };
+
+        int64_t row_off = 0;
+        for (int64_t T : chunk_lens) {
+            if (!run_stage(0, row_off, T, false, -1, nullptr, mode_q8)) return false;
+            row_off += T;
+        }
+        // Drain pipeline stage-by-stage in order (matching Prefill::drain_pipeline)
+        for (int s = 0; s < kStages; ++s) {
+            if (s < kHops) {
+                for (int k = 0; k < 4; ++k) {
+                    const int ord = (st_state[s].ring_slot + k) % 4;
+                    if (st_state[s].next_run[ord].valid() && !st_state[s].next_run[ord].get()) return false;
+                }
+                if (st_state[s].fb_next_run.valid() && !st_state[s].fb_next_run.get()) return false;
+                if (cudaStreamSynchronize(s_d2h[s]) != cudaSuccess) return false;
+            }
+            if (cudaStreamSynchronize(s_h2d[s]) != cudaSuccess ||
+                cudaStreamSynchronize(cs[s]) != cudaSuccess) return false;
+        }
+        if (cudaMemcpy(got_u32.data(), d_out_all, total_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return false;
+        }
+        const auto& ref_u32 = mode_q8 ? ref_q8_u32 : ref_bf16_u32;
+        for (size_t i = 0; i < total_elems; ++i) {
+            if (got_u32[i] != ref_u32[i]) ++mismatches;
+        }
+        return true;
+    };
+
+    int total_q8_mm = 0, total_bf16_mm = 0;
+    for (int W : {2, 3, 4}) {
+        for (int hp : {0, 4}) {
+            int mm_q8 = -1, mm_bf16 = -1;
+            if (!run_pp4_stress(true, W, hp, mm_q8) || !run_pp4_stress(false, W, hp, mm_bf16)) {
+                cleanup();
+                return false;
+            }
+            total_q8_mm += mm_q8;
+            total_bf16_mm += mm_bf16;
+        }
+    }
+
+    cleanup();
+    const bool pass = all_ok && (total_q8_mm == 0) && (total_bf16_mm == 0);
+    std::printf("%s: %-28s pp4_4stage_mt W=2..4 hp=0,4 chunks=%zu+tail q8_0ulp_mm=%d bf16_0ulp_mm=%d pinned_2k_max=%.1fMiB\n",
+                pass ? "PASS" : "FAIL", label, chunk_lens.size() - 1, total_q8_mm, total_bf16_mm,
+                (double) (4 * bf16_2k_b) / (1024.0 * 1024.0));
+    return pass;
+}
+
 }  // namespace
 #endif
 
@@ -1232,6 +1784,7 @@ int main() {
     all_ok &= check_pf6_pipeline_overlap_protocol(st, "pf6_pipeline_overlap_0ulp");
     all_ok &= check_pf7_pool_barriers_0ulp(st, "pf7_pool_barriers_0ulp");
     all_ok &= check_pf8_micro_chunk_0ulp(st, "pf8_micro_chunk_0ulp");
+    all_ok &= check_async_ring_wins_0ulp(st, "async_ring_wins_0ulp");
 #endif
 
     cudaStreamDestroy(st);
