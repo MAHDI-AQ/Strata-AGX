@@ -573,6 +573,12 @@ static bool test_byield_run_chunk_len_ple_parity() {
                              label, (long long) T, (long long) c0, (long long) n);
                 return false;
             }
+            if (fused_bufs && T < stream_all_min_tok && T > tail_room_tok) {
+                std::fprintf(stderr, "FAIL [%s]: fused_bufs tail-room violation T=%lld at c0=%lld (min=%lld tail=%lld)\n",
+                             label, (long long) T, (long long) c0,
+                             (long long) stream_all_min_tok, (long long) tail_room_tok);
+                return false;
+            }
             if (prefetched_T1 >= 0 && prefetched_T1 != T) {
                 std::fprintf(stderr, "FAIL [%s]: PLE lookahead mismatch at c0=%lld: T=%lld != T1=%lld\n",
                              label, (long long) c0, (long long) T, (long long) prefetched_T1);
@@ -605,8 +611,20 @@ static bool test_byield_run_chunk_len_ple_parity() {
     // 5) n=4155, C=2048, base_C=4096 (Merkle + fused_bufs where tail=59 is forbidden -> 2048 + 2107; T == T1)
     if (!verify_schedule("merkle_fused_4155", 0, 4155, 2048, 4096, true, true, 2048, no_roots,
                          true, 128, 32, {2048, 2107})) return false;
+    // 6) Non-2K-aligned resumed pos0 with fused_bufs where merkle_cap=32 < merkle_T=2048 -> must merge tail (2155)
+    if (!verify_schedule("merkle_fused_resumed_2016", 2016, 2155, 2048, 4096, true, true, 2048, no_roots,
+                         true, 128, 32, {2155})) return false;
+    if (!verify_schedule("merkle_fused_resumed_2016_1536", 2016, 2155, 2048, 4096, true, true, 2048, no_roots,
+                         true, 1536, 64, {2155})) return false;
+    // 7) Cold prompt with <2K semantic root={32} and fused_bufs -> merkle_cap=32 < merkle_T=2048 -> merge tail (2155)
+    const std::vector<int64_t> root32 = {32};
+    if (!verify_schedule("merkle_fused_root32_2155", 0, 2155, 2048, 4096, true, true, 2048, root32,
+                         true, 128, 32, {2155})) return false;
+    // 8) Multi-chunk C=1024 from pos0=2016 with n=5200 and fused_bufs -> tail 80 merged into final 1104 (zero violation)
+    if (!verify_schedule("merkle_fused_resumed_5200_c1024", 2016, 5200, 1024, 4096, true, true, 2048, no_roots,
+                         true, 128, 32, {1024, 1024, 1024, 1024, 1104})) return false;
 
-    std::printf("[PASS] test_byield_run_chunk_len_ple_parity (T == T1 across n=4155, C=2048, base_C=4096 + Merkle)\n");
+    std::printf("[PASS] test_byield_run_chunk_len_ple_parity (T == T1 + fused_bufs tail-room across adaptive & Merkle)\n");
     return true;
 }
 
