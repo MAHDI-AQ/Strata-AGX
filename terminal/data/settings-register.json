@@ -69859,9 +69859,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
+   "status": "opt-in",
    "owner": "",
-   "note": "",
+   "note": "Opt-in (default=0): when STRATA_PIPED_CONCURRENT=1, skip pre-BADMIT pipe_drain() for memory-disjoint inactive slots and run sp.run_batch_slots() on an off-host reader thread with Doorbells active while the main thread pumps active decode PGroups.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -71445,9 +71445,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "",
+   "status": "opt-in",
    "owner": "",
-   "note": "",
+   "note": "Opt-in (default=0): deficit-weighted stage-0 PGroup dispatch when fewer than n_pipe decode groups are active, plus a 0.5 ms grace fallback to launch with drafts=0 for a single lagging MTP slot when pipeline occupancy < 2 instead of idling stage 0.",
    "retire_after": "",
    "retired_in": ""
   },
