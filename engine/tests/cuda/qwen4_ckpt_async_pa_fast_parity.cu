@@ -299,6 +299,45 @@ void test_async_stage_ckpt(int dev, bool sanitizer_mode) {
         cuda_ok(cudaStreamDestroy(st_cs[k]), "stage cs destroy");
     }
 
+    // 1F. Cross-stream wait_snapshot_ready() + immediate overwrite on a separate decode stream + SHORT_CKPT_GATE bounds
+    {
+        cudaStream_t ver_stream = nullptr;
+        cuda_ok(cudaStreamCreateWithFlags(&ver_stream, cudaStreamNonBlocking), "create ver_stream");
+        s.fill_pattern(0x44, cs);
+        strata::core::ConversationCheckpoint ref_cross;
+        ref_cross.ids = ids1;
+        cuda_ok(cudaStreamSynchronize(cs), "cross pre-ref sync");
+        check(strata::core::conversation_checkpoint_save(ref_cross, s.ss, s.g, err), "ref_cross sync save: " + err);
+        strata::core::conversation_checkpoint_join(ref_cross.gdn.data());
+
+        std::shared_ptr<strata::core::AsyncStageCheckpointPart> pCross;
+        bool fb_c = false;
+        check(cap.capture_async(dev, cs, s.ss, s.g, ids1, pCross, fb_c, err) && !fb_c && pCross != nullptr,
+              "capture_async cross-stream: " + err);
+        // Wait ONLY for D2D snapshot ready (zero cudaDeviceSynchronize, zero D2H wait), then immediately mutate
+        // source VRAM on a DIFFERENT stream (ver_stream) while sliced D2H runs concurrently on copy_stream!
+        check(cap.wait_snapshot_ready(err), "wait_snapshot_ready: " + err);
+        s.poison_async(0x99, ver_stream);
+        cuda_ok(cudaStreamSynchronize(ver_stream), "ver_stream sync");
+        check(cap.materialize(pCross, err), "materialize cross-stream: " + err);
+        if (pCross != nullptr) {
+            check(ckpt_equal(pCross->ckpt, ref_cross), "cross-stream wait_snapshot_ready 0-ULP identical");
+        }
+        cudaStreamDestroy(ver_stream);
+
+        // Verify SHORT_CKPT_GATE threshold math (max(conversation_cache_min_tokens, 512))
+        check(strata::core::qwen4_short_ckpt_min_tokens(0) == 512, "short_ckpt_min_tokens(0) == 512");
+        check(strata::core::qwen4_short_ckpt_min_tokens(256) == 512, "short_ckpt_min_tokens(256) == 512");
+        check(strata::core::qwen4_short_ckpt_min_tokens(512) == 512, "short_ckpt_min_tokens(512) == 512");
+        check(strata::core::qwen4_short_ckpt_min_tokens(1024) == 1024, "short_ckpt_min_tokens(1024) == 1024");
+        check(!strata::core::qwen4_short_ckpt_should_skip(false, 115, 512), "gate_off never skips short prompt");
+        check(strata::core::qwen4_short_ckpt_should_skip(true, 115, 0), "gate_on skips 115 < 512");
+        check(strata::core::qwen4_short_ckpt_should_skip(true, 511, 512), "gate_on skips 511 < 512");
+        check(!strata::core::qwen4_short_ckpt_should_skip(true, 512, 512), "gate_on keeps 512 >= 512");
+        check(strata::core::qwen4_short_ckpt_should_skip(true, 1023, 1024), "gate_on skips 1023 < 1024");
+        check(!strata::core::qwen4_short_ckpt_should_skip(true, 1024, 1024), "gate_on keeps 1024 >= 1024");
+    }
+
     cap.release();
     cuda_ok(cudaStreamDestroy(cs), "destroy cs");
     std::printf("[PASS] AsyncStageCkpt checks complete\n");

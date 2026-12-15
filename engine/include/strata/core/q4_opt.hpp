@@ -297,6 +297,27 @@ inline bool qwen4_badmit_conc_prefill_enabled() {
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }
+
+/// Opt-in (STRATA_QWEN4_SHORT_CKPT_GATE=1, default 0): skip synchronous prompt-end / turn-boundary
+/// GDN checkpoints for short prompts (< max(conversation_cache_min_tokens, 512) tokens), and route
+/// >= threshold prompt-end saves through AsyncStageCheckpointCapturer when
+/// STRATA_QWEN4_PF_CKPT_ASYNC_D2H=1 (0-ULP, zero cudaDeviceSynchronize on TTFT/ITL).
+inline bool qwen4_short_ckpt_gate_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_SHORT_CKPT_GATE");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+inline int64_t qwen4_short_ckpt_min_tokens(int64_t conv_cache_min_tokens) {
+    return conv_cache_min_tokens > 512 ? conv_cache_min_tokens : int64_t(512);
+}
+
+inline bool qwen4_short_ckpt_should_skip(bool gate_on, int64_t prompt_tokens, int64_t conv_cache_min_tokens) {
+    return gate_on && prompt_tokens < qwen4_short_ckpt_min_tokens(conv_cache_min_tokens);
+}
 #endif
 
 }  // namespace strata::core

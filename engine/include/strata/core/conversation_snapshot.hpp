@@ -306,6 +306,11 @@ public:
                        const std::vector<int32_t>& ids, std::shared_ptr<AsyncStageCheckpointPart>& out_part,
                        bool& fallback_to_sync, std::string& error);
 
+    /// Wait ONLY for the non-blocking D2D snapshot event on compute_stream (never waits for D2H).
+    /// Guarantees source SessionState can be safely mutated on another stream (e.g. Verifier) while
+    /// sliced D2H continues asynchronously on the private copy stream.
+    bool wait_snapshot_ready(std::string& error);
+
     /// Wait on this stage's D2H completion event (if still pending) and populate `part->ckpt` host vectors.
     bool materialize(const std::shared_ptr<AsyncStageCheckpointPart>& part, std::string& error);
 
