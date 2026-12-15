@@ -381,6 +381,15 @@ public:
                                                    bool is_first, bool has_next,
                                                    bool fused_bufs, int64_t stream_all_min_tok, int64_t tail_room_tok);
     static int64_t resolve_adaptive_chunk_step(int64_t rem, int64_t c_eff, int64_t max_cap);
+    /// Single source of truth for run_impl chunk length and PLE lookahead length (keeps T == T1 under adaptive tail-merge and Merkle boundaries).
+    static int64_t resolve_run_chunk_len(int64_t pos0, int64_t off, int64_t n,
+                                         int64_t C, int64_t base_C,
+                                         bool is_first, bool adaptive_micro,
+                                         bool merkle_active, int64_t merkle_step,
+                                         const std::vector<int64_t>& semantic_roots,
+                                         bool fused_bufs,
+                                         int64_t stream_all_min_tok,
+                                         int64_t tail_room_tok);
     /// Optional live active-decode count callback (set by generate.cpp under STRATA_QWEN4_ADAPTIVE_BYIELD=1).
     std::function<int()> active_decode_count_fn;
     /// Opt-in non-blocking sync: record per-stage prefill completion events across the stage chain (ordered after compute + copy).

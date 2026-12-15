@@ -549,6 +549,67 @@ static bool test_byield_yielded_superchunk_zero_ulp() {
     return ok;
 }
 
+// Test 6: run_chunk_len single source of truth — main loop T == PLE lookahead T1 across adaptive tail-merge & Merkle boundaries
+static bool test_byield_run_chunk_len_ple_parity() {
+    using strata::prefill::Prefill;
+    const std::vector<int64_t> no_roots;
+    auto verify_schedule = [&](const char* label, int64_t pos0, int64_t n, int64_t C, int64_t base_C,
+                               bool adaptive_micro, bool merkle_active, int64_t merkle_step,
+                               const std::vector<int64_t>& roots,
+                               bool fused_bufs, int64_t stream_all_min_tok, int64_t tail_room_tok,
+                               const std::vector<int64_t>& expected) -> bool {
+        auto chunk_len = [&](int64_t off) -> int64_t {
+            return Prefill::resolve_run_chunk_len(pos0, off, n, C, base_C,
+                                                  /*is_first=*/true, adaptive_micro,
+                                                  merkle_active, merkle_step, roots,
+                                                  fused_bufs, stream_all_min_tok, tail_room_tok);
+        };
+        std::vector<int64_t> got;
+        int64_t prefetched_T1 = -1;
+        for (int64_t c0 = 0; c0 < n;) {
+            const int64_t T = chunk_len(c0);
+            if (T <= 0 || c0 + T > n) {
+                std::fprintf(stderr, "FAIL [%s]: invalid T=%lld at c0=%lld n=%lld\n",
+                             label, (long long) T, (long long) c0, (long long) n);
+                return false;
+            }
+            if (prefetched_T1 >= 0 && prefetched_T1 != T) {
+                std::fprintf(stderr, "FAIL [%s]: PLE lookahead mismatch at c0=%lld: T=%lld != T1=%lld\n",
+                             label, (long long) c0, (long long) T, (long long) prefetched_T1);
+                return false;
+            }
+            got.push_back(T);
+            prefetched_T1 = (c0 + T < n) ? chunk_len(c0 + T) : -1;
+            c0 += T;
+        }
+        if (got != expected) {
+            std::fprintf(stderr, "FAIL [%s]: unexpected chunk schedule (got %zu chunks, expected %zu)\n",
+                         label, got.size(), expected.size());
+            return false;
+        }
+        return true;
+    };
+
+    // 1) n=4155, C=2048, base_C=4096 (non-Merkle adaptive tail-merge: 2048 + 2107; T == T1 == 2107 at c0=2048)
+    if (!verify_schedule("non_merkle_4155", 0, 4155, 2048, 4096, true, false, 2048, no_roots,
+                         false, 0, 0, {2048, 2107})) return false;
+    // 2) n=4155, C=2048, base_C=4096 (Merkle active, step=2048: hits 4096 boundary -> 2048 + 2048 + 59; T == T1)
+    if (!verify_schedule("merkle_4155", 0, 4155, 2048, 4096, true, true, 2048, no_roots,
+                         false, 0, 0, {2048, 2048, 59})) return false;
+    // 3) n=3128, C=1024, base_C=4096 (Merkle active, step=2048: hits 2048 boundary, tail-merges final 1024+56=1080)
+    if (!verify_schedule("merkle_3128_tail", 0, 3128, 1024, 4096, true, true, 2048, no_roots,
+                         false, 0, 0, {1024, 1024, 1080})) return false;
+    // 4) n=4155, C=2048, base_C=4096 (adaptive off: 2048 + 2048 + 59; T == T1)
+    if (!verify_schedule("no_adaptive_4155", 0, 4155, 2048, 4096, false, false, 2048, no_roots,
+                         false, 0, 0, {2048, 2048, 59})) return false;
+    // 5) n=4155, C=2048, base_C=4096 (Merkle + fused_bufs where tail=59 is forbidden -> 2048 + 2107; T == T1)
+    if (!verify_schedule("merkle_fused_4155", 0, 4155, 2048, 4096, true, true, 2048, no_roots,
+                         true, 128, 32, {2048, 2107})) return false;
+
+    std::printf("[PASS] test_byield_run_chunk_len_ple_parity (T == T1 across n=4155, C=2048, base_C=4096 + Merkle)\n");
+    return true;
+}
+
 #endif
 
 }  // namespace
@@ -566,6 +627,7 @@ int main() {
     all_ok &= test_noblock_two_phase_slot_ready();
     all_ok &= test_byield_adaptive_chunking_and_priorities();
     all_ok &= test_byield_yielded_superchunk_zero_ulp();
+    all_ok &= test_byield_run_chunk_len_ple_parity();
 #else
     std::printf("prefill_noblock_sync_byield_parity: non-Qwen4 build (preprocessor-identical no-op)\n");
 #endif

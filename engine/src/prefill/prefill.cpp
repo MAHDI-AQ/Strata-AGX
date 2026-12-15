@@ -5597,6 +5597,33 @@ int64_t Prefill::resolve_adaptive_chunk_step(int64_t rem, int64_t c_eff, int64_t
     return c_eff;
 }
 
+int64_t Prefill::resolve_run_chunk_len(int64_t pos0, int64_t off, int64_t n,
+                                       int64_t C, int64_t base_C,
+                                       bool is_first, bool adaptive_micro,
+                                       bool merkle_active, int64_t merkle_step,
+                                       const std::vector<int64_t>& semantic_roots,
+                                       bool fused_bufs,
+                                       int64_t stream_all_min_tok,
+                                       int64_t tail_room_tok) {
+    const int64_t rem = n - off;
+    if (rem <= 0) return 0;
+    if (is_first && merkle_active) {
+        const int64_t merkle_T = merkle_next_run_chunk(pos0 + off, rem, C, merkle_step, semantic_roots,
+                                                       fused_bufs, stream_all_min_tok, tail_room_tok);
+        if (!adaptive_micro) return merkle_T;
+        const int64_t merkle_cap = merkle_next_run_chunk(pos0 + off, rem, base_C, merkle_step, semantic_roots,
+                                                         fused_bufs, stream_all_min_tok, tail_room_tok);
+        const int64_t step = resolve_adaptive_chunk_step(rem, merkle_T, merkle_cap);
+        if (fused_bufs && step < stream_all_min_tok && step > tail_room_tok) return merkle_T;
+        return step;
+    }
+    const int64_t base_T = std::min(C, rem);
+    if (is_first && adaptive_micro) {
+        return resolve_adaptive_chunk_step(rem, base_T, base_C);
+    }
+    return base_T;
+}
+
 int64_t Prefill::resolve_adaptive_pf_micro_chunk(int64_t n, int64_t chunk_size, int64_t micro_chunk,
                                                  int64_t active_micro_chunk, int active_decodes, bool want_yield,
                                                  bool is_first, bool has_next,
@@ -5895,6 +5922,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int32_t prev0[2] = {prev[0], prev[1]};
 #ifdef STRATA_Q4_OPT
     auto run_chunk_len = [&](int64_t off) -> int64_t {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        return resolve_run_chunk_len(pos0, off, n, C, base_C,
+                                     is_first, adaptive_byield && micro_chunked,
+                                     merkle_active, merkle_chunk_tokens, merkle_semantic_roots,
+                                     m.fused_bufs, stream_all_min(), tail_room());
+#else
         const int64_t rem = n - off;
         if (rem <= 0) return 0;
         if (is_first && merkle_active) {
@@ -5902,6 +5935,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          m.fused_bufs, stream_all_min(), tail_room());
         }
         return std::min(C, rem);
+#endif
     };
     auto ple_gather = [&m, &ss, tokens, prev0](int64_t c0, int64_t T, int buf, std::string& e) -> bool {
 #else
@@ -5997,14 +6031,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
             std::fflush(stderr);
         }
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-        const int64_t merkle_T = run_chunk_len(c0);
-        const int64_t T = (adaptive_byield && micro_chunked && is_first)
-            ? resolve_adaptive_chunk_step(n - c0, merkle_T, base_C)
-            : merkle_T;
-        step_T = T;
-        const int64_t p0 = pos0 + c0;
-#elif defined(STRATA_Q4_OPT)
+#ifdef STRATA_Q4_OPT
         step_T = run_chunk_len(c0);
         const int64_t T = step_T, p0 = pos0 + c0;
 #else
@@ -11058,7 +11085,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 
                     const bool next_is_final = is_first ? (c0 + T >= n) : is_final_chunk;
-                    const bool defer_stage_cb = (T >= 512) && !next_is_final && !merkle_active;
+                    const bool defer_stage_cb = (T >= 512) && !next_is_final;
                     if (!defer_stage_cb && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
                     if (!fire_merkle_boundary(p0 + T)) return false;
                     const void* const d2h_ev = static_cast<const void*>(m.ring_d2h_done[rs]);
@@ -11261,7 +11288,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         prefetched_slot = hand_buf_;
                     }
                 }
-                const bool defer_stage_cb = pipe_overlap && T >= 512 && !next_is_final && !merkle_active;
+                const bool defer_stage_cb = pipe_overlap && T >= 512 && !next_is_final;
                 if (!defer_stage_cb && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
                 if (!fire_merkle_boundary(p0 + T)) return false;
                 if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
@@ -11526,7 +11553,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 
                     const bool next_is_final_bf16 = is_first ? (c0 + T >= n) : is_final_chunk;
-                    const bool defer_stage_cb_bf16 = (T >= 512) && !next_is_final_bf16 && !merkle_active;
+                    const bool defer_stage_cb_bf16 = (T >= 512) && !next_is_final_bf16;
                     if (!defer_stage_cb_bf16 && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
                     if (!fire_merkle_boundary(p0 + T)) return false;
                     const void* const d2h_ev = static_cast<const void*>(m.ring_d2h_done[rs]);
@@ -11666,7 +11693,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 const bool next_is_final_bf16 = is_first ? (c0 + T >= n) : is_final_chunk;
-                const bool defer_stage_cb_bf16 = pipe_overlap && T >= 512 && !next_is_final_bf16 && !merkle_active;
+                const bool defer_stage_cb_bf16 = pipe_overlap && T >= 512 && !next_is_final_bf16;
                 if (!defer_stage_cb_bf16 && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
                 if (!fire_merkle_boundary(p0 + T)) return false;
 #else
@@ -11795,7 +11822,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 const bool next_is_final_fp8 = is_first ? (c0 + T >= n) : is_final_chunk;
-                const bool defer_stage_cb_fp8 = pipe_overlap && T >= 512 && !next_is_final_fp8 && !merkle_active;
+                const bool defer_stage_cb_fp8 = pipe_overlap && T >= 512 && !next_is_final_fp8;
                 if (!defer_stage_cb_fp8 && on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
                 if (!fire_merkle_boundary(p0 + T)) return false;
 #else
@@ -12030,7 +12057,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const auto toc = Clock::now();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             const bool ring_skip_pre_sync =
-                async_ring && next_ == nullptr && !is_first && !is_final_chunk && T >= 512 && !merkle_active;
+                async_ring && next_ == nullptr && !is_first && !is_final_chunk && T >= 512;
             bool cs_synced_cb = false;
             if (!ring_skip_pre_sync) {
                 if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -16483,16 +16510,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 const bool lm_next_final = (given_super == nullptr) ? (sci + 1 >= supers.size()) : lm_is_final;
                 const bool lm_merkle_active = merkle_cache_enabled() && static_cast<bool>(on_merkle_boundary);
-                const bool lm_defer_stage_cb = (pipe_overlap || noblock_sync) && !lm_next_final && !lm_merkle_active;
-                if (!lm_defer_stage_cb && (on_stage_chunk || lm_merkle_active) && last_seg0 >= 0) {
-                    if (cudaStreamSynchronize(cs) != cudaSuccess) {
-                        err = std::string("prefill (layer-major): the layer split's hand-off: ") +
-                              cudaGetErrorString(cudaGetLastError());
-                        return false;
-                    }
+                const bool lm_defer_stage_cb = (pipe_overlap || noblock_sync) && !lm_next_final;
+                if (((!lm_defer_stage_cb && on_stage_chunk) || lm_merkle_active) && last_seg0 >= 0) {
                     const int64_t mdone = segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T;
-                    if (on_stage_chunk && !on_stage_chunk(mdone, err))
-                        return false;
+                    if (!lm_defer_stage_cb && on_stage_chunk) {
+                        if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                            err = std::string("prefill (layer-major): the layer split's hand-off: ") +
+                                  cudaGetErrorString(cudaGetLastError());
+                            return false;
+                        }
+                        if (!on_stage_chunk(mdone, err))
+                            return false;
+                    }
                     if (lm_merkle_active) {
                         const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
                         bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
