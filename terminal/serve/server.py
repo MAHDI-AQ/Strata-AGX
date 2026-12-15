@@ -3749,7 +3749,10 @@ class StrataEngine:
         cohort_delta = [0]
         cohort_has_heavy = [False]
         cohort_has_cold = [False]
+        cohort_has_burst_cold = [False]
+        cohort_short_led = [False]
         cohort_cold_count = [0]
+        deferred_tickets: set = set()
         with self.slot_cv:
             active_decode_claim = self._active_decode_slots() if cold_conc_on else 0
             cold_cohort_budget = (
@@ -3834,12 +3837,39 @@ class StrataEngine:
                     return True                         # no claim: leave t for the serial BGENB fallback
                 if cold_conc_on and chosen:
                     is_cold_t = delta_t > BATCH_ADMIT_MAX_DELTA
+                    is_burst_cold_t = delta_t >= 1024
                     if (not cohort_has_cold[0]) and is_cold_t:
+                        deferred_tickets.add(t)
                         return True
                     if is_cold_t and cohort_cold_count[0] >= cold_cap:
+                        deferred_tickets.add(t)
+                        return True
+                    if active_decode_claim > 0 and (cohort_delta[0] + delta_t) > cold_cohort_budget:
+                        deferred_tickets.add(t)
                         return True
                     if (cohort_has_cold[0] or is_cold_t) and (cohort_delta[0] + delta_t) > cold_cohort_budget:
+                        deferred_tickets.add(t)
                         return True
+                    if (cohort_has_burst_cold[0] or is_burst_cold_t) and (
+                        len(chosen) >= max(BATCH_ADMIT_MAX, cold_cap)
+                        or (cohort_delta[0] + delta_t) > cold_cohort_budget
+                    ):
+                        deferred_tickets.add(t)
+                        return True
+                    if ADMIT_SHORT_FIRST > 0 and (not cohort_has_cold[0]):
+                        if cohort_short_led[0] and len(chosen) >= BATCH_ADMIT_MAX:
+                            deferred_tickets.add(t)
+                            return True
+                        if not (cohort_has_burst_cold[0] and (not cohort_short_led[0]) and is_burst_cold_t):
+                            heavy_cap = _badmit_heavy_max_delta()
+                            max_delta = (
+                                max(BATCH_ADMIT_MAX_DELTA, heavy_cap)
+                                if (cohort_has_heavy[0] and heavy_cap > 0)
+                                else BATCH_ADMIT_MAX_DELTA
+                            )
+                            if (cohort_delta[0] + delta_t) > max_delta:
+                                deferred_tickets.add(t)
+                                return True
                 chosen_slots.add(slot)
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
@@ -3853,10 +3883,15 @@ class StrataEngine:
                 t.delta_prev_crc = t.held_crc if pfx else None
                 t.state = "claimed"
                 chosen.append(t)
+                if len(chosen) == 1 and delta_t < 1024:
+                    cohort_short_led[0] = True
                 cohort_delta[0] += delta_t
-                if cold_conc_on and delta_t > BATCH_ADMIT_MAX_DELTA:
-                    cohort_has_cold[0] = True
-                    cohort_cold_count[0] += 1
+                if cold_conc_on:
+                    if delta_t > BATCH_ADMIT_MAX_DELTA:
+                        cohort_has_cold[0] = True
+                        cohort_cold_count[0] += 1
+                    if delta_t >= 1024:
+                        cohort_has_burst_cold[0] = True
                 if delta_t > 512 and len(t.prompt) >= 32768:
                     cohort_has_heavy[0] = True
                 if displaced_sid:
@@ -3868,23 +3903,30 @@ class StrataEngine:
                     return False
                 if cold_conc_on:
                     is_cold_cand = eff_cand > BATCH_ADMIT_MAX_DELTA
+                    is_burst_cold_cand = eff_cand >= 1024
                     if (not cohort_has_cold[0]) and is_cold_cand:
                         return True
                     if is_cold_cand and cohort_cold_count[0] >= cold_cap:
                         return True
+                    if active_decode_claim > 0 and (cohort_delta[0] + eff_cand) > cold_cohort_budget:
+                        return True
                     if cohort_has_cold[0] or is_cold_cand:
                         return (cohort_delta[0] + eff_cand) > cold_cohort_budget
-                if cold_conc_on and active_decode_claim > 0 and eff_cand >= 1024:
-                    if (cohort_delta[0] + eff_cand) > cold_cohort_budget:
-                        return True
+                    if cohort_has_burst_cold[0] or is_burst_cold_cand:
+                        if len(chosen) >= max(BATCH_ADMIT_MAX, cold_cap):
+                            return True
+                        if (cohort_delta[0] + eff_cand) > cold_cohort_budget:
+                            return True
                 if ADMIT_SHORT_FIRST <= 0:
                     return False
                 if not cohort_has_heavy[0] and _is_heavy_turn(t_cand, eff_cand):
                     return True
-                if cold_conc_on and eff_cand >= 1024:
+                if cold_conc_on and cohort_has_burst_cold[0] and (not cohort_short_led[0]) and eff_cand >= 1024:
                     if len(chosen) >= max(BATCH_ADMIT_MAX, cold_cap):
                         return True
                     return (cohort_delta[0] + eff_cand) > cold_cohort_budget
+                if cold_conc_on and cohort_short_led[0] and len(chosen) >= BATCH_ADMIT_MAX:
+                    return True
                 heavy_cap = _badmit_heavy_max_delta()
                 max_delta = (
                     max(BATCH_ADMIT_MAX_DELTA, heavy_cap)
@@ -3898,7 +3940,6 @@ class StrataEngine:
                 if (cold_conc_on and any(1024 <= t.plen <= ticket_max_delta for t in cand))
                 else BATCH_ADMIT_MAX
             )
-            deferred_tickets: set = set()
             for t in cand[cand_limit:]:
                 if not t.cancel.is_set():
                     deferred_tickets.add(t)
