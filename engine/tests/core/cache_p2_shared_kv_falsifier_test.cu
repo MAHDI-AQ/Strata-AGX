@@ -12,8 +12,11 @@
 //      non-4-token-aligned divergence (T*+1..3) + MTP K=3 draft rejections + deferred release, asserting bit-identical
 //      CRC32C on every shared read-only page across all 8 slots and 0 leaked pages.
 
+#include "strata/core/conversation_cache.hpp"
+#include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -773,6 +776,147 @@ void run_test_reg_cow_tail_and_tier0_fallback(const ModelGeometry& g, cudaStream
     std::printf("[PASS] R2 (Partial-page CoW tail zeroing + Tier-0 GDN mismatch fail-closed + multi-stage attach fallback)\n");
 }
 
+// ===========================================================================================================
+// REGRESSION R3: Bug 1A (kv_plan MTP ring preserved under kv_resident + shared_kv_ext),
+//                Bug 1B (shared_kv_vram_saved_bytes round-trip),
+//                Bug 2B (fragmented SharedKvArena batched pinned D2H/H2D & ParkAsync save/restore parity)
+// ===========================================================================================================
+void run_test_reg_v2_fixes(const ModelGeometry& g, cudaStream_t cs) {
+    // 1. Bug 1A: With kv_resident=32768, MTP drafter ring (ring_cells=1024, shared_kv_ext=false) stays compact
+    //    (mode=2), while main shared KV (ring_cells=0, shared_kv_ext=true) bypasses mode=1 streaming!
+    qsa_set_kv_q4(true);
+    qsa_set_kv_int8(false);
+    qsa_set_kv_hybrid(false);
+    qsa_set_kv_resident(32768);
+    const uint64_t draft_ring_bytes = qsa_state_bytes(g, 131072, false, 1024, false);
+    const uint64_t draft_full_bytes = qsa_state_bytes(g, 131072, false, -1, false);
+    REQUIRE(draft_ring_bytes * 4 < draft_full_bytes);  // ring_cells=1024 stays compact mode=2 (~8x smaller!)
+    const uint64_t main_shared_bytes = qsa_state_bytes(g, 131072, false, 0, true);
+    const uint64_t main_stream_bytes = qsa_state_bytes(g, 131072, false, 0, false);
+    REQUIRE(main_shared_bytes < main_stream_bytes);    // main shared_kv skips private KV & residency map
+
+    // 2. Bug 1B: per-device shared_kv VRAM delta round-trip
+    qwen4_set_shared_kv_vram_saved_bytes(3, 968ll << 20);
+    REQUIRE(qwen4_shared_kv_vram_saved_bytes(3) == (968ll << 20));
+    qwen4_set_shared_kv_vram_saved_bytes(3, 0);
+    REQUIRE(qwen4_shared_kv_vram_saved_bytes(3) == 0);
+
+    // 3. Bug 2B: fragmented SharedKvArena async batched save/restore (PinnedBatch + ParkAsync)
+    const int64_t max_cells = 512;
+    const int64_t lo = 0, hi = 12;
+    const int64_t n_qsa_stage = 3;
+    std::string err;
+    auto arena = shared_kv_create_arena(g, n_qsa_stage, 0, 2048, kKvQ4, true, true, 0, err);
+    REQUIRE(arena != nullptr);
+
+    auto make_ss = [&](void*& buf_out) {
+        auto u = std::make_unique<SessionState>();
+        const uint64_t bytes = session_bytes(g, max_cells, 10, lo, hi, false, true, true, arena);
+        ck(cudaMalloc(&buf_out, bytes), "r3 ss malloc");
+        ck(cudaMemset(buf_out, 0, bytes), "r3 ss zero");
+        REQUIRE(session_init(g, max_cells, 10, buf_out, *u, lo, hi, nullptr, true, true, arena) > 0);
+        // Verify kv_mode == 0 even with g_kv_resident == 32768!
+        for (int64_t j = 0; j < u->qsa_alloc; ++j) {
+            REQUIRE(u->qsa_states[u->qsa_ord0 + j].kv_mode == 0);
+            REQUIRE(u->qsa_states[u->qsa_ord0 + j].shared_kv != nullptr);
+        }
+        return u;
+    };
+
+    void *b_a = nullptr, *b_b = nullptr, *b_dst = nullptr;
+    auto sa = make_ss(b_a);
+    auto sb = make_ss(b_b);
+    auto sdst = make_ss(b_dst);
+
+    // Interleave allocations across sa and sb so sa's physical pages are maximally fragmented!
+    const int64_t upto = 128;  // 32 pages
+    for (int64_t p = 0; p < upto; p += 4) {
+        REQUIRE(shared_kv_prepare_write(*sa, p, 4, cs, err));
+        REQUIRE(shared_kv_prepare_write(*sb, p, 4, cs, err));
+    }
+    ck(cudaStreamSynchronize(cs), "r3 frag alloc sync");
+
+    // Fill sa's fragmented pages with deterministic per-(layer, arr, logical_page) bytes
+    std::vector<std::vector<uint32_t>> ref_crc((size_t) n_qsa_stage, std::vector<uint32_t>((size_t) (upto / 4)));
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        for (int64_t lp = 0; lp < upto / 4; ++lp) {
+            const int32_t phys = sa->shared_kv->host_page_table[lp];
+            for (int arr : {0, 1, kSharedKvIdxPooledArray}) {
+                const size_t pb = arena->array_page_bytes[arr];
+                std::vector<uint8_t> pat(pb);
+                for (size_t j = 0; j < pb; ++j) pat[j] = (uint8_t) ((lp * 53 + l * 19 + arr * 11 + j) & 0xFFu);
+                uint8_t* base = static_cast<uint8_t*>(arena->layer_array_ptr(l, arr));
+                ck(cudaMemcpyAsync(base + (size_t) phys * pb, pat.data(), pb, cudaMemcpyHostToDevice, cs), "r3 fill");
+            }
+        }
+    }
+    ck(cudaStreamSynchronize(cs), "r3 fill sync");
+    for (int64_t l = 0; l < n_qsa_stage; ++l)
+        for (int64_t lp = 0; lp < upto / 4; ++lp)
+            ref_crc[(size_t) l][(size_t) lp] = hash_physical_page(*arena, l, sa->shared_kv->host_page_table[lp]);
+
+    // Path 1: Batched pinned D2H save (ParkAsync inactive) + batched pinned H2D restore & prefix restore
+    std::vector<ConversationKv> saved_pinned((size_t) n_qsa_stage);
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        REQUIRE(conversation_kv_save(saved_pinned[(size_t) l], sa->qsa_states[sa->qsa_ord0 + l], g, upto, true, err));
+    }
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        REQUIRE(conversation_kv_restore(saved_pinned[(size_t) l], sdst->qsa_states[sdst->qsa_ord0 + l], g, upto, true, err));
+    }
+    for (int64_t l = 0; l < n_qsa_stage; ++l)
+        for (int64_t lp = 0; lp < upto / 4; ++lp)
+            REQUIRE(hash_physical_page(*arena, l, sdst->shared_kv->host_page_table[lp]) == ref_crc[(size_t) l][(size_t) lp]);
+
+    // Prefix restore (first 64 tokens = 16 pages)
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        REQUIRE(conversation_kv_restore_prefix(saved_pinned[(size_t) l], sdst->qsa_states[sdst->qsa_ord0 + l], g, upto, 64, true, err));
+    }
+    for (int64_t l = 0; l < n_qsa_stage; ++l)
+        for (int64_t lp = 0; lp < 16; ++lp)
+            REQUIRE(hash_physical_page(*arena, l, sdst->shared_kv->host_page_table[lp]) == ref_crc[(size_t) l][(size_t) lp]);
+
+    // Path 2: STRATA_PARK_ASYNC=1 VRAM stage async D2D save + background D2H + restore parity
+    // (When a live server holds VRAM on the test GPU leaving < 1.5 GiB + 64 MiB free, conversation_park_async_begin
+    // cleanly declines stage allocation and conversation_kv_save falls back to SharedKvPinnedD2hBatch.)
+    setenv("STRATA_PARK_ASYNC", "1", 1);
+    size_t kv_need = 0;
+    for (int64_t l = 0; l < n_qsa_stage; ++l)
+        kv_need += conversation_kv_bytes(sa->qsa_states[sa->qsa_ord0 + l], g, upto, true);
+    size_t fr_before = 0, tot_before = 0;
+    ck(cudaMemGetInfo(&fr_before, &tot_before), "r3 meminfo");
+    const size_t stage_want = (kv_need + ((size_t) 64 << 20) - 1) & ~(((size_t) 64 << 20) - 1);
+    const bool async_ok = conversation_park_async_begin(kv_need);
+    if (fr_before >= stage_want + ((size_t) 3 << 29) + ((size_t) 64 << 20)) {
+        REQUIRE(async_ok);
+    }
+    std::vector<ConversationKv> saved_async((size_t) n_qsa_stage);
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        REQUIRE(conversation_kv_save(saved_async[(size_t) l], sa->qsa_states[sa->qsa_ord0 + l], g, upto, true, err));
+    }
+    if (async_ok) {
+        REQUIRE(conversation_park_async_launch(err));
+        conversation_park_join();
+    }
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        REQUIRE(conversation_kv_restore(saved_async[(size_t) l], sdst->qsa_states[sdst->qsa_ord0 + l], g, upto, true, err));
+    }
+    for (int64_t l = 0; l < n_qsa_stage; ++l)
+        for (int64_t lp = 0; lp < upto / 4; ++lp)
+            REQUIRE(hash_physical_page(*arena, l, sdst->shared_kv->host_page_table[lp]) == ref_crc[(size_t) l][(size_t) lp]);
+
+    // Release and restore g_kv_resident
+    shared_kv_truncate(*sa, 0, cs);
+    shared_kv_truncate(*sb, 0, cs);
+    shared_kv_truncate(*sdst, 0, cs);
+    ck(cudaStreamSynchronize(cs), "r3 trunc sync");
+    REQUIRE(arena->stats().used_pages == 0);
+    session_release(*sa); session_release(*sb); session_release(*sdst);
+    sa.reset(); sb.reset(); sdst.reset();
+    cudaFree(b_a); cudaFree(b_b); cudaFree(b_dst);
+    qsa_set_kv_resident(0);
+    std::printf("[PASS] R3 (Bug 1A kv_plan MTP ring + Bug 1B W8 VRAM offset + Bug 2B fragmented async/pinned park & restore)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -786,6 +930,7 @@ int main() {
     run_test_f6_cow_fork_mtp_rollback(g, cs);
     run_test_reg_wide_rows_paged(g, cs);
     run_test_reg_cow_tail_and_tier0_fallback(g, cs);
+    run_test_reg_v2_fixes(g, cs);
 
     ck(cudaStreamDestroy(cs), "cudaStreamDestroy");
     std::printf("cache_p2_shared_kv_falsifier_test: ALL PASS\n");

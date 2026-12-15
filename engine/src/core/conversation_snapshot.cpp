@@ -431,6 +431,279 @@ bool park_trace_on() {
     return on;
 }
 
+#ifdef STRATA_Q4_OPT
+struct SharedKvPinnedPool {
+    static constexpr size_t kSlabBytes = size_t(4) << 20;
+    std::mutex mu;
+    uint8_t* buf = nullptr;
+    bool failed = false;
+    uint8_t* ensure(int dev) {
+        if (buf != nullptr) return buf;
+        if (failed) return nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        ScopedCudaDevice on(dev, false);
+#else
+        (void) dev;
+#endif
+        if (cudaHostAlloc(reinterpret_cast<void**>(&buf), kSlabBytes, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            buf = nullptr;
+            failed = true;
+        }
+        return buf;
+    }
+};
+
+SharedKvPinnedPool& shared_kv_pinned_pool(int dev) {
+    static SharedKvPinnedPool* pools = new SharedKvPinnedPool[16];
+    return pools[(dev >= 0 && dev < 16) ? dev : 0];
+}
+
+class SharedKvPinnedD2hBatch {
+public:
+    explicit SharedKvPinnedD2hBatch(int dev) noexcept : dev_(dev) {}
+    ~SharedKvPinnedD2hBatch() {
+        if (raw_queued_) (void) conversation_detail::sync_private_stream();
+        if (locked_) {
+            if (!items_.empty()) (void) conversation_detail::sync_private_stream();
+            pool_->mu.unlock();
+            locked_ = false;
+        }
+    }
+    SharedKvPinnedD2hBatch(const SharedKvPinnedD2hBatch&) = delete;
+    SharedKvPinnedD2hBatch& operator=(const SharedKvPinnedD2hBatch&) = delete;
+
+    bool enqueue_d2h(uint8_t* dst_host, const void* src_dev, size_t n, std::string& error) {
+        if (n == 0) return true;
+        if (dst_host == nullptr || src_dev == nullptr) {
+            error = "conversation snapshot: missing shared_kv buffer";
+            return false;
+        }
+        if (conversation_detail::test_copy_fail_at() > 0) {
+            const cudaError_t e = conversation_detail::copy_nonblocking(dst_host, src_dev, n, true);
+            if (e != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv D2H: ") + cudaGetErrorString(e);
+                return false;
+            }
+            raw_queued_ = true;
+            return true;
+        }
+        if (!ensure_locked()) {
+            const cudaError_t e = conversation_detail::copy_nonblocking(dst_host, src_dev, n, true);
+            if (e != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv D2H: ") + cudaGetErrorString(e);
+                return false;
+            }
+            raw_queued_ = true;
+            return true;
+        }
+        cudaStream_t s = nullptr;
+        cudaError_t se = conversation_detail::private_stream(s);
+        if (se != cudaSuccess) {
+            error = std::string("conversation snapshot shared_kv D2H stream: ") + cudaGetErrorString(se);
+            return false;
+        }
+        const auto* src = static_cast<const uint8_t*>(src_dev);
+        size_t off = 0;
+        while (off < n) {
+            if (fill_ >= SharedKvPinnedPool::kSlabBytes && !flush(error)) return false;
+            const size_t piece = std::min(n - off, SharedKvPinnedPool::kSlabBytes - fill_);
+            const cudaError_t ce = cudaMemcpyAsync(buf_ + fill_, src + off, piece, cudaMemcpyDeviceToHost, s);
+            if (ce != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv D2H: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            items_.push_back({dst_host + off, fill_, piece});
+            fill_ += piece;
+            off += piece;
+        }
+        return true;
+    }
+
+    bool finish(std::string& error) {
+        if (raw_queued_) {
+            raw_queued_ = false;
+            const cudaError_t e = conversation_detail::sync_private_stream();
+            if (e != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv D2H sync: ") + cudaGetErrorString(e);
+                return false;
+            }
+            core::progress_beat();
+        }
+        if (!locked_) return true;
+        const bool ok = flush(error);
+        pool_->mu.unlock();
+        locked_ = false;
+        return ok;
+    }
+
+private:
+    bool ensure_locked() {
+        if (locked_) return true;
+        if (fallback_) return false;
+        pool_ = &shared_kv_pinned_pool(dev_);
+        pool_->mu.lock();
+        buf_ = pool_->ensure(dev_);
+        if (buf_ == nullptr) {
+            pool_->mu.unlock();
+            pool_ = nullptr;
+            fallback_ = true;
+            return false;
+        }
+        locked_ = true;
+        return true;
+    }
+
+    bool flush(std::string& error) {
+        if (items_.empty()) return true;
+        const cudaError_t e = conversation_detail::sync_private_stream();
+        if (e != cudaSuccess) {
+            items_.clear();
+            fill_ = 0;
+            error = std::string("conversation snapshot shared_kv D2H sync: ") + cudaGetErrorString(e);
+            return false;
+        }
+        for (const Item& it : items_) {
+            std::memcpy(it.dst, buf_ + it.off, it.len);
+        }
+        items_.clear();
+        fill_ = 0;
+        core::progress_beat();
+        return true;
+    }
+
+    struct Item {
+        uint8_t* dst;
+        size_t off;
+        size_t len;
+    };
+    int dev_ = 0;
+    SharedKvPinnedPool* pool_ = nullptr;
+    uint8_t* buf_ = nullptr;
+    size_t fill_ = 0;
+    std::vector<Item> items_;
+    bool locked_ = false;
+    bool fallback_ = false;
+    bool raw_queued_ = false;
+};
+
+class SharedKvPinnedH2dBatch {
+public:
+    explicit SharedKvPinnedH2dBatch(int dev) noexcept : dev_(dev) {}
+    ~SharedKvPinnedH2dBatch() {
+        if (raw_queued_) (void) conversation_detail::sync_private_stream();
+        if (locked_) {
+            if (fill_ > 0) (void) conversation_detail::sync_private_stream();
+            pool_->mu.unlock();
+            locked_ = false;
+        }
+    }
+    SharedKvPinnedH2dBatch(const SharedKvPinnedH2dBatch&) = delete;
+    SharedKvPinnedH2dBatch& operator=(const SharedKvPinnedH2dBatch&) = delete;
+
+    bool enqueue_h2d(void* dst_dev, const uint8_t* src_host, size_t n, std::string& error) {
+        if (n == 0) return true;
+        if (dst_dev == nullptr || src_host == nullptr) {
+            error = "conversation snapshot: missing shared_kv buffer";
+            return false;
+        }
+        if (conversation_detail::test_copy_fail_at() > 0) {
+            const cudaError_t e = conversation_detail::copy_nonblocking(dst_dev, src_host, n, true);
+            if (e != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv H2D: ") + cudaGetErrorString(e);
+                return false;
+            }
+            raw_queued_ = true;
+            return true;
+        }
+        if (!ensure_locked()) {
+            const cudaError_t e = conversation_detail::copy_nonblocking(dst_dev, src_host, n, true);
+            if (e != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv H2D: ") + cudaGetErrorString(e);
+                return false;
+            }
+            raw_queued_ = true;
+            return true;
+        }
+        cudaStream_t s = nullptr;
+        cudaError_t se = conversation_detail::private_stream(s);
+        if (se != cudaSuccess) {
+            error = std::string("conversation snapshot shared_kv H2D stream: ") + cudaGetErrorString(se);
+            return false;
+        }
+        auto* dst = static_cast<uint8_t*>(dst_dev);
+        size_t off = 0;
+        while (off < n) {
+            if (fill_ >= SharedKvPinnedPool::kSlabBytes && !flush(error)) return false;
+            const size_t piece = std::min(n - off, SharedKvPinnedPool::kSlabBytes - fill_);
+            std::memcpy(buf_ + fill_, src_host + off, piece);
+            const cudaError_t ce = cudaMemcpyAsync(dst + off, buf_ + fill_, piece, cudaMemcpyHostToDevice, s);
+            if (ce != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv H2D: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            fill_ += piece;
+            off += piece;
+        }
+        return true;
+    }
+
+    bool finish(std::string& error) {
+        if (raw_queued_) {
+            raw_queued_ = false;
+            const cudaError_t e = conversation_detail::sync_private_stream();
+            if (e != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv H2D sync: ") + cudaGetErrorString(e);
+                return false;
+            }
+            core::progress_beat();
+        }
+        if (!locked_) return true;
+        const bool ok = flush(error);
+        pool_->mu.unlock();
+        locked_ = false;
+        return ok;
+    }
+
+private:
+    bool ensure_locked() {
+        if (locked_) return true;
+        if (fallback_) return false;
+        pool_ = &shared_kv_pinned_pool(dev_);
+        pool_->mu.lock();
+        buf_ = pool_->ensure(dev_);
+        if (buf_ == nullptr) {
+            pool_->mu.unlock();
+            pool_ = nullptr;
+            fallback_ = true;
+            return false;
+        }
+        locked_ = true;
+        return true;
+    }
+
+    bool flush(std::string& error) {
+        if (fill_ == 0) return true;
+        const cudaError_t e = conversation_detail::sync_private_stream();
+        fill_ = 0;
+        if (e != cudaSuccess) {
+            error = std::string("conversation snapshot shared_kv H2D sync: ") + cudaGetErrorString(e);
+            return false;
+        }
+        core::progress_beat();
+        return true;
+    }
+
+    int dev_ = 0;
+    SharedKvPinnedPool* pool_ = nullptr;
+    uint8_t* buf_ = nullptr;
+    size_t fill_ = 0;
+    bool locked_ = false;
+    bool fallback_ = false;
+    bool raw_queued_ = false;
+};
+#endif
+
 bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -706,37 +979,94 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
 #ifdef STRATA_Q4_OPT
     if (st.shared_kv) {
-        image.dev_tag = 0;
+        const int arena_dev = st.shared_kv->arena ? st.shared_kv->arena->device : 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        ScopedCudaDevice shared_dev_guard(arena_dev, false);
+#endif
+        ParkAsync& a = park_async();
+        image.dev_tag = (a.slot != nullptr && a.slot->dev == arena_dev) ? vram_kv().next_tag++ : 0;
         const int64_t n_pages = l.cells / l.page_size;
-        for (size_t i = 0; i < 4; ++i) {
+        const int64_t n_idx_pages = std::min<int64_t>(l.pooled_rows, n_pages);
+        const size_t row_bytes = (size_t) g.idx_key_dim * (st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float));
+        const size_t idx_saved_bytes = (size_t) n_idx_pages * row_bytes;
+        SharedKvPinnedD2hBatch d2h_batch(arena_dev);
+        for (size_t i = 0; i < 5; ++i) {
             dst[i]->resize_for_overwrite(sizes[i]);
             if (sizes[i] == 0) continue;
-            if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
-                    [&](size_t logical_off, const void* dev_src, size_t bytes) {
-                        return dst[i]->visit(logical_off, bytes, [&](uint8_t* p, size_t n, size_t at) {
-                            return transfer(p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
-                        });
-                    }, error)) return false;
-        }
-        dst[4]->resize_for_overwrite(sizes[4]);
-        if (sizes[4] > 0) {
-            const int64_t n_idx_pages = std::min<int64_t>(l.pooled_rows, n_pages);
-            if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, kSharedKvIdxPooledArray, n_idx_pages,
-                    [&](size_t logical_off, const void* dev_src, size_t bytes) {
-                        return dst[4]->visit(logical_off, bytes, [&](uint8_t* p, size_t n, size_t at) {
-                            return transfer(p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
-                        });
-                    }, error)) return false;
-            const size_t row_bytes = (size_t) g.idx_key_dim * (st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float));
-            const size_t saved_bytes = (size_t) n_idx_pages * row_bytes;
-            if (sizes[4] > saved_bytes) {
-                if (!dst[4]->visit(saved_bytes, sizes[4] - saved_bytes, [&](uint8_t* p, size_t n, size_t) {
-                        std::memset(p, 0, n);
+            const int arr_idx = (i == 4) ? kSharedKvIdxPooledArray : (int) i;
+            const int64_t arr_pages = (i == 4) ? n_idx_pages : n_pages;
+            const size_t copy_bytes = (i == 4) ? std::min(sizes[4], idx_saved_bytes) : sizes[i];
+            bool async_queued = false;
+            if (a.slot != nullptr && a.slot->dev == arena_dev && a.slot->used + sizes[i] <= a.slot->cap) {
+                VramKvSlot& s = *a.slot;
+                const size_t at0 = s.used;
+                if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages,
+                        [&](size_t logical_off, const void* dev_src, size_t bytes) {
+                            const cudaError_t e = conversation_detail::copy_nonblocking(
+                                static_cast<uint8_t*>(s.p) + at0 + logical_off, dev_src, bytes, true);
+                            if (e == cudaSuccess) return true;
+                            error = std::string("conversation snapshot shared_kv slot copy: ") + cudaGetErrorString(e);
+                            return false;
+                        }, error)) return false;
+                if (i == 4 && sizes[4] > idx_saved_bytes) {
+                    cudaStream_t ps = nullptr;
+                    cudaError_t se = conversation_detail::private_stream(ps);
+                    if (se == cudaSuccess)
+                        se = cudaMemsetAsync(static_cast<uint8_t*>(s.p) + at0 + idx_saved_bytes, 0,
+                                             sizes[4] - idx_saved_bytes, ps);
+                    if (se != cudaSuccess) {
+                        error = std::string("conversation snapshot shared_kv slot tail zero: ") + cudaGetErrorString(se);
+                        return false;
+                    }
+                }
+                s.parts.push_back({image.dev_tag, i, at0, sizes[i]});
+                s.used += sizes[i];
+                if (!dst[i]->visit(0, sizes[i], [&](uint8_t* p, size_t n, size_t at) {
+                        a.items.push_back({p, n, at0 + at});
                         return true;
                     })) return false;
+                async_queued = true;
+            } else if (a.active && a.slot == nullptr && a.dev == arena_dev && a.stage != nullptr &&
+                       a.used + copy_bytes <= a.cap) {
+                const size_t base_off = a.used;
+                if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages,
+                        [&](size_t logical_off, const void* dev_src, size_t bytes) {
+                            const cudaError_t e = conversation_detail::copy_nonblocking(
+                                a.stage + base_off + logical_off, dev_src, bytes, true);
+                            if (e == cudaSuccess) return true;
+                            error = std::string("conversation snapshot shared_kv stage copy: ") + cudaGetErrorString(e);
+                            return false;
+                        }, error)) return false;
+                a.used += copy_bytes;
+                if (!dst[i]->visit(0, copy_bytes, [&](uint8_t* p, size_t n, size_t at) {
+                        a.items.push_back({p, n, base_off + at});
+                        return true;
+                    })) return false;
+                if (i == 4 && sizes[4] > idx_saved_bytes) {
+                    if (!dst[4]->visit(idx_saved_bytes, sizes[4] - idx_saved_bytes, [&](uint8_t* p, size_t n, size_t) {
+                            std::memset(p, 0, n);
+                            return true;
+                        })) return false;
+                }
+                async_queued = true;
+            }
+            if (!async_queued) {
+                if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages,
+                        [&](size_t logical_off, const void* dev_src, size_t bytes) {
+                            return dst[i]->visit(logical_off, bytes, [&](uint8_t* p, size_t n, size_t at) {
+                                return d2h_batch.enqueue_d2h(
+                                    p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
+                            });
+                        }, error)) return false;
+                if (i == 4 && sizes[4] > idx_saved_bytes) {
+                    if (!dst[4]->visit(idx_saved_bytes, sizes[4] - idx_saved_bytes, [&](uint8_t* p, size_t n, size_t) {
+                            std::memset(p, 0, n);
+                            return true;
+                        })) return false;
+                }
             }
         }
-        return true;
+        return d2h_batch.finish(error);
     }
 #endif
     const bool use_kv_ring = conversation_detail::kv_park_ring_on();
@@ -1140,31 +1470,62 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     const auto dst = pools(st);
 #ifdef STRATA_Q4_OPT
     if (st.shared_kv) {
-        conversation_park_join();
+        const int arena_dev = st.shared_kv->arena ? st.shared_kv->arena->device : 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        ScopedCudaDevice shared_dev_guard(arena_dev, false);
+#endif
+        std::array<size_t, 5> sizes{}, off{};
+        for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
+        if (slot != nullptr && (slot->dev != arena_dev || !vram_kv_locate(*slot, image.dev_tag, sizes, off))) {
+            slot = nullptr;
+            conversation_park_join();
+        }
         if (st.shared_kv_layer_idx == 0) {
             shared_kv_release_from(*st.shared_kv, 0, nullptr);
             if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
         }
         const int64_t n_pages = upto > 0 ? (upto + image.page_size - 1) / image.page_size : 0;
-        for (size_t i = 0; i < 4; ++i) {
-            if (src[i]->size() == 0) continue;
-            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
+        const int64_t n_idx_pages = std::min<int64_t>(n_pages, image.pooled_rows);
+        if (slot != nullptr) {
+            for (size_t i = 0; i < 5; ++i) {
+                if (sizes[i] == 0) continue;
+                const int arr_idx = (i == 4) ? kSharedKvIdxPooledArray : (int) i;
+                const int64_t arr_pages = (i == 4) ? n_idx_pages : n_pages;
+                if (arr_pages <= 0) continue;
+                if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages,
+                        [&](size_t logical_off, void* dev_dst, size_t bytes) {
+                            const cudaError_t e = conversation_detail::copy_nonblocking(
+                                dev_dst, static_cast<const uint8_t*>(slot->p) + off[i] + logical_off, bytes, true);
+                            if (e == cudaSuccess) return true;
+                            error = std::string("conversation snapshot shared_kv slot restore: ") + cudaGetErrorString(e);
+                            return false;
+                        }, error)) {
+                    (void) conversation_detail::sync_private_stream();
+                    return false;
+                }
+            }
+            const cudaError_t se = conversation_detail::sync_private_stream();
+            if (se != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv slot restore sync: ") + cudaGetErrorString(se);
+                return false;
+            }
+            return true;
+        }
+        SharedKvPinnedH2dBatch h2d_batch(arena_dev);
+        for (size_t i = 0; i < 5; ++i) {
+            if (sizes[i] == 0) continue;
+            const int arr_idx = (i == 4) ? kSharedKvIdxPooledArray : (int) i;
+            const int64_t arr_pages = (i == 4) ? n_idx_pages : n_pages;
+            if (arr_pages <= 0) continue;
+            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages,
                     [&](size_t logical_off, void* dev_dst, size_t bytes) {
                         return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
+                            return h2d_batch.enqueue_h2d(
+                                static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
                         });
                     }, error)) return false;
         }
-        if (src[4]->size() > 0 && n_pages > 0) {
-            const int64_t n_idx_pages = std::min<int64_t>(n_pages, image.pooled_rows);
-            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, kSharedKvIdxPooledArray, n_idx_pages,
-                    [&](size_t logical_off, void* dev_dst, size_t bytes) {
-                        return src[4]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
-                        });
-                    }, error)) return false;
-        }
-        return true;
+        return h2d_batch.finish(error);
     }
 #endif
     std::array<size_t,5> sizes{}, off{};
@@ -1221,31 +1582,61 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     const auto dst = pools(st);
 #ifdef STRATA_Q4_OPT
     if (st.shared_kv) {
-        conversation_park_join();
+        const int arena_dev = st.shared_kv->arena ? st.shared_kv->arena->device : 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        ScopedCudaDevice shared_dev_guard(arena_dev, false);
+#endif
+        std::array<size_t, 5> off{};
+        if (slot != nullptr && (slot->dev != arena_dev || !vram_kv_locate(*slot, image.dev_tag, sizes, off))) {
+            slot = nullptr;
+            conversation_park_join();
+        }
         if (st.shared_kv_layer_idx == 0) {
             shared_kv_release_from(*st.shared_kv, 0, nullptr);
             if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
         }
         const int64_t n_pages = l.cells / l.page_size;
-        for (size_t i = 0; i < 4; ++i) {
+        const int64_t n_idx_pages = std::min<int64_t>(n_pages, l.pooled_rows);
+        if (slot != nullptr) {
+            for (size_t i = 0; i < 5; ++i) {
+                if (sizes[i] == 0) continue;
+                const int arr_idx = (i == 4) ? kSharedKvIdxPooledArray : (int) i;
+                const int64_t arr_pages = (i == 4) ? n_idx_pages : n_pages;
+                if (arr_pages <= 0) continue;
+                if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages,
+                        [&](size_t logical_off, void* dev_dst, size_t bytes) {
+                            const cudaError_t e = conversation_detail::copy_nonblocking(
+                                dev_dst, static_cast<const uint8_t*>(slot->p) + off[i] + logical_off, bytes, true);
+                            if (e == cudaSuccess) return true;
+                            error = std::string("conversation snapshot shared_kv slot prefix restore: ") + cudaGetErrorString(e);
+                            return false;
+                        }, error)) {
+                    (void) conversation_detail::sync_private_stream();
+                    return false;
+                }
+            }
+            const cudaError_t se = conversation_detail::sync_private_stream();
+            if (se != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv slot prefix restore sync: ") + cudaGetErrorString(se);
+                return false;
+            }
+            return true;
+        }
+        SharedKvPinnedH2dBatch h2d_batch(arena_dev);
+        for (size_t i = 0; i < 5; ++i) {
             if (sizes[i] == 0) continue;
-            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
+            const int arr_idx = (i == 4) ? kSharedKvIdxPooledArray : (int) i;
+            const int64_t arr_pages = (i == 4) ? n_idx_pages : n_pages;
+            if (arr_pages <= 0) continue;
+            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages,
                     [&](size_t logical_off, void* dev_dst, size_t bytes) {
                         return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
+                            return h2d_batch.enqueue_h2d(
+                                static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
                         });
                     }, error)) return false;
         }
-        if (sizes[4] > 0 && n_pages > 0) {
-            const int64_t n_idx_pages = std::min<int64_t>(n_pages, l.pooled_rows);
-            if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, kSharedKvIdxPooledArray, n_idx_pages,
-                    [&](size_t logical_off, void* dev_dst, size_t bytes) {
-                        return src[4]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
-                            return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
-                        });
-                    }, error)) return false;
-        }
-        return true;
+        return h2d_batch.finish(error);
     }
 #endif
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
