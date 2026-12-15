@@ -505,7 +505,7 @@ class ColdCoalescerAndBudgetTest(unittest.TestCase):
         self.assertEqual(sent3, [])
         self.assertLess(ms3, 4.0)
 
-        # 4. Solo c=1 32K prompt (> COLD_MAX_DELTA=8192) pays 0 ms even when W_init=8.
+        # 4. Solo c=1 32K prompt (> COLD_MAX_DELTA=8704) pays 0 ms even when W_init=8.
         e4, sent4 = self._make_admit_harness()
         t4 = self._enqueue(e4, [[1] * 32768])
         ms4 = self._drive_cohort(
@@ -785,6 +785,29 @@ class ColdCoalescerAndBudgetTest(unittest.TestCase):
         self.assertEqual(len(sent3), 1)
         self.assertEqual([n for _s, n in sent3[0]], [115, 1024])
         self.assertEqual(len(e3._admit_tickets), 14)
+
+    def test_default_cold_max_delta_8704_admits_8k_plus_chat_template(self):
+        # Default STRATA_QWEN4_BADMIT_COLD_MAX_DELTA=8704 admits 8192 + 23 chat-template = 8215 tokens.
+        saved = os.environ.pop("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", None)
+        try:
+            self.assertEqual(server._qwen4_badmit_cold_max_delta(), 8704)
+            e, sent = self._make_admit_harness(batch=16, groups=4)
+            tickets = self._enqueue(e, [[1] * 8215, [2] * 8215])
+            self._drive_cohort(
+                e,
+                tickets[0],
+                {
+                    "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                    "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                    "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "32768",
+                    "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+                },
+            )
+            self.assertEqual(len(sent), 1)
+            self.assertEqual([n for _s, n in sent[0]], [8215, 8215])
+        finally:
+            if saved is not None:
+                os.environ["STRATA_QWEN4_BADMIT_COLD_MAX_DELTA"] = saved
 
 
 if __name__ == "__main__":

@@ -622,7 +622,7 @@ try:
     QWEN4_SCHED_HRRN_LREM = os.environ.get("STRATA_QWEN4_SCHED_HRRN_LREM", "0").strip() == "1"
     QWEN4_BADMIT_CONC_PREFILL = os.environ.get("STRATA_QWEN4_BADMIT_CONC_PREFILL", "0").strip() == "1"
     QWEN4_BADMIT_COLD_CAP = max(2, min(64, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_CAP") or 2)))
-    QWEN4_BADMIT_COLD_MAX_DELTA = max(256, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA") or 8192))
+    QWEN4_BADMIT_COLD_MAX_DELTA = max(256, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA") or 8704))
     QWEN4_BADMIT_COLD_COHORT_BUDGET = max(2048, min(131072, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET") or 12288)))
     QWEN4_BADMIT_MIXED_COLD_BUDGET = max(2048, min(32768, int(os.environ.get("STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET") or 8192)))
     _ci_raw = os.environ.get("STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS", "").strip()
@@ -647,7 +647,7 @@ except ValueError:
     QWEN4_SCHED_HRRN_LREM = False
     QWEN4_BADMIT_CONC_PREFILL = False
     QWEN4_BADMIT_COLD_CAP = 2
-    QWEN4_BADMIT_COLD_MAX_DELTA = 8192
+    QWEN4_BADMIT_COLD_MAX_DELTA = 8704
     QWEN4_BADMIT_COLD_COHORT_BUDGET = 12288
     QWEN4_BADMIT_MIXED_COLD_BUDGET = 8192
     QWEN4_BADMIT_COLD_COALESCE_INIT_MS = 7.0
@@ -685,9 +685,9 @@ def _qwen4_badmit_cold_cap() -> int:
 def _qwen4_badmit_cold_max_delta() -> int:
     if "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA" in os.environ:
         try:
-            return max(256, int(os.environ["STRATA_QWEN4_BADMIT_COLD_MAX_DELTA"] or 8192))
+            return max(256, int(os.environ["STRATA_QWEN4_BADMIT_COLD_MAX_DELTA"] or 8704))
         except ValueError:
-            return 8192
+            return 8704
     return int(QWEN4_BADMIT_COLD_MAX_DELTA)
 
 
@@ -826,7 +826,7 @@ def _refresh_env_settings() -> None:
         QWEN4_SCHED_HRRN_LREM = os.environ.get("STRATA_QWEN4_SCHED_HRRN_LREM", "0").strip() == "1"
         QWEN4_BADMIT_CONC_PREFILL = os.environ.get("STRATA_QWEN4_BADMIT_CONC_PREFILL", "0").strip() == "1"
         QWEN4_BADMIT_COLD_CAP = max(2, min(64, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_CAP") or 2)))
-        QWEN4_BADMIT_COLD_MAX_DELTA = max(256, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA") or 8192))
+        QWEN4_BADMIT_COLD_MAX_DELTA = max(256, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA") or 8704))
         QWEN4_BADMIT_COLD_COHORT_BUDGET = max(2048, min(131072, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET") or 12288)))
         QWEN4_BADMIT_MIXED_COLD_BUDGET = max(2048, min(32768, int(os.environ.get("STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET") or 8192)))
         _ci_raw = os.environ.get("STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS", "").strip()
@@ -851,7 +851,7 @@ def _refresh_env_settings() -> None:
         QWEN4_SCHED_HRRN_LREM = False
         QWEN4_BADMIT_CONC_PREFILL = False
         QWEN4_BADMIT_COLD_CAP = 2
-        QWEN4_BADMIT_COLD_MAX_DELTA = 8192
+        QWEN4_BADMIT_COLD_MAX_DELTA = 8704
         QWEN4_BADMIT_COLD_COHORT_BUDGET = 12288
         QWEN4_BADMIT_MIXED_COLD_BUDGET = 8192
         QWEN4_BADMIT_COLD_COALESCE_INIT_MS = 7.0

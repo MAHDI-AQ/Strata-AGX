@@ -11,6 +11,7 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include "strata/core/q4_opt.hpp"
 
 // prefill.hpp pulls in strata/core/session.hpp (<cuda_runtime.h>), so guard it for CPU-only CI runners
 // that compile the cpu-check preset without a CUDA toolkit installed.
@@ -418,6 +419,108 @@ int main() {
               "tainted slot never claims slot_can_resume");
         check(eval_slot_can_resume(false, false, 65541, 65581, 3, periodic),
               "flag=0 keeps legacy slot_match condition unchanged");
+    }
+
+    // Cold BADMIT limits under STRATA_QWEN4_BADMIT_CONC_PREFILL:
+    // bin.size() == 2071 (2048 + 23 chat-template tokens) must succeed when =1 and fail with
+    // "bad cold prompt size" when =0 (matching generate.cpp:23461, 23638-23640).
+    {
+        auto set_env_var = [](const char* k, const char* v) {
+#ifdef _WIN32
+            _putenv_s(k, v != nullptr ? v : "");
+#else
+            if (v != nullptr) setenv(k, v, 1);
+            else unsetenv(k);
+#endif
+        };
+        struct ScopedEnv {
+            std::string key;
+            bool had = false;
+            std::string old_val;
+            ScopedEnv(const char* k) : key(k) {
+                const char* cur = std::getenv(k);
+                if (cur != nullptr) { had = true; old_val = cur; }
+            }
+            ~ScopedEnv() {
+#ifdef _WIN32
+                _putenv_s(key.c_str(), had ? old_val.c_str() : "");
+#else
+                if (had) setenv(key.c_str(), old_val.c_str(), 1);
+                else unsetenv(key.c_str());
+#endif
+            }
+        };
+        auto check_cold_badmit = [](size_t bin_sz, int64_t max_delta) -> std::string {
+            if (bin_sz == 0 || static_cast<int64_t>(bin_sz) > max_delta) {
+                return "bad cold prompt size";
+            }
+            return {};
+        };
+
+        const int default_admit_max = 8;
+        const int64_t default_max_delta = 2048;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        ScopedEnv guard_conc("STRATA_QWEN4_BADMIT_CONC_PREFILL");
+        ScopedEnv guard_delta("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA");
+        ScopedEnv guard_cap("STRATA_QWEN4_BADMIT_COLD_CAP");
+        set_env_var("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", nullptr);
+        set_env_var("STRATA_QWEN4_BADMIT_COLD_CAP", nullptr);
+
+        // When STRATA_QWEN4_BADMIT_CONC_PREFILL=0: bin.size() == 2071 fails with "bad cold prompt size".
+        set_env_var("STRATA_QWEN4_BADMIT_CONC_PREFILL", "0");
+        {
+            const bool conc_on = strata::core::qwen4_badmit_conc_prefill_enabled();
+            const int64_t eff_delta = strata::core::qwen4_badmit_effective_cold_max_delta(default_max_delta, conc_on);
+            check(!conc_on && eff_delta == 2048, "BADMIT cold max_delta stays 2048 when CONC_PREFILL=0");
+            check(check_cold_badmit(2071, eff_delta) == "bad cold prompt size",
+                  "cold BADMIT bin.size()==2071 fails with bad cold prompt size when CONC_PREFILL=0");
+            std::vector<Ticket> tk(1);
+            tk[0].slot = 0; tk[0].max_new = 128; tk[0].pfx = 0; tk[0].bin.assign(2071, 42);
+            check(cohort_ok(tk, 1, 16, eff_delta) && !tk[0].ok,
+                  "cohort_ok rejects cold bin.size()==2071 when CONC_PREFILL=0");
+
+            set_env_var("STRATA_QWEN4_BADMIT_COLD_CAP", "16");
+            check(strata::core::qwen4_badmit_effective_max(default_admit_max, conc_on) == 8,
+                  "effective_batch_admit_max stays 8 when CONC_PREFILL=0");
+            set_env_var("STRATA_QWEN4_BADMIT_COLD_CAP", nullptr);
+        }
+
+        // When STRATA_QWEN4_BADMIT_CONC_PREFILL=1: default 8704 accepts 2071 and 8215, rejects 8705.
+        set_env_var("STRATA_QWEN4_BADMIT_CONC_PREFILL", "1");
+        {
+            const bool conc_on = strata::core::qwen4_badmit_conc_prefill_enabled();
+            const int64_t eff_delta = strata::core::qwen4_badmit_effective_cold_max_delta(default_max_delta, conc_on);
+            check(conc_on && eff_delta == 8704, "BADMIT cold max_delta defaults to 8704 when CONC_PREFILL=1");
+            check(check_cold_badmit(2071, eff_delta).empty(),
+                  "cold BADMIT bin.size()==2071 succeeds when CONC_PREFILL=1");
+            check(check_cold_badmit(8215, eff_delta).empty(),
+                  "cold BADMIT bin.size()==8215 (8K + chat template) succeeds under default 8704");
+            check(check_cold_badmit(8705, eff_delta) == "bad cold prompt size",
+                  "cold BADMIT bin.size()==8705 fails with bad cold prompt size under default 8704");
+            std::vector<Ticket> tk(1);
+            tk[0].slot = 0; tk[0].max_new = 128; tk[0].pfx = 0; tk[0].bin.assign(2071, 42);
+            check(cohort_ok(tk, 1, 16, eff_delta) && tk[0].ok && tk[0].delta == 2071,
+                  "cohort_ok accepts cold bin.size()==2071 when CONC_PREFILL=1");
+
+            set_env_var("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", "4096");
+            const int64_t custom_delta = strata::core::qwen4_badmit_effective_cold_max_delta(default_max_delta, conc_on);
+            check(custom_delta == 4096 && check_cold_badmit(4096, custom_delta).empty() &&
+                      check_cold_badmit(4097, custom_delta) == "bad cold prompt size",
+                  "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA override honored");
+
+            set_env_var("STRATA_QWEN4_BADMIT_COLD_CAP", "16");
+            check(strata::core::qwen4_badmit_effective_max(default_admit_max, conc_on) == 16,
+                  "effective_batch_admit_max honors STRATA_QWEN4_BADMIT_COLD_CAP=16");
+            set_env_var("STRATA_QWEN4_BADMIT_COLD_CAP", "2");
+            check(strata::core::qwen4_badmit_effective_max(default_admit_max, conc_on) == 8,
+                  "effective_batch_admit_max never shrinks below batch_admit_max");
+        }
+#else
+        (void) set_env_var;
+        (void) default_admit_max;
+        check(check_cold_badmit(2071, default_max_delta) == "bad cold prompt size",
+              "non-Q4_OPT build rejects cold bin.size()==2071 against default 2048");
+#endif
     }
 
     if (failures != 0) {

@@ -19511,6 +19511,8 @@ int main(int argc, char** argv) {
         const bool adaptive_byield_on = strata::core::qwen4_adaptive_byield_enabled();
         const bool pp4_group_balance_on = strata::core::qwen4_pp4_group_balance_enabled();
         const bool badmit_conc_prefill_on = strata::core::qwen4_badmit_conc_prefill_enabled();
+        const int effective_batch_admit_max = strata::core::qwen4_badmit_effective_max(batch_admit_max, badmit_conc_prefill_on);
+        const int64_t badmit_cold_max_delta = strata::core::qwen4_badmit_effective_cold_max_delta(batch_admit_max_delta, badmit_conc_prefill_on);
         const bool slot_guard_on = pf_noblock_sync_on || badmit_conc_prefill_on;
         std::vector<std::atomic<int>> slot_ready_state(bs.size());
         for (auto& st_a : slot_ready_state) st_a.store(static_cast<int>(SlotReadyState::IDLE), std::memory_order_relaxed);
@@ -24014,7 +24016,11 @@ int main(int argc, char** argv) {
                 const char* bp = line.c_str() + 7;
                 char* be = nullptr;
                 const long bcnt = std::strtol(bp, &be, 10);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (be == bp || bcnt < 1 || bcnt > (long) effective_batch_admit_max) {
+#else
                 if (be == bp || bcnt < 1 || bcnt > (long) batch_admit_max) {
+#endif
                     badmit_err("bad cohort size"); serve_fflush_stdout(); continue;
                 }
                 const size_t bn = (size_t) bcnt;
@@ -24191,7 +24197,11 @@ int main(int argc, char** argv) {
                             t.all.insert(t.all.end(), bin.begin(), bin.end());
                         }
                     } else {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (bin.empty() || (int64_t) bin.size() > badmit_cold_max_delta) {
+#else
                         if (bin.empty() || (int64_t) bin.size() > batch_admit_max_delta) {
+#endif
                             serve_printf("ERR BADMIT_SLOT %d bad cold prompt size\n", t.b); continue;
                         }
                         t.all.assign(bin.begin(), bin.end());
