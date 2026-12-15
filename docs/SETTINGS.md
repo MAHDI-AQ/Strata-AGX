@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (758)
+## Switches you can turn on (761)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -565,6 +565,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PREFILL_SLIM_WORKSPACE` | text | NVIDIA and AMD | - |
 | `STRATA_PREFILL_SMALL_T_RESIDENT` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
 | `STRATA_PREFILL_STREAM_ALL` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_PREFIX_COW` | on / off | NVIDIA and AMD | - |
 | `STRATA_PRIMARY_DEVICE` | number | NVIDIA and AMD | [SECOND_GPU.md](SECOND_GPU.md) |
 | `STRATA_PROMPT_ATTN_IMMA` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PROMPT_ATTN_Q4_IMMA` | on / off | NVIDIA and AMD | [2026-11-28-phase3-q4-imma-rejected.md](bench-results/2026-11-28-phase3-q4-imma-rejected.md), [2026-11-28-phase3-final-qualification.md](bench-results/2026-11-28-phase3-final-qualification.md), [2026-11-28-phase3-kernels.md](bench-results/2026-11-28-phase3-kernels.md) |
@@ -705,6 +706,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SELECT_TWO_PASS_CHECK` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_SELECT_TWO_PASS_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_SH9_IQ3S` | text | NVIDIA and AMD | - |
+| `STRATA_SHARED_KV_CELLS` | number | NVIDIA and AMD | - |
+| `STRATA_SHARED_KV_POOL` | on / off | NVIDIA and AMD | - |
 | `STRATA_SHARE_BATCH_ROPE` | on / off | NVIDIA and AMD | - |
 | `STRATA_SHORT_READ_MAX` | number | NVIDIA and AMD | - |
 | `STRATA_SKIP_REDUNDANT_MAIN_PARK` | on / off | NVIDIA and AMD | - |
