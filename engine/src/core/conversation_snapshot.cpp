@@ -430,7 +430,6 @@ bool park_trace_on() {
     static const bool on = std::getenv("STRATA_PARK_TRACE") != nullptr;
     return on;
 }
-
 #ifdef STRATA_Q4_OPT
 struct SharedKvPinnedPool {
     static constexpr size_t kSlabBytes = size_t(4) << 20;
@@ -589,11 +588,13 @@ private:
 
 class SharedKvPinnedH2dBatch {
 public:
-    explicit SharedKvPinnedH2dBatch(int dev) noexcept : dev_(dev) {}
+    explicit SharedKvPinnedH2dBatch(int dev, bool external_queued = false) noexcept
+        : dev_(dev), external_queued_(external_queued) {}
     ~SharedKvPinnedH2dBatch() {
-        if (raw_queued_) (void) conversation_detail::sync_private_stream();
+        if (raw_queued_ || external_queued_ || (locked_ && fill_ > 0)) {
+            (void) conversation_detail::sync_private_stream();
+        }
         if (locked_) {
-            if (fill_ > 0) (void) conversation_detail::sync_private_stream();
             pool_->mu.unlock();
             locked_ = false;
         }
@@ -651,6 +652,7 @@ public:
     bool finish(std::string& error) {
         if (raw_queued_) {
             raw_queued_ = false;
+            external_queued_ = false;
             const cudaError_t e = conversation_detail::sync_private_stream();
             if (e != cudaSuccess) {
                 error = std::string("conversation snapshot shared_kv H2D sync: ") + cudaGetErrorString(e);
@@ -658,11 +660,21 @@ public:
             }
             core::progress_beat();
         }
-        if (!locked_) return true;
-        const bool ok = flush(error);
-        pool_->mu.unlock();
-        locked_ = false;
-        return ok;
+        if (locked_) {
+            const bool ok = flush(error);
+            pool_->mu.unlock();
+            locked_ = false;
+            if (!ok) return false;
+        }
+        if (external_queued_) {
+            external_queued_ = false;
+            const cudaError_t e = conversation_detail::sync_private_stream();
+            if (e != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv prep sync: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+        return true;
     }
 
 private:
@@ -686,6 +698,7 @@ private:
         if (fill_ == 0) return true;
         const cudaError_t e = conversation_detail::sync_private_stream();
         fill_ = 0;
+        external_queued_ = false;
         if (e != cudaSuccess) {
             error = std::string("conversation snapshot shared_kv H2D sync: ") + cudaGetErrorString(e);
             return false;
@@ -701,6 +714,7 @@ private:
     bool locked_ = false;
     bool fallback_ = false;
     bool raw_queued_ = false;
+    bool external_queued_ = false;
 };
 #endif
 
@@ -1480,9 +1494,20 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             slot = nullptr;
             conversation_park_join();
         }
+        bool prep_queued = false;
         if (st.shared_kv_layer_idx == 0) {
-            shared_kv_release_from(*st.shared_kv, 0, nullptr);
-            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
+            cudaStream_t ps = nullptr;
+            const cudaError_t pe = conversation_detail::private_stream(ps);
+            if (pe != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv stream: ") + cudaGetErrorString(pe);
+                return false;
+            }
+            shared_kv_release_from(*st.shared_kv, 0, static_cast<void*>(ps));
+            prep_queued = true;
+            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, static_cast<void*>(ps), error)) {
+                (void) conversation_detail::sync_private_stream();
+                return false;
+            }
         }
         const int64_t n_pages = upto > 0 ? (upto + image.page_size - 1) / image.page_size : 0;
         const int64_t n_idx_pages = std::min<int64_t>(n_pages, image.pooled_rows);
@@ -1511,7 +1536,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             }
             return true;
         }
-        SharedKvPinnedH2dBatch h2d_batch(arena_dev);
+        SharedKvPinnedH2dBatch h2d_batch(arena_dev, prep_queued);
         for (size_t i = 0; i < 5; ++i) {
             if (sizes[i] == 0) continue;
             const int arr_idx = (i == 4) ? kSharedKvIdxPooledArray : (int) i;
@@ -1591,9 +1616,20 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             slot = nullptr;
             conversation_park_join();
         }
+        bool prep_queued = false;
         if (st.shared_kv_layer_idx == 0) {
-            shared_kv_release_from(*st.shared_kv, 0, nullptr);
-            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, nullptr, error)) return false;
+            cudaStream_t ps = nullptr;
+            const cudaError_t pe = conversation_detail::private_stream(ps);
+            if (pe != cudaSuccess) {
+                error = std::string("conversation snapshot shared_kv stream: ") + cudaGetErrorString(pe);
+                return false;
+            }
+            shared_kv_release_from(*st.shared_kv, 0, static_cast<void*>(ps));
+            prep_queued = true;
+            if (upto > 0 && !shared_kv_prepare_write(*st.shared_kv, 0, upto, static_cast<void*>(ps), error)) {
+                (void) conversation_detail::sync_private_stream();
+                return false;
+            }
         }
         const int64_t n_pages = l.cells / l.page_size;
         const int64_t n_idx_pages = std::min<int64_t>(n_pages, l.pooled_rows);
@@ -1622,7 +1658,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             }
             return true;
         }
-        SharedKvPinnedH2dBatch h2d_batch(arena_dev);
+        SharedKvPinnedH2dBatch h2d_batch(arena_dev, prep_queued);
         for (size_t i = 0; i < 5; ++i) {
             if (sizes[i] == 0) continue;
             const int arr_idx = (i == 4) ? kSharedKvIdxPooledArray : (int) i;
