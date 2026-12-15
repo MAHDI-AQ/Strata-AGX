@@ -553,6 +553,239 @@ class ColdCoalescerAndBudgetTest(unittest.TestCase):
         self.assertEqual(sum(n for _s, n in sent[0]), 32768)
         self.assertLess(ms, 45.0)
 
+    def test_cold_cohort_budget_enforced_with_admit_short_first_zero(self):
+        # Repro 1: ADMIT_SHORT_FIRST=0 + COLD_CAP=16 + COLD_COHORT_BUDGET=12288 on 16x2048
+        # must cap the cohort at 6x2048 = 12288 (never 16x2048 = 32768).
+        e, sent = self._make_admit_harness(batch=16, groups=4)
+        tickets = self._enqueue(e, [[i + 1] * 2048 for i in range(16)])
+        self._drive_cohort(
+            e,
+            tickets[0],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "12288",
+                "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+            },
+            short_first=0,
+            batch_admit_max=8,
+        )
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(sent[0]), 6)
+        self.assertEqual(sum(n for _s, n in sent[0]), 12288)
+        self.assertEqual(len(e._admit_tickets), 10)
+
+    def test_active_decode_mixed_budget_enforced_with_sub1k_and_short_first_zero(self):
+        # Repro 2: active_decode > 0 + MIXED_COLD_BUDGET=8192 + ADMIT_SHORT_FIRST=0 must cap
+        # 4x2048 + 4x1000 (both orders) and 10x1000 at <= 8192 (never 12192).
+        e1, sent1 = self._make_admit_harness(batch=16, groups=4)
+        e1.slot_busy[0] = True
+        e1.slot_live[0] = {"slot": 0, "state": "decoding", "prompt_tokens": 2048, "generated": 16}
+        prompts1 = [[i + 1] * 2048 for i in range(4)] + [[100 + i] * 1000 for i in range(4)]
+        t1 = self._enqueue(e1, prompts1)
+        self._drive_cohort(
+            e1,
+            t1[0],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "32768",
+                "STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET": "8192",
+                "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+            },
+            short_first=0,
+            batch_admit_max=8,
+        )
+        self.assertEqual(len(sent1), 1)
+        self.assertEqual([n for _s, n in sent1[0]], [2048, 2048, 2048, 2048])
+        self.assertLessEqual(sum(n for _s, n in sent1[0]), 8192)
+        self.assertEqual(len(e1._admit_tickets), 4)
+
+        # Reversed arrival order: 4x1000 followed by 4x2048 -> 4x1000 + 2x2048 = 8096 <= 8192.
+        e2, sent2 = self._make_admit_harness(batch=16, groups=4)
+        e2.slot_busy[0] = True
+        e2.slot_live[0] = {"slot": 0, "state": "decoding", "prompt_tokens": 2048, "generated": 16}
+        prompts2 = [[100 + i] * 1000 for i in range(4)] + [[i + 1] * 2048 for i in range(4)]
+        t2 = self._enqueue(e2, prompts2)
+        self._drive_cohort(
+            e2,
+            t2[0],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "32768",
+                "STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET": "8192",
+                "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+            },
+            short_first=0,
+            batch_admit_max=8,
+        )
+        self.assertEqual(len(sent2), 1)
+        self.assertEqual(sum(n for _s, n in sent2[0]), 8096)
+        self.assertLessEqual(sum(n for _s, n in sent2[0]), 8192)
+
+        # All <1024 tickets under active_decode > 0 still obey MIXED_COLD_BUDGET=8192.
+        e3, sent3 = self._make_admit_harness(batch=16, groups=4)
+        e3.slot_busy[0] = True
+        e3.slot_live[0] = {"slot": 0, "state": "decoding", "prompt_tokens": 2048, "generated": 16}
+        t3 = self._enqueue(e3, [[200 + i] * 1000 for i in range(10)])
+        self._drive_cohort(
+            e3,
+            t3[0],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "32768",
+                "STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET": "8192",
+                "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+            },
+            short_first=0,
+            batch_admit_max=16,
+        )
+        self.assertEqual(len(sent3), 1)
+        self.assertEqual(sum(n for _s, n in sent3[0]), 8000)
+        self.assertLessEqual(sum(n for _s, n in sent3[0]), 8192)
+
+    def test_warm_prefix_fallback_to_cold_slot_enforces_actual_delta_budget(self):
+        # Repro 3: shared warm-prefix tickets with optimistic eff=512 (<1024) that fall back
+        # to cold slots (actual delta_t=2048) must enforce cold_cohort_budget on actual delta_t.
+        shared = list(range(100, 100 + 1536))
+        prompts = [shared + [10000 + i] * 512 for i in range(8)]
+
+        # Case A: slot 0 is busy decoding with shared prefix -> all 8 estimate eff=512 but claim cold delta_t=2048.
+        e1, sent1 = self._make_admit_harness(batch=16, groups=4)
+        e1.slot_busy[0] = True
+        e1.slot_held[0] = list(shared)
+        e1.slot_live[0] = {"slot": 0, "state": "decoding", "prompt_tokens": 1536, "generated": 16}
+        t1 = self._enqueue(e1, prompts)
+        self._drive_cohort(
+            e1,
+            t1[0],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "32768",
+                "STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET": "8192",
+                "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+            },
+            short_first=0,
+            batch_admit_max=8,
+        )
+        self.assertEqual(len(sent1), 1)
+        self.assertEqual(len(sent1[0]), 4)
+        self.assertEqual(sum(n for _s, n in sent1[0]), 8192)
+        self.assertEqual(len(e1._admit_tickets), 4)
+
+        # Case B: slot 0 decoding + idle slot 4 holds shared prefix -> ticket 0 gets warm delta=512,
+        # tickets 1..3 get cold delta=2048 (sum=6656); ticket 4 passes _cohort_budget_exceeded
+        # (6656 + eff=512 = 7168 <= 8192) and MUST be deferred by _try_claim_ticket on actual delta_t=2048.
+        e2, sent2 = self._make_admit_harness(batch=16, groups=4)
+        e2.slot_busy[0] = True
+        e2.slot_live[0] = {"slot": 0, "state": "decoding", "prompt_tokens": 2048, "generated": 16}
+        e2.slot_held[4] = list(shared)
+        t2 = self._enqueue(e2, prompts)
+        self._drive_cohort(
+            e2,
+            t2[0],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "32768",
+                "STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET": "8192",
+                "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+                "STRATA_SLOT_AFFINITY_V2": "1",
+            },
+            short_first=0,
+            batch_admit_max=8,
+        )
+        self.assertEqual(len(sent2), 1)
+        self.assertEqual([n for _s, n in sent2[0]], [512, 2048, 2048, 2048])
+        self.assertEqual(sum(n for _s, n in sent2[0]), 6656)
+        self.assertEqual(len(e2._admit_tickets), 4)
+
+        # Case C: active_decode=0 with COLD_COHORT_BUDGET=8192, idle slot 0 holds shared prefix ->
+        # same _try_claim_ticket actual delta_t guard caps burst-cold cohort at 512 + 3*2048 = 6656 <= 8192.
+        e3, sent3 = self._make_admit_harness(batch=16, groups=4)
+        e3.slot_held[0] = list(shared)
+        t3 = self._enqueue(e3, prompts)
+        self._drive_cohort(
+            e3,
+            t3[0],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "8192",
+                "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+                "STRATA_SLOT_AFFINITY_V2": "1",
+            },
+            short_first=0,
+            batch_admit_max=8,
+        )
+        self.assertEqual(len(sent3), 1)
+        self.assertEqual([n for _s, n in sent3[0]], [512, 2048, 2048, 2048])
+        self.assertEqual(sum(n for _s, n in sent3[0]), 6656)
+        self.assertEqual(len(e3._admit_tickets), 4)
+
+    def test_short_led_cohort_not_dragged_into_32k_cold_burst(self):
+        # Repro 4: under ADMIT_SHORT_FIRST=2048 + COLD_CAP=16 + COLD_COHORT_BUDGET=32768,
+        # a short-led (<1024) cohort must stay capped at BATCH_ADMIT_MAX_DELTA (2048)
+        # so 1x115 is NEVER dragged into a 30,835-tok cohort with 15x2048.
+        e1, sent1 = self._make_admit_harness(batch=16, groups=4)
+        t1 = self._enqueue(e1, [[99] * 115] + [[i + 1] * 2048 for i in range(15)])
+        self._drive_cohort(
+            e1,
+            t1[0],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "32768",
+                "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+            },
+            short_first=2048,
+            batch_admit_max=8,
+        )
+        self.assertEqual(sent1, [])
+        self.assertEqual(t1[0].outcome, "serial")
+        self.assertEqual(len(e1._admit_tickets), 15)
+
+        # 2x115 + 14x2048 -> packs only [115, 115] and defers all 14x2048.
+        e2, sent2 = self._make_admit_harness(batch=16, groups=4)
+        t2 = self._enqueue(e2, [[98] * 115, [99] * 115] + [[i + 1] * 2048 for i in range(14)])
+        self._drive_cohort(
+            e2,
+            t2[0],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "32768",
+                "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+            },
+            short_first=2048,
+            batch_admit_max=8,
+        )
+        self.assertEqual(len(sent2), 1)
+        self.assertEqual([n for _s, n in sent2[0]], [115, 115])
+        self.assertEqual(len(e2._admit_tickets), 14)
+
+        # 1x115 + 1x1024 + 14x2048 -> short-led stays capped at 2048 even after admitting 1024.
+        e3, sent3 = self._make_admit_harness(batch=16, groups=4)
+        t3 = self._enqueue(e3, [[99] * 115, [97] * 1024] + [[i + 1] * 2048 for i in range(14)])
+        self._drive_cohort(
+            e3,
+            t3[0],
+            {
+                "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "32768",
+                "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+            },
+            short_first=2048,
+            batch_admit_max=8,
+        )
+        self.assertEqual(len(sent3), 1)
+        self.assertEqual([n for _s, n in sent3[0]], [115, 1024])
+        self.assertEqual(len(e3._admit_tickets), 14)
+
 
 if __name__ == "__main__":
     unittest.main()
