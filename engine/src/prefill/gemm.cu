@@ -4170,9 +4170,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 if (in_unlocked_band && w8_safe_mode > 0 && !w8_safe_logged_) {
                     w8_safe_logged_ = true;
                     std::fprintf(stderr,
-                        "strata prefill: Q4 W8 safe mode=%d active on dev=%d (reserve=%lld MiB, free=%lld MiB, w8_used=%lld MiB)\n",
+                        "strata prefill: Q4 W8 safe mode=%d active on dev=%d (reserve=%lld MiB, free=%lld MiB, w8_used=%lld MiB, parity_kW8=%lld MiB, prewarm=%lld MiB)\n",
                         w8_safe_mode, dev_, (long long) (effective_reserve >> 20),
-                        (long long) (fb >> 20), (long long) (w8_used_ >> 20));
+                        (long long) (fb >> 20), (long long) (w8_used_ >> 20),
+                        (long long) (parity_kW8 >> 20),
+                        (long long) (strata::core::qwen4_boot_prewarm_vram_bytes(dev_) >> 20));
                 }
                 if (w8_skip_safe) {
                     // Filtered out of E4M3 in unlocked band: do NOT freeze w8_budget_.
