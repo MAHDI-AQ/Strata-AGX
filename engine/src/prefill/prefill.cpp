@@ -13186,6 +13186,20 @@ bool Prefill::run_batch_slots(const std::vector<Seg>& segs, std::vector<bool>& o
     // `lm_force_` lets lm_prepare accept a non-multiple-of-m.T cap; single-stage and short reads stay as before.
     int64_t max_super = 0;
     if (next_ != nullptr && total > 256) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (strata::core::qwen4_badmit_conc_prefill_enabled() && total >= 4096) {
+            int64_t n_stages = 1;
+            int64_t min_stage_t = impl_->T;
+            for (const Prefill* q = next_; q != nullptr; q = q->next_) {
+                ++n_stages;
+                if (q->impl_) min_stage_t = std::min(min_stage_t, q->impl_->T);
+            }
+            const int64_t cap_hi = std::min<int64_t>(min_stage_t, (int64_t) 2048);
+            const int64_t cap_lo = std::min<int64_t>((int64_t) 256, cap_hi);
+            const int64_t target = (total + n_stages - 1) / n_stages;
+            max_super = std::min<int64_t>(std::clamp<int64_t>(target, cap_lo, cap_hi), total);
+        } else
+#endif
         if (lm_batch_dense_projs_on() && use.size() >= 4) {
             int64_t n_stages = 1;
             int64_t min_stage_t = impl_->T;

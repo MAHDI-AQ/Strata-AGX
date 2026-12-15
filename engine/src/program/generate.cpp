@@ -15615,6 +15615,7 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_Q4_PROMPT_CKPT");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();
+        static const bool short_ckpt_gate_on = strata::core::qwen4_short_ckpt_gate_enabled();
         std::unique_ptr<strata::program::conv_cache::MerkleRingTable> merkle_ring;
         strata::program::conv_cache::InflightBaseRegistry merkle_inflight;
         strata::core::SharedKvTier0Index shared_kv_tier0(64);
@@ -16739,7 +16740,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         std::map<int64_t, std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>>> async_part_at;
         std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>> stage_ckpt_async;
-        if (multi_gpu && strata::core::qwen4_pf_ckpt_async_d2h_enabled()) {
+        if ((multi_gpu || short_ckpt_gate_on) && strata::core::qwen4_pf_ckpt_async_d2h_enabled()) {
             stage_ckpt_async.resize(stages.size() + 1);
             for (auto& sc : stage_ckpt_async) sc = std::make_unique<strata::core::AsyncStageCheckpointCapturer>();
         }
@@ -23278,7 +23279,14 @@ int main(int argc, char** argv) {
                     if (!sl.rd_ck_due) continue;
                     sl.rd_ck_due = false;
                     sl.rd_ck = -1;
+#ifdef STRATA_Q4_OPT
+                    if (!strata::core::qwen4_short_ckpt_should_skip(
+                            short_ckpt_gate_on, (int64_t) sl.ids.size() + 1, o.conversation_cache_min_tokens)) {
+                        slot_checkpoint(b);
+                    }
+#else
                     slot_checkpoint(b);
+#endif
                 }
                 rd_ck_pending = 0;
             }
@@ -25036,7 +25044,13 @@ int main(int argc, char** argv) {
                     // H2: capture the turn-boundary checkpoint (n_i - 1) across all stages so <think>-stripped
                     // Turn-2 rewinds work identically for BADMIT-admitted turns as for BGEN/slot_read turns,
                     // while retaining <= t.pfx checkpoints under a bounded unpinned cap (protecting earliest root).
+#ifdef STRATA_Q4_OPT
+                    if (t.ckpt && o.prompt_cache > 0 && !was_img && n_i > 1 &&
+                        !strata::core::qwen4_short_ckpt_should_skip(
+                            short_ckpt_gate_on, n_i, o.conversation_cache_min_tokens)) {
+#else
                     if (t.ckpt && o.prompt_cache > 0 && !was_img && n_i > 1) {
+#endif
                         bool already_have_same_len = false;
                         for (size_t ci = 0; ci < sl.checks.size();) {
                             ConvCheckpoint& old_c = sl.checks[ci];
@@ -29260,6 +29274,22 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            int64_t deferred_prompt_ckpt_to = -1;
+            std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>> deferred_prompt_ckpt_parts;
+            struct DeferredPromptCkptGuard {
+                int64_t& to_ref;
+                std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>>& parts_ref;
+                std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>>& capturers;
+                ~DeferredPromptCkptGuard() {
+                    if (to_ref >= 0 || !parts_ref.empty()) {
+                        for (auto& sc : capturers) if (sc) sc->drain_and_discard();
+                        parts_ref.clear();
+                        to_ref = -1;
+                    }
+                }
+            } deferred_prompt_ckpt_guard{deferred_prompt_ckpt_to, deferred_prompt_ckpt_parts, stage_ckpt_async};
+#endif
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
@@ -29345,7 +29375,11 @@ int main(int argc, char** argv) {
 #ifdef STRATA_Q4_OPT
                 // #9153 STRATA_Q4_PROMPT_CKPT=1: retain prompt-end checkpoint for Turn-2+ <think>-strip & tool-JSON retries,
                 // wired strictly into SegPool V2 dynamic byte budget + MemAvailable >= 18 GiB guard (zero external heap).
+                // STRATA_QWEN4_SHORT_CKPT_GATE=1 skips short prompts (< max(conversation_cache_min_tokens, 512)) and
+                // routes >= threshold saves through AsyncStageCheckpointCapturer when PF_CKPT_ASYNC_D2H=1.
                 if (q4_prompt_ckpt_on && o.prompt_cache > 0 && req_ckpt && n > 1 && to == n - 1 &&
+                    !strata::core::qwen4_short_ckpt_should_skip(
+                        short_ckpt_gate_on, n, o.conversation_cache_min_tokens) &&
                     to != turn_at && to != root_at && to != message_at && to != pin_at) {
                     constexpr uint64_t kPromptCkptMinAvailBytes = uint64_t(18) << 30;
                     size_t ckpt_est = park_ckpt_bytes;
@@ -29378,7 +29412,51 @@ int main(int argc, char** argv) {
                     }
                     if (ck_gate.allow) {
                         if (ck_gate.need_shrink) (void) pools_budget.shrink(ckpt_est);
-                        if (!checkpoint_at(to, nullptr, /*as_tail=*/true)) {
+                        bool prompt_ckpt_enqueued_async = false;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (short_ckpt_gate_on && strata::core::qwen4_pf_ckpt_async_d2h_enabled() &&
+                            merge_at < 0 && stage_ckpt_async.size() == stages.size() + 1) {
+                            std::string aerr;
+                            bool pre_ready = true;
+                            if (win && !ver.wait_commit(aerr)) pre_ready = false;
+                            const size_t n_st = stages.size() + 1;
+                            std::vector<int32_t> part_ids(cur.begin(), cur.begin() + (size_t) to);
+                            std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>> aparts(n_st);
+                            bool all_captured = pre_ready;
+                            bool any_fallback = false;
+                            for (size_t k = 0; all_captured && k < n_st; ++k) {
+                                auto& st_sp = (k == 0) ? sp : stages[k - 1]->sp;
+                                const auto& st_ss = (k == 0) ? ss : stages[k - 1]->ss;
+                                bool fb = false;
+                                if (!stage_ckpt_async[k] ||
+                                    !stage_ckpt_async[k]->capture_async(
+                                        st_sp.compute_device(), st_sp.compute_stream(),
+                                        st_ss, g, part_ids, aparts[k], fb, aerr)) {
+                                    all_captured = false;
+                                    if (fb) any_fallback = true;
+                                    break;
+                                }
+                            }
+                            for (size_t k = 0; all_captured && k < n_st; ++k) {
+                                if (!stage_ckpt_async[k]->wait_snapshot_ready(aerr)) {
+                                    all_captured = false;
+                                    break;
+                                }
+                            }
+                            if (all_captured) {
+                                deferred_prompt_ckpt_to = to;
+                                deferred_prompt_ckpt_parts = std::move(aparts);
+                                prompt_ckpt_enqueued_async = true;
+                            } else {
+                                for (auto& sc : stage_ckpt_async) if (sc) sc->drain_and_discard();
+                                if (!any_fallback && trace) {
+                                    std::fprintf(stderr, "strata trace: STRATA_Q4_PROMPT_CKPT async capture at %lld fell back (%s)\n",
+                                                 (long long) to, aerr.c_str());
+                                }
+                            }
+                        }
+#endif
+                        if (!prompt_ckpt_enqueued_async && !checkpoint_at(to, nullptr, /*as_tail=*/true)) {
                             std::fprintf(stderr, "strata serve: STRATA_Q4_PROMPT_CKPT at %lld skipped (SegPool V2 budget)\n",
                                          (long long) to);
                         }
@@ -29444,7 +29522,7 @@ int main(int argc, char** argv) {
 #endif
             }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            if (multi_gpu) {
+            if (multi_gpu && deferred_prompt_ckpt_to < 0) {
                 for (auto& sc : stage_ckpt_async) if (sc) sc->drain_and_discard();
             }
 #endif
@@ -31314,6 +31392,40 @@ int main(int argc, char** argv) {
                 }
             }
             if (drive.d.fs) std::fprintf(stderr, "strata serve: %s\n", drive.d.fs->report().c_str());
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (deferred_prompt_ckpt_to >= 0 && !deferred_prompt_ckpt_parts.empty()) {
+                const size_t n_st = stages.size() + 1;
+                bool mat_ok = (!cancelled && !nf_hit && deferred_prompt_ckpt_parts.size() == n_st &&
+                               stage_ckpt_async.size() == n_st);
+                std::vector<ConvCheckpoint> mat_parts;
+                if (mat_ok) {
+                    mat_parts.resize(n_st);
+                    for (size_t k = 0; k < n_st; ++k) {
+                        std::string mat_err;
+                        if (!stage_ckpt_async[k] ||
+                            !stage_ckpt_async[k]->materialize(deferred_prompt_ckpt_parts[k], mat_err)) {
+                            if (trace) {
+                                std::fprintf(stderr, "strata trace: STRATA_Q4_PROMPT_CKPT async materialize at %lld stage %zu failed (%s)\n",
+                                             (long long) deferred_prompt_ckpt_to, k, mat_err.c_str());
+                            }
+                            mat_ok = false;
+                            break;
+                        }
+                        mat_parts[k] = std::move(deferred_prompt_ckpt_parts[k]->ckpt);
+                    }
+                }
+                if (mat_ok) {
+                    if (!checkpoint_at(deferred_prompt_ckpt_to, &mat_parts, /*as_tail=*/true)) {
+                        std::fprintf(stderr, "strata serve: STRATA_Q4_PROMPT_CKPT async commit at %lld skipped\n",
+                                     (long long) deferred_prompt_ckpt_to);
+                    }
+                } else {
+                    for (auto& sc : stage_ckpt_async) if (sc) sc->drain_and_discard();
+                }
+                deferred_prompt_ckpt_parts.clear();
+                deferred_prompt_ckpt_to = -1;
+            }
+#endif
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)

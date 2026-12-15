@@ -623,6 +623,14 @@ try:
     QWEN4_BADMIT_CONC_PREFILL = os.environ.get("STRATA_QWEN4_BADMIT_CONC_PREFILL", "0").strip() == "1"
     QWEN4_BADMIT_COLD_CAP = max(2, min(64, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_CAP") or 2)))
     QWEN4_BADMIT_COLD_MAX_DELTA = max(256, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA") or 8192))
+    QWEN4_BADMIT_COLD_COHORT_BUDGET = max(2048, min(131072, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET") or 12288)))
+    QWEN4_BADMIT_MIXED_COLD_BUDGET = max(2048, min(32768, int(os.environ.get("STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET") or 8192)))
+    _ci_raw = os.environ.get("STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS", "").strip()
+    QWEN4_BADMIT_COLD_COALESCE_INIT_MS = max(0.0, min(50.0, float(_ci_raw) if _ci_raw != "" else 7.0))
+    _cg_raw = os.environ.get("STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS", "").strip()
+    QWEN4_BADMIT_COLD_COALESCE_GAP_MS = max(0.0, min(20.0, float(_cg_raw) if _cg_raw != "" else 2.5))
+    _cm_raw = os.environ.get("STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS", "").strip()
+    QWEN4_BADMIT_COLD_COALESCE_MAX_MS = max(0.0, min(50.0, float(_cm_raw) if _cm_raw != "" else 14.0))
 except ValueError:
     BATCH_ADMIT = False
     BATCH_ADMIT_WINDOW_MS = 12
@@ -640,8 +648,11 @@ except ValueError:
     QWEN4_BADMIT_CONC_PREFILL = False
     QWEN4_BADMIT_COLD_CAP = 2
     QWEN4_BADMIT_COLD_MAX_DELTA = 8192
-
-QWEN4_BADMIT_COLD_COHORT_BUDGET = 12288
+    QWEN4_BADMIT_COLD_COHORT_BUDGET = 12288
+    QWEN4_BADMIT_MIXED_COLD_BUDGET = 8192
+    QWEN4_BADMIT_COLD_COALESCE_INIT_MS = 7.0
+    QWEN4_BADMIT_COLD_COALESCE_GAP_MS = 2.5
+    QWEN4_BADMIT_COLD_COALESCE_MAX_MS = 14.0
 
 
 def _qwen4_pp4_group_balance_on() -> bool:
@@ -678,6 +689,61 @@ def _qwen4_badmit_cold_max_delta() -> int:
         except ValueError:
             return 8192
     return int(QWEN4_BADMIT_COLD_MAX_DELTA)
+
+
+def _qwen4_badmit_cold_cohort_budget() -> int:
+    if "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET" in os.environ:
+        raw = os.environ["STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET"].strip()
+        if raw != "":
+            try:
+                return max(2048, min(131072, int(raw)))
+            except ValueError:
+                return 12288
+    return int(QWEN4_BADMIT_COLD_COHORT_BUDGET)
+
+
+def _qwen4_badmit_mixed_cold_budget() -> int:
+    if "STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET" in os.environ:
+        raw = os.environ["STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET"].strip()
+        if raw != "":
+            try:
+                return max(2048, min(32768, int(raw)))
+            except ValueError:
+                return 8192
+    return int(QWEN4_BADMIT_MIXED_COLD_BUDGET)
+
+
+def _qwen4_badmit_cold_coalesce_init_ms() -> float:
+    if "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS" in os.environ:
+        raw = os.environ["STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS"].strip()
+        if raw != "":
+            try:
+                return max(0.0, min(50.0, float(raw)))
+            except ValueError:
+                return 7.0
+    return float(QWEN4_BADMIT_COLD_COALESCE_INIT_MS)
+
+
+def _qwen4_badmit_cold_coalesce_gap_ms() -> float:
+    if "STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS" in os.environ:
+        raw = os.environ["STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS"].strip()
+        if raw != "":
+            try:
+                return max(0.0, min(20.0, float(raw)))
+            except ValueError:
+                return 2.5
+    return float(QWEN4_BADMIT_COLD_COALESCE_GAP_MS)
+
+
+def _qwen4_badmit_cold_coalesce_max_ms() -> float:
+    if "STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS" in os.environ:
+        raw = os.environ["STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS"].strip()
+        if raw != "":
+            try:
+                return max(0.0, min(50.0, float(raw)))
+            except ValueError:
+                return 14.0
+    return float(QWEN4_BADMIT_COLD_COALESCE_MAX_MS)
 
 
 def _badmit_steal_idle_lease_on() -> bool:
@@ -733,6 +799,8 @@ def _refresh_env_settings() -> None:
     global SLOT_HELD_FAST_META, HASH_V2_PREHYDRATE
     global QWEN4_PP4_GROUP_BALANCE, QWEN4_SCHED_HRRN_LREM, QWEN4_BADMIT_CONC_PREFILL
     global QWEN4_BADMIT_COLD_CAP, QWEN4_BADMIT_COLD_MAX_DELTA
+    global QWEN4_BADMIT_COLD_COHORT_BUDGET, QWEN4_BADMIT_MIXED_COLD_BUDGET
+    global QWEN4_BADMIT_COLD_COALESCE_INIT_MS, QWEN4_BADMIT_COLD_COALESCE_GAP_MS, QWEN4_BADMIT_COLD_COALESCE_MAX_MS
     global STREAM_WRITE_TIMEOUT_S, ENGINE_STALL_S, VISION_READY_S, VISION_ENCODE_S, ENGINE_READY_S, PEER_STALL_S, START_RETRIES
     global COALESCE_PREFILL, COALESCE_TOKENS, COALESCE_WAIT_MS, COALESCE_MIN_REQS, COALESCE_BURST_MS
     try:
@@ -759,6 +827,14 @@ def _refresh_env_settings() -> None:
         QWEN4_BADMIT_CONC_PREFILL = os.environ.get("STRATA_QWEN4_BADMIT_CONC_PREFILL", "0").strip() == "1"
         QWEN4_BADMIT_COLD_CAP = max(2, min(64, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_CAP") or 2)))
         QWEN4_BADMIT_COLD_MAX_DELTA = max(256, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA") or 8192))
+        QWEN4_BADMIT_COLD_COHORT_BUDGET = max(2048, min(131072, int(os.environ.get("STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET") or 12288)))
+        QWEN4_BADMIT_MIXED_COLD_BUDGET = max(2048, min(32768, int(os.environ.get("STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET") or 8192)))
+        _ci_raw = os.environ.get("STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS", "").strip()
+        QWEN4_BADMIT_COLD_COALESCE_INIT_MS = max(0.0, min(50.0, float(_ci_raw) if _ci_raw != "" else 7.0))
+        _cg_raw = os.environ.get("STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS", "").strip()
+        QWEN4_BADMIT_COLD_COALESCE_GAP_MS = max(0.0, min(20.0, float(_cg_raw) if _cg_raw != "" else 2.5))
+        _cm_raw = os.environ.get("STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS", "").strip()
+        QWEN4_BADMIT_COLD_COALESCE_MAX_MS = max(0.0, min(50.0, float(_cm_raw) if _cm_raw != "" else 14.0))
     except ValueError:
         BATCH_ADMIT = False
         BATCH_ADMIT_WINDOW_MS = 12
@@ -776,6 +852,11 @@ def _refresh_env_settings() -> None:
         QWEN4_BADMIT_CONC_PREFILL = False
         QWEN4_BADMIT_COLD_CAP = 2
         QWEN4_BADMIT_COLD_MAX_DELTA = 8192
+        QWEN4_BADMIT_COLD_COHORT_BUDGET = 12288
+        QWEN4_BADMIT_MIXED_COLD_BUDGET = 8192
+        QWEN4_BADMIT_COLD_COALESCE_INIT_MS = 7.0
+        QWEN4_BADMIT_COLD_COALESCE_GAP_MS = 2.5
+        QWEN4_BADMIT_COLD_COALESCE_MAX_MS = 14.0
     STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
     ENGINE_STALL_S = _timeout_env("STRATA_ENGINE_STALL_S", 90.0)
     VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
@@ -3541,6 +3622,16 @@ class StrataEngine:
             self._quarantine_admit_drain(list(pending.values()), born, lines_q, cancelled_slots)
             raise
 
+    def _active_decode_slots(self) -> int:
+        slot_live = getattr(self, "slot_live", None) or ()
+        busy = getattr(self, "slot_busy", None) or ()
+        n_dec = 0
+        for b, live in enumerate(slot_live):
+            if isinstance(live, dict) and live.get("state") == "decoding":
+                if b >= len(busy) or busy[b]:
+                    n_dec += 1
+        return n_dec
+
     def _admit_cohort(self, lead, born, lines_q, ownership=None):
         """Leader-only generator: form a cohort under slot_cv, claim distinct slots in ONE block,
         write BADMIT+BGBD atomically, then drain all outcomes.  Caller holds ctl and releases it
@@ -3551,7 +3642,11 @@ class StrataEngine:
         cold_conc_on = _qwen4_badmit_conc_prefill_on()
         cold_cap = _qwen4_badmit_cold_cap() if cold_conc_on else 0
         cold_max_delta = _qwen4_badmit_cold_max_delta() if cold_conc_on else BATCH_ADMIT_MAX_DELTA
-        cold_cohort_budget = QWEN4_BADMIT_COLD_COHORT_BUDGET
+        cold_cohort_budget_cfg = _qwen4_badmit_cold_cohort_budget() if cold_conc_on else QWEN4_BADMIT_COLD_COHORT_BUDGET
+        mixed_cold_budget = _qwen4_badmit_mixed_cold_budget() if cold_conc_on else 8192
+        cold_init_ms = _qwen4_badmit_cold_coalesce_init_ms() if cold_conc_on else 0.0
+        cold_gap_ms = _qwen4_badmit_cold_coalesce_gap_ms() if cold_conc_on else 0.0
+        cold_max_ms = _qwen4_badmit_cold_coalesce_max_ms() if cold_conc_on else 0.0
         ticket_max_delta = max(BATCH_ADMIT_MAX_DELTA, cold_max_delta) if cold_conc_on else BATCH_ADMIT_MAX_DELTA
         hrrn_on = _qwen4_sched_hrrn_lrem_on()
 
@@ -3562,16 +3657,62 @@ class StrataEngine:
         deadline = started + window
         prep_deadline = started + max(window, prep_ms / 1000.0) if prep_ms > 0 else deadline
         heavy_prep_deadline = started + max(window, heavy_prep_ms / 1000.0) if heavy_prep_ms > 0 else deadline
+        prev_cold_count = 0
+        last_cold_arrival = started
+        cold_stage2_armed = False
         while True:
             with self.slot_cv:
                 cand = [t for t in self._admit_tickets
                         if t.state == "waiting" and not t.cancel.is_set() and t.prompt is not None]
                 now = time.monotonic()
                 recent = sum(1 for ts in self.arrivals if now - ts <= window)
-                enough = len(cand) >= min(BATCH_ADMIT_MAX, max(1, self.batch))
+                active_decode = self._active_decode_slots() if cold_conc_on else 0
+                eff_cold_budget = (
+                    cold_cohort_budget_cfg
+                    if active_decode == 0
+                    else min(cold_cohort_budget_cfg, mixed_cold_budget)
+                )
                 pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
-                if cold_conc_on and any(t.plen > BATCH_ADMIT_MAX_DELTA for t in cand):
-                    eff_deadline = started          # 0 ms hold for cold cohorts: strictly work-conserving
+                burst_cold = (
+                    [t for t in cand if 1024 <= t.plen <= ticket_max_delta]
+                    if cold_conc_on
+                    else []
+                )
+                has_strict_cold = cold_conc_on and any(t.plen > BATCH_ADMIT_MAX_DELTA for t in cand)
+                has_burst_cold = bool(burst_cold)
+                cand_cap = (
+                    min(max(1, self.batch), max(BATCH_ADMIT_MAX, cold_cap))
+                    if (cold_conc_on and (has_strict_cold or has_burst_cold))
+                    else min(BATCH_ADMIT_MAX, max(1, self.batch))
+                )
+                enough = len(cand) >= cand_cap
+                cold_hold_active = False
+                if cold_conc_on and (has_strict_cold or has_burst_cold):
+                    free_slots = sum(1 for b in range(self.batch) if not self.slot_busy[b])
+                    cold_target = min(cold_cap, max(2, free_slots)) if free_slots > 0 else cold_cap
+                    burst_cold_tokens = sum(t.plen for t in burst_cold)
+                    cold_full = (len(burst_cold) >= cold_target) or (burst_cold_tokens >= eff_cold_budget)
+                    if active_decode == 0 and has_burst_cold and (not cold_full) and cold_max_ms > 0.0:
+                        if len(burst_cold) > prev_cold_count:
+                            if prev_cold_count > 0 or len(burst_cold) >= 2:
+                                cold_stage2_armed = True
+                            prev_cold_count = len(burst_cold)
+                            last_cold_arrival = now
+                        if cold_stage2_armed:
+                            if cold_gap_ms > 0.0:
+                                eff_deadline = min(
+                                    started + cold_max_ms / 1000.0,
+                                    last_cold_arrival + cold_gap_ms / 1000.0,
+                                )
+                            else:
+                                eff_deadline = started
+                        elif cold_init_ms > 0.0:
+                            eff_deadline = started + min(cold_init_ms, cold_max_ms) / 1000.0
+                        else:
+                            eff_deadline = started
+                        cold_hold_active = eff_deadline > started
+                    else:
+                        eff_deadline = started      # 0 ms hold when active_decode > 0, full, over-delta, or init=0
                 elif prep_ms > 0 and pre_admit > 0:
                     eff_deadline = prep_deadline
                 elif heavy_prep_ms > 0 and pre_admit > 0 and cand:
@@ -3582,10 +3723,10 @@ class StrataEngine:
                     eff_deadline = deadline
                 if (enough or now >= eff_deadline
                         or (lead is not None and lead.cancel.is_set())
-                        or (len(cand) < 2 and self.waiting == 0
+                        or ((not cold_hold_active) and len(cand) < 2 and self.waiting == 0
                             and pre_admit == 0 and recent < 2)):
                     break
-                self.slot_cv.wait(timeout=min(0.05, max(0.001, eff_deadline - now)))
+                self.slot_cv.wait(timeout=min(0.05, max(0.0005, eff_deadline - now)))
         now_sort = time.monotonic()
         def _cohort_sort_key(t):
             arr = t.entry[1] if (getattr(t, "entry", None) and len(t.entry) > 1) else 0.0
@@ -3610,6 +3751,12 @@ class StrataEngine:
         cohort_has_cold = [False]
         cohort_cold_count = [0]
         with self.slot_cv:
+            active_decode_claim = self._active_decode_slots() if cold_conc_on else 0
+            cold_cohort_budget = (
+                cold_cohort_budget_cfg
+                if active_decode_claim == 0
+                else min(cold_cohort_budget_cfg, mixed_cold_budget)
+            )
             nvme_persist_on = self._engine_nvme_flag("STRATA_NVME_PERSIST", "0")
             steal_idle_on = _badmit_steal_idle_lease_on()
             fast_meta_on = _slot_held_fast_meta_on()
@@ -3727,10 +3874,17 @@ class StrataEngine:
                         return True
                     if cohort_has_cold[0] or is_cold_cand:
                         return (cohort_delta[0] + eff_cand) > cold_cohort_budget
+                if cold_conc_on and active_decode_claim > 0 and eff_cand >= 1024:
+                    if (cohort_delta[0] + eff_cand) > cold_cohort_budget:
+                        return True
                 if ADMIT_SHORT_FIRST <= 0:
                     return False
                 if not cohort_has_heavy[0] and _is_heavy_turn(t_cand, eff_cand):
                     return True
+                if cold_conc_on and eff_cand >= 1024:
+                    if len(chosen) >= max(BATCH_ADMIT_MAX, cold_cap):
+                        return True
+                    return (cohort_delta[0] + eff_cand) > cold_cohort_budget
                 heavy_cap = _badmit_heavy_max_delta()
                 max_delta = (
                     max(BATCH_ADMIT_MAX_DELTA, heavy_cap)
@@ -3739,13 +3893,18 @@ class StrataEngine:
                 )
                 return (cohort_delta[0] + eff_cand) > max_delta
 
+            cand_limit = (
+                max(BATCH_ADMIT_MAX, cold_cap)
+                if (cold_conc_on and any(1024 <= t.plen <= ticket_max_delta for t in cand))
+                else BATCH_ADMIT_MAX
+            )
             deferred_tickets: set = set()
-            for t in cand[BATCH_ADMIT_MAX:]:
+            for t in cand[cand_limit:]:
                 if not t.cancel.is_set():
                     deferred_tickets.add(t)
 
             pass2_deferred: list[tuple[object, int, int]] = []
-            for t in cand[:BATCH_ADMIT_MAX]:
+            for t in cand[:cand_limit]:
                 eff = self._estimate_uncached_len(t.prompt, session_id=t.session_id)
                 hyd = int(getattr(t.cancel, "_strata_nvme_hydrated_tokens", 0) or 0) if nvme_persist_on else 0
                 if 0 < hyd < len(t.prompt):

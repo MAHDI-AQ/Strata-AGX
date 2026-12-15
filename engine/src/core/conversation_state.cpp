@@ -1978,6 +1978,18 @@ bool AsyncStageCheckpointCapturer::capture_async(int device, void* compute_strea
     return true;
 }
 
+bool AsyncStageCheckpointCapturer::wait_snapshot_ready(std::string& error) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->in_flight || impl_->dev < 0 || impl_->ev_snap_ready == nullptr) return true;
+    const OnDevice on_dev(impl_->dev);
+    const cudaError_t ce = cudaEventSynchronize(impl_->ev_snap_ready);
+    if (ce != cudaSuccess) {
+        error = std::string("async stage checkpoint snapshot wait: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
 bool AsyncStageCheckpointCapturer::materialize(const std::shared_ptr<AsyncStageCheckpointPart>& part,
                                                std::string& error) {
     if (!part) return false;
