@@ -48,9 +48,8 @@
 #include "strata/kernels/native_router.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
-#ifdef STRATA_Q4_OPT
 #include "strata/core/pinned_pool.hpp"
-#endif
+#include "strata/core/prewarm_vram_guard.hpp"
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #include "strata/core/nv8211.hpp"
@@ -10558,27 +10557,7 @@ bool Verifier::prewarm_batch_group_graphs(int b_group, int t_max, bool deferred,
     if (!strata::core::qwen4_batch_group_graphs_enabled()) return true;
     if (slots_.empty() || d_batch_step_meta_ == nullptr) return true;
     const OnDevice on_device(device_);
-    size_t free_before = 0, total_before = 0;
-    const bool have_before = (cudaMemGetInfo(&free_before, &total_before) == cudaSuccess);
-    if (!have_before) (void) cudaGetLastError();
-    struct PrewarmVramGuard {
-        int dev;
-        size_t fb0;
-        bool active;
-        uint64_t delta = 0;
-        void record() {
-            if (!active) return;
-            active = false;
-            size_t fb1 = 0, tb1 = 0;
-            if (cudaMemGetInfo(&fb1, &tb1) == cudaSuccess && fb0 > fb1) {
-                delta = (uint64_t) (fb0 - fb1);
-                strata::core::qwen4_add_boot_prewarm_vram_bytes(dev, delta);
-            } else {
-                (void) cudaGetLastError();
-            }
-        }
-        ~PrewarmVramGuard() { record(); }
-    } vram_guard{device_, free_before, have_before};
+    strata::core::PrewarmVramGuard vram_guard(device_);
     refresh_ar();
     set_batch_group_size(b_group);
     const int bg = std::max(1, b_group);
@@ -10621,9 +10600,12 @@ bool Verifier::prewarm_batch_group_graphs(int b_group, int t_max, bool deferred,
         ++warmed;
     }
     vram_guard.record();
-    std::fprintf(stderr, "strata verify: batch-group prewarmed %d verify tiers + %d masked commit on CUDA%d (b_group=%d, s_cap=%d, deferred=%d, vram_delta=%.1f MiB)\n",
+    std::fprintf(stderr,
+                 "strata verify: batch-group prewarmed %d verify tiers + %d masked commit on CUDA%d (b_group=%d, s_cap=%d, deferred=%d, vram_delta=%.1f MiB, cuda_delta=%.1f MiB, nvml_delta=%.1f MiB)\n",
                  warmed, commit_warmed ? 1 : 0, device_, bg, s_cap, use_deferred ? 1 : 0,
-                 (double) vram_guard.delta / 1048576.0);
+                 (double) vram_guard.delta / 1048576.0,
+                 (double) vram_guard.cuda_delta / 1048576.0,
+                 (double) vram_guard.nvml_delta / 1048576.0);
     return true;
 }
 #endif

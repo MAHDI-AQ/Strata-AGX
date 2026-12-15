@@ -29,6 +29,7 @@
 #include "strata/core/q4_opt.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/pinned_pool.hpp"
+#include "strata/core/prewarm_vram_guard.hpp"
 #endif
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -4453,26 +4454,10 @@ bool MtpDrafter::prewarm_batch_slots(int b_group, std::string& err) {
     if (g_ == nullptr || head_ == nullptr || wt_ == nullptr || native_experts_ || experts_lent_ || chain_live_) return true;
     const OnDevice on_device(device_);
     constexpr size_t kMinFreeBytes = 768ULL << 20;  // keep >= 768 MiB free VRAM headroom
+    if (cudaDeviceSynchronize() != cudaSuccess) (void) cudaGetLastError();
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < kMinFreeBytes) return true;
-    struct PrewarmVramGuard {
-        int dev;
-        size_t fb0;
-        bool active;
-        uint64_t delta = 0;
-        void record() {
-            if (!active) return;
-            active = false;
-            size_t fb1 = 0, tb1 = 0;
-            if (cudaMemGetInfo(&fb1, &tb1) == cudaSuccess && fb0 > fb1) {
-                delta = (uint64_t) (fb0 - fb1);
-                strata::core::qwen4_add_boot_prewarm_vram_bytes(dev, delta);
-            } else {
-                (void) cudaGetLastError();
-            }
-        }
-        ~PrewarmVramGuard() { record(); }
-    } vram_guard{device_, free_b, true};
+    strata::core::PrewarmVramGuard vram_guard(device_);
     if (!ensure_batch_mtp_buffers(err)) return false;
     if (!bm_indirect_ready_) return true;
     const int M = bm_max_t_;
@@ -4496,8 +4481,12 @@ bool MtpDrafter::prewarm_batch_slots(int b_group, std::string& err) {
         }
     }
     vram_guard.record();
-    std::fprintf(stderr, "strata mtp: batch-group prewarmed %d 1D batch-slot graphs on CUDA%d (acc_cap=%d, bg_cap=%d, vram_delta=%.1f MiB)\n",
-                 warmed, device_, acc_cap, bg_cap, (double) vram_guard.delta / 1048576.0);
+    std::fprintf(stderr,
+                 "strata mtp: batch-group prewarmed %d 1D batch-slot graphs on CUDA%d (acc_cap=%d, bg_cap=%d, vram_delta=%.1f MiB, cuda_delta=%.1f MiB, nvml_delta=%.1f MiB)\n",
+                 warmed, device_, acc_cap, bg_cap,
+                 (double) vram_guard.delta / 1048576.0,
+                 (double) vram_guard.cuda_delta / 1048576.0,
+                 (double) vram_guard.nvml_delta / 1048576.0);
     return true;
 }
 #endif

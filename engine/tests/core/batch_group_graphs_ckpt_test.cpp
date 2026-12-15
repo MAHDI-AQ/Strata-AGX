@@ -18,6 +18,7 @@
 
 #ifdef STRATA_Q4_OPT
 #include "strata/core/pinned_pool.hpp"
+#include "strata/core/prewarm_vram_guard.hpp"
 #endif
 
 #include <cmath>
@@ -604,6 +605,40 @@ void test_stream_ckpt_and_eviction() {
 
 }  // namespace
 
+#ifdef STRATA_Q4_OPT
+namespace {
+void test_prewarm_vram_guard() {
+    int dev = 0;
+    CK_CUDA(cudaGetDevice(&dev));
+    uint64_t nvml_free = 0;
+    const bool nvml_ok = strata::core::qwen4_nvml_device_free_bytes(dev, nvml_free);
+    if (nvml_ok) {
+        check(nvml_free > 0, "qwen4_nvml_device_free_bytes > 0 when NVML present");
+    }
+    const uint64_t prev = strata::core::qwen4_boot_prewarm_vram_bytes(dev);
+    void* d_buf = nullptr;
+    {
+        strata::core::PrewarmVramGuard guard(dev);
+        CK_CUDA(cudaMalloc(&d_buf, 8ULL << 20));
+        CK_CUDA(cudaMemset(d_buf, 0, 8ULL << 20));
+        guard.record();
+        check(guard.delta == std::max(guard.cuda_delta, guard.nvml_delta),
+              "PrewarmVramGuard delta == max(cuda_delta, nvml_delta)");
+        check(guard.delta >= (8ULL << 20), "PrewarmVramGuard captures >= 8 MiB allocation");
+        check(strata::core::qwen4_boot_prewarm_vram_bytes(dev) == prev + guard.delta,
+              "PrewarmVramGuard records delta into qwen4_boot_prewarm_vram_bytes");
+        guard.record();  // idempotent
+        check(strata::core::qwen4_boot_prewarm_vram_bytes(dev) == prev + guard.delta,
+              "PrewarmVramGuard::record() is idempotent");
+        std::printf("  [PASS] test_prewarm_vram_guard (nvml_ok=%d, cuda_delta=%.1f MiB, nvml_delta=%.1f MiB, delta=%.1f MiB)\n",
+                    nvml_ok ? 1 : 0, (double) guard.cuda_delta / 1048576.0,
+                    (double) guard.nvml_delta / 1048576.0, (double) guard.delta / 1048576.0);
+    }
+    CK_CUDA(cudaFree(d_buf));
+}
+}  // namespace
+#endif
+
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
@@ -612,6 +647,7 @@ int main() {
     }
 #ifdef STRATA_Q4_OPT
     test_tiers_and_flags();
+    test_prewarm_vram_guard();
     test_padded_router_masking();
     test_mtp_gather_and_sentinel();
     test_pinned_pool();
