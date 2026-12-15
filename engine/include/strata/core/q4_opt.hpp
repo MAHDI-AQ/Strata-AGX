@@ -298,6 +298,47 @@ inline bool qwen4_badmit_conc_prefill_enabled() {
 #endif
 }
 
+/// Cold BADMIT cohort slot cap (STRATA_QWEN4_BADMIT_COLD_CAP, default 2, clamped to [2, 64])
+/// honored by generate.cpp when STRATA_QWEN4_BADMIT_CONC_PREFILL=1.
+inline int qwen4_badmit_cold_cap_env() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return 2;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_BADMIT_COLD_CAP");
+    char* end = nullptr;
+    const long parsed = v != nullptr && v[0] != '\0' ? std::strtol(v, &end, 10) : 2;
+    if (v != nullptr && v[0] != '\0' && end == v) return 2;
+    return parsed < 2 ? 2 : (parsed > 64 ? 64 : static_cast<int>(parsed));
+#endif
+}
+
+/// Cold BADMIT max prompt delta (STRATA_QWEN4_BADMIT_COLD_MAX_DELTA, default 8704, minimum 256)
+/// honored by generate.cpp when STRATA_QWEN4_BADMIT_CONC_PREFILL=1 so 8K payload + chat-template
+/// tokens fit cleanly without falling back to serial prefill.
+inline int64_t qwen4_badmit_cold_max_delta_env() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return 2048;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA");
+    char* end = nullptr;
+    const long long parsed = v != nullptr && v[0] != '\0' ? std::strtoll(v, &end, 10) : 8704;
+    if (v != nullptr && v[0] != '\0' && end == v) return 8704;
+    return parsed < 256 ? int64_t(256) : static_cast<int64_t>(parsed);
+#endif
+}
+
+inline int qwen4_badmit_effective_max(int batch_admit_max, bool badmit_conc_prefill_on) {
+    if (!badmit_conc_prefill_on) return batch_admit_max;
+    const int cold_cap = qwen4_badmit_cold_cap_env();
+    return cold_cap > batch_admit_max ? cold_cap : batch_admit_max;
+}
+
+inline int64_t qwen4_badmit_effective_cold_max_delta(int64_t batch_admit_max_delta, bool badmit_conc_prefill_on) {
+    if (!badmit_conc_prefill_on) return batch_admit_max_delta;
+    const int64_t cold_max_delta = qwen4_badmit_cold_max_delta_env();
+    return cold_max_delta > batch_admit_max_delta ? cold_max_delta : batch_admit_max_delta;
+}
+
 /// Opt-in (STRATA_QWEN4_SHORT_CKPT_GATE=1, default 0): skip synchronous prompt-end / turn-boundary
 /// GDN checkpoints for short prompts (< max(conversation_cache_min_tokens, 512) tokens), and route
 /// >= threshold prompt-end saves through AsyncStageCheckpointCapturer when
