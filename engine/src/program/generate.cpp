@@ -8740,9 +8740,8 @@ int main(int argc, char** argv) {
                                     g.n_qsa_layers() > 0 && !o.kv_grow;
         if (shared_kv_want) {
             if (o.kv_resident > 0) {
-                std::fprintf(stderr, "strata generate: STRATA_SHARED_KV_POOL=1 lifting --kv-resident %lld to mode-0 shared paged VRAM\n",
+                std::fprintf(stderr, "strata generate: STRATA_SHARED_KV_POOL=1 using mode-0 shared paged VRAM for main QSA layers (preserving --kv-resident %lld for MTP drafters)\n",
                              (long long) o.kv_resident);
-                strata::core::qsa_set_kv_resident(0);
             }
             const int64_t env_cells = strata::core::shared_kv_pool_cells_env();
             const int64_t default_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, 8388608LL);
@@ -9338,6 +9337,31 @@ int main(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "strata generate: STRATA_SHARED_KV_POOL=1 post-boot VRAM headroom OK (min CUDA%d = %llu MiB >= 768 MiB floor)\n",
                              worst_dev, (unsigned long long) (worst_free >> 20));
+                const bool share_rope_slot_p = share_batch_rope_on && g.n_qsa_layers() > 0;
+                for (size_t k = 0; k < shared_kv_arenas.size(); ++k) {
+                    if (!shared_kv_arenas[k]) continue;
+                    const int sdev = shared_kv_arenas[k]->device;
+                    const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+                    const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
+                    const uint64_t base_main = strata::core::session_bytes(
+                        g, o.max_context, K, lo, hi, false, slim_serve, k == 0 ? false : slim_serve, nullptr);
+                    const uint64_t opt_main = strata::core::session_bytes(
+                        g, o.max_context, K, lo, hi, false, slim_serve, k == 0 ? false : slim_serve, shared_kv_arenas[k]);
+                    const uint64_t base_slot = strata::core::session_bytes(
+                        g, o.max_context, K, lo, hi, share_rope_slot_p, slim_serve, slim_serve, nullptr);
+                    const uint64_t opt_slot = strata::core::session_bytes(
+                        g, o.max_context, K, lo, hi, share_rope_slot_p, slim_serve, slim_serve, shared_kv_arenas[k]);
+                    const int64_t n_sl = (k < bslot_ss.size()) ? (int64_t) bslot_ss[k].size() : 0;
+                    const int64_t d_main = (base_main >= opt_main) ? (int64_t) (base_main - opt_main)
+                                                                   : -(int64_t) (opt_main - base_main);
+                    const int64_t d_slot = (base_slot >= opt_slot) ? (int64_t) (base_slot - opt_slot)
+                                                                   : -(int64_t) (opt_slot - base_slot);
+                    const int64_t net_saved = d_main + n_sl * d_slot - (int64_t) shared_kv_arenas[k]->device_bytes;
+                    strata::core::qwen4_set_shared_kv_vram_saved_bytes(sdev, net_saved);
+                    std::fprintf(stderr, "strata generate: STRATA_SHARED_KV_POOL=1 W8 parity offset CUDA%d: %+lld MiB (arena=%llu MiB, slots=%lld)\n",
+                                 sdev, (long long) (net_saved / (1024ll * 1024ll)),
+                                 (unsigned long long) (shared_kv_arenas[k]->device_bytes >> 20), (long long) n_sl);
+                }
             }
 #endif
             // the sessions' VRAM is the expert cache's: say what it costs (docs/BATCHING.md has the measured trade)
@@ -28954,6 +28978,11 @@ int main(int argc, char** argv) {
                 req_base_save_len > read_from && req_base_save_len < n) {
                 base_save_at = req_base_save_len;
             }
+#ifdef STRATA_Q4_OPT
+            const bool base_save_at_resume =
+                nvme_persist_on && nvme_mgr.active() && !req_base_save_key.empty() &&
+                req_base_save_len > 0 && req_base_save_len == read_from && req_base_save_len < n;
+#endif
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
             if (pin_at >= 0) cuts.push_back(pin_at);
             if (base_save_at >= 0) cuts.push_back(base_save_at);
@@ -29193,6 +29222,40 @@ int main(int argc, char** argv) {
                         }
                         return true;
                     };
+                }
+            }
+#endif
+#ifdef STRATA_Q4_OPT
+            if (base_save_at_resume && nvme_mgr.find_base_cache(req_base_save_key) == nullptr) {
+                auto base_img = std::make_shared<strata::core::SavedConversation>();
+                std::vector<int32_t> base_ids(ids.begin(), ids.begin() + (size_t) req_base_save_len);
+                const auto b_imgs = imgs_below(req_imgs, req_base_save_len);
+                std::vector<ConvCheckpoint> no_bcks;
+                const strata::core::ConversationView bview{base_ids, b_imgs, no_bcks, cvec_cached};
+                const size_t n_st_b = stages.size();
+                const strata::core::QsaState* bd0 = (n_st_b > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state();
+                std::string berr;
+                bool bok = false;
+                {
+                    const strata::core::OnDevice on0(primary_device);
+                    bok = cudaDeviceSynchronize() == cudaSuccess &&
+                          strata::core::conversation_snapshot_save(*base_img, bview, ss, g, bd0, berr);
+                }
+                for (size_t k = 0; bok && k < n_st_b; ++k) {
+                    const strata::core::OnDevice onk(stages[k]->dev);
+                    strata::core::SavedConversation sp_part;
+                    const strata::core::QsaState* bdk = (!mtp_first && use_mtp && k + 1 == n_st_b) ? &mtp.kv_state() : nullptr;
+                    if (cudaDeviceSynchronize() != cudaSuccess ||
+                        !strata::core::conversation_snapshot_save(sp_part, bview, stages[k]->ss, g, bdk, berr)) {
+                        bok = false;
+                        break;
+                    }
+                    base_img->stage_images.push_back(std::move(sp_part));
+                }
+                if (bok) {
+                    base_img->is_immutable_base = true;
+                    base_img->nvme_key = req_base_save_key;
+                    nvme_mgr.enqueue_write(base_img, req_base_save_key, true);
                 }
             }
 #endif

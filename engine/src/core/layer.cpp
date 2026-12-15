@@ -772,11 +772,18 @@ struct KvPlan {
     int mode = 0;
     int64_t pages = 0, slots = 0, pooled_rows = 0;
 };
+#ifdef STRATA_Q4_OPT
+KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells, bool shared_kv_ext = false) {
+#else
 KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
+#endif
     KvPlan p;
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
+#ifdef STRATA_Q4_OPT
+    if (shared_kv_ext && ring_cells <= 0) return p;   // shared paged VRAM arena replaces mode=1 streaming on main layers
+#endif
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
@@ -840,7 +847,11 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
 #endif
     const QsaShapes s = qsa_shapes(g);
+#ifdef STRATA_Q4_OPT
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, shared_kv_ext);
+#else
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+#endif
     uint64_t n = 0;
 #ifdef STRATA_Q4_OPT
     const bool ext_kv = shared_kv_ext && p.mode == 0 && ring_cells <= 0;
@@ -880,7 +891,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const QsaState* share_rope, int64_t ring_cells) {
 #endif
     const QsaShapes s = qsa_shapes(g);
+#ifdef STRATA_Q4_OPT
+    const KvPlan p = kv_plan(s, max_cells, ring_cells, shared_arena != nullptr);
+#else
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+#endif
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
     st.kv_int8 = g_kv_int8 && !g_kv_q4;

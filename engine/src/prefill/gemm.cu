@@ -4136,13 +4136,18 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 // threshold by that exact offload size (clamped >= 800 MiB hard floor) so this GPU caches the
                 // exact same W8/W16 weight set as single-GPU-head baseline (0-ULP prefill parity).
                 const int64_t split_peer_offload = (int64_t) strata::core::qwen4_split_head_peer_vram_bytes(dev_);
+                const int64_t shared_kv_saved = strata::core::qwen4_shared_kv_vram_saved_bytes(dev_);
                 const int64_t raw_reserve = std::max<int64_t>(w8_reserve_, STRATA_W8_AUTO_RESERVE_BYTES);
-                const int64_t effective_reserve = (split_peer_offload > 0)
-                                                      ? std::max<int64_t>(800ll << 20, raw_reserve - split_peer_offload)
-                                                      : raw_reserve;
-                const int64_t parity_kW8 = (split_peer_offload > 0)
-                                               ? std::max<int64_t>(effective_reserve, kW8AutoReserve - split_peer_offload)
-                                               : kW8AutoReserve;
+                const int64_t base_effective_reserve = (split_peer_offload > 0)
+                                                           ? std::max<int64_t>(800ll << 20, raw_reserve - split_peer_offload)
+                                                           : raw_reserve;
+                const int64_t effective_reserve = (w8_safe_mode == 0 && shared_kv_saved != 0)
+                                                      ? std::max<int64_t>(800ll << 20, base_effective_reserve + shared_kv_saved)
+                                                      : base_effective_reserve;
+                const int64_t base_parity_kW8 = (split_peer_offload > 0)
+                                                    ? std::max<int64_t>(base_effective_reserve, kW8AutoReserve - split_peer_offload)
+                                                    : kW8AutoReserve;
+                const int64_t parity_kW8 = std::max<int64_t>(base_effective_reserve, base_parity_kW8 + shared_kv_saved);
                 // Weights unlocked in the reserve band below kW8AutoReserve (1400 MiB) (e.g. GPU 3 layers 11..21).
                 // GPUs/weights already above 1400 MiB (GPU 0/1/2) stay untouched for exact baseline parity.
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
@@ -4371,9 +4376,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     !stream_capturing_safe(stream_)) {
                     size_t fb = 0, tb = 0;
                     if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                        const int64_t z2_shared_kv_saved = strata::core::qwen4_shared_kv_vram_saved_bytes(dev_);
+                        const int64_t parity_kW8_z2 = std::max<int64_t>(kW8IReserve, kW8AutoReserve + z2_shared_kv_saved);
                         const bool in_zone2 = w8i_ignore_zone2_ || w8i_g3_active ||
-                            (fb <= (size_t) total_bytes + (size_t) kW8AutoReserve);
-                        const int64_t eff_w8i_reserve = w8i_ignore_zone2_ ? (64ll << 20) : kW8IReserve;
+                            (fb <= (size_t) total_bytes + (size_t) parity_kW8_z2);
+                        const int64_t eff_w8i_reserve = w8i_ignore_zone2_
+                            ? (64ll << 20)
+                            : std::max<int64_t>(kW8IReserve, kW8IReserve + z2_shared_kv_saved);
                         if (in_zone2 && fb > (size_t) total_bytes + (size_t) eff_w8i_reserve) {
                             if (cudaMalloc((void**) &cw8i, (size_t) alloc_bytes) == cudaSuccess &&
                                 cudaMalloc((void**) &d_scale_w, (size_t) alloc_scale_bytes) == cudaSuccess) {
@@ -4423,8 +4432,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     !stream_capturing_safe(stream_)) {
                     size_t fb = 0, tb = 0;
                     if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                        const int64_t z2_shared_kv_saved = strata::core::qwen4_shared_kv_vram_saved_bytes(dev_);
+                        const int64_t parity_kW8_z2 = std::max<int64_t>(kW8IReserve, kW8AutoReserve + z2_shared_kv_saved);
                         const bool in_zone2 = w8i_ignore_zone2_ ||
-                            (fb <= (size_t) bytes + (size_t) kW8AutoReserve);
+                            (fb <= (size_t) bytes + (size_t) parity_kW8_z2);
                         const int64_t eff_w16_reserve = w8i_ignore_zone2_ ? (64ll << 20) : kW8IReserve;
                         if (in_zone2 && fb > (size_t) bytes + (size_t) eff_w16_reserve) {
                             if (cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {

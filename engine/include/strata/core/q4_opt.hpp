@@ -219,6 +219,20 @@ inline void qwen4_set_split_head_peer_vram_bytes(int dev, uint64_t bytes) {
     if (dev >= 0 && dev < 16) qwen4_split_head_peer_vram_slot(dev).store(bytes, std::memory_order_relaxed);
 }
 
+inline std::atomic<int64_t>& qwen4_shared_kv_vram_saved_slot(int dev) {
+    static std::atomic<int64_t> slots[16]{};
+    return slots[(dev >= 0 && dev < 16) ? dev : 0];
+}
+
+inline int64_t qwen4_shared_kv_vram_saved_bytes(int dev) {
+    if (dev < 0 || dev >= 16) return 0;
+    return qwen4_shared_kv_vram_saved_slot(dev).load(std::memory_order_relaxed);
+}
+
+inline void qwen4_set_shared_kv_vram_saved_bytes(int dev, int64_t bytes) {
+    if (dev >= 0 && dev < 16) qwen4_shared_kv_vram_saved_slot(dev).store(bytes, std::memory_order_relaxed);
+}
+
 /// Opt-in (STRATA_QWEN4_PF_NOBLOCK_SYNC=1, default 0): non-blocking 3-slot q8_host/bf16_host
 /// ring with ev_h2d_consumed cudaEventQuery guards, double-buffered Sn<128 host scratch, and
 /// drainless concurrent BGENB/BADMIT entry with 2-phase lock-free READY_PENDING_GPU + 4-GPU event polling.
