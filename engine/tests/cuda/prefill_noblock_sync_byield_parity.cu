@@ -623,6 +623,12 @@ static bool test_byield_run_chunk_len_ple_parity() {
     // 8) Multi-chunk C=1024 from pos0=2016 with n=5200 and fused_bufs -> tail 80 merged into final 1104 (zero violation)
     if (!verify_schedule("merkle_fused_resumed_5200_c1024", 2016, 5200, 1024, 4096, true, true, 2048, no_roots,
                          true, 128, 32, {1024, 1024, 1024, 1024, 1104})) return false;
+    // 9) Non-2K-aligned pos0=960, n=5200, C=1024 with fused_bufs where merkle_T <= merkle_cap < rem -> tail 80 merged into 1104
+    if (!verify_schedule("merkle_fused_resumed_960_5200_c1024", 960, 5200, 1024, 4096, true, true, 2048, no_roots,
+                         true, 128, 32, {1024, 1024, 1024, 1024, 1104})) return false;
+    // 10) Non-2K-aligned pos0=1967, n=2155, C=1024 with fused_bufs where merkle_T <= merkle_cap < rem -> tail 107 merged into 1131
+    if (!verify_schedule("merkle_fused_resumed_1967_2155_c1024", 1967, 2155, 1024, 4096, true, true, 2048, no_roots,
+                         true, 128, 32, {1024, 1131})) return false;
 
     std::printf("[PASS] test_byield_run_chunk_len_ple_parity (T == T1 + fused_bufs tail-room across adaptive & Merkle)\n");
     return true;

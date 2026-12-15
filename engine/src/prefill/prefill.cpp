@@ -5613,7 +5613,9 @@ int64_t Prefill::resolve_run_chunk_len(int64_t pos0, int64_t off, int64_t n,
         if (!adaptive_micro) return merkle_T;
         const int64_t merkle_cap = merkle_next_run_chunk(pos0 + off, rem, base_C, merkle_step, semantic_roots,
                                                          fused_bufs, stream_all_min_tok, tail_room_tok);
-        const int64_t cap = (fused_bufs && merkle_cap < merkle_T) ? std::min(base_C, rem) : merkle_cap;
+        const int64_t tail = rem - merkle_T;
+        const bool bad_tail = (tail > tail_room_tok && tail < stream_all_min_tok);
+        const int64_t cap = (fused_bufs && (merkle_cap < merkle_T || bad_tail)) ? std::min(base_C, rem) : merkle_cap;
         const int64_t step = resolve_adaptive_chunk_step(rem, merkle_T, cap);
         if (fused_bufs && step < stream_all_min_tok && step > tail_room_tok) return merkle_T;
         return step;
