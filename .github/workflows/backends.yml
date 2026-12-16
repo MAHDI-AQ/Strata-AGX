@@ -2,7 +2,7 @@ name: Backend compile checks
 
 # Compile and link every engine backend with a pinned toolchain, without a GPU: nothing is run, so a call into a kernel that only
 # exists for another backend (or an API a toolkit version dropped) fails here instead of on a user's machine.  Hardware runs are separate.
-#   CUDA 12.9 and 13.0   nvidia/cuda devel container   target strata (no MMQ, the default) (CMake preset cuda-compile)
+#   CUDA 12.9 and 13.0   nvcr.io/nvidia/cuda devel container   target strata (no MMQ, the default) (CMake preset cuda-compile)
 #   HIP (ROCm 7.2)       rocm/dev container            target strata                      (CMake preset hip-compile)
 #   SYCL (oneAPI 2026.1) ubuntu + Intel's apt repo     target strata of engine/sycl/             (the commands of tools/packaging/build_sycl_linux.sh)
 #   Metal                macOS runner                  target strata                      (engine/metal/; metal-build.yml keeps its own strata build)
@@ -59,7 +59,7 @@ jobs:
     name: CUDA ${{ matrix.cuda }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    container: nvidia/cuda:${{ matrix.image }}
+    container: nvcr.io/nvidia/cuda:${{ matrix.image }}
     strategy:
       fail-fast: false
       matrix:
