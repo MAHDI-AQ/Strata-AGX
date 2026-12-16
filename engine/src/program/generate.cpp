@@ -23670,6 +23670,12 @@ int main(int argc, char** argv) {
             if (piped && pipe_inflight()) return pipe_drain();
             return true;
         };
+        auto all_stages_ar_on = [&]() -> bool {
+            if (!o.resident_experts_only) return false;
+            for (int k = 0; k < n_pipe; ++k)
+                if (!stage_verifier(k).ar_active()) return false;
+            return true;
+        };
         auto wait_slot_group_idle = [&](int b) -> bool {
             if (!piped || GS <= 0 || b < 0) return true;
             const size_t gi = (size_t) (b / GS);
@@ -23678,7 +23684,7 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             }
             if (!pipe_inflight()) return pmtp ? pmtp_settle() : true;
-            if (!o.resident_experts_only) return ensure_pipe_drained();
+            if (!all_stages_ar_on()) return ensure_pipe_drained();
             if (!pmtp) return true;
             if (pmtp_poll_draft(b, true) < 0) return false;
             if ((size_t) b < slot_commit_dirty.size() && slot_commit_dirty[(size_t) b])
@@ -23796,7 +23802,7 @@ int main(int argc, char** argv) {
                     return true;
                 };
                 const bool noblock_admit_line =
-                    pr_conc_allowed() &&
+                    pr_conc_allowed() && (!pipe_inflight() || all_stages_ar_on()) &&
                     ((pf_noblock_sync_on &&
                       (line.rfind("BGENB ", 0) == 0 || line.rfind("BGEN ", 0) == 0 ||
                        line.rfind("BGEND ", 0) == 0 || line.rfind("BADMIT ", 0) == 0)) ||
@@ -24570,11 +24576,15 @@ int main(int argc, char** argv) {
                     // batch_serve(); drain BEFORE wait_slot_group_idle() and setup so pmtp_settle, park_slot
                     // (cudaDeviceSynchronize), and ver.set_slot_logit_bias (cudaMalloc/cudaFree/cudaMemcpy)
                     // cannot deadlock active doorbells.
-                    bool badmit_need_setup_drain = !o.resident_experts_only;
+                    bool badmit_need_setup_drain = !all_stages_ar_on();
                     if (!badmit_need_setup_drain) {
                         for (const BaTicket& t : tk) {
                             if (!t.ok) continue;
+                            const bool will_park =
+                                (t.pfx == 0 || t.nvme_restored || t.pfx < (int64_t) bs[(size_t) t.b].ids.size()) &&
+                                bs[(size_t) t.b].cached;
                             if (t.nvme_restored || !t.base_save_key.empty() || !conv_ckpt_pool_env() ||
+                                will_park || !t.bias.empty() ||
                                 (o.kv_resident > 0 && (int64_t) t.all.size() > o.kv_resident)) {
                                 badmit_need_setup_drain = true;
                                 break;
@@ -26436,6 +26446,12 @@ int main(int argc, char** argv) {
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
                 tr("positions built", (long long) img_rows.size());
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (pf_noblock_sync_on && !ensure_pipe_drained()) {
+                    serve_printf("ERR pipelined batch drain failed before mrope upload\n");
+                    return 1;
+                }
+#endif
                 cudaDeviceSynchronize();
                 tr("device idle");
                 // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
@@ -26586,6 +26602,12 @@ int main(int argc, char** argv) {
             }
             auto kv_quiesce = adapt_quiesce;
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (pf_noblock_sync_on && !ensure_pipe_drained()) {
+                    serve_printf("ERR pipelined batch drain failed before kv grow\n");
+                    return 1;
+                }
+#endif
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
                 if (!kvg_ensure(n + 256, kv_quiesce)) {
                     serve_printf("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
@@ -26802,6 +26824,12 @@ int main(int argc, char** argv) {
                     (rd_ck == nullptr || rd_ck->stage_parts.size() == stages.size())) {
                     BSlot& sl = bs[(size_t) b];
                     const bool from_ck = rd_ck != nullptr;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (pf_noblock_sync_on && !ensure_pipe_drained()) {
+                        serve_printf("ERR pipelined batch drain failed before slot read\n");
+                        return 1;
+                    }
+#endif
                     if (!pmtp_settle()) return 1;   // (what the slots' last windows queued - commits, chains - has run)
                     if (o.kv_resident > 0 && n > o.kv_resident) {
                         if (!ensure_all_stages_host(b, n, err)) {
@@ -27384,6 +27412,18 @@ int main(int argc, char** argv) {
             }
             const bool swapped_parked = false;
             const Clock::time_point swap_t0{};
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            {
+                const bool will_park_current =
+                    (borrow && !keep_branch && park_worth) ||
+                    ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
+                     !skip_redundant_park && !skip_slot_park && !swapped_parked);
+                if (will_park_current && pf_noblock_sync_on && !ensure_pipe_drained()) {
+                    serve_printf("ERR pipelined batch drain failed before parking conversation\n");
+                    return 1;
+                }
+            }
+#endif
             if (borrow && !keep_branch && park_worth) {
                 conversations.guard(parked.serial);   // parking the outgoing conversation must not evict the donor
                 const bool parked_ok = park_current(0);
@@ -27427,8 +27467,9 @@ int main(int argc, char** argv) {
                 for (size_t si = 0; si < n_stg; ++si) {
                     strata::core::SessionState& st_ss = (si == 0) ? ss : stages[si - 1]->ss;
                     const int st_dev = (si == 0) ? primary_device : stages[si - 1]->dev;
+                    cudaStream_t st_stream = (si == 0) ? main_stream : stages[si - 1]->stream;
                     const strata::core::OnDevice on_s(st_dev);
-                    if (!strata::core::shared_kv_tier0_attach_stage(tier0_cand.stages[si], st_ss, g, nullptr, terr)) {
+                    if (!strata::core::shared_kv_tier0_attach_stage(tier0_cand.stages[si], st_ss, g, (void*) st_stream, terr)) {
                         all_attached = false;
                         break;
                     }
@@ -27436,8 +27477,9 @@ int main(int argc, char** argv) {
                 if (all_attached) {
                     for (size_t si = 0; si < n_stg; ++si) {
                         const int st_dev = (si == 0) ? primary_device : stages[si - 1]->dev;
+                        cudaStream_t st_stream = (si == 0) ? main_stream : stages[si - 1]->stream;
                         const strata::core::OnDevice on_s(st_dev);
-                        if (cudaDeviceSynchronize() != cudaSuccess) { all_attached = false; break; }
+                        if (cudaStreamSynchronize(st_stream) != cudaSuccess) { all_attached = false; break; }
                     }
                 }
                 if (all_attached) {
@@ -27456,9 +27498,10 @@ int main(int argc, char** argv) {
                     for (size_t si = 0; si < n_stg; ++si) {
                         strata::core::SessionState& st_ss = (si == 0) ? ss : stages[si - 1]->ss;
                         const int st_dev = (si == 0) ? primary_device : stages[si - 1]->dev;
+                        cudaStream_t st_stream = (si == 0) ? main_stream : stages[si - 1]->stream;
                         const strata::core::OnDevice on_s(st_dev);
-                        strata::core::shared_kv_truncate(st_ss, 0, nullptr);
-                        (void) cudaStreamSynchronize(nullptr);
+                        strata::core::shared_kv_truncate(st_ss, 0, (void*) st_stream);
+                        (void) cudaStreamSynchronize(st_stream);
                     }
                     shared_kv_tier0.erase(tier0_cand.merkle_key64);
                     tier0_hit = false;
@@ -27473,6 +27516,10 @@ int main(int argc, char** argv) {
 #endif
             if (slot_source >= 0) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (pf_noblock_sync_on && !ensure_pipe_drained()) {
+                    serve_printf("ERR pipelined batch drain failed before slot restore\n");
+                    return 1;
+                }
                 if (!wait_main_ss_copy_host(err)) {
                     serve_printf("ERR %s\n", err.c_str());
                     return 1;
@@ -27572,6 +27619,12 @@ int main(int argc, char** argv) {
             }
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
             // (STRATA_PARK_VRAM_MIB: the parked K/V copies in VRAM go first, then one more try)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if ((incoming || borrow) && pf_noblock_sync_on && !ensure_pipe_drained()) {
+                serve_printf("ERR pipelined batch drain failed before conversation restore\n");
+                return 1;
+            }
+#endif
             if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce) &&
                 (strata::core::conversation_park_vram_release_all() == 0 ||
                  !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce))) {
@@ -27795,6 +27848,10 @@ int main(int argc, char** argv) {
             // so cells past this prompt's are no longer anyone's - far more than it needs go back to the cache
             if (kvg.on) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (pf_noblock_sync_on && !ensure_pipe_drained()) {
+                    serve_printf("ERR pipelined batch drain failed before kv trim\n");
+                    return 1;
+                }
                 if (!wait_main_ss_copy_host(err)) {
                     serve_printf("ERR %s\n", err.c_str());
                     return 1;
@@ -27864,10 +27921,36 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: STRATA_CKPT_REREAD: reading %lld tokens again instead of "
                                          "restoring\n", (long long) resume);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                } else if (!wait_main_ss_copy_host(err) || c == nullptr || !checkpoint_restore(*c, ss, g) || c->stage_parts.size() != stages.size() ||
+                } else if (![&] {
+                               if (!wait_main_ss_copy_host(err)) return false;
+                               if (c == nullptr || c->stage_parts.size() != stages.size()) return false;
+                               bool ckpt_nonblock = pf_noblock_sync_on && conv_ckpt_pool_env() && !ss.gdn_defer;
+                               for (size_t i = 0; ckpt_nonblock && i < stages.size(); ++i)
+                                   if (stages[i]->ss.gdn_defer) ckpt_nonblock = false;
+                               if (ckpt_nonblock) {
+                                   std::string sp_err;
+                                   if (cudaStreamSynchronize(main_stream) != cudaSuccess ||
+                                       !sp.sync_compute_stream(sp_err) ||
+                                       !checkpoint_restore(*c, ss, g, /*caller_synced=*/true)) return false;
+                                   for (size_t i = 0; i < stages.size(); ++i) {
+                                       const strata::core::OnDevice on(stages[i]->dev);
+                                       if (cudaStreamSynchronize(stages[i]->stream) != cudaSuccess ||
+                                           !stages[i]->sp.sync_compute_stream(sp_err) ||
+                                           !checkpoint_restore(c->stage_parts[i], stages[i]->ss, g, /*caller_synced=*/true))
+                                           return false;
+                                   }
+                                   return true;
+                               }
+                               if (pf_noblock_sync_on && !ensure_pipe_drained()) return false;
+                               if (!checkpoint_restore(*c, ss, g)) return false;
+                               for (size_t i = 0; i < stages.size(); ++i) {
+                                   const strata::core::OnDevice on(stages[i]->dev);
+                                   if (!checkpoint_restore(c->stage_parts[i], stages[i]->ss, g)) return false;
+                               }
+                               return true;
+                           }()) {
 #else
                 } else if (c == nullptr || !checkpoint_restore(*c, ss, g) || c->stage_parts.size() != stages.size() ||
-#endif
                            [&] {
                                for (size_t i = 0; i < stages.size(); ++i) {
                                    const strata::core::OnDevice on(stages[i]->dev);
@@ -27875,6 +27958,7 @@ int main(int argc, char** argv) {
                                }
                                return false;
                            }()) {
+#endif
                     serve_printf("ERR restoring a conversation checkpoint failed\n");
                     return 1;
                 }
@@ -29635,8 +29719,7 @@ int main(int argc, char** argv) {
                             if (!stage_sp.sync_compute_stream(merr)) return false;
                             strata::core::SharedKvTier0StageAnchor t0_anc;
                             std::string t0_err;
-                            if (cudaDeviceSynchronize() == cudaSuccess &&
-                                strata::core::shared_kv_tier0_capture_stage(stage_ss, g, mdone, stage_dev, nullptr, t0_anc, t0_err)) {
+                            if (strata::core::shared_kv_tier0_capture_stage(stage_ss, g, mdone, stage_dev, stage_sp.compute_stream(), t0_anc, t0_err)) {
                                 std::vector<std::optional<strata::core::SharedKvTier0StageAnchor>> done_t0;
                                 {
                                     std::lock_guard<std::mutex> lk(merkle_part_mu);
@@ -32194,6 +32277,13 @@ int main(int argc, char** argv) {
                     }
                     if (!wait_slot_group_idle(admit_slot)) {
                         serve_printf("ERR pipelined group drain failed before batch admission\n");
+                        return 1;
+                    }
+                    const bool will_park_admit =
+                        !continuing_own_slot && (size_t) admit_slot < bs.size() &&
+                        bs[(size_t) admit_slot].cached && !bs[(size_t) admit_slot].tainted;
+                    if ((will_park_admit || !req_bias.empty() || !all_stages_ar_on()) && !ensure_pipe_drained()) {
+                        serve_printf("ERR pipelined batch drain failed before slot park/bias\n");
                         return 1;
                     }
                 }

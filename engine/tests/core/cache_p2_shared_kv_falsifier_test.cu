@@ -31,7 +31,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 
@@ -917,9 +920,199 @@ void run_test_reg_v2_fixes(const ModelGeometry& g, cudaStream_t cs) {
     std::printf("[PASS] R3 (Bug 1A kv_plan MTP ring + Bug 1B W8 VRAM offset + Bug 2B fragmented async/pinned park & restore)\n");
 }
 
+__global__ void reg_spin_wait_flag_kernel(const volatile uint32_t* flag, uint32_t want) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        while (*flag < want) {
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// R4: Concurrent multi-request deadlock falsifier (non-blocking ckpt restore + Tier-0 capture/attach
+//     while a live verify-like spin-wait graph holds ver_stream) + SharedKvArena physical
+//     idx_pooled addressing falsifier in conversation_checkpoint_restore/copy.
+// -----------------------------------------------------------------------------
+void run_test_reg_noblock_ckpt_and_paged_idx_cow(const ModelGeometry& g, cudaStream_t cs) {
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t R = s.idx_block;
+    const int64_t D = g.idx_key_dim;
+    const int64_t max_cells = 1024;
+    const int64_t layer_lo = 0, layer_hi = 12;
+    const int64_t n_qsa_stage = layer_hi / g.qsa_interval - layer_lo / g.qsa_interval;
+
+    qsa_set_kv_q4(true);
+    qsa_set_kv_int8(false);
+    qsa_set_kv_hybrid(false);
+    qsa_set_kv_resident(0);
+
+    std::string err;
+    auto arena = shared_kv_create_arena(g, n_qsa_stage, 0, 2048, kKvQ4, true, /*idx_pooled_fp16=*/true, 0, err);
+    REQUIRE(arena != nullptr);
+    const uint64_t sbytes = session_bytes(g, max_cells, g.n_expert_used, layer_lo, layer_hi, false, true, true, arena);
+
+    std::vector<void*> bufs(3, nullptr);
+    std::vector<std::unique_ptr<SessionState>> ss(3);
+    for (int i = 0; i < 3; ++i) {
+        ss[(size_t) i] = std::make_unique<SessionState>();
+        ck(cudaMalloc(&bufs[(size_t) i], sbytes), "r4 malloc");
+        ck(cudaMemset(bufs[(size_t) i], 0, sbytes), "r4 zero");
+        const QsaState* rope_src = (i == 0) ? nullptr : &ss[0]->qsa_states[ss[0]->qsa_ord0];
+        REQUIRE(session_init(g, max_cells, g.n_expert_used, bufs[(size_t) i], *ss[(size_t) i],
+                             layer_lo, layer_hi, rope_src, true, true, arena) > 0);
+    }
+    SessionState& victim = *ss[0];
+    SessionState& donor = *ss[1];
+    SessionState& follower = *ss[2];
+
+    // Allocate victim FIRST so victim owns physical pages [0..15] (incl. physical page 2).
+    REQUIRE(shared_kv_prepare_write(victim, 0, 64, cs, err));
+    // Allocate donor SECOND so donor logical page 2 maps to physical page >= 16 (!= 2).
+    REQUIRE(shared_kv_prepare_write(donor, 0, 16, cs, err));
+    ck(cudaStreamSynchronize(cs), "r4 prep sync");
+    const int32_t victim_phys2 = victim.shared_kv->host_page_table[2];
+    const int32_t donor_phys2 = donor.shared_kv->host_page_table[2];
+    REQUIRE(victim_phys2 == 2);
+    REQUIRE(donor_phys2 >= 16 && donor_phys2 != victim_phys2);
+    REQUIRE(shared_kv_exclusive_phys_page(*victim.shared_kv, 2) == victim_phys2);
+    REQUIRE(shared_kv_exclusive_phys_page(*donor.shared_kv, 2) == donor_phys2);
+
+    // Paint victim physical page 2 with a distinct canary pattern across all stage QSA layers.
+    const size_t idx_pb = arena->array_page_bytes[kSharedKvIdxPooledArray];
+    REQUIRE(idx_pb == (size_t) D * sizeof(uint16_t));
+    std::vector<uint16_t> canary_v((size_t) D, (uint16_t) 0x3C00u);  // +1.0 in FP16
+    std::vector<uint16_t> canary_d((size_t) D, (uint16_t) 0xBC00u);  // -1.0 in FP16
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        uint8_t* idx_base = static_cast<uint8_t*>(arena->layer_array_ptr(l, kSharedKvIdxPooledArray));
+        ck(cudaMemcpyAsync(idx_base + (size_t) victim_phys2 * idx_pb, canary_v.data(), idx_pb,
+                           cudaMemcpyHostToDevice, cs), "r4 canary v");
+        ck(cudaMemcpyAsync(idx_base + (size_t) donor_phys2 * idx_pb, canary_d.data(), idx_pb,
+                           cudaMemcpyHostToDevice, cs), "r4 canary d");
+    }
+    // Write distinct dead vector (2.0f) into donor's idx_dead and capture checkpoint at non-aligned L = 10 (row = 2).
+    std::vector<float> dead_two((size_t) D, 2.0f);
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        const QsaState& qst = donor.qsa_states[donor.qsa_ord0 + l];
+        ck(cudaMemcpyAsync(qst.idx_dead, dead_two.data(), (size_t) D * sizeof(float),
+                           cudaMemcpyHostToDevice, cs), "r4 dead two");
+    }
+    ck(cudaStreamSynchronize(cs), "r4 setup sync");
+
+    ConversationCheckpoint ckpt;
+    std::vector<int32_t> toks10 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    ckpt.ids = toks10;
+    REQUIRE(conversation_checkpoint_save(ckpt, donor, g, err));
+
+    // Subtest A: Hold ver_stream with a real CUDA graph wait_flag_ge(m_flag, 1) and prove:
+    //   1) conversation_checkpoint_restore(..., caller_synced=true) under STRATA_CONV_CKPT_POOL=1,
+    //   2) shared_kv_tier0_capture_stage(..., cs), and
+    //   3) shared_kv_tier0_attach_stage(..., cs) + cudaStreamSynchronize(cs)
+    //   ALL complete with ZERO deadlock (no cudaDeviceSynchronize, no legacy stream 0).
+    uint32_t* h_flag = nullptr;
+    uint32_t* m_flag = nullptr;
+    cudaStream_t ver_stream = nullptr;
+    ck(cudaHostAlloc(&h_flag, 64, cudaHostAllocMapped), "r4 flag alloc");
+    ck(cudaHostGetDevicePointer(&m_flag, h_flag, 0), "r4 flag devptr");
+    ck(cudaStreamCreateWithFlags(&ver_stream, cudaStreamNonBlocking), "r4 ver stream");
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamBeginCapture(ver_stream, cudaStreamCaptureModeThreadLocal), "r4 cap begin");
+    reg_spin_wait_flag_kernel<<<1, 1, 0, ver_stream>>>(m_flag, 1u);
+    ck(cudaStreamEndCapture(ver_stream, &graph), "r4 cap end");
+    ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "r4 graph inst");
+
+    *(volatile uint32_t*) h_flag = 0u;
+    std::atomic<bool> wd_done{false};
+    std::atomic<bool> wd_tripped{false};
+    std::thread wd([&] {
+        for (int i = 0; i < 1000 && !wd_done.load(std::memory_order_acquire); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!wd_done.load(std::memory_order_acquire)) {
+            wd_tripped.store(true, std::memory_order_release);
+            *(volatile uint32_t*) h_flag = 1u;
+        }
+    });
+    ck(cudaGraphLaunch(exec, ver_stream), "r4 launch hold");
+
+    const char* pool_env = std::getenv("STRATA_CONV_CKPT_POOL");
+    const bool pool_on = (pool_env != nullptr && pool_env[0] == '1' && pool_env[1] == '\0');
+    if (pool_on) {
+        REQUIRE(conversation_checkpoint_restore(ckpt, donor, g, err, /*caller_synced=*/true));
+    }
+    SharedKvTier0StageAnchor anc;
+    REQUIRE(shared_kv_tier0_capture_stage(donor, g, 12, 0, cs, anc, err));
+    REQUIRE(shared_kv_tier0_attach_stage(anc, follower, g, cs, err));
+    ck(cudaStreamSynchronize(cs), "r4 tier0 nonblock sync");
+    const bool held_throughout = (*(volatile uint32_t*) h_flag == 0u);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    *(volatile uint32_t*) h_flag = 1u;
+    ck(cudaStreamSynchronize(ver_stream), "r4 release ver");
+    wd_done.store(true, std::memory_order_release);
+    wd.join();
+    REQUIRE(!wd_tripped.load());
+    REQUIRE(held_throughout);
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(ver_stream);
+    cudaFreeHost(h_flag);
+
+    if (!pool_on) {
+        REQUIRE(conversation_checkpoint_restore(ckpt, donor, g, err, /*caller_synced=*/false));
+    }
+
+    // Subtest B: Verify victim physical page 2 was NEVER clobbered by donor's row=2 restore,
+    //            and donor's exclusive physical page donor_phys2 WAS updated (or zeroed by frontier_zero).
+    std::vector<uint16_t> got_v((size_t) D, 0u);
+    std::vector<uint16_t> got_d((size_t) D, 0u);
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        uint8_t* idx_base = static_cast<uint8_t*>(arena->layer_array_ptr(l, kSharedKvIdxPooledArray));
+        ck(cudaMemcpy(got_v.data(), idx_base + (size_t) victim_phys2 * idx_pb, idx_pb, cudaMemcpyDeviceToHost), "r4 read v");
+        ck(cudaMemcpy(got_d.data(), idx_base + (size_t) donor_phys2 * idx_pb, idx_pb, cudaMemcpyDeviceToHost), "r4 read d");
+        REQUIRE(std::memcmp(got_v.data(), canary_v.data(), idx_pb) == 0);
+        // If frontier_zero is off, donor_phys2 received FP16(2.0f)=0x4000; if on, frontier zeroed partial page to 0.
+        // In both cases it must NOT remain stale canary_d (0xBC00).
+        REQUIRE(got_d[0] != canary_d[0]);
+    }
+
+    // Subtest C: follower now CoW-shares donor_phys2 (refcount == 2 via tier0_attach above!).
+    //            Verify shared_kv_exclusive_phys_page returns -1 and neither checkpoint_restore nor
+    //            checkpoint_copy mutates the shared physical page or victim's physical page 2!
+    REQUIRE(follower.shared_kv->host_page_table[2] == donor_phys2);
+    REQUIRE(shared_kv_exclusive_phys_page(*follower.shared_kv, 2) == -1);
+    REQUIRE(shared_kv_exclusive_phys_page(*donor.shared_kv, 2) == -1);
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        uint8_t* idx_base = static_cast<uint8_t*>(arena->layer_array_ptr(l, kSharedKvIdxPooledArray));
+        ck(cudaMemcpyAsync(idx_base + (size_t) donor_phys2 * idx_pb, canary_d.data(), idx_pb,
+                           cudaMemcpyHostToDevice, cs), "r4 repaint shared");
+    }
+    ck(cudaStreamSynchronize(cs), "r4 repaint sync");
+    REQUIRE(conversation_checkpoint_restore(ckpt, follower, g, err, /*caller_synced=*/true));
+    REQUIRE(conversation_checkpoint_copy(donor, follower, toks10, g, err, /*queued=*/false));
+    for (int64_t l = 0; l < n_qsa_stage; ++l) {
+        uint8_t* idx_base = static_cast<uint8_t*>(arena->layer_array_ptr(l, kSharedKvIdxPooledArray));
+        ck(cudaMemcpy(got_v.data(), idx_base + (size_t) victim_phys2 * idx_pb, idx_pb, cudaMemcpyDeviceToHost), "r4 read v2");
+        ck(cudaMemcpy(got_d.data(), idx_base + (size_t) donor_phys2 * idx_pb, idx_pb, cudaMemcpyDeviceToHost), "r4 read d2");
+        REQUIRE(std::memcmp(got_v.data(), canary_v.data(), idx_pb) == 0);
+        REQUIRE(std::memcmp(got_d.data(), canary_d.data(), idx_pb) == 0);
+    }
+
+    shared_kv_truncate(victim, 0, cs);
+    shared_kv_truncate(donor, 0, cs);
+    shared_kv_truncate(follower, 0, cs);
+    ck(cudaStreamSynchronize(cs), "r4 trunc sync");
+    REQUIRE(arena->stats().used_pages == 0);
+    for (int i = 0; i < 3; ++i) {
+        session_release(*ss[(size_t) i]);
+        ss[(size_t) i].reset();
+        cudaFree(bufs[(size_t) i]);
+    }
+    (void) R;
+    std::printf("[PASS] R4 (Non-blocking ckpt/Tier-0 vs held ver_stream + SharedKvArena physical idx_pooled CoW safety)\n");
+}
+
 }  // namespace
 
 int main() {
+    setenv("STRATA_CONV_CKPT_POOL", "1", 0);
     ck(cudaSetDevice(0), "cudaSetDevice(0)");
     cudaStream_t cs = nullptr;
     ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "cudaStreamCreate");
@@ -931,6 +1124,7 @@ int main() {
     run_test_reg_wide_rows_paged(g, cs);
     run_test_reg_cow_tail_and_tier0_fallback(g, cs);
     run_test_reg_v2_fixes(g, cs);
+    run_test_reg_noblock_ckpt_and_paged_idx_cow(g, cs);
 
     ck(cudaStreamDestroy(cs), "cudaStreamDestroy");
     std::printf("cache_p2_shared_kv_falsifier_test: ALL PASS\n");
