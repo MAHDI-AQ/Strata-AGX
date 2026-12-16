@@ -5716,9 +5716,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool is_first = !has_hand_in();
 #ifdef STRATA_Q4_OPT
     const bool merkle_active = merkle_cache_enabled() && static_cast<bool>(on_merkle_boundary);
+    auto merkle_here_at = [&](int64_t mdone) -> bool {
+        return merkle_active && merkle_is_boundary(mdone, merkle_chunk_tokens, merkle_semantic_roots);
+    };
+    auto merkle_sync_here_at = [&](int64_t mdone) -> bool {
+        return merkle_chunk_needs_sync(merkle_active, mdone, merkle_chunk_tokens,
+                                       merkle_semantic_roots, on_merkle_needs_capture);
+    };
     auto fire_merkle_boundary = [&](int64_t mdone) -> bool {
-        if (!merkle_active) return true;
-        if (!merkle_is_boundary(mdone, merkle_chunk_tokens, merkle_semantic_roots)) return true;
+        if (!merkle_here_at(mdone)) return true;
         const bool fbit = inflight_base_capture != nullptr &&
                           inflight_base_capture->exchange(false, std::memory_order_acq_rel);
         return on_merkle_boundary(mdone, fbit, err);
@@ -7978,9 +7984,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const uint64_t tp_bytes = (uint64_t) m.T * ZV * sizeof(float);
                     const int64_t tp_nbid = T > 0 ? (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
                                                                                     strata::kernels::kStepNBid)] : 0;
+#ifdef STRATA_Q4_OPT
+                    static const bool old_sel_layer = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                    static const bool paged_tc_on = strata::kernels::qsa_paged_tc_on();
+                    const int32_t* const idx_pt = st.shared_kv ? st.page_table : nullptr;
+                    const float* pooled_use = st.idx_pooled;
+                    const int32_t* idx_pt_use = idx_pt;
+                    void* tp_scratch = m.attn;
+                    uint64_t tp_scratch_bytes = tp_bytes;
+                    if (idx_pt != nullptr && !old_sel_layer && paged_tc_on && tp_nbid >= 0 && tp_nbid < m.max_blocks) {
+                        const uint64_t gbytes = strata::kernels::qsa_gather_paged_pooled_bytes(tp_nbid, st.idx_pooled_fp16);
+                        if (gbytes > 0 && gbytes <= tp_bytes &&
+                            strata::kernels::qsa_gather_paged_pooled(st.idx_pooled, idx_pt, tp_nbid, s,
+                                                                     m.attn, gbytes, m.cs, st.idx_pooled_fp16)) {
+                            pooled_use = reinterpret_cast<const float*>(m.attn);
+                            idx_pt_use = nullptr;
+                            tp_scratch = reinterpret_cast<uint8_t*>(m.attn) + gbytes;
+                            tp_scratch_bytes = tp_bytes - gbytes;
+                        }
+                    }
+                    const bool tp_ok = !idx_pt_use && !old_sel_layer && tp_on && tp_nbid + 1 >= tp_min &&
+                                       strata::kernels::qsa_two_pass_keys(pooled_use, tp_nbid, m.sel_batch, m.max_blocks,
+                                                                          tp_scratch, tp_scratch_bytes, m.cs, st.idx_pooled_fp16);
+#else
                     const bool tp_ok = tp_on && tp_nbid + 1 >= tp_min &&
                                        strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
                                                                           m.attn, tp_bytes, m.cs, st.idx_pooled_fp16);
+#endif
 #endif
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
@@ -7993,19 +8023,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                         bool tp_call = false;
 #ifdef STRATA_Q4_OPT
-                        const int32_t* idx_pt = st.shared_kv ? st.page_table : nullptr;
+#if defined(STRATA_GPU_METAL)
+                        const float* const pooled_use = st.idx_pooled;
+                        const int32_t* const idx_pt_use = st.shared_kv ? st.page_table : nullptr;
+#endif
 #if !defined(STRATA_GPU_METAL)
-                        tp_call = !idx_pt && tp_ok && !old_sel && active >= tp_min &&
-                                  strata::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                        tp_call = !idx_pt_use && tp_ok && !old_sel && active >= tp_min &&
+                                  strata::kernels::qsa_block_scores_two_pass(pooled_use, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.sel_batch, m.max_blocks, s,
-                                                                             m.sel_scores, m.attn, tp_bytes, m.cs, active,
+                                                                             m.sel_scores, tp_scratch, tp_scratch_bytes, m.cs, active,
                                                                              st.idx_pooled_fp16);
 #endif
-                        if (!tp_call && (idx_pt || old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW,
+                        if (!tp_call && (idx_pt_use || old_sel || !strata::kernels::qsa_block_scores_tc(pooled_use, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                              m.cs, active, st.idx_pooled_fp16)))
-                            strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                              m.max_blocks, s, m.sel_scores, m.cs, active, st.idx_pooled_fp16, idx_pt);
+                            strata::kernels::qsa_block_scores(pooled_use, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
+                                                              m.max_blocks, s, m.sel_scores, m.cs, active, st.idx_pooled_fp16, idx_pt_use);
 #else
 #if !defined(STRATA_GPU_METAL)
                         tp_call = tp_ok && !old_sel && active >= tp_min &&
@@ -8033,9 +8066,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const uint64_t at_ids = at + (((uint64_t) want_sc * 4u + 255u) & ~uint64_t(255u));
                             float* ref_sc = nullptr;
                             int32_t* ref_ids = nullptr;
+#ifdef STRATA_Q4_OPT
+                            if (at_ids + (uint64_t) want_ids * 4u <= tp_scratch_bytes) {
+                                ref_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(tp_scratch) + at);
+                                ref_ids = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(tp_scratch) + at_ids);
+#else
                             if (at_ids + (uint64_t) want_ids * 4u <= tp_bytes) {
                                 ref_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(m.attn) + at);
                                 ref_ids = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(m.attn) + at_ids);
+#endif
                             } else {
                                 // a larger need takes a new pair; the smaller one stays in m.owned until release
                                 if (want_sc > m.tp_ref_sc_n || want_ids > m.tp_ref_ids_n) {
@@ -8057,14 +8096,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 ref_sc = m.tp_ref_sc;
                                 ref_ids = m.tp_ref_ids;
                             }
+#ifdef STRATA_Q4_OPT
+                            if (!strata::kernels::qsa_block_scores_tc(pooled_use, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
+                                                                      m.max_blocks, s, ref_sc, m.cs, active, st.idx_pooled_fp16)) {
+#else
                             if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                                       m.max_blocks, s, ref_sc, m.cs, active, st.idx_pooled_fp16)) {
+#endif
                                 err = "STRATA_SELECT_TWO_PASS_CHECK: the tensor-core scorer did not run";
                                 return false;
                             }
                             strata::kernels::qsa_block_topk(ref_sc, steps0, nb, m.max_blocks, m.cap, s, ref_ids, m.cs, active);
+#ifdef STRATA_Q4_OPT
+                            strata::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
+                                                                m.sel_batch, m.max_blocks, m.cap, tp_scratch, m.cs);
+#else
                             strata::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
                                                                 m.sel_batch, m.max_blocks, m.cap, m.attn, m.cs);
+#endif
                         }
 #endif
                     }
@@ -11936,7 +11985,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
             } else if (p2p_stage) {
 #ifdef STRATA_Q4_OPT
-                if ((on_stage_chunk || merkle_active) && cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                if ((on_stage_chunk || merkle_sync_here_at(p0 + T)) && cudaStreamSynchronize(m.cs) != cudaSuccess) {
 #else
                 if (on_stage_chunk && cudaStreamSynchronize(m.cs) != cudaSuccess) {
 #endif
@@ -12072,14 +12121,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
 #endif
 #ifdef STRATA_Q4_OPT
-        if (on_chunk || on_stage_chunk || merkle_active) {
+        const bool merkle_here = merkle_here_at(p0 + T);
+        const bool merkle_sync_here = merkle_sync_here_at(p0 + T);
+        if (on_chunk || on_stage_chunk || merkle_here) {
 #else
         if (on_chunk || on_stage_chunk) {
 #endif
             const auto toc = Clock::now();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             const bool ring_skip_pre_sync =
-                async_ring && next_ == nullptr && !is_first && !is_final_chunk && T >= 512;
+                async_ring && next_ == nullptr && !is_first && !is_final_chunk && T >= 512 && !merkle_sync_here;
             bool cs_synced_cb = false;
             if (!ring_skip_pre_sync) {
                 if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -12091,7 +12142,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const auto toc2 = Clock::now();
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             bool chunk_cb_offloaded = false;
-            if ((pipe_overlap || (async_ring && T >= 512)) && !merkle_active && on_chunk && next_ == nullptr && !is_first && !is_final_chunk && T > 0) {
+            if ((pipe_overlap || (async_ring && T >= 512)) && !merkle_sync_here && on_chunk && next_ == nullptr && !is_first && !is_final_chunk && T > 0) {
                 const size_t need_b = (size_t) m.T * (size_t) D * sizeof(float);
                 if (!m.chunk_cb_tried && need_b > 0) {
                     m.chunk_cb_tried = true;
@@ -12167,8 +12218,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
                 if (!on_chunk(m.R, T, p0, err)) return false;
+            } else if (merkle_sync_here) {
+                for (int k = 0; k < 2; ++k) {
+                    const int s_ord = (m.chunk_cb_slot + k) & 1;
+                    if (m.chunk_cb_run[s_ord].valid() && !m.chunk_cb_run[s_ord].get()) {
+                        err = m.chunk_cb_err[s_ord];
+                        return false;
+                    }
+                }
             }
-            if (!fire_merkle_boundary(p0 + T)) return false;
+            if (merkle_here && !fire_merkle_boundary(p0 + T)) return false;
 #else
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
@@ -13164,14 +13223,16 @@ bool Prefill::run_batch_slots(const std::vector<Seg>& segs, std::vector<bool>& o
             decltype(Prefill::on_stage_chunk) on_stage_chunk;
 #ifdef STRATA_Q4_OPT
             decltype(Prefill::on_merkle_boundary) on_merkle_boundary;
+            decltype(Prefill::on_merkle_needs_capture) on_merkle_needs_capture;
 #endif
         };
         std::vector<Saved> saved;
         explicit BatchGuard(Prefill* h) {
             for (Prefill* q = h; q != nullptr; q = q->next_) {
 #ifdef STRATA_Q4_OPT
-                saved.push_back({q, q->force_chunk_, std::move(q->on_chunk), std::move(q->on_stage_chunk), std::move(q->on_merkle_boundary)});
+                saved.push_back({q, q->force_chunk_, std::move(q->on_chunk), std::move(q->on_stage_chunk), std::move(q->on_merkle_boundary), std::move(q->on_merkle_needs_capture)});
                 q->on_merkle_boundary = nullptr;
+                q->on_merkle_needs_capture = nullptr;
 #else
                 saved.push_back({q, q->force_chunk_, std::move(q->on_chunk), std::move(q->on_stage_chunk)});
 #endif
@@ -13188,6 +13249,7 @@ bool Prefill::run_batch_slots(const std::vector<Seg>& segs, std::vector<bool>& o
                 e.q->on_stage_chunk = std::move(e.on_stage_chunk);
 #ifdef STRATA_Q4_OPT
                 e.q->on_merkle_boundary = std::move(e.on_merkle_boundary);
+                e.q->on_merkle_needs_capture = std::move(e.on_merkle_needs_capture);
 #endif
                 e.q->allow_fused_lm_ = false;
             }
@@ -14883,11 +14945,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     stats_.chunks += nc;
                     const char* dump = std::getenv("STRATA_PREFILL_DUMP_R");
 #ifdef STRATA_Q4_OPT
-                    if (dump || on_chunk || on_stage_chunk || any_seg_cb || (merkle_cache_enabled() && on_merkle_boundary)) {
+                    const bool lm_merkle_on_e1 = merkle_cache_enabled() && static_cast<bool>(on_merkle_boundary);
+                    const int64_t lm_mdone_e1 = last_seg0 >= 0 ? (segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T) : 0;
+                    const bool lm_merkle_here_e1 = last_seg0 >= 0 && lm_merkle_on_e1 &&
+                                                   merkle_is_boundary(lm_mdone_e1, merkle_chunk_tokens, merkle_semantic_roots);
+                    const bool lm_merkle_sync_e1 = last_seg0 >= 0 &&
+                                                   merkle_chunk_needs_sync(lm_merkle_on_e1, lm_mdone_e1, merkle_chunk_tokens,
+                                                                           merkle_semantic_roots, on_merkle_needs_capture);
+                    if (dump || on_chunk || on_stage_chunk || any_seg_cb || lm_merkle_here_e1) {
 #else
                     if (dump || on_chunk || on_stage_chunk || any_seg_cb) {
 #endif
+#ifdef STRATA_Q4_OPT
+                        if ((dump || on_chunk || on_stage_chunk || any_seg_cb || lm_merkle_sync_e1) &&
+                            cudaStreamSynchronize(cs) != cudaSuccess) {
+#else
                         if (cudaStreamSynchronize(cs) != cudaSuccess) {
+#endif
                             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
@@ -14909,7 +14983,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 }
                             }
 #ifdef STRATA_Q4_OPT
-                            if (on_chunk || on_stage_chunk || any_seg_cb || (merkle_cache_enabled() && on_merkle_boundary)) {
+                            if (on_chunk || on_stage_chunk || any_seg_cb || (lm_merkle_here_e1 && c == last_seg0)) {
 #else
                             if (on_chunk || on_stage_chunk || any_seg_cb) {
 #endif
@@ -14918,19 +14992,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                     if (on_stage_chunk && !lm_mid_ && !on_stage_chunk(p0 + T, err)) return false;
                                     if (on_chunk && !on_chunk(Rc, T, p0, err)) return false;
 #ifdef STRATA_Q4_OPT
-                                    if (merkle_cache_enabled() && on_merkle_boundary && !lm_mid_) {
+                                    if (lm_merkle_here_e1 && !lm_mid_) {
                                         const int64_t mdone = p0 + T;
-                                        const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
-                                        bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
-                                        if (!at_boundary && !merkle_semantic_roots.empty()) {
-                                            for (int64_t sr : merkle_semantic_roots)
-                                                if (sr == mdone) { at_boundary = true; break; }
-                                        }
-                                        if (at_boundary) {
-                                            const bool fbit = inflight_base_capture != nullptr &&
-                                                              inflight_base_capture->exchange(false, std::memory_order_acq_rel);
-                                            if (!on_merkle_boundary(mdone, fbit, err)) return false;
-                                        }
+                                        const bool fbit = inflight_base_capture != nullptr &&
+                                                          inflight_base_capture->exchange(false, std::memory_order_acq_rel);
+                                        if (!on_merkle_boundary(mdone, fbit, err)) return false;
                                     }
 #endif
                                 }
@@ -15470,6 +15536,27 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 err = std::string("prefill indexer: ") + e.what();
                                 return false;
                             }
+#ifdef STRATA_Q4_OPT
+                            static const bool old_sel_lm_m = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                            const int32_t* const idx_pt_m = st.shared_kv ? st.page_table : nullptr;
+                            const float* pooled_use_m = st.idx_pooled;
+                            const int32_t* idx_pt_use_m = idx_pt_m;
+#if !defined(STRATA_GPU_METAL)
+                            static const bool paged_tc_on_m = strata::kernels::qsa_paged_tc_on();
+                            const int64_t lm_nbid_m = T > 0 ? (int64_t) m.steps_host[(size_t) ((t0 + T - 1) * strata::kernels::kStepCount +
+                                                                                               strata::kernels::kStepNBid)] : 0;
+                            const uint64_t attn_rem_b = (m.T > t0) ? (uint64_t) (m.T - t0) * ZV * sizeof(float) : 0u;
+                            if (idx_pt_m != nullptr && !old_sel_lm_m && paged_tc_on_m && lm_nbid_m >= 0 && lm_nbid_m < m.max_blocks) {
+                                const uint64_t gbytes = strata::kernels::qsa_gather_paged_pooled_bytes(lm_nbid_m, st.idx_pooled_fp16);
+                                if (gbytes > 0 && gbytes <= attn_rem_b &&
+                                    strata::kernels::qsa_gather_paged_pooled(st.idx_pooled, idx_pt_m, lm_nbid_m, s,
+                                                                             attn_c, gbytes, cs, st.idx_pooled_fp16)) {
+                                    pooled_use_m = attn_c;
+                                    idx_pt_use_m = nullptr;
+                                }
+                            }
+#endif
+#endif
                             for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
                                 const int64_t nb = std::min(m.sel_batch, T - q0);
                                 const int32_t* steps0 = steps_dev_c + q0 * strata::kernels::kStepCount;
@@ -15479,13 +15566,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                     1;
                                 static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
 #ifdef STRATA_Q4_OPT
-                                const int32_t* idx_pt = st.shared_kv ? st.page_table : nullptr;
-                                if (idx_pt || old_sel || !strata::kernels::qsa_block_scores_tc(
-                                                   st.idx_pooled, st.idx_dead, q_idx_c + q0 * 512, steps0, nb,
+                                if (idx_pt_use_m || old_sel || !strata::kernels::qsa_block_scores_tc(
+                                                   pooled_use_m, st.idx_dead, q_idx_c + q0 * 512, steps0, nb,
                                                    m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16))
-                                    strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, q_idx_c + q0 * 512,
+                                    strata::kernels::qsa_block_scores(pooled_use_m, st.idx_dead, q_idx_c + q0 * 512,
                                                                       steps0, nb, m.max_blocks, s, m.sel_scores, cs,
-                                                                      active, st.idx_pooled_fp16, idx_pt);
+                                                                      active, st.idx_pooled_fp16, idx_pt_use_m);
 #else
                                 if (old_sel || !strata::kernels::qsa_block_scores_tc(
                                                    st.idx_pooled, st.idx_dead, q_idx_c + q0 * 512, steps0, nb,
@@ -15988,11 +16074,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         }
                     }
 #ifdef STRATA_Q4_OPT
-                    if (on_chunk || on_stage_chunk || any_seg_cb || (merkle_cache_enabled() && on_merkle_boundary)) {
+                    const bool lm_merkle_on_e2 = merkle_cache_enabled() && static_cast<bool>(on_merkle_boundary);
+                    const bool lm_is_last_seg0 = (sub.seg == 0 && (c == last_seg0 || last_seg0 < 0));
+                    const bool lm_merkle_here_e2 = lm_is_last_seg0 && lm_merkle_on_e2 &&
+                                                   merkle_is_boundary(p0 + T, merkle_chunk_tokens, merkle_semantic_roots);
+                    const bool lm_merkle_sync_e2 = lm_is_last_seg0 &&
+                                                   merkle_chunk_needs_sync(lm_merkle_on_e2, p0 + T, merkle_chunk_tokens,
+                                                                           merkle_semantic_roots, on_merkle_needs_capture);
+                    if (on_chunk || on_stage_chunk || any_seg_cb || lm_merkle_here_e2) {
 #else
                     if (on_chunk || on_stage_chunk || any_seg_cb) {
 #endif
+#ifdef STRATA_Q4_OPT
+                        if ((on_chunk || on_stage_chunk || any_seg_cb || lm_merkle_sync_e2) &&
+                            cudaStreamSynchronize(cs) != cudaSuccess) {
+#else
                         if (cudaStreamSynchronize(cs) != cudaSuccess) {
+#endif
                             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
@@ -16001,19 +16099,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (on_stage_chunk && !lm_mid_ && !on_stage_chunk(p0 + T, err)) return false;
                             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
 #ifdef STRATA_Q4_OPT
-                            if (merkle_cache_enabled() && on_merkle_boundary && !lm_mid_) {
+                            if (lm_merkle_here_e2 && !lm_mid_) {
                                 const int64_t mdone = p0 + T;
-                                const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
-                                bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
-                                if (!at_boundary && !merkle_semantic_roots.empty()) {
-                                    for (int64_t sr : merkle_semantic_roots)
-                                        if (sr == mdone) { at_boundary = true; break; }
-                                }
-                                if (at_boundary) {
-                                    const bool fbit = inflight_base_capture != nullptr &&
-                                                      inflight_base_capture->exchange(false, std::memory_order_acq_rel);
-                                    if (!on_merkle_boundary(mdone, fbit, err)) return false;
-                                }
+                                const bool fbit = inflight_base_capture != nullptr &&
+                                                  inflight_base_capture->exchange(false, std::memory_order_acq_rel);
+                                if (!on_merkle_boundary(mdone, fbit, err)) return false;
                             }
 #endif
                         }
@@ -16441,6 +16531,27 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             }
                         } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
                         pt.mark(kPfQsaSel, cs);
+#ifdef STRATA_Q4_OPT
+                        static const bool old_sel_lm_s = std::getenv("STRATA_SELECT_OLD") != nullptr;
+                        const int32_t* const idx_pt_s = st.shared_kv ? st.page_table : nullptr;
+                        const float* pooled_use_s = st.idx_pooled;
+                        const int32_t* idx_pt_use_s = idx_pt_s;
+#if !defined(STRATA_GPU_METAL)
+                        static const bool paged_tc_on_s = strata::kernels::qsa_paged_tc_on();
+                        const int64_t lm_nbid_s = T > 0 ? (int64_t) m.steps_host[(size_t) ((T - 1) * strata::kernels::kStepCount +
+                                                                                           strata::kernels::kStepNBid)] : 0;
+                        const uint64_t attn_bytes_s = (uint64_t) m.T * ZV * sizeof(float);
+                        if (idx_pt_s != nullptr && !old_sel_lm_s && paged_tc_on_s && lm_nbid_s >= 0 && lm_nbid_s < m.max_blocks) {
+                            const uint64_t gbytes = strata::kernels::qsa_gather_paged_pooled_bytes(lm_nbid_s, st.idx_pooled_fp16);
+                            if (gbytes > 0 && gbytes <= attn_bytes_s &&
+                                strata::kernels::qsa_gather_paged_pooled(st.idx_pooled, idx_pt_s, lm_nbid_s, s,
+                                                                         m.attn, gbytes, cs, st.idx_pooled_fp16)) {
+                                pooled_use_s = m.attn;
+                                idx_pt_use_s = nullptr;
+                            }
+                        }
+#endif
+#endif
                         for (int64_t q0 = 0; q0 < T; q0 += m.sel_batch) {
                             const int64_t nb = std::min(m.sel_batch, T - q0);
                             const int32_t* steps0 = m.steps_dev + q0 * strata::kernels::kStepCount;
@@ -16448,12 +16559,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                                     strata::kernels::kStepNBid)] + 1;
                             static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
 #ifdef STRATA_Q4_OPT
-                            const int32_t* idx_pt = st.shared_kv ? st.page_table : nullptr;
-                            if (idx_pt || old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
+                            if (idx_pt_use_s || old_sel || !strata::kernels::qsa_block_scores_tc(pooled_use_s, st.idx_dead, m.q_idx + q0 * 512,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
                                                                                  cs, active, st.idx_pooled_fp16))
-                                strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
-                                                                  m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16, idx_pt);
+                                strata::kernels::qsa_block_scores(pooled_use_s, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
+                                                                  m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16, idx_pt_use_s);
 #else
                             if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
@@ -16650,9 +16760,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 const bool lm_next_final = (given_super == nullptr) ? (sci + 1 >= supers.size()) : lm_is_final;
                 const bool lm_merkle_active = merkle_cache_enabled() && static_cast<bool>(on_merkle_boundary);
+                const int64_t lm_mdone_a = last_seg0 >= 0 ? (segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T) : 0;
+                const bool lm_merkle_here_a = last_seg0 >= 0 && lm_merkle_active &&
+                                              merkle_is_boundary(lm_mdone_a, merkle_chunk_tokens, merkle_semantic_roots);
                 const bool lm_defer_stage_cb = (pipe_overlap || noblock_sync) && !lm_next_final;
-                if (((!lm_defer_stage_cb && on_stage_chunk) || lm_merkle_active) && last_seg0 >= 0) {
-                    const int64_t mdone = segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T;
+                if (((!lm_defer_stage_cb && on_stage_chunk) || lm_merkle_here_a) && last_seg0 >= 0) {
+                    const int64_t mdone = lm_mdone_a;
                     if (!lm_defer_stage_cb && on_stage_chunk) {
                         if (cudaStreamSynchronize(cs) != cudaSuccess) {
                             err = std::string("prefill (layer-major): the layer split's hand-off: ") +
@@ -16662,18 +16775,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!on_stage_chunk(mdone, err))
                             return false;
                     }
-                    if (lm_merkle_active) {
-                        const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
-                        bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
-                        if (!at_boundary && !merkle_semantic_roots.empty()) {
-                            for (int64_t sr : merkle_semantic_roots)
-                                if (sr == mdone) { at_boundary = true; break; }
-                        }
-                        if (at_boundary) {
-                            const bool fbit = inflight_base_capture != nullptr &&
-                                              inflight_base_capture->exchange(false, std::memory_order_acq_rel);
-                            if (!on_merkle_boundary(mdone, fbit, err)) return false;
-                        }
+                    if (lm_merkle_here_a) {
+                        const bool fbit = inflight_base_capture != nullptr &&
+                                          inflight_base_capture->exchange(false, std::memory_order_acq_rel);
+                        if (!on_merkle_boundary(mdone, fbit, err)) return false;
                     }
                 }
                 if (noblock_sync) {
@@ -16743,27 +16848,25 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #else
 #ifdef STRATA_Q4_OPT
                 const bool lm_merkle_active = merkle_cache_enabled() && static_cast<bool>(on_merkle_boundary);
-                if ((on_stage_chunk || lm_merkle_active) && last_seg0 >= 0) {
-                    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                const int64_t lm_mdone_b = last_seg0 >= 0 ? (segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T) : 0;
+                const bool lm_merkle_here_b = last_seg0 >= 0 && lm_merkle_active &&
+                                              merkle_is_boundary(lm_mdone_b, merkle_chunk_tokens, merkle_semantic_roots);
+                const bool lm_merkle_sync_b = last_seg0 >= 0 &&
+                                              merkle_chunk_needs_sync(lm_merkle_active, lm_mdone_b, merkle_chunk_tokens,
+                                                                      merkle_semantic_roots, on_merkle_needs_capture);
+                if ((on_stage_chunk || lm_merkle_here_b) && last_seg0 >= 0) {
+                    if ((on_stage_chunk || lm_merkle_sync_b) && cudaStreamSynchronize(cs) != cudaSuccess) {
                         err = std::string("prefill (layer-major): the layer split's hand-off: ") +
                               cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
-                    const int64_t mdone = segs[0].pos0 + subs[(size_t) last_seg0].c0 + subs[(size_t) last_seg0].T;
+                    const int64_t mdone = lm_mdone_b;
                     if (on_stage_chunk && !on_stage_chunk(mdone, err))
                         return false;
-                    if (lm_merkle_active) {
-                        const int64_t mstep = merkle_chunk_tokens > 0 ? merkle_chunk_tokens : 2048;
-                        bool at_boundary = (mdone >= mstep && (mdone % mstep) == 0);
-                        if (!at_boundary && !merkle_semantic_roots.empty()) {
-                            for (int64_t sr : merkle_semantic_roots)
-                                if (sr == mdone) { at_boundary = true; break; }
-                        }
-                        if (at_boundary) {
-                            const bool fbit = inflight_base_capture != nullptr &&
-                                              inflight_base_capture->exchange(false, std::memory_order_acq_rel);
-                            if (!on_merkle_boundary(mdone, fbit, err)) return false;
-                        }
+                    if (lm_merkle_here_b) {
+                        const bool fbit = inflight_base_capture != nullptr &&
+                                          inflight_base_capture->exchange(false, std::memory_order_acq_rel);
+                        if (!on_merkle_boundary(mdone, fbit, err)) return false;
                     }
                 }
 #else
@@ -16835,9 +16938,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     }
     if (ple_next.valid()) ple_next.wait();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    bool lm_merkle_sync_tail = false;
+    if (merkle_cache_enabled() && on_merkle_boundary && !supers.empty()) {
+        const auto& last_subs = supers.back();
+        for (int64_t j = (int64_t) last_subs.size() - 1; j >= 0; --j) {
+            if (last_subs[(size_t) j].seg == 0) {
+                const int64_t mdone = segs[0].pos0 + last_subs[(size_t) j].c0 + last_subs[(size_t) j].T;
+                lm_merkle_sync_tail = merkle_chunk_needs_sync(true, mdone, merkle_chunk_tokens,
+                                                              merkle_semantic_roots, on_merkle_needs_capture);
+                break;
+            }
+        }
+    }
     const bool lm_defer_drain = async_pp4 && given_super != nullptr && !lm_is_final && next_ != nullptr &&
                                 !any_seg_cb && !on_chunk && (pipe_overlap || noblock_sync || !on_stage_chunk) &&
-                                !(merkle_cache_enabled() && on_merkle_boundary) && !ple_on && m.stager == nullptr &&
+                                !lm_merkle_sync_tail && !ple_on && m.stager == nullptr &&
 #if defined(STRATA_HAVE_DFLASH2)
                                 !tap_on &&
 #endif

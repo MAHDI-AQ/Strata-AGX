@@ -170,6 +170,20 @@ void qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
                         void* scratch, void* stream);
 /// The counters (two_pass::kStatCount of them, this device), read on `stream` (synchronized); reset: zeroed after.
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
+#ifdef STRATA_Q4_OPT
+/// Paged SharedKvPool tensor-core / two-pass scorer control (active when STRATA_SHARED_KV_POOL=1;
+/// STRATA_QWEN4_QSA_PAGED_TC=0 or STRATA_Q4_OPT=0 reverts to the scalar paged kernel).
+bool qsa_paged_tc_on();
+/// Bytes needed (256-byte aligned) to materialize `n_blocks` paged pooled indexer keys plus one zero-padded
+/// tail row (`n_blocks + 1` rows) in existing contiguous prefill scratch (0 B persistent VRAM).
+uint64_t qsa_gather_paged_pooled_bytes(int64_t n_blocks, bool pooled_fp16);
+/// Gathers logical blocks `[0, n_blocks)` via `page_table` into contiguous `dst` (writing 0 where
+/// `page_table[b] < 0` and zero-filling row `n_blocks` so kernels loading `b < reach` never read OOB).
+/// False (nothing launched) on unsupported geometry, insufficient `dst_bytes`, or invalid alignment.
+bool qsa_gather_paged_pooled(const float* pooled, const int32_t* page_table, int64_t n_blocks,
+                             const QsaShapes& s, void* dst, uint64_t dst_bytes, void* stream,
+                             bool pooled_fp16 = false);
+#endif
 
 #ifdef STRATA_Q4_OPT
 void qsa_block_scores_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,

@@ -634,6 +634,53 @@ static bool test_byield_run_chunk_len_ple_parity() {
     return true;
 }
 
+bool test_merkle_per_chunk_sync_gating() {
+    using strata::prefill::Prefill;
+    const std::vector<int64_t> no_roots;
+    const std::vector<int64_t> sem_roots = {512, 1536};
+    const std::function<bool(int64_t)> no_pred;
+    const std::function<bool(int64_t)> cold_pred = [](int64_t) { return false; };
+    const std::function<bool(int64_t)> capture_at_4096 = [](int64_t mdone) { return mdone == 4096 || mdone == 512; };
+
+    // 1) merkle_active == false -> never forces sync
+    if (Prefill::merkle_chunk_needs_sync(false, 2048, 2048, no_roots, no_pred)) {
+        std::fprintf(stderr, "FAIL merkle_sync: merkle_active=false returned true\n");
+        return false;
+    }
+    // 2) Non-boundary chunks NEVER force sync (even with null predicate or capture-all predicate)
+    for (int64_t mdone : {(int64_t) 512, (int64_t) 1024, (int64_t) 3072, (int64_t) 172093}) {
+        if (Prefill::merkle_chunk_needs_sync(true, mdone, 2048, no_roots, no_pred)) {
+            std::fprintf(stderr, "FAIL merkle_sync: non-boundary %lld forced sync\n", (long long) mdone);
+            return false;
+        }
+    }
+    // 3) Cold 131K prefill: every 2048-tok chunk is a Merkle boundary, but cold_pred returns false -> 0 syncs!
+    int syncs_cold = 0;
+    for (int64_t c = 1; c <= 84; ++c) {
+        if (Prefill::merkle_chunk_needs_sync(true, c * 2048, 2048, no_roots, cold_pred)) ++syncs_cold;
+    }
+    if (syncs_cold != 0) {
+        std::fprintf(stderr, "FAIL merkle_sync: cold 131K forced %d syncs (expected 0)\n", syncs_cold);
+        return false;
+    }
+    // 4) Conservative default (no predicate): boundary forces sync, non-boundary does not
+    if (!Prefill::merkle_chunk_needs_sync(true, 2048, 2048, no_roots, no_pred) ||
+        !Prefill::merkle_chunk_needs_sync(true, 4096, 2048, no_roots, no_pred)) {
+        std::fprintf(stderr, "FAIL merkle_sync: null predicate did not sync at 2K boundary\n");
+        return false;
+    }
+    // 5) Selective warm/follower capture + semantic root: ONLY matching capture boundaries force sync
+    if (Prefill::merkle_chunk_needs_sync(true, 2048, 2048, sem_roots, capture_at_4096) ||
+        !Prefill::merkle_chunk_needs_sync(true, 4096, 2048, sem_roots, capture_at_4096) ||
+        !Prefill::merkle_chunk_needs_sync(true, 512, 2048, sem_roots, capture_at_4096) ||
+        Prefill::merkle_chunk_needs_sync(true, 1536, 2048, sem_roots, capture_at_4096)) {
+        std::fprintf(stderr, "FAIL merkle_sync: selective capture gating mismatch\n");
+        return false;
+    }
+    std::printf("[PASS] test_merkle_per_chunk_sync_gating (0 cold syncs, exact boundary+capture gating)\n");
+    return true;
+}
+
 #endif
 
 }  // namespace
@@ -652,6 +699,7 @@ int main() {
     all_ok &= test_byield_adaptive_chunking_and_priorities();
     all_ok &= test_byield_yielded_superchunk_zero_ulp();
     all_ok &= test_byield_run_chunk_len_ple_parity();
+    all_ok &= test_merkle_per_chunk_sync_gating();
 #else
     std::printf("prefill_noblock_sync_byield_parity: non-Qwen4 build (preprocessor-identical no-op)\n");
 #endif
