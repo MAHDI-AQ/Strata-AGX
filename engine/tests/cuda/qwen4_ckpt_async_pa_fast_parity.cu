@@ -338,21 +338,29 @@ void test_async_stage_ckpt(int dev, bool sanitizer_mode) {
         check(!strata::core::qwen4_short_ckpt_should_skip(true, 1024, 1024), "gate_on keeps 1024 >= 1024");
     }
 
-    // 1G. Multi-slot BADMIT cohort async checkpoint capture + immediate cross-stream decode mutation
-    // Mirrors BADMIT capturing K slots concurrently on compute_stream (without serializing D2H between slots),
-    // ordering Verifier mutation via ev_prefill_done / wait_snapshot_ready, then materializing after decode.
+    // 1G. Bounded K=2 shared capturer pool reuse across >= 4 BADMIT slots + release() returning 0 steady-state buffers
+    // Mirrors BADMIT capturing kSlots (>= 4) slots through only K=2 shared AsyncStageCheckpointCapturers (round-robin),
+    // verifying flush_pending_locked() materializes prior shared_ptr parts safely before reuse, discard_if_pending()
+    // never clobbers a newer slot's in-flight capture on the same capturer, 0-ULP parity holds across all kept slots,
+    // and release() drops allocated_bytes() / is_allocated() back to 0 steady-state buffers.
     {
-        const int kSlots = sanitizer_mode ? 3 : 6;
+        constexpr int kPool = 2;
+        const int kSlots = sanitizer_mode ? 4 : 6;
         std::vector<std::unique_ptr<MockStageSession>> slot_sess((size_t) kSlots);
-        std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>> slot_caps((size_t) kSlots);
+        std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>> pool_caps((size_t) kPool);
+        std::vector<size_t> pool_refs((size_t) kPool, 0);
         std::vector<strata::core::ConversationCheckpoint> slot_refs((size_t) kSlots);
         std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>> slot_parts((size_t) kSlots);
         std::vector<cudaStream_t> slot_ver_streams((size_t) kSlots, nullptr);
         std::vector<cudaEvent_t> slot_prefill_done((size_t) kSlots, nullptr);
+        for (int p = 0; p < kPool; ++p) {
+            pool_caps[(size_t) p] = std::make_unique<strata::core::AsyncStageCheckpointCapturer>();
+            check(!pool_caps[(size_t) p]->is_allocated() && pool_caps[(size_t) p]->allocated_bytes() == 0,
+                  "K=2 pool capturer starts with 0 allocated bytes " + std::to_string(p));
+        }
         for (int b = 0; b < kSlots; ++b) {
             slot_sess[(size_t) b] = std::make_unique<MockStageSession>();
             slot_sess[(size_t) b]->init(dev, sanitizer_mode ? 2 : 3, 2, true);
-            slot_caps[(size_t) b] = std::make_unique<strata::core::AsyncStageCheckpointCapturer>();
             cuda_ok(cudaStreamCreateWithFlags(&slot_ver_streams[(size_t) b], cudaStreamNonBlocking), "slot ver stream");
             cuda_ok(cudaEventCreateWithFlags(&slot_prefill_done[(size_t) b], cudaEventDisableTiming), "slot prefill ev");
             slot_sess[(size_t) b]->fill_pattern(static_cast<uint8_t>(0x60 + b * 11), cs);
@@ -363,14 +371,16 @@ void test_async_stage_ckpt(int dev, bool sanitizer_mode) {
                   "badmit slot ref save " + std::to_string(b));
             strata::core::conversation_checkpoint_join(slot_refs[(size_t) b].gdn.data());
         }
-        // Enqueue ALL slots' async D2D + D2H captures on cs without blocking on D2H between slots.
+        // Enqueue ALL kSlots captures through only K=2 shared capturers (each capturer reused >= 2 times).
         for (int b = 0; b < kSlots; ++b) {
+            const int p = b % kPool;
             bool fb_b = false;
             std::string berr;
-            check(slot_caps[(size_t) b]->capture_async(dev, cs, slot_sess[(size_t) b]->ss, slot_sess[(size_t) b]->g,
+            check(pool_caps[(size_t) p]->capture_async(dev, cs, slot_sess[(size_t) b]->ss, slot_sess[(size_t) b]->g,
                                                        ids1, slot_parts[(size_t) b], fb_b, berr) &&
                       !fb_b && slot_parts[(size_t) b] != nullptr,
-                  "badmit slot capture_async " + std::to_string(b) + ": " + berr);
+                  "badmit K=2 capture_async slot " + std::to_string(b) + ": " + berr);
+            ++pool_refs[(size_t) p];
             if ((b & 1) == 0) {
                 // Even slots mirror pf_noblock_sync_on: record ev_prefill_done on cs after D2D and gate ver_stream on it.
                 cuda_ok(cudaEventRecord(slot_prefill_done[(size_t) b], cs), "record ev_prefill_done");
@@ -378,25 +388,57 @@ void test_async_stage_ckpt(int dev, bool sanitizer_mode) {
                         "ver wait ev_prefill_done");
             } else {
                 // Odd slots mirror !pf_noblock_sync_on: host wait_snapshot_ready() (D2D only, never D2H).
-                check(slot_caps[(size_t) b]->wait_snapshot_ready(berr),
-                      "badmit slot wait_snapshot_ready " + std::to_string(b) + ": " + berr);
+                check(pool_caps[(size_t) p]->wait_snapshot_ready(berr),
+                      "badmit K=2 wait_snapshot_ready slot " + std::to_string(b) + ": " + berr);
             }
             // Immediately mutate source VRAM on a separate decode stream while sliced D2H is still in flight!
             slot_sess[(size_t) b]->poison_async(static_cast<uint8_t>(0xB0 + b), slot_ver_streams[(size_t) b]);
         }
+        // Discarding an earlier already-materialized slot (slot 0 on pool 0) must NOT clobber slot (kSlots-2)
+        // which is currently in flight on pool 0!
+        pool_caps[0]->discard_if_pending(slot_parts[0]);
+        --pool_refs[0];
+        check(pool_caps[0]->has_pending(), "discard_if_pending on earlier slot preserves newer in-flight capture");
+        // Slot 0 was already materialized by flush_pending_locked() when slot 2 reused pool 0.
+        check(slot_parts[0]->materialized && slot_parts[0]->ok && ckpt_equal(slot_parts[0]->ckpt, slot_refs[0]),
+              "earlier slot 0 remained 0-ULP materialized across pool 0 reuse");
+
         for (int b = 0; b < kSlots; ++b) {
             cuda_ok(cudaStreamSynchronize(slot_ver_streams[(size_t) b]), "sync slot ver stream");
-            std::string merr;
-            check(slot_caps[(size_t) b]->materialize(slot_parts[(size_t) b], merr),
-                  "badmit slot materialize " + std::to_string(b) + ": " + merr);
-            if (slot_parts[(size_t) b] != nullptr) {
-                check(ckpt_equal(slot_parts[(size_t) b]->ckpt, slot_refs[(size_t) b]),
-                      "badmit slot 0-ULP identical " + std::to_string(b));
+            if (b > 0) {
+                const int p = b % kPool;
+                std::string merr;
+                check(pool_caps[(size_t) p]->materialize(slot_parts[(size_t) b], merr),
+                      "badmit K=2 materialize slot " + std::to_string(b) + ": " + merr);
+                if (slot_parts[(size_t) b] != nullptr) {
+                    check(ckpt_equal(slot_parts[(size_t) b]->ckpt, slot_refs[(size_t) b]),
+                          "badmit K=2 slot 0-ULP identical " + std::to_string(b));
+                }
+                --pool_refs[(size_t) p];
+                if (pool_refs[(size_t) p] == 0) {
+                    pool_caps[(size_t) p]->release();
+                }
             }
-            slot_caps[(size_t) b]->release();
             cuda_ok(cudaEventDestroy(slot_prefill_done[(size_t) b]), "destroy slot prefill ev");
             cuda_ok(cudaStreamDestroy(slot_ver_streams[(size_t) b]), "destroy slot ver stream");
         }
+        for (int p = 0; p < kPool; ++p) {
+            check(pool_refs[(size_t) p] == 0 && !pool_caps[(size_t) p]->has_pending() &&
+                      !pool_caps[(size_t) p]->is_allocated() && pool_caps[(size_t) p]->allocated_bytes() == 0,
+                  "K=2 pool capturer released to 0 steady-state buffers " + std::to_string(p));
+        }
+
+        // 1H. Free-VRAM reserve guard forces clean sync fallback with 0 bytes allocated when reserve exceeds free VRAM.
+        strata::core::AsyncStageCheckpointCapturer guard_cap;
+        size_t fb_guard = 0, tb_guard = 0;
+        cuda_ok(cudaMemGetInfo(&fb_guard, &tb_guard), "cudaMemGetInfo guard");
+        guard_cap.set_min_free_vram_bytes(tb_guard);  // impossible to leave >= total VRAM free
+        std::shared_ptr<strata::core::AsyncStageCheckpointPart> p_guard;
+        bool fb_flag = false;
+        std::string gerr;
+        check(!guard_cap.capture_async(dev, cs, slot_sess[0]->ss, slot_sess[0]->g, ids1, p_guard, fb_flag, gerr) &&
+                  fb_flag && p_guard == nullptr && !guard_cap.is_allocated() && guard_cap.allocated_bytes() == 0,
+              "VRAM reserve guard falls back to sync with 0 bytes allocated");
     }
 
     cap.release();
