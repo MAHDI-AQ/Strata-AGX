@@ -237,7 +237,7 @@ int check_extra_kernels(strata::prefill::Gemm& gm, cudaStream_t st, int64_t Tmax
     }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     // 1b. gr_upmix_xn16: bit-exact against gr_upmix on BF16-widened inputs (ldx=D and ldx=D+64) + null-mixed identity
-    for (const int64_t T : {33, 128, 600, 2048}) {
+    for (const int64_t T : {1, 33, 127, 128, 129, 256, 600, 2048, 4096}) {
         if (T > Tmax) continue;
         Inputs in(T, 404 + (uint32_t) T);
         Outputs ref(T), got(T), got_null(T), got_pad(T);
@@ -307,8 +307,33 @@ int check_extra_kernels(strata::prefill::Gemm& gm, cudaStream_t st, int64_t Tmax
                 std::memcmp(rh.data(), ph.data(), rh.size() * 2) == 0;
             std::printf("%s upmix_xn16 T=%-5lld bitwise %s\n", ok ? "ok  " : "FAIL", (long long) T, ok ? "0.00e+00" : "DIFFERS");
             fails += ok ? 0 : 1;
+            if (T == 2048) {
+                Outputs fp32_ref(T);
+                if (strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, fp32_ref.mixed, fp32_ref.bf, fp32_ref.h, T, st)) {
+                    cudaStreamSynchronize(st);
+                    std::vector<float> fm((size_t) T * N);
+                    cudaMemcpy(fm.data(), fp32_ref.mixed, fm.size() * 4, cudaMemcpyDeviceToHost);
+                    double e2 = 0.0, r2 = 0.0;
+                    for (size_t i = 0; i < fm.size(); ++i) {
+                        const double dd = (double) gm_v[i] - (double) fm[i];
+                        e2 += dd * dd;
+                        r2 += (double) fm[i] * (double) fm[i];
+                    }
+                    const double rel_rms = std::sqrt(e2 / std::max(r2, 1e-30));
+                    const bool ok_rel = rel_rms <= 3e-3;
+                    std::printf("%s upmix_xn16_vs_fp32R T=%-5lld rel_rms %.3e (BF16 xn16 rounding)\n",
+                                ok_rel ? "ok  " : "FAIL", (long long) T, rel_rms);
+                    fails += ok_rel ? 0 : 1;
+                }
+            }
         }
         cudaFree(d_xn); cudaFree(d_xnp); cudaFree(d_Rbf); cudaFree(d_oRs); cudaFree(d_oW);
+    }
+    if (std::getenv("STRATA_QWEN4_PF_LM_HC_UPMIX") == nullptr) {
+        const int def_mode = strata::prefill::qwen4_pf_lm_hc_upmix_mode();
+        const bool ok_def = (def_mode == 0);
+        std::printf("%s qwen4_pf_lm_hc_upmix_mode default=%d\n", ok_def ? "ok  " : "FAIL", def_mode);
+        fails += ok_def ? 0 : 1;
     }
 #endif
     // 2. bf16_dot_rows parity vs cuBLAS and FP64
@@ -445,6 +470,51 @@ void bench_extra(strata::prefill::Gemm& gm, cudaStream_t st, int64_t T) {
     std::printf("  T=%-6lld upmix: full %.3f / null %.3f ms (%.2fx) | sg: cublas %.3f / dot %.3f ms (%.2fx)\n",
                 (long long) T, t_up_full, t_up_null, t_up_full / t_up_null,
                 t_sg_ref, t_sg_dot, t_sg_ref / t_sg_dot);
+#ifdef STRATA_Q4_OPT
+    {
+        const int64_t ldx_pad = D + 64;
+        uint16_t* d_xn = dalloc<uint16_t>((size_t) T * ldx_pad);
+        float* d_bo = dalloc<float>((size_t) T * N);
+        float* d_inj = dalloc<float>((size_t) T * HC);
+        float* d_inj_next = dalloc<float>((size_t) T * HC);
+        uint16_t* d_win = dalloc<uint16_t>((size_t) HC * D);
+        float* d_gated = dalloc<float>((size_t) T * D);
+        cudaMemset(d_xn, 0x3b, (size_t) T * ldx_pad * 2);
+        cudaMemset(d_bo, 0x3c, (size_t) T * N * 4);
+        cudaMemset(d_inj, 0x3c, (size_t) T * HC * 4);
+        cudaMemset(d_win, 0x3b, (size_t) HC * D * 2);
+        const float t_unfused = time_med([&] {
+            gm.bf16(in.d_lo16, in.d_wu, d_gated, T, D, LR);
+            strata::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, d_gated, o.mixed, o.bf, T, st, o.h);
+        });
+        const float t_xn_full = time_med([&] { strata::prefill::gr_upmix_xn16(in.d_lo16, in.d_wu, d_xn, D, o.mixed, o.bf, o.h, T, st); });
+        const float t_xn_null = time_med([&] { strata::prefill::gr_upmix_xn16(in.d_lo16, in.d_wu, d_xn, D, nullptr, o.bf, o.h, T, st); });
+        const float t_xn_pad_null = time_med([&] { strata::prefill::gr_upmix_xn16(in.d_lo16, in.d_wu, d_xn, ldx_pad, nullptr, o.bf, o.h, T, st); });
+        const float t_wn_inj = time_med([&] {
+            strata::prefill::gr_write_norm_rs_inject(in.d_R, d_bo, d_inj, HC, in.d_w, d_win, 1e-6f, in.d_rs, d_xn, d_inj_next, T, st, nullptr, ldx_pad, false);
+        });
+        const float t_chain_unfused = time_med([&] {
+            strata::prefill::gr_write_norm_rs_inject(in.d_R, d_bo, d_inj, HC, in.d_w, d_win, 1e-6f, in.d_rs, d_xn, d_inj_next, T, st, nullptr, ldx_pad, false);
+            gm.bf16(in.d_lo16, in.d_wu, d_gated, T, D, LR);
+            strata::prefill::gr_mix_r(in.d_R, in.d_rs, in.d_w, d_gated, o.mixed, o.bf, T, st, o.h);
+        });
+        const float t_chain_upmix = time_med([&] {
+            strata::prefill::gr_write_norm_rs_inject(in.d_R, d_bo, d_inj, HC, in.d_w, d_win, 1e-6f, in.d_rs, d_xn, d_inj_next, T, st, nullptr, ldx_pad, false);
+            strata::prefill::gr_upmix(in.d_lo16, in.d_wu, in.d_R, in.d_rs, in.d_w, nullptr, o.bf, o.h, T, st);
+        });
+        const float t_chain_xn16 = time_med([&] {
+            strata::prefill::gr_write_norm_rs_inject(in.d_R, d_bo, d_inj, HC, in.d_w, d_win, 1e-6f, in.d_rs, d_xn, d_inj_next, T, st, nullptr, ldx_pad, false);
+            strata::prefill::gr_upmix_xn16(in.d_lo16, in.d_wu, d_xn, ldx_pad, nullptr, o.bf, o.h, T, st);
+        });
+        std::printf("  T=%-6lld unfused %.3f ms | upmix_xn16: full %.3f (%.2fx vs upmix) / null %.3f (%.2fx vs upmix_null, %.2fx vs unfused) / pad_null %.3f ms\n",
+                    (long long) T, t_unfused, t_xn_full, t_up_full / t_xn_full, t_xn_null,
+                    t_up_null / t_xn_null, t_unfused / t_xn_null, t_xn_pad_null);
+        std::printf("  T=%-6lld wn_inj %.3f ms | chain(wn_inj+read): unfused %.3f / upmix_null %.3f (%.2fx) / xn16_null %.3f ms (%.2fx vs unfused, %.2fx vs upmix)\n",
+                    (long long) T, t_wn_inj, t_chain_unfused, t_chain_upmix, t_chain_unfused / t_chain_upmix,
+                    t_chain_xn16, t_chain_unfused / t_chain_xn16, t_chain_upmix / t_chain_xn16);
+        cudaFree(d_xn); cudaFree(d_bo); cudaFree(d_inj); cudaFree(d_inj_next); cudaFree(d_win); cudaFree(d_gated);
+    }
+#endif
     cudaFree(d_sg); cudaFree(d_wgi);
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
@@ -542,8 +612,8 @@ int main(int argc, char** argv) {
         std::printf("--bench: the hyper-connection read's up projection + mix (medians of 20 alternating runs)\n");
         for (const int64_t T : {2048, 8192, 16384}) { if (T <= Tmax) bench(gm, st, gated, T); }
 #if !defined(__HIPCC__)
-        std::printf("--bench extra (upmix_null / bf16_dot_rows)\n");
-        for (const int64_t T : {2048, 8192, 16384}) { if (T <= Tmax) bench_extra(gm, st, T); }
+        std::printf("--bench extra (upmix_null / upmix_xn16 / bf16_dot_rows)\n");
+        for (const int64_t T : {2048, 4096, 8192}) { if (T <= Tmax) bench_extra(gm, st, T); }
 #endif
     }
     cudaFree(gated);
