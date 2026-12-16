@@ -3634,9 +3634,20 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
         return;
     }
     const int32_t eid = topk_256x8_warp(logits, ids, weights);
-    const int32_t slot = (lane < 8 && eid >= 0 && eid < 256) ? res[eid] : -1;
+    int32_t slot = -1;
+    if (lane < 8) {
+        if (eid < 0 || eid >= 256) {
+            slot = -1;
+        } else {
+            slot = res[eid];
+        }
+    }
     if (__any_sync(0xffffffffu, lane < 8 && slot < 0)) {
         if (lane == 0) {
+            int32_t* start = pl + 4;
+            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            int32_t* start2 = pl + ptr_off + 4 * capx;
+            start[0] = 0; start2[0] = 0;
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
         }
@@ -3694,10 +3705,31 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     if (tk != 0) return;
 
     const int n = s_valid * 8;
+    if (n == 0) {
+        if (lane == 0) {
+            int32_t* start = pl + 4;
+            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            int32_t* start2 = pl + ptr_off + 4 * capx;
+            start[0] = 0; start2[0] = 0;
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+        }
+        return;
+    }
     const int32_t eid = (lane < n) ? s_ids[lane] : (-2 - lane);
-    const int32_t slot = (lane < n && eid >= 0 && eid < 256) ? res[eid] : -1;
+    int32_t slot = -1;
+    if (lane < n) {
+        if (eid < 0 || eid >= 256) {
+            slot = -1;
+        } else {
+            slot = res[eid];
+        }
+    }
     if (__any_sync(0xffffffffu, lane < n && slot < 0)) {
         if (lane == 0) {
+            int32_t* start = pl + 4;
+            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            int32_t* start2 = pl + ptr_off + 4 * capx;
+            start[0] = 0; start2[0] = 0;
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
         }
@@ -3799,13 +3831,21 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     int32_t slot = -1;
     if (tid < n) {
         eid = s_ids[tid];
-        slot = (eid >= 0 && eid < 256) ? res[eid] : -1;
-        if (slot < 0) s_err = 1;
-        else atomicMin(&s_first[eid], tid);
+        if (eid < 0 || eid >= 256) {
+            s_err = 1;
+        } else {
+            slot = res[eid];
+            if (slot < 0) s_err = 1;
+            else atomicMin(&s_first[eid], tid);
+        }
     }
     __syncthreads();
     if (s_err != 0) {
         if (tid == 0) {
+            int32_t* start = pl + 4;
+            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            int32_t* start2 = pl + ptr_off + 4 * capx;
+            start[0] = 0; start2[0] = 0;
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
         }
@@ -3923,13 +3963,21 @@ __global__ void __launch_bounds__(512) route_and_plan_256x8_w64_kernel(
     int32_t rank_in_grp = 0;
     if (tid < n) {
         eid = s_ids[tid];
-        const int32_t slot = (eid >= 0 && eid < 256) ? res[eid] : -1;
-        if (slot < 0) s_err = 1;
-        else rank_in_grp = atomicAdd(&s_cnt[eid], 1);
+        if (eid < 0 || eid >= 256) {
+            s_err = 1;
+        } else {
+            const int32_t slot = res[eid];
+            if (slot < 0) s_err = 1;
+            else rank_in_grp = atomicAdd(&s_cnt[eid], 1);
+        }
     }
     __syncthreads();
     if (s_err != 0) {
         if (tid == 0) {
+            int32_t* start = pl + 4;
+            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            int32_t* start2 = pl + ptr_off + 4 * capx;
+            start[0] = 0; start2[0] = 0;
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
         }

@@ -2809,13 +2809,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                                max_steps == std::min(max_t_ - 1, max_drafts_))
                                   ? (cp ? chain_exec_c_[T] : chain_exec_[T])
                                   : nullptr;
-#ifdef STRATA_Q4_OPT
-        if (cex == nullptr && min_p <= 0.0f && strata::core::qwen4_graph_collapse_enabled() &&
-            T >= 1 && T <= 8 && max_steps >= 1 && max_steps <= 8) {
-            cex = get_or_capture_chain_nout(T, max_steps, cp, err);
-            if (cex == nullptr && !err.empty()) return false;
-        }
-#endif
         if (cex != nullptr) {
             if (cudaGraphLaunch(cex, cs_) != cudaSuccess) {
                 err = std::string("mtp draft chain: ") + cudaGetErrorString(cudaGetLastError());
@@ -3152,24 +3145,8 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     chain_early_ = std::max(0, std::min(n_early, n_out));
     bool ok = false;
     cudaGraphExec_t cex = cp ? chain_exec_c_[launch_T] : chain_exec_[launch_T];
-#ifdef STRATA_Q4_OPT
-    bool collapsed_cex = false;
-    if (chain_early_ == 0 && strata::core::qwen4_graph_collapse_enabled() &&
-        launch_T >= 1 && launch_T <= 8 && n_out >= 1 && n_out <= 8) {
-        if (n_out == std::min(max_t_ - 1, max_drafts_) && cex != nullptr) {
-            collapsed_cex = true;
-        } else {
-            cex = get_or_capture_chain_nout(launch_T, n_out, cp, err);
-            if (cex == nullptr && !err.empty()) return false;
-            collapsed_cex = (cex != nullptr);
-        }
-    }
-    if ((collapsed_cex || (chain_early_ == 0 && n_out == std::min(max_t_ - 1, max_drafts_))) && cex != nullptr) {
-        ok = cudaGraphLaunch(cex, cs_) == cudaSuccess;
-#else
     if (chain_early_ == 0 && n_out == std::min(max_t_ - 1, max_drafts_) && cex != nullptr) {
         ok = cudaGraphLaunch(cex, cs_) == cudaSuccess;
-#endif
     } else {
         ok = cudaGraphLaunch(cp ? round_exec_c_[launch_T] : round_exec_[launch_T], cs_) == cudaSuccess;
         if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;

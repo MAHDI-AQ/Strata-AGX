@@ -81,58 +81,144 @@ inline bool qwen4_nvml_device_free_bytes(int dev, uint64_t& out_free) {
 #endif
 }
 
-/// Accounts boot graph-prewarm VRAM consumption on `dev` so prefill W8 parity thresholds stay aligned
-/// with baseline (`STRATA_QWEN4_BATCH_GROUP_GRAPHS=0`). Syncs before sampling, runs a one-shot 1 MiB
-/// slab-flush probe before sampling `fb1` so any sub-2 MiB CUDA allocator overhang is captured inside
-/// the guard, and cross-checks against one-shot NVML `nvmlDeviceGetMemoryInfo` (`max(cuda, nvml)`).
+inline int& qwen4_prewarm_vram_guard_depth() noexcept {
+    static thread_local int depth = 0;
+    return depth;
+}
+
+/// Accounts boot prewarm VRAM consumption across either a single device (`device >= 0`) or ALL active
+/// CUDA devices (`device == -1`; pass `device == -2` for a disabled no-op guard) so prefill W8/W8I8/W16
+/// promotion thresholds stay bit-identical to baseline (`STRATA_QWEN4_BATCH_GROUP_GRAPHS=0`).
+/// Always switches via `cudaSetDevice(d)` and restores the caller's device before returning.
+/// Nesting-safe: only the outermost guard adds to `qwen4_boot_prewarm_vram_bytes` (zero double-counting),
+/// while inner per-stage guards still populate their own `delta`/`cuda_delta`/`nvml_delta` for logging.
 struct PrewarmVramGuard {
+    static constexpr int kMaxDevs = 16;
+
     int dev = 0;
-    size_t fb0 = 0;
-    uint64_t nvml0 = 0;
-    bool have_cuda0 = false;
-    bool have_nvml0 = false;
+    int dev_count = 0;
+    int devs[kMaxDevs]{};
+    size_t fb0[kMaxDevs]{};
+    uint64_t nvml0[kMaxDevs]{};
+    bool have_cuda0[kMaxDevs]{};
+    bool have_nvml0[kMaxDevs]{};
+    bool slab_flush = true;
+    bool owns_accounting = false;
     bool active = false;
+    uint64_t dev_cuda_delta[kMaxDevs]{};
+    uint64_t dev_nvml_delta[kMaxDevs]{};
+    uint64_t dev_delta[kMaxDevs]{};
     uint64_t cuda_delta = 0;
     uint64_t nvml_delta = 0;
     uint64_t delta = 0;
 
-    explicit PrewarmVramGuard(int device) : dev(device), active(true) {
-        if (cudaDeviceSynchronize() != cudaSuccess) (void) cudaGetLastError();
-        size_t tb0 = 0;
-        have_cuda0 = (cudaMemGetInfo(&fb0, &tb0) == cudaSuccess);
-        if (!have_cuda0) (void) cudaGetLastError();
-        have_nvml0 = qwen4_nvml_device_free_bytes(dev, nvml0);
-        active = have_cuda0 || have_nvml0;
+    explicit PrewarmVramGuard(int device = -1, bool enable_slab_flush = true)
+        : dev(device >= 0 ? device : 0), slab_flush(enable_slab_flush) {
+        if (device == -2) return;  // explicitly disabled no-op guard
+
+        int saved_dev = -1;
+        const bool have_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
+        if (!have_saved) (void) cudaGetLastError();
+
+        if (device < 0) {
+            int n_dev = 0;
+            if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev > 0) {
+                dev_count = std::min(n_dev, kMaxDevs);
+                for (int i = 0; i < dev_count; ++i) devs[i] = i;
+            } else {
+                (void) cudaGetLastError();
+            }
+        } else if (device < kMaxDevs) {
+            dev_count = 1;
+            devs[0] = device;
+        }
+
+        for (int i = 0; i < dev_count; ++i) {
+            const int d = devs[i];
+            if (cudaSetDevice(d) != cudaSuccess) {
+                (void) cudaGetLastError();
+                continue;
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) (void) cudaGetLastError();
+            size_t tb0 = 0;
+            have_cuda0[i] = (cudaMemGetInfo(&fb0[i], &tb0) == cudaSuccess);
+            if (!have_cuda0[i]) (void) cudaGetLastError();
+            have_nvml0[i] = qwen4_nvml_device_free_bytes(d, nvml0[i]);
+            if (have_cuda0[i] || have_nvml0[i]) active = true;
+        }
+
+        if (have_saved && saved_dev >= 0) {
+            if (cudaSetDevice(saved_dev) != cudaSuccess) (void) cudaGetLastError();
+        }
+
+        if (active) {
+            owns_accounting = (qwen4_prewarm_vram_guard_depth() == 0);
+            if (owns_accounting) ++qwen4_prewarm_vram_guard_depth();
+        }
     }
+
+    PrewarmVramGuard(const PrewarmVramGuard&) = delete;
+    PrewarmVramGuard& operator=(const PrewarmVramGuard&) = delete;
 
     void record() {
         if (!active) return;
         active = false;
-        if (cudaDeviceSynchronize() != cudaSuccess) (void) cudaGetLastError();
-        void* probe = nullptr;
-        if (cudaMalloc(&probe, 1ULL << 20) == cudaSuccess) {
-            (void) cudaFree(probe);
-        } else {
-            (void) cudaGetLastError();
-        }
-        if (cudaDeviceSynchronize() != cudaSuccess) (void) cudaGetLastError();
-        if (have_cuda0) {
-            size_t fb1 = 0, tb1 = 0;
-            if (cudaMemGetInfo(&fb1, &tb1) == cudaSuccess) {
-                if (fb0 > fb1) cuda_delta = static_cast<uint64_t>(fb0 - fb1);
-            } else {
+
+        int saved_dev = -1;
+        const bool have_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
+        if (!have_saved) (void) cudaGetLastError();
+
+        cuda_delta = 0;
+        nvml_delta = 0;
+        delta = 0;
+
+        for (int i = 0; i < dev_count; ++i) {
+            if (!have_cuda0[i] && !have_nvml0[i]) continue;
+            const int d = devs[i];
+            if (cudaSetDevice(d) != cudaSuccess) {
                 (void) cudaGetLastError();
+                continue;
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) (void) cudaGetLastError();
+            if (owns_accounting && slab_flush) {
+                void* probe = nullptr;
+                if (cudaMalloc(&probe, 1ULL << 20) == cudaSuccess) {
+                    (void) cudaFree(probe);
+                } else {
+                    (void) cudaGetLastError();
+                }
+                if (cudaDeviceSynchronize() != cudaSuccess) (void) cudaGetLastError();
+            }
+            if (have_cuda0[i]) {
+                size_t fb1 = 0, tb1 = 0;
+                if (cudaMemGetInfo(&fb1, &tb1) == cudaSuccess) {
+                    if (fb0[i] > fb1) dev_cuda_delta[d] = static_cast<uint64_t>(fb0[i] - fb1);
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (have_nvml0[i]) {
+                uint64_t nvml1 = 0;
+                if (qwen4_nvml_device_free_bytes(d, nvml1) && nvml0[i] > nvml1) {
+                    dev_nvml_delta[d] = nvml0[i] - nvml1;
+                }
+            }
+            dev_delta[d] = std::max(dev_cuda_delta[d], dev_nvml_delta[d]);
+            cuda_delta += dev_cuda_delta[d];
+            nvml_delta += dev_nvml_delta[d];
+            delta += dev_delta[d];
+            if (owns_accounting && dev_delta[d] > 0) {
+                strata::core::qwen4_add_boot_prewarm_vram_bytes(d, dev_delta[d]);
             }
         }
-        if (have_nvml0) {
-            uint64_t nvml1 = 0;
-            if (qwen4_nvml_device_free_bytes(dev, nvml1) && nvml0 > nvml1) {
-                nvml_delta = nvml0 - nvml1;
-            }
+
+        if (have_saved && saved_dev >= 0) {
+            if (cudaSetDevice(saved_dev) != cudaSuccess) (void) cudaGetLastError();
         }
-        delta = std::max(cuda_delta, nvml_delta);
-        if (delta > 0) {
-            strata::core::qwen4_add_boot_prewarm_vram_bytes(dev, delta);
+
+        if (owns_accounting) {
+            owns_accounting = false;
+            if (qwen4_prewarm_vram_guard_depth() > 0) --qwen4_prewarm_vram_guard_depth();
         }
     }
 

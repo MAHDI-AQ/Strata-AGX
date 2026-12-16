@@ -113,6 +113,16 @@ public:
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
+#ifdef STRATA_Q4_OPT
+    static bool graph_key_collapse_env_on() noexcept {
+        if (graph_key_collapse_test_override_ >= 0) return graph_key_collapse_test_override_ != 0;
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_GRAPH_KEY_COLLAPSE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+#endif
     static bool graph_key_collapse_on() noexcept {
         if (graph_key_collapse_test_override_ >= 0) return graph_key_collapse_test_override_ != 0;
         static const bool on = [] {
@@ -461,13 +471,8 @@ public:
                            std::string& err);
     /// Queue the commit of that window's accepted prefixes on this stage's stream (no host wait): `keep` per slot ID,
     /// 1..the slot's rows.  `rows`, `S`, `hbase`, `tokens` and `pos` are the window's, as batch_launch_rows got them.
-#ifdef STRATA_Q4_OPT
-    bool batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
-                           const int64_t* pos, std::string& err, bool allow_defer = true);
-#else
     bool batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                            const int64_t* pos, std::string& err);
-#endif
 #ifdef STRATA_Q4_OPT
     /// Flush any deferred commit piggybacked by STRATA_QWEN4_GRAPH_COLLAPSE=1 onto cs_.
     bool flush_pending_commit(std::string& err);

@@ -6880,6 +6880,13 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_bias_dev_.assign(slots.size(), nullptr);
     slot_tail_.assign(slots.size(), {});
     if (graph_key_collapse_on()) {
+#ifdef STRATA_Q4_OPT
+        // Only account init_slots collapse buffers when BGG=1 is the sole reason graph_key_collapse_on() is active;
+        // when STRATA_GRAPH_KEY_COLLAPSE=1 is already on in baseline, these allocations match baseline 1:1.
+        const bool bgg_only_collapse_alloc =
+            strata::core::qwen4_batch_group_graphs_enabled() && !graph_key_collapse_env_on();
+        strata::core::PrewarmVramGuard init_bgg_guard(bgg_only_collapse_alloc ? -1 : -2, /*enable_slab_flush=*/false);
+#endif
         if (d_batch_step_meta_) { cudaFree(d_batch_step_meta_); d_batch_step_meta_ = nullptr; }
 #ifdef STRATA_Q4_OPT
         if ((h_meta_ring_ || h_commit_meta_ring_) && cs_) (void) cudaStreamSynchronize(cs_);
@@ -7135,7 +7142,6 @@ bool Verifier::flush_pending_commit(std::string& err) {
     const auto it = dcommit_bm_.find(pending_dcommit_pkey_);
     if (it == dcommit_bm_.end() || it->second == nullptr) {
         pending_dcommit_ = false;
-        pending_dcommit_nrejects_ = 0;
         err = "verify: flush pending deferred commit without captured commit graph";
         return false;
     }
@@ -7146,7 +7152,6 @@ bool Verifier::flush_pending_commit(std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (cudaMemcpyAsync(d_commit_meta_, &h_commit_meta_ring_[cslot], sizeof(strata::kernels::BatchCommitMeta),
                         cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-        pending_dcommit_nrejects_ = 0;
         err = "verify: flush pending commit metadata copy failed";
         return false;
     }
@@ -7234,7 +7239,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, s
             fp16_p = slots_[0]->qsa_states[(size_t) qsa0].idx_pooled_fp16;
             mc_ref = slots_[0]->qsa_states[(size_t) qsa0].max_cells;
         }
-        const int cap_runs = std::max(1, std::min<int>(std::min<int>(b_group_max_, (int) slots_.size()), kBatchMaxRuns));
+        const int cap_runs = std::max(1, std::min<int>((int) slots_.size(), kBatchMaxRuns));
         const int n_max_commit = std::min<int>((int) max_t_, kVerifyLongT);
         try {
             copy_i32_from_mapped(commitd_, m_commitd_, (int64_t) slots_.size() * CB, cs_);
@@ -7242,9 +7247,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, s
                 if (!gdn_commit_layers_meta(d_commit_meta_, d_slot_gdn_table_, n_slots_table_, n_gdn_stage_, gdn0,
                                             R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
                                             (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_,
-                                            (d_gdn_t2_alt_pool_ != nullptr && d_gdn_t2_parity_pool_ != nullptr)
-                                                ? 2
-                                                : (strata::core::q4_gdn_inline_commit() ? 1 : 0),
+                                            strata::core::q4_gdn_inline_commit(),
                                             strata::core::q4_gdn_state_bf16_enabled())) {
                     rerr = "verify: graph collapse head commit requires gdn_commit_layers_meta";
                     ok = false;
@@ -8048,19 +8051,12 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     cudaError_t le = cudaSuccess;
     if (q4_graph_collapse_enabled()) {
         if (use_collapsed_batch_key(rows, S) && d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr) {
-            if (pending_dcommit_ && qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
-                // Frontier reject cleansing zeroes idx_tail[L_acc % idx_block ..) and KV [L_acc .. L_draft),
-                // so it must execute strictly after the deferred commit completes and strictly before the
-                // next window's record_window writes new KV cells starting at L_acc.
-                if (!flush_pending_commit(err)) return false;
-            }
             const int cslot = cmeta_ring_idx_;
             cmeta_ring_idx_ = (cmeta_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
             strata::kernels::BatchCommitMeta& cm = h_commit_meta_ring_[cslot];
             if (pending_dcommit_) {
                 cm = pending_dcommit_meta_;
                 pending_dcommit_ = false;
-                pending_dcommit_nrejects_ = 0;
             } else {
                 cm = {};
                 cm.n_runs = 0;
@@ -8108,13 +8104,8 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     return true;
 }
 
-#ifdef STRATA_Q4_OPT
-bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
-                                 const int64_t* pos, std::string& err, bool allow_defer) {
-#else
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                                  const int64_t* pos, std::string& err) {
-#endif
     const OnDevice on_device(device_);
 #ifdef STRATA_Q4_OPT
     const auto key = bkey(rows, S, hbase, true);
@@ -8131,7 +8122,7 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
     const int64_t CB = 2 + max_t_;
 #ifdef STRATA_Q4_OPT
-    if (allow_defer && q4_graph_collapse_enabled() && use_collapsed_batch_key(rows, S) &&
+    if (q4_graph_collapse_enabled() && use_collapsed_batch_key(rows, S) &&
         d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr) {
         if (pending_dcommit_) {
             bool overlap = false;
@@ -8186,19 +8177,7 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
             }
         return true;
     }
-    if (pending_dcommit_) {
-        bool overlap = false;
-        for (int t = 0; t < S && !overlap; ++t) {
-            for (int r = 0; r < pending_dcommit_meta_.n_runs; ++r) {
-                if (pending_dcommit_meta_.run_slot[r] == rows[t]) { overlap = true; break; }
-            }
-        }
-        if (!flush_pending_commit(err)) return false;
-        if (overlap && cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = "verify: pending commit overlap sync failed";
-            return false;
-        }
-    }
+    if (pending_dcommit_ && !flush_pending_commit(err)) return false;
 #endif
     // Each slot's accepted prefix.  The graph reads it from mapped memory when it runs; this slot's entry is written
     // again only at its next verdict, which comes after its next window has passed this stage - behind this commit.
@@ -8216,6 +8195,9 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
         const int cslot = cmeta_ring_idx_;
         cmeta_ring_idx_ = (cmeta_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
         strata::kernels::BatchCommitMeta& cm = h_commit_meta_ring_[cslot];
+#ifdef STRATA_Q4_OPT
+        cm = {};
+#endif
         cm.hbase = hbase;
         cm.active_S = S;
         int nr = 0;
@@ -9327,6 +9309,7 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
 #ifdef STRATA_Q4_OPT
         if (use_collapsed_commit_batch(last_rows_, S)) {
+            // capture_commit_batch reads 0-based window buffers (qkv_L_, idx_raw_L_, hist_snap_; stride MT), not dc_*.
             if (!upload_commit_meta_for_rows(last_rows_, S, 0, err)) return false;
         }
         const cudaError_t le = cudaGraphLaunch(commit_bm_[commit_bkey(last_rows_, S, row_base_)], cs_);
@@ -9895,6 +9878,7 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     if (le == cudaSuccess && commit_graph != nullptr) {   // (else the window has kept its rows itself)
 #ifdef STRATA_Q4_OPT
         if (use_collapsed_commit_batch(rows, S)) {
+            // capture_commit_batch reads 0-based window buffers (qkv_L_, idx_raw_L_, hist_snap_; stride MT), not dc_*.
             if (!upload_commit_meta_for_rows(rows, S, 0, err)) return false;
         }
 #endif
