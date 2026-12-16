@@ -3828,6 +3828,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
     bm_max_t_ = cap_m;
 #ifdef STRATA_Q4_OPT
     if (strata::core::qwen4_batch_group_graphs_enabled() && (st_.kv_q4 || st_.kv_int8) && bm_attn_scratch_ != nullptr) {
+        strata::core::PrewarmVramGuard sentinel_vram_guard(device_, /*enable_slab_flush=*/false);
         const size_t n_ring = (size_t) strata::kernels::kMetaRingSlots;
         const size_t qsa_ring_elems = n_ring * (size_t) (2 * strata::kernels::kMtpBatchMaxM);
         const unsigned int pflags = cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0);

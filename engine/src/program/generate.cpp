@@ -18847,11 +18847,39 @@ int main(int argc, char** argv) {
         }
 #endif
         if (strata::core::boot_weight_crc_enabled()) {
+#ifdef STRATA_Q4_OPT
+            // When BGG=1 prewarm depleted a CUDA driver 2-MiB internal slab without crossing the
+            // 2-MiB RM boundary inside all_prewarm_guard, boot_weight_crc's fresh-stream kernel
+            // launch + small cudaMalloc commits that latent 2-MiB slab here (whereas BGG=0 takes 0 MiB).
+            // Capture at most 1 RM slab (2 MiB/GPU) when BGG=1 so prewarm_credit matches boot nvidia-smi 1:1.
+            strata::core::PrewarmVramGuard crc_slab_guard(
+                strata::core::qwen4_batch_group_graphs_enabled() ? -1 : -2,
+                /*enable_slab_flush=*/false,
+                /*max_credit_per_device=*/2ULL << 20);
+#endif
             std::string crc_err;
             if (!strata::core::boot_weight_crc_verify_all(crc_err)) {
                 std::fprintf(stderr, "strata generate: %s\n", crc_err.c_str());
                 return 1;
             }
+#ifdef STRATA_Q4_OPT
+            crc_slab_guard.record();
+            if (strata::core::qwen4_batch_group_graphs_enabled()) {
+                for (int i = 0; i < crc_slab_guard.dev_count; ++i) {
+                    const int d = crc_slab_guard.devs[i];
+                    if (crc_slab_guard.dev_delta[d] > 0) {
+                        std::fprintf(stderr,
+                                     "[PREWARM-VRAM] dev=%d post_crc_slab_delta=%.1f MiB credited=%.1f MiB total_credit=%.1f MiB (cuda=%.1f MiB, nvml=%.1f MiB)\n",
+                                     d,
+                                     (double) crc_slab_guard.dev_delta[d] / 1048576.0,
+                                     (double) crc_slab_guard.dev_credit[d] / 1048576.0,
+                                     (double) strata::core::qwen4_boot_prewarm_vram_bytes(d) / 1048576.0,
+                                     (double) crc_slab_guard.dev_cuda_delta[d] / 1048576.0,
+                                     (double) crc_slab_guard.dev_nvml_delta[d] / 1048576.0);
+                    }
+                }
+            }
+#endif
         }
 #if !defined(_WIN32)
         static const bool drop_startup_mmap_on = [] {

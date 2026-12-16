@@ -3795,9 +3795,39 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 }
 
+#ifdef STRATA_Q4_OPT
+void Gemm::log_cache_summary_once() {
+    if (gemm_cache_logged_ || dev_ < 0 || !gemm_native_seen_) return;
+    gemm_cache_logged_ = true;
+    int saved_dev = -1;
+    const bool have_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
+    if (!have_saved) (void) cudaGetLastError();
+    if (cudaSetDevice(dev_) != cudaSuccess) (void) cudaGetLastError();
+    size_t fb = 0, tb = 0;
+    if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) (void) cudaGetLastError();
+    if (have_saved && saved_dev >= 0 && saved_dev != dev_) {
+        if (cudaSetDevice(saved_dev) != cudaSuccess) (void) cudaGetLastError();
+    }
+    const size_t pc = strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
+    std::fprintf(stderr,
+        "[GEMM-CACHE] dev=%d w8_bytes=%lld w8_n=%zu w8i_bytes=%lld w16_bytes=%lld fb=%lldMiB prewarm=%lldMiB fb_eff=%lldMiB\n",
+        dev_, (long long) w8_used_, w8_.size(),
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        (long long) w8i_used_,
+#else
+        0ll,
+#endif
+        (long long) w16_used_, (long long) (fb >> 20),
+        (long long) (pc >> 20), (long long) ((fb + pc) >> 20));
+}
+#endif
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx, const float* act_amax, bool reuse_x8,
                   PrefillFp8Activation* act_ticket) {
+#ifdef STRATA_Q4_OPT
+    gemm_native_seen_ = true;
+#endif
     if (gdn_qkvz_on()) fp8_image_ready_ = false;
     (void) reuse_x8;
 #ifdef STRATA_USE_HIP
@@ -4177,19 +4207,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         w8_safe_mode, dev_, (long long) (effective_reserve >> 20),
                         (long long) (fb >> 20), (long long) (fb_eff >> 20), (long long) (w8_used_ >> 20),
                         (long long) (parity_kW8 >> 20), (long long) (prewarm_credit >> 20));
-                    if (!gemm_cache_logged_) {
-                        gemm_cache_logged_ = true;
-                        std::fprintf(stderr,
-                            "[GEMM-CACHE] dev=%d w8_bytes=%lld w8_n=%zu w8i_bytes=%lld w16_bytes=%lld fb=%lldMiB prewarm=%lldMiB fb_eff=%lldMiB\n",
-                            dev_, (long long) w8_used_, w8_.size(),
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-                            (long long) w8i_used_,
-#else
-                            0ll,
-#endif
-                            (long long) w16_used_, (long long) (fb >> 20),
-                            (long long) (prewarm_credit >> 20), (long long) (fb_eff >> 20));
-                    }
                 }
                 if (w8_skip_safe) {
                     // Filtered out of E4M3 in unlocked band: do NOT freeze w8_budget_.
@@ -4334,19 +4351,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         if (w8_used_ > 0) {
 #ifdef STRATA_Q4_OPT
                             w8_budget_ = (w8_safe_mode > 0) ? (w8_used_ + q4_w16_acct) : w8_used_;
-                            if (!gemm_cache_logged_) {
-                                gemm_cache_logged_ = true;
-                                std::fprintf(stderr,
-                                    "[GEMM-CACHE] dev=%d w8_bytes=%lld w8_n=%zu w8i_bytes=%lld w16_bytes=%lld fb=%lldMiB prewarm=%lldMiB fb_eff=%lldMiB\n",
-                                    dev_, (long long) w8_used_, w8_.size(),
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-                                    (long long) w8i_used_,
-#else
-                                    0ll,
-#endif
-                                    (long long) w16_used_, (long long) (fb >> 20),
-                                    (long long) (prewarm_credit >> 20), (long long) (fb_eff >> 20));
-                            }
 #else
                             w8_budget_ = w8_used_;
 #endif
@@ -4356,24 +4360,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 }
             }
         }
-#ifdef STRATA_Q4_OPT
-        if (!gemm_cache_logged_ && cw8 == nullptr && w8_used_ > 0 && q4_cache_used + total_bytes > w8_budget_) {
-            gemm_cache_logged_ = true;
-            size_t fb_log = 0, tb_log = 0;
-            if (cudaMemGetInfo(&fb_log, &tb_log) != cudaSuccess) (void) cudaGetLastError();
-            const size_t pc_log = strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
-            std::fprintf(stderr,
-                "[GEMM-CACHE] dev=%d w8_bytes=%lld w8_n=%zu w8i_bytes=%lld w16_bytes=%lld fb=%lldMiB prewarm=%lldMiB fb_eff=%lldMiB\n",
-                dev_, (long long) w8_used_, w8_.size(),
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-                (long long) w8i_used_,
-#else
-                0ll,
-#endif
-                (long long) w16_used_, (long long) (fb_log >> 20),
-                (long long) (pc_log >> 20), (long long) ((fb_log + pc_log) >> 20));
-        }
-#endif
         static const bool pad_small_t_env = [] {
             const char* v = std::getenv("STRATA_PF_FP8_PAD_SMALL_T");
             return v != nullptr && v[0] == '1' && v[1] == '\0';

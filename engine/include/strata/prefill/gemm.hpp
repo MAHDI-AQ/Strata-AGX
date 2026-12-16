@@ -132,6 +132,10 @@ public:
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0, const float* act_amax = nullptr,
                 bool reuse_x8 = false, PrefillFp8Activation* act_ticket = nullptr);
+#ifdef STRATA_Q4_OPT
+    /// Log concise final per-GPU W8/W8I8/W16 cache state once unconditionally after the first prefill pass completes.
+    void log_cache_summary_once();
+#endif
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
@@ -220,6 +224,7 @@ private:
     bool w8_safe_logged_ = false;
     bool w16_zone2_frozen_ = false;
     bool gemm_cache_logged_ = false;
+    bool gemm_native_seen_ = false;
 #if !defined(STRATA_USE_HIP)
     std::vector<void*> retired_ptrs_;
     uint16_t* req8_scratch_ = nullptr;

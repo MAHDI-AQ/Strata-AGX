@@ -701,7 +701,21 @@ void test_prewarm_vram_guard() {
         }
         check(strata::core::qwen4_boot_prewarm_vram_bytes(dev) == prev_noop,
               "disabled PrewarmVramGuard(-2) leaves global credit unchanged");
-        std::printf("  [PASS] test_prewarm_vram_guard multi-dev + nested + noop\n");
+        // Verify max_credit_per_device cap (e.g. 2 MiB RM slab cap for post-CRC guard)
+        void* d_buf3 = nullptr;
+        const uint64_t prev_cap = strata::core::qwen4_boot_prewarm_vram_bytes(dev);
+        {
+            strata::core::PrewarmVramGuard capped(dev, /*enable_slab_flush=*/false, /*max_credit_per_device=*/2ULL << 20);
+            CK_CUDA(cudaMalloc(&d_buf3, 8ULL << 20));
+            CK_CUDA(cudaMemset(d_buf3, 0, 8ULL << 20));
+            capped.record();
+            check(capped.dev_delta[dev] >= (8ULL << 20), "capped guard still reports raw >= 8 MiB dev_delta");
+            check(capped.dev_credit[dev] == (2ULL << 20), "capped guard clamps dev_credit to 2 MiB");
+            check(strata::core::qwen4_boot_prewarm_vram_bytes(dev) == prev_cap + (2ULL << 20),
+                  "capped guard adds clamped 2 MiB credit to global total");
+        }
+        if (d_buf3) CK_CUDA(cudaFree(d_buf3));
+        std::printf("  [PASS] test_prewarm_vram_guard multi-dev + nested + noop + cap\n");
     }
     if (d_buf2) CK_CUDA(cudaFree(d_buf2));
     CK_CUDA(cudaFree(d_buf));
