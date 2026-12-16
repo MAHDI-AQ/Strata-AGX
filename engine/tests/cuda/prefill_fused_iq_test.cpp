@@ -1259,6 +1259,63 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
                     if (!any_changed) {
                         throw std::runtime_error(std::string(pr.name) + ": ASYNC_PIPE=1 cache-invalidation mutation had no effect!");
                     }
+                    // Verify omitting q4_f16a_set_tokens (g_q4_f16a_tokens == 0) does NOT enter f16a_mode == 7 or overwrite xa:
+                    {
+                        const size_t xa_bytes = fused::act_bytes(T, N);
+                        constexpr uint8_t kSentinel = 0x5Au;
+                        ck(cudaMemsetAsync(fb.xa.p, (int) kSentinel, xa_bytes, s), "sentinel xa");
+                        ck(cudaMemsetAsync(fb.dm.p, 0, (size_t) rows * (size_t) N * 4, s), "zero dm no-tok");
+                        set_env_s("STRATA_QWEN4_PF_F16A_OPT", "1");
+                        set_env_s("STRATA_QWEN4_PF_F16A_FAST", "2");
+                        set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "1");
+                        fused::p1a_input(x16_buf.p, h16_bytes);
+                        // Intentionally omit fused::q4_f16a_set_tokens(T) so g_q4_f16a_tokens stays 0.
+                        for (int e0 = 0; e0 < E; e0 += fused::kBatchRoom) {
+                            fused::WideBatch wb;
+                            wb.e0 = e0;
+                            wb.e1 = std::min(E, e0 + fused::kBatchRoom);
+                            for (int e = wb.e0; e < wb.e1; ++e) wb.blob[e - wb.e0] = blob_ptrs[(size_t) e];
+                            fused::experts_native(wb, ng, E, rows, fb.scratch.p, fb.xa.p, fb.src.as<int32_t>(), ha16.p, fb.dm.as<float>(), s);
+                        }
+                        fused::p1a_input(nullptr, 0);
+                        ck(cudaStreamSynchronize(s), "sync no-tok");
+                        std::vector<uint8_t> xa_after(xa_bytes);
+                        ck(cudaMemcpy(xa_after.data(), fb.xa.p, xa_bytes, cudaMemcpyDeviceToHost), "d2h xa no-tok");
+                        for (size_t i = 0; i < xa_bytes; ++i) {
+                            if (xa_after[i] != kSentinel) {
+                                throw std::runtime_error(std::string(pr.name) + ": ASYNC_PIPE=1 overwrote xa despite omitted q4_f16a_set_tokens!");
+                            }
+                        }
+                        std::vector<float> got_no_tok((size_t) rows * (size_t) N);
+                        ck(cudaMemcpy(got_no_tok.data(), fb.dm.p, got_no_tok.size() * 4, cudaMemcpyDeviceToHost), "d2h dm no-tok");
+                        for (size_t i = 0; i < got_f2_mut.size(); ++i) {
+                            uint32_t a, b;
+                            std::memcpy(&a, &got_f2_mut[i], 4);
+                            std::memcpy(&b, &got_no_tok[i], 4);
+                            if (a != b) {
+                                throw std::runtime_error(std::string(pr.name) + ": ASYNC_PIPE=1 fallback without q4_f16a_set_tokens mismatched FAST=2!");
+                            }
+                        }
+                        // Control: when async pipe is eligible and q4_f16a_set_tokens(T) IS set, f16a_mode == 7 MUST write E4M3 into xa:
+                        const bool async_eligible = fused::q4_f16a_will_use_async(ng.gu_type, ng.d_type, rows, h16_bytes, x16_buf.p, fb.xa.p);
+                        const std::vector<float> got_with_tok = run_mode("1", "2", "1");
+                        ck(cudaMemcpy(xa_after.data(), fb.xa.p, xa_bytes, cudaMemcpyDeviceToHost), "d2h xa with-tok");
+                        bool xa_written = false;
+                        for (size_t i = 0; i < xa_bytes; ++i) {
+                            if (xa_after[i] != kSentinel) { xa_written = true; break; }
+                        }
+                        if (async_eligible && !xa_written) {
+                            throw std::runtime_error(std::string(pr.name) + ": ASYNC_PIPE=1 control with q4_f16a_set_tokens did not write E4M3 to xa!");
+                        }
+                        for (size_t i = 0; i < got_f2_mut.size(); ++i) {
+                            uint32_t a, b;
+                            std::memcpy(&a, &got_f2_mut[i], 4);
+                            std::memcpy(&b, &got_with_tok[i], 4);
+                            if (a != b) {
+                                throw std::runtime_error(std::string(pr.name) + ": ASYNC_PIPE=1 control with q4_f16a_set_tokens mismatched FAST=2!");
+                            }
+                        }
+                    }
                 }
 #endif
             }
