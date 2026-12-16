@@ -231,6 +231,10 @@ void experts_native(const WideBatch&, const NativeGeom&, int, int64_t, const voi
 void set_down_rotation(bool, const float*) {}
 bool p1a_wanted() { return false; }
 void p1a_input(const void*, size_t) {}
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+void q4_f16a_set_tokens(int64_t) {}
+bool q4_f16a_will_use_async(int, int, int64_t, size_t, const void*, const void*) { return false; }
+#endif
 bool p1a_used() { return false; }
 bool p1a_takes_pair(int, int) { return false; }
 bool h11p_wanted() { return false; }
@@ -8443,12 +8447,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         else if (fused_nat && had_gu) {   // (a folded trellis gate/up: its input rotated, as the MMQ path's xsrc = m.Xr)
                             strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
                             fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        } else if (fused_nat) {
+                            const auto& f_q4 = lay.fmt[(size_t) l];
+                            if (had_d || !fused::q4_f16a_will_use_async(f_q4.gu_type, f_q4.d_type, T * K, m.H_bytes, m.mixed_h, m.Xq))
+                                fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                        }
+#else
                         } else if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+#endif
                         else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                         // (a folded trellis down: H rotated inside experts_native; off again after the layer's launches)
                         if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
                         // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (fused_nat && !fp4_nat && !fp8_nat && !had_gu) fused::q4_f16a_set_tokens(T);
+#endif
                         bool p1a_layer = false;
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
@@ -10064,6 +10079,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 fused::want_dm_f16(false);
                                 // Expose FP16 layer inputs (m.mixed_h) to native_h11p_kernel (STRATA_PF_F16=2) on staged partial-cache discrete gfx11
                                 fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                if (!had_gu) fused::q4_f16a_set_tokens(T);
+#endif
                                 // the layer's tables (group_bounds, before the walk) and rows: the batch's experts are local indices of them
                                 if (fz_fp4) fp4_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 else fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
@@ -13992,10 +14010,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             for (int64_t t_off = 0; t_off < Sn; t_off += m.T) {
                 const int64_t slice_T = std::min(m.T, Sn - t_off);
                 pt.mark(kPfGather, cs);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const uint16_t* lm_x16 = lb.mixed_h != nullptr ? (lb.mixed_h + t_off * N) : nullptr;
+                if (!fused::q4_f16a_will_use_async(f.gu_type, f.d_type, slice_T * K, m.H_bytes, lm_x16, lb.xa))
+                    fused::quantize_act_native(lb.mixed + t_off * N, slice_T, N, lb.xa, cs);
+#else
                 fused::quantize_act_native(lb.mixed + t_off * N, slice_T, N, lb.xa, cs);
+#endif
                 fused::group(lb.ids + t_off * K, slice_T * K, (int) K, (int) NEr, m.GU, m.slot_dev, m.src_dev, cs);
 #ifdef STRATA_Q4_OPT
-                fused::p1a_input(lb.mixed_h + t_off * N, m.H_bytes);
+                fused::p1a_input(lb.mixed_h != nullptr ? (lb.mixed_h + t_off * N) : nullptr, m.H_bytes);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                fused::q4_f16a_set_tokens(slice_T);
+#endif
 #endif
                 for (int32_t e = 0; e < NEr; e += per_launch) {
                     const int32_t e1 = std::min<int32_t>(e + per_launch, NEr);
@@ -14383,6 +14410,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 for (int i = 0; i < ngx; ++i) fb.blob[i] = fz_blob[i];
                 fused::want_dm_f16(false);
                 fused::p1a_input(lb.mixed_h, m.H_bytes);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                fused::q4_f16a_set_tokens(Sn);
+#endif
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 fused::p1a_input(nullptr, 0);

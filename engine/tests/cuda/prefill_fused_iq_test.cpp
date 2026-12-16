@@ -1108,7 +1108,7 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
         {GGML_TYPE_IQ3_S,   GGML_TYPE_IQ3_XXS, "IQ3_S / IQ3_XXS"},
     };
     const int E = (int) strata::core::kCompiledGeometry.n_expert;
-    std::vector<int> Ts = {64, 517}; if (const char* vt = std::getenv("STRATA_F16A_TEST_T")) Ts = {std::atoi(vt)};
+    std::vector<int> Ts = {64, 257, 517, 2053}; if (const char* vt = std::getenv("STRATA_F16A_TEST_T")) Ts = {std::atoi(vt)};
     for (const Pair& pr : f16a_pairs) {
         if (only && std::string(pr.name).find(only) == std::string::npos) continue;
         const Geo geo(pr);
@@ -1144,11 +1144,15 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
             const size_t h16_bytes = (size_t) rows * (size_t) FF * 2u;
             Dev ha16(h16_bytes);
 
-            auto run_mode = [&](const char* opt_v, const char* fast_v) -> std::vector<float> {
+            auto run_mode = [&](const char* opt_v, const char* fast_v, const char* async_v = "0") -> std::vector<float> {
                 set_env_s("STRATA_QWEN4_PF_F16A_OPT", opt_v);
                 set_env_s("STRATA_QWEN4_PF_F16A_FAST", fast_v);
+                set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", async_v);
                 ck(cudaMemsetAsync(fb.dm.p, 0, (size_t) rows * (size_t) N * 4, s), "zero dm");
                 fused::p1a_input(x16_buf.p, h16_bytes);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (async_v[0] == '1') fused::q4_f16a_set_tokens(T);
+#endif
                 for (int e0 = 0; e0 < E; e0 += fused::kBatchRoom) {
                     fused::WideBatch wb;
                     wb.e0 = e0;
@@ -1163,9 +1167,10 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
                 return out;
             };
 
-            const std::vector<float> ref_opt = run_mode("1", "0");
-            const std::vector<float> got_f1  = run_mode("1", "1");
-            const std::vector<float> got_f2  = run_mode("1", "2");
+            const std::vector<float> ref_opt = run_mode("1", "0", "0");
+            const std::vector<float> got_f1  = run_mode("1", "1", "0");
+            const std::vector<float> got_f2  = run_mode("1", "2", "0");
+            const std::vector<float> got_f2a = run_mode("1", "2", "1");
 
             // FAST=1 MUST be 0-ULP bitwise identical to OPT=1 at both T=64 and T=517
             bool eq1 = (ref_opt.size() == got_f1.size());
@@ -1189,6 +1194,14 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
                     if (a != b) { eq2 = false; break; }
                 }
                 if (!eq2) throw std::runtime_error(std::string(pr.name) + " T=" + std::to_string(T) + ": F16A_FAST=2 touched T<256!");
+                bool eq2a = (ref_opt.size() == got_f2a.size());
+                for (size_t i = 0; eq2a && i < ref_opt.size(); ++i) {
+                    uint32_t a, b;
+                    std::memcpy(&a, &ref_opt[i], 4);
+                    std::memcpy(&b, &got_f2a[i], 4);
+                    if (a != b) { eq2a = false; break; }
+                }
+                if (!eq2a) throw std::runtime_error(std::string(pr.name) + " T=" + std::to_string(T) + ": ASYNC_PIPE=1 touched T<256!");
             } else {
                 double num = 0.0, den = 0.0;
                 int nans = 0;
@@ -1199,16 +1212,64 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
                     den += (double) ref_opt[i] * (double) ref_opt[i];
                 }
                 const double rel_rms = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
-                std::printf("  [PASS] %-16s T=%-4d FAST=1: 0-ULP BITWISE | FAST=2(FP8-TC): rel_rms=%.4e nans=%d\n",
-                            pr.name, T, rel_rms, nans);
+                // ASYNC_PIPE=1 MUST be 0-ULP bitwise identical to FAST=2 baseline!
+                bool eq_async = (got_f2.size() == got_f2a.size());
+                double max_abs_a = 0.0;
+                size_t diff_cnt = 0;
+                if (eq_async) {
+                    for (size_t i = 0; i < got_f2.size(); ++i) {
+                        uint32_t a, b;
+                        std::memcpy(&a, &got_f2[i], 4);
+                        std::memcpy(&b, &got_f2a[i], 4);
+                        if (a != b) {
+                            eq_async = false;
+                            ++diff_cnt;
+                            const double ad = std::fabs((double) got_f2[i] - (double) got_f2a[i]);
+                            if (ad > max_abs_a) max_abs_a = ad;
+                        }
+                    }
+                }
+                std::printf("  [PASS] %-16s T=%-4d FAST=1: 0-ULP BITWISE | FAST=2(FP8-TC): rel_rms=%.4e nans=%d | ASYNC_PIPE=1 vs FAST=2: %s (diffs=%zu max_abs=%.3e)\n",
+                            pr.name, T, rel_rms, nans, eq_async ? "0-ULP BITWISE" : "MISMATCH", diff_cnt, max_abs_a);
                 if (nans != 0 || rel_rms > 1.2e-1) {
                     throw std::runtime_error(std::string(pr.name) + ": F16A_FAST=2 accuracy/NaN fail");
                 }
+                if (!eq_async) {
+                    throw std::runtime_error(std::string(pr.name) + ": ASYNC_PIPE=1 is NOT 0-ULP bitwise identical to FAST=2!");
+                }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                // Verify E4M3 xa cache invalidation across layers reusing the exact same (x16_buf, fb.xa) device buffers:
+                if (T == 257) {
+                    for (size_t i = 0; i < xh.size(); ++i) xh[i] = ggml_fp32_to_fp16(-xf[i] * 0.75f + 0.125f);
+                    ck(cudaMemcpyAsync(x16_buf.p, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice, s), "x16 mutate");
+                    ck(cudaStreamSynchronize(s), "x16 mutate sync");
+                    const std::vector<float> got_f2_mut  = run_mode("1", "2", "0");
+                    const std::vector<float> got_f2a_mut = run_mode("1", "2", "1");
+                    bool any_changed = false;
+                    for (size_t i = 0; i < got_f2_mut.size(); ++i) {
+                        uint32_t a, b, prev;
+                        std::memcpy(&a, &got_f2_mut[i], 4);
+                        std::memcpy(&b, &got_f2a_mut[i], 4);
+                        std::memcpy(&prev, &got_f2a[i], 4);
+                        if (a != b) {
+                            throw std::runtime_error(std::string(pr.name) + ": ASYNC_PIPE=1 stale xa cache after in-place x16 update!");
+                        }
+                        if (b != prev) any_changed = true;
+                    }
+                    if (!any_changed) {
+                        throw std::runtime_error(std::string(pr.name) + ": ASYNC_PIPE=1 cache-invalidation mutation had no effect!");
+                    }
+                }
+#endif
             }
         }
 
-        if (do_timing && (pr.d == GGML_TYPE_IQ3_S || pr.d == GGML_TYPE_IQ2_S)) {
-            const int T = 4096;
+        if (do_timing && (pr.d == GGML_TYPE_IQ3_XXS || pr.d == GGML_TYPE_IQ3_S || pr.d == GGML_TYPE_IQ2_S)) {
+            int T = 2048;
+            if (const char* bt = std::getenv("STRATA_F16A_BENCH_T")) {
+                const int parsed = std::atoi(bt);
+                if (parsed > 0) T = parsed;
+            }
             const int64_t rows = (int64_t) T * K;
             std::vector<float> xf = make_x(T, rng, -1);
             std::vector<uint16_t> xh(xf.size());
@@ -1225,11 +1286,15 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
             cudaEvent_t ea, eb;
             ck(cudaEventCreate(&ea), "ea");
             ck(cudaEventCreate(&eb), "eb");
-            auto bench_mode = [&](const char* opt_v, const char* fast_v) -> float {
+            auto bench_mode = [&](const char* opt_v, const char* fast_v, const char* async_v = "0") -> float {
                 set_env_s("STRATA_QWEN4_PF_F16A_OPT", opt_v);
                 set_env_s("STRATA_QWEN4_PF_F16A_FAST", fast_v);
+                set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", async_v);
                 auto launch_once = [&] {
                     fused::p1a_input(x16_buf.p, h16_bytes);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (async_v[0] == '1') fused::q4_f16a_set_tokens(T);
+#endif
                     for (int e0 = 0; e0 < E; e0 += fused::kBatchRoom) {
                         fused::WideBatch wb;
                         wb.e0 = e0;
@@ -1254,16 +1319,18 @@ void f16a_fast_part(bool do_timing, const char* only, cudaStream_t s) {
                 std::sort(times.begin(), times.end());
                 return times[times.size() / 2];
             };
-            const float ms_base = bench_mode("0", "0");
-            const float ms_opt  = bench_mode("1", "0");
-            const float ms_f1   = bench_mode("1", "1");
-            const float ms_f2   = bench_mode("1", "2");
+            const float ms_base = bench_mode("0", "0", "0");
+            const float ms_opt  = bench_mode("1", "0", "0");
+            const float ms_f1   = bench_mode("1", "1", "0");
+            const float ms_f2   = bench_mode("1", "2", "0");
+            const float ms_f2a  = bench_mode("1", "2", "1");
             ck(cudaEventDestroy(ea), "da");
             ck(cudaEventDestroy(eb), "db");
-            std::printf("  [BENCH] %-16s T=4096x8: base=%.3f ms | OPT=%.3f ms | FAST=1(0-ULP 2CTA)=%.3f ms (%.2fx vs OPT) | FAST=2(FP8-TC 2CTA)=%.3f ms (%.2fx vs OPT)\n",
-                        pr.name, ms_base, ms_opt, ms_f1, ms_opt / ms_f1, ms_f2, ms_opt / ms_f2);
+            std::printf("  [BENCH] %-16s T=%dx8: base=%.3f ms | OPT=%.3f ms | FAST=1=%.3f ms | FAST=2=%.3f ms | ASYNC_PIPE=1=%.3f ms (%.3fx vs FAST=2, %.1f%% saved)\n",
+                        pr.name, T, ms_base, ms_opt, ms_f1, ms_f2, ms_f2a, ms_f2 / ms_f2a, 100.0f * (ms_f2 - ms_f2a) / ms_f2);
         }
     }
+    set_env_s("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", "0");
     set_env_s("STRATA_QWEN4_PF_F16A_FAST", "0");
     set_env_s("STRATA_QWEN4_PF_F16A_OPT", "0");
 }
