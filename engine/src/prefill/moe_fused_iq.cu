@@ -7369,7 +7369,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
             } else if (fast_env == 2 && !g_rot_on && q4_pf_moe_async_pipe() && d.occ_f16a_i8tc_async > 0 &&
                        xa != nullptr && xa != g_q4_f16a_x16 && ha != nullptr &&
                        ((reinterpret_cast<uintptr_t>(g_q4_f16a_x16) | reinterpret_cast<uintptr_t>(xa) | reinterpret_cast<uintptr_t>(ha)) & 15u) == 0 &&
-                       (g_q4_f16a_tokens > 0 || (n > 0 && (n % k_used) == 0))) {
+                       g_q4_f16a_tokens > 0) {
                 f16a_mode = 7;
 #endif
             } else if (fast_env == 2 && d.occ_f16a_i8tc > 0) {
@@ -7409,7 +7409,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             if (f16a_mode == 7) {
                 uint8_t* x_e8 = const_cast<uint8_t*>(static_cast<const uint8_t*>(xa));
-                const int64_t n_tok = g_q4_f16a_tokens > 0 ? g_q4_f16a_tokens : (n / k_used);
+                const int64_t n_tok = g_q4_f16a_tokens;
                 if (g_q4_f16a_e8_src != g_q4_f16a_x16 || g_q4_f16a_e8_dst != xa ||
                     g_q4_f16a_e8_tok < n_tok || g_q4_f16a_e8_stream != stream) {
                     const int64_t n_vec16 = (n_tok * (int64_t) GU_ROWS_K) / 16;

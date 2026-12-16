@@ -14411,7 +14411,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fused::want_dm_f16(false);
                 fused::p1a_input(lb.mixed_h, m.H_bytes);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                fused::q4_f16a_set_tokens(Sn);
+                if (m.H_bytes >= (size_t) G * (size_t) kFF * sizeof(uint16_t)) fused::q4_f16a_set_tokens(Sn);
 #endif
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
