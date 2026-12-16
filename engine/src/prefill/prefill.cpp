@@ -17034,6 +17034,12 @@ bool Prefill::drain_pipeline(std::string& err) {
     }
 #endif
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_GPU_METAL)
+    if (impl_ != nullptr) {
+        impl_->gemm.log_cache_summary_once();
+    }
+#endif
+
     if (next_ != nullptr) {
         std::string tail_err;
         if (!next_->drain_pipeline(tail_err)) {

@@ -103,17 +103,19 @@ struct PrewarmVramGuard {
     bool have_cuda0[kMaxDevs]{};
     bool have_nvml0[kMaxDevs]{};
     bool slab_flush = true;
+    uint64_t max_credit_per_dev = 0;  // 0 = uncapped
     bool owns_accounting = false;
     bool active = false;
     uint64_t dev_cuda_delta[kMaxDevs]{};
     uint64_t dev_nvml_delta[kMaxDevs]{};
     uint64_t dev_delta[kMaxDevs]{};
+    uint64_t dev_credit[kMaxDevs]{};
     uint64_t cuda_delta = 0;
     uint64_t nvml_delta = 0;
     uint64_t delta = 0;
 
-    explicit PrewarmVramGuard(int device = -1, bool enable_slab_flush = true)
-        : dev(device >= 0 ? device : 0), slab_flush(enable_slab_flush) {
+    explicit PrewarmVramGuard(int device = -1, bool enable_slab_flush = true, uint64_t max_credit_per_device = 0)
+        : dev(device >= 0 ? device : 0), slab_flush(enable_slab_flush), max_credit_per_dev(max_credit_per_device) {
         if (device == -2) return;  // explicitly disabled no-op guard
 
         int saved_dev = -1;
@@ -181,6 +183,26 @@ struct PrewarmVramGuard {
             }
             if (cudaDeviceSynchronize() != cudaSuccess) (void) cudaGetLastError();
             if (owns_accounting && slab_flush) {
+                // Flush the small-object cudaMalloc sub-allocator (~128 KiB, retained 2-MiB slab),
+                // a fresh non-blocking stream + async memset, and a 1 MiB user-heap probe (zero lazy CUBIN loads)
+                // so any depleted tail 2-MiB CUDA driver chunk commits inside this guard rather than
+                // spilling on boot_weight_crc or the first prefill W8 promotion.
+                cudaStream_t flush_st = nullptr;
+                const bool have_st = (cudaStreamCreateWithFlags(&flush_st, cudaStreamNonBlocking) == cudaSuccess);
+                if (!have_st) (void) cudaGetLastError();
+                void* small_probe = nullptr;
+                if (cudaMalloc(&small_probe, 128ULL << 10) == cudaSuccess) {
+                    if (have_st) {
+                        (void) cudaMemsetAsync(small_probe, 0, 128ULL << 10, flush_st);
+                        (void) cudaStreamSynchronize(flush_st);
+                    } else {
+                        (void) cudaMemset(small_probe, 0, 128ULL << 10);
+                    }
+                    (void) cudaFree(small_probe);
+                } else {
+                    (void) cudaGetLastError();
+                }
+                if (have_st) (void) cudaStreamDestroy(flush_st);
                 void* probe = nullptr;
                 if (cudaMalloc(&probe, 1ULL << 20) == cudaSuccess) {
                     (void) cudaFree(probe);
@@ -204,11 +226,12 @@ struct PrewarmVramGuard {
                 }
             }
             dev_delta[d] = std::max(dev_cuda_delta[d], dev_nvml_delta[d]);
+            dev_credit[d] = (max_credit_per_dev > 0) ? std::min(dev_delta[d], max_credit_per_dev) : dev_delta[d];
             cuda_delta += dev_cuda_delta[d];
             nvml_delta += dev_nvml_delta[d];
             delta += dev_delta[d];
-            if (owns_accounting && dev_delta[d] > 0) {
-                strata::core::qwen4_add_boot_prewarm_vram_bytes(d, dev_delta[d]);
+            if (owns_accounting && dev_credit[d] > 0) {
+                strata::core::qwen4_add_boot_prewarm_vram_bytes(d, dev_credit[d]);
             }
         }
 
