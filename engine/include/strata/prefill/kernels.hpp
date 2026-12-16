@@ -48,8 +48,13 @@ bool pf_fuse_combine_write_on();
 ///   1 = enable 0-ULP fused moe_combine + gr_write_norm_rs (+ fused inject + sg dot) on sm_89+ with disjoint xn16
 ///   2 = mode 1 + gr_upmix_xn16 reading BF16 xn16 instead of FP32 R (2x less upmix input DRAM)
 int qwen4_pf_combine_gr_fuse_mode();
-/// CUDA sm_80+ (STRATA_QWEN4_PF_COMBINE_GR_FUSE=2): fused HC up projection + mix reading BF16 xn16 [T, ldx]
-/// directly instead of FP32 R + rs + w_norm (cuts upmix input DRAM in half).
+/// Opt-in (STRATA_QWEN4_PF_LM_HC_UPMIX, default 0):
+///   1 = wire fused gr_upmix, dead half==0 FP32 mixed skip, bf16_dot_rows shared-gate dot, and fused HC inject into
+///       Prefill::lm_run (batch_dense + sub-chunk fallback); 0-ULP parity with run_impl's FP32-R upmix path.
+///   2 = mode 1 + enable gr_upmix_xn16 reading BF16 xn16 instead of FP32 R in both run_impl and lm_run on T >= 256.
+int qwen4_pf_lm_hc_upmix_mode();
+/// CUDA sm_80+ (STRATA_QWEN4_PF_COMBINE_GR_FUSE=2 or STRATA_QWEN4_PF_LM_HC_UPMIX=2): fused HC up projection + mix
+/// reading BF16 xn16 [T, ldx] directly instead of FP32 R + rs + w_norm (cuts upmix input DRAM in half).
 bool gr_upmix_xn16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, int64_t ldx,
                    float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream,
                    float* d_amax = nullptr, float* d_block_max = nullptr);

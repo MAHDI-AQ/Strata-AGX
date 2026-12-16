@@ -114,6 +114,21 @@ __device__ float block_sum(float v, float* sh) {
     __syncthreads();
     return sh[0];
 }
+#ifdef STRATA_Q4_OPT
+// Same deterministic warp+block sum when callers already reached a __syncthreads() since the last sh[] read.
+__device__ __forceinline__ float block_sum_after_sync(float v, float* sh) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    v = warp_sum(v);
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    const int nw = (blockDim.x + 31) >> 5;
+    float t = (threadIdx.x < nw) ? sh[threadIdx.x] : 0.0f;
+    if (w == 0) t = warp_sum(t);
+    if (threadIdx.x == 0) sh[0] = t;
+    __syncthreads();
+    return sh[0];
+}
+#endif
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {   // #6054: under --serve an ERR line and an immediate end, not a teardown that can hang
@@ -502,7 +517,11 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
         float ss = 0.0f;
 #pragma unroll
         for (int d = tid; d < N; d += 256) ss += xs[d] * xs[d];
+#ifdef STRATA_Q4_OPT
+        const float rs = rsqrtf(block_sum_after_sync(ss, sh) / (float) N + eps);
+#else
         const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+#endif
         if (tid == 0) rs_out[row] = rs;
 #pragma unroll
         for (int k = 0; k < GRW_PER4; ++k) {
@@ -538,7 +557,11 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
                 }
             }
         }
+#ifdef STRATA_Q4_OPT
+        if (c + 1 < HC) __syncthreads();
+#else
         __syncthreads();
+#endif
     }
 
     if constexpr (FUSE_INJ) {
@@ -3962,6 +3985,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void uc_pf_l2_u16(const uint16_t* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 #endif
+template <bool WRITE_MIXED>
 __global__ void __launch_bounds__(256, 2) gr_upmix_xn16_cuda_kernel(const uint16_t* __restrict__ lo16,
                                                                     const uint16_t* __restrict__ wu,
                                                                     const uint16_t* __restrict__ xn16,
@@ -3974,20 +3998,19 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_xn16_cuda_kernel(const uint16
     static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_xn16_cuda_kernel geometry");
     union UpXnSmem {
         struct {
-            __align__(16) uint16_t sA[UC_BM][UC_LD];       // 10,240 B
-            __align__(16) uint16_t sB[HC * UC_BD][UC_LD];  // 10,240 B
-        } g[2];                                            // 40,960 B
+            __align__(16) uint16_t sA[UC_BM][UC_LD_SWZ];       //  8,192 B (XOR-swizzled uint4: uc_swz_col4(r, q))
+            __align__(16) uint16_t sB[HC * UC_BD][UC_LD_SWZ];  //  8,192 B (XOR-swizzled uint4: uc_swz_col4(r, q))
+        } g[2];                                                // 32,768 B (0-padding bank-conflict-free)
         struct {
-            __align__(16) uint16_t sX[UC_BM][UC_BD];       //  8,192 B (XOR-swizzled uint4: uc_swz_col4(r, q))
-            __align__(16) uint8_t pad_[20480 - sizeof(uint16_t) * UC_BM * UC_BD];
-        } ep[2];                                           // 40,960 B (each half matches g[buf])
+            __align__(16) uint16_t sX[2][UC_BM][UC_BD];        // 16,384 B (2 streams per half-buffer, XOR-swizzled)
+        } ep[2];                                               // 32,768 B (all 4 HC streams staged in 2 groups)
         struct {
-            __align__(16) float sF[UC_BM][UC_BD];          // 16,384 B
-            __align__(16) uint16_t sO[2][UC_BM][UC_BD];    // 16,384 B
-        } out;                                             // 32,768 B <= 40,960 B
+            __align__(16) float sF[UC_BM][UC_BD];              // 16,384 B
+            __align__(16) uint16_t sO[2][UC_BM][UC_BD];        // 16,384 B
+        } out;                                                 // 32,768 B == sizeof(g[2])
     };
-    static_assert(sizeof(UpXnSmem) == sizeof(uint16_t) * 2 * (UC_BM + HC * UC_BD) * UC_LD,
-                  "UpXnSmem ep/out must fit inside g[2] with zero extra SMEM");
+    static_assert(sizeof(UpXnSmem) == sizeof(uint16_t) * 2 * (UC_BM + HC * UC_BD) * UC_LD_SWZ,
+                  "UpXnSmem g/ep/out must align at 32 KiB with zero extra SMEM");
     __shared__ UpXnSmem sm;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
     const int64_t t0 = (int64_t) blockIdx.y * UC_BM;
@@ -4001,19 +4024,21 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_xn16_cuda_kernel(const uint16
         for (int k = 0; k < 2; ++k) {
             const int i = tid + k * 256;
             const int r = i >> 2, q = i & 3;
+            const int sw_q = uc_swz_col4(r, q) << 3;
             const int64_t t = t0 + r < T ? t0 + r : T - 1;
-            uc_cp16(&sm.g[buf].sA[r][q * 8], lo16 + t * LR + kc * UC_KC + q * 8);
-            uc_cp16(&sm.g[buf].sB[r][q * 8], wu + ((int64_t) (r >> 5) * N + d0 + (r & 31)) * LR + kc * UC_KC + q * 8);
+            uc_cp16(&sm.g[buf].sA[r][sw_q], lo16 + t * LR + kc * UC_KC + (q << 3));
+            uc_cp16(&sm.g[buf].sB[r][sw_q], wu + ((int64_t) (r >> 5) * N + d0 + (r & 31)) * LR + kc * UC_KC + (q << 3));
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-    auto stage_X = [&](int c, int buf) {
+    auto stage_X = [&](int c, int buf, int slot) {
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const int i = tid + k * 256;
             const int r = i >> 2, q = i & 3;
             const int64_t t = t0 + r < T ? t0 + r : T - 1;
-            uc_cp16(&sm.ep[buf].sX[r][uc_swz_col4(r, q) << 3], xn16 + t * ldx + (int64_t) c * N + d0 + (q << 3));
+            uc_cp16(&sm.ep[buf].sX[slot][r][uc_swz_col4(r, q) << 3],
+                    xn16 + t * ldx + (int64_t) c * N + d0 + (q << 3));
         }
     };
     float acc[2][HC][2][4];
@@ -4035,18 +4060,26 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_xn16_cuda_kernel(const uint16
         if (kc + 1 < NK) {
             stage(kc + 1, buf ^ 1);
         } else {
-            stage_X(0, buf ^ 1);
+            // Overlap streams c=0,1 into the free half-buffer ep[INIT_BUF] under the final GEMM K-slice.
+            stage_X(0, buf ^ 1, 0);
+            stage_X(1, buf ^ 1, 1);
             asm volatile("cp.async.commit_group;\n" ::);
         }
 #pragma unroll
         for (int ks = 0; ks < UC_KC / 16; ++ks) {
             unsigned a[2][4];
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) uc_ldm4(a[mt], &sm.g[buf].sA[wm * 32 + mt * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
+            for (int mt = 0; mt < 2; ++mt) {
+                const int ar = wm * 32 + mt * 16 + (lane & 15);
+                const int aq = (ks << 1) + (lane >> 4);
+                uc_ldm4(a[mt], &sm.g[buf].sA[ar][uc_swz_col4(ar, aq) << 3]);
+            }
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
                 unsigned b[4];
-                uc_ldm4(b, &sm.g[buf].sB[c * UC_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3)][ks * 16 + ((lane >> 3) & 1) * 8]);
+                const int br = c * UC_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3);
+                const int bq = (ks << 1) + ((lane >> 3) & 1);
+                uc_ldm4(b, &sm.g[buf].sB[br][uc_swz_col4(br, bq) << 3]);
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
                     uc_mma(acc[mt][c][0], a[mt], b[0], b[1]);
@@ -4055,6 +4088,12 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_xn16_cuda_kernel(const uint16
             }
         }
     }
+    // Wait for all warps to finish reading sm.g[INIT_BUF ^ 1], then stage streams c=2,3 into ep[INIT_BUF ^ 1].
+    __syncthreads();
+    stage_X(2, INIT_BUF ^ 1, 0);
+    stage_X(3, INIT_BUF ^ 1, 1);
+    asm volatile("cp.async.commit_group;\n" ::);
+
     float smv[2][2][2][2];
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
@@ -4062,15 +4101,8 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_xn16_cuda_kernel(const uint16
         for (int h = 0; h < 2; ++h)
 #pragma unroll
             for (int s = 0; s < 2; ++s) { smv[mt][h][s][0] = 0.0f; smv[mt][h][s][1] = 0.0f; }
-#pragma unroll
-    for (int c = 0; c < HC; ++c) {
-        const int rbuf = INIT_BUF ^ (c & 1);
-        asm volatile("cp.async.wait_group 0;\n" ::);
-        __syncthreads();
-        if (c + 1 < HC) {
-            stage_X(c + 1, rbuf ^ 1);
-            asm volatile("cp.async.commit_group;\n" ::);
-        }
+
+    auto accum_stream = [&](int c, int rbuf, int slot) {
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
@@ -4080,14 +4112,26 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_xn16_cuda_kernel(const uint16
                 for (int s = 0; s < 2; ++s) {
                     const int col = wn * 16 + s * 8 + (lane & 3) * 2;
                     const int sw_col = (uc_swz_col4(r, col >> 3) << 3) | (col & 7);
-                    const uint32_t xb = *reinterpret_cast<const uint32_t*>(&sm.ep[rbuf].sX[r][sw_col]);
+                    const uint32_t xb = *reinterpret_cast<const uint32_t*>(&sm.ep[rbuf].sX[slot][r][sw_col]);
                     const float x0 = __uint_as_float(xb << 16);
                     const float x1 = __uint_as_float(xb & 0xffff0000u);
                     smv[mt][h][s][0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), smv[mt][h][s][0]);
                     smv[mt][h][s][1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), smv[mt][h][s][1]);
                 }
             }
-    }
+    };
+
+    // Streams c=0,1 ready while c=2,3 transfer in parallel (exact c=0,1,2,3 FP32 FMA order).
+    asm volatile("cp.async.wait_group 1;\n" ::);
+    __syncthreads();
+    accum_stream(0, INIT_BUF, 0);
+    accum_stream(1, INIT_BUF, 1);
+
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    accum_stream(2, INIT_BUF ^ 1, 0);
+    accum_stream(3, INIT_BUF ^ 1, 1);
+
     __syncthreads();
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
@@ -4099,7 +4143,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_xn16_cuda_kernel(const uint16
                 const int col = wn * 16 + s * 8 + (lane & 3) * 2;
                 const float v0 = smv[mt][h][s][0] / (float) HC;
                 const float v1 = smv[mt][h][s][1] / (float) HC;
-                if (mixed) {
+                if constexpr (WRITE_MIXED) {
                     const int sw_f = (((col >> 2) ^ (r & 7)) << 2) | (col & 3);
                     *reinterpret_cast<float2*>(&sm.out.sF[r][sw_f]) = make_float2(v0, v1);
                 }
@@ -4116,7 +4160,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_xn16_cuda_kernel(const uint16
             }
         }
     __syncthreads();
-    if (mixed) {
+    if constexpr (WRITE_MIXED) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int i = tid + k * 256;
@@ -4352,6 +4396,18 @@ int qwen4_pf_combine_gr_fuse_mode() {
     return mode;
 #endif
 }
+int qwen4_pf_lm_hc_upmix_mode() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_QWEN4_PF_LM_HC_UPMIX");
+        if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+        return v[0] == '2' ? 2 : 1;
+    }();
+    return mode;
+#endif
+}
 bool gr_upmix_xn16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, int64_t ldx,
                    float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream,
                    float* d_amax, float* d_block_max) {
@@ -4370,13 +4426,17 @@ bool gr_upmix_xn16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* x
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
     const bool ok = ok_dev.get(dev, [](int d) {
         int major = 0;
-        cudaFuncAttributes fa{};
+        cudaFuncAttributes fa0{}, fa1{};
         const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                           strata::cc_major_of(major) >= 8 &&
-                          cudaFuncGetAttributes(&fa, gr_upmix_xn16_cuda_kernel) == cudaSuccess &&
-                          fa.binaryVersion >= 80;
+                          cudaFuncGetAttributes(&fa0, gr_upmix_xn16_cuda_kernel<false>) == cudaSuccess &&
+                          cudaFuncGetAttributes(&fa1, gr_upmix_xn16_cuda_kernel<true>) == cudaSuccess &&
+                          fa0.binaryVersion >= 80 && fa1.binaryVersion >= 80;
         if (good) {
-            cudaFuncSetAttribute(gr_upmix_xn16_cuda_kernel,
+            cudaFuncSetAttribute(gr_upmix_xn16_cuda_kernel<false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(gr_upmix_xn16_cuda_kernel<true>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
         }
@@ -4384,8 +4444,14 @@ bool gr_upmix_xn16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* x
         return good;
     });
     if (!ok) return false;
-    gr_upmix_xn16_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, xn16, eff_ldx, mixed, mixed16, mixed_h, T);
+    const dim3 grid(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM));
+    if (mixed != nullptr) {
+        gr_upmix_xn16_cuda_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            lo16, w_up, xn16, eff_ldx, mixed, mixed16, mixed_h, T);
+    } else {
+        gr_upmix_xn16_cuda_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            lo16, w_up, xn16, eff_ldx, nullptr, mixed16, mixed_h, T);
+    }
     check("gr_upmix_xn16");
     return true;
 #endif

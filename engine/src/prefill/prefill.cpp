@@ -1212,7 +1212,7 @@ inline bool pf_sg_dot_for_t(int64_t T) {
     static const int64_t min_t = [] {
         const char* e = std::getenv("STRATA_PF_SG_DOT");
         if (e != nullptr && e[0] != '\0') return e[0] != '0' ? (int64_t) 1 : INT64_MAX;
-        return qwen4_pf_combine_gr_fuse_mode() > 0 ? (int64_t) 256 : INT64_MAX;
+        return (qwen4_pf_combine_gr_fuse_mode() > 0 || qwen4_pf_lm_hc_upmix_mode() > 0) ? (int64_t) 256 : INT64_MAX;
     }();
     return T >= min_t;
 #else
@@ -1241,7 +1241,7 @@ inline bool pf_fuse_inject_for_t(int64_t T) {
     static const int64_t min_t = [] {
         const char* e = std::getenv("STRATA_PF_FUSE_INJECT");
         if (e != nullptr && e[0] != '\0') return e[0] != '0' ? (int64_t) 64 : INT64_MAX;
-        return qwen4_pf_combine_gr_fuse_mode() > 0 ? (int64_t) 256 : INT64_MAX;
+        return (qwen4_pf_combine_gr_fuse_mode() > 0 || qwen4_pf_lm_hc_upmix_mode() > 0) ? (int64_t) 256 : INT64_MAX;
     }();
     return T >= min_t;
 #else
@@ -7526,7 +7526,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
                         if (pfa) cudaMemsetAsync(m.amax_mixed, 0, sizeof(float), m.cs);
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                        if (!pfa && qwen4_pf_combine_gr_fuse_mode() == 2 && T >= 256 && !m.xn16_lo && !xf16 && (ldx & 7) == 0) {
+                        if (!pfa && (qwen4_pf_combine_gr_fuse_mode() == 2 || qwen4_pf_lm_hc_upmix_mode() == 2) &&
+                            T >= std::max<int64_t>(pf_switch_min_t(), 256) && !m.xn16_lo && !xf16 && (ldx & 7) == 0) {
                             upmixed = gr_upmix_xn16(m.lo16, (const uint16_t*) wu->data, m.xn16, ldx,
                                                     mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
                         }
@@ -14733,7 +14734,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     const bool prev_deferred = lm_prev_combine_deferred;
                     lm_prev_combine_deferred = false;
                     const bool bd_can_fuse_next =
-                        (prev_deferred || qwen4_pf_combine_gr_fuse_mode() > 0) &&
+                        (prev_deferred || qwen4_pf_combine_gr_fuse_mode() > 0 || qwen4_pf_lm_hc_upmix_mode() > 0) &&
                         l < LE && !gr_unfused() && !strata::kernels::cvec().covers(l - 1) && !(l == 1 && ple_on);
                     if (bd_can_fuse_next) {
                         const core::LayerView vn(*m.wt, l);
@@ -15030,8 +15031,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 bool inj_ready = bd_prev_inj_ready;
                 bool bd_defer_combine = false;
                 const bool bd_use_inj_next =
-                    (inj_ready || (qwen4_pf_combine_gr_fuse_mode() > 0 && pf_fuse_inject_for_t(Sn) &&
-                                   !gr_unfused() && !m.xn16_lo && !pf_hcdown())) &&
+                    (inj_ready || ((qwen4_pf_combine_gr_fuse_mode() > 0 || qwen4_pf_lm_hc_upmix_mode() > 0) &&
+                                   pf_fuse_inject_for_t(Sn) && !gr_unfused() && !m.xn16_lo && !pf_hcdown())) &&
                     (m.inj_next != nullptr);
                 float* const bd_inj_h0 = bd_use_inj_next ? m.inj_next : lb.inj;
 #else
@@ -15080,12 +15081,49 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               bd_ldx != D ? bd_ldx : 0, cs))
                         return false;
                     gr_silu(m.lo, m.lo16, Sn, cs, m.lo16_lo);
-                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, Sn, su, err, 0, m.lo16_lo, 0, cs)) return false;
+                    const int bd_hc_upmix = qwen4_pf_lm_hc_upmix_mode();
+                    bool bd_need_mixed_f32 = (half == 1);
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (half == 0 && tap_on && tap_block_ && tap_slot[(size_t) l] >= 0) bd_need_mixed_f32 = true;
+#endif
+                    float* const bd_mixed_out = (bd_hc_upmix > 0 && !bd_need_mixed_f32) ? nullptr : lb.mixed;
+                    bool bd_upmixed = false;
+                    if (bd_hc_upmix > 0 && wu->q8_scale == nullptr && hc_upmix() &&
+                        Sn >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() &&
+                        !m.lo16_lo && !m.mixed_bf_lo && !m.f16_io &&
+                        wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
+                        if (pfa) cudaMemsetAsync(m.amax_mixed, 0, sizeof(float), cs);
+                        if (!pfa && (bd_hc_upmix == 2 || qwen4_pf_combine_gr_fuse_mode() == 2) &&
+                            Sn >= std::max<int64_t>(pf_switch_min_t(), 256) && !m.xn16_lo && (bd_ldx & 7) == 0) {
+                            bd_upmixed = gr_upmix_xn16(m.lo16, (const uint16_t*) wu->data, m.xn16, bd_ldx,
+                                                       bd_mixed_out, m.mixed_bf, lb.mixed_h, Sn, cs);
+                        }
+                        if (!bd_upmixed) {
+                            bd_upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, lb.R, m.grs,
+                                                  (const float*) wn->data, bd_mixed_out, m.mixed_bf, lb.mixed_h,
+                                                  Sn, cs, pfa ? m.amax_mixed : nullptr,
+                                                  pfa ? m.pf8_block_max : nullptr);
+                        }
+                    }
+                    if (!bd_upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, Sn, su, err, 0, m.lo16_lo, 0, cs))
+                        return false;
                     if (!bd_hcd && !inj_ready &&
                         !bf16_proj(m.gemm, wi, m.xn16, bd_inj_cur, Sn, si, err, 0, m.xn16_lo,
                                    bd_ldx != D ? bd_ldx : 0, cs))
                         return false;
                     inj_ready = false;
+                    if (!bd_upmixed) {
+                        if (gr_unfused()) {
+                            if (pfa) cudaMemsetAsync(m.amax_mixed, 0, sizeof(float), cs);
+                            gr_mix(m.xn, m.gated, bd_mixed_out, m.mixed_bf, Sn, cs, lb.mixed_h, m.mixed_bf_lo,
+                                   pfa ? m.amax_mixed : nullptr, pfa ? m.pf8_block_max : nullptr);
+                        } else {
+                            if (pfa) cudaMemsetAsync(m.amax_mixed, 0, sizeof(float), cs);
+                            gr_mix_r(lb.R, m.grs, (const float*) wn->data, m.gated, bd_mixed_out, m.mixed_bf, Sn, cs,
+                                     lb.mixed_h, m.mixed_bf_lo, pfa ? m.amax_mixed : nullptr,
+                                     pfa ? m.pf8_block_max : nullptr);
+                        }
+                    }
 #else
                     if (gr_unfused()) gr_norm(lb.R, (const float*) wn->data, EPS, m.xn, m.xn16, Sn, cs, m.xn16_lo);
                     else if (!normed) gr_norm_rs(lb.R, (const float*) wn->data, EPS, m.grs, m.xn16, Sn, cs, m.xn16_lo);
@@ -15094,7 +15132,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     gr_silu(m.lo, m.lo16, Sn, cs, m.lo16_lo);
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, Sn, su, err, 0, m.lo16_lo, 0, cs)) return false;
                     if (!bf16_proj(m.gemm, wi, m.xn16, lb.inj, Sn, si, err, 0, m.xn16_lo, 0, cs)) return false;
-#endif
                     if (gr_unfused()) {
                         if (pfa) cudaMemsetAsync(m.amax_mixed, 0, sizeof(float), cs);
                         gr_mix(m.xn, m.gated, lb.mixed, m.mixed_bf, Sn, cs, lb.mixed_h, m.mixed_bf_lo,
@@ -15105,6 +15142,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                  lb.mixed_h, m.mixed_bf_lo, pfa ? m.amax_mixed : nullptr,
                                  pfa ? m.pf8_block_max : nullptr);
                     }
+#endif
                     if (wd_q8.data) {
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
@@ -15537,12 +15575,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             err = "prefill: shared gate is not BF16";
                             return false;
                         }
-                        m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, Sn, 1, N);
-                        if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, Sn, 1, N, 0, 1.0f);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        bool bd_sg_done = false;
+                        if (qwen4_pf_lm_hc_upmix_mode() > 0 && pf_sg_dot_for_t(Sn) && !m.mixed_bf_lo && !m.f16_io &&
+                            wgi->data && wgi->ne0 == N && wgi->ne1 <= 1) {
+                            bd_sg_done = bf16_dot_rows(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, Sn, cs);
+                        }
+                        if (!bd_sg_done) {
+                            m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, Sn, 1, N);
+                            if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, Sn, 1, N, 0, 1.0f);
+                        }
                         bd_defer_combine = lm_can_defer_combine(l);
                         if (!bd_defer_combine) moe_shared_init(m.shared, m.sg, lb.acc, Sn, cs);
 #else
+                        m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, Sn, 1, N);
+                        if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, Sn, 1, N, 0, 1.0f);
                         moe_shared_init(m.shared, m.sg, lb.acc, Sn, cs);
 #endif
                         break;
@@ -15555,8 +15602,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (wnn) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                         bool wrote = false;
-                        if (qwen4_pf_combine_gr_fuse_mode() > 0 && !m.xn16_lo && !pf_hcdown() &&
-                            pf_fuse_inject_for_t(Sn) && bd_inj_cur != lb.inj) {
+                        if ((qwen4_pf_combine_gr_fuse_mode() > 0 || qwen4_pf_lm_hc_upmix_mode() > 0) &&
+                            !m.xn16_lo && !pf_hcdown() && pf_fuse_inject_for_t(Sn) && bd_inj_cur != lb.inj) {
                             const core::WeightRef* win = need(v, "hc_ffn_inject.weight", err);
                             if (!win) return false;
                             if (win->kind == core::WeightKind::Bf16InF32 && win->data && win->q8_scale == nullptr &&
@@ -15777,7 +15824,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     const bool prev_deferred = (nc == 1 && c == 0 && lm_prev_combine_deferred);
                     if (c == 0) lm_prev_combine_deferred = false;
                     const bool pb_can_fuse_next =
-                        (prev_deferred || qwen4_pf_combine_gr_fuse_mode() > 0) &&
+                        (prev_deferred || qwen4_pf_combine_gr_fuse_mode() > 0 || qwen4_pf_lm_hc_upmix_mode() > 0) &&
                         l < LE && !gr_unfused() && !strata::kernels::cvec().covers(l - 1) && !(l == 1 && ple_on);
                     if (pb_can_fuse_next) {
                         const core::LayerView vn(*m.wt, l);
@@ -16055,8 +16102,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 bool normed = pb_prev_normed;
                 bool inj_ready = pb_prev_inj_ready;
                 const bool pb_use_inj_next =
-                    (inj_ready || (qwen4_pf_combine_gr_fuse_mode() > 0 && pf_fuse_inject_for_t(T) &&
-                                   !gr_unfused() && !m.xn16_lo && !pf_hcdown())) &&
+                    (inj_ready || ((qwen4_pf_combine_gr_fuse_mode() > 0 || qwen4_pf_lm_hc_upmix_mode() > 0) &&
+                                   pf_fuse_inject_for_t(T) && !gr_unfused() && !m.xn16_lo && !pf_hcdown())) &&
                     (m.inj_next != nullptr);
                 float* const pb_inj_h0 = pb_use_inj_next ? m.inj_next : m.inj;
 #else
@@ -16107,12 +16154,49 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               pb_ldx != D ? pb_ldx : 0, cs))
                         return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
-                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
+                    const int pb_hc_upmix = qwen4_pf_lm_hc_upmix_mode();
+                    bool pb_need_mixed_f32 = (half == 1);
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (half == 0 && tap_on && tap_block_ && tap_slot[(size_t) l] >= 0) pb_need_mixed_f32 = true;
+#endif
+                    float* const pb_mixed_out = (pb_hc_upmix > 0 && !pb_need_mixed_f32) ? nullptr : m.mixed;
+                    bool pb_upmixed = false;
+                    if (pb_hc_upmix > 0 && wu->q8_scale == nullptr && hc_upmix() &&
+                        T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() &&
+                        !m.lo16_lo && !m.mixed_bf_lo && !m.f16_io &&
+                        wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
+                        if (pfa) cudaMemsetAsync(m.amax_mixed, 0, sizeof(float), cs);
+                        if (!pfa && (pb_hc_upmix == 2 || qwen4_pf_combine_gr_fuse_mode() == 2) &&
+                            T >= std::max<int64_t>(pf_switch_min_t(), 256) && !m.xn16_lo && (pb_ldx & 7) == 0) {
+                            pb_upmixed = gr_upmix_xn16(m.lo16, (const uint16_t*) wu->data, m.xn16, pb_ldx,
+                                                       pb_mixed_out, m.mixed_bf, m.mixed_h, T, cs);
+                        }
+                        if (!pb_upmixed) {
+                            pb_upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs,
+                                                  (const float*) wn->data, pb_mixed_out, m.mixed_bf, m.mixed_h,
+                                                  T, cs, pfa ? m.amax_mixed : nullptr,
+                                                  pfa ? m.pf8_block_max : nullptr);
+                        }
+                    }
+                    if (!pb_upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs))
+                        return false;
                     if (!pb_hcd && !inj_ready &&
                         !bf16_proj(m.gemm, wi, m.xn16, pb_inj_cur, T, si, err, 0, m.xn16_lo,
                                    pb_ldx != D ? pb_ldx : 0, cs))
                         return false;
                     inj_ready = false;
+                    if (!pb_upmixed) {
+                        if (gr_unfused()) {
+                            if (pfa) cudaMemsetAsync(m.amax_mixed, 0, sizeof(float), cs);
+                            gr_mix(m.xn, m.gated, pb_mixed_out, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo,
+                                   pfa ? m.amax_mixed : nullptr, pfa ? m.pf8_block_max : nullptr);
+                        } else {
+                            if (pfa) cudaMemsetAsync(m.amax_mixed, 0, sizeof(float), cs);
+                            gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, pb_mixed_out, m.mixed_bf, T, cs,
+                                     m.mixed_h, m.mixed_bf_lo, pfa ? m.amax_mixed : nullptr,
+                                     pfa ? m.pf8_block_max : nullptr);
+                        }
+                    }
 #else
                     if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
                     else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
@@ -16121,7 +16205,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
                     if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
-#endif
                     if (gr_unfused()) {
                         if (pfa) cudaMemsetAsync(m.amax_mixed, 0, sizeof(float), cs);
                         gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo,
@@ -16131,6 +16214,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                  m.mixed_bf_lo, pfa ? m.amax_mixed : nullptr, pfa ? m.pf8_block_max : nullptr);
                     }
+#endif
                     if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
@@ -16429,13 +16513,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs);
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
-                        m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
-                        if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        bool pb_sg_done = false;
+                        if (qwen4_pf_lm_hc_upmix_mode() > 0 && pf_sg_dot_for_t(T) && !m.mixed_bf_lo && !m.f16_io &&
+                            wgi->data && wgi->ne0 == N && wgi->ne1 <= 1) {
+                            pb_sg_done = bf16_dot_rows(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, cs);
+                        }
+                        if (!pb_sg_done) {
+                            m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
+                            if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
+                        }
                         const bool defer_here = (nc == 1 && c == 0 && lm_can_defer_combine(l));
                         if (defer_here) pb_defer_combine = true;
                         if (!defer_here) moe_shared_init(m.shared, m.sg, acc, T, cs);
 #else
+                        m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
+                        if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
                         moe_shared_init(m.shared, m.sg, acc, T, cs);
 #endif
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
@@ -16449,8 +16542,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (wnn) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                         bool wrote = false;
-                        if (qwen4_pf_combine_gr_fuse_mode() > 0 && !m.xn16_lo && !pf_hcdown() &&
-                            pf_fuse_inject_for_t(T) && pb_inj_cur != m.inj) {
+                        if ((qwen4_pf_combine_gr_fuse_mode() > 0 || qwen4_pf_lm_hc_upmix_mode() > 0) &&
+                            !m.xn16_lo && !pf_hcdown() && pf_fuse_inject_for_t(T) && pb_inj_cur != m.inj) {
                             const core::WeightRef* win = need(v, "hc_ffn_inject.weight", err);
                             if (!win) return false;
                             if (win->kind == core::WeightKind::Bf16InF32 && win->data && win->q8_scale == nullptr &&
