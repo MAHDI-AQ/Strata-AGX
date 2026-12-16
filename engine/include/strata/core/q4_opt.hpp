@@ -312,7 +312,7 @@ inline int qwen4_badmit_cold_cap_env() {
 #endif
 }
 
-/// Cold BADMIT max prompt delta (STRATA_QWEN4_BADMIT_COLD_MAX_DELTA, default 8704, minimum 256)
+/// Cold BADMIT max prompt delta (STRATA_QWEN4_BADMIT_COLD_MAX_DELTA, default 8704, clamped to [256, 131072])
 /// honored by generate.cpp when STRATA_QWEN4_BADMIT_CONC_PREFILL=1 so 8K payload + chat-template
 /// tokens fit cleanly without falling back to serial prefill.
 inline int64_t qwen4_badmit_cold_max_delta_env() {
@@ -323,7 +323,7 @@ inline int64_t qwen4_badmit_cold_max_delta_env() {
     char* end = nullptr;
     const long long parsed = v != nullptr && v[0] != '\0' ? std::strtoll(v, &end, 10) : 8704;
     if (v != nullptr && v[0] != '\0' && end == v) return 8704;
-    return parsed < 256 ? int64_t(256) : static_cast<int64_t>(parsed);
+    return parsed < 256 ? int64_t(256) : (parsed > 131072 ? int64_t(131072) : static_cast<int64_t>(parsed));
 #endif
 }
 
@@ -358,6 +358,24 @@ inline int64_t qwen4_short_ckpt_min_tokens(int64_t conv_cache_min_tokens) {
 
 inline bool qwen4_short_ckpt_should_skip(bool gate_on, int64_t prompt_tokens, int64_t conv_cache_min_tokens) {
     return gate_on && prompt_tokens < qwen4_short_ckpt_min_tokens(conv_cache_min_tokens);
+}
+
+/// Overflow-safe BADMIT prompt + max_new context check mirroring GEN/BGEN (o.max_context - 8).
+inline bool qwen4_badmit_exceeds_context(int64_t max_context, int64_t n_i, int64_t max_new) {
+    return max_context < 8 || n_i < 0 || max_new < 0 ||
+           n_i > max_context - 8 || max_new > max_context - 8 - n_i;
+}
+
+/// True when BADMIT prompt-end checkpoints should route through AsyncStageCheckpointCapturer.
+inline bool qwen4_badmit_async_ckpt_enabled(bool short_ckpt_gate_on, bool pf_ckpt_async_d2h_on) {
+    return short_ckpt_gate_on && pf_ckpt_async_d2h_on;
+}
+
+/// True when a BADMIT ticket with `prompt_tokens` should use async D2H checkpointing (>= threshold).
+inline bool qwen4_badmit_should_async_ckpt(bool short_ckpt_gate_on, bool pf_ckpt_async_d2h_on,
+                                           int64_t prompt_tokens, int64_t conv_cache_min_tokens) {
+    return qwen4_badmit_async_ckpt_enabled(short_ckpt_gate_on, pf_ckpt_async_d2h_on) &&
+           !qwen4_short_ckpt_should_skip(short_ckpt_gate_on, prompt_tokens, conv_cache_min_tokens);
 }
 #endif
 

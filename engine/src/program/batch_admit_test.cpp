@@ -514,6 +514,65 @@ int main() {
             set_env_var("STRATA_QWEN4_BADMIT_COLD_CAP", "2");
             check(strata::core::qwen4_badmit_effective_max(default_admit_max, conc_on) == 8,
                   "effective_batch_admit_max never shrinks below batch_admit_max");
+
+            // Upper & lower clamps on qwen4_badmit_cold_max_delta_env() ([256, 131072]).
+            set_env_var("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", "64");
+            check(strata::core::qwen4_badmit_cold_max_delta_env() == 256,
+                  "qwen4_badmit_cold_max_delta_env clamps below 256 to 256");
+            set_env_var("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", "131072");
+            check(strata::core::qwen4_badmit_cold_max_delta_env() == 131072,
+                  "qwen4_badmit_cold_max_delta_env accepts exact upper bound 131072");
+            set_env_var("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", "200000");
+            check(strata::core::qwen4_badmit_cold_max_delta_env() == 131072,
+                  "qwen4_badmit_cold_max_delta_env clamps 200000 to 131072");
+            set_env_var("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", "999999999999");
+            check(strata::core::qwen4_badmit_cold_max_delta_env() == 131072,
+                  "qwen4_badmit_cold_max_delta_env clamps huge values to 131072");
+            set_env_var("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", nullptr);
+        }
+
+        // o.max_context bounds check in BADMIT (overflow-safe, mirrors generate.cpp:25336).
+        {
+            check(strata::core::qwen4_badmit_exceeds_context(0, 1, 1),
+                  "max_context < 8 (0) rejected");
+            check(strata::core::qwen4_badmit_exceeds_context(7, 1, 1),
+                  "max_context < 8 (7) rejected");
+            check(strata::core::qwen4_badmit_exceeds_context(8192, 8185, 1),
+                  "n_i > max_context - 8 rejected");
+            check(strata::core::qwen4_badmit_exceeds_context(8192, 8184, 1),
+                  "n_i == max_context - 8 with max_new=1 rejected");
+            check(!strata::core::qwen4_badmit_exceeds_context(8192, 8000, 184),
+                  "n_i + max_new == max_context - 8 accepted");
+            check(strata::core::qwen4_badmit_exceeds_context(8192, 8000, 185),
+                  "n_i + max_new == max_context - 7 rejected");
+            check(strata::core::qwen4_badmit_exceeds_context(65536, 2071, INT64_MAX),
+                  "overflow-safe huge max_new rejected");
+            check(!strata::core::qwen4_badmit_exceeds_context(65536, 8215, 4096),
+                  "normal 8K + chat-template + 4K generation accepted under 64K context");
+        }
+
+        // BADMIT async prompt-end checkpoint gate (short_ckpt_gate_on && pf_ckpt_async_d2h_on, >= threshold).
+        {
+            check(!strata::core::qwen4_badmit_async_ckpt_enabled(false, false),
+                  "BADMIT async ckpt off by default");
+            check(!strata::core::qwen4_badmit_async_ckpt_enabled(true, false),
+                  "BADMIT async ckpt off when PF_CKPT_ASYNC_D2H=0");
+            check(!strata::core::qwen4_badmit_async_ckpt_enabled(false, true),
+                  "BADMIT async ckpt off when SHORT_CKPT_GATE=0");
+            check(strata::core::qwen4_badmit_async_ckpt_enabled(true, true),
+                  "BADMIT async ckpt on when both SHORT_CKPT_GATE=1 and PF_CKPT_ASYNC_D2H=1");
+            check(!strata::core::qwen4_badmit_should_async_ckpt(true, true, 115, 0),
+                  "BADMIT async ckpt skips short 115-tok prompt (< 512)");
+            check(!strata::core::qwen4_badmit_should_async_ckpt(true, true, 511, 512),
+                  "BADMIT async ckpt skips 511-tok prompt (< 512)");
+            check(strata::core::qwen4_badmit_should_async_ckpt(true, true, 512, 512),
+                  "BADMIT async ckpt routes 512-tok prompt async");
+            check(strata::core::qwen4_badmit_should_async_ckpt(true, true, 2071, 512),
+                  "BADMIT async ckpt routes 2071-tok prompt async");
+            check(!strata::core::qwen4_badmit_should_async_ckpt(true, true, 1023, 1024),
+                  "BADMIT async ckpt honors conv_cache_min_tokens=1024 (< 1024 skipped)");
+            check(strata::core::qwen4_badmit_should_async_ckpt(true, true, 1024, 1024),
+                  "BADMIT async ckpt honors conv_cache_min_tokens=1024 (>= 1024 routed async)");
         }
 #else
         (void) set_env_var;

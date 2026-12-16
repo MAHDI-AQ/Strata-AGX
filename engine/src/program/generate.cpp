@@ -19584,6 +19584,113 @@ int main(int argc, char** argv) {
                 }
             }
         } ev_prefill_done_guard{ev_prefill_done, ev_copy_pre_order, ev_main_ss_copy_done, stages};
+        const bool badmit_async_ckpt_on = strata::core::qwen4_badmit_async_ckpt_enabled(
+            short_ckpt_gate_on, strata::core::qwen4_pf_ckpt_async_d2h_enabled());
+        std::vector<std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>>> bslot_ckpt_async(bs.size());
+        std::vector<std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>>> bslot_deferred_ckpt(bs.size());
+        if (badmit_async_ckpt_on && !bs.empty()) {
+            const size_t n_st_ck = stages.size() + 1;
+            for (size_t b = 0; b < bs.size(); ++b) {
+                bslot_ckpt_async[b].resize(n_st_ck);
+                for (size_t k = 0; k < n_st_ck; ++k) {
+                    bslot_ckpt_async[b][k] = std::make_unique<strata::core::AsyncStageCheckpointCapturer>();
+                }
+            }
+        }
+        struct BslotCkptAsyncGuard {
+            std::vector<std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>>>& caps;
+            std::vector<std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>>>& parts;
+            ~BslotCkptAsyncGuard() {
+                for (auto& row : parts) row.clear();
+                for (auto& row : caps) {
+                    for (auto& sc : row) if (sc) sc->release();
+                }
+            }
+        } bslot_ckpt_async_guard{bslot_ckpt_async, bslot_deferred_ckpt};
+        auto materialize_slot_deferred_ckpt = [&](int b, bool keep) {
+            if (b < 0 || (size_t) b >= bslot_deferred_ckpt.size() || bslot_deferred_ckpt[(size_t) b].empty()) return;
+            auto aparts = std::move(bslot_deferred_ckpt[(size_t) b]);
+            bslot_deferred_ckpt[(size_t) b].clear();
+            const size_t n_st_ck = stages.size() + 1;
+            if (!keep || aparts.size() != n_st_ck || bslot_ckpt_async[(size_t) b].size() != n_st_ck) {
+                for (auto& sc : bslot_ckpt_async[(size_t) b]) if (sc) sc->drain_and_discard();
+                return;
+            }
+            bool mat_ok = true;
+            for (size_t k = 0; k < n_st_ck; ++k) {
+                std::string mat_err;
+                if (!bslot_ckpt_async[(size_t) b][k] ||
+                    !bslot_ckpt_async[(size_t) b][k]->materialize(aparts[k], mat_err)) {
+                    if (trace) {
+                        std::fprintf(stderr, "strata trace: BADMIT async ckpt materialize slot %d stage %zu failed (%s)\n",
+                                     b, k, mat_err.c_str());
+                    }
+                    mat_ok = false;
+                    break;
+                }
+            }
+            if (!mat_ok) {
+                for (auto& sc : bslot_ckpt_async[(size_t) b]) if (sc) sc->drain_and_discard();
+                return;
+            }
+            BSlot& sl = bs[(size_t) b];
+            ConvCheckpoint c = std::move(aparts[0]->ckpt);
+            if (c.ids.empty() || c.ids.size() > sl.ids.size()) return;
+            c.imgs.clear();
+            c.pinned = false;
+            c.plan = {};
+            c.stage_parts.resize(stages.size());
+            for (size_t k = 1; k < n_st_ck; ++k) {
+                c.stage_parts[k - 1] = std::move(aparts[k]->ckpt);
+            }
+            bool already_have_same_len = false;
+            for (size_t ci = 0; ci < sl.checks.size();) {
+                ConvCheckpoint& old_c = sl.checks[ci];
+                if (old_c.ids.size() == c.ids.size()) {
+                    if (!already_have_same_len && old_c.stage_parts.size() == stages.size()) {
+                        old_c.used = ++check_clock;
+                        already_have_same_len = true;
+                        ++ci;
+                    } else {
+                        if (ckpt_pool.on()) ckpt_pool.give(std::move(old_c));
+                        sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) ci);
+                    }
+                } else {
+                    ++ci;
+                }
+            }
+            if (already_have_same_len) {
+                if (ckpt_pool.on()) ckpt_pool.give(std::move(c));
+                return;
+            }
+            c.used = ++check_clock;
+            sl.checks.push_back(std::move(c));
+            const size_t max_slot_unpinned_checks =
+                strata::core::slot_unpinned_checkpoint_cap(
+                    o.prompt_cache, strata::core::base_clone_direct_enabled());
+            for (;;) {
+                size_t unpinned_cnt = 0;
+                size_t root_idx = SIZE_MAX;
+                for (size_t ci = 0; ci < sl.checks.size(); ++ci) {
+                    if (sl.checks[ci].pinned) continue;
+                    ++unpinned_cnt;
+                    if (root_idx == SIZE_MAX || sl.checks[ci].ids.size() < sl.checks[root_idx].ids.size()) {
+                        root_idx = ci;
+                    }
+                }
+                if (unpinned_cnt <= max_slot_unpinned_checks) break;
+                size_t victim_idx = SIZE_MAX;
+                for (size_t ci = 0; ci < sl.checks.size(); ++ci) {
+                    if (sl.checks[ci].pinned || ci == root_idx) continue;
+                    if (victim_idx == SIZE_MAX || sl.checks[ci].used < sl.checks[victim_idx].used) {
+                        victim_idx = ci;
+                    }
+                }
+                if (victim_idx == SIZE_MAX) break;
+                if (ckpt_pool.on()) ckpt_pool.give(std::move(sl.checks[victim_idx]));
+                sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) victim_idx);
+            }
+        };
         auto slot_is_pending_gpu = [&](size_t b) -> bool {
             return pf_noblock_sync_on && b < slot_ready_state.size() &&
                    slot_ready_state[b].load(std::memory_order_acquire) == static_cast<int>(SlotReadyState::READY_PENDING_GPU);
@@ -20358,6 +20465,9 @@ int main(int argc, char** argv) {
         auto park_slot = [&](int b) {
             BSlot& sl = bs[(size_t) b];
             if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            materialize_slot_deferred_ckpt(b, true);
+#endif
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
@@ -21206,6 +21316,9 @@ int main(int argc, char** argv) {
                     serve_printf("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms);
                     sl.active = false;
                     sl.cached = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    materialize_slot_deferred_ckpt(b, false);
+#endif
                     sl.checks.clear();
 #ifdef STRATA_Q4_OPT
                     if (ss.shared_kv) sl.shared_kv_release_pending = true;
@@ -21228,6 +21341,9 @@ int main(int argc, char** argv) {
                         serve_printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        materialize_slot_deferred_ckpt(b, sl.cached);
+#endif
                         prepare_finished_pad(b);
 #ifdef STRATA_Q4_OPT
                         if (ss.shared_kv && !sl.cached) sl.shared_kv_release_pending = true;
@@ -21805,6 +21921,9 @@ int main(int argc, char** argv) {
                 return;
             }
             c.used = ++check_clock;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            materialize_slot_deferred_ckpt(b, false);
+#endif
             if (ckpt_pool.on())
                 for (ConvCheckpoint& old : sl.checks) ckpt_pool.give(std::move(old));
             sl.checks.clear();
@@ -21960,6 +22079,9 @@ int main(int argc, char** argv) {
                     sl.fly = 0;
                     sl.cached = false;
                     sl.draft_ready = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    materialize_slot_deferred_ckpt(b, false);
+#endif
                     sl.checks.clear();
 #ifdef STRATA_Q4_OPT
                     if (ss.shared_kv) sl.shared_kv_release_pending = true;
@@ -21982,6 +22104,9 @@ int main(int argc, char** argv) {
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                     // (pmtp_settle, before anything reads the slot's sessions)
                     sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    materialize_slot_deferred_ckpt(blk.b, sl.cached);
+#endif
                     if (sl.cached && !sl.nvme_key.empty()) { sl.nvme_dirty = true; sl.last_bdone_ts = Clock::now(); sl.has_bdone_ts = true; }
 #ifdef STRATA_Q4_OPT
                     if (ss.shared_kv && !sl.cached) sl.shared_kv_release_pending = true;
@@ -22432,6 +22557,7 @@ int main(int argc, char** argv) {
                         sl.active = false;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                         mark_slot_idle_state((size_t) (gi * GS + t));
+                        materialize_slot_deferred_ckpt(gi * GS + t, false);
 #endif
                         sl.cached = false;
                         sl.checks.clear();
@@ -22466,6 +22592,9 @@ int main(int argc, char** argv) {
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        materialize_slot_deferred_ckpt(gi * GS + t, sl.cached);
+#endif
                         prepare_finished_pad(gi * GS + t);
 #ifdef STRATA_Q4_OPT
                         if (ss.shared_kv && !sl.cached) {
@@ -24138,6 +24267,9 @@ int main(int argc, char** argv) {
                         if (strata::core::base_clone_direct_enabled()) {
                             slot_can_resume = !bs[(size_t) t.b].tainted && ((size_t) t.pfx == have.size());
                             if (!slot_can_resume && !bs[(size_t) t.b].tainted && (size_t) t.pfx < have.size()) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                materialize_slot_deferred_ckpt(t.b, true);
+#endif
                                 for (const ConvCheckpoint& c : bs[(size_t) t.b].checks) {
                                     if (c.ids.size() == (size_t) t.pfx && c.stage_parts.size() == stages.size()) {
                                         slot_can_resume = true;
@@ -24213,6 +24345,11 @@ int main(int argc, char** argv) {
                     if (n_i < 1 || (t.pfx > 0 && t.delta < 1)) {
                         serve_printf("ERR BADMIT_SLOT %d empty prompt\n", t.b); continue;
                     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (strata::core::qwen4_badmit_exceeds_context(o.max_context, n_i, t.max_new)) {
+                        serve_printf("ERR BADMIT_SLOT %d exceeds context\n", t.b); continue;
+                    }
+#endif
                     // `ckpt` is a boolean from the server (default on).  A warm prefix shorter than the slot's
                     // live history needs a checkpoint; at the live boundary the sessions already hold the prefix.
                     if (t.pfx > 0 && !t.nvme_restored && t.pfx < (int64_t) bs[(size_t) t.b].ids.size() && !t.ckpt) {
@@ -25035,6 +25172,9 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     BSlot& sl = bs[(size_t) t.b];
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    materialize_slot_deferred_ckpt(t.b, true);
+#endif
                     std::vector<ConvCheckpoint> kept;
                     for (ConvCheckpoint& c : sl.checks) {
                         if ((int64_t) c.ids.size() <= t.pfx) kept.push_back(std::move(c));
@@ -25078,6 +25218,65 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (!already_have_same_len) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                            bool badmit_enqueued_async = false;
+                            if (badmit_async_ckpt_on && (size_t) t.b < bslot_ckpt_async.size() &&
+                                bslot_ckpt_async[(size_t) t.b].size() == bslot_ss.size()) {
+                                const size_t n_st_ck = bslot_ss.size();
+                                std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>> aparts(n_st_ck);
+                                std::string aerr;
+                                bool all_captured = true;
+                                bool any_fallback = false;
+                                if (t.delta < 2) {
+                                    // Restore/zero-only ticket (not in sp.run_batch_slots): order private copy stream before D2D.
+                                    for (size_t k = 0; all_captured && k < n_st_ck; ++k) {
+                                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                        if (!strata::core::conversation_sync_copy_stream(aerr)) {
+                                            all_captured = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                for (size_t k = 0; all_captured && k < n_st_ck; ++k) {
+                                    auto& st_sp = (k == 0) ? sp : stages[k - 1]->sp;
+                                    bool fb = false;
+                                    if (!bslot_ckpt_async[(size_t) t.b][k] ||
+                                        !bslot_ckpt_async[(size_t) t.b][k]->capture_async(
+                                            st_sp.compute_device(), st_sp.compute_stream(),
+                                            *bslot_ss[k][(size_t) t.b], g, sl.ids, aparts[k], fb, aerr)) {
+                                        all_captured = false;
+                                        if (fb) any_fallback = true;
+                                        break;
+                                    }
+                                }
+                                // When pf_noblock_sync_on && piped && t.delta >= 2, record_stage_done_events() below
+                                // records ev_prefill_done[t.b][k] on st_sp.compute_stream() strictly after capture_async's
+                                // D2D on that stream, and pump() gates Verifier access on ev_prefill_done. Otherwise wait
+                                // ONLY on ev_snap_ready (D2D complete, ~0.02 ms; never D2H) before Verifier runs.
+                                const bool defer_snap_wait =
+                                    pf_noblock_sync_on && piped && t.delta >= 2 &&
+                                    (size_t) t.b < ev_prefill_done.size() && !ev_prefill_done[(size_t) t.b].empty();
+                                if (all_captured && !defer_snap_wait) {
+                                    for (size_t k = 0; all_captured && k < n_st_ck; ++k) {
+                                        if (!bslot_ckpt_async[(size_t) t.b][k]->wait_snapshot_ready(aerr)) {
+                                            all_captured = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (all_captured) {
+                                    bslot_deferred_ckpt[(size_t) t.b] = std::move(aparts);
+                                    badmit_enqueued_async = true;
+                                } else {
+                                    for (auto& sc : bslot_ckpt_async[(size_t) t.b]) if (sc) sc->drain_and_discard();
+                                    if (!any_fallback && trace) {
+                                        std::fprintf(stderr, "strata trace: BADMIT async ckpt slot %d fell back (%s)\n",
+                                                     t.b, aerr.c_str());
+                                    }
+                                }
+                            }
+                            if (!badmit_enqueued_async) {
+#endif
                             ConvCheckpoint c = ckpt_pool.take();
                             pool_topup();
                             c.ids = sl.ids;
@@ -25146,6 +25345,9 @@ int main(int argc, char** argv) {
                                 (void) cudaGetLastError();
                                 if (ckpt_pool.on()) ckpt_pool.give(std::move(c));
                             }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                            }
+#endif
                         }
                     }
                     sl.cvec = was_cvec;
@@ -25212,6 +25414,15 @@ int main(int argc, char** argv) {
                             sl.active = false;
                             slot_ready_state[(size_t) t.b].store(static_cast<int>(SlotReadyState::READY_PENDING_GPU), std::memory_order_release);
                         } else {
+                            if (badmit_async_ckpt_on && (size_t) t.b < bslot_deferred_ckpt.size() &&
+                                !bslot_deferred_ckpt[(size_t) t.b].empty()) {
+                                std::string werr;
+                                bool w_ok = true;
+                                for (auto& sc : bslot_ckpt_async[(size_t) t.b]) {
+                                    if (sc && !sc->wait_snapshot_ready(werr)) { w_ok = false; break; }
+                                }
+                                if (!w_ok) materialize_slot_deferred_ckpt(t.b, false);
+                            }
                             sl.active = true;
                             slot_ready_state[(size_t) t.b].store(static_cast<int>(SlotReadyState::DECODING), std::memory_order_release);
                         }
@@ -26148,6 +26359,9 @@ int main(int argc, char** argv) {
                         // STRATA_SLOT_CKPT_MOVE reads a running slot's checkpoints (and a finished one's: lent_slot):
                         // they predate the flush, so they go now
                         if (slot_ckpt_move_env()) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                            materialize_slot_deferred_ckpt((int) (&sl - bs.data()), false);
+#endif
                             if (ckpt_pool.on())
                                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                             sl.checks.clear();
@@ -26155,6 +26369,9 @@ int main(int argc, char** argv) {
                     } else if (sl.cached) {
                         sl.cached = false;
                         sl.partial = false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        materialize_slot_deferred_ckpt((int) (&sl - bs.data()), false);
+#endif
                         sl.checks.clear();
                         ++n_slots;
                     }
@@ -26191,6 +26408,12 @@ int main(int argc, char** argv) {
 #endif
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     if (bs[(size_t) b].cvec != cvec_cached || bs[(size_t) b].tainted) continue;   // (#879)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (!bslot_deferred_ckpt[(size_t) b].empty() && bslot_deferred_ckpt[(size_t) b][0] &&
+                        starts_with(bslot_deferred_ckpt[(size_t) b][0]->ckpt.ids, {})) {
+                        materialize_slot_deferred_ckpt(b, true);
+                    }
+#endif
                     for (const ConvCheckpoint& c : bs[(size_t) b].checks) {
                         const int64_t L = (int64_t) c.ids.size();
                         if (L > resume && L <= (int64_t) live.size() && starts_with(c.ids, c.imgs) &&
@@ -26222,6 +26445,12 @@ int main(int argc, char** argv) {
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
                     if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (!bslot_deferred_ckpt[(size_t) b].empty() && bslot_deferred_ckpt[(size_t) b][0] &&
+                        starts_with(bslot_deferred_ckpt[(size_t) b][0]->ckpt.ids, {})) {
+                        materialize_slot_deferred_ckpt(b, true);
+                    }
+#endif
                     const bool is_admit = (b == admit_slot);
                     if (idle_source && (is_admit ? (int64_t) sl.ids.size() >= std::max(resume, slot_tokens)
                                                  : (int64_t) sl.ids.size() > std::max(resume, slot_tokens)) &&
@@ -26345,6 +26574,9 @@ int main(int argc, char** argv) {
                     }
                     // its checkpoints up to there stay (prefixes of what it holds, so of this prompt); a longer one was
                     // of the reply it leaves behind
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    materialize_slot_deferred_ckpt(admit_slot, true);
+#endif
                     std::vector<ConvCheckpoint> kept;
                     for (ConvCheckpoint& c : sl.checks) {
                         if ((int64_t) c.ids.size() <= rd_from) kept.push_back(std::move(c));
@@ -28342,6 +28574,9 @@ int main(int argc, char** argv) {
                     if (can) park_slot(ys);   // the conversation the slot holds, before this read overwrites it
                     if (can && copy_to_slot(ys, pre, ye)) {
                         BSlot& sl = bs[(size_t) ys];
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        materialize_slot_deferred_ckpt(ys, false);
+#endif
                         sl.reset_keep_cap();
                         sl.ids = std::move(pre);
                         sl.recompute_ids_hash64();
@@ -31690,6 +31925,9 @@ int main(int argc, char** argv) {
                     const uint64_t prev_nvme_committed =
                         (continuing_own_slot && !next_nvme_key.empty() && sl.nvme_key == next_nvme_key) ? sl.nvme_committed_seq
                         : (resume > 0 && !next_nvme_key.empty() && live_nvme_key == next_nvme_key) ? live_nvme_committed : 0;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    materialize_slot_deferred_ckpt(admit_slot, false);
+#endif
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                     sl.reset_keep_cap();
