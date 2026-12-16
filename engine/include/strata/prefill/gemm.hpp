@@ -219,6 +219,7 @@ private:
 #ifdef STRATA_Q4_OPT
     bool w8_safe_logged_ = false;
     bool w16_zone2_frozen_ = false;
+    bool gemm_cache_logged_ = false;
 #if !defined(STRATA_USE_HIP)
     std::vector<void*> retired_ptrs_;
     uint16_t* req8_scratch_ = nullptr;

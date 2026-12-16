@@ -165,9 +165,9 @@ void test_padded_router_masking() {
 
     struct Case { int s_valid; int s_tier; };
     std::vector<Case> cases = {
-        {1, 2}, {3, 4}, {3, 5}, {5, 8}, {7, 8}
+        {1, 2}, {2, 4}, {3, 4}, {3, 5}, {5, 8}, {6, 8}, {7, 8}
     };
-    if (max_tier >= 16) { cases.push_back({9, 12}); cases.push_back({11, 16}); }
+    if (max_tier >= 16) { cases.push_back({9, 12}); cases.push_back({10, 12}); cases.push_back({11, 16}); }
     if (max_tier >= 32) { cases.push_back({17, 24}); cases.push_back({25, 32}); }
     if (max_tier >= 64) { cases.push_back({33, 48}); cases.push_back({51, 64}); }
 
@@ -280,6 +280,39 @@ void test_padded_router_masking() {
 
         cudaFree(d_grp_ptr); cudaFree(d_grp_start); cudaFree(d_counts);
         cudaFree(d_ent_dst); cudaFree(d_ent_tok);
+    }
+
+    // All-dummy sub-group check (s_valid == 0 via row_off >= active_S) across t1/m4/m8/w64 kernels
+    {
+        const int zero_tiers[] = {1, 4, 8, max_tier >= 16 ? 16 : 8};
+        const int32_t active_s_val = 2;
+        const int row_off_past = 4;  // row_off >= active_S => s_valid == 0
+        CK_CUDA(cudaMemcpy(d_active_S, &active_s_val, sizeof(int32_t), cudaMemcpyHostToDevice));
+        for (int zt : zero_tiers) {
+            if (zt > max_tier) continue;
+            std::vector<float> h_poison((size_t) zt * NE, -100.0f);
+            for (int r = 0; r < zt; ++r) {
+                for (int e = 200; e < NE; ++e) h_poison[(size_t) r * NE + e] = 1000.0f + (float) e;
+            }
+            CK_CUDA(cudaMemcpy(d_logits, h_poison.data(), h_poison.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CK_CUDA(cudaMemset(d_plan_pad, 0x7f, plan_i32 * sizeof(int32_t)));
+            *h_plan_err = 0;
+            route_and_plan_256x8(d_logits, d_ids_pad, d_w_pad, zt, d_res, fake_base, nullptr, fake_blob,
+                                 d_plan_pad, capx, st, d_plan_err, d_active_S, row_off_past);
+            CK_CUDA(cudaStreamSynchronize(st));
+            check(*h_plan_err == 0, "all-dummy route_and_plan_256x8: plan_err == 0");
+            int32_t h_hdr[5] = {};
+            CK_CUDA(cudaMemcpy(h_hdr, d_plan_pad, sizeof(h_hdr), cudaMemcpyDeviceToHost));
+            check(h_hdr[0] == 0 && h_hdr[1] == 0 && h_hdr[2] == 0 && h_hdr[4] == 0,
+                  "all-dummy route_and_plan_256x8: counts==0 and start[0]==0");
+            std::vector<int32_t> h_ids((size_t) zt * K, 0);
+            std::vector<float> h_w((size_t) zt * K, 1.0f);
+            CK_CUDA(cudaMemcpy(h_ids.data(), d_ids_pad, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CK_CUDA(cudaMemcpy(h_w.data(), d_w_pad, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int j = 0; j < zt * K; ++j) {
+                check(h_ids[j] == -1 && h_w[j] == 0.0f, "all-dummy route_and_plan_256x8: ids==-1 and weights==0");
+            }
+        }
     }
 
     // Non-AR fallback path: native_router_topk_logits(..., d_active_S, row_off) + resident_plan & resident_hits_plan
@@ -630,10 +663,47 @@ void test_prewarm_vram_guard() {
         guard.record();  // idempotent
         check(strata::core::qwen4_boot_prewarm_vram_bytes(dev) == prev + guard.delta,
               "PrewarmVramGuard::record() is idempotent");
-        std::printf("  [PASS] test_prewarm_vram_guard (nvml_ok=%d, cuda_delta=%.1f MiB, nvml_delta=%.1f MiB, delta=%.1f MiB)\n",
+        std::printf("  [PASS] test_prewarm_vram_guard single-dev (nvml_ok=%d, cuda_delta=%.1f MiB, nvml_delta=%.1f MiB, delta=%.1f MiB)\n",
                     nvml_ok ? 1 : 0, (double) guard.cuda_delta / 1048576.0,
                     (double) guard.nvml_delta / 1048576.0, (double) guard.delta / 1048576.0);
     }
+
+    // Multi-device guard (-1) + nested guard zero double-counting + caller device restoration + no-op (-2)
+    // Keep d_buf live while allocating d_buf2 so CUDA's caching allocator cannot reuse d_buf's slab.
+    void* d_buf2 = nullptr;
+    {
+        const uint64_t prev_multi = strata::core::qwen4_boot_prewarm_vram_bytes(dev);
+        {
+            strata::core::PrewarmVramGuard outer(-1, /*enable_slab_flush=*/true);
+            check(outer.owns_accounting && outer.dev_count >= 1, "multi-device outer guard owns accounting");
+            {
+                strata::core::PrewarmVramGuard inner(dev, /*enable_slab_flush=*/true);
+                check(!inner.owns_accounting, "nested inner guard does not double-account");
+                CK_CUDA(cudaMalloc(&d_buf2, 8ULL << 20));
+                CK_CUDA(cudaMemset(d_buf2, 0, 8ULL << 20));
+                inner.record();
+                check(strata::core::qwen4_boot_prewarm_vram_bytes(dev) == prev_multi,
+                      "nested inner guard does not mutate global credit while outer is active");
+            }
+            outer.record();
+            check(outer.dev_delta[dev] >= (8ULL << 20), "multi-device outer guard captures >= 8 MiB on dev");
+            check(strata::core::qwen4_boot_prewarm_vram_bytes(dev) == prev_multi + outer.dev_delta[dev],
+                  "multi-device outer guard credits dev exactly once (no double-counting)");
+            int cur_dev = -1;
+            CK_CUDA(cudaGetDevice(&cur_dev));
+            check(cur_dev == dev, "multi-device guard restores caller CUDA device");
+        }
+        const uint64_t prev_noop = strata::core::qwen4_boot_prewarm_vram_bytes(dev);
+        {
+            strata::core::PrewarmVramGuard disabled(-2, /*enable_slab_flush=*/false);
+            check(!disabled.active && !disabled.owns_accounting, "disabled PrewarmVramGuard(-2) is inactive");
+            disabled.record();
+        }
+        check(strata::core::qwen4_boot_prewarm_vram_bytes(dev) == prev_noop,
+              "disabled PrewarmVramGuard(-2) leaves global credit unchanged");
+        std::printf("  [PASS] test_prewarm_vram_guard multi-dev + nested + noop\n");
+    }
+    if (d_buf2) CK_CUDA(cudaFree(d_buf2));
     CK_CUDA(cudaFree(d_buf));
 }
 }  // namespace
