@@ -29560,6 +29560,7 @@ int main(int argc, char** argv) {
                     for (auto* p : ps) {
                         if (!p) continue;
                         p->on_merkle_boundary = nullptr;
+                        p->on_merkle_needs_capture = nullptr;
                         p->inflight_base_capture = nullptr;
                         p->merkle_semantic_roots.clear();
                     }
@@ -29596,6 +29597,30 @@ int main(int argc, char** argv) {
                     stage_sp.merkle_chunk_tokens = strata::program::conv_cache::kMerkleChunkTokens;
                     // Only Stage 0 (the leading pipeline stage) owns and consumes the follower capture latch
                     stage_sp.inflight_base_capture = (si == 0) ? &req_inflight_cap->capture_requested : nullptr;
+                    strata::core::SessionState* const stage_ss_ptr = &stage_ss;
+                    stage_sp.on_merkle_needs_capture = [&, si, stage_ss_ptr](int64_t mdone) -> bool {
+                        const int64_t chunk_sz = strata::program::conv_cache::kMerkleChunkTokens;
+                        if (mdone < chunk_sz || (mdone % chunk_sz) != 0) return false;
+                        const size_t kidx = static_cast<size_t>(mdone / chunk_sz) - 1;
+                        if (kidx >= req_merkle_ladder.size() || mdone >= n) return false;
+                        if (req_imgs.empty() && !want_cvec && stage_ss_ptr->shared_kv && strata::core::prefix_cow_enabled()) {
+                            return true;
+                        }
+                        if (!nvme_persist_on || !nvme_mgr.active()) return false;
+                        if (si == 0) {
+                            const uint64_t k64 = strata::program::conv_cache::merkle_key64(req_merkle_ladder[kidx]);
+                            strata::program::conv_cache::MerkleRingEntry cur_e{};
+                            const bool already_cap =
+                                merkle_ring->lookup(k64, merkle_tick, &cur_e) &&
+                                (cur_e.flags & strata::program::conv_cache::kMerkleFlagCapturedRam) != 0;
+                            if (already_cap) return false;
+                            if (req_merkle_hits[kidx] >= 2) return true;
+                            return req_inflight_cap && req_inflight_cap->capture_requested.load(std::memory_order_acquire);
+                        }
+                        std::lock_guard<std::mutex> lk(merkle_part_mu);
+                        auto it = merkle_stage_want.find(mdone);
+                        return it != merkle_stage_want.end() && it->second;
+                    };
                     stage_sp.on_merkle_boundary = [&, si, stage_dev, total_stages](int64_t mdone, bool follower_triggered, std::string& merr) -> bool {
                         const int64_t chunk_sz = strata::program::conv_cache::kMerkleChunkTokens;
                         if (mdone < chunk_sz || (mdone % chunk_sz) != 0) return true;

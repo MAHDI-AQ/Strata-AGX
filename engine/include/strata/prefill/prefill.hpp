@@ -344,7 +344,17 @@ public:
         }
         return def_T;
     }
+    static bool merkle_chunk_needs_sync(bool merkle_active, int64_t mdone, int64_t merkle_step,
+                                        const std::vector<int64_t>& semantic_roots,
+                                        const std::function<bool(int64_t)>& needs_capture) {
+        if (!merkle_active) return false;
+        if (!merkle_is_boundary(mdone, merkle_step, semantic_roots)) return false;
+        return needs_capture ? needs_capture(mdone) : true;
+    }
     std::function<bool(int64_t done, bool follower_triggered, std::string& err)> on_merkle_boundary;
+    /// Optional per-boundary predicate returning true only when `on_merkle_boundary(done, ...)` will
+    /// capture GPU/MTP state at `done`. When false, async `chunk_cb_offloaded` / ring overlap stays on.
+    std::function<bool(int64_t done)> on_merkle_needs_capture;
     std::atomic<bool>* inflight_base_capture = nullptr;
     int64_t merkle_chunk_tokens = 2048;
     std::vector<int64_t> merkle_semantic_roots;

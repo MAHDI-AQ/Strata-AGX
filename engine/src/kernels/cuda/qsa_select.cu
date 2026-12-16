@@ -5286,6 +5286,32 @@ __device__ __forceinline__ bool tp_interval(float s, float2 kn, float P, float Q
     return true;
 }
 
+#ifdef STRATA_Q4_OPT
+// Materialize paged pooled indexer keys [0, n_blocks) into contiguous scratch plus zero-padded row n_blocks.
+// 8 warps/CTA, 1 warp per logical block: 100% uniform warp control flow, coalesced 256 B (FP16) / 512 B (FP32) ops.
+template <bool FP16>
+__global__ void __launch_bounds__(256)
+qsa_gather_paged_pooled_kernel(const float* __restrict__ pooled, const int32_t* __restrict__ page_table,
+                               int64_t n_blocks, void* __restrict__ dst) {
+    const int lane = threadIdx.x & 31;
+    const int64_t stride = (int64_t) gridDim.x * 8;
+    for (int64_t b = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5); b <= n_blocks; b += stride) {
+        int32_t pb = -1;
+        if (lane == 0 && b < n_blocks) pb = page_table[b];
+        pb = __shfl_sync(0xffffffffu, pb, 0);
+        if constexpr (FP16) {
+            uint2 v = make_uint2(0u, 0u);
+            if (pb >= 0) v = reinterpret_cast<const uint2*>(pooled)[(size_t) pb * (IDX_DIM / 4) + lane];
+            reinterpret_cast<uint2*>(dst)[(size_t) b * (IDX_DIM / 4) + lane] = v;
+        } else {
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (pb >= 0) v = reinterpret_cast<const float4*>(pooled)[(size_t) pb * (IDX_DIM / 4) + lane];
+            reinterpret_cast<float4*>(dst)[(size_t) b * (IDX_DIM / 4) + lane] = v;
+        }
+    }
+}
+#endif
+
 // The key norms (upper bounds): per pooled block |tf32(k)| and |tf32(k - tf32(k))|, the split block_scores_tc_kernel
 // makes, in double with every operation rounded up; a non-finite norm becomes +inf (its blocks are never bounded).
 template <bool FP16 = false>
@@ -6181,6 +6207,48 @@ int64_t qsa_two_pass_min_blocks() {
     }();
     return v;
 }
+#ifdef STRATA_Q4_OPT
+bool qsa_paged_tc_on() {
+    const char* q4 = std::getenv("STRATA_Q4_OPT");
+    if (q4 != nullptr && q4[0] == '0') return false;
+    const char* v = std::getenv("STRATA_QWEN4_QSA_PAGED_TC");
+    if (v != nullptr && v[0] == '0' && v[1] == '\0') return false;
+    return true;
+}
+uint64_t qsa_gather_paged_pooled_bytes(int64_t n_blocks, bool pooled_fp16) {
+    if (n_blocks < 0) return 0;
+    const uint64_t row_bytes = pooled_fp16 ? ((uint64_t) IDX_DIM * sizeof(uint16_t))
+                                           : ((uint64_t) IDX_DIM * sizeof(float));
+    const uint64_t raw = ((uint64_t) n_blocks + 1u) * row_bytes;
+    return (raw + 255u) & ~uint64_t(255u);
+}
+bool qsa_gather_paged_pooled(const float* pooled, const int32_t* page_table, int64_t n_blocks,
+                             const QsaShapes& s, void* dst, uint64_t dst_bytes, void* stream,
+                             bool pooled_fp16) {
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    if (n_blocks < 0 || dst == nullptr || (reinterpret_cast<uintptr_t>(dst) & 15u) != 0) return false;
+    if (n_blocks > 0 && (pooled == nullptr || page_table == nullptr)) return false;
+    const uintptr_t src_align = pooled_fp16 ? uintptr_t(7u) : uintptr_t(15u);
+    if (pooled != nullptr && (reinterpret_cast<uintptr_t>(pooled) & src_align) != 0) return false;
+    const uint64_t need = qsa_gather_paged_pooled_bytes(n_blocks, pooled_fp16);
+    if (need == 0 || dst_bytes < need) return false;
+    const int64_t blocks = (n_blocks + 8) / 8;
+    const unsigned grid = (unsigned) (blocks > 65535 ? 65535 : blocks);
+    if (pooled_fp16)
+        qsa_gather_paged_pooled_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            pooled, page_table, n_blocks, dst);
+    else
+        qsa_gather_paged_pooled_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
+            pooled, page_table, n_blocks, dst);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_gather_paged_pooled: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+#endif
+
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
 
 bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
@@ -6906,6 +6974,18 @@ bool qsa_block_scores_two_pass(const float*, const float*, const float*, const i
 void qsa_two_pass_check(const float*, const int32_t*, const float*, const int32_t*, const int32_t*, int64_t, int64_t,
                         int64_t, int64_t, void*, void*) {}
 bool qsa_two_pass_stats(unsigned long long*, bool, void*) { return false; }
+#ifdef STRATA_Q4_OPT
+bool qsa_paged_tc_on() { return false; }
+uint64_t qsa_gather_paged_pooled_bytes(int64_t n_blocks, bool pooled_fp16) {
+    if (n_blocks < 0) return 0;
+    const uint64_t row_bytes = pooled_fp16 ? ((uint64_t) IDX_DIM * sizeof(uint16_t))
+                                           : ((uint64_t) IDX_DIM * sizeof(float));
+    return (((uint64_t) n_blocks + 1u) * row_bytes + 255u) & ~uint64_t(255u);
+}
+bool qsa_gather_paged_pooled(const float*, const int32_t*, int64_t, const QsaShapes&, void*, uint64_t, void*, bool) {
+    return false;
+}
+#endif
 #endif
 
 }  // namespace strata::kernels
