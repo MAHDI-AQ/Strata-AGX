@@ -12,7 +12,9 @@
 
 #include <cstdlib>
 #ifdef STRATA_Q4_OPT
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #endif
 
@@ -376,6 +378,47 @@ inline bool qwen4_badmit_should_async_ckpt(bool short_ckpt_gate_on, bool pf_ckpt
                                            int64_t prompt_tokens, int64_t conv_cache_min_tokens) {
     return qwen4_badmit_async_ckpt_enabled(short_ckpt_gate_on, pf_ckpt_async_d2h_on) &&
            !qwen4_short_ckpt_should_skip(short_ckpt_gate_on, prompt_tokens, conv_cache_min_tokens);
+}
+
+/// Bounded per-stage shared capturer pool size for BADMIT async checkpoints (<= 33 MiB/GPU transient, 0 MiB idle).
+inline constexpr size_t kQwen4BadmitAsyncCkptPoolSize = 2;
+/// Host MemAvailable floor for allocating BADMIT async pinned staging buffers (matches solo stage_ckpt_async).
+inline constexpr uint64_t kQwen4BadmitAsyncCkptMinHostAvailBytes = uint64_t(18) << 30;
+/// Free-VRAM reserve floor for BADMIT async shadow buffers (respects gemm.cu 600 MiB floor while keeping
+/// GPU2/GPU3 above kW8AutoReserve=1400 MiB transiently under K=2 <= 33 MiB and 0 MiB after release()).
+inline constexpr size_t kQwen4BadmitAsyncCkptMinFreeVramBytes = size_t(600) << 20;
+
+inline size_t qwen4_badmit_async_ckpt_pool_size(size_t n_slots) {
+    return n_slots == 0 ? 0 : (n_slots < kQwen4BadmitAsyncCkptPoolSize ? n_slots : kQwen4BadmitAsyncCkptPoolSize);
+}
+
+inline bool qwen4_badmit_async_ckpt_host_budget_ok(uint64_t mem_avail_bytes,
+                                                   bool segpool_v2_active,
+                                                   bool segpool_allow_admit) {
+    return mem_avail_bytes >= kQwen4BadmitAsyncCkptMinHostAvailBytes &&
+           (!segpool_v2_active || segpool_allow_admit);
+}
+
+/// Token-identity guard for deferred checkpoints: requires non-empty exact prefix match against slot tokens.
+inline bool qwen4_deferred_ckpt_ids_match(const int32_t* ckpt_ids, size_t ckpt_n,
+                                          const int32_t* slot_ids, size_t slot_n) {
+    return ckpt_ids != nullptr && slot_ids != nullptr && ckpt_n > 0 && ckpt_n <= slot_n &&
+           std::equal(ckpt_ids, ckpt_ids + ckpt_n, slot_ids);
+}
+
+/// Only keep a slot's prior deferred checkpoint on BADMIT when resuming from an existing slot prefix (not cold/NVMe).
+inline bool qwen4_badmit_keep_deferred_ckpt(int64_t pfx, bool nvme_restored) {
+    return pfx > 0 && !nvme_restored;
+}
+
+/// nan_flush must taint and discard deferred checkpoints for both active and READY_PENDING_GPU slots.
+inline bool qwen4_nan_flush_slot_running(bool active, bool pending_gpu) {
+    return active || pending_gpu;
+}
+
+/// Require all expected stage events non-null and recorded before trusting deferred snapshot wait or READY_PENDING_GPU.
+inline bool qwen4_prefill_done_events_complete(int n_rec, size_t expected_stages, bool all_nonnull) {
+    return all_nonnull && expected_stages > 0 && n_rec == static_cast<int>(expected_stages);
 }
 #endif
 

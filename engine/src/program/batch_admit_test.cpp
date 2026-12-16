@@ -574,6 +574,76 @@ int main() {
             check(strata::core::qwen4_badmit_should_async_ckpt(true, true, 1024, 1024),
                   "BADMIT async ckpt honors conv_cache_min_tokens=1024 (>= 1024 routed async)");
         }
+
+        // Bounded K=2 pool sizing, host memory guard, token-ID mismatch rejection, keep flag,
+        // READY_PENDING_GPU nan_flush, and partial-event completeness guard.
+        {
+            check(strata::core::qwen4_badmit_async_ckpt_pool_size(0) == 0,
+                  "BADMIT async pool size is 0 when 0 slots");
+            check(strata::core::qwen4_badmit_async_ckpt_pool_size(1) == 1,
+                  "BADMIT async pool size is 1 when 1 slot");
+            check(strata::core::qwen4_badmit_async_ckpt_pool_size(16) == 2,
+                  "BADMIT async pool size is bounded at K=2 for 16 slots");
+            check(strata::core::qwen4_badmit_async_ckpt_pool_size(32) == 2,
+                  "BADMIT async pool size is bounded at K=2 for 32 slots");
+
+            constexpr uint64_t k18GiB = uint64_t(18) << 30;
+            check(!strata::core::qwen4_badmit_async_ckpt_host_budget_ok(k18GiB - 1, false, true),
+                  "BADMIT async host guard rejects MemAvailable < 18 GiB");
+            check(strata::core::qwen4_badmit_async_ckpt_host_budget_ok(k18GiB, false, true),
+                  "BADMIT async host guard allows MemAvailable == 18 GiB when SegPool V2 inactive");
+            check(!strata::core::qwen4_badmit_async_ckpt_host_budget_ok(k18GiB, true, false),
+                  "BADMIT async host guard rejects when SegPool V2 governor denies admit");
+            check(strata::core::qwen4_badmit_async_ckpt_host_budget_ok(k18GiB, true, true),
+                  "BADMIT async host guard allows when MemAvailable >= 18 GiB and SegPool V2 admits");
+
+            const std::vector<int32_t> slot_a = {10, 20, 30, 40, 50};
+            const std::vector<int32_t> ckpt_exact = {10, 20, 30, 40, 50};
+            const std::vector<int32_t> ckpt_pfx = {10, 20, 30};
+            const std::vector<int32_t> ckpt_mismatch = {10, 20, 99};
+            const std::vector<int32_t> ckpt_longer = {10, 20, 30, 40, 50, 60};
+            const std::vector<int32_t> ckpt_empty = {};
+            check(strata::core::qwen4_deferred_ckpt_ids_match(
+                      ckpt_exact.data(), ckpt_exact.size(), slot_a.data(), slot_a.size()),
+                  "deferred ckpt token-identity accepts exact match");
+            check(strata::core::qwen4_deferred_ckpt_ids_match(
+                      ckpt_pfx.data(), ckpt_pfx.size(), slot_a.data(), slot_a.size()),
+                  "deferred ckpt token-identity accepts strict prefix match");
+            check(!strata::core::qwen4_deferred_ckpt_ids_match(
+                      ckpt_mismatch.data(), ckpt_mismatch.size(), slot_a.data(), slot_a.size()),
+                  "deferred ckpt token-identity rejects same/shorter length mismatched tokens");
+            check(!strata::core::qwen4_deferred_ckpt_ids_match(
+                      ckpt_longer.data(), ckpt_longer.size(), slot_a.data(), slot_a.size()),
+                  "deferred ckpt token-identity rejects ckpt longer than slot");
+            check(!strata::core::qwen4_deferred_ckpt_ids_match(
+                      ckpt_empty.data(), ckpt_empty.size(), slot_a.data(), slot_a.size()),
+                  "deferred ckpt token-identity rejects empty ckpt");
+
+            check(!strata::core::qwen4_badmit_keep_deferred_ckpt(0, false),
+                  "BADMIT discards prior deferred ckpt on cold admit (pfx == 0)");
+            check(!strata::core::qwen4_badmit_keep_deferred_ckpt(1024, true),
+                  "BADMIT discards prior deferred ckpt on NVMe restore (nvme_restored == true)");
+            check(strata::core::qwen4_badmit_keep_deferred_ckpt(1024, false),
+                  "BADMIT keeps prior deferred ckpt on live slot prefix resume");
+
+            check(!strata::core::qwen4_nan_flush_slot_running(false, false),
+                  "nan_flush skips idle non-pending slot");
+            check(strata::core::qwen4_nan_flush_slot_running(true, false),
+                  "nan_flush taints active decoding slot");
+            check(strata::core::qwen4_nan_flush_slot_running(false, true),
+                  "nan_flush taints READY_PENDING_GPU slot (active==false, pending==true)");
+            check(strata::core::qwen4_nan_flush_slot_running(true, true),
+                  "nan_flush taints active+pending slot");
+
+            check(strata::core::qwen4_prefill_done_events_complete(4, 4, true),
+                  "prefill done events complete when all 4 stages non-null and recorded");
+            check(!strata::core::qwen4_prefill_done_events_complete(3, 4, true),
+                  "prefill done events reject partial recording (3 of 4 stages)");
+            check(!strata::core::qwen4_prefill_done_events_complete(4, 4, false),
+                  "prefill done events reject any nullptr stage event");
+            check(!strata::core::qwen4_prefill_done_events_complete(0, 0, true),
+                  "prefill done events reject empty stage list");
+        }
 #else
         (void) set_env_var;
         (void) default_admit_max;

@@ -317,6 +317,21 @@ public:
     /// Wait for any in-flight D2H on this stage and discard unmaterialized pending state (cancellation/reset).
     void drain_and_discard();
 
+    /// Discard only if `part` is still this capturer's in-flight pending part (safe for shared K-pool reuse).
+    void discard_if_pending(const std::shared_ptr<AsyncStageCheckpointPart>& part);
+
+    /// Set minimum free VRAM reserve (bytes) required before allocating staging buffers (clamped >= 32 MiB).
+    void set_min_free_vram_bytes(size_t bytes);
+
+    /// True while an unmaterialized capture is in flight on this capturer.
+    bool has_pending() const;
+
+    /// True while VRAM shadow / pinned host staging buffers are currently allocated.
+    bool is_allocated() const;
+
+    /// Currently allocated staging buffer size in bytes (0 before first capture and 0 after release()).
+    size_t allocated_bytes() const;
+
     /// Drain in-flight D2H and free VRAM shadow, pinned host buffer, copy stream, and CUDA events.
     void release();
 

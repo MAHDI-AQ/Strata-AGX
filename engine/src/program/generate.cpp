@@ -19586,14 +19586,21 @@ int main(int argc, char** argv) {
         } ev_prefill_done_guard{ev_prefill_done, ev_copy_pre_order, ev_main_ss_copy_done, stages};
         const bool badmit_async_ckpt_on = strata::core::qwen4_badmit_async_ckpt_enabled(
             short_ckpt_gate_on, strata::core::qwen4_pf_ckpt_async_d2h_enabled());
-        std::vector<std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>>> bslot_ckpt_async(bs.size());
+        const size_t badmit_async_pool_sz = badmit_async_ckpt_on
+            ? strata::core::qwen4_badmit_async_ckpt_pool_size(bs.size()) : 0;
+        std::vector<std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>>> bslot_ckpt_async(badmit_async_pool_sz);
+        std::vector<size_t> bslot_ckpt_pool_refs(badmit_async_pool_sz, 0);
+        size_t badmit_async_pool_rr = 0;
         std::vector<std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>>> bslot_deferred_ckpt(bs.size());
-        if (badmit_async_ckpt_on && !bs.empty()) {
+        std::vector<size_t> bslot_deferred_pool_idx(bs.size(), 0);
+        if (badmit_async_pool_sz > 0) {
             const size_t n_st_ck = stages.size() + 1;
-            for (size_t b = 0; b < bs.size(); ++b) {
-                bslot_ckpt_async[b].resize(n_st_ck);
+            for (size_t p = 0; p < badmit_async_pool_sz; ++p) {
+                bslot_ckpt_async[p].resize(n_st_ck);
                 for (size_t k = 0; k < n_st_ck; ++k) {
-                    bslot_ckpt_async[b][k] = std::make_unique<strata::core::AsyncStageCheckpointCapturer>();
+                    bslot_ckpt_async[p][k] = std::make_unique<strata::core::AsyncStageCheckpointCapturer>();
+                    bslot_ckpt_async[p][k]->set_min_free_vram_bytes(
+                        strata::core::kQwen4BadmitAsyncCkptMinFreeVramBytes);
                 }
             }
         }
@@ -19607,20 +19614,50 @@ int main(int argc, char** argv) {
                 }
             }
         } bslot_ckpt_async_guard{bslot_ckpt_async, bslot_deferred_ckpt};
-        auto materialize_slot_deferred_ckpt = [&](int b, bool keep) {
+        auto release_bslot_pool_if_idle = [&](size_t pool_idx) {
+            if (pool_idx >= bslot_ckpt_async.size()) return;
+            bool any_pending = false;
+            if (pool_idx < bslot_ckpt_pool_refs.size() && bslot_ckpt_pool_refs[pool_idx] > 0) {
+                for (const auto& sc : bslot_ckpt_async[pool_idx]) {
+                    if (sc && sc->has_pending()) { any_pending = true; break; }
+                }
+            }
+            if (!any_pending) {
+                for (auto& sc : bslot_ckpt_async[pool_idx]) {
+                    if (sc && sc->is_allocated()) sc->release();
+                }
+            }
+        };
+        auto materialize_slot_deferred_ckpt = [&](int b, bool keep, bool allow_release = true) {
             if (b < 0 || (size_t) b >= bslot_deferred_ckpt.size() || bslot_deferred_ckpt[(size_t) b].empty()) return;
             auto aparts = std::move(bslot_deferred_ckpt[(size_t) b]);
             bslot_deferred_ckpt[(size_t) b].clear();
+            const size_t pool_idx = bslot_deferred_pool_idx[(size_t) b];
+            bslot_deferred_pool_idx[(size_t) b] = 0;
+            if (pool_idx < bslot_ckpt_pool_refs.size() && bslot_ckpt_pool_refs[pool_idx] > 0) {
+                --bslot_ckpt_pool_refs[pool_idx];
+            }
+            auto discard_aparts = [&]() {
+                if (pool_idx < bslot_ckpt_async.size()) {
+                    for (size_t k = 0; k < aparts.size() && k < bslot_ckpt_async[pool_idx].size(); ++k) {
+                        if (bslot_ckpt_async[pool_idx][k] && aparts[k]) {
+                            bslot_ckpt_async[pool_idx][k]->discard_if_pending(aparts[k]);
+                        }
+                    }
+                }
+                if (allow_release) release_bslot_pool_if_idle(pool_idx);
+            };
             const size_t n_st_ck = stages.size() + 1;
-            if (!keep || aparts.size() != n_st_ck || bslot_ckpt_async[(size_t) b].size() != n_st_ck) {
-                for (auto& sc : bslot_ckpt_async[(size_t) b]) if (sc) sc->drain_and_discard();
+            if (!keep || aparts.size() != n_st_ck ||
+                pool_idx >= bslot_ckpt_async.size() || bslot_ckpt_async[pool_idx].size() != n_st_ck) {
+                discard_aparts();
                 return;
             }
             bool mat_ok = true;
             for (size_t k = 0; k < n_st_ck; ++k) {
                 std::string mat_err;
-                if (!bslot_ckpt_async[(size_t) b][k] ||
-                    !bslot_ckpt_async[(size_t) b][k]->materialize(aparts[k], mat_err)) {
+                if (!bslot_ckpt_async[pool_idx][k] ||
+                    !bslot_ckpt_async[pool_idx][k]->materialize(aparts[k], mat_err)) {
                     if (trace) {
                         std::fprintf(stderr, "strata trace: BADMIT async ckpt materialize slot %d stage %zu failed (%s)\n",
                                      b, k, mat_err.c_str());
@@ -19630,18 +19667,23 @@ int main(int argc, char** argv) {
                 }
             }
             if (!mat_ok) {
-                for (auto& sc : bslot_ckpt_async[(size_t) b]) if (sc) sc->drain_and_discard();
+                discard_aparts();
                 return;
             }
+            if (allow_release) release_bslot_pool_if_idle(pool_idx);
             BSlot& sl = bs[(size_t) b];
             ConvCheckpoint c = std::move(aparts[0]->ckpt);
-            if (c.ids.empty() || c.ids.size() > sl.ids.size()) return;
             c.imgs.clear();
             c.pinned = false;
             c.plan = {};
             c.stage_parts.resize(stages.size());
             for (size_t k = 1; k < n_st_ck; ++k) {
                 c.stage_parts[k - 1] = std::move(aparts[k]->ckpt);
+            }
+            if (!strata::core::qwen4_deferred_ckpt_ids_match(
+                    c.ids.data(), c.ids.size(), sl.ids.data(), sl.ids.size())) {
+                if (ckpt_pool.on()) ckpt_pool.give(std::move(c));
+                return;
             }
             bool already_have_same_len = false;
             for (size_t ci = 0; ci < sl.checks.size();) {
@@ -24668,6 +24710,9 @@ int main(int argc, char** argv) {
                         rsl.nvme_committed_seq = (!t.nvme_conv->is_immutable_base &&
                             t.nvme_conv->parent_base_key.empty() && t.nvme_conv->nvme_key == t.nvme_key)
                             ? (uint64_t) t.pfx : 0;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        materialize_slot_deferred_ckpt(b, false);
+#endif
                         rsl.checks.clear();
                         if (stages.empty()) {
                             for (const auto& c : t.nvme_conv->checkpoints)
@@ -25173,7 +25218,8 @@ int main(int argc, char** argv) {
                     }
                     BSlot& sl = bs[(size_t) t.b];
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                    materialize_slot_deferred_ckpt(t.b, true);
+                    materialize_slot_deferred_ckpt(
+                        t.b, strata::core::qwen4_badmit_keep_deferred_ckpt(t.pfx, t.nvme_restored), false);
 #endif
                     std::vector<ConvCheckpoint> kept;
                     for (ConvCheckpoint& c : sl.checks) {
@@ -25220,14 +25266,36 @@ int main(int argc, char** argv) {
                         if (!already_have_same_len) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                             bool badmit_enqueued_async = false;
-                            if (badmit_async_ckpt_on && (size_t) t.b < bslot_ckpt_async.size() &&
-                                bslot_ckpt_async[(size_t) t.b].size() == bslot_ss.size()) {
+                            if (badmit_async_ckpt_on && !bslot_ckpt_async.empty() &&
+                                bslot_ckpt_async[0].size() == bslot_ss.size()) {
                                 const size_t n_st_ck = bslot_ss.size();
+                                const size_t pool_idx = (badmit_async_pool_rr++) % bslot_ckpt_async.size();
+                                bool host_budget_ok = true;
+                                bool pool_needs_alloc = false;
+                                for (size_t k = 0; k < n_st_ck; ++k) {
+                                    if (!bslot_ckpt_async[pool_idx][k] || !bslot_ckpt_async[pool_idx][k]->is_allocated()) {
+                                        pool_needs_alloc = true;
+                                        break;
+                                    }
+                                }
+                                if (pool_needs_alloc) {
+                                    const auto hmem = strata::core::sample_host_memory();
+                                    const uint64_t avail_bytes = hmem ? hmem->available : 0;
+                                    const bool sp_v2_active = strata::core::segpool_v2_enabled() &&
+                                                              segpool != nullptr && segpool->active();
+                                    bool sp_allow = true;
+                                    if (sp_v2_active) {
+                                        const auto dec = segpool_gov.evaluate(avail_bytes, segpool->resident_bytes());
+                                        sp_allow = dec.allow_admit;
+                                    }
+                                    host_budget_ok = strata::core::qwen4_badmit_async_ckpt_host_budget_ok(
+                                        avail_bytes, sp_v2_active, sp_allow);
+                                }
                                 std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>> aparts(n_st_ck);
                                 std::string aerr;
-                                bool all_captured = true;
-                                bool any_fallback = false;
-                                if (t.delta < 2) {
+                                bool all_captured = host_budget_ok;
+                                bool any_fallback = !host_budget_ok;
+                                if (all_captured && t.delta < 2) {
                                     // Restore/zero-only ticket (not in sp.run_batch_slots): order private copy stream before D2D.
                                     for (size_t k = 0; all_captured && k < n_st_ck; ++k) {
                                         const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
@@ -25240,8 +25308,8 @@ int main(int argc, char** argv) {
                                 for (size_t k = 0; all_captured && k < n_st_ck; ++k) {
                                     auto& st_sp = (k == 0) ? sp : stages[k - 1]->sp;
                                     bool fb = false;
-                                    if (!bslot_ckpt_async[(size_t) t.b][k] ||
-                                        !bslot_ckpt_async[(size_t) t.b][k]->capture_async(
+                                    if (!bslot_ckpt_async[pool_idx][k] ||
+                                        !bslot_ckpt_async[pool_idx][k]->capture_async(
                                             st_sp.compute_device(), st_sp.compute_stream(),
                                             *bslot_ss[k][(size_t) t.b], g, sl.ids, aparts[k], fb, aerr)) {
                                         all_captured = false;
@@ -25253,12 +25321,16 @@ int main(int argc, char** argv) {
                                 // records ev_prefill_done[t.b][k] on st_sp.compute_stream() strictly after capture_async's
                                 // D2D on that stream, and pump() gates Verifier access on ev_prefill_done. Otherwise wait
                                 // ONLY on ev_snap_ready (D2D complete, ~0.02 ms; never D2H) before Verifier runs.
-                                const bool defer_snap_wait =
-                                    pf_noblock_sync_on && piped && t.delta >= 2 &&
-                                    (size_t) t.b < ev_prefill_done.size() && !ev_prefill_done[(size_t) t.b].empty();
+                                bool all_prefill_evs = pf_noblock_sync_on && piped && t.delta >= 2 &&
+                                                       (size_t) t.b < ev_prefill_done.size() &&
+                                                       ev_prefill_done[(size_t) t.b].size() == n_st_ck;
+                                for (size_t k = 0; all_prefill_evs && k < n_st_ck; ++k) {
+                                    if (ev_prefill_done[(size_t) t.b][k] == nullptr) all_prefill_evs = false;
+                                }
+                                const bool defer_snap_wait = all_prefill_evs;
                                 if (all_captured && !defer_snap_wait) {
                                     for (size_t k = 0; all_captured && k < n_st_ck; ++k) {
-                                        if (!bslot_ckpt_async[(size_t) t.b][k]->wait_snapshot_ready(aerr)) {
+                                        if (!bslot_ckpt_async[pool_idx][k]->wait_snapshot_ready(aerr)) {
                                             all_captured = false;
                                             break;
                                         }
@@ -25266,9 +25338,16 @@ int main(int argc, char** argv) {
                                 }
                                 if (all_captured) {
                                     bslot_deferred_ckpt[(size_t) t.b] = std::move(aparts);
+                                    bslot_deferred_pool_idx[(size_t) t.b] = pool_idx;
+                                    ++bslot_ckpt_pool_refs[pool_idx];
                                     badmit_enqueued_async = true;
                                 } else {
-                                    for (auto& sc : bslot_ckpt_async[(size_t) t.b]) if (sc) sc->drain_and_discard();
+                                    for (size_t k = 0; k < n_st_ck; ++k) {
+                                        if (bslot_ckpt_async[pool_idx][k] && aparts[k]) {
+                                            bslot_ckpt_async[pool_idx][k]->discard_if_pending(aparts[k]);
+                                        }
+                                    }
+                                    release_bslot_pool_if_idle(pool_idx);
                                     if (!any_fallback && trace) {
                                         std::fprintf(stderr, "strata trace: BADMIT async ckpt slot %d fell back (%s)\n",
                                                      t.b, aerr.c_str());
@@ -25388,26 +25467,39 @@ int main(int argc, char** argv) {
                         bool rec_ok = false;
                         if (t.delta >= 2) {
                             std::vector<void*> ev_ptrs(ev_prefill_done[(size_t) t.b].size(), nullptr);
-                            for (size_t k = 0; k < ev_ptrs.size(); ++k) ev_ptrs[k] = static_cast<void*>(ev_prefill_done[(size_t) t.b][k]);
+                            bool all_nonnull = !ev_ptrs.empty();
+                            for (size_t k = 0; k < ev_ptrs.size(); ++k) {
+                                ev_ptrs[k] = static_cast<void*>(ev_prefill_done[(size_t) t.b][k]);
+                                if (ev_ptrs[k] == nullptr) all_nonnull = false;
+                            }
                             std::string rec_err;
-                            rec_ok = sp.record_stage_done_events(ev_ptrs.data(), (int) ev_ptrs.size(), n_rec, rec_err) && n_rec > 0;
+                            rec_ok = all_nonnull &&
+                                     sp.record_stage_done_events(ev_ptrs.data(), (int) ev_ptrs.size(), n_rec, rec_err) &&
+                                     strata::core::qwen4_prefill_done_events_complete(n_rec, ev_ptrs.size(), all_nonnull);
                         } else {
                             // Restore/zero-only ticket (not in sp.run_batch_slots): record completion on private_stream.
                             const size_t n_dev = ev_prefill_done[(size_t) t.b].size();
-                            std::vector<uint8_t> r_ok(n_dev, 0);
-                            badmit_setup_threads.run(n_dev, [&](size_t k) {
-                                cudaEvent_t ev = ev_prefill_done[(size_t) t.b][k];
-                                if (ev == nullptr) return;
-                                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                                std::string re;
-                                if (strata::core::conversation_record_copy_event(ev, re)) r_ok[k] = 1;
-                            });
-                            bool all_r = true;
+                            bool all_nonnull = (n_dev > 0);
                             for (size_t k = 0; k < n_dev; ++k) {
-                                if (ev_prefill_done[(size_t) t.b][k] != nullptr && !r_ok[k]) { all_r = false; break; }
-                                if (r_ok[k]) ++n_rec;
+                                if (ev_prefill_done[(size_t) t.b][k] == nullptr) { all_nonnull = false; break; }
                             }
-                            rec_ok = all_r && n_rec > 0;
+                            if (all_nonnull) {
+                                std::vector<uint8_t> r_ok(n_dev, 0);
+                                badmit_setup_threads.run(n_dev, [&](size_t k) {
+                                    cudaEvent_t ev = ev_prefill_done[(size_t) t.b][k];
+                                    if (ev == nullptr) return;
+                                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                    std::string re;
+                                    if (strata::core::conversation_record_copy_event(ev, re)) r_ok[k] = 1;
+                                });
+                                bool all_r = true;
+                                for (size_t k = 0; k < n_dev; ++k) {
+                                    if (!r_ok[k]) { all_r = false; break; }
+                                    ++n_rec;
+                                }
+                                rec_ok = all_r &&
+                                         strata::core::qwen4_prefill_done_events_complete(n_rec, n_dev, all_nonnull);
+                            }
                         }
                         if (rec_ok) {
                             ev_prefill_done_n[(size_t) t.b] = n_rec;
@@ -25416,12 +25508,14 @@ int main(int argc, char** argv) {
                         } else {
                             if (badmit_async_ckpt_on && (size_t) t.b < bslot_deferred_ckpt.size() &&
                                 !bslot_deferred_ckpt[(size_t) t.b].empty()) {
+                                const size_t p_idx = bslot_deferred_pool_idx[(size_t) t.b];
                                 std::string werr;
-                                bool w_ok = true;
-                                for (auto& sc : bslot_ckpt_async[(size_t) t.b]) {
+                                bool w_ok = (p_idx < bslot_ckpt_async.size());
+                                for (size_t k = 0; w_ok && k < bslot_ckpt_async[p_idx].size(); ++k) {
+                                    auto& sc = bslot_ckpt_async[p_idx][k];
                                     if (sc && !sc->wait_snapshot_ready(werr)) { w_ok = false; break; }
                                 }
-                                if (!w_ok) materialize_slot_deferred_ckpt(t.b, false);
+                                if (!w_ok) materialize_slot_deferred_ckpt(t.b, false, false);
                             }
                             sl.active = true;
                             slot_ready_state[(size_t) t.b].store(static_cast<int>(SlotReadyState::DECODING), std::memory_order_release);
@@ -25441,6 +25535,11 @@ int main(int argc, char** argv) {
                         serve_printf("BADM %d 1\n", t.b);
                     }
                 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                for (size_t p = 0; p < bslot_ckpt_async.size(); ++p) {
+                    release_bslot_pool_if_idle(p);
+                }
+#endif
                 // One initialization pass for all newly admitted slots, then one advance.
 #if !defined(STRATA_Q4_OPT) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
                 for (BaTicket& t : tk)
@@ -26353,15 +26452,20 @@ int main(int argc, char** argv) {
                 const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
                 size_t n_slots = 0, n_running = 0;
                 for (BSlot& sl : bs)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (strata::core::qwen4_nan_flush_slot_running(
+                            sl.active, slot_is_pending_gpu((size_t) (&sl - bs.data())))) {   // a running or pending slot finishes its reply, but is not kept as a cache after it
+#else
                     if (sl.active) {   // a running slot finishes its reply, but is not kept as a cache after it
+#endif
                         sl.tainted = true;
                         ++n_running;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        materialize_slot_deferred_ckpt((int) (&sl - bs.data()), false);
+#endif
                         // STRATA_SLOT_CKPT_MOVE reads a running slot's checkpoints (and a finished one's: lent_slot):
                         // they predate the flush, so they go now
                         if (slot_ckpt_move_env()) {
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                            materialize_slot_deferred_ckpt((int) (&sl - bs.data()), false);
-#endif
                             if (ckpt_pool.on())
                                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                             sl.checks.clear();

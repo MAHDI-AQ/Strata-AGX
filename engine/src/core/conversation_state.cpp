@@ -1679,6 +1679,7 @@ struct AsyncStageCheckpointCapturer::Impl {
     void* d_shadow = nullptr;
     void* h_pinned = nullptr;
     size_t cap_bytes = 0;
+    size_t min_free_vram_bytes = kMinFreeVramBytes;
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t ev_snap_ready = nullptr;
     cudaEvent_t ev_d2h_done = nullptr;
@@ -1769,8 +1770,9 @@ struct AsyncStageCheckpointCapturer::Impl {
         }
         const OnDevice on_dev(target_dev);
         size_t free_b = 0, total_b = 0;
+        const size_t min_free = std::max(kMinFreeVramBytes, min_free_vram_bytes);
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-            free_b < need_bytes + kMinFreeVramBytes) {
+            free_b < need_bytes || free_b - need_bytes < min_free) {
             (void) cudaGetLastError();
             fallback_to_sync = true;
             error = "async stage checkpoint: insufficient free VRAM for shadow buffer";
@@ -2014,6 +2016,41 @@ void AsyncStageCheckpointCapturer::drain_and_discard() {
     }
     impl_->in_flight = false;
     impl_->pending_part.reset();
+}
+
+void AsyncStageCheckpointCapturer::discard_if_pending(const std::shared_ptr<AsyncStageCheckpointPart>& part) {
+    if (!part) return;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->pending_part != part) return;
+    if (impl_->dev >= 0 && impl_->in_flight && impl_->ev_d2h_done != nullptr) {
+        const OnDevice on_dev(impl_->dev);
+        (void) cudaEventSynchronize(impl_->ev_d2h_done);
+        (void) cudaGetLastError();
+    }
+    impl_->in_flight = false;
+    impl_->pending_part.reset();
+    part->materialized = true;
+    part->ok = false;
+}
+
+void AsyncStageCheckpointCapturer::set_min_free_vram_bytes(size_t bytes) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->min_free_vram_bytes = std::max(Impl::kMinFreeVramBytes, bytes);
+}
+
+bool AsyncStageCheckpointCapturer::has_pending() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->in_flight || impl_->pending_part != nullptr;
+}
+
+bool AsyncStageCheckpointCapturer::is_allocated() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->d_shadow != nullptr || impl_->h_pinned != nullptr;
+}
+
+size_t AsyncStageCheckpointCapturer::allocated_bytes() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->cap_bytes;
 }
 
 void AsyncStageCheckpointCapturer::release() {
