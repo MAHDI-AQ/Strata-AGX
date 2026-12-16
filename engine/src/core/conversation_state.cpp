@@ -933,7 +933,16 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_dead, c.dead.data() + j * z.dead, z.dead, error, pool_opt) ||
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error, pool_opt)) return false;
         if (!c.ids.empty()) {
+#ifdef STRATA_Q4_OPT
+            const size_t logical_row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+            const int32_t skv_phys = st.shared_kv
+                ? shared_kv_exclusive_phys_page(*st.shared_kv, (int64_t) logical_row)
+                : 0;
+            if (!st.shared_kv || skv_phys >= 0) {
+            const size_t row = st.shared_kv ? (size_t) skv_phys : logical_row;
+#else
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+#endif
             if (st.idx_pooled_fp16) {
                 uint16_t* dst16 = reinterpret_cast<uint16_t*>(st.idx_pooled) + row * (size_t) g.idx_key_dim;
                 if (pool_opt && c.dead_fp16.size() == n_qsa * (size_t) g.idx_key_dim) {
@@ -948,6 +957,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             } else {
                 if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error, pool_opt)) return false;
             }
+#ifdef STRATA_Q4_OPT
+            }
+#endif
         }
 #ifdef STRATA_Q4_OPT
         if (qwen4_frontier_zero_enabled() && st.kv_mode == 0) {
@@ -1032,7 +1044,16 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
+#ifdef STRATA_Q4_OPT
+            const size_t logical_row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+            const int32_t skv_phys = b.shared_kv
+                ? shared_kv_exclusive_phys_page(*b.shared_kv, (int64_t) logical_row)
+                : 0;
+            if (!b.shared_kv || skv_phys >= 0) {
+            const size_t row = b.shared_kv ? (size_t) skv_phys : logical_row;
+#else
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+#endif
             if (b.idx_pooled_fp16) {
                 uint16_t* dst16 = reinterpret_cast<uint16_t*>(b.idx_pooled) + row * (size_t) g.idx_key_dim;
                 cudaStream_t pst = nullptr;
@@ -1042,6 +1063,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             } else {
                 if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
             }
+#ifdef STRATA_Q4_OPT
+            }
+#endif
         }
 #ifdef STRATA_Q4_OPT
         if (qwen4_frontier_zero_enabled() && b.kv_mode == 0) {

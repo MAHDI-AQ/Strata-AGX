@@ -2,6 +2,7 @@
 // Verification & sanitizer test suite for Qwen4 non-blocking prefill sync (STRATA_QWEN4_PF_NOBLOCK_SYNC=1)
 // and Opt-in (STRATA_QWEN4_ADAPTIVE_BYIELD=1 + STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE=1024).
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/verify.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/kernels/cuda/handoff_bf16.cuh"
 
@@ -681,6 +682,121 @@ bool test_merkle_per_chunk_sync_gating() {
     return true;
 }
 
+__global__ void test_spin_wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t want,
+                                              uint32_t* out_done) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        while (*flag < want) {
+        }
+        if (out_done != nullptr) *out_done = 1u;
+    }
+}
+
+static bool test_verify_ple_flag_before_launch_and_noblock_sync() {
+    using strata::core::Verifier;
+    // 1) Exhaustive 16-case truth table for Verifier::should_publish_ar_ple_before_launch.
+    for (int mask = 0; mask < 16; ++mask) {
+        const bool ar = (mask & 1) != 0;
+        const bool ple_ready = (mask & 2) != 0;
+        const bool ple_stage = (mask & 4) != 0;
+        const bool ple_pending = (mask & 8) != 0;
+        const bool expect = ar && ple_ready && ple_stage && !ple_pending;
+        if (Verifier::should_publish_ar_ple_before_launch(ar, ple_ready, ple_stage, ple_pending) != expect) {
+            std::fprintf(stderr, "FAIL verify_ple_flag: truth table mismatch at mask=%d\n", mask);
+            return false;
+        }
+    }
+
+    // 2) Real CUDA graph wait_flag_ge(m_flag, 1) on a non-blocking ver_stream reproducing the
+    //    concurrent multi-request deadlock pattern (BADMIT pump(true) -> BGENB under PF_NOBLOCK_SYNC=1).
+    uint32_t* h_flag = nullptr;
+    uint32_t* m_flag = nullptr;
+    uint32_t* d_done = nullptr;
+    uint32_t* d_aux = nullptr;
+    cudaStream_t ver_stream = nullptr;
+    cudaStream_t main_stream = nullptr;
+    CHECK_CUDA(cudaHostAlloc(&h_flag, 64, cudaHostAllocMapped));
+    CHECK_CUDA(cudaHostGetDevicePointer(&m_flag, h_flag, 0));
+    CHECK_CUDA(cudaMalloc(&d_done, sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&d_aux, 4096));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&ver_stream, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking));
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CHECK_CUDA(cudaStreamBeginCapture(ver_stream, cudaStreamCaptureModeThreadLocal));
+    test_spin_wait_flag_ge_kernel<<<1, 1, 0, ver_stream>>>(m_flag, 1u, d_done);
+    CHECK_CUDA(cudaStreamEndCapture(ver_stream, &graph));
+    CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+    // Case A: Publishing *h_flag = 1 BEFORE cudaGraphLaunch allows immediate cudaDeviceSynchronize() with 0 stall.
+    *(volatile uint32_t*) h_flag = 0u;
+    CHECK_CUDA(cudaMemsetAsync(d_done, 0, sizeof(uint32_t), ver_stream));
+    CHECK_CUDA(cudaStreamSynchronize(ver_stream));
+    std::atomic<bool> wd_done{false};
+    std::atomic<bool> wd_tripped{false};
+    std::thread wd_a([&] {
+        for (int i = 0; i < 1000 && !wd_done.load(std::memory_order_acquire); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!wd_done.load(std::memory_order_acquire)) {
+            wd_tripped.store(true, std::memory_order_release);
+            *(volatile uint32_t*) h_flag = 1u;
+        }
+    });
+    if (Verifier::should_publish_ar_ple_before_launch(true, true, true, false)) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        *(volatile uint32_t*) h_flag = 1u;
+    }
+    CHECK_CUDA(cudaGraphLaunch(exec, ver_stream));
+    CHECK_CUDA(cudaDeviceSynchronize());
+    wd_done.store(true, std::memory_order_release);
+    wd_a.join();
+    uint32_t h_done = 0u;
+    CHECK_CUDA(cudaMemcpy(&h_done, d_done, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    if (wd_tripped.load() || h_done != 1u) {
+        std::fprintf(stderr, "FAIL verify_ple_flag: Case A pre-launch publish stalled/incomplete\n");
+        return false;
+    }
+
+    // Case B: While ver_stream is HELD spinning (*h_flag == 0), non-blocking main_stream work + sync
+    //         completes immediately without deadlocking against ver_stream.
+    *(volatile uint32_t*) h_flag = 0u;
+    CHECK_CUDA(cudaMemsetAsync(d_done, 0, sizeof(uint32_t), ver_stream));
+    CHECK_CUDA(cudaStreamSynchronize(ver_stream));
+    wd_done.store(false, std::memory_order_release);
+    wd_tripped.store(false, std::memory_order_release);
+    std::thread wd_b([&] {
+        for (int i = 0; i < 1000 && !wd_done.load(std::memory_order_acquire); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!wd_done.load(std::memory_order_acquire)) {
+            wd_tripped.store(true, std::memory_order_release);
+            *(volatile uint32_t*) h_flag = 1u;
+        }
+    });
+    CHECK_CUDA(cudaGraphLaunch(exec, ver_stream));
+    CHECK_CUDA(cudaMemsetAsync(d_aux, 0x5A, 4096, main_stream));
+    CHECK_CUDA(cudaStreamSynchronize(main_stream));
+    const bool still_held = (*(volatile uint32_t*) h_flag == 0u);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    *(volatile uint32_t*) h_flag = 1u;
+    CHECK_CUDA(cudaStreamSynchronize(ver_stream));
+    wd_done.store(true, std::memory_order_release);
+    wd_b.join();
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(main_stream);
+    cudaStreamDestroy(ver_stream);
+    cudaFree(d_aux);
+    cudaFree(d_done);
+    cudaFreeHost(h_flag);
+    if (wd_tripped.load() || !still_held) {
+        std::fprintf(stderr, "FAIL verify_ple_flag: Case B main_stream blocked on held ver_stream\n");
+        return false;
+    }
+    std::printf("[PASS] test_verify_ple_flag_before_launch_and_noblock_sync (16/16 truth table + graph pre-launch publish + concurrent main_stream)\n");
+    return true;
+}
+
 #endif
 
 }  // namespace
@@ -700,6 +816,7 @@ int main() {
     all_ok &= test_byield_yielded_superchunk_zero_ulp();
     all_ok &= test_byield_run_chunk_len_ple_parity();
     all_ok &= test_merkle_per_chunk_sync_gating();
+    all_ok &= test_verify_ple_flag_before_launch_and_noblock_sync();
 #else
     std::printf("prefill_noblock_sync_byield_parity: non-Qwen4 build (preprocessor-identical no-op)\n");
 #endif

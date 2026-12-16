@@ -201,6 +201,12 @@ bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
 bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t upto_cells, void* stream,
                             std::string& err);
 
+#ifdef STRATA_Q4_OPT
+/// Returns the physical page ID mapped at `logical_page` iff it is mapped and exclusively owned
+/// (refcount == 1), else -1. Never returns a CoW-shared page so callers cannot mutate sibling slots.
+int32_t shared_kv_exclusive_phys_page(const SharedKvBinding& b, int64_t logical_page);
+#endif
+
 /// Zero unused sub-page KV tail cells [L % page_size .. page_size) on logical page `L / page_size`
 /// ONLY if that physical page is exclusively owned (refcount == 1). Never mutates shared pages.
 bool shared_kv_zero_partial_page_tail(const SharedKvBinding& b, int64_t local_layer, int64_t L, void* stream,

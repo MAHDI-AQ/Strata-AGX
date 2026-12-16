@@ -8021,6 +8021,16 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     return true;
 }
 
+#ifdef STRATA_Q4_OPT
+void Verifier::publish_ar_ple_flag_if_ready() noexcept {
+    if (h_flag_ == nullptr || ss_ == nullptr) return;
+    if (!should_publish_ar_ple_before_launch(ar_on(), ss_->ple.ready(), ple_stage(), batch_ple_pending_)) return;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    strata_store_fence();
+    *(volatile uint32_t*) h_flag_ = 1;
+}
+#endif
+
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  std::string& err) {
     const OnDevice on_device(device_);
@@ -8048,6 +8058,9 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
         return false;
     }
 #ifdef STRATA_Q4_OPT
+    // stage_batch() already gathered h_ple_ synchronously; publish *h_flag_ = 1 before launch so an
+    // all-resident Stage-0 graph never stalls at layer 1 waiting for a later batch_poll()/batch_serve().
+    publish_ar_ple_flag_if_ready();
     cudaError_t le = cudaSuccess;
     if (q4_graph_collapse_enabled()) {
         if (use_collapsed_batch_key(rows, S) && d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr) {
@@ -9874,6 +9887,9 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     if (!resolve_batch_launch_graphs(rows, S, base, last_batch_sel_long_, exec_graph, commit_graph, err)) {
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    publish_ar_ple_flag_if_ready();
+#endif
     cudaError_t le = cudaGraphLaunch(exec_graph, cs_);
     if (le == cudaSuccess && commit_graph != nullptr) {   // (else the window has kept its rows itself)
 #ifdef STRATA_Q4_OPT

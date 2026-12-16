@@ -603,6 +603,17 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
     return true;
 }
 
+int32_t shared_kv_exclusive_phys_page(const SharedKvBinding& b, int64_t logical_page) {
+    if (!b.arena || b.host_page_table == nullptr || logical_page < 0 || logical_page >= b.max_pages) return -1;
+    SharedKvArena& a = *b.arena;
+    std::lock_guard<std::mutex> lk(a.mu);
+    const int32_t cand = b.host_page_table[logical_page];
+    if (cand >= 0 && (size_t) cand < a.core.refcount.size() && a.core.refcount[(size_t) cand] == 1u) {
+        return cand;
+    }
+    return -1;
+}
+
 bool shared_kv_zero_partial_page_tail(const SharedKvBinding& b, int64_t local_layer, int64_t L, void* stream,
                                       std::string& err) {
     if (!b.arena || L < 0) return true;

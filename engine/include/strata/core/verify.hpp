@@ -318,6 +318,15 @@ public:
     /// Is the zero-doorbell graph the one a batch window would run now (every expert of the stage in VRAM by the host
     /// table)?  Looks at the table, as each window does.  (STRATA_ADMIT_MERGE_FIRST's gate.)
     bool ar_live() { refresh_ar(); return ar_on(); }
+#ifdef STRATA_Q4_OPT
+    /// True when this stage is currently on the all-resident zero-doorbell graph (no host layer doorbells).
+    bool ar_active() const noexcept { return ar_on(); }
+    /// True when batch_launch/batch_launch_rows should publish *h_flag_ = 1 BEFORE cudaGraphLaunch.
+    static bool should_publish_ar_ple_before_launch(bool ar, bool ple_ready, bool ple_stage,
+                                                    bool ple_pending) noexcept {
+        return ar && ple_ready && ple_stage && !ple_pending;
+    }
+#endif
     /// STRATA_SPLIT_OVERLAP=1 (opt-in; stages on DIFFERENT devices only): the hand-off carries a ready flag (one
     /// mapped word per hand-off buffer: host and device addresses).  The writing stage raises it from the GPU when
     /// its hand-off is out (handoff_publish); the reading stage's window graph waits on it (wait_flag_ge) - so the
@@ -943,6 +952,9 @@ private:
     /// was all-resident.  refresh_ar() looks at the host table before each window.
     bool ar_off_ = false;
     bool ar_on() const { return all_resident_ && !ar_off_; }
+#ifdef STRATA_Q4_OPT
+    void publish_ar_ple_flag_if_ready() noexcept;
+#endif
     void refresh_ar();
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
