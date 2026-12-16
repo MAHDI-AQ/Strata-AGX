@@ -1091,7 +1091,7 @@ except the thinking default (off) and the memory tier (chosen for your computer 
 | `--mtp FILE --spec mtp (Mac)` | the Metal engine takes the MTP sidecar like the CUDA and HIP ones since its command line was aligned (L32-METAL f9fbc1d186): --mtp FILE --spec mtp --spec-adaptive, only when its --info FILE --kv says mtp=1; a Mac keeps the whole model in memory: no tiers, no pictures | engine-flag | default |
 
 
-## Qwen4-35B-A3B options (20)
+## Qwen4-35B-A3B options (25)
 
 These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,
 except the build and the PLE table (chosen for your computer), pictures and the MTP sidecar (on by default; `--mtp off` and `--vision off` leave them out).
@@ -1119,4 +1119,9 @@ The engine flags named here are provisional until the engine's own list is final
 | `--effort off/low/high/xhigh (setup)` | setup's thinking effort of Qwen4-35B-A3B: written to the run config key `effort` (and the plain `thinking` switch beside it); the launcher's --effort is the same setting | setup-flag | default |
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
+| `STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET` | Python-side cold BADMIT cohort token budget when STRATA_QWEN4_BADMIT_CONC_PREFILL=1 (clamped to [2048, 131072], default 34816 = 16 x (2048 + 128) = 8 x (4096 + 256) = 4 x (8192 + 512) so 16 x 2071, 8 x 4119, and 4 x 8215 chat-templated bursts pack cleanly into full cohorts without stranding a tail ticket into serial fallback). | env | opt-in |
+| `STRATA_QWEN4_BADMIT_MIXED_COLD_BUDGET` | Python-side mixed-traffic cold BADMIT cohort token cap when active_decode > 0 and STRATA_QWEN4_BADMIT_CONC_PREFILL=1 (clamped to [2048, 32768], default 8192) to bound active decoders' ITL during concurrent cold arrivals. | env | opt-in |
+| `STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS` | Python-side stage-1 adaptive cold BADMIT coalescing wait in ms when active_decode == 0 and STRATA_QWEN4_BADMIT_CONC_PREFILL=1 (clamped to [0.0, 50.0], default 7.0; 0 disables solo hold). | env | opt-in |
+| `STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS` | Python-side stage-2 sliding inter-arrival gap in ms for cold BADMIT coalescing once >= 2 cold burst tickets arrive under STRATA_QWEN4_BADMIT_CONC_PREFILL=1 (clamped to [0.0, 20.0], default 2.5). | env | opt-in |
+| `STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS` | Python-side hard upper bound in ms for adaptive cold BADMIT coalescing when active_decode == 0 and STRATA_QWEN4_BADMIT_CONC_PREFILL=1 (clamped to [0.0, 50.0], default 14.0). | env | opt-in |
 

@@ -338,6 +338,67 @@ void test_async_stage_ckpt(int dev, bool sanitizer_mode) {
         check(!strata::core::qwen4_short_ckpt_should_skip(true, 1024, 1024), "gate_on keeps 1024 >= 1024");
     }
 
+    // 1G. Multi-slot BADMIT cohort async checkpoint capture + immediate cross-stream decode mutation
+    // Mirrors BADMIT capturing K slots concurrently on compute_stream (without serializing D2H between slots),
+    // ordering Verifier mutation via ev_prefill_done / wait_snapshot_ready, then materializing after decode.
+    {
+        const int kSlots = sanitizer_mode ? 3 : 6;
+        std::vector<std::unique_ptr<MockStageSession>> slot_sess((size_t) kSlots);
+        std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>> slot_caps((size_t) kSlots);
+        std::vector<strata::core::ConversationCheckpoint> slot_refs((size_t) kSlots);
+        std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>> slot_parts((size_t) kSlots);
+        std::vector<cudaStream_t> slot_ver_streams((size_t) kSlots, nullptr);
+        std::vector<cudaEvent_t> slot_prefill_done((size_t) kSlots, nullptr);
+        for (int b = 0; b < kSlots; ++b) {
+            slot_sess[(size_t) b] = std::make_unique<MockStageSession>();
+            slot_sess[(size_t) b]->init(dev, sanitizer_mode ? 2 : 3, 2, true);
+            slot_caps[(size_t) b] = std::make_unique<strata::core::AsyncStageCheckpointCapturer>();
+            cuda_ok(cudaStreamCreateWithFlags(&slot_ver_streams[(size_t) b], cudaStreamNonBlocking), "slot ver stream");
+            cuda_ok(cudaEventCreateWithFlags(&slot_prefill_done[(size_t) b], cudaEventDisableTiming), "slot prefill ev");
+            slot_sess[(size_t) b]->fill_pattern(static_cast<uint8_t>(0x60 + b * 11), cs);
+            slot_refs[(size_t) b].ids = ids1;
+            std::string rerr;
+            check(strata::core::conversation_checkpoint_save(slot_refs[(size_t) b], slot_sess[(size_t) b]->ss,
+                                                             slot_sess[(size_t) b]->g, rerr),
+                  "badmit slot ref save " + std::to_string(b));
+            strata::core::conversation_checkpoint_join(slot_refs[(size_t) b].gdn.data());
+        }
+        // Enqueue ALL slots' async D2D + D2H captures on cs without blocking on D2H between slots.
+        for (int b = 0; b < kSlots; ++b) {
+            bool fb_b = false;
+            std::string berr;
+            check(slot_caps[(size_t) b]->capture_async(dev, cs, slot_sess[(size_t) b]->ss, slot_sess[(size_t) b]->g,
+                                                       ids1, slot_parts[(size_t) b], fb_b, berr) &&
+                      !fb_b && slot_parts[(size_t) b] != nullptr,
+                  "badmit slot capture_async " + std::to_string(b) + ": " + berr);
+            if ((b & 1) == 0) {
+                // Even slots mirror pf_noblock_sync_on: record ev_prefill_done on cs after D2D and gate ver_stream on it.
+                cuda_ok(cudaEventRecord(slot_prefill_done[(size_t) b], cs), "record ev_prefill_done");
+                cuda_ok(cudaStreamWaitEvent(slot_ver_streams[(size_t) b], slot_prefill_done[(size_t) b], 0),
+                        "ver wait ev_prefill_done");
+            } else {
+                // Odd slots mirror !pf_noblock_sync_on: host wait_snapshot_ready() (D2D only, never D2H).
+                check(slot_caps[(size_t) b]->wait_snapshot_ready(berr),
+                      "badmit slot wait_snapshot_ready " + std::to_string(b) + ": " + berr);
+            }
+            // Immediately mutate source VRAM on a separate decode stream while sliced D2H is still in flight!
+            slot_sess[(size_t) b]->poison_async(static_cast<uint8_t>(0xB0 + b), slot_ver_streams[(size_t) b]);
+        }
+        for (int b = 0; b < kSlots; ++b) {
+            cuda_ok(cudaStreamSynchronize(slot_ver_streams[(size_t) b]), "sync slot ver stream");
+            std::string merr;
+            check(slot_caps[(size_t) b]->materialize(slot_parts[(size_t) b], merr),
+                  "badmit slot materialize " + std::to_string(b) + ": " + merr);
+            if (slot_parts[(size_t) b] != nullptr) {
+                check(ckpt_equal(slot_parts[(size_t) b]->ckpt, slot_refs[(size_t) b]),
+                      "badmit slot 0-ULP identical " + std::to_string(b));
+            }
+            slot_caps[(size_t) b]->release();
+            cuda_ok(cudaEventDestroy(slot_prefill_done[(size_t) b]), "destroy slot prefill ev");
+            cuda_ok(cudaStreamDestroy(slot_ver_streams[(size_t) b]), "destroy slot ver stream");
+        }
+    }
+
     cap.release();
     cuda_ok(cudaStreamDestroy(cs), "destroy cs");
     std::printf("[PASS] AsyncStageCkpt checks complete\n");

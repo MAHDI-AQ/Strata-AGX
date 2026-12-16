@@ -267,13 +267,14 @@ class BadmitConcPrefillCohortTest(unittest.TestCase):
         self.assertLess(elapsed_ms, 30.0)
 
     def test_cold_conc_enforces_12288_budget_vram_guard(self):
-        # Two 8K prompts sum to 16384 > 12288 -> cannot batch both together; falls back to serial BGENB.
+        # Explicit COLD_COHORT_BUDGET=12288: two 8K prompts sum to 16384 > 12288 -> falls back to serial BGENB.
         sent_two_8k, _tickets, _ms = self._run_cohort(
             [[1] * 8192, [2] * 8192],
             {
                 "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
                 "STRATA_QWEN4_BADMIT_COLD_CAP": "2",
                 "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": "8192",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "12288",
             },
         )
         self.assertEqual(sent_two_8k, [])
@@ -285,6 +286,7 @@ class BadmitConcPrefillCohortTest(unittest.TestCase):
                 "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
                 "STRATA_QWEN4_BADMIT_COLD_CAP": "2",
                 "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": "8192",
+                "STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET": "12288",
             },
         )
         self.assertEqual(len(sent_two_6k), 1)
@@ -808,6 +810,92 @@ class ColdCoalescerAndBudgetTest(unittest.TestCase):
         finally:
             if saved is not None:
                 os.environ["STRATA_QWEN4_BADMIT_COLD_MAX_DELTA"] = saved
+
+    def test_default_cold_cohort_budget_34816_packs_chat_templated_full_cohorts(self):
+        # Default STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET=34816 = 16*(2048+128) = 8*(4096+256) = 4*(8192+512)
+        # packs 16x2071, 8x4119, and 4x8215 into full clean cohorts without stranding Ticket #16!
+        saved_budget = os.environ.pop("STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET", None)
+        saved_delta = os.environ.pop("STRATA_QWEN4_BADMIT_COLD_MAX_DELTA", None)
+        try:
+            self.assertEqual(server._qwen4_badmit_cold_cohort_budget(), 34816)
+
+            # 1. 16 x 2071 (33,136 <= 34,816) -> 1 cohort of 16, 0 stranded!
+            e16, sent16 = self._make_admit_harness(batch=16, groups=4)
+            t16 = self._enqueue(e16, [[i + 1] * 2071 for i in range(16)])
+            self._drive_cohort(
+                e16,
+                t16[0],
+                {
+                    "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                    "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                    "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+                },
+                short_first=2048,
+                batch_admit_max=8,
+            )
+            self.assertEqual(len(sent16), 1)
+            self.assertEqual(len(sent16[0]), 16)
+            self.assertEqual(sum(n for _s, n in sent16[0]), 16 * 2071)
+            self.assertEqual(len(e16._admit_tickets), 0)
+
+            # 2. 8 x 4119 (32,952 <= 34,816) -> 1 cohort of 8; 16 x 4119 splits cleanly 8 + 8 (never 9 + 7).
+            e8, sent8 = self._make_admit_harness(batch=16, groups=4)
+            t8 = self._enqueue(e8, [[i + 1] * 4119 for i in range(16)])
+            self._drive_cohort(
+                e8,
+                t8[0],
+                {
+                    "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                    "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                    "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+                },
+                short_first=2048,
+                batch_admit_max=8,
+            )
+            self.assertEqual(len(sent8), 1)
+            self.assertEqual(len(sent8[0]), 8)
+            self.assertEqual(sum(n for _s, n in sent8[0]), 8 * 4119)
+            self.assertEqual(len(e8._admit_tickets), 8)
+
+            # 3. 4 x 8215 (32,860 <= 34,816) -> 1 cohort of 4; 8 x 8215 splits cleanly 4 + 4.
+            e4, sent4 = self._make_admit_harness(batch=16, groups=4)
+            t4 = self._enqueue(e4, [[i + 1] * 8215 for i in range(8)])
+            self._drive_cohort(
+                e4,
+                t4[0],
+                {
+                    "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+                    "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+                    "STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS": "0",
+                },
+                short_first=2048,
+                batch_admit_max=8,
+            )
+            self.assertEqual(len(sent4), 1)
+            self.assertEqual(len(sent4[0]), 4)
+            self.assertEqual(sum(n for _s, n in sent4[0]), 4 * 8215)
+            self.assertEqual(len(e4._admit_tickets), 4)
+
+            # 4. Python COLD_MAX_DELTA upper clamp matches C++ [256, 131072].
+            with mock.patch.dict(os.environ, {"STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": "200000"}):
+                self.assertEqual(server._qwen4_badmit_cold_max_delta(), 131072)
+
+            # 5. Default OFF (STRATA_QWEN4_BADMIT_CONC_PREFILL=0) remains byte-identical: rejects 2071 cold prompts.
+            e_off, sent_off = self._make_admit_harness(batch=16, groups=4)
+            t_off = self._enqueue(e_off, [[i + 1] * 2071 for i in range(4)])
+            self._drive_cohort(
+                e_off,
+                t_off[0],
+                {"STRATA_QWEN4_BADMIT_CONC_PREFILL": "0"},
+                short_first=2048,
+                batch_admit_max=8,
+            )
+            self.assertEqual(sent_off, [])
+        finally:
+            if saved_budget is not None:
+                os.environ["STRATA_QWEN4_BADMIT_COLD_COHORT_BUDGET"] = saved_budget
+            if saved_delta is not None:
+                os.environ["STRATA_QWEN4_BADMIT_COLD_MAX_DELTA"] = saved_delta
 
 
 if __name__ == "__main__":
