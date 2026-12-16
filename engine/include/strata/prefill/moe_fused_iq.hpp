@@ -53,6 +53,10 @@ bool p1a_wanted();
 /// bytes of `ha`.  A call takes the P1A kernels only with an input, want_dm_f16(true) and room for FP16 H; p1a_used() says whether
 /// the last call did (it wrote FP16 down rows then, dm_f16_used() is true).
 void p1a_input(const void* x16, size_t h_bytes);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+void q4_f16a_set_tokens(int64_t n_tok);
+bool q4_f16a_will_use_async(int gu_type, int d_type, int64_t n, size_t h_bytes, const void* x16, const void* xa);
+#endif
 bool p1a_used();
 /// p1a_wanted() and a layer of this gate/up + down type pair would take the P1A kernels (the buffers grow only for such a pack).
 bool p1a_takes_pair(int gu_type, int d_type);
