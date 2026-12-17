@@ -202,7 +202,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20085,
+     "line": 20122,
      "backend": "cuda-hip",
      "fn": "a_env"
     }
@@ -235,7 +235,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20084,
+     "line": 20121,
      "backend": "cuda-hip",
      "fn": "a_env"
     }
@@ -268,7 +268,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11253,
+     "line": 11278,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -305,13 +305,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19558,
+     "line": 19595,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38953,
+     "line": 39010,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -385,7 +385,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19203,
+     "line": 19240,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -443,13 +443,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19385,
+     "line": 19422,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38942,
+     "line": 38999,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -484,13 +484,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19384,
+     "line": 19421,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38941,
+     "line": 38998,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -525,7 +525,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38943,
+     "line": 39000,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -671,19 +671,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15082,
+     "line": 15107,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19232,
+     "line": 19269,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38909,
+     "line": 38966,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -791,7 +791,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19483,
+     "line": 19520,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -856,13 +856,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19433,
+     "line": 19470,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19434,
+     "line": 19471,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -895,7 +895,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19873,
+     "line": 19910,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -928,7 +928,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20083,
+     "line": 20120,
      "backend": "cuda-hip",
      "fn": "a_env"
     }
@@ -961,7 +961,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19449,
+     "line": 19486,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -1150,7 +1150,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10790,
+     "line": 10815,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -1473,7 +1473,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10788,
+     "line": 10813,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -1542,25 +1542,25 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12367,
+     "line": 12392,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12367,
+     "line": 12392,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13697,
+     "line": 13722,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13697,
+     "line": 13722,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -2395,7 +2395,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11865,
+     "line": 11890,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -2673,7 +2673,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21727,
+     "line": 21766,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2712,7 +2712,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21728,
+     "line": 21767,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2749,7 +2749,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21730,
+     "line": 21769,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2785,7 +2785,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21735,
+     "line": 21774,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2823,7 +2823,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24135,
+     "line": 24174,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2865,7 +2865,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4007,
+     "line": 4089,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -2950,13 +2950,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32195,
+     "line": 32253,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33230,
+     "line": 33288,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -3008,7 +3008,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9514,
+     "line": 9539,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3041,7 +3041,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21722,
+     "line": 21761,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3074,7 +3074,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21724,
+     "line": 21763,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3107,7 +3107,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21723,
+     "line": 21762,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3173,7 +3173,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22221,
+     "line": 22260,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3363,7 +3363,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9501,
+     "line": 9526,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3402,13 +3402,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16629,
+     "line": 16654,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25383,
+     "line": 25422,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -3447,7 +3447,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31968,
+     "line": 32026,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3482,7 +3482,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31963,
+     "line": 32021,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3518,7 +3518,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9526,
+     "line": 9551,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -3605,19 +3605,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19657,
+     "line": 19694,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24176,
+     "line": 24215,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25123,
+     "line": 25162,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -3656,7 +3656,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10434,
+     "line": 10459,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3722,7 +3722,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9497,
+     "line": 9522,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -3764,7 +3764,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9630,
+     "line": 9655,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3797,7 +3797,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 9938,
+     "line": 10083,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -3917,13 +3917,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10146,
+     "line": 10171,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22227,
+     "line": 22266,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -4028,7 +4028,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2144,
+     "line": 2159,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4068,7 +4068,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21762,
+     "line": 21801,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4101,7 +4101,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21755,
+     "line": 21794,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4134,7 +4134,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21871,
+     "line": 21910,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4167,13 +4167,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9637,
+     "line": 9662,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21752,
+     "line": 21791,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4208,7 +4208,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32516,
+     "line": 32574,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5046,7 +5046,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33068,
+     "line": 33126,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5115,7 +5115,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33358,
+     "line": 33416,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5157,7 +5157,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19256,
+     "line": 19293,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5236,7 +5236,7 @@
     },
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 1422,
+     "line": 1440,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5435,19 +5435,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31329,
+     "line": 31384,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31575,
+     "line": 31633,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 1424,
+     "line": 1442,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5577,13 +5577,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10962,
+     "line": 10987,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38051,
+     "line": 38108,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5666,13 +5666,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5918,
+     "line": 6030,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 8773,
+     "line": 8917,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5739,7 +5739,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7334,
+     "line": 7447,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5778,7 +5778,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7666,
+     "line": 7780,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5811,13 +5811,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32812,
+     "line": 32870,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33139,
+     "line": 33197,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5852,7 +5852,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17641,
+     "line": 17671,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5933,13 +5933,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17374,
+     "line": 17399,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18758,
+     "line": 18795,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6182,7 +6182,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17618,
+     "line": 17648,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6263,7 +6263,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1889,
+     "line": 1904,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6984,7 +6984,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11701,
+     "line": 11706,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7023,7 +7023,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9482,
+     "line": 9487,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7089,13 +7089,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8968,
+     "line": 8973,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13832,
+     "line": 13837,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7128,7 +7128,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8974,
+     "line": 8979,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7162,7 +7162,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9159,
+     "line": 9164,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7257,31 +7257,25 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10206,
+     "line": 10211,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11546,
+     "line": 11551,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13384,
+     "line": 13389,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13407,
-     "backend": "cuda",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/prefill/prefill.cpp",
-     "line": 13410,
+     "line": 13412,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -7293,19 +7287,25 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13418,
+     "line": 13420,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 13423,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7046,
+     "line": 7159,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/core/verify.hpp",
-     "line": 1152,
+     "line": 1157,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7388,19 +7388,19 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8969,
+     "line": 8974,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8984,
+     "line": 8989,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13832,
+     "line": 13837,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7433,7 +7433,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13852,
+     "line": 13877,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7467,7 +7467,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34609,
+     "line": 34657,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7534,7 +7534,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2138,
+     "line": 2153,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7594,7 +7594,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4448,
+     "line": 4794,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -8024,13 +8024,13 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2801,
+     "line": 2816,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3280,
+     "line": 3295,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -8681,7 +8681,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21743,
+     "line": 21782,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -8892,13 +8892,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 36985,
+     "line": 37033,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 36985,
+     "line": 37033,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9304,7 +9304,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21757,
+     "line": 21796,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -9343,7 +9343,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21743,
+     "line": 21782,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9442,7 +9442,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38843,
+     "line": 38900,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9766,7 +9766,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10556,
+     "line": 10581,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -10073,7 +10073,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39470,
+     "line": 39527,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10146,7 +10146,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1916,
+     "line": 1931,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10203,7 +10203,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2223,
+     "line": 2238,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10238,7 +10238,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2528,
+     "line": 2543,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10278,7 +10278,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3248,
+     "line": 3263,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10345,7 +10345,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12897,
+     "line": 12922,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -10453,7 +10453,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10436,
+     "line": 10461,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10722,7 +10722,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21288,
+     "line": 21327,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10755,13 +10755,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21249,
+     "line": 21288,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21249,
+     "line": 21288,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10794,7 +10794,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21248,
+     "line": 21287,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10873,7 +10873,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21117,
+     "line": 21154,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10908,7 +10908,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21082,
+     "line": 21119,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10943,7 +10943,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2678,
+     "line": 2693,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10977,13 +10977,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 36786,
+     "line": 36834,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39805,
+     "line": 39862,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11024,7 +11024,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9705,
+     "line": 9710,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11060,19 +11060,19 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9709,
+     "line": 9714,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9712,
+     "line": 9717,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9712,
+     "line": 9717,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11138,7 +11138,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34545,
+     "line": 34593,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11204,7 +11204,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33080,
+     "line": 33138,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11678,7 +11678,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15209,
+     "line": 15234,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11735,13 +11735,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 9177,
+     "line": 9905,
      "backend": "cuda-hip",
      "fn": "lsa_env_truthy"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 10116,
+     "line": 10844,
      "backend": "cuda-hip",
      "fn": "lsa_env_truthy"
     },
@@ -12709,7 +12709,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13504,
+     "line": 13509,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12787,7 +12787,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10885,
+     "line": 10910,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -12943,7 +12943,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12920,
+     "line": 12945,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13014,13 +13014,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12219,
+     "line": 12244,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12224,
+     "line": 12249,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -13097,7 +13097,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34518,
+     "line": 34566,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -13138,7 +13138,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34544,
+     "line": 34592,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13172,7 +13172,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34533,
+     "line": 34581,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -13258,7 +13258,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7281,
+     "line": 7394,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13378,7 +13378,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12961,
+     "line": 12986,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13478,19 +13478,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12960,
+     "line": 12985,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26775,
+     "line": 26814,
      "backend": "cuda",
      "fn": "env_on"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32636,
+     "line": 32694,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
@@ -13567,7 +13567,7 @@
    "reads": [
     {
      "file": "engine/src/core/layer.cpp",
-     "line": 2417,
+     "line": 2463,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13719,7 +13719,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4991,
+     "line": 5103,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -14493,7 +14493,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2938,
+     "line": 2953,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -15637,7 +15637,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10814,
+     "line": 10839,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -15974,7 +15974,7 @@
     },
     {
      "file": "engine/src/core/native_dense.cpp",
-     "line": 87,
+     "line": 90,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -16235,13 +16235,13 @@
    "reads": [
     {
      "file": "engine/include/strata/core/verify.hpp",
-     "line": 123,
+     "line": 128,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/core/verify.hpp",
-     "line": 132,
+     "line": 137,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16325,7 +16325,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/verify.hpp",
-     "line": 142,
+     "line": 147,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16554,7 +16554,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20835,
+     "line": 20872,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -16587,7 +16587,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1086,
+     "line": 1156,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16620,13 +16620,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1085,
+     "line": 1155,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1085,
+     "line": 1155,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16742,7 +16742,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6065,
+     "line": 6071,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16775,7 +16775,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6058,
+     "line": 6064,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16887,7 +16887,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6330,
+     "line": 6336,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17131,7 +17131,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6280,
+     "line": 6286,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17210,7 +17210,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6250,
+     "line": 6256,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17254,7 +17254,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6248,
+     "line": 6254,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17306,7 +17306,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6255,
+     "line": 6261,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17350,7 +17350,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6260,
+     "line": 6266,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17505,13 +17505,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6659,
+     "line": 6665,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6659,
+     "line": 6665,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -17749,19 +17749,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 352,
+     "line": 356,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1639,
+     "line": 1709,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1641,
+     "line": 1711,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17779,7 +17779,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6560,
+     "line": 6566,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17802,11 +17802,11 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1639
+     "line": 1709
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1641
+     "line": 1711
     },
     {
      "file": "engine/src/kernels/fused_gr_bench.cpp",
@@ -17851,7 +17851,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6379,
+     "line": 6385,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -18074,7 +18074,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3477,
+     "line": 3793,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -18451,7 +18451,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3479,
+     "line": 3795,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -19196,7 +19196,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3500,
+     "line": 3816,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -19295,7 +19295,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4771,
+     "line": 5254,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -19753,13 +19753,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 11021,
+     "line": 11027,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 11041,
+     "line": 11047,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19816,19 +19816,19 @@
    "reads": [
     {
      "file": "engine/src/core/native_dense.cpp",
-     "line": 55,
+     "line": 58,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/native_dense.cpp",
-     "line": 658,
+     "line": 688,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/native_dense.cpp",
-     "line": 850,
+     "line": 890,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -19851,11 +19851,11 @@
    "engine_sets": [
     {
      "file": "engine/src/core/native_dense.cpp",
-     "line": 852
+     "line": 892
     },
     {
      "file": "engine/src/core/native_dense.cpp",
-     "line": 854
+     "line": 894
     }
    ],
    "engine_defaults": [],
@@ -19908,7 +19908,7 @@
    "reads": [
     {
      "file": "engine/src/core/native_dense.cpp",
-     "line": 105,
+     "line": 108,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19941,7 +19941,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5688,
+     "line": 5694,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -19974,13 +19974,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 560,
+     "line": 564,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 705,
+     "line": 709,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -19997,27 +19997,27 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 564
+     "line": 568
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 566
+     "line": 570
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 567
+     "line": 571
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 717
+     "line": 721
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 719
+     "line": 723
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 720
+     "line": 724
     }
    ],
    "engine_defaults": [],
@@ -20046,7 +20046,7 @@
    "reads": [
     {
      "file": "engine/src/core/native_dense.cpp",
-     "line": 110,
+     "line": 113,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20114,7 +20114,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5531,
+     "line": 5537,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20147,7 +20147,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5576,
+     "line": 5582,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20228,19 +20228,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 703,
+     "line": 707,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 788,
+     "line": 792,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 10147,
+     "line": 10153,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20251,27 +20251,27 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 709
+     "line": 713
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 711
+     "line": 715
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 712
+     "line": 716
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 792
+     "line": 796
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 794
+     "line": 798
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 795
+     "line": 799
     }
    ],
    "engine_defaults": [],
@@ -20307,7 +20307,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 10603,
+     "line": 10609,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -20541,19 +20541,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 808,
+     "line": 812,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1324,
+     "line": 1394,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 7897,
+     "line": 7903,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20586,7 +20586,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 7947,
+     "line": 7953,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20619,13 +20619,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1330,
+     "line": 1400,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 7868,
+     "line": 7874,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20636,15 +20636,15 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1334
+     "line": 1404
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1336
+     "line": 1406
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1337
+     "line": 1407
     }
    ],
    "engine_defaults": [],
@@ -20671,7 +20671,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 29674,
+     "line": 29721,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20737,13 +20737,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11666,
+     "line": 11691,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12518,
+     "line": 12543,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -26906,7 +26906,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11468,
+     "line": 11473,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -27335,7 +27335,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8776,
+     "line": 8778,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 8780,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -27496,13 +27502,13 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 16754,
+     "line": 16760,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 17759,
+     "line": 17765,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38197,7 +38203,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10982,
+     "line": 11007,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38274,13 +38280,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10958,
+     "line": 10983,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13027,
+     "line": 13052,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38315,13 +38321,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10949,
+     "line": 10974,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12952,
+     "line": 12977,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38365,13 +38371,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12985,
+     "line": 13010,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13034,
+     "line": 13059,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38406,25 +38412,25 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10998,
+     "line": 11023,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12943,
+     "line": 12968,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13018,
+     "line": 13043,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38051,
+     "line": 38108,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39181,13 +39187,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10919,
+     "line": 10944,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15190,
+     "line": 15215,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -39233,7 +39239,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11958,
+     "line": 11983,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -39278,7 +39284,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11959,
+     "line": 11984,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -40135,7 +40141,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 1548,
+     "line": 1570,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40214,7 +40220,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14230,
+     "line": 14255,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -40253,7 +40259,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31254,
+     "line": 31309,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40327,7 +40333,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14240,
+     "line": 14265,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -40380,25 +40386,25 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 16686,
+     "line": 16691,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 16690,
+     "line": 16695,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 17699,
+     "line": 17705,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 17701,
+     "line": 17707,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -40478,13 +40484,13 @@
     },
     {
      "file": "engine/src/core/layer.cpp",
-     "line": 1463,
+     "line": 1487,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/layer.cpp",
-     "line": 1989,
+     "line": 2035,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40592,7 +40598,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17403,
+     "line": 17428,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40627,7 +40633,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17407,
+     "line": 17432,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40660,7 +40666,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17412,
+     "line": 17437,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40733,7 +40739,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 1630,
+     "line": 1648,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -40768,7 +40774,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 1494,
+     "line": 1516,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40888,7 +40894,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4196,
+     "line": 4298,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -40970,7 +40976,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17578,
+     "line": 17603,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -41312,7 +41318,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2244,
+     "line": 2259,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41378,7 +41384,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2252,
+     "line": 2267,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44393,7 +44399,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13154,
+     "line": 13179,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -44445,7 +44451,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13182,
+     "line": 13207,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44481,13 +44487,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5871,
+     "line": 5983,
      "backend": "hip",
      "fn": "env_on"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6563,
+     "line": 6676,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -44586,7 +44592,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12738,
+     "line": 12763,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44847,7 +44853,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13662,
+     "line": 13667,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44882,7 +44888,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13669,
+     "line": 13674,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -45055,7 +45061,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13795,
+     "line": 13800,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -45088,7 +45094,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 15243,
+     "line": 15248,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -45121,7 +45127,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13655,
+     "line": 13660,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -45156,7 +45162,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13648,
+     "line": 13653,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -45193,19 +45199,19 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5434,
+     "line": 5546,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7021,
+     "line": 7134,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/core/verify.hpp",
-     "line": 1151,
+     "line": 1156,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -45250,25 +45256,25 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31780,
+     "line": 31838,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31826,
+     "line": 31884,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33416,
+     "line": 33474,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/include/strata/core/verify.hpp",
-     "line": 1150,
+     "line": 1155,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -45329,7 +45335,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31830,
+     "line": 31888,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -45369,7 +45375,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7316,
+     "line": 7429,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -45416,7 +45422,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12950,
+     "line": 12975,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -45462,7 +45468,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12981,
+     "line": 13006,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -45504,7 +45510,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12963,
+     "line": 12988,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -45541,13 +45547,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34581,
+     "line": 34629,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39633,
+     "line": 39690,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -45768,13 +45774,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 14910,
+     "line": 14915,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17313,
+     "line": 17338,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -47232,7 +47238,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17555,
+     "line": 17580,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -49029,7 +49035,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21017,
+     "line": 21054,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -49102,7 +49108,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 18655,
+     "line": 18661,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50864,7 +50870,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25154,
+     "line": 25193,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -51048,7 +51054,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10557,
+     "line": 10582,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -51264,13 +51270,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10218,
+     "line": 10243,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10241,
+     "line": 10266,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -51305,7 +51311,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24654,
+     "line": 24693,
      "backend": "cuda-hip",
      "fn": "env_flag"
     },
@@ -51404,7 +51410,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24655,
+     "line": 24694,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -51437,7 +51443,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24666,
+     "line": 24705,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -51476,13 +51482,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24181,
+     "line": 24220,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25122,
+     "line": 25161,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -51706,7 +51712,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10557,
+     "line": 10582,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -51747,13 +51753,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16016,
+     "line": 16041,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16025,
+     "line": 16050,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52115,7 +52121,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 11123,
+     "line": 11282,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52150,7 +52156,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 11134,
+     "line": 11293,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52185,13 +52191,13 @@
    "reads": [
     {
      "file": "engine/src/core/native_dense.cpp",
-     "line": 261,
+     "line": 288,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/native_dense.cpp",
-     "line": 407,
+     "line": 437,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54094,7 +54100,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23087,
+     "line": 23126,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54215,7 +54221,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23092,
+     "line": 23131,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54337,7 +54343,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17639,
+     "line": 17669,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54826,7 +54832,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11331,
+     "line": 11356,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -54868,7 +54874,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7162,
+     "line": 7275,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54903,7 +54909,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16558,
+     "line": 16583,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55129,13 +55135,13 @@
     },
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 1421,
+     "line": 1439,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 267,
+     "line": 271,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -55179,7 +55185,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 1008,
+     "line": 1016,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55212,7 +55218,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 1000,
+     "line": 1008,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55278,13 +55284,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18200,
+     "line": 18230,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 249,
+     "line": 253,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55319,7 +55325,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18300,
+     "line": 18330,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55354,25 +55360,25 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17512,
+     "line": 17537,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17516,
+     "line": 17541,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17522,
+     "line": 17547,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18387,
+     "line": 18417,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -55390,19 +55396,19 @@
     },
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 1158,
+     "line": 1176,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 163,
+     "line": 167,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 425,
+     "line": 433,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55437,7 +55443,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 157,
+     "line": 161,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56145,7 +56151,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19179,
+     "line": 19216,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56560,19 +56566,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 28703,
+     "line": 28750,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 30068,
+     "line": 30115,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33301,
+     "line": 33359,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -56652,7 +56658,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9252,
+     "line": 9257,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56993,7 +56999,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10940,
+     "line": 10945,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57514,7 +57520,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15668,
+     "line": 15693,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -58590,19 +58596,19 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8854,
+     "line": 8859,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 16830,
+     "line": 16836,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 17828,
+     "line": 17834,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -59484,7 +59490,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16293,
+     "line": 16318,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59517,7 +59523,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11899,
+     "line": 11924,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60425,13 +60431,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15662,
+     "line": 15687,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15662,
+     "line": 15687,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60464,7 +60470,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15735,
+     "line": 15760,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60509,13 +60515,13 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 16666,
+     "line": 16671,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 17680,
+     "line": 17686,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61436,7 +61442,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20842,
+     "line": 20879,
      "backend": "cuda-hip",
      "fn": "env_flag"
     }
@@ -61471,7 +61477,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11030,
+     "line": 11055,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61512,7 +61518,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11051,
+     "line": 11076,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61657,19 +61663,19 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26766,
+     "line": 26805,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32627,
+     "line": 32685,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1852,
+     "line": 1867,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61710,7 +61716,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32662,
+     "line": 32720,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61743,7 +61749,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1853,
+     "line": 1868,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61779,13 +61785,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 28253,
+     "line": 28300,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32692,
+     "line": 32750,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61818,7 +61824,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33072,
+     "line": 33130,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61853,7 +61859,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33076,
+     "line": 33134,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61888,7 +61894,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25388,
+     "line": 25427,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61921,7 +61927,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9578,
+     "line": 9603,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61960,13 +61966,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9504,
+     "line": 9529,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9568,
+     "line": 9593,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62005,7 +62011,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33064,
+     "line": 33122,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62038,7 +62044,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33058,
+     "line": 33116,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62074,7 +62080,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9591,
+     "line": 9616,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62110,7 +62116,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14716,
+     "line": 14741,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62144,7 +62150,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34965,
+     "line": 35013,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -62301,7 +62307,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34784,
+     "line": 34832,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -62386,7 +62392,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31631,
+     "line": 31689,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -62425,7 +62431,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31610,
+     "line": 31668,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62458,7 +62464,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31620,
+     "line": 31678,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62492,7 +62498,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34709,
+     "line": 34757,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -62532,7 +62538,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34907,
+     "line": 34955,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -62571,7 +62577,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31627,
+     "line": 31685,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -62605,7 +62611,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34961,
+     "line": 35009,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -62645,7 +62651,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17149,
+     "line": 17174,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -62684,7 +62690,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35168,
+     "line": 35216,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     }
@@ -62718,7 +62724,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31634,
+     "line": 31692,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -62758,7 +62764,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31614,
+     "line": 31672,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -62798,7 +62804,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34768,
+     "line": 34816,
      "backend": "cuda-hip",
      "fn": "pipe_dbg_env"
     },
@@ -62837,19 +62843,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14734,
+     "line": 14759,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25364,
+     "line": 25403,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 25365,
+     "line": 25404,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63053,13 +63059,13 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2477,
+     "line": 2492,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2486,
+     "line": 2501,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -63613,7 +63619,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13155,
+     "line": 13180,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63805,7 +63811,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38282,
+     "line": 38339,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63931,13 +63937,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11866,
+     "line": 11891,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11959,
+     "line": 11984,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -64063,13 +64069,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15377,
+     "line": 15402,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15476,
+     "line": 15501,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -64196,13 +64202,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14798,
+     "line": 14823,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32215,
+     "line": 32273,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64387,19 +64393,19 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13203,
+     "line": 13208,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 16178,
+     "line": 16183,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 17295,
+     "line": 17301,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -64445,13 +64451,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13216,
+     "line": 13221,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13832,
+     "line": 13837,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -64497,19 +64503,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13864,
+     "line": 13889,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13865,
+     "line": 13890,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13883,
+     "line": 13908,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -64602,19 +64608,19 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9989,
+     "line": 9994,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10681,
+     "line": 10686,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 15562,
+     "line": 15567,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -64663,13 +64669,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26773,
+     "line": 26812,
      "backend": "cuda",
      "fn": "env_on"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32634,
+     "line": 32692,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
@@ -64717,7 +64723,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15410,
+     "line": 15435,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64792,7 +64798,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14112,
+     "line": 14137,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64871,13 +64877,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13618,
+     "line": 13623,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15669,
+     "line": 15694,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64888,19 +64894,19 @@
    "engine_sets": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15738
+     "line": 15763
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15740
+     "line": 15765
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15751
+     "line": 15776
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15753
+     "line": 15778
     }
    ],
    "engine_defaults": [],
@@ -64936,13 +64942,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12744,
+     "line": 12769,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13913,
+     "line": 13938,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -64981,7 +64987,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13629,
+     "line": 13634,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65014,7 +65020,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13624,
+     "line": 13629,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65047,7 +65053,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13678,
+     "line": 13683,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65080,7 +65086,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13639,
+     "line": 13644,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65113,7 +65119,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13634,
+     "line": 13639,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65146,7 +65152,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13845,
+     "line": 13870,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65239,7 +65245,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 10940,
+     "line": 10945,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -65459,7 +65465,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14133,
+     "line": 14158,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65492,7 +65498,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13961,
+     "line": 13986,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65532,13 +65538,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15694,
+     "line": 15719,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15694,
+     "line": 15719,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -65691,13 +65697,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 16662,
+     "line": 16667,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 17676,
+     "line": 17682,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65878,7 +65884,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13849,
+     "line": 13874,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66026,7 +66032,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32956,
+     "line": 33014,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -66065,7 +66071,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32959,
+     "line": 33017,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -66104,7 +66110,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33315,
+     "line": 33373,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -66137,7 +66143,7 @@
    "reads": [
     {
      "file": "engine/src/core/shared_kv_pool.cpp",
-     "line": 159,
+     "line": 160,
      "backend": "cuda-hip",
      "fn": "env_flag_set"
     }
@@ -67196,19 +67202,19 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8852,
+     "line": 8857,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 16828,
+     "line": 16834,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 17826,
+     "line": 17832,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -67610,7 +67616,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15177,
+     "line": 15202,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68930,7 +68936,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12360,
+     "line": 12385,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68963,7 +68969,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12382,
+     "line": 12407,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68996,7 +69002,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12394,
+     "line": 12419,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69068,7 +69074,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12399,
+     "line": 12424,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69101,7 +69107,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12439,
+     "line": 12464,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -69279,7 +69285,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32956,
+     "line": 33014,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -69327,7 +69333,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 9173,
+     "line": 9901,
      "backend": "cuda-hip",
      "fn": "lsa_env_truthy"
     },
@@ -69415,19 +69421,19 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 9173,
+     "line": 9901,
      "backend": "cuda-hip",
      "fn": "lsa_env_truthy"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 9177,
+     "line": 9905,
      "backend": "cuda-hip",
      "fn": "lsa_env_truthy"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 10116,
+     "line": 10844,
      "backend": "cuda-hip",
      "fn": "lsa_env_truthy"
     },
@@ -71456,19 +71462,19 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4959,
+     "line": 5446,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 6910,
+     "line": 7501,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 6997,
+     "line": 7613,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -72147,7 +72153,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17317,
+     "line": 17342,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73061,7 +73067,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10557,
+     "line": 10582,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -73753,7 +73759,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1011,
+     "line": 1081,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -73770,31 +73776,31 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1014
+     "line": 1084
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1016
+     "line": 1086
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1048
+     "line": 1118
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1050
+     "line": 1120
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1064
+     "line": 1134
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1066
+     "line": 1136
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 1067
+     "line": 1137
     }
    ],
    "engine_defaults": [],
@@ -73821,7 +73827,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2693,
+     "line": 2708,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73914,7 +73920,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4340,
+     "line": 4443,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73999,7 +74005,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5674,
+     "line": 6201,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -74046,7 +74052,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8824,
+     "line": 8829,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -74086,13 +74092,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8825,
+     "line": 8830,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8826,
+     "line": 8831,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -74137,13 +74143,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8827,
+     "line": 8832,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8827,
+     "line": 8832,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74176,7 +74182,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8836,
+     "line": 8841,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74210,19 +74216,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3894,
+     "line": 4218,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4726,
+     "line": 5182,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4744,
+     "line": 5215,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -74339,7 +74345,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4479,
+     "line": 4825,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74378,7 +74384,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21199,
+     "line": 21236,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -74390,14 +74396,14 @@
     },
     {
      "file": "engine/src/core/layer.cpp",
-     "line": 1396,
+     "line": 1401,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "int",
    "default_state": "off",
-   "code_default": "4",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -74415,6 +74421,34 @@
    "status": "opt-in",
    "owner": "",
    "note": "Store QSA pooled indexer keys as FP16 (__half, 2 B/elem) instead of FP32",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_IDX_FP8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 542,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Qwen4 (STRATA_Q4_OPT): store QSA pooled indexer keys as FP8 E4M3 (1 B/elem, 128 B/block) instead of FP16/FP32, halving qsa_select DRAM traffic and freeing 768 MiB VRAM per 3-QSA GPU at 512K. Default 0.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -74459,7 +74493,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 9182,
+     "line": 9910,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74492,13 +74526,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 9168,
+     "line": 9896,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 9169,
+     "line": 9897,
      "backend": "cuda-hip",
      "fn": "lsa_env_truthy"
     }
@@ -74531,7 +74565,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 9178,
+     "line": 9906,
      "backend": "cuda-hip",
      "fn": "lsa_env_truthy"
     }
@@ -74683,13 +74717,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4317,
+     "line": 4659,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4541,
+     "line": 4899,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74747,7 +74781,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4703,
+     "line": 5152,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74782,7 +74816,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 7137,
+     "line": 7814,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -74860,6 +74894,34 @@
    "status": "opt-in",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default: transposed indexer block-score layout in QSA decode verify windows (engine/sycl/src/kernels/cuda/native_qsa_score.dp.cpp, #2806).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_SHARED_PREFIX_DEDUP",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 568,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Qwen4 (STRATA_Q4_OPT): deduplicate immutable SharedKvArena shared-prefix idx_pooled reads across co-scheduled slots in decode QSA, strictly excluding partial CoW split boundary pages (KL = 0.0). Default 0.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -74971,19 +75033,19 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3519,
+     "line": 3550,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4445,
+     "line": 4557,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4476,
+     "line": 4588,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -75031,7 +75093,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4477,
+     "line": 4589,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -75130,7 +75192,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 141,
+     "line": 283,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -75152,6 +75214,34 @@
    "status": "opt-in",
    "owner": "",
    "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_TOPK_GVR",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 556,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Qwen4 (STRATA_Q4_OPT): temporal exact Guess-Verify-Refine decode top-K selection with deterministic 64-bit (order_key << 32) | ~block_idx keys, SMEM refine, and zero-sync exact fallback (KL = 0.0). Default 0.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -75327,7 +75417,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 10122,
+     "line": 10850,
      "backend": "cuda-hip",
      "fn": "lsa_env_truthy"
     }
@@ -75360,7 +75450,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 10117,
+     "line": 10845,
      "backend": "cuda-hip",
      "fn": "lsa_env_truthy"
     }
@@ -75394,25 +75484,25 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4884,
+     "line": 5367,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 6868,
+     "line": 7454,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 9290,
+     "line": 10018,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 10204,
+     "line": 10932,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -76120,7 +76210,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 8063,
+     "line": 8191,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -76189,7 +76279,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22990,
+     "line": 23029,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77037,37 +77127,37 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9131,
+     "line": 9136,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9965,
+     "line": 9970,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13943,
+     "line": 13948,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 14134,
+     "line": 14139,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 15284,
+     "line": 15289,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 15909,
+     "line": 15914,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -77145,13 +77235,13 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19124,
+     "line": 19161,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 33666,
+     "line": 33724,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -77229,7 +77319,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16223,
+     "line": 16248,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77570,7 +77660,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4961,
+     "line": 5448,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77606,7 +77696,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 6912,
+     "line": 7503,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77637,7 +77727,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 6999,
+     "line": 7615,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -78278,7 +78368,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9921,
+     "line": 9946,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -78912,7 +79002,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35958,
+     "line": 36006,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -78945,7 +79035,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35959,
+     "line": 36007,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -78978,7 +79068,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35952,
+     "line": 36000,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79044,7 +79134,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35714,
+     "line": 35762,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79077,7 +79167,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35609,
+     "line": 35657,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79111,7 +79201,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39482,
+     "line": 39539,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -79150,7 +79240,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10370,
+     "line": 10395,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79183,7 +79273,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35691,
+     "line": 35739,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79282,7 +79372,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31495,
+     "line": 31553,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79348,7 +79438,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35610,
+     "line": 35658,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79381,7 +79471,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35611,
+     "line": 35659,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79453,7 +79543,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35591,
+     "line": 35639,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79742,7 +79832,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 9987,
+     "line": 9993,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -79775,7 +79865,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 9930,
+     "line": 9936,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -79907,7 +79997,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35908,
+     "line": 35956,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79940,7 +80030,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35904,
+     "line": 35952,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79973,7 +80063,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35834,
+     "line": 35882,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -80006,7 +80096,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35838,
+     "line": 35886,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -80039,7 +80129,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35830,
+     "line": 35878,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -80072,7 +80162,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35826,
+     "line": 35874,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -80138,7 +80228,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2180,
+     "line": 2195,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -80303,7 +80393,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4662,
+     "line": 4774,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -80807,7 +80897,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35783,
+     "line": 35831,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81071,7 +81161,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 36999,
+     "line": 37047,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81104,7 +81194,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 37003,
+     "line": 37051,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81176,7 +81266,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10288,
+     "line": 10313,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -81209,7 +81299,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3222,
+     "line": 3237,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -81821,7 +81911,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8941,
+     "line": 8946,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -81854,7 +81944,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4830,
+     "line": 5313,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -81953,7 +82043,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2546,
+     "line": 2561,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -82124,7 +82214,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4579,
+     "line": 4980,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -82901,7 +82991,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 36575,
+     "line": 36623,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -82940,7 +83030,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15428,
+     "line": 15453,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -82973,7 +83063,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15431,
+     "line": 15456,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -83006,7 +83096,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15432,
+     "line": 15457,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -83039,7 +83129,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15430,
+     "line": 15455,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -83105,7 +83195,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15433,
+     "line": 15458,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -83539,13 +83629,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9356,
+     "line": 9361,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 9775,
+     "line": 9780,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -84278,7 +84368,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31765,
+     "line": 31823,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -84315,7 +84405,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/verify.hpp",
-     "line": 1143,
+     "line": 1148,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -84390,7 +84480,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31866,
+     "line": 31924,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -84427,7 +84517,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31928,
+     "line": 31986,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -84605,7 +84695,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10800,
+     "line": 10825,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -84697,7 +84787,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11158,
+     "line": 11183,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -85264,7 +85354,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20972,
+     "line": 21009,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -85358,13 +85448,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16457,
+     "line": 16482,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16459,
+     "line": 16484,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -85405,13 +85495,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16458,
+     "line": 16483,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16458,
+     "line": 16483,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -85446,7 +85536,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16461,
+     "line": 16486,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -85485,7 +85575,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1800,
+     "line": 1811,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -85518,7 +85608,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2214,
+     "line": 2229,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -85551,13 +85641,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20869,
+     "line": 20906,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20870,
+     "line": 20907,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -85644,7 +85734,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4754,
+     "line": 4866,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -86074,7 +86164,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 23750,
+     "line": 23789,
      "backend": "cuda-hip",
      "fn": "rtx30_q4_env_int"
     }
@@ -86239,7 +86329,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15676,
+     "line": 15701,
      "backend": "cuda-hip",
      "fn": "rtx30_q4_env_sub"
     }
@@ -86272,7 +86362,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15682,
+     "line": 15707,
      "backend": "cuda-hip",
      "fn": "rtx30_q4_env_int"
     }
@@ -86305,7 +86395,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32088,
+     "line": 32146,
      "backend": "cuda-hip",
      "fn": "rtx30_q4_env_int"
     }
@@ -86593,13 +86683,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35584,
+     "line": 35632,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35585,
+     "line": 35633,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -86771,7 +86861,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 11098,
+     "line": 11257,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -86806,7 +86896,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 10483,
+     "line": 10642,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -86893,7 +86983,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5809,
+     "line": 6336,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -86928,7 +87018,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4470,
+     "line": 4816,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -86979,7 +87069,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3889,
+     "line": 4213,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -87049,13 +87139,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4455,
+     "line": 4801,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4609,
+     "line": 5014,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -87105,7 +87195,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4619,
+     "line": 5024,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -87208,7 +87298,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4796,
+     "line": 5279,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -87259,7 +87349,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4936,
+     "line": 5423,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -87446,7 +87536,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 7613,
+     "line": 8334,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -87505,25 +87595,25 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 16772,
+     "line": 16778,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 16799,
+     "line": 16805,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 17774,
+     "line": 17780,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 17799,
+     "line": 17805,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -87563,25 +87653,25 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4774,
+     "line": 5257,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4776,
+     "line": 5259,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4786,
+     "line": 5269,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4893,
+     "line": 5376,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -87622,7 +87712,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4931,
+     "line": 5418,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -87660,13 +87750,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 18554,
+     "line": 18560,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 18615,
+     "line": 18621,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -87678,13 +87768,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 6886,
+     "line": 7477,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 7663,
+     "line": 8384,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -87734,7 +87824,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 6895,
+     "line": 7486,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -87769,7 +87859,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 6902,
+     "line": 7493,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -87806,25 +87896,25 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4765,
+     "line": 5248,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4772,
+     "line": 5255,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4774,
+     "line": 5257,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4776,
+     "line": 5259,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -87965,7 +88055,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 8754,
+     "line": 8755,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -88004,7 +88094,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34572,
+     "line": 34620,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -88037,7 +88127,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34575,
+     "line": 34623,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -88207,7 +88297,7 @@
    "reads": [
     {
      "file": "engine/src/core/shared_kv_pool.cpp",
-     "line": 168,
+     "line": 169,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -88240,7 +88330,7 @@
    "reads": [
     {
      "file": "engine/src/core/shared_kv_pool.cpp",
-     "line": 143,
+     "line": 144,
      "backend": "cuda-hip",
      "fn": "env_flag_set"
     }
@@ -88277,7 +88367,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 17324,
+     "line": 17349,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -88342,7 +88432,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31578,
+     "line": 31636,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -88376,7 +88466,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4553,
+     "line": 4665,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -88700,7 +88790,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4900,
+     "line": 5387,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -88811,7 +88901,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18400,
+     "line": 18430,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -88877,7 +88967,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22694,
+     "line": 22733,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -88994,7 +89084,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22253,
+     "line": 22292,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89037,7 +89127,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 22257,
+     "line": 22296,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89072,7 +89162,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9740,
+     "line": 9765,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89105,7 +89195,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18912,
+     "line": 18949,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89140,7 +89230,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9788,
+     "line": 9813,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89173,13 +89263,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9613,
+     "line": 9638,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20765,
+     "line": 20802,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89215,7 +89305,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24563,
+     "line": 24602,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89248,7 +89338,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24553,
+     "line": 24592,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89281,7 +89371,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9613,
+     "line": 9638,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89314,7 +89404,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9848,
+     "line": 9873,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -89690,7 +89780,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4447,
+     "line": 4793,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -89739,7 +89829,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6336,
+     "line": 6342,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -90117,13 +90207,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31211,
+     "line": 31266,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 1423,
+     "line": 1441,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -90172,19 +90262,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19000,
+     "line": 19037,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 31170,
+     "line": 31225,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/conversation_state.cpp",
-     "line": 1423,
+     "line": 1441,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -90235,7 +90325,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 35543,
+     "line": 35591,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -90515,13 +90605,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21251,
+     "line": 21290,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39304,
+     "line": 39361,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -90575,7 +90665,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 24670,
+     "line": 24709,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -90614,7 +90704,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39354,
+     "line": 39411,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -90684,7 +90774,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38101,
+     "line": 38158,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -90994,13 +91084,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34414,
+     "line": 34462,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39307,
+     "line": 39364,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -91033,7 +91123,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 34415,
+     "line": 34463,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -91066,7 +91156,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39292,
+     "line": 39349,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -91099,7 +91189,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39397,
+     "line": 39454,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -91191,25 +91281,19 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10217,
+     "line": 10242,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11590,
+     "line": 11615,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11637,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/program/generate.cpp",
-     "line": 11666,
+     "line": 11662,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -91221,13 +91305,19 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12519,
+     "line": 11716,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12684,
+     "line": 12544,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12709,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -91262,7 +91352,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13927,
+     "line": 13952,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -91361,7 +91451,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14811,
+     "line": 14836,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -91729,19 +91819,19 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18956,
+     "line": 18993,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 26774,
+     "line": 26813,
      "backend": "cuda",
      "fn": "env_on"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32635,
+     "line": 32693,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -91820,7 +91910,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16601,
+     "line": 16626,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -91916,13 +92006,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14932,
+     "line": 14957,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15931,
+     "line": 15956,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -92002,7 +92092,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14768,
+     "line": 14793,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -92046,7 +92136,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16397,
+     "line": 16422,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -92086,7 +92176,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16395,
+     "line": 16420,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -92159,7 +92249,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38072,
+     "line": 38129,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -92387,7 +92477,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 40267,
+     "line": 40324,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -92858,7 +92948,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 37460,
+     "line": 37513,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -92933,13 +93023,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 13581,
+     "line": 13586,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 37498,
+     "line": 37551,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -93017,7 +93107,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20647,
+     "line": 20684,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -93144,7 +93234,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 28011,
+     "line": 28058,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -93183,13 +93273,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13373,
+     "line": 13398,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 21227,
+     "line": 21266,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -95071,7 +95161,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1537,
+     "line": 1540,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -95104,13 +95194,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1548,
+     "line": 1551,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1573,
+     "line": 1576,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -95143,7 +95233,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32779,
+     "line": 32837,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -95212,13 +95302,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12083,
+     "line": 12108,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12083,
+     "line": 12108,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -95263,7 +95353,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 32696,
+     "line": 32754,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -95408,7 +95498,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 13804,
+     "line": 13829,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -95777,13 +95867,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19243,
+     "line": 19280,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 19257,
+     "line": 19294,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -95818,7 +95908,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5755,
+     "line": 6282,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -95854,7 +95944,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5702,
+     "line": 6229,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -95910,7 +96000,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5703,
+     "line": 6230,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -95946,7 +96036,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5699,
+     "line": 6226,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -95991,7 +96081,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5872,
+     "line": 6399,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -96038,7 +96128,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5887,
+     "line": 6414,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -96072,13 +96162,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5668,
+     "line": 6195,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5919,
+     "line": 6446,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -96119,7 +96209,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5714,
+     "line": 6241,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -96161,7 +96251,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5645,
+     "line": 6172,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -96205,7 +96295,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5408,
+     "line": 5935,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -96243,7 +96333,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5739,
+     "line": 6266,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -96286,7 +96376,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5745,
+     "line": 6272,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -96508,7 +96598,7 @@
     },
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 11959,
+     "line": 11964,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -96568,43 +96658,43 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9382,
+     "line": 9407,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11971,
+     "line": 11996,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 15167,
+     "line": 15192,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 18735,
+     "line": 18772,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20663,
+     "line": 20700,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20957,
+     "line": 20994,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38373,
+     "line": 38430,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -96699,13 +96789,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39018,
+     "line": 39075,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 39055,
+     "line": 39112,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -96757,7 +96847,7 @@
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 484,
+     "line": 488,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -96775,7 +96865,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6247,
+     "line": 6253,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -96822,15 +96912,15 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 488
+     "line": 492
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 490
+     "line": 494
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 491
+     "line": 495
     }
    ],
    "engine_defaults": [
@@ -96891,13 +96981,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16944,
+     "line": 16969,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 38802,
+     "line": 38859,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -96999,13 +97089,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16128,
+     "line": 16153,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16146,
+     "line": 16171,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -97082,7 +97172,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14995,
+     "line": 15020,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -97232,7 +97322,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10926,
+     "line": 10951,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -97527,7 +97617,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1936,
+     "line": 1951,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -97649,7 +97739,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6582,
+     "line": 6695,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -97736,7 +97826,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 12457,
+     "line": 12482,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -97851,13 +97941,13 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1978,
+     "line": 1993,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1985,
+     "line": 2000,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -97952,7 +98042,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1977,
+     "line": 1992,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -98179,7 +98269,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 10604,
+     "line": 10763,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -98283,19 +98373,19 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5769,
+     "line": 5881,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5797,
+     "line": 5909,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5808,
+     "line": 5920,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -98491,7 +98581,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1799,
+     "line": 1810,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -98689,7 +98779,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6738,
+     "line": 6851,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -99008,7 +99098,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20886,
+     "line": 20923,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -99042,7 +99132,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20883,
+     "line": 20920,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -99164,7 +99254,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 11369,
+     "line": 11394,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -99230,7 +99320,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 20973,
+     "line": 21010,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -99269,7 +99359,7 @@
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14680,
+     "line": 14705,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

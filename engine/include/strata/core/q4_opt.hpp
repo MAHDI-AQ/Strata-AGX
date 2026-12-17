@@ -531,6 +531,44 @@ inline bool suffix_batch_append_enabled() {
     const char* v = std::getenv("STRATA_SUFFIX_BATCH_APPEND");
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 }
+
+/// Opt-in (STRATA_QSA_IDX_FP8=1, default 0): store QSA pooled indexer keys as FP8 E4M3 (1 B/elem, 128 B/block),
+/// halving qsa_select DRAM traffic and SharedKvArena array[4] VRAM footprint vs FP16 (256 B/block).
+inline bool qsa_idx_fp8_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_IDX_FP8");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+#endif
+}
+
+/// Opt-in (STRATA_QSA_TOPK_GVR=1, default 0): temporal exact Guess-Verify-Refine top-K selection
+/// for decode QSA (scores previous step's top-512 blocks to bound threshold, fuses 64-bit deterministic
+/// threshold-collect into block scoring with SMEM refine and automatic exact fallback; KL = 0.0).
+inline bool qsa_topk_gvr_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QSA_TOPK_GVR");
+    return q4_opt_enabled() && v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+#endif
+}
+
+/// Opt-in (STRATA_QSA_SHARED_PREFIX_DEDUP=1, default 0): deduplicate SharedKvArena immutable shared-prefix
+/// idx_pooled DRAM reads across co-scheduled slots in decode QSA, strictly excluding partial CoW split
+/// boundary pages (0-ULP exact, KL = 0.0).
+inline bool qsa_shared_prefix_dedup_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QSA_SHARED_PREFIX_DEDUP");
+    return q4_opt_enabled() && v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+#endif
+}
 #endif
 
 }  // namespace strata::core

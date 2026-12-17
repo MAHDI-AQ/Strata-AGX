@@ -285,6 +285,9 @@ struct QsaState {
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     bool idx_pooled_fp16 = false;    ///< STRATA_QSA_IDX_FP16=1: idx_pooled holds __half (2 B/elem)
+#ifdef STRATA_Q4_OPT
+    bool idx_pooled_fp8 = false;     ///< STRATA_QSA_IDX_FP8=1: idx_pooled holds FP8 E4M3 (1 B/elem)
+#endif
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
     float* idx_pooled_allocation = nullptr;
     size_t idx_pooled_allocation_bytes = 0;

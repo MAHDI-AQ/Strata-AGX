@@ -27,6 +27,11 @@
 #include <cstdlib>
 #include <deque>
 #include "strata/kernels/batch_meta.hpp"
+#ifdef STRATA_Q4_OPT
+namespace strata::kernels {
+struct GvrHeader;
+}
+#endif
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
@@ -1275,6 +1280,12 @@ private:
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
     int32_t* topk_scratch_ = nullptr;   // qsa_block_topk_long's multi-CTA exchange (STRATA_SELECT_LONG=1 only)
+#ifdef STRATA_Q4_OPT
+    strata::kernels::GvrHeader* gvr_hdr_ = nullptr;  // STRATA_QSA_TOPK_GVR=1 (~1 KiB)
+    int32_t* gvr_prev_solo_ = nullptr;               // [nQ * kGvrGuessK] solo decode previous top-K block IDs
+    uint64_t* gvr_cand_buf_ = nullptr;               // optional cand buffer only when max_blocks_ < 2*kGvrCandCap+2
+    int32_t* d_gvr_prev_batch_ = nullptr;            // [n_qsa_stage * n_slots * kGvrGuessK] batch previous top-K block IDs
+#endif
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
