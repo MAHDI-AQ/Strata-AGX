@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (907)
+## Switches you can turn on (911)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -729,6 +729,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_FP8_FAST_ACCUM` | text | NVIDIA and AMD | - |
 | `STRATA_QWEN4_FRONTIER_ZERO` | number | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_GDN_INLINE_COMMIT` | number | NVIDIA and AMD | [README.md](../README.md) |
+| `STRATA_QWEN4_GDN_PINGPONG` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GDN_STATE_BF16` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GDN_T2_SKIP` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GEMM_BOOT_INVARIANCE` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
@@ -738,6 +739,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_GR_FUSE_ZERO_ULP` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GR_UP_ZERO_ULP` | number | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_HANDOFF_Q8` | on / off | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
+| `STRATA_QWEN4_INGRAPH_ZERO_EPOCH` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_MOE_NC8` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_MOE_NC8_DOWN_ONLY` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_MTP_HC_Q8` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
@@ -896,6 +898,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SYNC_MTP` | on / off | NVIDIA and AMD | - |
 | `STRATA_TEST_BELL_SLEEP_US` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_THP_DISABLE` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md), [AGENTS.md](../AGENTS.md) |
+| `STRATA_THREAD_LOCAL_CUDA_DEV` | number | NVIDIA and AMD | - |
 | `STRATA_TINY_CACHE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_TOPK_512` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_TOPK_ACTIVE_SM89` | on / off | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
@@ -916,6 +919,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_VERIFY_HETERO_BATCH` | number | AMD | - |
 | `STRATA_VERIFY_NO_HOST` | on / off | Intel Arc | [A770_SPEED_SPEC.md](A770_SPEED_SPEC.md), [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md) |
 | `STRATA_VERIFY_TIMEOUT_S` | number | NVIDIA and AMD | - |
+| `STRATA_VERIFY_TLS_DEV` | number | NVIDIA and AMD | - |
 | `STRATA_VHEAD_BITPLANE` | number | NVIDIA and AMD | - |
 | `STRATA_VOLTA_FOREVER` | text | NVIDIA and AMD | - |
 | `STRATA_VRAM_FREE` | on / off | NVIDIA and AMD | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md) |

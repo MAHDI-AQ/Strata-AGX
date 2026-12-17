@@ -153,6 +153,36 @@ inline bool qwen4_gdn_t2_skip_enabled() {
     return q4_opt_enabled() && on && !q4_gdn_state_bf16_enabled();
 }
 
+/// Opt-in (STRATA_QWEN4_GDN_PINGPONG=1, default 0): zero-copy 2-buffer (S + conv4) GDN ping-pong
+/// for T<=2 speculative decode (skips gdn_step_commit_layers_meta & gdn_conv_commit_layers_meta
+/// D2D/replay work at 0-ULP bitwise parity; CPU-authoritative cur_buf broadcast across PP4).
+inline bool qwen4_gdn_pingpong_enabled() {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_GDN_PINGPONG");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on && !q4_gdn_state_bf16_enabled();
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_INGRAPH_ZERO_EPOCH=1, default 0): replace per-step host cudaMemsetAsync
+/// calls on decode scratch/reject-cleanse buffers with 1 single-CTA uint4 zeroing kernel node
+/// inside the captured CUDA graph (with monotonic epoch guard).
+inline bool qwen4_ingraph_zero_epoch_enabled() {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_INGRAPH_ZERO_EPOCH");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+#endif
+}
+
 inline bool qwen4_gr_fuse_zero_ulp_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_QWEN4_GR_FUSE_ZERO_ULP");

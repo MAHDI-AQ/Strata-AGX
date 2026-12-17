@@ -36,9 +36,30 @@ struct SessionState {
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
 #ifdef STRATA_Q4_OPT
     int32_t* gdn_bf16_parity = nullptr; ///< STRATA_QWEN4_GDN_STATE_BF16=1: per-layer ping-pong half selector (0 or 1)
-    float* gdn_state_alt = nullptr;     ///< STRATA_QWEN4_GDN_T2_SKIP=1: per-layer FP32 ping-pong shadow state (borrowed from Verifier)
-    int32_t* gdn_t2_parity = nullptr;   ///< STRATA_QWEN4_GDN_T2_SKIP=1: per-layer FP32 ping-pong selector (0 or 1, borrowed from Verifier)
+    float* gdn_state_alt = nullptr;     ///< STRATA_QWEN4_GDN_T2_SKIP / GDN_PINGPONG: per-layer FP32 ping-pong shadow state S (borrowed from Verifier)
+    int32_t* gdn_t2_parity = nullptr;   ///< STRATA_QWEN4_GDN_T2_SKIP / GDN_PINGPONG: per-layer FP32 ping-pong selector (0 or 1, borrowed from Verifier)
+    float* gdn_conv_alt = nullptr;      ///< STRATA_QWEN4_GDN_PINGPONG=1: per-layer FP32 ping-pong shadow conv4 (borrowed from Verifier)
+    uint8_t gdn_host_cur_buf = 0;       ///< STRATA_QWEN4_GDN_PINGPONG=1: CPU-authoritative active GDN buffer index (0 or 1)
     int bounce_slot = 0;                ///< STRATA_SEGPOOL_V2=1: per-session slot index for PinnedBounceRing compute-retire fences
+
+    /// Returns active GDN state S pointer for global GDN ordinal `gdn_ord` (buf[gdn_host_cur_buf]).
+    float* gdn_active_state_ptr(int64_t gdn_ord, uint64_t gdn_floats, uint64_t ssm_state_floats) const noexcept {
+        const size_t local = (size_t) (gdn_ord - gdn_ord0);
+        if ((gdn_host_cur_buf & 1u) != 0u && gdn_state_alt != nullptr) {
+            return gdn_state_alt + local * (size_t) ssm_state_floats;
+        }
+        return gdn_state + local * (size_t) gdn_floats;
+    }
+
+    /// Returns active GDN conv4 pointer for global GDN ordinal `gdn_ord` (buf[gdn_host_cur_buf]).
+    float* gdn_active_conv_ptr(int64_t gdn_ord, uint64_t gdn_floats, uint64_t ssm_state_floats,
+                               uint64_t conv_floats) const noexcept {
+        const size_t local = (size_t) (gdn_ord - gdn_ord0);
+        if ((gdn_host_cur_buf & 1u) != 0u && gdn_conv_alt != nullptr) {
+            return gdn_conv_alt + local * (size_t) conv_floats;
+        }
+        return gdn_state + local * (size_t) gdn_floats + (size_t) ssm_state_floats;
+    }
 #endif
     // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
     void* gdn_defer = nullptr;

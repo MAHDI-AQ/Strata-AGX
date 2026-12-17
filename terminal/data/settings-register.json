@@ -75979,6 +75979,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_GDN_PINGPONG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 164,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): zero-copy 2-buffer (S + conv4) GDN ping-pong for T<=2 speculative decode; skips gdn_step_commit_layers_meta & gdn_conv_commit_layers_meta replay at 0-ULP bitwise parity with CPU-authoritative cur_buf across PP4 and inactive-slot protection.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_GDN_STATE_BF16",
    "backends": [
     "cuda-hip"
@@ -76280,6 +76313,39 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "Opt-in Block-32 Q8_0 (34 B per 32 elems, fp16 scale + 32 int8 quants) inter-stage prefill activation handoff (q4_lite CUDA only, default 0), cutting PCIe bounce ~46.9% while keeping 4-piece event pipelining and side-stream D2H.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_INGRAPH_ZERO_EPOCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 179,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): replace per-step host cudaMemsetAsync calls on decode scratch and rejected-draft frontier cleanse ranges with 1 single-CTA uint4 zeroing kernel node inside the captured CUDA graph (monotonic epoch guarded).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -95703,6 +95769,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_THREAD_LOCAL_CUDA_DEV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/on_device.hpp",
+     "line": 22,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): cache active CUDA device in thread-local storage inside OnDevice to eliminate redundant cudaGetDevice/cudaSetDevice calls on GPU-pinned threads.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TINY_CACHE",
    "backends": [
     "cuda-hip"
@@ -98648,6 +98747,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VERIFY_TLS_DEV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/on_device.hpp",
+     "line": 32,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in debug assertion (#ifdef STRATA_Q4_OPT, default=0): verify thread-local cached CUDA device against cudaGetDevice() on every OnDevice entry when STRATA_THREAD_LOCAL_CUDA_DEV=1 and abort on mismatch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VERIFY_TRACE",
    "backends": [
     "cuda-hip",
@@ -100499,5 +100631,5 @@
    }
   }
  ],
- "count": 2516
+ "count": 2520
 }

@@ -1086,13 +1086,26 @@ Verifier::~Verifier() {
 #endif
     if (d_slot_gdn_table_) cudaFree(d_slot_gdn_table_);
 #ifdef STRATA_Q4_OPT
-    if (d_gdn_t2_alt_pool_ || d_gdn_t2_parity_pool_) {
+    if (d_gdn_t2_alt_pool_ || d_gdn_pp_conv_alt_pool_ || d_gdn_t2_parity_pool_) {
         for (SessionState* sx : slots_) {
-            if (sx) { sx->gdn_state_alt = nullptr; sx->gdn_t2_parity = nullptr; }
+            if (sx) {
+                if (sx->gdn_state_alt != nullptr && sx->gdn_conv_alt != nullptr)
+                    strata::kernels::gdn_pingpong_unregister_slot(sx->gdn_state_alt);
+                sx->gdn_state_alt = nullptr;
+                sx->gdn_conv_alt = nullptr;
+                sx->gdn_t2_parity = nullptr;
+                sx->gdn_host_cur_buf = 0;
+            }
         }
     }
     if (d_gdn_t2_alt_pool_) cudaFree(d_gdn_t2_alt_pool_);
+    if (d_gdn_pp_conv_alt_pool_) cudaFree(d_gdn_pp_conv_alt_pool_);
     if (d_gdn_t2_parity_pool_) cudaFree(d_gdn_t2_parity_pool_);
+    gdn_pingpong_active_ = false;
+    if (h_zero_desc_ring_ && cs_) (void) cudaStreamSynchronize(cs_);
+    if (d_zero_desc_) cudaFree(d_zero_desc_);
+    if (d_zero_epoch_) cudaFree(d_zero_epoch_);
+    if (h_zero_desc_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_zero_desc_ring_);
 #endif
     if (d_slot_qsa_table_) cudaFree(d_slot_qsa_table_);
     if (d_slot_ple_hist_) cudaFree(d_slot_ple_hist_);
@@ -2942,10 +2955,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (batch_meta_collapsed_) {
                     gdn_conv_l2_meta(d_batch_step_meta_, d_slot_gdn_table_ + (size_t) local_gi * n_slots_table_,
                                      qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, keep_rows,
+#ifdef STRATA_Q4_OPT
+                                     te - tb, cap_runs, cs, gdn_pingpong_active_ ? 1 : 0);
+#else
                                      te - tb, cap_runs, cs);
+#endif
                 } else
 #if !defined(STRATA_GPU_METAL)
                 if (batch_rec_ && g_batch_gdn_groups &&
+#ifdef STRATA_Q4_OPT
+                    !gdn_pingpong_active_ &&
+#endif
 #if defined(STRATA_USE_HIP)
                     strata::core::r9700_q4_active() &&
 #endif
@@ -2968,6 +2988,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
+#ifdef STRATA_Q4_OPT
+                        if (sx.gdn_conv_alt != nullptr && sx.gdn_state_alt != nullptr && sx.gdn_t2_parity != nullptr) {
+                            const int64_t ssm_e = (int64_t) g.ssm_state_size * (int64_t) HV * (int64_t) g.ssm_state_size;
+                            const size_t gl = (size_t) (gi - sx.gdn_ord0);
+                            gdn_state_t2_sync_to_primary(
+                                sx.gdn_state + gl * gdn_floats, sx.gdn_state_alt + gl * (size_t) ssm_e,
+                                sx.gdn_t2_parity + gl, ssm_e, cs);
+                        }
+#endif
                         const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
                                           (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
@@ -3055,9 +3084,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         keep_rows ? one_ : nullptr, cap_runs, cs,
 #ifdef STRATA_Q4_OPT
                         (g_qfuse() && gdn_norm_qfuse_on) ? (void*) xq_ : nullptr, tb,
-                        (d_gdn_t2_alt_pool_ != nullptr && d_gdn_t2_parity_pool_ != nullptr)
-                            ? 2
-                            : ((strata::core::q4_gdn_inline_commit() && !keep_rows) ? 1 : 0),
+                        gdn_inline_commit_mode(keep_rows),
                         strata::core::q4_gdn_state_bf16_enabled());
 #else
                         (g_qfuse() && gdn_norm_qfuse_on) ? (void*) xq_ : nullptr, tb);
@@ -6125,6 +6152,192 @@ static void frontier_cleanse_session_reject(SessionState& ss, const ModelGeometr
     for (int64_t j = 0; j < ss.qsa_alloc; ++j)
         qsa_state_cleanse_reject(ss.qsa_states[ss.qsa_ord0 + j], g, l_acc, l_draft, cs);
 }
+
+bool Verifier::upload_ingraph_zero_desc(const strata::kernels::InGraphZeroDesc& desc, std::string& err) {
+    if (d_zero_desc_ == nullptr || h_zero_desc_ring_ == nullptr) return true;
+    const int zslot = zero_ring_idx_;
+    zero_ring_idx_ = (zero_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
+    strata::kernels::InGraphZeroDesc& slot_d = h_zero_desc_ring_[zslot];
+    const uint32_t n = std::min<uint32_t>(desc.n_ranges, (uint32_t) strata::kernels::kInGraphZeroMaxRanges);
+    slot_d.n_ranges = n;
+    slot_d.epoch = n > 0u ? (++zero_epoch_seq_ == 0u ? ++zero_epoch_seq_ : zero_epoch_seq_) : 0u;
+    slot_d._pad[0] = 0u;
+    slot_d._pad[1] = 0u;
+    if (n > 0u) std::memcpy(slot_d.ranges, desc.ranges, (size_t) n * sizeof(strata::kernels::InGraphZeroRange));
+    const size_t copy_bytes = sizeof(uint32_t) * 4u + (size_t) n * sizeof(strata::kernels::InGraphZeroRange);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (cudaMemcpyAsync(d_zero_desc_, &slot_d, copy_bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        err = "verify: ingraph zero descriptor H2D failed";
+        return false;
+    }
+    return true;
+}
+
+void Verifier::collect_frontier_reject_zeros(SessionState& ss, int64_t l_acc, int64_t l_draft,
+                                             strata::kernels::InGraphZeroDesc& desc) {
+    if (!qwen4_frontier_zero_enabled() || ss.qsa_states == nullptr || l_draft <= l_acc || l_acc < 0) return;
+    const ModelGeometry& g = *g_;
+    const strata::kernels::QsaShapes s = shapes_of(g);
+    auto push_range = [&](const void* ptr, size_t bytes) -> bool {
+        if (ptr == nullptr || bytes == 0 || bytes > 0xFFFFFFFFu) return true;
+        if (desc.n_ranges >= (uint32_t) strata::kernels::kInGraphZeroMaxRanges) return false;
+        desc.ranges[desc.n_ranges++] = {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)),
+                                        static_cast<uint32_t>(bytes), 0u};
+        return true;
+    };
+    auto push_array_cells = [&](uint8_t* ptr, size_t row_bytes, int64_t c0, int64_t c1) -> bool {
+        if (ptr == nullptr || row_bytes == 0 || c0 >= c1) return true;
+        const int64_t ps = s.page_size;
+        const int64_t kh = s.n_head_kv;
+        const int64_t p0 = c0 / ps, r0 = c0 % ps;
+        const int64_t p1 = c1 / ps, r1 = c1 % ps;
+        if (p0 == p1) {
+            for (int64_t h = 0; h < kh; ++h) {
+                const size_t row = (size_t) ((p0 * kh + h) * ps + r0);
+                if (!push_range(ptr + row * row_bytes, (size_t) (r1 - r0) * row_bytes)) return false;
+            }
+            return true;
+        }
+        int64_t full_begin = p0;
+        if (r0 > 0) {
+            for (int64_t h = 0; h < kh; ++h) {
+                const size_t row = (size_t) ((p0 * kh + h) * ps + r0);
+                if (!push_range(ptr + row * row_bytes, (size_t) (ps - r0) * row_bytes)) return false;
+            }
+            full_begin = p0 + 1;
+        }
+        if (full_begin < p1) {
+            const size_t row = (size_t) (full_begin * kh * ps);
+            const size_t nrows = (size_t) ((p1 - full_begin) * kh * ps);
+            if (!push_range(ptr + row * row_bytes, nrows * row_bytes)) return false;
+        }
+        if (r1 > 0) {
+            for (int64_t h = 0; h < kh; ++h) {
+                const size_t row = (size_t) ((p1 * kh + h) * ps);
+                if (!push_range(ptr + row * row_bytes, (size_t) r1 * row_bytes)) return false;
+            }
+        }
+        return true;
+    };
+
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+        const QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
+        const uint32_t saved_n = desc.n_ranges;
+        bool ok_layer = true;
+        if (st.shared_kv) {
+            if (st.shared_kv_layer_idx == 0) {
+                const int64_t ps = st.shared_kv->arena ? st.shared_kv->arena->page_size : s.page_size;
+                const int64_t keep_pages = l_acc > 0 ? (l_acc + ps - 1) / ps : 0;
+                shared_kv_release_from(*st.shared_kv, keep_pages, cs_);
+            }
+            if (l_acc > 0 && st.shared_kv->arena) {
+                SharedKvArena& a = *st.shared_kv->arena;
+                const int64_t ps = a.page_size;
+                const int64_t rem = l_acc % ps;
+                const int64_t logical_p = l_acc / ps;
+                if (rem != 0 && logical_p < st.shared_kv->max_pages) {
+                    int32_t phys = -1;
+                    {
+                        std::lock_guard<std::mutex> lk(a.mu);
+                        const int32_t cand = st.shared_kv->host_page_table[logical_p];
+                        if (cand >= 0 && (size_t) cand < a.core.refcount.size() &&
+                            a.core.refcount[(size_t) cand] == 1u) {
+                            phys = cand;
+                        }
+                    }
+                    if (phys >= 0) {
+                        const int64_t kh = a.n_head_kv;
+                        const size_t page_rows = (size_t) kh * (size_t) ps;
+                        for (int arr = 0; arr < a.n_kv_arrays && ok_layer; ++arr) {
+                            const size_t pb = a.array_page_bytes[arr];
+                            if (pb == 0 || page_rows == 0) continue;
+                            const size_t row_bytes = pb / page_rows;
+                            uint8_t* base = static_cast<uint8_t*>(a.layer_array_ptr(st.shared_kv_layer_idx, arr));
+                            if (base == nullptr) continue;
+                            for (int64_t h = 0; h < kh && ok_layer; ++h) {
+                                const size_t row = (size_t) ((phys * kh + h) * ps + rem);
+                                ok_layer = push_range(base + row * row_bytes, (size_t) (ps - rem) * row_bytes);
+                            }
+                        }
+                        const size_t idx_pb = a.array_page_bytes[kSharedKvIdxPooledArray];
+                        if (ok_layer && idx_pb > 0) {
+                            uint8_t* idx_base = static_cast<uint8_t*>(
+                                a.layer_array_ptr(st.shared_kv_layer_idx, kSharedKvIdxPooledArray));
+                            if (idx_base != nullptr) {
+                                ok_layer = push_range(idx_base + (size_t) phys * idx_pb, idx_pb);
+                            }
+                        }
+                    }
+                }
+            }
+            if (ok_layer && st.idx_tail != nullptr) {
+                const int64_t keep_slots = l_acc > 0 ? (l_acc % s.idx_block) : 0;
+                if (keep_slots < s.idx_block - 1) {
+                    ok_layer = push_range(st.idx_tail + (size_t) keep_slots * s.idx_dim,
+                                          (size_t) (s.idx_block - 1 - keep_slots) * s.idx_dim * 4);
+                }
+            }
+            if (ok_layer) {
+                st.dirty_hwm = l_acc;
+            } else {
+                desc.n_ranges = saved_n;
+                qsa_state_cleanse_reject(st, g, l_acc, l_draft, cs_);
+            }
+            continue;
+        }
+        if (st.kv_mode != 0) continue;
+        // Rare spare-row copy on block-boundary reject in non-paged mode: use exact layer.cpp helper.
+        if (l_acc > 0 && (l_draft / s.idx_block) > (l_acc / s.idx_block)) {
+            qsa_state_cleanse_reject(st, g, l_acc, l_draft, cs_);
+            continue;
+        }
+        const int64_t live_cells = std::max<int64_t>(0, st.max_cells - s.page_size);
+        const int64_t c0 = std::min<int64_t>(l_acc, live_cells);
+        const int64_t c1 = std::min<int64_t>(live_cells, l_draft + 8);
+        if (c0 < c1) {
+            const size_t q4_row = (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+            const size_t scale_row = (size_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
+            if (st.kv_hybrid) {
+                ok_layer = push_array_cells(reinterpret_cast<uint8_t*>(st.k_q), (size_t) s.head_dim, c0, c1) &&
+                           push_array_cells(reinterpret_cast<uint8_t*>(st.k_scale), scale_row, c0, c1) &&
+                           push_array_cells(st.v_q4, q4_row, c0, c1);
+            } else if (st.kv_q4) {
+                ok_layer = push_array_cells(st.k_q4, q4_row, c0, c1) &&
+                           push_array_cells(st.v_q4, q4_row, c0, c1);
+            } else if (st.kv_int8) {
+                ok_layer = push_array_cells(reinterpret_cast<uint8_t*>(st.k_q), (size_t) s.head_dim, c0, c1) &&
+                           push_array_cells(reinterpret_cast<uint8_t*>(st.v_q), (size_t) s.head_dim, c0, c1) &&
+                           push_array_cells(reinterpret_cast<uint8_t*>(st.k_scale), scale_row, c0, c1) &&
+                           push_array_cells(reinterpret_cast<uint8_t*>(st.v_scale), scale_row, c0, c1);
+            } else {
+                ok_layer = push_array_cells(reinterpret_cast<uint8_t*>(st.k_pool), (size_t) s.head_dim * 2, c0, c1) &&
+                           push_array_cells(reinterpret_cast<uint8_t*>(st.v_pool), (size_t) s.head_dim * 2, c0, c1);
+            }
+        }
+        if (ok_layer && st.idx_pooled != nullptr && st.idx_pooled_rows > 0) {
+            const int64_t b0 = (l_acc > 0) ? (l_acc / s.idx_block + 1) : 0;
+            const int64_t b1 = std::min<int64_t>(st.idx_pooled_rows, (c1 + s.idx_block - 1) / s.idx_block + 1);
+            if (b0 < b1) {
+                const size_t rb = (size_t) s.idx_dim * (st.idx_pooled_fp16 ? 2 : 4);
+                ok_layer = push_range(reinterpret_cast<uint8_t*>(st.idx_pooled) + (size_t) b0 * rb,
+                                      (size_t) (b1 - b0) * rb);
+            }
+        }
+        if (ok_layer && st.idx_tail != nullptr) {
+            const int64_t keep_slots = l_acc > 0 ? (l_acc % s.idx_block) : 0;
+            if (keep_slots < s.idx_block - 1) {
+                ok_layer = push_range(st.idx_tail + (size_t) keep_slots * s.idx_dim,
+                                      (size_t) (s.idx_block - 1 - keep_slots) * s.idx_dim * 4);
+            }
+        }
+        if (ok_layer) {
+            if (l_draft > st.dirty_hwm) st.dirty_hwm = std::min<int64_t>(l_draft, live_cells);
+        } else {
+            desc.n_ranges = saved_n;
+            qsa_state_cleanse_reject(st, g, l_acc, l_draft, cs_);
+        }
+    }
+}
 #endif
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
@@ -7852,13 +8065,22 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 #endif
         if (d_slot_gdn_table_) { cudaFree(d_slot_gdn_table_); d_slot_gdn_table_ = nullptr; }
 #ifdef STRATA_Q4_OPT
-        if (d_gdn_t2_alt_pool_ || d_gdn_t2_parity_pool_) {
+        if (d_gdn_t2_alt_pool_ || d_gdn_pp_conv_alt_pool_ || d_gdn_t2_parity_pool_) {
             for (SessionState* sx : slots_) {
-                if (sx) { sx->gdn_state_alt = nullptr; sx->gdn_t2_parity = nullptr; }
+                if (sx) {
+                    if (sx->gdn_state_alt != nullptr && sx->gdn_conv_alt != nullptr)
+                        strata::kernels::gdn_pingpong_unregister_slot(sx->gdn_state_alt);
+                    sx->gdn_state_alt = nullptr;
+                    sx->gdn_conv_alt = nullptr;
+                    sx->gdn_t2_parity = nullptr;
+                    sx->gdn_host_cur_buf = 0;
+                }
             }
         }
         if (d_gdn_t2_alt_pool_) { cudaFree(d_gdn_t2_alt_pool_); d_gdn_t2_alt_pool_ = nullptr; }
+        if (d_gdn_pp_conv_alt_pool_) { cudaFree(d_gdn_pp_conv_alt_pool_); d_gdn_pp_conv_alt_pool_ = nullptr; }
         if (d_gdn_t2_parity_pool_) { cudaFree(d_gdn_t2_parity_pool_); d_gdn_t2_parity_pool_ = nullptr; }
+        gdn_pingpong_active_ = false;
 #endif
         if (d_slot_qsa_table_) { cudaFree(d_slot_qsa_table_); d_slot_qsa_table_ = nullptr; }
         if (d_slot_ple_hist_) { cudaFree(d_slot_ple_hist_); d_slot_ple_hist_ = nullptr; }
@@ -7882,7 +8104,63 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                                     (uint64_t) gm.ssm_conv_channels * (gm.ssm_d_conv - 1);
         const uint64_t ssm_state_floats = (uint64_t) gm.ssm_state_size * gm.ssm_v_heads * gm.ssm_state_size;
 #ifdef STRATA_Q4_OPT
-        if (strata::core::qwen4_gdn_t2_skip_enabled() && n_gdn > 0 && S > 0) {
+        const uint64_t conv_floats = (uint64_t) gm.ssm_conv_channels * (uint64_t) (gm.ssm_d_conv - 1);
+        if (strata::core::qwen4_gdn_pingpong_enabled() && n_gdn > 0 && S > 0) {
+            bool slots_ok = true;
+            for (int si = 0; si < S; ++si) {
+                const SessionState& sx = *slots_[(size_t) si];
+                if (sx.gdn_alloc != n_gdn || sx.gdn_ord0 != gdn0 || sx.gdn_bf16_parity != nullptr) {
+                    slots_ok = false;
+                    break;
+                }
+            }
+            if (slots_ok) {
+                const size_t alt_s_bytes = (size_t) S * (size_t) n_gdn * (size_t) ssm_state_floats * sizeof(float);
+                const size_t alt_c_bytes = (size_t) S * (size_t) n_gdn * (size_t) conv_floats * sizeof(float);
+                const size_t par_bytes = (size_t) S * (size_t) n_gdn * sizeof(int32_t);
+                const size_t total_pp_bytes = alt_s_bytes + alt_c_bytes + par_bytes;
+                // Keep >= 1024 MiB warm VRAM reserve above hardware floor on all GPUs.
+                static constexpr size_t kPingPongVramReserve = 1024ULL << 20;
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > total_pp_bytes + kPingPongVramReserve) {
+                    if (cudaMalloc(&d_gdn_t2_alt_pool_, alt_s_bytes) == cudaSuccess &&
+                        cudaMalloc(&d_gdn_pp_conv_alt_pool_, alt_c_bytes) == cudaSuccess &&
+                        cudaMalloc(&d_gdn_t2_parity_pool_, par_bytes) == cudaSuccess) {
+                        cudaMemset(d_gdn_t2_alt_pool_, 0, alt_s_bytes);
+                        cudaMemset(d_gdn_pp_conv_alt_pool_, 0, alt_c_bytes);
+                        cudaMemset(d_gdn_t2_parity_pool_, 0, par_bytes);
+                        for (int si = 0; si < S; ++si) {
+                            SessionState* sx = slots_[(size_t) si];
+                            sx->gdn_state_alt =
+                                d_gdn_t2_alt_pool_ + (size_t) si * (size_t) n_gdn * (size_t) ssm_state_floats;
+                            sx->gdn_conv_alt =
+                                d_gdn_pp_conv_alt_pool_ + (size_t) si * (size_t) n_gdn * (size_t) conv_floats;
+                            sx->gdn_t2_parity =
+                                d_gdn_t2_parity_pool_ + (size_t) si * (size_t) n_gdn;
+                            sx->gdn_host_cur_buf = 0;
+                            strata::kernels::gdn_pingpong_register_slot(
+                                sx->gdn_state_alt, sx->gdn_conv_alt, n_gdn, (int64_t) ssm_state_floats,
+                                (int64_t) conv_floats, &sx->gdn_host_cur_buf);
+                        }
+                        gdn_pingpong_active_ = true;
+                        std::fprintf(stderr,
+                                     "strata verify: STRATA_QWEN4_GDN_PINGPONG=1 active on CUDA%d "
+                                     "(%.1f MiB S+conv4 alt pool, %.0f MiB free)\n",
+                                     device_, (double) total_pp_bytes / 1048576.0,
+                                     (double) (fb - total_pp_bytes) / 1048576.0);
+                    } else {
+                        (void) cudaGetLastError();
+                        if (d_gdn_t2_alt_pool_) { cudaFree(d_gdn_t2_alt_pool_); d_gdn_t2_alt_pool_ = nullptr; }
+                        if (d_gdn_pp_conv_alt_pool_) { cudaFree(d_gdn_pp_conv_alt_pool_); d_gdn_pp_conv_alt_pool_ = nullptr; }
+                        if (d_gdn_t2_parity_pool_) { cudaFree(d_gdn_t2_parity_pool_); d_gdn_t2_parity_pool_ = nullptr; }
+                    }
+                } else {
+                    std::fprintf(stderr,
+                                 "strata verify: STRATA_QWEN4_GDN_PINGPONG=1 skipped on CUDA%d (%.0f MiB free <= reserve)\n",
+                                 device_, (double) fb / 1048576.0);
+                }
+            }
+        } else if (strata::core::qwen4_gdn_t2_skip_enabled() && n_gdn > 0 && S > 0) {
             bool slots_ok = true;
             for (int si = 0; si < S; ++si) {
                 const SessionState& sx = *slots_[(size_t) si];
@@ -7937,7 +8215,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 float* altp = sx.gdn_state_alt
                     ? (sx.gdn_state_alt + (size_t) (gdn0 + lgi - sx.gdn_ord0) * ssm_state_floats)
                     : nullptr;
-                h_gdn[(size_t) lgi * S + si] = {stp, stp + ssm_state_floats, parp, altp};
+                float* caltp = sx.gdn_conv_alt
+                    ? (sx.gdn_conv_alt + (size_t) (gdn0 + lgi - sx.gdn_ord0) * conv_floats)
+                    : nullptr;
+                h_gdn[(size_t) lgi * S + si] = {stp, stp + ssm_state_floats, parp, altp, caltp, nullptr};
 #else
                 h_gdn[(size_t) lgi * S + si] = {stp, stp + ssm_state_floats};
 #endif
@@ -8005,6 +8286,43 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         std::memset((void*) h_meta_ring_, 0, meta_ring_bytes);
         std::memset((void*) h_commit_meta_ring_, 0, cmeta_ring_bytes);
     }
+#ifdef STRATA_Q4_OPT
+    if (h_zero_desc_ring_ && cs_) (void) cudaStreamSynchronize(cs_);
+    if (d_zero_desc_) { cudaFree(d_zero_desc_); d_zero_desc_ = nullptr; }
+    if (d_zero_epoch_) { cudaFree(d_zero_epoch_); d_zero_epoch_ = nullptr; }
+    if (h_zero_desc_ring_) {
+        strata::core::PinnedPool::global().free_or_cuda_free(h_zero_desc_ring_);
+        h_zero_desc_ring_ = nullptr;
+    }
+    strata::core::tls_cuda_dev_invalidate();
+    if (strata::core::qwen4_ingraph_zero_epoch_enabled()) {
+        const size_t zring_bytes =
+            (size_t) strata::kernels::kMetaRingSlots * sizeof(strata::kernels::InGraphZeroDesc);
+        auto alloc_zpin = [&](void** out, size_t bytes) -> cudaError_t {
+            if (strata::core::qwen4_batch_group_graphs_enabled()) {
+                return strata::core::PinnedPool::global().alloc(out, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+            }
+            return cudaMallocHost(out, bytes);
+        };
+        if (cudaMalloc(&d_zero_desc_, sizeof(strata::kernels::InGraphZeroDesc)) == cudaSuccess &&
+            cudaMalloc(&d_zero_epoch_, sizeof(uint32_t)) == cudaSuccess &&
+            alloc_zpin((void**) &h_zero_desc_ring_, zring_bytes) == cudaSuccess) {
+            cudaMemset(d_zero_desc_, 0, sizeof(strata::kernels::InGraphZeroDesc));
+            cudaMemset(d_zero_epoch_, 0, sizeof(uint32_t));
+            std::memset((void*) h_zero_desc_ring_, 0, zring_bytes);
+            zero_ring_idx_ = 0;
+            zero_epoch_seq_ = 0;
+        } else {
+            (void) cudaGetLastError();
+            if (d_zero_desc_) { cudaFree(d_zero_desc_); d_zero_desc_ = nullptr; }
+            if (d_zero_epoch_) { cudaFree(d_zero_epoch_); d_zero_epoch_ = nullptr; }
+            if (h_zero_desc_ring_) {
+                strata::core::PinnedPool::global().free_or_cuda_free(h_zero_desc_ring_);
+                h_zero_desc_ring_ = nullptr;
+            }
+        }
+    }
+#endif
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
     if (g_batch_attn_rows || g_batch_gdn_groups) {   // #2234: which are on, and when attention cannot use its own
@@ -8107,13 +8425,28 @@ bool Verifier::flush_pending_commit(std::string& err) {
         err = "verify: flush pending commit metadata copy failed";
         return false;
     }
+    if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+        strata::kernels::InGraphZeroDesc zd{};
+        if (qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
+            for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
+                const auto& r = pending_dcommit_rejects_[i];
+                if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr)
+                    collect_frontier_reject_zeros(*slots_[(size_t) r.slot], r.l_acc, r.l_draft, zd);
+            }
+        }
+        if (!upload_ingraph_zero_desc(zd, err)) {
+            pending_dcommit_nrejects_ = 0;
+            return false;
+        }
+    }
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
     if (le != cudaSuccess) {
         pending_dcommit_nrejects_ = 0;
         err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(le);
         return false;
     }
-    if (qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
+    if (!(strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) &&
+        qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
         for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
             const auto& r = pending_dcommit_rejects_[i];
             if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr)
@@ -8199,7 +8532,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, s
                 if (!gdn_commit_layers_meta(d_commit_meta_, d_slot_gdn_table_, n_slots_table_, n_gdn_stage_, gdn0,
                                             R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
                                             (int) g.ssm_k_heads, (int) HV, n_max_commit, cap_runs, cs_,
-                                            strata::core::q4_gdn_inline_commit(),
+                                            gdn_inline_commit_mode(false),
                                             strata::core::q4_gdn_state_bf16_enabled())) {
                     rerr = "verify: graph collapse head commit requires gdn_commit_layers_meta";
                     ok = false;
@@ -8217,6 +8550,9 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, bool use_long, s
             rerr = std::string("verify graph collapse head commit: ") + e.what();
             ok = false;
         }
+    }
+    if (ok && strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+        strata::kernels::ingraph_zero_ranges(d_zero_desc_, d_zero_epoch_, cs_);
     }
     if (ok) ok = record_window(cap_S, cs_, rerr);
     if (ok && (q4_graph_coalesce_enabled() || q4_graph_collapse_enabled()) && staging_deferred_ && dc_rows_ >= 1) {
@@ -8302,6 +8638,7 @@ bool Verifier::upload_commit_meta_for_rows(const int* rows, int S, int hbase, st
     cm.hbase = hbase;
     cm.active_S = S;
     int nr = 0;
+    bool all_le2 = true;
     for (int t = 0; t < S;) {
         const int first = t;
         while (t < S && rows[t] == rows[first]) ++t;
@@ -8309,12 +8646,22 @@ bool Verifier::upload_commit_meta_for_rows(const int* rows, int S, int hbase, st
             err = "verify: batch commit runs exceed kBatchMaxRuns";
             return false;
         }
-        cm.run_slot[nr] = rows[first];
+        const int rslot = rows[first];
+        const int rntok = t - first;
+        cm.run_slot[nr] = rslot;
         cm.run_first[nr] = first;
-        cm.run_ntok[nr] = t - first;
+        cm.run_ntok[nr] = rntok;
+        if (gdn_pingpong_active_) {
+            if (rntok > 2) all_le2 = false;
+            if (rslot >= 0 && rslot < strata::kernels::kBatchGdnMaxSlots &&
+                (size_t) rslot < slots_.size() && slots_[(size_t) rslot] != nullptr) {
+                cm.gdn_cur_buf[rslot] = slots_[(size_t) rslot]->gdn_host_cur_buf & 1u;
+            }
+        }
         ++nr;
     }
     cm.n_runs = nr;
+    cm.gdn_skip_commit = (gdn_pingpong_active_ && all_le2) ? 1u : 0u;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (cudaMemcpyAsync(d_commit_meta_, &cm, sizeof(cm), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
         err = "verify: batch commit metadata copy failed";
@@ -8402,9 +8749,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 if (!gdn_commit_layers_meta(d_commit_meta_, d_slot_gdn_table_, n_slots_table_, n_gdn_stage_, gdn0,
                                             MT, qkv_L_, h_L_, gate_L_, beta_L_, commitb_, CB, (int) C,
                                             (int) g.ssm_k_heads, (int) HV, cap_S_c, cap_runs, cs_,
-                                            (d_gdn_t2_alt_pool_ != nullptr && d_gdn_t2_parity_pool_ != nullptr)
-                                                ? 2
-                                                : (strata::core::q4_gdn_inline_commit() ? 1 : 0),
+                                            gdn_inline_commit_mode(false),
                                             strata::core::q4_gdn_state_bf16_enabled())) {
                     err = "verify: collapsed batch commit requires gdn_commit_layers_meta";
                     ok = false;
@@ -8520,6 +8865,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                              HS, commitb_ + (size_t) rows[first] * CB + 1, HS, cs_);
             }
 #ifdef STRATA_Q4_OPT
+        }
+        if (ok && strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+            strata::kernels::ingraph_zero_ranges(d_zero_desc_, d_zero_epoch_, cs_);
         }
 #endif
     } catch (const std::exception& e) {
@@ -8742,9 +9090,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                                 R, dc_qkv_, dc_h_, dc_gate_, dc_beta_, commitd_, CB, (int) C,
 #ifdef STRATA_Q4_OPT
                                                 (int) g.ssm_k_heads, (int) HV, dcommit_cap_S, cap_runs, cs_,
-                                                (d_gdn_t2_alt_pool_ != nullptr && d_gdn_t2_parity_pool_ != nullptr)
-                                                    ? 2
-                                                    : (strata::core::q4_gdn_inline_commit() ? 1 : 0),
+                                                gdn_inline_commit_mode(false),
                                                 strata::core::q4_gdn_state_bf16_enabled())) {
 #else
                                                 (int) g.ssm_k_heads, (int) HV, cap_S, cap_runs, cs_)) {
@@ -8962,6 +9308,11 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                  commitd_ + (size_t) rows[first] * CB + 1, HS, cs_);
                 }
             }
+#ifdef STRATA_Q4_OPT
+            if (ok && strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+                strata::kernels::ingraph_zero_ranges(d_zero_desc_, d_zero_epoch_, cs_);
+            }
+#endif
         } catch (const std::exception& e) {
             err = std::string("verify deferred commit: ") + e.what();
             ok = false;
@@ -9020,7 +9371,8 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
             const int cslot = cmeta_ring_idx_;
             cmeta_ring_idx_ = (cmeta_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
             strata::kernels::BatchCommitMeta& cm = h_commit_meta_ring_[cslot];
-            if (pending_dcommit_) {
+            const bool had_pending_commit = pending_dcommit_;
+            if (had_pending_commit) {
                 cm = pending_dcommit_meta_;
                 pending_dcommit_ = false;
             } else {
@@ -9032,13 +9384,40 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
                 err = "verify: collapsed commit metadata copy failed";
                 return false;
             }
+            if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+                strata::kernels::InGraphZeroDesc zd{};
+                if (had_pending_commit && qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
+                    for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
+                        const auto& r = pending_dcommit_rejects_[i];
+                        if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr)
+                            collect_frontier_reject_zeros(*slots_[(size_t) r.slot], r.l_acc, r.l_draft, zd);
+                    }
+                    pending_dcommit_nrejects_ = 0;
+                }
+                if (!upload_ingraph_zero_desc(zd, err)) return false;
+            }
         } else if (pending_dcommit_) {
             if (!flush_pending_commit(err)) return false;
+            if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+                strata::kernels::InGraphZeroDesc zd{};
+                if (!upload_ingraph_zero_desc(zd, err)) return false;
+            }
+        } else if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+            strata::kernels::InGraphZeroDesc zd{};
+            if (!upload_ingraph_zero_desc(zd, err)) return false;
         }
         le = cudaGraphLaunch(exec_it->second, cs_);
     } else if (q4_graph_coalesce_enabled()) {
+        if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+            strata::kernels::InGraphZeroDesc zd{};
+            if (!upload_ingraph_zero_desc(zd, err)) return false;
+        }
         le = cudaGraphLaunch(exec_it->second, cs_);
     } else {
+        if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+            strata::kernels::InGraphZeroDesc zd{};
+            if (!upload_ingraph_zero_desc(zd, err)) return false;
+        }
         const auto save_it = save_bm_.find(pkey);
         if (save_it == save_bm_.end() || save_it->second == nullptr) {
             err = "verify: batch_launch_rows without captured save graph";
@@ -9108,24 +9487,36 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
         cm.active_S = S;
         int nr = 0;
         int nrej = 0;
+        bool all_le2 = true;
         for (int t = 0; t < S;) {
             const int first = t;
             while (t < S && rows[t] == rows[first]) ++t;
-            const int n = keep[rows[first]];
-            if (n < 1 || n > t - first) { err = "verify: accepted prefix is outside its slot group"; return false; }
-            int32_t* c = h_commitd_ + (size_t) rows[first] * CB;
+            const int rslot = rows[first];
+            const int rntok = t - first;
+            const int n = keep[rslot];
+            if (n < 1 || n > rntok) { err = "verify: accepted prefix is outside its slot group"; return false; }
+            int32_t* c = h_commitd_ + (size_t) rslot * CB;
             c[0] = n;
             c[1] = n - 1;
             for (int64_t j = 0; j < max_t_; ++j) c[2 + j] = j < n ? (int32_t) pos[first + j] : -1;
-            cm.run_slot[nr] = rows[first];
+            cm.run_slot[nr] = rslot;
             cm.run_first[nr] = first;
-            cm.run_ntok[nr] = t - first;
-            if (n < t - first && nrej < strata::kernels::kBatchMaxRuns) {
-                pending_dcommit_rejects_[nrej++] = {rows[first], pos[first + n - 1] + 1, pos[t - 1] + 1};
+            cm.run_ntok[nr] = rntok;
+            if (gdn_pingpong_active_) {
+                if (rntok > 2) all_le2 = false;
+                if (rslot >= 0 && (size_t) rslot < slots_.size() && slots_[(size_t) rslot] != nullptr) {
+                    if (rntok == 2 && n == 1) slots_[(size_t) rslot]->gdn_host_cur_buf ^= 1u;
+                    if (rslot < strata::kernels::kBatchGdnMaxSlots)
+                        cm.gdn_cur_buf[rslot] = slots_[(size_t) rslot]->gdn_host_cur_buf & 1u;
+                }
+            }
+            if (n < rntok && nrej < strata::kernels::kBatchMaxRuns) {
+                pending_dcommit_rejects_[nrej++] = {rslot, pos[first + n - 1] + 1, pos[t - 1] + 1};
             }
             ++nr;
         }
         cm.n_runs = nr;
+        cm.gdn_skip_commit = (gdn_pingpong_active_ && all_le2) ? 1u : 0u;
         pending_dcommit_meta_ = cm;
         pending_dcommit_nrejects_ = nrej;
         pending_dcommit_pkey_ = pkey;
@@ -9167,25 +9558,61 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
         cm.hbase = hbase;
         cm.active_S = S;
         int nr = 0;
+#ifdef STRATA_Q4_OPT
+        bool all_le2 = true;
+#endif
         for (int t = 0; t < S;) {
             const int first = t;
             while (t < S && rows[t] == rows[first]) ++t;
             cm.run_slot[nr] = rows[first];
             cm.run_first[nr] = first;
             cm.run_ntok[nr] = t - first;
+#ifdef STRATA_Q4_OPT
+            if (gdn_pingpong_active_) {
+                const int rslot = rows[first];
+                const int rntok = t - first;
+                if (rntok > 2) all_le2 = false;
+                if (rslot >= 0 && (size_t) rslot < slots_.size() && slots_[(size_t) rslot] != nullptr) {
+                    if (rntok == 2 && keep[rslot] == 1) slots_[(size_t) rslot]->gdn_host_cur_buf ^= 1u;
+                    if (rslot < strata::kernels::kBatchGdnMaxSlots)
+                        cm.gdn_cur_buf[rslot] = slots_[(size_t) rslot]->gdn_host_cur_buf & 1u;
+                }
+            }
+#endif
             ++nr;
         }
         cm.n_runs = nr;
+#ifdef STRATA_Q4_OPT
+        cm.gdn_skip_commit = (gdn_pingpong_active_ && all_le2) ? 1u : 0u;
+#endif
         if (cudaMemcpyAsync(d_commit_meta_, &cm, sizeof(cm), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "verify: batch commit metadata copy failed";
             return false;
         }
     }
+#ifdef STRATA_Q4_OPT
+    const bool ingraph_zero_c = strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr;
+    if (ingraph_zero_c) {
+        strata::kernels::InGraphZeroDesc zd{};
+        if (qwen4_frontier_zero_enabled()) {
+            for (int t = 0; t < S;) {
+                const int first = t;
+                while (t < S && rows[t] == rows[first]) ++t;
+                const int n = keep[rows[first]];
+                if (n < t - first) {
+                    collect_frontier_reject_zeros(*slots_[(size_t) rows[first]], pos[first + n - 1] + 1,
+                                                  pos[t - 1] + 1, zd);
+                }
+            }
+        }
+        if (!upload_ingraph_zero_desc(zd, err)) return false;
+    }
+#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
 #ifdef STRATA_Q4_OPT
-    if (qwen4_frontier_zero_enabled()) {
+    if (!ingraph_zero_c && qwen4_frontier_zero_enabled()) {
         for (int t = 0; t < S;) {
             const int first = t;
             while (t < S && rows[t] == rows[first]) ++t;
@@ -9985,6 +10412,15 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
 #endif
             m.row_is_run_head[t] = (t < S && (t == 0 || rows[t] != rows[t - 1])) ? 1 : 0;
         }
+#ifdef STRATA_Q4_OPT
+        for (int si = 0; si < strata::kernels::kBatchGdnMaxSlots; ++si) {
+            m.slot_n_tok[si] = 0;
+            m.gdn_cur_buf[si] = (gdn_pingpong_active_ && (size_t) si < slots_.size() && slots_[(size_t) si] != nullptr)
+                                    ? (slots_[(size_t) si]->gdn_host_cur_buf & 1u)
+                                    : 0u;
+        }
+        bool all_le2 = true;
+#endif
         int nr = 0;
         for (int t = 0; t < S;) {
             const int first = t;
@@ -9992,9 +10428,19 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             m.run_slot[nr] = rows[first];
             m.run_first[nr] = first;
             m.run_ntok[nr] = t - first;
+#ifdef STRATA_Q4_OPT
+            const int rslot = rows[first];
+            const int rntok = t - first;
+            if (rslot >= 0 && rslot < strata::kernels::kBatchGdnMaxSlots) m.slot_n_tok[rslot] = rntok;
+            if (rntok > 2) all_le2 = false;
+#endif
             ++nr;
         }
         m.n_runs = nr;
+#ifdef STRATA_Q4_OPT
+        m.gdn_pingpong_mode = gdn_pingpong_active_ ? 1u : 0u;
+        m.gdn_all_pingpong = (gdn_pingpong_active_ && all_le2) ? 1u : 0u;
+#endif
         if (cudaMemcpyAsync(d_batch_step_meta_, &m, sizeof(m), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "verify: batch step metadata copy failed";
             return false;
@@ -10083,12 +10529,32 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
 #ifdef STRATA_Q4_OPT
     if (pending_dcommit_ && !flush_pending_commit(err)) return false;
-    if (q4_graph_collapse_enabled() && d_commit_meta_ != nullptr) {
-        const OnDevice on_d_zero(device_);
+#endif
+    const OnDevice on_device(device_);
+#ifdef STRATA_Q4_OPT
+    if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+        if (q4_graph_collapse_enabled() && d_commit_meta_ != nullptr) {
+            if (h_commit_meta_ring_ != nullptr) {
+                const int cslot = cmeta_ring_idx_;
+                cmeta_ring_idx_ = (cmeta_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
+                strata::kernels::BatchCommitMeta& cm = h_commit_meta_ring_[cslot];
+                cm = {};
+                cm.n_runs = 0;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (cudaMemcpyAsync(d_commit_meta_, &cm, sizeof(cm), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                    err = "verify: zero collapsed commit metadata copy failed";
+                    return false;
+                }
+            } else {
+                (void) cudaMemsetAsync(d_commit_meta_, 0, sizeof(strata::kernels::BatchCommitMeta), cs_);
+            }
+        }
+        strata::kernels::InGraphZeroDesc zd{};
+        if (!upload_ingraph_zero_desc(zd, err)) return false;
+    } else if (q4_graph_collapse_enabled() && d_commit_meta_ != nullptr) {
         (void) cudaMemsetAsync(d_commit_meta_, 0, sizeof(strata::kernels::BatchCommitMeta), cs_);
     }
 #endif
-    const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
     const ModelGeometry& g = *g_;
@@ -10267,9 +10733,37 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
 #ifdef STRATA_Q4_OPT
+        if (gdn_pingpong_active_ && use_collapsed_commit_batch(last_rows_, S)) {
+            for (int t = 0; t < S;) {
+                const int first = t;
+                while (t < S && last_rows_[t] == last_rows_[first]) ++t;
+                const int rslot = last_rows_[first];
+                const int rntok = t - first;
+                if (rntok == 2 && keep[rslot] == 1 && rslot >= 0 && (size_t) rslot < slots_.size() &&
+                    slots_[(size_t) rslot] != nullptr) {
+                    slots_[(size_t) rslot]->gdn_host_cur_buf ^= 1u;
+                }
+            }
+        }
         if (use_collapsed_commit_batch(last_rows_, S)) {
             // capture_commit_batch reads 0-based window buffers (qkv_L_, idx_raw_L_, hist_snap_; stride MT), not dc_*.
             if (!upload_commit_meta_for_rows(last_rows_, S, 0, err)) return false;
+        }
+        const bool ingraph_zero_p = strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr;
+        if (ingraph_zero_p) {
+            strata::kernels::InGraphZeroDesc zd{};
+            if (qwen4_frontier_zero_enabled()) {
+                for (int t = 0; t < S;) {
+                    const int first = t;
+                    while (t < S && last_rows_[t] == last_rows_[first]) ++t;
+                    const int n = keep[last_rows_[first]];
+                    if (n < t - first) {
+                        collect_frontier_reject_zeros(*slots_[(size_t) last_rows_[first]],
+                                                      last_pos_b_[first + n - 1] + 1, last_pos_b_[t - 1] + 1, zd);
+                    }
+                }
+            }
+            if (!upload_ingraph_zero_desc(zd, err)) return false;
         }
         const cudaError_t le = cudaGraphLaunch(commit_bm_[commit_bkey(last_rows_, S, row_base_)], cs_);
 #else
@@ -10277,7 +10771,7 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
 #endif
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
 #ifdef STRATA_Q4_OPT
-        if (qwen4_frontier_zero_enabled()) {
+        if (!ingraph_zero_p && qwen4_frontier_zero_enabled()) {
             for (int t = 0; t < S;) {
                 const int first = t;
                 while (t < S && last_rows_[t] == last_rows_[first]) ++t;
@@ -10893,7 +11387,26 @@ bool Verifier::batch_launch_selected(const int* rows, int S, int hbase, const in
     const OnDevice on_device(device_);
 #ifdef STRATA_Q4_OPT
     if (pending_dcommit_ && !flush_pending_commit(err)) return false;
-    if (q4_graph_collapse_enabled() && d_commit_meta_ != nullptr) {
+    if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+        if (q4_graph_collapse_enabled() && d_commit_meta_ != nullptr) {
+            if (h_commit_meta_ring_ != nullptr) {
+                const int cslot = cmeta_ring_idx_;
+                cmeta_ring_idx_ = (cmeta_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
+                strata::kernels::BatchCommitMeta& cm = h_commit_meta_ring_[cslot];
+                cm = {};
+                cm.n_runs = 0;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (cudaMemcpyAsync(d_commit_meta_, &cm, sizeof(cm), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                    err = "verify: zero collapsed commit metadata copy failed";
+                    return false;
+                }
+            } else {
+                (void) cudaMemsetAsync(d_commit_meta_, 0, sizeof(strata::kernels::BatchCommitMeta), cs_);
+            }
+        }
+        strata::kernels::InGraphZeroDesc zd{};
+        if (!upload_ingraph_zero_desc(zd, err)) return false;
+    } else if (q4_graph_collapse_enabled() && d_commit_meta_ != nullptr) {
         (void) cudaMemsetAsync(d_commit_meta_, 0, sizeof(strata::kernels::BatchCommitMeta), cs_);
     }
 #endif
