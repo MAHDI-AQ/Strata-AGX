@@ -39,6 +39,7 @@ establish a current default model or universal performance.
 | Coding demo thumbnail | [pagoda-preview.webp](media/pagoda-preview.webp) | A voxel garden generated locally. |
 | Coding demo video | [Pagoda.mp4](https://github.com/Niko1221/Strata/releases/download/v0.1.10/Pagoda.mp4) | Existing 49-second demo, documented with an RTX 5070, IQ3_S and 128K context. Keep it separate from the GUI and TUI screenshots. |
 | Engine explanation | [how-it-works.svg](media/how-it-works.svg), [guess-and-check.svg](media/guess-and-check.svg) | Illustrations of the documented Flash-Next engine path, not proof that every model uses the same path. |
+| Strata-AGX social preview | [strata-agx-social-preview.png](assets/strata-agx-social-preview.png) | `1280×640` OpenGraph repository card generated from verified JSON results via [render_social_preview.py](../terminal/benchmarks/eval_harness/render_social_preview.py). |
 
 ## Accuracy rules
 

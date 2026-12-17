@@ -35,6 +35,14 @@ from benchmarks.eval_harness.publish_scorecard import (  # noqa: E402
     wilson_95_ci,
     write_provenance_manifests,
 )
+from benchmarks.eval_harness.render_social_preview import (  # noqa: E402
+    SOCIAL_HEIGHT,
+    SOCIAL_WIDTH,
+    main as render_social_preview_main,
+    rasterize_social_preview_png,
+    render_social_preview_html,
+    verify_png_dimensions,
+)
 from benchmarks.eval_harness.showcase_charts import generate_showcase_charts  # noqa: E402
 
 
@@ -360,6 +368,93 @@ class TestPublishScorecard(unittest.TestCase):
             "serving_speed_tiers_vanilla_vs_agx.svg",
         ):
             self.assertFalse((_REPO_ROOT / "docs" / "assets" / removed).exists(), f"Removed asset still present: {removed}")
+
+    def test_render_social_preview_html_only_and_cli_contract(self) -> None:
+        summary_path = _REPO_ROOT / "docs" / "results" / "2026-12-17" / "wave3_summary.json"
+        self.assertTrue(summary_path.is_file(), f"Missing summary JSON: {summary_path}")
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as td:
+            html_out = Path(td) / "social_preview.html"
+            rc = render_social_preview_main(
+                [
+                    "--summary",
+                    str(summary_path),
+                    "--html-only",
+                    "--html-out",
+                    str(html_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(html_out.is_file())
+            html_doc = html_out.read_text(encoding="utf-8")
+
+        # Structure and flat 0-degree billboard guarantees
+        self.assertIn("<!DOCTYPE html>", html_doc)
+        self.assertIn(f"width: {SOCIAL_WIDTH}px;", html_doc)
+        self.assertIn(f"height: {SOCIAL_HEIGHT}px;", html_doc)
+        self.assertNotIn("rotate(", html_doc)
+        self.assertNotIn("perspective(", html_doc)
+
+        # Verified metrics derived from wave3_summary.json
+        for expected in (
+            "MULTI-GPU ADA INFERENCE ENGINE",
+            "Strata-",
+            "AGX",
+            "4× RTX 4090 · Qwen4 &amp; Qwen3.8",
+            "131K COLD PREFILL",
+            "45.4K",
+            "2.24×",
+            "vs 20.3K Vanilla · 3.79 s TTFT",
+            "16-AGENT SHARED PREFIX",
+            "11.7×",
+            "1.43 s",
+            "52.4K eff tok/s · 2.17× cold bursts",
+            "16-AGENT DECODE",
+            "2,550",
+            "1.84×",
+            "2.71× at 128 tok · 8.3 ms ITL",
+            "VERIFIED PARITY",
+            "KL = 0.0",
+            "9/9 Needle",
+            "Coding 80.5% · LiveBench 87% · MRCR 86.5%",
+        ):
+            self.assertIn(expected, html_doc, f"Missing expected social preview content: {expected}")
+
+        # Zero banned strings or file-path leaks
+        validate_no_banned_strings(html_doc, context="test_social_preview")
+        lower_doc = html_doc.lower()
+        for forbidden in ("docs/results/", ".json", "http://", "localhost"):
+            self.assertNotIn(forbidden, lower_doc)
+
+        # Fails closed when a banned string is injected via override
+        with self.assertRaises(ValueError):
+            render_social_preview_html(summary, subtitle="Internal BaseClone benchmark")
+
+        # Committed social preview PNG matches exact 1280x640 dimensions
+        committed_png = _REPO_ROOT / "docs" / "assets" / "strata-agx-social-preview.png"
+        self.assertTrue(committed_png.is_file(), f"Missing committed social preview PNG: {committed_png}")
+        self.assertEqual(verify_png_dimensions(committed_png), (1280, 640))
+
+        # Mocked headless browser invocation verifies isolated profile and 1x 1280x640 flags
+        captured_cmds: list[list[str]] = []
+        fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + struct.pack(">II", 1280, 640) + b"\x00" * 16
+
+        with tempfile.TemporaryDirectory() as td:
+            out_png = Path(td) / "preview.png"
+
+            def _fake_chrome(cmd: list[str], **kwargs: object) -> None:
+                captured_cmds.append(list(cmd))
+                out_png.write_bytes(fake_png)
+
+            with patch("benchmarks.eval_harness.render_social_preview.subprocess.run", side_effect=_fake_chrome):
+                dims = rasterize_social_preview_png(html_doc, out_png, browser="/usr/bin/chrome")
+
+        self.assertEqual(dims, (1280, 640))
+        self.assertEqual(len(captured_cmds), 1)
+        self.assertIn("--window-size=1280,640", captured_cmds[0])
+        self.assertIn("--force-device-scale-factor=1", captured_cmds[0])
+        self.assertTrue(any(arg.startswith("--user-data-dir=") for arg in captured_cmds[0]))
 
 
 if __name__ == "__main__":
