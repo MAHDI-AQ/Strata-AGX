@@ -85,6 +85,47 @@ class VisionLazyEnv(unittest.TestCase):
         self.assertIs(cfg["vision"]["elastic"], True)
         self.assertEqual(cfg["vision"]["elastic_idle_s"], 300.0)
 
+    def test_vision_gpu_dev_pins_explicit_device_with_lazy(self):
+        cfg = {"vision": {"gpu": True}, "args": []}
+        with mock.patch.dict(os.environ, {"STRATA_VISION_LAZY": "1", "STRATA_VISION_GPU_DEV": "0"}, clear=True):
+            apply_vision_lazy_env(cfg)
+        self.assertEqual(cfg["vision"]["cuda_device"], 0)
+        self.assertIs(cfg["vision"]["elastic"], True)
+
+    def test_vision_gpu_dev_auto_picks_max_free_vram(self):
+        cfg = {"vision": {"gpu": True}, "args": []}
+        fake_smi = "0, 8220\n1, 1400\n2, 1950\n3, 2100\n"
+        with mock.patch("serve.server.subprocess.check_output", return_value=fake_smi), \
+                mock.patch.dict(os.environ, {"STRATA_VISION_LAZY": "1", "STRATA_VISION_GPU_DEV": "auto"}, clear=True):
+            apply_vision_lazy_env(cfg)
+        self.assertEqual(cfg["vision"]["cuda_device"], 0)
+
+    def test_vision_gpu_dev_auto_fallback_when_smi_unavailable(self):
+        cfg = {"vision": {"gpu": True}, "args": []}
+        with mock.patch("serve.server.subprocess.check_output", side_effect=OSError("no nvidia-smi")), \
+                mock.patch.dict(os.environ, {"STRATA_VISION_LAZY": "1", "STRATA_VISION_GPU_DEV": "auto"}, clear=True):
+            apply_vision_lazy_env(cfg)
+        self.assertEqual(cfg["vision"]["cuda_device"], 2)
+
+    def test_vision_gpu_dev_without_lazy_pins_only_gpu_true(self):
+        cfg_gpu = {"vision": {"gpu": True, "elastic": False}}
+        with mock.patch.dict(os.environ, {"STRATA_VISION_GPU_DEV": "0"}, clear=True):
+            apply_vision_lazy_env(cfg_gpu)
+        self.assertEqual(cfg_gpu["vision"]["cuda_device"], 0)
+        self.assertIs(cfg_gpu["vision"]["elastic"], False)
+
+        cfg_cpu = {"vision": {"gpu": False}}
+        with mock.patch.dict(os.environ, {"STRATA_VISION_GPU_DEV": "0"}, clear=True):
+            apply_vision_lazy_env(cfg_cpu)
+        self.assertNotIn("cuda_device", cfg_cpu["vision"])
+
+    def test_vision_gpu_dev_invalid_falls_back(self):
+        for bad in ("-1", "bogus"):
+            cfg = {"vision": {"gpu": True}, "args": []}
+            with mock.patch.dict(os.environ, {"STRATA_VISION_LAZY": "1", "STRATA_VISION_GPU_DEV": bad}, clear=True):
+                apply_vision_lazy_env(cfg)
+            self.assertEqual(cfg["vision"]["cuda_device"], 2)
+
 
 class VisionIdleDown(unittest.TestCase):
     """_vision_idle_down: a recent picture (user or tool) keeps the elastic reader up; a long idle stops it."""

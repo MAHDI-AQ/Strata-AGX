@@ -1706,6 +1706,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             ab_alpha_ = b.take<float>(T * HV);
             ab_beta_ = b.take<float>(T * HV);
             cd_omega_ = b.take<float>(((uint64_t) T + 3ull) & ~3ull);
+        } else if (strata::kernels::loop_adapter().has_single_pass_lora()) {
+            ab_alpha_ = b.take<float>(T * HV);
+            ab_beta_ = b.take<float>(T * HV);
         }
 #endif
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
@@ -2152,6 +2155,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
 #ifdef STRATA_WITH_LOOP
     const bool loop_on = loop_adapter().loaded() && !bypass_loaded_;
+    const bool lora_on = loop_on || loop_adapter().has_single_pass_lora();
     const int side_mixer_mode = loop_on ? 0 : g_side_mixer();
 #else
     const int side_mixer_mode = g_side_mixer();
@@ -2159,8 +2163,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int bside_mode = (batch_rec_ && batch_meta_collapsed_) ? batch_side_mixer_mode() : 0;
     const bool side_mixer = side_mixer_mode >= 1;
     const bool batch_side = batch_rec_ && batch_side_mixer_on();
+#ifdef STRATA_WITH_LOOP
+    const bool side_proj = !lora_on &&
+                           ((!batch_rec_ && side_mixer_mode >= 2) || (batch_rec_ && (bside_mode >= 2 || (side_mixer_mode >= 2 && batch_side)))) &&
+                           side2_ != nullptr && pfork_ != nullptr && pjoin_ != nullptr;
+#else
     const bool side_proj = ((!batch_rec_ && side_mixer_mode >= 2) || (batch_rec_ && (bside_mode >= 2 || (side_mixer_mode >= 2 && batch_side)))) &&
                            side2_ != nullptr && pfork_ != nullptr && pjoin_ != nullptr;
+#endif
     auto branch = [&](cudaEvent_t e, cudaStream_t from, cudaStream_t to, const char* what) {
         if (to == side_) note_prio_fork(from);   // STRATA_GRAPH_PRIO: where the high-priority branch leaves cs
         if (cudaEventRecord(e, from) == cudaSuccess && cudaStreamWaitEvent(to, e, 0) == cudaSuccess) return true;
@@ -2743,8 +2753,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
 #ifdef STRATA_WITH_LOOP
-                const bool has_gdn_l = loop_on && loop_adapter().has_gdn_lora(pass, l);
-                const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
+                const bool has_gdn_l = lora_on && loop_adapter().has_gdn_lora(pass, l);
+                const bool has_ab_l = lora_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
                                                   loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
                 const bool gdn_sidem = sidem && !has_gdn_l;
                 const bool gdn_side_proj = side_proj && !has_gdn_l;
@@ -3194,7 +3204,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const strata::kernels::SlotQsaPtrs* qsa_slot_row =
                     batch_meta_collapsed_ ? (d_slot_qsa_table_ + (size_t) local_qi * n_slots_table_) : nullptr;
 #ifdef STRATA_WITH_LOOP
-                const bool has_qsa_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
+                const bool has_qsa_l = lora_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));
@@ -4565,7 +4575,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 lay_sh9.fmt[(size_t) l].n_embd == 2048 && lay_sh9.fmt[(size_t) l].n_ff == 512 &&
                 !lay_sh9.fmt[(size_t) l].had_gu && !lay_sh9.fmt[(size_t) l].had_d &&
 #ifdef STRATA_WITH_LOOP
-                !loop_on &&
+                !loop_on && !(lora_on && loop_adapter().has_sh_lora(pass, l)) &&
 #endif
                 strata::kernels::native_expert_sh9_enabled() &&
                 strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff)) {
@@ -4606,7 +4616,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (STRATA_DEC_BATCH=0: old)
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
 #ifdef STRATA_WITH_LOOP
-        const bool has_gate_l = loop_on && loop_adapter().has_lora(pass, l, LoopTarget::kMoeGate);
+        const bool has_gate_l = lora_on && loop_adapter().has_lora(pass, l, LoopTarget::kMoeGate);
 #endif
         // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
@@ -4627,7 +4637,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
             !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu &&
 #ifdef STRATA_WITH_LOOP
-            !has_gate_l && (!loop_on || !loop_adapter().has_sh_lora(pass, l)) &&
+            !has_gate_l && (!lora_on || !loop_adapter().has_sh_lora(pass, l)) &&
 #endif
             n >= strata::core::r9700_q4_dense_wmma_min_t() && n <= 32 &&
             strata::core::r9700_q4_router_wmma() && strata::core::r9700_q4_sh_wmma()) {
@@ -4947,7 +4957,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
 #ifdef STRATA_WITH_LOOP
                                     (sg_ready ? 1 : 0) | STRATA_Q4_LFUSE_PAIR,
-                                    loop_on ? pass : -1, loop_on ? l : -1);
+                                    lora_on ? pass : -1, lora_on ? l : -1);
 #else
                                     (sg_ready ? 1 : 0) | STRATA_Q4_LFUSE_PAIR);
 #endif

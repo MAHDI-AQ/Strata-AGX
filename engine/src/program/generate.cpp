@@ -1731,6 +1731,7 @@ struct Options {
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+    std::string lora_spec;                 ///< --lora FILE[:SCALE] single-pass PEFT Safetensors LoRA (opt-in)
 #endif
 };
 
@@ -4981,6 +4982,7 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
 #ifdef STRATA_WITH_LOOP
+        else if (a == "--lora") o.lora_spec = next("--lora");
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
         else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
@@ -7005,6 +7007,10 @@ int main(int argc, char** argv) {
     // Dynamic drafter VRAM reserve: Q2_0 S2 stays at kDrafterMib (1000 MiB); larger native packs (e.g. Q4_0 / IQ4_NL:
     // ~1675 MiB) scale up by their extra expert bytes so layer-split sizing keeps accurate VRAM headroom.
 #ifdef STRATA_WITH_LOOP
+    if (!o.loop_adapter.empty() && !o.lora_spec.empty()) {
+        std::fprintf(stderr, "strata generate: --lora and --loop-adapter cannot be combined\n");
+        return 2;
+    }
     if (!o.loop_adapter.empty()) {
         if (o.batch > 0) {
             std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
@@ -7021,6 +7027,14 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
                      o.loop_adapter.c_str());
+    } else if (!o.lora_spec.empty()) {
+        std::string lora_sum, lora_err;
+        if (!strata::kernels::loop_lora_load(o.lora_spec, g.n_layers, g.n_embd, g.hc, lora_sum, lora_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", lora_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: LoRA adapter loaded (%s) from %s\n", lora_sum.c_str(),
+                     o.lora_spec.c_str());
     }
 #endif
     const int64_t mtp_drafter_mib =
@@ -8172,7 +8186,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 #ifdef STRATA_WITH_LOOP
-        if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_adapter_replicate(err)) {
+        if (strata::kernels::loop_adapter().has_any_adapter() && !strata::kernels::loop_adapter_replicate(err)) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
         }

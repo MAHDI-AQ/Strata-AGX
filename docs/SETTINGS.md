@@ -1247,7 +1247,7 @@ except the thinking default (off) and the memory tier (chosen for your computer 
 | `--mtp FILE --spec mtp (Mac)` | the Metal engine takes the MTP sidecar like the CUDA and HIP ones since its command line was aligned (L32-METAL f9fbc1d186): --mtp FILE --spec mtp --spec-adaptive, only when its --info FILE --kv says mtp=1; a Mac keeps the whole model in memory: no tiers, no pictures | engine-flag | default |
 
 
-## Qwen4-35B-A3B options (28)
+## Qwen4-35B-A3B options (29)
 
 These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,
 except the build and the PLE table (chosen for your computer), pictures and the MTP sidecar (on by default; `--mtp off` and `--vision off` leave them out).
@@ -1283,9 +1283,10 @@ The engine flags named here are provisional until the engine's own list is final
 | `STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS` | Python-side stage-2 sliding inter-arrival gap in ms for cold BADMIT coalescing once >= 2 cold burst tickets arrive under STRATA_QWEN4_BADMIT_CONC_PREFILL=1 (clamped to [0.0, 20.0], default 2.5). | env | opt-in |
 | `STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS` | Python-side hard upper bound in ms for adaptive cold BADMIT coalescing when active_decode == 0 and STRATA_QWEN4_BADMIT_CONC_PREFILL=1 (clamped to [0.0, 50.0], default 14.0). | env | opt-in |
 | `STRATA_QWEN4_SCHED_HRRN_LREM` | Highest-response-ratio-next (HRRN) remaining-length priority for Qwen4-35B-A3B admission scheduling (default 0). | env | opt-in |
+| `--lora FILE[:SCALE] (engine)` | Single-pass (passes=1) PEFT Safetensors LoRA loader for dense projections (GDN, QSA, shared expert, router gate) on q4_lite CUDA builds; compatible with --batch, CUDA graphs, --pipeline-windows, and MTP (default off). | engine-flag | opt-in |
 
 
-## Serve-side scheduling, session, vision & NVMe switches (Terminal) (36)
+## Serve-side scheduling, session, vision & NVMe switches (Terminal) (37)
 
 Environment variables read by the Python serving frontend (`terminal/serve/`). All opt-in switches stay off unless enabled.
 
@@ -1327,4 +1328,5 @@ Environment variables read by the Python serving frontend (`terminal/serve/`). A
 | `STRATA_UNIFIED_SESSION_LEASE` | Route Chat Completions and Responses API traffic through the unified session lease manager (default 0). | env | opt-in |
 | `STRATA_VISION_LAZY` | Load the vision encoder on demand and unload after idle timeout so text-only workloads keep maximum VRAM headroom (default 0). | env | opt-in |
 | `STRATA_VISION_IDLE_S` | Idle timeout in seconds before a lazily loaded vision encoder is unloaded (default 300). | env | opt-in |
+| `STRATA_VISION_GPU_DEV` | CUDA device index for the GPU vision encoder (e.g. '0'), or 'auto'/'max_free' to pick the GPU with maximum free VRAM (default unset; falls back to existing cuda_device=2 under STRATA_VISION_LAZY=1). | env | opt-in |
 
