@@ -1287,12 +1287,14 @@ The engine flags named here are provisional until the engine's own list is final
 | `STRATA_QWEN4_SCHED_HRRN_LREM` | Highest-response-ratio-next (HRRN) remaining-length priority for Qwen4-35B-A3B admission scheduling (default 0). | env | opt-in |
 
 
-## Serve-side scheduling, session, vision & NVMe switches (Terminal) (37)
+## Serve-side scheduling, session, vision & NVMe switches (Terminal) (39)
 
 Environment variables read by the Python serving frontend (`terminal/serve/`). All opt-in switches stay off unless enabled.
 
 | Setting | What it does | Kind | Status |
 |---|---|---|---|
+| `STRATA_BIN_TOKEN_IPC` | Opt-in (default 0). Enables C-speed strata_session_hash64 via libnvme_streamer.so (with pure-Python fallback), single-pack int32 array/memoryview sharing across hash/CRC/Merkle/IPC, optional orjson request-body parsing, and binary BGENI/GENI framing. | env | opt-in |
+| `STRATA_FAST_PROMPT_PREP` | Opt-in (default 0). Pre-warms fork tokenizer offload workers by inheriting the parent tokenizer via copy-on-write and uses fail-closed special-token hist_marks boundary slicing in extract_base_prefix() to avoid double-tokenizing long static prefixes. | env | opt-in |
 | `STRATA_ADMIT_FIFO` | Strict FIFO admission ordering when set to 1; default 0 allows short-first / priority admission. | env | opt-in |
 | `STRATA_ADMIT_INTERLEAVE_AGED` | Interleave aged long-prompt waiters with short interactive turns under admission backpressure (default 0). | env | opt-in |
 | `STRATA_ADMIT_MAX_WAIT_S` | Aging deadline in seconds after which a waiting long prompt is promoted ahead of newer short turns (default 30). | env | opt-in |

@@ -16,6 +16,7 @@ Manages <v2_root>/{sessions/<2hex>/<64hex>.strsess, bases/b_<64hex>.strsess, tmp
 from __future__ import annotations
 
 import array
+import ctypes
 import errno
 try:
     import fcntl
@@ -66,8 +67,70 @@ _UNPACK_1Q = struct.Struct("<Q").unpack_from
 _PACK_64I = struct.Struct("<64i").pack
 
 
-def session_hash64(data: bytes | bytearray | memoryview, seed: int = 0) -> int:
-    """Bit-exact Python port of C++ strata::core::session_hash64 (SessionHasher)."""
+_C_HASH64_UNLOADED = object()
+_C_HASH64_PTR_FN = _C_HASH64_UNLOADED
+_C_HASH64_BYTES_FN = _C_HASH64_UNLOADED
+
+
+def _load_c_session_hash64():
+    global _C_HASH64_PTR_FN, _C_HASH64_BYTES_FN
+    if _C_HASH64_PTR_FN is not _C_HASH64_UNLOADED:
+        return _C_HASH64_PTR_FN, _C_HASH64_BYTES_FN
+    _C_HASH64_PTR_FN = None
+    _C_HASH64_BYTES_FN = None
+    if os.name == "nt":
+        return None, None
+    so_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libnvme_streamer.so")
+    if not os.path.exists(so_path):
+        return None, None
+    try:
+        lib = ctypes.CDLL(so_path)
+        sym = getattr(lib, "strata_session_hash64", None)
+        if sym is None:
+            return None, None
+        # Two typed function pointers referencing the exact same C symbol:
+        # ptr_fn accepts c_void_p (zero-copy writable memoryview / bytearray / array("i")),
+        # bytes_fn accepts c_char_p (zero-copy immutable bytes, including embedded NULs since C uses size_t n).
+        ptr_fn = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64)(
+            ctypes.cast(sym, ctypes.c_void_p).value
+        )
+        bytes_fn = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64)(
+            ctypes.cast(sym, ctypes.c_void_p).value
+        )
+        # Keep library handle alive for process lifetime.
+        ptr_fn._lib_ref = lib
+        bytes_fn._lib_ref = lib
+        _C_HASH64_PTR_FN = ptr_fn
+        _C_HASH64_BYTES_FN = bytes_fn
+    except (OSError, AttributeError, ValueError):
+        _C_HASH64_PTR_FN = None
+        _C_HASH64_BYTES_FN = None
+    return _C_HASH64_PTR_FN, _C_HASH64_BYTES_FN
+
+
+def _session_hash64_c(data: bytes | bytearray | memoryview, seed: int = 0) -> int | None:
+    ptr_fn, bytes_fn = _load_c_session_hash64()
+    if ptr_fn is None:
+        return None
+    u_seed = seed & _U64
+    if isinstance(data, bytes):
+        n = len(data)
+        return int(ptr_fn(None, 0, u_seed)) if n == 0 else int(bytes_fn(data, n, u_seed))
+    mv = memoryview(data)
+    if mv.format != "B":
+        mv = mv.cast("B")
+    n = len(mv)
+    if n == 0:
+        return int(ptr_fn(None, 0, u_seed))
+    if not mv.readonly and mv.c_contiguous:
+        cbuf = (ctypes.c_char * n).from_buffer(mv)
+        return int(ptr_fn(ctypes.addressof(cbuf), n, u_seed))
+    raw = mv.tobytes()
+    return int(bytes_fn(raw, n, u_seed))
+
+
+def _session_hash64_py(data: bytes | bytearray | memoryview, seed: int = 0) -> int:
+    """Pure-Python bit-exact port of C++ strata::core::session_hash64 (SessionHasher)."""
     mv = memoryview(data)
     if mv.format != "B":
         mv = mv.cast("B")
@@ -116,7 +179,16 @@ def session_hash64(data: bytes | bytearray | memoryview, seed: int = 0) -> int:
     return h
 
 
-_EMPTY_HASH64 = session_hash64(b"", 0)
+def session_hash64(data: bytes | bytearray | memoryview, seed: int = 0) -> int:
+    """Bit-exact C++ strata::core::session_hash64; uses C fast-path when STRATA_BIN_TOKEN_IPC=1."""
+    if os.environ.get("STRATA_BIN_TOKEN_IPC", "0").strip() == "1":
+        res = _session_hash64_c(data, seed)
+        if res is not None:
+            return res
+    return _session_hash64_py(data, seed)
+
+
+_EMPTY_HASH64 = _session_hash64_py(b"", 0)
 
 
 def tokens_prefix64_hash64(tokens: Sequence[int]) -> int:
@@ -130,8 +202,13 @@ def tokens_prefix64_hash64(tokens: Sequence[int]) -> int:
     return session_hash64(struct.pack(f"<{n}i", *head), 0)
 
 
-def tokens_hash64(tokens: Sequence[int]) -> int:
-    """Compute C++ token_hash64 over int32 token IDs."""
+def tokens_hash64(tokens: Sequence[int] | bytes | bytearray | memoryview) -> int:
+    """Compute C++ token_hash64 over int32 token IDs (or pre-packed little-endian int32 byte buffer)."""
+    if isinstance(tokens, (bytes, bytearray, memoryview)):
+        mv = memoryview(tokens)
+        if mv.format != "B":
+            mv = mv.cast("B")
+        return _EMPTY_HASH64 if len(mv) == 0 else session_hash64(mv, 0)
     n = len(tokens)
     if n <= 0:
         return _EMPTY_HASH64

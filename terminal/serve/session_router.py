@@ -15,6 +15,7 @@ Strictly opt-in via environment flags (all default 0):
 from __future__ import annotations
 
 import array
+import bisect
 import collections
 import hashlib
 import json
@@ -40,6 +41,7 @@ from serve.nvme_reaper import (
     env_int,
     normalize_nvme_key,
     resolve_nvme_v2_dir,
+    session_hash64,
     tokens_hash64,
 )
 
@@ -272,6 +274,8 @@ def compute_merkle_ladder(
     h0: bytes,
     full_ids: Sequence[int],
     chunk_tokens: int = MERKLE_CHUNK_TOKENS,
+    *,
+    full_ids_mv: memoryview | None = None,
 ) -> list[str]:
     """Compute 2,048-token Merkle SHA-256 ladder [H_1..H_K] over int32_le rendered token IDs.
     Matches C++ strata::program::conv_cache::merkle_ladder byte-for-byte."""
@@ -280,6 +284,23 @@ def compute_merkle_ladder(
     k_max = len(full_ids) // chunk_tokens
     cur = h0
     out: list[str] = []
+    mv = full_ids_mv
+    if mv is None and env_flag("STRATA_BIN_TOKEN_IPC", "0") and sys.byteorder == "little" and array.array("i").itemsize == 4:
+        try:
+            arr = full_ids if (isinstance(full_ids, array.array) and full_ids.typecode == "i") else array.array("i", full_ids)
+            mv = memoryview(arr).cast("B")
+        except (TypeError, OverflowError):
+            mv = None
+    if mv is not None and len(mv) >= k_max * chunk_tokens * 4:
+        chunk_bytes = chunk_tokens * 4
+        for k in range(k_max):
+            off = k * chunk_bytes
+            h = hashlib.sha256()
+            h.update(cur)
+            h.update(mv[off : off + chunk_bytes])
+            cur = h.digest()
+            out.append(cur.hex())
+        return out
     for k in range(k_max):
         chunk = full_ids[k * chunk_tokens : (k + 1) * chunk_tokens]
         h = hashlib.sha256()
@@ -1656,6 +1677,111 @@ def _anthropic_cache_control_cut(req: dict, messages: list[dict]) -> list[dict] 
     return messages[:cut] if cut > 0 else None
 
 
+def _fast_cut_root_ids_from_hint(
+    svc: Any,
+    root_msgs: list[dict],
+    tools: list[dict] | None,
+    kw: dict,
+    full_ids: Sequence[int],
+    prepared_hint: tuple | None,
+) -> list[int] | None:
+    """Fail-closed O(1)-tokenization cut of `root_msgs` using (hist_str, hist_plain, hist_marks)
+    from svc.prepare(). Returns None on any non-boundary or ambiguous template so the caller
+    falls back cleanly to full `_encode_messages_no_gen_prompt`."""
+    if not prepared_hint or len(prepared_hint) < 3:
+        return None
+    hint_str, hint_plain, hint_marks = prepared_hint[0], prepared_hint[1], prepared_hint[2]
+    if not isinstance(hint_str, str) or not hint_marks:
+        return None
+    tpl = getattr(svc, "template", None)
+    tok = getattr(svc, "tok", None)
+    if tpl is None or tok is None:
+        return None
+    literals = getattr(svc, "literals", None) or ()
+    try:
+        if literals:
+            from serve.frontend import mark_think_literals, unmark_think_literals
+            marked, marked_tools, changed = mark_think_literals(root_msgs, tools, literals)
+            root_str = tpl.render(marked, tools=marked_tools, **kw)
+            root_plain: tuple = ()
+            if changed:
+                root_str, rp_list = unmark_think_literals(root_str, literals)
+                root_plain = tuple(rp_list)
+        else:
+            root_str = tpl.render(root_msgs, tools=tools, **kw)
+            root_plain = ()
+    except Exception:
+        return None
+
+    cut_c = len(root_str)
+    if cut_c <= 0 or cut_c > len(hint_str) or not hint_str.startswith(root_str):
+        return None
+
+    hp = tuple(hint_plain or ())
+    if hp:
+        for s_i, e_i in hp:
+            if s_i < cut_c < e_i:
+                return None
+        prefix_plain = tuple((s_i, e_i) for s_i, e_i in hp if e_i <= cut_c)
+        if prefix_plain != root_plain:
+            return None
+    elif root_plain:
+        return None
+
+    # Locate the last special-token boundary (char_end, tok_end) at or before cut_c.
+    mark_chars = [m[0] for m in hint_marks]
+    idx = bisect.bisect_right(mark_chars, cut_c) - 1
+    if idx < 0:
+        return None
+    m_char, m_tok = hint_marks[idx]
+    if m_tok <= 0 or m_tok > len(full_ids):
+        return None
+
+    # Case A: root_str terminates directly on a special-token match (zero trailing chars).
+    if m_char == cut_c:
+        return list(full_ids[:m_tok])
+
+    # Case B: tiny trailing delimiter (e.g. '\n' between <|im_end|> and <|im_start|>) strictly isolated
+    # between the special token ending at m_char and a special token starting right at cut_c (or EOF).
+    tail_len = cut_c - m_char
+    if tail_len <= 0 or tail_len > 32:
+        return None
+    if hp and any(s_i < cut_c and e_i > m_char for s_i, e_i in hp):
+        return None
+
+    raw_tok = getattr(tok, "_tok", tok)
+    special_re = getattr(raw_tok, "_special_re", None)
+    clean_right_boundary = (cut_c == len(hint_str))
+    if not clean_right_boundary:
+        if hp and any(s_i <= cut_c < e_i for s_i, e_i in hp):
+            return None
+        if special_re is not None and (idx + 1) < len(hint_marks):
+            next_m_char = hint_marks[idx + 1][0]
+            m_next = special_re.match(hint_str, cut_c)
+            clean_right_boundary = (
+                m_next is not None
+                and m_next.start() == cut_c
+                and m_next.end() == next_m_char
+            )
+        else:
+            # Fail closed when we cannot prove the next special-token boundary starts at cut_c.
+            return None
+    if not clean_right_boundary:
+        return None
+
+    tail_str = root_str[m_char:cut_c]
+    try:
+        tail_ids = raw_tok.encode(tail_str, parse_special=True)
+    except Exception:
+        return None
+    end_tok = m_tok + len(tail_ids)
+    if end_tok > len(full_ids):
+        return None
+    if list(full_ids[m_tok:end_tok]) != list(tail_ids):
+        return None
+    return list(full_ids[:end_tok])
+
+
 def extract_base_prefix(
     svc: Any,
     req: dict | None,
@@ -1664,6 +1790,9 @@ def extract_base_prefix(
     kwargs: dict | None,
     full_ids: Sequence[int],
     endpoint: str,
+    *,
+    prepared_hint: tuple | None = None,
+    full_ids_mv: memoryview | None = None,
 ) -> BasePrefixInfo | None:
     """
     Extract canonical static root prefix (system+tools / instructions+tools / Anthropic cache_control).
@@ -1717,7 +1846,7 @@ def extract_base_prefix(
             idx_tag = "qsa_idx_fp16" if os.environ.get("STRATA_QSA_IDX_FP16", "1").strip() == "1" else "qsa_idx_fp32"
             abi_tag = str(getattr(eng_obj, "layer_split_abi", "") or "layer_split_abi_v1")
             h0 = compute_merkle_h0(mfp, kv_tag=kv_tag, idx_tag=idx_tag, abi_tag=abi_tag)
-        m_hashes = tuple(compute_merkle_ladder(h0, full_ids, MERKLE_CHUNK_TOKENS))
+        m_hashes = tuple(compute_merkle_ladder(h0, full_ids, MERKLE_CHUNK_TOKENS, full_ids_mv=full_ids_mv))
         sem_roots: list[int] = []
         if 256 <= root_len_val < len(full_ids):
             aligned = root_len_val & ~3
@@ -1737,13 +1866,20 @@ def extract_base_prefix(
                         m_hashes = m_hashes[:-1]
                     if k_len > 0 and m_hashes:
                         sub_ids = list(full_ids[:k_len])
-                        sub_bytes = tokens_to_le_bytes(sub_ids)
+                        if env_flag("STRATA_BIN_TOKEN_IPC", "0") and full_ids_mv is not None and len(full_ids_mv) >= k_len * 4:
+                            sub_mv = full_ids_mv[: k_len * 4]
+                            sub_h64 = session_hash64(sub_mv, 0)
+                            sub_crc = int(zlib.crc32(sub_mv) & 0xFFFFFFFF)
+                        else:
+                            sub_bytes = tokens_to_le_bytes(sub_ids)
+                            sub_h64 = tokens_hash64(sub_bytes) if env_flag("STRATA_BIN_TOKEN_IPC", "0") else tokens_hash64(sub_ids)
+                            sub_crc = int(zlib.crc32(sub_bytes) & 0xFFFFFFFF) if sub_bytes else 0
                         return BasePrefixInfo(
                             base_key=m_hashes[-1],
                             root_len=k_len,
                             root_ids=sub_ids,
-                            root_hash64=tokens_hash64(sub_ids),
-                            root_crc32=int(zlib.crc32(sub_bytes) & 0xFFFFFFFF) if sub_bytes else 0,
+                            root_hash64=sub_h64,
+                            root_crc32=sub_crc,
                             merkle_hashes=m_hashes,
                             semantic_roots=sem_roots,
                         )
@@ -1762,9 +1898,16 @@ def extract_base_prefix(
         )
 
     literals = getattr(svc, "literals", None) or ()
+    used_fast_cut = False
     try:
         if root_msgs:
-            root_ids = _encode_messages_no_gen_prompt(svc, root_msgs, tools, kw)
+            root_ids = None
+            if env_flag("STRATA_FAST_PROMPT_PREP", "0") and prepared_hint is not None:
+                root_ids = _fast_cut_root_ids_from_hint(svc, root_msgs, tools, kw, full_ids, prepared_hint)
+                if root_ids is not None:
+                    used_fast_cut = True
+            if root_ids is None:
+                root_ids = _encode_messages_no_gen_prompt(svc, root_msgs, tools, kw)
         elif tools:
             probe_marker = "__STRATA_BASE_PROBE__"
             probe_msgs = [{"role": "user", "content": probe_marker}]
@@ -1789,17 +1932,37 @@ def extract_base_prefix(
 
     root_len = len(root_ids)
     root_ids_tup = tuple(root_ids)
-    root_bytes = tokens_to_le_bytes(root_ids_tup)
-    root_hash64 = tokens_hash64(root_ids_tup)
-    root_crc32 = int(zlib.crc32(root_bytes) & 0xFFFFFFFF) if root_bytes else 0
-    h = hashlib.sha256()
-    h.update(b"strata-base-v2\x00")
-    h.update(mfp.encode("utf-8"))
-    h.update(b"\x00")
-    h.update(tfp.encode("utf-8"))
-    h.update(b"\x00")
-    h.update(root_bytes)
-    base_key = h.hexdigest()
+    can_slice_mv = (
+        env_flag("STRATA_BIN_TOKEN_IPC", "0")
+        and full_ids_mv is not None
+        and root_len > 0
+        and len(full_ids_mv) >= root_len * 4
+        and (used_fast_cut or tuple(full_ids[:root_len]) == root_ids_tup)
+    )
+    if can_slice_mv:
+        root_mv = full_ids_mv[: root_len * 4]
+        root_hash64 = session_hash64(root_mv, 0)
+        root_crc32 = int(zlib.crc32(root_mv) & 0xFFFFFFFF)
+        h = hashlib.sha256()
+        h.update(b"strata-base-v2\x00")
+        h.update(mfp.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(tfp.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(root_mv)
+        base_key = h.hexdigest()
+    else:
+        root_bytes = tokens_to_le_bytes(root_ids_tup)
+        root_hash64 = tokens_hash64(root_bytes) if env_flag("STRATA_BIN_TOKEN_IPC", "0") else tokens_hash64(root_ids_tup)
+        root_crc32 = int(zlib.crc32(root_bytes) & 0xFFFFFFFF) if root_bytes else 0
+        h = hashlib.sha256()
+        h.update(b"strata-base-v2\x00")
+        h.update(mfp.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(tfp.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(root_bytes)
+        base_key = h.hexdigest()
 
     with _BASE_PREFIX_CACHE_LOCK:
         _BASE_PREFIX_CACHE[b_cache_key] = (base_key, root_len, root_ids_tup, root_hash64, root_crc32)
@@ -1817,13 +1980,20 @@ def extract_base_prefix(
                     m_hashes = m_hashes[:-1]
                 if k_len > 0 and m_hashes:
                     sub_ids = list(full_ids[:k_len])
-                    sub_bytes = tokens_to_le_bytes(sub_ids)
+                    if env_flag("STRATA_BIN_TOKEN_IPC", "0") and full_ids_mv is not None and len(full_ids_mv) >= k_len * 4:
+                        sub_mv = full_ids_mv[: k_len * 4]
+                        sub_h64 = session_hash64(sub_mv, 0)
+                        sub_crc = int(zlib.crc32(sub_mv) & 0xFFFFFFFF)
+                    else:
+                        sub_bytes = tokens_to_le_bytes(sub_ids)
+                        sub_h64 = tokens_hash64(sub_bytes) if env_flag("STRATA_BIN_TOKEN_IPC", "0") else tokens_hash64(sub_ids)
+                        sub_crc = int(zlib.crc32(sub_bytes) & 0xFFFFFFFF) if sub_bytes else 0
                     return BasePrefixInfo(
                         base_key=m_hashes[-1],
                         root_len=k_len,
                         root_ids=sub_ids,
-                        root_hash64=tokens_hash64(sub_ids),
-                        root_crc32=int(zlib.crc32(sub_bytes) & 0xFFFFFFFF) if sub_bytes else 0,
+                        root_hash64=sub_h64,
+                        root_crc32=sub_crc,
                         merkle_hashes=m_hashes,
                         semantic_roots=sem_roots,
                     )

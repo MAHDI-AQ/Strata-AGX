@@ -63,7 +63,56 @@ import queue
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 
+try:
+    import orjson as _ORJSON
+except ImportError:
+    _ORJSON = None
+
+
+def _fast_prompt_prep_enabled() -> bool:
+    return os.environ.get("STRATA_FAST_PROMPT_PREP", "0").strip() == "1"
+
+
+def _bin_token_ipc_enabled() -> bool:
+    return os.environ.get("STRATA_BIN_TOKEN_IPC", "0").strip() == "1"
+
+
+def _json_loads_body(raw: bytes):
+    if _bin_token_ipc_enabled() and _ORJSON is not None:
+        try:
+            return _ORJSON.loads(raw)
+        except Exception as exc:
+            raise json.JSONDecodeError(str(exc), "", 0) from exc
+    return json.loads(raw)
+
+
+def _pack_ids_i32(ids) -> array.array | None:
+    if sys.byteorder != "little" or array.array("i").itemsize != 4:
+        return None
+    if isinstance(ids, array.array) and ids.typecode == "i":
+        return ids
+    try:
+        return array.array("i", ids)
+    except (TypeError, OverflowError):
+        return None
+
+
+def _select_bin_ids(prompt, cancel):
+    if not _bin_token_ipc_enabled():
+        return prompt
+    pre = getattr(cancel, "_strata_prompt_arr", None)
+    if pre is not None and isinstance(pre, array.array) and pre.typecode == "i" and len(pre) == len(prompt):
+        return pre
+    return prompt
+
+
 _TOK_WORKER_INST = None
+_PREFORK_TOK = None
+
+
+def _tok_worker_noop() -> bool:
+    return _TOK_WORKER_INST is not None
+
 
 def _tok_worker_init(tpath_str: str):
     global _TOK_WORKER_INST
@@ -71,6 +120,9 @@ def _tok_worker_init(tpath_str: str):
         os.sched_setaffinity(0, set(range(8, 16)) | set(range(24, 32)))
     except OSError:
         pass
+    if _PREFORK_TOK is not None:
+        _TOK_WORKER_INST = _PREFORK_TOK
+        return
     import strata_tokenizer as ST
     tp = Path(tpath_str)
     vocab = json.loads((tp / "vocab.json").read_text(encoding="utf-8"))
@@ -3328,11 +3380,11 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
 
-    def _send_bin(self, head: str, ids: list[int]):
+    def _send_bin(self, head: str, ids):
         btrace("send_bin>", head[:60])
         try:
-            arr = array.array("i", ids)
-            hdr = f"{head} bin={len(ids)}\n".encode("utf-8")
+            arr = ids if (isinstance(ids, array.array) and ids.typecode == "i") else array.array("i", ids)
+            hdr = f"{head} bin={len(arr)}\n".encode("utf-8")
             with self.wlock:
                 if self.log:
                     try:
@@ -6093,8 +6145,11 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    if not embeddings and os.environ.get("STRATA_BINARY_IPC", "0") == "1" and array.array("i").itemsize == 4:
-                        self._send_bin(head.replace("GEN ", "GENB ", 1) + nvme_opts, prompt)
+                    _bin_ids = _select_bin_ids(prompt, cancel)
+                    if not embeddings and (os.environ.get("STRATA_BINARY_IPC", "0") == "1" or _bin_token_ipc_enabled()) and array.array("i").itemsize == 4:
+                        self._send_bin(head.replace("GEN ", "GENB ", 1) + nvme_opts, _bin_ids)
+                    elif embeddings and _bin_token_ipc_enabled() and sys.byteorder == "little" and array.array("i").itemsize == 4:
+                        self._send_bin(head, _bin_ids)
                     elif embeddings:
                         self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     else:
@@ -6278,9 +6333,13 @@ class StrataEngine:
                             nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=False, include_base_clone=False)
                             dhead = head.replace("BGEN ", "BGEND ", 1) + nvme_opts + f" pfx={len(held_snap)} pfx_hash={h:08x}"
                             self._send_bin(dhead, prompt[len(held_snap):])
-                        elif not embeddings and os.environ.get("STRATA_BINARY_IPC", "0") == "1" and array.array("i").itemsize == 4:
+                        elif not embeddings and (os.environ.get("STRATA_BINARY_IPC", "0") == "1" or _bin_token_ipc_enabled()) and array.array("i").itemsize == 4:
                             nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
-                            self._send_bin(head.replace("BGEN ", "BGENB ", 1) + nvme_opts, prompt)
+                            self._send_bin(head.replace("BGEN ", "BGENB ", 1) + nvme_opts, _select_bin_ids(prompt, cancel))
+                        elif embeddings and _bin_token_ipc_enabled() and sys.byteorder == "little" and array.array("i").itemsize == 4:
+                            nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
+                            head_i = f"BGENI {slot} {left}{leg_keys()}{pf}{nvme_opts} {embeddings}"
+                            self._send_bin(head_i, _select_bin_ids(prompt, cancel))
                         elif embeddings:
                             nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
                             head_i = f"BGENI {slot} {left}{leg_keys()}{pf}{nvme_opts} {embeddings}"
@@ -8899,6 +8958,19 @@ class Service:
             slots = conversation_slots(engine)
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
+        self._prep_hint_tls = threading.local()
+
+    def pop_prepared_hint(self, expected_len: int | None = None):
+        tls = getattr(self, "_prep_hint_tls", None)
+        if tls is None:
+            return None
+        h = getattr(tls, "hint", None)
+        tls.hint = None
+        if h is None:
+            return None
+        if expected_len is not None and len(h) >= 4 and h[3] != expected_len:
+            return None
+        return h
 
     def begin_admission_prep(self, cancel: threading.Event | None) -> AdmissionPrepGuard:
         """Start an AdmissionPrepGuard spanning prepare -> resolve -> base_prefix -> _pre_admit_nvme
@@ -10377,7 +10449,10 @@ class Service:
                 self._msg_prefix_cache.popitem(last=False)
         gen_tail = full_str[len(hist_str):]
         gen_ids, _ = self.tok.encode_marked(tail_str + gen_tail, parse_special=True)
-        return hist_ids[:c_n] + gen_ids
+        out_ids = hist_ids[:c_n] + gen_ids
+        if _fast_prompt_prep_enabled() and hasattr(self, "_prep_hint_tls"):
+            self._prep_hint_tls.hint = (hist_str, hist_plain, tuple(hist_marks), len(out_ids))
+        return out_ids
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
@@ -10385,6 +10460,8 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        if hasattr(self, "_prep_hint_tls"):
+            self._prep_hint_tls.hint = None
         if (os.environ.get("STRATA_MSG_PREFIX_CACHE") in ("1", "2") and self.prompts is not None
                 and messages and kwargs.get("preserve_thinking") is not False
                 and not kwargs.get("add_vision_id")):
@@ -10397,7 +10474,15 @@ class Service:
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            return self.prompts.encode(prompt, plain, store)
+            ids = self.prompts.encode(prompt, plain, store)
+            if _fast_prompt_prep_enabled() and hasattr(self, "_prep_hint_tls"):
+                plain_sorted = tuple(sorted(plain))
+                entries = getattr(self.prompts, "entries", None) or ()
+                for ent in reversed(entries):
+                    if ent[0] == prompt and ent[1] == plain_sorted and len(ent[2]) == len(ids):
+                        self._prep_hint_tls.hint = (prompt, plain_sorted, tuple(zip(ent[3], ent[4])), len(ids))
+                        break
+            return ids
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
 
@@ -13139,7 +13224,7 @@ def make_handler(svc: Service):
                 return
             if path in ("/v1/session/spill", "/v1/sessions/spill"):
                 try:
-                    req = json.loads(self._body() or b"{}")
+                    req = _json_loads_body(self._body() or b"{}")
                     sid = (req.get("session_id") or req.get("user") or "").strip()
                     if sid and hasattr(svc, "session_leases"):
                         res = svc.session_leases.demote_to_nvme(sid)
@@ -13200,7 +13285,7 @@ def make_handler(svc: Service):
                             if path == "/v1/responses" else {"error": error}
                         self._json(429, body, retry_after=1)
                         return
-                req = json.loads(self._body() or b"{}")
+                req = _json_loads_body(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
@@ -13810,8 +13895,15 @@ def make_handler(svc: Service):
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
                     setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
                 _snapshot_pre_cache_state(svc, sid, cancel, session_key=(sres.session_key if sres is not None else ""))
+                _ids_mv = None
+                if _bin_token_ipc_enabled() and ids:
+                    _ids_arr = _pack_ids_i32(ids)
+                    if _ids_arr is not None:
+                        setattr(cancel, "_strata_prompt_arr", _ids_arr)
+                        _ids_mv = memoryview(_ids_arr).cast("B")
+                _prep_hint = svc.pop_prepared_hint(len(ids)) if (_fast_prompt_prep_enabled() and hasattr(svc, "pop_prepared_hint")) else None
                 if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") or _nvme_env_flag("STRATA_MERKLE_CACHE", "0"):
-                    binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "openai")
+                    binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "openai", prepared_hint=_prep_hint, full_ids_mv=_ids_mv)
                     if binfo is not None:
                         setattr(cancel, "_strata_base_key", binfo.base_key)
                         setattr(cancel, "_strata_base_len", binfo.root_len)
@@ -14478,8 +14570,15 @@ def make_handler(svc: Service):
                 if cancel is not None:
                     eff_resp_sid = (sres.session_id if (sres is not None and sres.session_id) else "") or resp_sid
                     _snapshot_pre_cache_state(svc, eff_resp_sid, cancel, session_key=(sres.session_key if sres is not None else ""))
+                _ids_mv = None
+                if _bin_token_ipc_enabled() and ids and cancel is not None:
+                    _ids_arr = _pack_ids_i32(ids)
+                    if _ids_arr is not None:
+                        setattr(cancel, "_strata_prompt_arr", _ids_arr)
+                        _ids_mv = memoryview(_ids_arr).cast("B")
+                _prep_hint = svc.pop_prepared_hint(len(ids)) if (_fast_prompt_prep_enabled() and hasattr(svc, "pop_prepared_hint")) else None
                 if (_nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") or _nvme_env_flag("STRATA_MERKLE_CACHE", "0")) and cancel is not None:
-                    binfo = _extract_base_prefix(svc, req, messages, shown, kw, ids, "responses")
+                    binfo = _extract_base_prefix(svc, req, messages, shown, kw, ids, "responses", prepared_hint=_prep_hint, full_ids_mv=_ids_mv)
                     if binfo is not None:
                         setattr(cancel, "_strata_base_key", binfo.base_key)
                         setattr(cancel, "_strata_base_len", binfo.root_len)
@@ -14591,8 +14690,15 @@ def make_handler(svc: Service):
                         setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
                 eff_anth_snap_sid = (sres.session_id if (sres is not None and sres.session_id) else "") or anth_sid
                 _snapshot_pre_cache_state(svc, eff_anth_snap_sid, cancel, session_key=(sres.session_key if sres is not None else ""))
+                _ids_mv = None
+                if _bin_token_ipc_enabled() and ids:
+                    _ids_arr = _pack_ids_i32(ids)
+                    if _ids_arr is not None:
+                        setattr(cancel, "_strata_prompt_arr", _ids_arr)
+                        _ids_mv = memoryview(_ids_arr).cast("B")
+                _prep_hint = svc.pop_prepared_hint(len(ids)) if (_fast_prompt_prep_enabled() and hasattr(svc, "pop_prepared_hint")) else None
                 if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") or _nvme_env_flag("STRATA_MERKLE_CACHE", "0"):
-                    binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "anthropic")
+                    binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "anthropic", prepared_hint=_prep_hint, full_ids_mv=_ids_mv)
                     if binfo is not None:
                         setattr(cancel, "_strata_base_key", binfo.base_key)
                         setattr(cancel, "_strata_base_len", binfo.root_len)
@@ -15646,15 +15752,26 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except ValueError:
             _n_tok_workers = 8
         if _n_tok_workers > 0:
+            global _PREFORK_TOK
             try:
+                _fast_prep = _fast_prompt_prep_enabled()
+                _use_fork = hasattr(os, "fork") and sys.platform != "win32"
+                if _fast_prep and _use_fork:
+                    _PREFORK_TOK = tok
+                _mp_ctx = multiprocessing.get_context("fork") if _use_fork else multiprocessing.get_context("spawn")
                 _tok_pool = ProcessPoolExecutor(
                     max_workers=_n_tok_workers,
-                    mp_context=multiprocessing.get_context("fork"),
+                    mp_context=_mp_ctx,
                     initializer=_tok_worker_init,
                     initargs=(str(tpath),),
                 )
+                if _fast_prep:
+                    _warm_futs = [_tok_pool.submit(_tok_worker_noop) for _ in range(_n_tok_workers)]
+                    for _wf in _warm_futs:
+                        _wf.result(timeout=15.0)
                 tok = _OffloadTokenizerProxy(tok, _tok_pool)
             except Exception:
+                _PREFORK_TOK = None
                 pass
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):
         cfg["arch"] = arch_from_tokenizer(None, tcfg.get("pre"))
