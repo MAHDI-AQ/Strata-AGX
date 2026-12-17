@@ -24627,7 +24627,12 @@ int main(int argc, char** argv) {
             const char* e = std::getenv("STRATA_SLOT_READ_MAX");
             return e != nullptr && e[0] != '\0' ? std::max<int64_t>(1, (int64_t) std::atoll(e)) : (int64_t) 1024;
         }();
+#ifdef STRATA_Q4_OPT
+        const int slot_read_wide_cap = strata::program::piped_spec::wide_slot_read_cap(pmtp_group_cap, pm_drafter_rows());
+        const bool slot_read_wide = slot_read && pm_read_wide && slot_read_wide_cap > pmtp_rows_per_slot;
+#else
         const bool slot_read_wide = slot_read && pm_read_wide && pmtp_group_cap > pmtp_rows_per_slot;
+#endif
         // STRATA_SLOT_READ_AHEAD (opt-in, #5868, with STRATA_SLOT_READ and STRATA_SLOT_READ_WIDE; unset or =0: off; the PR
         // had it on with the wide read): a slot that reads its turn alone in its group
         // while another group stands idle sends its next whole window through that group's rows before its last one
@@ -24639,7 +24644,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: STRATA_SLOT_READ: an idle slot reads the next turn of the conversation it "
                                  "holds in its own windows, %d tokens a window%s, beside the other slots (turns of up to %lld "
                                  "new tokens, where the server asks: slot_read=1)\n", pmtp_rows_per_slot,
+#ifdef STRATA_Q4_OPT
+                         slot_read_wide ? (" and " + std::to_string(slot_read_wide_cap) + " while it is the only slot of its group "
+#else
                          slot_read_wide ? (" and " + std::to_string(pmtp_group_cap) + " while it is the only slot of its group "
+#endif
                                            "that runs (STRATA_SLOT_READ_WIDE)" +
                                            (slot_read_ahead ? ", a window ahead through a group that stands idle "
                                                               "(STRATA_SLOT_READ_AHEAD)" : "")).c_str() : "",
@@ -24749,6 +24758,25 @@ int main(int argc, char** argv) {
         // the chain of slot b has landed: its proposals are the slot's next drafts (1), still drafting (0), or an error (-1)
         auto pmtp_poll_draft = [&](int b, bool wait) -> int {
             if (!pm_drafting[(size_t) b]) return 1;
+#ifdef STRATA_Q4_OPT
+            if (pm_drafting[(size_t) b] == 2) {
+                for (;;) {
+                    const int r = slot_mtp[(size_t) b]->chain_poll(err);
+                    if (r < 0) { serve_printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
+                    if (r == 1) {
+                        pm_drafting[(size_t) b] = 0;
+                        bs[(size_t) b].draft_ready = false;
+                        bs[(size_t) b].n_drafts = 0;
+                        return 1;
+                    }
+                    if (!wait) {
+                        bs[(size_t) b].draft_ready = false;
+                        bs[(size_t) b].n_drafts = 0;
+                        return 1;
+                    }
+                }
+            }
+#endif
             for (;;) {
                 const int r = slot_mtp[(size_t) b]->chain_poll(err);
                 if (r < 0) { serve_printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
@@ -24816,7 +24844,7 @@ int main(int argc, char** argv) {
         int64_t bt_blk40_skips = 0;
         if (q4_ragged_active || q4_adaptive_active) {
             std::fprintf(stderr,
-                         "strata generate: P1+P3 piped speculation cascade active (ragged_suffix=%d, sam_528k=%d, "
+                         "strata generate: piped speculation cascade active (ragged_suffix=%d, sam_528k=%d, "
                          "adaptive_depth=%d, group_cap=%d, drafter_rows=%d, pm_drafts_ceil=%d, sam_k_max=%d)\n",
                          (int) q4_ragged_active,
                          (!slot_sfx.empty() && slot_sfx[0].sam_528k()) ? 1 : 0,
@@ -24893,7 +24921,11 @@ int main(int argc, char** argv) {
                 };
                 sl.w_rd = sl.stop ? 0 : rd_rows(pmtp_rows_per_slot);
                 // STRATA_SLOT_READ_WIDE: what it adds where the group's other slots leave rows (the launch gives them out)
+#ifdef STRATA_Q4_OPT
+                sl.w_rd_x = sl.stop || !slot_read_wide ? 0 : std::max(0, rd_rows(slot_read_wide_cap) - sl.w_rd);
+#else
                 sl.w_rd_x = sl.stop || !slot_read_wide ? 0 : rd_rows(pmtp_group_cap) - sl.w_rd;
+#endif
                 sl.w_lk = false;
                 sl.w_n = 0;
                 return 1;
@@ -25330,9 +25362,33 @@ int main(int argc, char** argv) {
                             skip_in[i].sam_lcs = sl.lk_m;
                         }
                     }
-                    if (strata::program::piped_spec::should_skip_group_blk40(skip_in, n_chk, true, has_slot_read_ended)) {
+                    int kv_keeps[strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots]{};
+                    bool kv_active[strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots]{};
+                    int kv_max_t[strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots]{};
+                    for (int i = 0; i < n_chk; ++i) {
+                        const Blk& blk = blks[(size_t) i];
+                        kv_keeps[i] = blk.keep;
+                        kv_active[i] = bs[(size_t) blk.b].active;
+                        kv_max_t[i] = slot_mtp[(size_t) blk.b]->max_t();
+                    }
+                    if ((int) blks.size() <= strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots &&
+                        strata::program::piped_spec::can_kv_catchup_group(kv_keeps, kv_active, kv_max_t, n_chk) &&
+                        strata::program::piped_spec::should_skip_group_blk40(skip_in, n_chk, true, has_slot_read_ended)) {
                         for (const Blk& blk : blks) {
-                            if (bs[(size_t) blk.b].active) bs[(size_t) blk.b].draft_ready = false;
+                            BSlot& sl = bs[(size_t) blk.b];
+                            if (!sl.active) continue;
+                            sl.draft_ready = false;
+                            sl.n_drafts = 0;
+                            const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
+                            int32_t nxt[strata::kernels::kVerifyMaxT] = {};
+                            const int32_t* toks = blk_toks(blk, nxt);
+                            if (!slot_mtp[(size_t) blk.b]->chain_kv_catchup_launch(blk.keep, toks, G.pos[blk.f],
+                                                                                   pm_copied[(size_t) blk.b], err)) {
+                                serve_printf("ERR batch MTP slot %d: %s\n", blk.b,
+                                             err.empty() ? "the KV catch-up did not start" : err.c_str());
+                                return false;
+                            }
+                            pm_drafting[(size_t) blk.b] = 2;
                         }
                         ++bt_blk40_skips;
                         return true;
@@ -26325,7 +26381,11 @@ int main(int argc, char** argv) {
                             if (n_active != 1 || !bs[(size_t) b].rd_on) continue;
                             const int dr = pmtp_plan(b);
                             if (dr < 0) return false;
+#ifdef STRATA_Q4_OPT
+                            if (dr == 1 && 1 + bs[(size_t) b].w_rd + bs[(size_t) b].w_rd_x == slot_read_wide_cap) {
+#else
                             if (dr == 1 && 1 + bs[(size_t) b].w_rd + bs[(size_t) b].w_rd_x == pmtp_group_cap) {
+#endif
                                 ahead_b = b;
                                 pick = idle;
                             }
@@ -26372,7 +26432,11 @@ int main(int argc, char** argv) {
                                     last = pick * GS + t;
                                 }
                             if (n_active == 1 && bs[(size_t) last].rd_on &&
+#ifdef STRATA_Q4_OPT
+                                1 + bs[(size_t) last].w_rd + bs[(size_t) last].w_rd_x == slot_read_wide_cap)
+#else
                                 1 + bs[(size_t) last].w_rd + bs[(size_t) last].w_rd_x == pmtp_group_cap)
+#endif
                                 wide_b = last;
                         }
 #ifdef STRATA_Q4_OPT
@@ -28320,35 +28384,16 @@ int main(int argc, char** argv) {
                         const size_t n_all = t.all.size();
                         if ((batch_admit_wake || sx.sam_528k()) && t.pfx > 0 && !t.nvme_restored) {
                             const std::vector<int32_t>& h = sx.history();
-                            bool reuse = false;
-                            if (!h.empty() && h.size() <= n_all) {
-                                if (sfx_epoch || sx.sam_528k()) {
-                                    if (h.size() == (size_t) t.pfx && sx.hash64() == bs[(size_t) b].ids_hash64) {
-                                        reuse = true;
-                                    } else {
-                                        uint64_t th = 0;
-                                        for (size_t hi = 0; hi < h.size(); ++hi)
-                                            th = strata::spec::SuffixDrafter::step_hash64(th, (int32_t) t.all[hi]);
-                                        reuse = (th == sx.hash64());
-                                    }
-                                } else {
-                                    reuse = std::equal(h.begin(), h.end(), t.all.begin());
-                                }
-                            } else if (sx.sam_528k() && h.size() > (size_t) t.pfx && (size_t) t.pfx <= n_all) {
-                                // Backward truncation (turn retry / checkpoint rewind): fast <4 ms SAM window rebuild.
-                                bool pfx_ok = true;
-                                const size_t check_lo = (size_t) t.pfx > 64 ? ((size_t) t.pfx - 64) : 0;
-                                for (size_t hi = check_lo; hi < (size_t) t.pfx; ++hi) {
-                                    if (h[hi] != (int32_t) t.all[hi]) { pfx_ok = false; break; }
-                                }
-                                if (pfx_ok && std::equal(h.begin(), h.begin() + (std::ptrdiff_t) std::min<size_t>(64, (size_t) t.pfx),
-                                                         t.all.begin())) {
-                                    sx.truncate_to((size_t) t.pfx);
-                                    reuse = true;
-                                }
+                            const auto act = strata::program::piped_spec::plan_badmit_sam_reuse(
+                                sx.sam_528k(), sfx_epoch, h.data(), h.size(), t.all.data(), n_all, (size_t) t.pfx,
+                                sx.hash64(), bs[(size_t) b].ids_hash64, &strata::spec::SuffixDrafter::step_hash64);
+                            if (act == strata::program::piped_spec::BadmitSamReuseAction::kTruncateToPfx) {
+                                sx.truncate_to((size_t) t.pfx);
+                            } else if (act == strata::program::piped_spec::BadmitSamReuseAction::kResetAndRebuild) {
+                                sx.reset();
                             }
-                            const size_t have = reuse ? sx.size() : 0;
-                            if (!reuse) sx.reset();
+                            const size_t have =
+                                act == strata::program::piped_spec::BadmitSamReuseAction::kResetAndRebuild ? 0 : sx.size();
                             if (have < n_all) {
                                 sfx_scratch.resize(n_all - have);
                                 for (size_t si = 0; si < n_all - have; ++si) sfx_scratch[si] = (int32_t) t.all[have + si];

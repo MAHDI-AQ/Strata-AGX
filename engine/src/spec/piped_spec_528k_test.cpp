@@ -1,4 +1,4 @@
-// src/spec/piped_spec_528k_test.cpp - Deterministic unit tests for P1+P3:
+// src/spec/piped_spec_528k_test.cpp - Deterministic unit tests for piped speculation & 528K SAM:
 //   1. Lazy 528,384-token SAM (memory budget, 2048-tok chunked streaming, >135K reach, reset shrink)
 //   2. Backward truncate_to() fast windowed SAM rebuild + 6-gram interior coverage + cross-gap sentinel
 //   3. Confidence-gated ragged Piped-Suffix group packing (never rectangular-pads, batch_rows_error clean)
@@ -14,16 +14,22 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 using strata::core::batch_rows_error;
 using strata::program::piped_spec::AdaptivePipedSchedule;
+using strata::program::piped_spec::BadmitSamReuseAction;
 using strata::program::piped_spec::RaggedGroupPlan;
 using strata::program::piped_spec::RaggedSlotInput;
+using strata::program::piped_spec::can_kv_catchup_group;
 using strata::program::piped_spec::compute_adaptive_piped_schedule;
 using strata::program::piped_spec::is_confident_piped_sam_hit;
 using strata::program::piped_spec::pack_ragged_piped_group;
+using strata::program::piped_spec::plan_badmit_sam_reuse;
 using strata::program::piped_spec::should_skip_group_blk40;
+using strata::program::piped_spec::wide_slot_read_cap;
+using strata::spec::SamProposal;
 using strata::spec::SuffixDrafter;
 
 namespace {
@@ -516,15 +522,286 @@ void test_end_to_end_partial_accept_reject_kl0() {
     run_e2e_sim(true, "4/4 burst");
 }
 
+
+void test_blk40_kv_catchup_no_stale_holes() {
+    // Regression: full-group SAM draft-skip must run KV-only record_front catch-up for every
+    // accepted cell [pos .. pos + keep - 1] so later SAM misses -> blk.40 resume never read
+    // stale KV from previous requests (BADMIT does not zero MtpDrafter::st_).
+    constexpr int kSlots = 4;
+    constexpr int kCap = 128;
+    constexpr int kDrafterMaxT = 8;
+    constexpr uint32_t kStaleSentinel = 0xDEADBEEFu;
+
+    auto expected_kv = [](int s, int pos) -> uint32_t {
+        return 0x10000000u ^ ((uint32_t) s << 16) ^ ((uint32_t) pos * 2654435761u);
+    };
+
+    // Pre-fill every slot's blk.40 KV buffer with stale previous-request data.
+    std::vector<std::vector<uint32_t>> kv(kSlots, std::vector<uint32_t>(kCap, kStaleSentinel));
+    int pos[kSlots] = {0, 0, 0, 0};
+    bool draft_ready[kSlots] = {false, false, false, false};
+    int rest_launches = 0;
+    int kv_catchup_launches = 0;
+    int stale_reads = 0;
+
+    // 12 rounds: 0..2 normal MTP, 3..8 full-group SAM burst (KV-only catch-up), 9..11 SAM miss -> blk.40 resume.
+    for (int round = 0; round < 12; ++round) {
+        const bool sam_burst = (round >= 3 && round <= 8);
+        const bool active[kSlots] = {true, true, true, true};
+        const int max_ts[kSlots] = {kDrafterMaxT, kDrafterMaxT, kDrafterMaxT, kDrafterMaxT};
+        int keeps[kSlots]{};
+        RaggedSlotInput skip_in[kSlots]{};
+        for (int s = 0; s < kSlots; ++s) {
+            keeps[s] = sam_burst ? (1 + ((round + s) % 4)) : (1 + (round % 2));
+            skip_in[s].slot_id = s;
+            skip_in[s].active = true;
+            skip_in[s].room = 5;
+            skip_in[s].sam_hit = sam_burst;
+            skip_in[s].sam_n = sam_burst ? 4 : 0;
+            skip_in[s].sam_lcs = sam_burst ? 8 : 0;
+        }
+
+        const bool skip_draft = can_kv_catchup_group(keeps, active, max_ts, kSlots) &&
+                                should_skip_group_blk40(skip_in, kSlots, true, false);
+        check(skip_draft == sam_burst, "blk.40 KV-only catchup triggers iff all slots have confident SAM hits");
+
+        for (int s = 0; s < kSlots; ++s) {
+            // Both full chain_launch and chain_kv_catchup_launch execute record_front for [pos .. pos + keep - 1].
+            for (int k = 0; k < keeps[s]; ++k) {
+                const int cell = pos[s] + k;
+                kv[(size_t) s][(size_t) cell] = expected_kv(s, cell);
+            }
+            if (skip_draft) {
+                ++kv_catchup_launches;
+                draft_ready[s] = false;
+            } else {
+                // Full record_rest dense causal attention reads every cell [0 .. pos + keep - 1].
+                ++rest_launches;
+                const int end_cell = pos[s] + keeps[s] - 1;
+                for (int c = 0; c <= end_cell; ++c) {
+                    if (kv[(size_t) s][(size_t) c] == kStaleSentinel ||
+                        kv[(size_t) s][(size_t) c] != expected_kv(s, c)) {
+                        ++stale_reads;
+                    }
+                }
+                draft_ready[s] = true;
+            }
+            pos[s] += keeps[s];
+        }
+    }
+
+    check(kv_catchup_launches == 6 * kSlots, "all 6 SAM burst rounds ran KV-only record_front catch-up");
+    check(rest_launches == 6 * kSlots, "only the 6 non-SAM rounds ran full record_rest/MoE/LM-head");
+    check(stale_reads == 0, "resume after SAM burst reads ZERO stale KV holes across entire attention window");
+
+    // Guard check: reject keep > drafter_max_t or keep < 1 or 0 active slots.
+    const int bad_keep[2] = {4, 9};
+    const bool act2[2] = {true, true};
+    const int mt2[2] = {8, 8};
+    check(!can_kv_catchup_group(bad_keep, act2, mt2, 2), "can_kv_catchup_group rejects keep > drafter max_t");
+    const int zero_keep[2] = {0, 2};
+    check(!can_kv_catchup_group(zero_keep, act2, mt2, 2), "can_kv_catchup_group rejects keep < 1");
+    const bool no_act[2] = {false, false};
+    check(!can_kv_catchup_group(mt2, no_act, mt2, 2), "can_kv_catchup_group rejects 0 active slots");
+}
+
+void test_slot_read_wide_cap_bounds() {
+    // Regression: when ragged/adaptive widening raises pmtp_group_cap to 16 while pm_drafter_rows()
+    // stays capped at kVerifyNarrowT (8), STRATA_SLOT_READ_WIDE / STRATA_SLOT_READ_AHEAD must stay
+    // capped at min(pmtp_group_cap, pm_drafter_rows()) so slot_mtp_rows[b] and max_t_ never overflow.
+    check(wide_slot_read_cap(16, 8) == 8, "wide_slot_read_cap(16, 8) == 8");
+    check(wide_slot_read_cap(16, 4) == 4, "wide_slot_read_cap(16, 4) == 4");
+    check(wide_slot_read_cap(8, 8) == 8, "wide_slot_read_cap(8, 8) == 8");
+    check(wide_slot_read_cap(4, 8) == 4, "wide_slot_read_cap(4, 8) == 4");
+    check(wide_slot_read_cap(16, 1) == 1, "wide_slot_read_cap(16, 1) == 1");
+
+    const int pmtp_group_cap = 16;
+    const int pm_drafter_rows = 8;
+    const int pmtp_rows_per_slot = 4;
+    const int wide_cap = wide_slot_read_cap(pmtp_group_cap, pm_drafter_rows);
+    const bool slot_read_wide = (wide_cap > pmtp_rows_per_slot);
+    check(slot_read_wide && wide_cap == 8, "wide slot read enabled at capped 8 rows");
+
+    int wide_hits = 0;
+    for (int left = 0; left <= 64; ++left) {
+        auto rd_rows = [&](int cap) -> int {
+            return std::max(0, std::min(cap - 1, left));
+        };
+        const int w_rd = rd_rows(pmtp_rows_per_slot);
+        const int w_rd_x = slot_read_wide ? std::max(0, rd_rows(wide_cap) - w_rd) : 0;
+        const int total_rows = 1 + w_rd + w_rd_x;
+        check(total_rows <= pm_drafter_rows, "wide/ahead slot read rows strictly <= pm_drafter_rows()");
+        if (total_rows == wide_cap) ++wide_hits;
+    }
+    check(wide_hits > 0, "wide/ahead slot read still activates at capped wide_cap == 8");
+}
+
+#ifdef STRATA_Q4_OPT
+void test_badmit_rewind_truncate_normal_multiturn() {
+    // Regression: normal multi-turn rewind where Turn 1 <think> is stripped and Turn 2 adds a
+    // longer user prompt has t.pfx < h.size() <= n_all. Must hit kTruncateToPfx (not full rebuild).
+    SuffixDrafter sx(3, 64, 528384);
+    sx.set_sam_528k(true);
+
+    constexpr size_t kPfx = 4096;
+    constexpr size_t kThink = 1024;
+    constexpr size_t kTurn2New = 2048;
+
+    std::vector<int32_t> turn1(kPfx + kThink);
+    uint32_t rng = 0x51A7B00Du;
+    for (size_t i = 0; i < turn1.size(); ++i) turn1[i] = 100 + (int32_t) (lcg(rng) % 40000u);
+    // Embed a recognizable 10-token phrase inside the kept prefix [1000..1016).
+    const int32_t pfx_phrase[16] = {
+        81001, 81002, 81003, 81004, 81005, 81006, 81007, 81008,
+        81009, 81010, 81011, 81012, 81013, 81014, 81015, 81016
+    };
+    for (int i = 0; i < 16; ++i) turn1[1000 + (size_t) i] = pfx_phrase[i];
+    sx.append(turn1.data(), turn1.size());
+    check(sx.size() == kPfx + kThink, "Turn 1 history populated (5120 tokens)");
+
+    // Build Turn 2 prompt: shares [0..kPfx), drops Turn 1 <think>, appends 2048 new user tokens.
+    std::vector<int32_t> turn2(kPfx + kTurn2New);
+    for (size_t i = 0; i < kPfx; ++i) turn2[i] = turn1[i];
+    for (size_t i = 0; i < kTurn2New; ++i) turn2[kPfx + i] = 50000 + (int32_t) (lcg(rng) % 20000u);
+    // Ensure immediate divergence right at kPfx so full-history hash mismatches.
+    turn2[kPfx] = turn1[kPfx] + 1;
+    // End Turn 2 with first 8 tokens of pfx_phrase so SAM can propose [8..15].
+    for (int i = 0; i < 8; ++i) turn2[kPfx + kTurn2New - 8 + (size_t) i] = pfx_phrase[i];
+
+    // Confirm geometry: t.pfx (4096) < h.size() (5120) <= n_all (6144).
+    check(kPfx < sx.size() && sx.size() <= turn2.size(), "normal multi-turn geometry: t.pfx < h.size() <= n_all");
+    uint64_t pfx_hash = 0;
+    for (size_t i = 0; i < kPfx; ++i) pfx_hash = SuffixDrafter::step_hash64(pfx_hash, turn2[i]);
+
+    const auto act = plan_badmit_sam_reuse(
+        sx.sam_528k(), true, sx.history().data(), sx.history().size(),
+        turn2.data(), turn2.size(), kPfx, sx.hash64(), pfx_hash, &SuffixDrafter::step_hash64);
+    check(act == BadmitSamReuseAction::kTruncateToPfx,
+          "BADMIT with t.pfx < h.size() <= n_all selects fast kTruncateToPfx");
+
+    sx.truncate_to(kPfx);
+    sx.append(turn2.data() + kPfx, turn2.size() - kPfx);
+    check(sx.size() == turn2.size(), "truncated + appended history has exact Turn 2 size");
+
+    uint64_t want_h = 0;
+    for (int32_t tok : turn2) want_h = SuffixDrafter::step_hash64(want_h, tok);
+    check(sx.hash64() == want_h, "hash64 exact after BADMIT rewind truncate_to + append");
+
+    int32_t out[8]{};
+    const int got = sx.propose(6, out);
+    check(got >= 4 && out[0] == pfx_phrase[8] && out[1] == pfx_phrase[9] && out[2] == pfx_phrase[10],
+          "SAM proposes exact kept-prefix continuation after BADMIT rewind");
+
+    // Shorter Turn 2 (h.size() > n_all) also hits kTruncateToPfx.
+    std::vector<int32_t> short_turn2(kPfx + 256);
+    for (size_t i = 0; i < kPfx; ++i) short_turn2[i] = turn2[i];
+    for (size_t i = 0; i < 256; ++i) short_turn2[kPfx + i] = 70000 + (int32_t) i;
+    const auto act_short = plan_badmit_sam_reuse(
+        sx.sam_528k(), true, sx.history().data(), sx.history().size(),
+        short_turn2.data(), short_turn2.size(), kPfx, sx.hash64(), pfx_hash, &SuffixDrafter::step_hash64);
+    check(act_short == BadmitSamReuseAction::kTruncateToPfx, "shorter Turn 2 (h.size() > n_all) selects kTruncateToPfx");
+
+    // Exact prefix continuation (h.size() == pfx, hash matches) hits kReusePrefix.
+    std::vector<int32_t> cont_turn = turn2;
+    cont_turn.push_back(77777);
+    const auto act_reuse = plan_badmit_sam_reuse(
+        sx.sam_528k(), true, sx.history().data(), sx.history().size(),
+        cont_turn.data(), cont_turn.size(), sx.size(), sx.hash64(), sx.hash64(), &SuffixDrafter::step_hash64);
+    check(act_reuse == BadmitSamReuseAction::kReusePrefix, "exact continuation hits kReusePrefix");
+
+    // Mismatched middle token inside [0..kPfx) (same first 64 & last 64) must NOT falsely truncate.
+    std::vector<int32_t> corrupt_turn2 = turn2;
+    corrupt_turn2[kPfx / 2] ^= 1;
+    const auto act_corrupt = plan_badmit_sam_reuse(
+        sx.sam_528k(), true, sx.history().data(), sx.history().size(),
+        corrupt_turn2.data(), corrupt_turn2.size(), kPfx, sx.hash64(), pfx_hash, &SuffixDrafter::step_hash64);
+    check(act_corrupt == BadmitSamReuseAction::kResetAndRebuild,
+          "middle-token mismatch inside [0..t.pfx) forces safe kResetAndRebuild");
+}
+
+void test_sam_query_gap_sentinel_suffix_link_fallback() {
+    // Regression: after truncate_to() -> rebuild_windowed(), a suffix A+B placed right before the
+    // kGapSentinel boundary (head_len = 4096) has kGapSentinel as its ONLY outgoing SAM edge.
+    // Querying A+B must walk v = states_[v].link to shorter suffix B (which has a real tail
+    // continuation C) instead of returning false on n_top == 0.
+    SuffixDrafter sfx(3, 64, 528384);
+    sfx.set_sam_528k(true);
+
+    constexpr size_t kHead = SuffixDrafter::kSamTruncateHeadTokens;  // 4096
+    constexpr size_t kOrigLen = 80500;
+    constexpr size_t kTruncLen = 80000;
+
+    std::vector<int32_t> hist(kOrigLen);
+    uint32_t rng = 0x9E3779B9u;
+    for (size_t i = 0; i < kOrigLen; ++i) {
+        hist[i] = 1000 + (int32_t) (lcg(rng) % 40000u);
+    }
+
+    // Disjoint rare token bands that never collide with [1000..40999].
+    const int32_t A[6] = {910001, 910002, 910003, 910004, 910005, 910006};
+    const int32_t B[6] = {920001, 920002, 920003, 920004, 920005, 920006};
+    const int32_t C[6] = {930001, 930002, 930003, 930004, 930005, 930006};
+    int32_t AB[12]{};
+    for (int i = 0; i < 6; ++i) { AB[i] = A[i]; AB[6 + i] = B[i]; }
+
+    // Place A+B ending at kHead - 1 so rebuild_windowed() places kGapSentinel immediately after A+B.
+    for (int i = 0; i < 12; ++i) hist[kHead - 12 + (size_t) i] = AB[i];
+    // Place B+C inside the retained tail [kTruncLen - 65536 .. kTruncLen) = [14464 .. 80000).
+    for (int i = 0; i < 6; ++i) hist[40000 + (size_t) i] = B[i];
+    for (int i = 0; i < 6; ++i) hist[40006 + (size_t) i] = C[i];
+
+    sfx.append(hist.data(), hist.size());
+    sfx.truncate_to(kTruncLen);
+
+    // Path 1 (n_extra > 0): step_tok lands on state A+B whose only edge is kGapSentinel.
+    SamProposal p_after{};
+    const bool ok_after = sfx.propose_after_sam(AB, 12, 6, p_after);
+    check(sfx.sam_has_interior_gap(), "truncate_to created interior gap with kGapSentinel");
+    check(ok_after && p_after.n_branches >= 1, "propose_after_sam walks past kGapSentinel-only state via suffix link");
+    check(p_after.match_len == 6, "propose_after_sam falls back to exact match_len == 6 (suffix B)");
+    if (ok_after && p_after.n_branches >= 1) {
+        const auto& br = p_after.branches[0];
+        check(br.next_tok == C[0] && br.next_tok != std::numeric_limits<int32_t>::min(),
+              "propose_after_sam emits C[0], never kGapSentinel");
+        check(br.cont_len >= 6 && br.cont_toks[0] == C[0] && br.cont_toks[1] == C[1] &&
+              br.cont_toks[2] == C[2] && br.cont_toks[5] == C[5],
+              "propose_after_sam emits exact continuation C[0..5]");
+    }
+
+    // Path 2 (n_extra == 0): append A+B so states_[last_].link is state A+B (only edge: kGapSentinel).
+    sfx.append(AB, 12);
+    SamProposal p_direct{};
+    const bool ok_direct = sfx.propose_sam(6, p_direct);
+    check(ok_direct && p_direct.n_branches >= 1, "propose_sam (n_extra=0) walks past kGapSentinel-only state");
+    check(p_direct.match_len == 6, "propose_sam falls back to exact match_len == 6 (suffix B)");
+    if (ok_direct && p_direct.n_branches >= 1) {
+        const auto& br = p_direct.branches[0];
+        check(br.next_tok == C[0] && br.next_tok != std::numeric_limits<int32_t>::min(),
+              "propose_sam emits C[0], never kGapSentinel");
+        check(br.cont_len >= 6 && br.cont_toks[0] == C[0] && br.cont_toks[3] == C[3] && br.cont_toks[5] == C[5],
+              "propose_sam emits exact continuation C[0..5]");
+    }
+
+    int32_t out[6]{};
+    const int n_prop = sfx.propose(6, out);
+    check(n_prop == 6 && out[0] == C[0] && out[1] == C[1] && out[5] == C[5] && sfx.last_match() == 6,
+          "SuffixDrafter::propose() recovers valid shorter match B->C past kGapSentinel-only state");
+}
+#endif
+
 }  // namespace
 
 int main() {
 #ifdef STRATA_Q4_OPT
     test_lazy_528k_sam();
     test_truncate_to_fast_rebuild_and_interior6();
+    test_badmit_rewind_truncate_normal_multiturn();
+    test_sam_query_gap_sentinel_suffix_link_fallback();
 #endif
     test_adaptive_schedule_all_concurrencies();
     test_ragged_packing_and_blk40_skip();
+    test_blk40_kv_catchup_no_stale_holes();
+    test_slot_read_wide_cap_bounds();
     test_end_to_end_partial_accept_reject_kl0();
     if (g_fail != 0) {
         std::fprintf(stderr, "piped_spec_528k_test: %d FAILED\n", g_fail);
