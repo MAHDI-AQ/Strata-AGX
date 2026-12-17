@@ -27,6 +27,12 @@ bool dense_i8_tc_decode_enabled();
 
 /// True when STRATA_PREFILL_DENSE_I8_TC is enabled for prompt prefill (default ON on sm_80+; =0 disables).
 bool dense_i8_tc_prefill_enabled();
+#ifdef STRATA_Q4_OPT
+/// True when STRATA_Q6K_BM64_DEC is enabled and the Q6_K BM=64 cp.async decode head is ready (sm_80+, default 0).
+bool dense_i8_tc_q6k_bm64_dec_enabled();
+/// True when STRATA_Q8_BM64_DEC is enabled and the Q8_0 BM=64 cp.async decode head is ready (sm_80+, default 0).
+bool dense_i8_tc_q8_bm64_dec_enabled();
+#endif
 
 /// Decode / verify multi-token INT8 TC GEMM: Y[T, n_out] = X_q8_1[T, n_in/32] * W[n_out, n_in]^T.
 /// `T` in [1..16], `n_in` multiple of 32 (Q8_0) or 256 (Q4_K/Q5_K/Q6_K/IQ4_XS).
