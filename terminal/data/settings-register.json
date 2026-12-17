@@ -100195,6 +100195,29 @@
    }
   },
   {
+   "name": "STRATA_BIN_TOKEN_IPC",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Opt-in (default 0). Enables C-speed strata_session_hash64 via libnvme_streamer.so (with pure-Python fallback), single-pack int32 array/memoryview sharing across hash/CRC/Merkle/IPC, optional orjson request-body parsing, and binary BGENI/GENI framing.",
+   "where": {
+    "terminal/serve/nvme_reaper.py": "STRATA_BIN_TOKEN_IPC",
+    "terminal/serve/server.py": "STRATA_BIN_TOKEN_IPC",
+    "terminal/serve/session_router.py": "STRATA_BIN_TOKEN_IPC"
+   }
+  },
+  {
+   "name": "STRATA_FAST_PROMPT_PREP",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Opt-in (default 0). Pre-warms fork tokenizer offload workers by inheriting the parent tokenizer via copy-on-write and uses fail-closed special-token hist_marks boundary slicing in extract_base_prefix() to avoid double-tokenizing long static prefixes.",
+   "where": {
+    "terminal/serve/server.py": "STRATA_FAST_PROMPT_PREP",
+    "terminal/serve/session_router.py": "STRATA_FAST_PROMPT_PREP"
+   }
+  },
+  {
    "name": "STRATA_ADMIT_FIFO",
    "kind": "env",
    "family": "serve",

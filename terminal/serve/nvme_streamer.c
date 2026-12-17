@@ -188,3 +188,76 @@ double nvme_stream_read_direct(const char *path, void *buf, size_t size, int num
     close(fd);
     return (t1 - t0);
 }
+
+/* Bit-exact C port of strata::core::session_hash64 (4-lane XXH64) for STRATA_BIN_TOKEN_IPC=1. */
+static inline uint64_t strata_sh_rotl64(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+}
+
+static inline uint64_t strata_sh_round1(uint64_t acc, uint64_t w) {
+    const uint64_t p1 = 0x9E3779B185EBCA87ULL;
+    const uint64_t p2 = 0xC2B2AE3D27D4EB4FULL;
+    return strata_sh_rotl64(acc + w * p2, 31) * p1;
+}
+
+static inline uint64_t strata_sh_read_u64_le(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    return v;
+}
+
+uint64_t strata_session_hash64(const uint8_t *data, size_t n, uint64_t seed) {
+    const uint64_t p1 = 0x9E3779B185EBCA87ULL;
+    const uint64_t p2 = 0xC2B2AE3D27D4EB4FULL;
+    const uint64_t p3 = 0x165667B19E3779F9ULL;
+    const uint64_t p4 = 0x85EBCA77C2B2AE63ULL;
+    const uint64_t p5 = 0x27D4EB2F165667C5ULL;
+
+    uint64_t l0 = seed + p1 + p2;
+    uint64_t l1 = seed + p2;
+    uint64_t l2 = seed;
+    uint64_t l3 = seed - p1;
+
+    size_t blk_end = n & ~(size_t)31;
+    if (data != NULL) {
+        for (size_t off = 0; off < blk_end; off += 32) {
+            l0 = strata_sh_round1(l0, strata_sh_read_u64_le(data + off));
+            l1 = strata_sh_round1(l1, strata_sh_read_u64_le(data + off + 8));
+            l2 = strata_sh_round1(l2, strata_sh_read_u64_le(data + off + 16));
+            l3 = strata_sh_round1(l3, strata_sh_read_u64_le(data + off + 24));
+        }
+    }
+
+    uint64_t h = strata_sh_rotl64(l0, 1) + strata_sh_rotl64(l1, 7) +
+                 strata_sh_rotl64(l2, 12) + strata_sh_rotl64(l3, 18);
+    h ^= strata_sh_round1(0, l0); h = h * p1 + p4;
+    h ^= strata_sh_round1(0, l1); h = h * p1 + p4;
+    h ^= strata_sh_round1(0, l2); h = h * p1 + p4;
+    h ^= strata_sh_round1(0, l3); h = h * p1 + p4;
+    h += (uint64_t)n;
+
+    size_t off = blk_end;
+    if (data != NULL) {
+        while (off + 8 <= n) {
+            uint64_t w = strata_sh_read_u64_le(data + off);
+            h ^= strata_sh_round1(0, w);
+            h = strata_sh_rotl64(h, 27) * p1 + p4;
+            off += 8;
+        }
+        while (off < n) {
+            h ^= (uint64_t)data[off] * p5;
+            h = strata_sh_rotl64(h, 11) * p1;
+            off += 1;
+        }
+    }
+
+    h ^= h >> 33;
+    h *= p2;
+    h ^= h >> 29;
+    h *= p3;
+    h ^= h >> 32;
+    return h;
+}
