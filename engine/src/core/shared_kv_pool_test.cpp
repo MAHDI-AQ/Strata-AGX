@@ -59,6 +59,48 @@ void run_agx_tests() {
         REQUIRE(pt[3] == -1);
     }
 
+    // 1b. Regression: AGX SharedKvPool default cell cap (prevents 8x arena shrink under CoW)
+    //     and 2-MiB CUDA allocation granularity for W8 parity offset accounting.
+    {
+        // Qwen4-35B-A3B production shared KV pool: --batch 16 --max-context 524288 STRATA_PREFIX_COW=1.
+        // AGX opt-in path must allocate 8,388,608 cells (2,097,152 pages -> 10,240 / 15,360 MiB arenas),
+        // NOT upstream's 2x CoW cap (1,048,576 cells -> 1,280 / 1,920 MiB arenas, 8x smaller!).
+        const int64_t agx_cells = shared_kv_default_pool_cells(/*batch=*/16, /*max_context=*/524288,
+                                                               /*env_cells=*/0, /*prefix_cow=*/true,
+                                                               /*agx_opt=*/true);
+        REQUIRE(agx_cells == 8388608LL);
+        const int64_t agx_pages = agx_cells / 4;
+        REQUIRE(agx_pages == 2097152LL);
+        constexpr uint64_t kQ4IdxFp16PageBytes = 2560ULL;  // q4_0 K/V + FP16 idx_pooled per page per QSA layer
+        REQUIRE((uint64_t) agx_pages * kQ4IdxFp16PageBytes * 2ULL == (10240ULL << 20));  // CUDA0 / CUDA1
+        REQUIRE((uint64_t) agx_pages * kQ4IdxFp16PageBytes * 3ULL == (15360ULL << 20));  // CUDA3 / CUDA2
+
+        // Upstream flash_next path preserves upstream #9057 2x CoW / 4x non-CoW multiplier.
+        REQUIRE(shared_kv_default_pool_cells(16, 524288, 0, true, false) == 1048576LL);
+        REQUIRE(shared_kv_default_pool_cells(16, 524288, 0, false, false) == 2097152LL);
+
+        // Explicit STRATA_SHARED_KV_CELLS override is respected (floored at max_context).
+        REQUIRE(shared_kv_default_pool_cells(16, 524288, 4194304, true, true) == 4194304LL);
+        REQUIRE(shared_kv_default_pool_cells(16, 524288, 65536, true, true) == 524288LL);
+        REQUIRE(shared_kv_default_pool_cells(2, 524288, 0, true, true) == 3LL * 524288LL);
+
+        // CUDA 2-MiB allocation granularity for W8 parity offset:
+        // On CUDA3 (q_n=3), sharing 1 dev_page_table trims opt_slot from 18.30 MiB (20 MiB alloc)
+        // to 17.30 MiB (18 MiB alloc): 17 sessions save 34 MiB physical vs 17 MiB unrounded.
+        const uint64_t base_c3 = (978ULL << 20) + (305ULL << 10);  // ~978.30 MiB -> 980 MiB
+        const uint64_t opt_c3  = (17ULL << 20) + (303ULL << 10);   // ~17.30 MiB  -> 18 MiB
+        const uint64_t arena_c3 = 15360ULL << 20;
+        const int64_t saved_c3 = shared_kv_cuda_vram_saved_bytes(base_c3, opt_c3, base_c3, opt_c3, 16, arena_c3);
+        REQUIRE(saved_c3 == (994LL << 20));
+
+        // On CUDA1 (q_n=2), 13.61 MiB -> 13.11 MiB stays within 14 MiB alloc -> exact +640 MiB.
+        const uint64_t base_c1 = (653ULL << 20) + (622ULL << 10);  // ~653.61 MiB -> 654 MiB
+        const uint64_t opt_c1  = (13ULL << 20) + (109ULL << 10);   // ~13.11 MiB  -> 14 MiB
+        const uint64_t arena_c1 = 10240ULL << 20;
+        const int64_t saved_c1 = shared_kv_cuda_vram_saved_bytes(base_c1, opt_c1, base_c1, opt_c1, 16, arena_c1);
+        REQUIRE(saved_c1 == (640LL << 20));
+    }
+
     // 2. Prefix CoW sharing + non-4-aligned partial-head CoW split + original page integrity
     {
         SharedKvPageCore core;

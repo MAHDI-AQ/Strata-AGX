@@ -9391,6 +9391,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                 default: break;
             }
+#if defined(__HIPCC__) || !defined(STRATA_Q4_OPT)
         } else if (strata::core::r9700_q4_moe_lds8() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_GU8", true) && L.n_embd == 2048 &&
                    (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22)) {
         const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
@@ -9467,6 +9468,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 42: native_gu_fused_kernel<42, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             default: native_gu_fused_kernel<22, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         }
+#endif
         } else
         switch (L.gu_type) {
             case 8:  STRATA_GU_FUSED_PDL(8); break;
@@ -9687,6 +9689,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
 #endif
         } else {
+#if defined(__HIPCC__) || !defined(STRATA_Q4_OPT)
         const int halo_sub512 = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active()) ? 1 : 0;
         switch (L.d_type) {
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
@@ -9696,6 +9699,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 13: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(13); else STRATA_DOWN_LDS_PDL(13); break;
 #ifdef STRATA_Q6K_EXPERTS
             case 14: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(14); else STRATA_DOWN_LDS_PDL(14); break;
+#endif
+#else
+        switch (L.d_type) {
+            case 8:  STRATA_DOWN_LDS_PDL(8); break;
+            case 10: STRATA_DOWN_LDS_PDL(10); break;
+            case 11: STRATA_DOWN_LDS_PDL(11); break;
+            case 12: STRATA_DOWN_LDS_PDL(12); break;
+            case 13: STRATA_DOWN_LDS_PDL(13); break;
+#ifdef STRATA_Q6K_EXPERTS
+            case 14: STRATA_DOWN_LDS_PDL(14); break;
+#endif
 #endif
             case 16: STRATA_DOWN_LDS_PDL(16); break;
             case 17: STRATA_DOWN_LDS_PDL(17); break;

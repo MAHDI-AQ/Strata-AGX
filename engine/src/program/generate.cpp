@@ -9315,12 +9315,13 @@ int main(int argc, char** argv) {
                              (long long) o.kv_resident);
             }
             const int64_t env_cells = strata::core::shared_kv_pool_cells_env();
-            if (env_cells > 0) {
-                shared_kv_cells = std::max<int64_t>(env_cells, o.max_context);
-            } else {
-                const int64_t mult = strata::core::prefix_cow_enabled() ? 2 : std::min<int64_t>(o.batch + 1, 4);
-                shared_kv_cells = std::min<int64_t>((int64_t) (o.batch + 1) * o.max_context, o.max_context * mult);
-            }
+#ifdef STRATA_Q4_OPT
+            shared_kv_cells = strata::core::shared_kv_default_pool_cells(
+                o.batch, o.max_context, env_cells, strata::core::prefix_cow_enabled(), /*agx_opt=*/true);
+#else
+            shared_kv_cells = strata::core::shared_kv_default_pool_cells(
+                o.batch, o.max_context, env_cells, strata::core::prefix_cow_enabled(), /*agx_opt=*/false);
+#endif
             const bool idx_fp16 = [] {
                 const char* v = std::getenv("STRATA_QSA_IDX_FP16");
                 return v != nullptr && std::atoi(v) != 0;
@@ -10103,11 +10104,16 @@ int main(int argc, char** argv) {
                     const uint64_t opt_slot = strata::core::session_bytes(
                         g, o.max_context, K, lo, hi, share_rope_slot_p, slim_serve, slim_serve, shared_kv_arenas[k]);
                     const int64_t n_sl = (k < bslot_ss.size()) ? (int64_t) bslot_ss[k].size() : 0;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                    const int64_t net_saved = strata::core::shared_kv_cuda_vram_saved_bytes(
+                        base_main, opt_main, base_slot, opt_slot, n_sl, shared_kv_arenas[k]->device_bytes);
+#else
                     const int64_t d_main = (base_main >= opt_main) ? (int64_t) (base_main - opt_main)
                                                                    : -(int64_t) (opt_main - base_main);
                     const int64_t d_slot = (base_slot >= opt_slot) ? (int64_t) (base_slot - opt_slot)
                                                                    : -(int64_t) (opt_slot - base_slot);
                     const int64_t net_saved = d_main + n_sl * d_slot - (int64_t) shared_kv_arenas[k]->device_bytes;
+#endif
                     strata::core::qwen4_set_shared_kv_vram_saved_bytes(sdev, net_saved);
                     std::fprintf(stderr, "strata generate: STRATA_SHARED_KV_POOL=1 W8 parity offset CUDA%d: %+lld MiB (arena=%llu MiB, slots=%lld)\n",
                                  sdev, (long long) (net_saved / (1024ll * 1024ll)),
