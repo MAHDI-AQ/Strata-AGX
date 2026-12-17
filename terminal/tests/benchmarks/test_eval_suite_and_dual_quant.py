@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 _TERMINAL_ROOT = Path(__file__).resolve().parents[2]
 _STRATA_ROOT = Path(__file__).resolve().parents[3]
@@ -44,6 +47,7 @@ from benchmarks.eval_harness.run_tier import (
     EVAL_PROFILES,
     build_profile_execution_plan,
     build_tier_execution_plan,
+    execute_tier_run,
     main as run_tier_main,
 )
 from benchmarks.serving_eval.agx_cold_prefill_curve import (
@@ -54,6 +58,7 @@ from benchmarks.serving_eval.agx_cold_prefill_curve import (
     main as prefill_curve_main,
     parse_rung_spec,
 )
+from benchmarks.serving_eval import agx_suite_a_plusplus as suite_a_mod
 from benchmarks.serving_eval.agx_needle_gate import (
     NEEDLE_GATE_15_LENGTHS,
     NEEDLE_GATE_9_LENGTHS,
@@ -270,7 +275,9 @@ class TestDualQuantRecipesAndEvalSuite(unittest.TestCase):
             self.assertEqual(t.metadata["dataset"], "matharena/hmmt_feb_2025")
 
     def test_hermes_tool_recovery_task_and_scorer(self) -> None:
-        t48 = agx_hermes_tool_recovery_task()
+        t_default = agx_hermes_tool_recovery_task()
+        self.assertEqual(len(t_default.dataset), 120)
+        t48 = agx_hermes_tool_recovery_task(limit=48)
         self.assertEqual(len(t48.dataset), 48)
         t120 = agx_hermes_tool_recovery_task(limit=120)
         self.assertEqual(len(t120.dataset), 120)
@@ -439,6 +446,166 @@ class TestDualQuantRecipesAndEvalSuite(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 rec = json.loads(buf.getvalue())
                 self.assertEqual(rec["metrics"]["profile"], prof)
+
+    def test_needle_gate_binds_send_base_clone_request_and_forwards_max_tokens(self) -> None:
+        sig = inspect.signature(suite_a_mod._send_base_clone_request)
+        self.assertIn("max_tokens", sig.parameters)
+        self.assertEqual(sig.parameters["max_tokens"].default, 32)
+        bound = sig.bind(
+            "https://127.0.0.1:18443/v1",
+            "default",
+            [{"role": "user", "content": "ping"}],
+            session_id="needle_gate_sig_test",
+            api_key="",
+            ca_cert_path=None,
+            insecure_tls=True,
+            max_tokens=40,
+            stall_timeout_s=300.0,
+            total_timeout_s=600.0,
+        )
+        self.assertEqual(bound.arguments["max_tokens"], 40)
+
+        captured_bodies: list[dict] = []
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self, code_word: str) -> None:
+                self._lines = [
+                    f'data: {{"choices":[{{"delta":{{"content":"{code_word}"}}}}]}}'.encode("utf-8"),
+                    b'data: {"choices":[],"usage":{"prompt_tokens":1024}}',
+                    b"data: [DONE]",
+                ]
+                self._idx = 0
+
+            def readline(self) -> bytes:
+                if self._idx >= len(self._lines):
+                    return b""
+                out = self._lines[self._idx]
+                self._idx += 1
+                return out
+
+        class _FakeConn:
+            sock = None
+
+            def __init__(self, *_a, **_kw) -> None:
+                self._word = "MISSING"
+
+            def request(self, _method, _path, body=b"", headers=None) -> None:
+                payload = json.loads(body.decode("utf-8"))
+                captured_bodies.append(payload)
+                prompt_text = str(payload["messages"][0]["content"])
+                m = re.search(r"secret code word for this text is: ([a-z]+-[a-z]+-\d+)\.", prompt_text)
+                self._word = m.group(1) if m else "MISSING"
+
+            def getresponse(self) -> _FakeResp:
+                return _FakeResp(self._word)
+
+            def close(self) -> None:
+                pass
+
+        with patch.object(suite_a_mod.http.client, "HTTPSConnection", _FakeConn):
+            rec = run_needle_gate(
+                base_url="https://127.0.0.1:18443/v1",
+                model="default",
+                lengths=("1k",),
+                depths=(50,),
+                insecure_tls=True,
+                collector_factory=_DummyCollector,
+            )
+        self.assertEqual(rec["verdict"], "PASS")
+        self.assertEqual(len(captured_bodies), 1)
+        self.assertEqual(captured_bodies[0]["max_tokens"], 40)
+
+    def test_profile_plan_propagates_api_key_file_and_ca_cert_into_execute_tier_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            key_file = root / "gateway.key"
+            key_file.write_text("secret-gateway-token-xyz\n", encoding="utf-8")
+            ca_file = root / "gateway-ca.crt"
+            ca_file.write_text("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n", encoding="utf-8")
+
+            plan = build_profile_execution_plan(
+                profile="fast-gate",
+                base_url="https://127.0.0.1:18443/v1",
+                model="default",
+                cache_dir=root / "cache",
+                work_dir=root / "work",
+                api_key_file=key_file,
+                ca_cert_path=ca_file,
+                verify_cache=False,
+            )
+            self.assertEqual(plan["api_key_file"], str(key_file))
+            self.assertEqual(plan["ca_cert"], str(ca_file))
+
+            docker_calls: list[dict] = []
+            subproc_calls: list[dict] = []
+
+            def _fake_runner(cmd, **kwargs):
+                if cmd and cmd[0] == "docker":
+                    self.assertIn("--env-file", cmd)
+                    env_file_path = Path(cmd[cmd.index("--env-file") + 1])
+                    env_file_body = env_file_path.read_text(encoding="utf-8")
+                    self.assertIn("OPENAI_API_KEY=secret-gateway-token-xyz", env_file_body)
+                    self.assertIn("--name", cmd)
+                    cname = cmd[cmd.index("--name") + 1]
+                    self.assertNotIn("tierNone", cname)
+                    self.assertTrue(cname.startswith("agx-fast-gate-"), f"unexpected container name: {cname}")
+                    self.assertTrue(any(str(arg).endswith(":/etc/ssl/certs/gateway-ca.crt:ro") for arg in cmd))
+                    docker_calls.append({"cmd": list(cmd), "cname": cname})
+                else:
+                    env = kwargs.get("env") or {}
+                    self.assertEqual(env.get("SGLANG_API_KEY"), "secret-gateway-token-xyz")
+                    self.assertEqual(env.get("SSL_CERT_FILE"), str(ca_file))
+                    self.assertEqual(env.get("REQUESTS_CA_BUNDLE"), str(ca_file))
+                    subproc_calls.append({"cmd": list(cmd), "env": dict(env)})
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.dict("os.environ", {"OPENAI_API_KEY": "", "AGX_GATEWAY_API_KEY": "", "SGLANG_API_KEY": ""}, clear=False):
+                out = execute_tier_run(
+                    plan,
+                    runner=_fake_runner,
+                    telemetry_fn=lambda: {
+                        "collector_ok": True,
+                        "pass": True,
+                        "max_temp_c": 56.0,
+                        "min_vram_free_mib": 2500.0,
+                        "vm_swap_kb": 0,
+                        "new_xids": 0,
+                        "sm89_disallowed_spills": 0,
+                    },
+                )
+            self.assertEqual(out["verdict"], "PASS")
+            self.assertGreater(len(docker_calls), 0)
+            self.assertGreater(len(subproc_calls), 0)
+
+    def test_hermes_tool_recovery_profile_limits_fast_gate_48_and_full_pub_120(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            for prof, expected_n in (("fast-gate", 48), ("full-pub", 120)):
+                plan = build_profile_execution_plan(
+                    profile=prof,
+                    base_url="https://127.0.0.1:18443/v1",
+                    model="default",
+                    cache_dir=work / "cache",
+                    work_dir=work / prof,
+                    verify_cache=False,
+                    skip_harbor=True,
+                )
+                hermes_cmds = [c for c in plan["commands"] if any("agx_hermes_tool_recovery_task" in tok for tok in c)]
+                self.assertEqual(len(hermes_cmds), 1, f"{prof} should schedule exactly one hermes_tool_recovery command")
+                cmd = hermes_cmds[0]
+                self.assertIn("--limit", cmd)
+                cli_limit = int(cmd[cmd.index("--limit") + 1])
+                self.assertEqual(cli_limit, expected_n)
+                self.assertIn("-T", cmd)
+                t_val = cmd[cmd.index("-T") + 1]
+                self.assertEqual(t_val, f"limit={expected_n}")
+                # Both default task dataset (120) sliced by --limit and -T limit=N yield expected_n samples
+                default_task = agx_hermes_tool_recovery_task()
+                self.assertEqual(min(len(default_task.dataset), cli_limit), expected_n)
+                param_task = agx_hermes_tool_recovery_task(limit=int(t_val.split("=", 1)[1]))
+                self.assertEqual(len(param_task.dataset), expected_n)
 
 
 if __name__ == "__main__":

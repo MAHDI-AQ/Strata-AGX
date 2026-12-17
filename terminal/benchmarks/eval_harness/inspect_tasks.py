@@ -2468,7 +2468,7 @@ def deterministic_hermes_tool_recovery_scorer():
 
 
 @task
-def agx_hermes_tool_recovery_task(cache_dir: str | None = None, limit: int = 48) -> Task:
+def agx_hermes_tool_recovery_task(cache_dir: str | None = None, limit: int = 120) -> Task:
     """Deterministic Hermes tool-calling, XML/JSON schema, parallel burst, & recovery probe (`n=48..120`)."""
     _ = cache_dir  # Accepted for uniform Inspect CLI `-T cache_dir=...` compatibility; self-contained deterministic.
     rows = build_hermes_tool_recovery_samples(limit=limit)
