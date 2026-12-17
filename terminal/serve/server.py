@@ -14291,30 +14291,80 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
 
 
 def _pick_max_free_vram_gpu() -> int | None:
-    """Query nvidia-smi for the CUDA device index with the highest free VRAM (MiB). Returns None if unavailable."""
+    """Query nvidia-smi for the CUDA device index with the highest free VRAM (MiB), respecting CUDA_VISIBLE_DEVICES."""
+    cvd_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    visible_tokens: list[str] | None = None
+    need_uuid = False
+    if cvd_raw is not None:
+        s = cvd_raw.strip()
+        if not s or s.lower() == "nodevfiles" or s == "-1":
+            return None
+        visible_tokens = [tok.strip() for tok in s.split(",") if tok.strip()]
+        if not visible_tokens:
+            return None
+        for tok in visible_tokens:
+            if not tok.isdigit():
+                need_uuid = True
+                break
+    query = "index,uuid,memory.free" if need_uuid else "index,memory.free"
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"],
             stderr=subprocess.DEVNULL,
             timeout=2.0,
             text=True,
         )
     except Exception:  # noqa: BLE001 - optional host probe
         return None
-    best_dev: int | None = None
-    best_free = -1
+    by_phys: dict[int, int] = {}
+    by_uuid: dict[str, int] = {}
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 2:
-            continue
-        try:
-            idx = int(parts[0])
-            free_mib = int(float(parts[1]))
-        except ValueError:
-            continue
-        if idx >= 0 and free_mib > best_free:
+        if need_uuid:
+            if len(parts) < 3:
+                continue
+            try:
+                idx = int(parts[0])
+                uuid = parts[1]
+                free_mib = int(float(parts[2]))
+            except ValueError:
+                continue
+            if idx >= 0:
+                by_phys[idx] = free_mib
+                if uuid:
+                    by_uuid[uuid] = free_mib
+        else:
+            if len(parts) < 2:
+                continue
+            try:
+                idx = int(parts[0])
+                free_mib = int(float(parts[1]))
+            except ValueError:
+                continue
+            if idx >= 0:
+                by_phys[idx] = free_mib
+    best_dev: int | None = None
+    best_free = -1
+    if visible_tokens is None:
+        for idx, free_mib in by_phys.items():
+            if free_mib > best_free:
+                best_free = free_mib
+                best_dev = idx
+        return best_dev
+    for logical_idx, tok in enumerate(visible_tokens):
+        free_mib: int | None = None
+        if tok.isdigit():
+            free_mib = by_phys.get(int(tok))
+        else:
+            free_mib = by_uuid.get(tok)
+            if free_mib is None:
+                for u, fm in by_uuid.items():
+                    if u.startswith(tok):
+                        free_mib = fm
+                        break
+        if free_mib is not None and free_mib > best_free:
             best_free = free_mib
-            best_dev = idx
+            best_dev = logical_idx
     return best_dev
 
 

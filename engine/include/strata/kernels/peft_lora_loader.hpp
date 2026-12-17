@@ -182,6 +182,7 @@ struct PeftLoraBundle {
     bool use_rslora = false;
     int skipped_tensors = 0;
     std::string first_skipped;
+    uint64_t content_hash = 0;
     std::vector<PeftLoraMatrix> matrices;
 };
 
@@ -391,9 +392,17 @@ inline bool load_safetensors_f32(const std::string& path, std::map<std::string, 
         err = "lora: cannot open " + path;
         return false;
     }
+    f.seekg(0, std::ios::end);
+    const std::streamoff fsz_off = f.tellg();
+    if (fsz_off < 8) {
+        err = "lora: file too small for safetensors header in " + path;
+        return false;
+    }
+    const uint64_t file_size = (uint64_t) fsz_off;
+    f.seekg(0, std::ios::beg);
     uint64_t hdr_len = 0;
     f.read(reinterpret_cast<char*>(&hdr_len), 8);
-    if (!f || hdr_len == 0 || hdr_len > (128ull << 20)) {
+    if (!f || hdr_len == 0 || hdr_len > (128ull << 20) || hdr_len > file_size - 8ull) {
         err = "lora: invalid safetensors header length in " + path;
         return false;
     }
@@ -429,7 +438,18 @@ inline bool load_safetensors_f32(const std::string& path, std::map<std::string, 
             err = "lora: invalid offsets for " + name;
             return false;
         }
+        if (data_base > file_size || off1 > file_size - data_base) {
+            err = "lora: tensor offsets out of file bounds for " + name;
+            return false;
+        }
         const uint64_t nbytes = off1 - off0;
+        uint64_t elem_bytes = 0;
+        if (dtype == "F32") elem_bytes = 4;
+        else if (dtype == "BF16" || dtype == "F16") elem_bytes = 2;
+        else {
+            err = "lora: unsupported dtype '" + dtype + "' for " + name;
+            return false;
+        }
         HostTensor ht;
         uint64_t nelem = 1;
         for (const auto& d : it_sh->second.arr) {
@@ -438,32 +458,36 @@ inline bool load_safetensors_f32(const std::string& path, std::map<std::string, 
                 err = "lora: negative dimension in " + name;
                 return false;
             }
+            if (dim > 0 && nelem > (nbytes / elem_bytes) / (uint64_t) dim) {
+                err = "lora: shape overflows tensor byte length for " + name;
+                return false;
+            }
             ht.shape.push_back(dim);
             nelem *= (uint64_t) dim;
         }
-        raw.resize((size_t) nbytes);
-        f.seekg((std::streamoff) (data_base + off0), std::ios::beg);
-        f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) nbytes);
-        if (!f) {
-            err = "lora: truncated tensor data for " + name;
+        if (nbytes != nelem * elem_bytes) {
+            err = "lora: " + dtype + " byte size mismatch for " + name;
             return false;
+        }
+        raw.resize((size_t) nbytes);
+        if (nbytes > 0) {
+            f.seekg((std::streamoff) (data_base + off0), std::ios::beg);
+            f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) nbytes);
+            if (!f) {
+                err = "lora: truncated tensor data for " + name;
+                return false;
+            }
         }
 
         ht.data.resize((size_t) nelem);
         if (dtype == "F32") {
-            if (nbytes != nelem * 4) { err = "lora: F32 byte size mismatch for " + name; return false; }
             if (nbytes > 0) std::memcpy(ht.data.data(), raw.data(), (size_t) nbytes);
         } else if (dtype == "BF16") {
-            if (nbytes != nelem * 2) { err = "lora: BF16 byte size mismatch for " + name; return false; }
             const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
             for (uint64_t i = 0; i < nelem; ++i) ht.data[i] = f32_from_bf16(src[i]);
-        } else if (dtype == "F16") {
-            if (nbytes != nelem * 2) { err = "lora: F16 byte size mismatch for " + name; return false; }
+        } else {
             const auto* src = reinterpret_cast<const uint16_t*>(raw.data());
             for (uint64_t i = 0; i < nelem; ++i) ht.data[i] = f32_from_f16(src[i]);
-        } else {
-            err = "lora: unsupported dtype '" + dtype + "' for " + name;
-            return false;
         }
         out.emplace(name, std::move(ht));
     }
@@ -492,13 +516,78 @@ inline float resolve_module_alpha(const PeftConfig& cfg, int64_t layer, const st
     return (float) rank;
 }
 
+/// Deterministic 64-bit FNV-1a content digest over canonical loaded adapter config + matrices.
+inline uint64_t compute_peft_lora_content_hash(const PeftConfig& cfg, float user_scale,
+                                               const std::vector<PeftLoraMatrix>& matrices) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix_bytes = [&](const void* data, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+    };
+    auto mix_u64 = [&](uint64_t v) {
+        uint8_t buf[8];
+        for (int i = 0; i < 8; ++i) buf[i] = (uint8_t) ((v >> (i * 8)) & 0xffu);
+        mix_bytes(buf, 8);
+    };
+    auto mix_f32 = [&](float v) {
+        uint32_t bits = 0;
+        if (v != 0.0f) std::memcpy(&bits, &v, sizeof bits);  // canonicalize -0.0f -> +0.0f
+        uint8_t buf[4];
+        for (int i = 0; i < 4; ++i) buf[i] = (uint8_t) ((bits >> (i * 8)) & 0xffu);
+        mix_bytes(buf, 4);
+    };
+    auto mix_str = [&](const std::string& s) {
+        mix_u64((uint64_t) s.size());
+        if (!s.empty()) mix_bytes(s.data(), s.size());
+    };
+
+    // Relevant adapter_config.json parameters + user_scale
+    mix_u64(cfg.found ? 1ull : 0ull);
+    mix_u64((uint64_t) (uint32_t) cfg.r);
+    mix_u64(cfg.has_alpha ? 1ull : 0ull);
+    mix_f32(cfg.lora_alpha);
+    mix_u64(cfg.use_rslora ? 1ull : 0ull);
+    mix_u64((uint64_t) cfg.alpha_pattern.size());
+    for (const auto& [k, v] : cfg.alpha_pattern) {
+        mix_str(k);
+        mix_f32(v);
+    }
+    mix_f32(user_scale);
+
+    // Canonical (layer, target)-sorted matrices + exact weights
+    mix_u64((uint64_t) matrices.size());
+    for (const auto& m : matrices) {
+        mix_u64((uint64_t) m.layer);
+        mix_u64((uint64_t) (uint32_t) (int) m.target);
+        mix_u64((uint64_t) (uint32_t) m.in_dim);
+        mix_u64((uint64_t) (uint32_t) m.out_dim);
+        mix_u64((uint64_t) (uint32_t) m.rank);
+        mix_f32(m.effective_scale);
+        mix_u64((uint64_t) m.a.size());
+        for (float v : m.a) mix_f32(v);
+        mix_u64((uint64_t) m.b_eff.size());
+        for (float v : m.b_eff) mix_f32(v);
+    }
+    return h == 0 ? 1ull : h;
+}
+
 /// Load a single-pass PEFT Safetensors LoRA checkpoint on the host and pre-fold `B_eff = B * (alpha/r * user_scale)`.
+/// When `geo != nullptr && geo->validate_geometry`, hard-rejects any target `(in_dim, out_dim)` or QSA/GDN layer mismatch.
 inline bool load_peft_lora_host(const std::string& path, float user_scale, int64_t n_layers, int max_rank,
-                                PeftLoraBundle& out, std::string& err) {
+                                PeftLoraBundle& out, std::string& err, const LoraGeometrySpec* geo = nullptr) {
     out = PeftLoraBundle{};
     out.user_scale = user_scale;
     if (!std::isfinite(user_scale)) {
         err = "lora: scale must be finite";
+        return false;
+    }
+    if (geo != nullptr && geo->validate_geometry && !geo->is_qsa.empty() &&
+        (int64_t) geo->is_qsa.size() != n_layers) {
+        err = "lora: geometry is_qsa mask length (" + std::to_string(geo->is_qsa.size()) +
+              ") does not match n_layers (" + std::to_string(n_layers) + ")";
         return false;
     }
     if (!resolve_peft_paths(path, out.safetensors_path, out.config_path, err)) return false;
@@ -577,6 +666,41 @@ inline bool load_peft_lora_host(const std::string& path, float user_scale, int64
                   std::to_string(layer) + " (" + pair.mod_suffix + ")";
             return false;
         }
+        if (geo != nullptr && geo->validate_geometry) {
+            const bool layer_is_qsa = !geo->is_qsa.empty()
+                                          ? (geo->is_qsa[(size_t) layer] != 0)
+                                          : (geo->qsa_interval > 0 &&
+                                             (layer % geo->qsa_interval) == (geo->qsa_interval - 1));
+            const bool tgt_is_gdn =
+                (tgt == LoopTarget::kGdnQkv || tgt == LoopTarget::kGdnZ || tgt == LoopTarget::kGdnA ||
+                 tgt == LoopTarget::kGdnB || tgt == LoopTarget::kGdnOut);
+            const bool tgt_is_qsa =
+                (tgt == LoopTarget::kQsaQ || tgt == LoopTarget::kQsaK || tgt == LoopTarget::kQsaV ||
+                 tgt == LoopTarget::kQsaO);
+            if (tgt_is_gdn && layer_is_qsa) {
+                err = "lora: GDN target '" + pair.mod_suffix + "' attached to QSA layer " +
+                      std::to_string(layer);
+                return false;
+            }
+            if (tgt_is_qsa && !layer_is_qsa) {
+                err = "lora: QSA target '" + pair.mod_suffix + "' attached to GDN layer " +
+                      std::to_string(layer);
+                return false;
+            }
+            const int64_t exp_in = geo->expected_in[(int) tgt];
+            const int64_t exp_out = geo->expected_out[(int) tgt];
+            if (exp_in <= 0 || exp_out <= 0) {
+                err = "lora: target '" + pair.mod_suffix + "' at layer " + std::to_string(layer) +
+                      " has no expected geometry dimensions";
+                return false;
+            }
+            if ((int64_t) in_dim != exp_in || (int64_t) out_dim != exp_out) {
+                err = "lora: dimension mismatch at layer " + std::to_string(layer) + " (" + pair.mod_suffix +
+                      "): adapter has [in=" + std::to_string(in_dim) + ", out=" + std::to_string(out_dim) +
+                      "], model expects [in=" + std::to_string(exp_in) + ", out=" + std::to_string(exp_out) + "]";
+                return false;
+            }
+        }
 
         const float alpha_eff = resolve_module_alpha(cfg, layer, pair.mod_suffix, rank);
         const float denom = cfg.use_rslora ? std::sqrt((float) rank) : (float) rank;
@@ -597,6 +721,7 @@ inline bool load_peft_lora_host(const std::string& path, float user_scale, int64
         out.matrices.push_back(std::move(m));
     }
 
+    out.content_hash = compute_peft_lora_content_hash(cfg, user_scale, out.matrices);
     return true;
 }
 

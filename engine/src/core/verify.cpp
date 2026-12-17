@@ -4707,6 +4707,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           NE, n, cs);
                 loop_lora_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, pass, l,
                               LoopTarget::kMoeGate, n, cs);
+#ifdef STRATA_Q4_OPT
+                if (NE == 256) {
+                    static const bool route_w64_on = [] {
+                        const char* v = std::getenv("STRATA_ROUTE_W64");
+                        return v == nullptr || v[0] == '\0' || v[0] != '0';
+                    }();
+                    const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on) ? 64 : 8;
+                    const int32_t* d_act_S =
+                        (batch_meta_collapsed_ && strata::core::qwen4_batch_group_graphs_enabled() && d_batch_step_meta_ != nullptr)
+                            ? &d_batch_step_meta_->active_S
+                            : nullptr;
+                    if (ar_on() && K == 8 && n <= route_plan_max_n && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
+                        route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                             hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
+                                             (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                             (long long) max_t_ * K, cs, m_plan_err_, d_act_S, (int) tb);
+                        plan_fused = true;
+                    } else {
+                        native_router_topk_logits(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, d_act_S, (int) tb);
+                    }
+                } else
+#endif
                 if (native_router_enabled() && NE == 512 && K == 10)
                     native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
                 else
