@@ -1,5 +1,8 @@
 // src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
 #include "strata/core/peer_experts.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -48,8 +51,16 @@ struct Meta {                           // one block, uploaded with one copy per
 /// Switches the calling thread to `dev` and back.  The engine's own thread lives on device 0.
 struct On {
     int prev = 0;
+#ifdef STRATA_Q4_OPT
+    explicit On(int dev) { cudaGetDevice(&prev); if (prev != dev) tls_cuda_set_device(dev); }
+#else
     explicit On(int dev) { cudaGetDevice(&prev); if (prev != dev) cudaSetDevice(dev); }
+#endif
+#ifdef STRATA_Q4_OPT
+    ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) tls_cuda_set_device(prev); }
+#else
     ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) cudaSetDevice(prev); }
+#endif
 };
 
 /// #2666: `cudaDeviceCanAccessPeer` said yes and `cudaDeviceEnablePeerAccess` succeeded, and on a pair of GPUs behind a host bridge

@@ -1,6 +1,7 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
 #endif
 #include "strata/core/pin_budget.hpp"
@@ -294,9 +295,17 @@ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::st
     }
     gdn_defer_owner = std::shared_ptr<void>(p, [device](void* x) {
         int previous = 0; (void)cudaGetDevice(&previous);
+#ifdef STRATA_Q4_OPT
+        if (previous != device) (void)tls_cuda_set_device(device);
+#else
         if (previous != device) (void)cudaSetDevice(device);
+#endif
         (void)cudaFree(x);
+#ifdef STRATA_Q4_OPT
+        if (previous != device) (void)tls_cuda_set_device(previous);
+#else
         if (previous != device) (void)cudaSetDevice(previous);
+#endif
     });
     gdn_defer = p;
     gdn_defer_heads = (int)g.ssm_v_heads;

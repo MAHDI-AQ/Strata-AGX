@@ -8,9 +8,16 @@
 //   4. STRATA_QWEN4_INGRAPH_ZERO_EPOCH=1: 1-CTA uint4 root-graph zeroing (aligned + unaligned + epoch guard).
 //   5. STRATA_THREAD_LOCAL_CUDA_DEV=1 + STRATA_VERIFY_TLS_DEV=1: thread-local OnDevice cache parity.
 
+#include "strata/core/conversation_cache.hpp"
+#include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/geometry.hpp"
+#include "strata/core/layer.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/session.hpp"
+#include "strata/core/shared_kv_pool.hpp"
 #include "strata/kernels/batch_meta.hpp"
+#include "strata/kernels/qsa.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -893,6 +900,448 @@ static bool test_tls_on_device_cache() {
     return g_fails == 0;
 }
 
+// =========================================================================
+// Test 6 (P0 #1 & #3 regression): BaseClone parity=1 conv_alt + host_cur_buf
+// preservation, RESTORE reset, and Shared-KV Tier-0 capture/attach parity!
+// =========================================================================
+static bool test_reg_baseclone_restore_and_tier0_pingpong(cudaStream_t stream) {
+    using namespace strata::core;
+    using namespace strata::kernels;
+    const ModelGeometry g = kCompiledGeometry;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t n_gdn = 2;
+    const int64_t n_qsa = 1;
+    const int64_t max_cells = 128;
+    const int64_t ssm_e = (int64_t) g.ssm_state_size * (int64_t) g.ssm_v_heads * (int64_t) g.ssm_state_size;
+    const int64_t conv_e = (int64_t) g.ssm_conv_channels * (int64_t) (g.ssm_d_conv - 1);
+    const int64_t layer_e = ssm_e + conv_e;
+
+    std::string err;
+    auto arena = shared_kv_create_arena(g, n_qsa, 0, max_cells * 2, kKvQ4, true, /*idx_pooled_fp16=*/false, 0, err);
+    check(arena != nullptr, "Test6 shared_kv_create_arena: " + err);
+    if (!arena) return false;
+
+    struct MiniSlot {
+        SessionState ss{};
+        QsaState qsa{};
+        int32_t* d_pt = nullptr;
+        bool registered = false;
+
+        void init(const ModelGeometry& g, const QsaShapes& s, const std::shared_ptr<SharedKvArena>& arena,
+                  int64_t n_gdn, int64_t max_cells, int64_t ssm_e, int64_t conv_e, bool with_pp) {
+            const int64_t layer_e = ssm_e + conv_e;
+            const int64_t max_pages = max_cells / s.page_size;
+            ss.max_cells = max_cells;
+            ss.gdn_alloc = n_gdn;
+            ss.gdn_ord0 = 0;
+            ss.qsa_alloc = 1;
+            ss.qsa_ord0 = 0;
+            ck_cuda(cudaMalloc(&ss.gdn_state, (size_t) (n_gdn * layer_e) * sizeof(float)), "t6 gdn_state");
+            ck_cuda(cudaMemset(ss.gdn_state, 0, (size_t) (n_gdn * layer_e) * sizeof(float)), "t6 z_gdn");
+            if (with_pp) {
+                ck_cuda(cudaMalloc(&ss.gdn_state_alt, (size_t) (n_gdn * ssm_e) * sizeof(float)), "t6 gdn_alt");
+                ck_cuda(cudaMalloc(&ss.gdn_conv_alt, (size_t) (n_gdn * conv_e) * sizeof(float)), "t6 conv_alt");
+                ck_cuda(cudaMalloc(&ss.gdn_t2_parity, (size_t) n_gdn * sizeof(int32_t)), "t6 parity");
+                ck_cuda(cudaMemset(ss.gdn_state_alt, 0, (size_t) (n_gdn * ssm_e) * sizeof(float)), "t6 z_alt");
+                ck_cuda(cudaMemset(ss.gdn_conv_alt, 0, (size_t) (n_gdn * conv_e) * sizeof(float)), "t6 z_calt");
+                ck_cuda(cudaMemset(ss.gdn_t2_parity, 0, (size_t) n_gdn * sizeof(int32_t)), "t6 z_par");
+                gdn_pingpong_register_slot(ss.gdn_state_alt, ss.gdn_conv_alt, n_gdn, ssm_e, conv_e,
+                                           &ss.gdn_host_cur_buf);
+                registered = true;
+            }
+            ck_cuda(cudaMalloc(&d_pt, (size_t) max_pages * sizeof(int32_t)), "t6 pt");
+            std::string berr;
+            ss.shared_kv = shared_kv_create_binding(arena, d_pt, max_pages, berr);
+            check(ss.shared_kv != nullptr, "Test6 shared_kv_create_binding: " + berr);
+
+            qsa.max_cells = max_cells;
+            qsa.kv_mode = 0;
+            qsa.shared_kv = ss.shared_kv;
+            qsa.shared_kv_layer_idx = 0;
+            qsa.page_table = d_pt;
+            qsa.idx_pooled_fp16 = false;
+            qsa.idx_pooled_rows = max_pages;
+            qsa.idx_pooled = static_cast<float*>(arena->layer_array_ptr(0, kSharedKvIdxPooledArray));
+            ck_cuda(cudaMalloc(&qsa.idx_tail, (size_t) (s.idx_block - 1) * (size_t) s.idx_dim * sizeof(float)), "t6 tail");
+            ck_cuda(cudaMalloc(&qsa.idx_dead, (size_t) s.idx_dim * sizeof(float)), "t6 dead");
+            ck_cuda(cudaMalloc(&qsa.idx_block_pos, sizeof(int32_t)), "t6 bpos");
+            ck_cuda(cudaMemset(qsa.idx_tail, 0, (size_t) (s.idx_block - 1) * (size_t) s.idx_dim * sizeof(float)), "t6 ztail");
+            ck_cuda(cudaMemset(qsa.idx_dead, 0, (size_t) s.idx_dim * sizeof(float)), "t6 zdead");
+            ck_cuda(cudaMemset(qsa.idx_block_pos, 0, sizeof(int32_t)), "t6 zbpos");
+            ss.qsa_states = &qsa;
+            (void) g;
+        }
+
+        void destroy(cudaStream_t cs) {
+            if (registered && ss.gdn_state_alt) gdn_pingpong_unregister_slot(ss.gdn_state_alt);
+            if (ss.shared_kv) shared_kv_release_from(*ss.shared_kv, 0, cs);
+            ck_cuda(cudaStreamSynchronize(cs), "t6 destroy sync");
+            qsa.shared_kv.reset();
+            ss.shared_kv.reset();
+            if (d_pt) cudaFree(d_pt);
+            if (qsa.idx_tail) cudaFree(qsa.idx_tail);
+            if (qsa.idx_dead) cudaFree(qsa.idx_dead);
+            if (qsa.idx_block_pos) cudaFree(qsa.idx_block_pos);
+            if (ss.gdn_state) cudaFree(ss.gdn_state);
+            if (ss.gdn_state_alt) cudaFree(ss.gdn_state_alt);
+            if (ss.gdn_conv_alt) cudaFree(ss.gdn_conv_alt);
+            if (ss.gdn_t2_parity) cudaFree(ss.gdn_t2_parity);
+        }
+    };
+
+    MiniSlot from, to, to_plain;
+    from.init(g, s, arena, n_gdn, max_cells, ssm_e, conv_e, /*with_pp=*/true);
+    to.init(g, s, arena, n_gdn, max_cells, ssm_e, conv_e, /*with_pp=*/true);
+    to_plain.init(g, s, arena, n_gdn, max_cells, ssm_e, conv_e, /*with_pp=*/false);
+
+    // Populate `from` with stale buf-0 (S0, C0) and live buf-1 (S1, C1), parity = {1, 1}, host_cur_buf = 1!
+    std::vector<float> h_s0_c0((size_t) (n_gdn * layer_e));
+    std::vector<float> h_s1((size_t) (n_gdn * ssm_e));
+    std::vector<float> h_c1((size_t) (n_gdn * conv_e));
+    std::vector<float> h_expected_active((size_t) (n_gdn * layer_e));
+    for (int64_t l = 0; l < n_gdn; ++l) {
+        for (int64_t i = 0; i < ssm_e; ++i) {
+            h_s0_c0[(size_t) (l * layer_e + i)] = 0.125f + (float) ((l * 13 + i) % 17);
+            const float live_s = 3.5f + (float) ((l * 29 + i) % 31) * 0.25f;
+            h_s1[(size_t) (l * ssm_e + i)] = live_s;
+            h_expected_active[(size_t) (l * layer_e + i)] = live_s;
+        }
+        for (int64_t i = 0; i < conv_e; ++i) {
+            h_s0_c0[(size_t) (l * layer_e + ssm_e + i)] = -0.5f - (float) ((l * 7 + i) % 11);
+            const float live_c = 7.25f + (float) ((l * 19 + i) % 23) * 0.125f;
+            h_c1[(size_t) (l * conv_e + i)] = live_c;
+            h_expected_active[(size_t) (l * layer_e + ssm_e + i)] = live_c;
+        }
+    }
+    const int32_t h_par1[2] = {1, 1};
+    ck_cuda(cudaMemcpy(from.ss.gdn_state, h_s0_c0.data(), h_s0_c0.size() * sizeof(float), cudaMemcpyHostToDevice), "t6 s0");
+    ck_cuda(cudaMemcpy(from.ss.gdn_state_alt, h_s1.data(), h_s1.size() * sizeof(float), cudaMemcpyHostToDevice), "t6 s1");
+    ck_cuda(cudaMemcpy(from.ss.gdn_conv_alt, h_c1.data(), h_c1.size() * sizeof(float), cudaMemcpyHostToDevice), "t6 c1");
+    ck_cuda(cudaMemcpy(from.ss.gdn_t2_parity, h_par1, sizeof(h_par1), cudaMemcpyHostToDevice), "t6 par1");
+    from.ss.gdn_host_cur_buf = 1u;
+
+    // Pre-poison `to`'s alt buffers with -999.0f so any missed copy is caught immediately!
+    std::vector<float> h_poison_s((size_t) (n_gdn * ssm_e), -999.0f);
+    std::vector<float> h_poison_c((size_t) (n_gdn * conv_e), -999.0f);
+    ck_cuda(cudaMemcpy(to.ss.gdn_state_alt, h_poison_s.data(), h_poison_s.size() * sizeof(float), cudaMemcpyHostToDevice), "t6 ps");
+    ck_cuda(cudaMemcpy(to.ss.gdn_conv_alt, h_poison_c.data(), h_poison_c.size() * sizeof(float), cudaMemcpyHostToDevice), "t6 pc");
+    to.ss.gdn_host_cur_buf = 0u;
+
+    // (a1) BaseClone: conversation_checkpoint_copy(from -> to) preserves conv_alt, state_alt, parity, AND host_cur_buf==1
+    const std::vector<int32_t> empty_ids;
+    check(conversation_checkpoint_copy(from.ss, to.ss, empty_ids, g, err, /*queued=*/false),
+          "Test6 BaseClone conversation_checkpoint_copy(pp->pp) succeeds: " + err);
+    check(to.ss.gdn_host_cur_buf == 1u, "Test6 BaseClone preserves to.gdn_host_cur_buf == 1");
+    std::vector<float> got_s1(h_s1.size()), got_c1(h_c1.size());
+    int32_t got_par[2] = {-1, -1};
+    ck_cuda(cudaMemcpy(got_s1.data(), to.ss.gdn_state_alt, got_s1.size() * sizeof(float), cudaMemcpyDeviceToHost), "t6 gs1");
+    ck_cuda(cudaMemcpy(got_c1.data(), to.ss.gdn_conv_alt, got_c1.size() * sizeof(float), cudaMemcpyDeviceToHost), "t6 gc1");
+    ck_cuda(cudaMemcpy(got_par, to.ss.gdn_t2_parity, sizeof(got_par), cudaMemcpyDeviceToHost), "t6 gpar");
+    check(std::memcmp(got_s1.data(), h_s1.data(), got_s1.size() * sizeof(float)) == 0,
+          "Test6 BaseClone preserves gdn_state_alt 0-ULP exact");
+    check(std::memcmp(got_c1.data(), h_c1.data(), got_c1.size() * sizeof(float)) == 0,
+          "Test6 BaseClone preserves gdn_conv_alt 0-ULP exact (no poison/cross-slot corruption)");
+    check(got_par[0] == 1 && got_par[1] == 1, "Test6 BaseClone preserves GPU gdn_t2_parity == {1, 1}");
+
+    // (a2) Asymmetric BaseClone (pp -> non-pp): canonicalizes active (S1, C1) into to_plain.gdn_state
+    check(conversation_checkpoint_copy(from.ss, to_plain.ss, empty_ids, g, err, /*queued=*/false),
+          "Test6 BaseClone conversation_checkpoint_copy(pp->plain) succeeds: " + err);
+    std::vector<float> got_plain(h_expected_active.size());
+    ck_cuda(cudaMemcpy(got_plain.data(), to_plain.ss.gdn_state, got_plain.size() * sizeof(float), cudaMemcpyDeviceToHost), "t6 gpl");
+    check(std::memcmp(got_plain.data(), h_expected_active.data(), got_plain.size() * sizeof(float)) == 0,
+          "Test6 BaseClone(pp->plain) canonicalizes active (S1+C1) 0-ULP exact");
+    check(to_plain.ss.gdn_host_cur_buf == 0u, "Test6 BaseClone(pp->plain) keeps host_cur_buf == 0");
+
+    // (a3) RESTORE resets BOTH GPU gdn_t2_parity AND to.gdn_host_cur_buf == 0!
+    ConversationCheckpoint ckpt;
+    check(conversation_checkpoint_save(ckpt, to.ss, g, err), "Test6 checkpoint_save(parity=1): " + err);
+    conversation_checkpoint_join(ckpt.gdn.data());
+    check(ckpt.gdn.size() == h_expected_active.size() * sizeof(float) &&
+          std::memcmp(ckpt.gdn.data(), h_expected_active.data(), ckpt.gdn.size()) == 0,
+          "Test6 checkpoint_save extracts active (S1+C1) 0-ULP exact");
+    // Corrupt primary before restore while leaving to.gdn_host_cur_buf == 1 and parity == {1, 1}
+    ck_cuda(cudaMemset(to.ss.gdn_state, 0, h_expected_active.size() * sizeof(float)), "t6 zero primary");
+    check(to.ss.gdn_host_cur_buf == 1u, "Test6 pre-RESTORE to.gdn_host_cur_buf == 1");
+    check(conversation_checkpoint_restore(ckpt, to.ss, g, err, /*caller_synced=*/true),
+          "Test6 checkpoint_restore succeeds: " + err);
+    check(to.ss.gdn_host_cur_buf == 0u, "Test6 RESTORE resets to.gdn_host_cur_buf == 0");
+    ck_cuda(cudaMemcpy(got_par, to.ss.gdn_t2_parity, sizeof(got_par), cudaMemcpyDeviceToHost), "t6 rpar");
+    check(got_par[0] == 0 && got_par[1] == 0, "Test6 RESTORE zeroes GPU gdn_t2_parity == {0, 0}");
+    std::vector<float> got_restored(h_expected_active.size());
+    ck_cuda(cudaMemcpy(got_restored.data(), to.ss.gdn_state, got_restored.size() * sizeof(float), cudaMemcpyDeviceToHost), "t6 grst");
+    check(std::memcmp(got_restored.data(), h_expected_active.data(), got_restored.size() * sizeof(float)) == 0,
+          "Test6 RESTORE restores exact active (S1+C1) into primary buf[0]");
+
+    // (a4) Shared-KV Tier-0 capture (parity=1) + attach (reused slot with residual parity=1)!
+    check(shared_kv_prepare_write(from.ss, 0, s.page_size * 2, stream, err), "Test6 prepare_write from: " + err);
+    ck_cuda(cudaStreamSynchronize(stream), "t6 pw sync");
+    SharedKvTier0StageAnchor anchor;
+    check(shared_kv_tier0_capture_stage(from.ss, g, s.page_size * 2, 0, stream, anchor, err),
+          "Test6 shared_kv_tier0_capture_stage(parity=1) succeeds: " + err);
+    check(anchor.gdn_state.size() == h_expected_active.size() * sizeof(float) &&
+          std::memcmp(anchor.gdn_state.data(), h_expected_active.data(), anchor.gdn_state.size()) == 0,
+          "Test6 Tier-0 capture extracts active (S1+C1) when parity==1 (not stale buf[0])");
+
+    // Re-arm residual parity=1 on `to` and overwrite its primary with zeros; attach MUST zero parity + host_cur_buf!
+    ck_cuda(cudaMemcpy(to.ss.gdn_t2_parity, h_par1, sizeof(h_par1), cudaMemcpyHostToDevice), "t6 res par1");
+    ck_cuda(cudaMemset(to.ss.gdn_state, 0, h_expected_active.size() * sizeof(float)), "t6 z pri2");
+    to.ss.gdn_host_cur_buf = 1u;
+    check(shared_kv_tier0_attach_stage(anchor, to.ss, g, stream, err),
+          "Test6 shared_kv_tier0_attach_stage succeeds: " + err);
+    ck_cuda(cudaStreamSynchronize(stream), "t6 attach sync");
+    check(to.ss.gdn_host_cur_buf == 0u, "Test6 Tier-0 attach resets dst.gdn_host_cur_buf == 0");
+    ck_cuda(cudaMemcpy(got_par, to.ss.gdn_t2_parity, sizeof(got_par), cudaMemcpyDeviceToHost), "t6 apar");
+    check(got_par[0] == 0 && got_par[1] == 0, "Test6 Tier-0 attach zeroes GPU dst.gdn_t2_parity == {0, 0}");
+    ck_cuda(cudaMemcpy(got_restored.data(), to.ss.gdn_state, got_restored.size() * sizeof(float), cudaMemcpyDeviceToHost), "t6 gatt");
+    check(std::memcmp(got_restored.data(), h_expected_active.data(), got_restored.size() * sizeof(float)) == 0,
+          "Test6 Tier-0 attach uploads active (S1+C1) into primary buf[0]");
+
+    from.destroy(stream);
+    to.destroy(stream);
+    to_plain.destroy(stream);
+    return g_fails == 0;
+}
+
+// =========================================================================
+// Test 7 (P0 #5 regression): INGRAPH_ZERO_EPOCH page-boundary reject does NOT
+// unmap Step K+1's page + post-graph fallback qsa_state_cleanse_reject ordering!
+// =========================================================================
+static bool test_reg_ingraph_zero_page_boundary_and_postgraph_fallback(cudaStream_t stream) {
+    using namespace strata::core;
+    using namespace strata::kernels;
+    const ModelGeometry g = kCompiledGeometry;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t ps = s.page_size;
+    const int64_t max_pages = 8;
+
+    std::string err;
+    auto arena = shared_kv_create_arena(g, 1, 0, ps * max_pages, kKvQ4, true, /*idx_pooled_fp16=*/false, 0, err);
+    check(arena != nullptr, "Test7 shared_kv_create_arena: " + err);
+    if (!arena) return false;
+
+    int32_t* d_pt = nullptr;
+    ck_cuda(cudaMalloc(&d_pt, (size_t) max_pages * sizeof(int32_t)), "t7 d_pt");
+    auto binding = shared_kv_create_binding(arena, d_pt, max_pages, err);
+    check(binding != nullptr, "Test7 shared_kv_create_binding: " + err);
+
+    // (b1) Step K drafts [0, ps + 1) -> maps logical pages 0 and 1.
+    check(shared_kv_prepare_write(*binding, 0, ps + 1, stream, err), "Test7 Step K prepare_write(0, ps+1): " + err);
+    const int32_t phys0 = binding->host_page_table[0];
+    const int32_t phys1_old = binding->host_page_table[1];
+    check(phys0 >= 0 && phys1_old >= 0, "Test7 Step K mapped logical pages 0 and 1");
+    const size_t pb0 = arena->array_page_bytes[0];
+    uint8_t* k0_base = static_cast<uint8_t*>(arena->layer_array_ptr(0, 0));
+    ck_cuda(cudaMemsetAsync(k0_base + (size_t) phys0 * pb0, 0x3C, pb0, stream), "t7 fill p0");
+    ck_cuda(cudaMemsetAsync(k0_base + (size_t) phys1_old * pb0, 0xAB, pb0, stream), "t7 fill p1");
+
+    // Step K rejects at page boundary: l_acc = ps, l_draft = ps + 1 -> keep_pages = 1.
+    // Fixed batch_launch_rows order: release Step K's rejected pages (>= keep_pages) BEFORE Step K+1 stage_batch!
+    const int64_t l_acc = ps;
+    const int64_t keep_pages = (l_acc + ps - 1) / ps;
+    check(keep_pages == 1, "Test7 page-boundary keep_pages == 1");
+    shared_kv_release_from(*binding, keep_pages, stream);
+    // Step K+1 stage_batch maps [ps, ps + 2) -> logical page 1 MUST remain mapped with freshly zeroed bytes!
+    check(shared_kv_prepare_write(*binding, ps, 2, stream, err), "Test7 Step K+1 prepare_write(ps, 2): " + err);
+
+    int32_t h_dev_pt[2] = {-1, -1};
+    ck_cuda(cudaMemcpyAsync(h_dev_pt, d_pt, sizeof(h_dev_pt), cudaMemcpyDeviceToHost, stream), "t7 rd pt");
+    ck_cuda(cudaStreamSynchronize(stream), "t7 sync1");
+    check(h_dev_pt[0] == phys0 && h_dev_pt[1] >= 0,
+          "Test7 page-boundary reject + Step K+1 prepare_write leaves dev_page_table[1] >= 0 (never -1)");
+
+    std::vector<uint8_t> got_p0(pb0), got_p1(pb0);
+    ck_cuda(cudaMemcpy(got_p0.data(), k0_base + (size_t) h_dev_pt[0] * pb0, pb0, cudaMemcpyDeviceToHost), "t7 gp0");
+    ck_cuda(cudaMemcpy(got_p1.data(), k0_base + (size_t) h_dev_pt[1] * pb0, pb0, cudaMemcpyDeviceToHost), "t7 gp1");
+    bool p0_ok = true, p1_zero = true;
+    for (uint8_t b : got_p0) if (b != 0x3Cu) { p0_ok = false; break; }
+    for (uint8_t b : got_p1) if (b != 0x00u) { p1_zero = false; break; }
+    check(p0_ok, "Test7 Step K accepted page 0 untouched");
+    check(p1_zero, "Test7 Step K+1 newly prepared page 1 cleanly zeroed (no rejected 0xAB leak)");
+
+    shared_kv_release_from(*binding, 0, stream);
+    ck_cuda(cudaStreamSynchronize(stream), "t7 rel sync");
+    binding.reset();
+    ck_cuda(cudaFree(d_pt), "t7 free pt");
+
+    // (b2) Post-graph fallback ordering: dense idx_block-boundary reject (l_draft/idx_block > l_acc/idx_block)
+    // Commit graph writes accepted tokens into idx_tail[0..keep_slots) FIRST, THEN fallback qsa_state_cleanse_reject
+    // restores moving spare row idx_pooled[l_acc/idx_block] from idx_dead and zeroes rejected suffix WITHOUT clobbering!
+    QsaState st{};
+    st.kv_mode = 0;
+    st.max_cells = std::max<int64_t>(256, 4 * s.page_size);
+    st.n_slots = st.max_cells / s.page_size;
+    st.kv_elastic = -1;
+    st.idx_pooled_fp16 = false;
+    st.idx_pooled_rows = st.max_cells / s.idx_block + 2;
+    const size_t kv_rows = (size_t) ((st.max_cells / s.page_size) * s.n_head_kv * s.page_size);
+    const size_t kv_bytes = kv_rows * (size_t) s.head_dim * sizeof(uint16_t);
+    const size_t tail_elems = (size_t) (s.idx_block - 1) * (size_t) s.idx_dim;
+    const size_t pooled_elems = (size_t) st.idx_pooled_rows * (size_t) s.idx_dim;
+    ck_cuda(cudaMalloc(&st.k_pool, kv_bytes), "t7 kp");
+    ck_cuda(cudaMalloc(&st.v_pool, kv_bytes), "t7 vp");
+    ck_cuda(cudaMalloc(&st.idx_tail, tail_elems * sizeof(float)), "t7 tail");
+    ck_cuda(cudaMalloc(&st.idx_dead, (size_t) s.idx_dim * sizeof(float)), "t7 dead");
+    ck_cuda(cudaMalloc(&st.idx_pooled, pooled_elems * sizeof(float)), "t7 pooled");
+    ck_cuda(cudaMemset(st.k_pool, 0x55, kv_bytes), "t7 fill kp");
+    ck_cuda(cudaMemset(st.v_pool, 0x55, kv_bytes), "t7 fill vp");
+
+    const int64_t l_acc_b = s.idx_block + 2;          // block 1, keep_slots = 2
+    const int64_t l_draft_b = 2 * s.idx_block + 1;    // crosses block 1 -> block 2 boundary!
+    std::vector<float> h_dead((size_t) s.idx_dim, 7.5f);
+    std::vector<float> h_pooled(pooled_elems, 88.0f);
+    std::vector<float> h_commit_tail(tail_elems, 0.0f);
+    for (int64_t d = 0; d < s.idx_dim; ++d) {
+        h_commit_tail[(size_t) (0 * s.idx_dim + d)] = 1.25f;
+        h_commit_tail[(size_t) (1 * s.idx_dim + d)] = 2.50f;
+        if (s.idx_block > 3) h_commit_tail[(size_t) (2 * s.idx_dim + d)] = -4.0f;
+    }
+    float* d_commit_tail_src = nullptr;
+    ck_cuda(cudaMalloc(&d_commit_tail_src, tail_elems * sizeof(float)), "t7 ctsrc");
+    ck_cuda(cudaMemcpy(d_commit_tail_src, h_commit_tail.data(), tail_elems * sizeof(float), cudaMemcpyHostToDevice), "t7 upct");
+    ck_cuda(cudaMemcpy(st.idx_dead, h_dead.data(), h_dead.size() * sizeof(float), cudaMemcpyHostToDevice), "t7 upd");
+    ck_cuda(cudaMemcpy(st.idx_pooled, h_pooled.data(), h_pooled.size() * sizeof(float), cudaMemcpyHostToDevice), "t7 upp");
+    ck_cuda(cudaMemset(st.idx_tail, 0, tail_elems * sizeof(float)), "t7 zt");
+
+    // Capture a simulated commit graph that writes accepted tail rows during cudaGraphLaunch!
+    cudaGraph_t cg = nullptr;
+    cudaGraphExec_t cexec = nullptr;
+    ck_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "t7 cap0");
+    ck_cuda(cudaMemcpyAsync(st.idx_tail, d_commit_tail_src, tail_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream), "t7 capcp");
+    ck_cuda(cudaStreamEndCapture(stream, &cg), "t7 cap1");
+    ck_cuda(cudaGraphInstantiate(&cexec, cg, nullptr, nullptr, 0), "t7 inst");
+    ck_cuda(cudaGraphDestroy(cg), "t7 gdel");
+
+    // Launch commit graph FIRST, then run fallback qsa_state_cleanse_reject strictly AFTER cudaGraphLaunch!
+    ck_cuda(cudaGraphLaunch(cexec, stream), "t7 launch");
+    qsa_state_cleanse_reject(st, g, l_acc_b, l_draft_b, stream);
+
+    std::vector<float> got_tail(tail_elems), got_pooled(pooled_elems);
+    ck_cuda(cudaMemcpyAsync(got_tail.data(), st.idx_tail, tail_elems * sizeof(float), cudaMemcpyDeviceToHost, stream), "t7 gt");
+    ck_cuda(cudaMemcpyAsync(got_pooled.data(), st.idx_pooled, pooled_elems * sizeof(float), cudaMemcpyDeviceToHost, stream), "t7 gp");
+    ck_cuda(cudaStreamSynchronize(stream), "t7 sync2");
+
+    bool tail_acc_ok = true, tail_rej_zero = true, spare_ok = true, rej_blk_zero = true;
+    for (int64_t d = 0; d < s.idx_dim; ++d) {
+        if (got_tail[(size_t) d] != 1.25f || got_tail[(size_t) (s.idx_dim + d)] != 2.50f) tail_acc_ok = false;
+        if (s.idx_block > 3 && got_tail[(size_t) (2 * s.idx_dim + d)] != 0.0f) tail_rej_zero = false;
+        if (got_pooled[(size_t) (1 * s.idx_dim + d)] != 7.5f) spare_ok = false;
+        if (got_pooled[(size_t) (2 * s.idx_dim + d)] != 0.0f) rej_blk_zero = false;
+    }
+    check(tail_acc_ok, "Test7 post-graph fallback preserves graph-committed idx_tail[0..1]");
+    check(tail_rej_zero, "Test7 post-graph fallback zeroes rejected idx_tail[2]");
+    check(spare_ok, "Test7 post-graph fallback restores moving spare idx_pooled[1] from idx_dead");
+    check(rej_blk_zero, "Test7 post-graph fallback zeroes rejected idx_pooled[2]");
+
+    ck_cuda(cudaGraphExecDestroy(cexec), "t7 edel");
+    ck_cuda(cudaFree(d_commit_tail_src), "t7 fct");
+    ck_cuda(cudaFree(st.k_pool), "t7 fkp");
+    ck_cuda(cudaFree(st.v_pool), "t7 fvp");
+    ck_cuda(cudaFree(st.idx_tail), "t7 ft");
+    ck_cuda(cudaFree(st.idx_dead), "t7 fd");
+    ck_cuda(cudaFree(st.idx_pooled), "t7 fp");
+    return g_fails == 0;
+}
+
+// =========================================================================
+// Test 8 (P0 #6 & #4b regression): External cudaSetDevice + tls_cuda_dev_invalidate
+// recovery, negative-dev error semantics, and capture-time host_cur_buf guard!
+// =========================================================================
+static bool test_reg_tls_external_set_device_and_capture_guard(cudaStream_t stream) {
+    using namespace strata::core;
+    using namespace strata::kernels;
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) return true;
+    int cur = -1;
+    ck_cuda(cudaGetDevice(&cur), "t8 get0");
+
+    // Warm TLS cache via OnDevice
+    tls_cuda_dev_invalidate();
+    {
+        OnDevice g0(cur);
+        int c = -1, a = -1;
+        check(tls_cuda_dev_verify_now(&c, &a) && c == cur && a == cur, "Test8 warm OnDevice caches cur");
+    }
+
+    // (c1) Simulate external raw cudaSetDevice drift -> tls_cuda_dev_verify_now catches it -> invalidate recovers!
+    if (ndev >= 2) {
+        const int other = (cur + 1) % ndev;
+        ck_cuda(cudaSetDevice(other), "t8 raw ext set");
+        int c = -1, a = -1;
+        check(!tls_cuda_dev_verify_now(&c, &a) && c == cur && a == other,
+              "Test8 external raw cudaSetDevice mismatch detected by tls_cuda_dev_verify_now");
+        tls_cuda_dev_invalidate();
+        check(tls_cuda_dev_slot() == -1 && tls_cuda_dev_verify_now(&c, &a),
+              "Test8 tls_cuda_dev_invalidate clears stale TLS slot after external switch");
+        {
+            OnDevice g1(cur);
+            check(tls_cuda_dev_verify_now(&c, &a) && c == cur && a == cur,
+                  "Test8 OnDevice cleanly restores cur and re-syncs TLS after invalidation");
+        }
+        check(tls_cuda_set_device(cur) == cudaSuccess, "Test8 tls_cuda_set_device(cur) succeeds");
+    } else {
+        // Single-GPU deterministic drift simulation (e.g. CUDA_VISIBLE_DEVICES=2):
+        tls_cuda_dev_slot() = cur + 1;
+        int c = -1, a = -1;
+        check(!tls_cuda_dev_verify_now(&c, &a) && c == cur + 1 && a == cur,
+              "Test8 simulated external drift detected by tls_cuda_dev_verify_now");
+        tls_cuda_dev_invalidate();
+        check(tls_cuda_dev_slot() == -1 && tls_cuda_dev_verify_now(&c, &a),
+              "Test8 tls_cuda_dev_invalidate clears stale TLS slot");
+        {
+            OnDevice g1(cur);
+            check(tls_cuda_dev_verify_now(&c, &a) && c == cur && a == cur,
+                  "Test8 OnDevice re-syncs cleanly after invalidation with STRATA_VERIFY_TLS_DEV=1");
+        }
+    }
+
+    // (c2) tls_cuda_set_device after invalidation re-populates TLS cache and interoperates with nested OnDevice
+    tls_cuda_dev_invalidate();
+    check(tls_cuda_dev_slot() == -1, "Test8 invalidate before tls_cuda_set_device");
+    check(tls_cuda_set_device(cur) == cudaSuccess, "Test8 tls_cuda_set_device(cur) succeeds after invalidation");
+    {
+        int c = -1, a = -1;
+        check(tls_cuda_dev_verify_now(&c, &a) && c == cur && a == cur,
+              "Test8 tls_cuda_set_device(cur) populates TLS slot cleanly");
+        OnDevice g2(cur);
+        check(tls_cuda_dev_verify_now(&c, &a) && c == cur && a == cur,
+              "Test8 nested OnDevice(cur) stays synchronized after tls_cuda_set_device(cur)");
+    }
+
+    // (c3) Capture-time gdn_state_t2_sync_to_primary must NOT clobber host_cur_buf until actual execution!
+    float *d_pri = nullptr, *d_alt = nullptr, *d_calt = nullptr;
+    int32_t* d_par = nullptr;
+    ck_cuda(cudaMalloc(&d_pri, 512 * sizeof(float)), "t8 pri");
+    ck_cuda(cudaMalloc(&d_alt, 256 * sizeof(float)), "t8 alt");
+    ck_cuda(cudaMalloc(&d_calt, 256 * sizeof(float)), "t8 calt");
+    ck_cuda(cudaMalloc(&d_par, sizeof(int32_t)), "t8 par");
+    ck_cuda(cudaMemset(d_pri, 0, 512 * sizeof(float)), "t8 zpri");
+    ck_cuda(cudaMemset(d_alt, 0, 256 * sizeof(float)), "t8 zalt");
+    ck_cuda(cudaMemset(d_calt, 0, 256 * sizeof(float)), "t8 zcalt");
+    const int32_t one = 1;
+    ck_cuda(cudaMemcpy(d_par, &one, sizeof(int32_t), cudaMemcpyHostToDevice), "t8 p1");
+    uint8_t host_cur_buf = 1u;
+    gdn_pingpong_register_slot(d_alt, d_calt, 1, 256, 256, &host_cur_buf);
+
+    cudaGraph_t cap_g = nullptr;
+    ck_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "t8 cap0");
+    gdn_state_t2_sync_to_primary(d_pri, d_alt, d_par, 256, stream);
+    ck_cuda(cudaStreamEndCapture(stream, &cap_g), "t8 cap1");
+    check(host_cur_buf == 1u, "Test8 gdn_state_t2_sync_to_primary inside CUDA capture does NOT zero host_cur_buf");
+    ck_cuda(cudaGraphDestroy(cap_g), "t8 capdel");
+
+    // Outside capture: sync DOES zero host_cur_buf and GPU parity
+    gdn_state_t2_sync_to_primary(d_pri, d_alt, d_par, 256, stream);
+    ck_cuda(cudaStreamSynchronize(stream), "t8 sync");
+    check(host_cur_buf == 0u, "Test8 gdn_state_t2_sync_to_primary outside capture resets host_cur_buf == 0");
+
+    gdn_pingpong_unregister_slot(d_alt);
+    ck_cuda(cudaFree(d_pri), "t8 fpri");
+    ck_cuda(cudaFree(d_alt), "t8 falt");
+    ck_cuda(cudaFree(d_calt), "t8 fcalt");
+    ck_cuda(cudaFree(d_par), "t8 fpar");
+    return g_fails == 0;
+}
+
 #endif  // STRATA_Q4_OPT
 
 }  // namespace
@@ -919,6 +1368,9 @@ int main() {
     test_cuda_graph_capture_and_20step_replay(stream);
     test_ingraph_root_zeroing_u4(stream);
     test_tls_on_device_cache();
+    test_reg_baseclone_restore_and_tier0_pingpong(stream);
+    test_reg_ingraph_zero_page_boundary_and_postgraph_fallback(stream);
+    test_reg_tls_external_set_device_and_capture_guard(stream);
 
     ck_cuda(cudaStreamSynchronize(stream), "final_sync");
     ck_cuda(cudaStreamDestroy(stream), "stream_destroy");

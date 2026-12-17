@@ -481,7 +481,11 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
     std::lock_guard<std::mutex> lk(a.mu);
     if (a.stage != nullptr && (a.cap < total || a.dev != dev)) {
         const int cur = dev;
+#ifdef STRATA_Q4_OPT
+        (void) tls_cuda_set_device(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host); (void) tls_cuda_set_device(cur);
+#else
         (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host); (void) cudaSetDevice(cur);
+#endif
         a.stage = a.host = nullptr; a.cap = 0;
     }
     if (a.stage == nullptr) {
@@ -616,6 +620,7 @@ bool gdn_t2_save_to_dev(void* dst_f32, const SessionState& ss, const ModelGeomet
 }
 
 bool gdn_t2_zero_parity(SessionState& ss, std::string& error) {
+    ss.gdn_host_cur_buf = 0;
     if (ss.gdn_t2_parity == nullptr || ss.gdn_alloc <= 0) return true;
     cudaStream_t pst = nullptr;
     if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
@@ -686,8 +691,16 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         (void) cudaGetDevice(&dev);
         if (a.stage != nullptr && (a.cap < c.gdn.size() || a.dev != dev)) {
             const int cur = dev;
+#ifdef STRATA_Q4_OPT
+            (void) tls_cuda_set_device(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host);
+#else
             (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host);
+#endif
+#ifdef STRATA_Q4_OPT
+            (void) cudaStreamDestroy(a.stream); (void) tls_cuda_set_device(cur);
+#else
             (void) cudaStreamDestroy(a.stream); (void) cudaSetDevice(cur);
+#endif
             a.stage = a.host = nullptr; a.stream = nullptr; a.cap = 0;
         }
         if (a.stage == nullptr) {
@@ -731,7 +744,11 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             a.dst = dst;
             a.pending = std::async(std::launch::async, [dst, host, stage, n, st, dev] {
                 conversation_detail::background_thread_placement();
+#ifdef STRATA_Q4_OPT
+                (void) tls_cuda_set_device(dev);
+#else
                 (void) cudaSetDevice(dev);
+#endif
                 ckpt_test_point(2);
                 cudaEvent_t done = nullptr;
                 cudaError_t e = cudaEventCreateWithFlags(&done, cudaEventDisableTiming | cudaEventBlockingSync);
@@ -1016,8 +1033,15 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
 #ifdef STRATA_Q4_OPT
     const bool from_t2 = gdn_t2_active(from);
     const bool to_t2 = gdn_t2_active(to);
+    const bool from_pp = from_t2 && from.gdn_conv_alt != nullptr;
+    const bool to_pp = to_t2 && to.gdn_conv_alt != nullptr;
     if (from_t2 && !to_t2) {
         if (!gdn_t2_save_to_dev(to.gdn_state, from, g, error)) return false;
+        to.gdn_host_cur_buf = 0;
+    } else if (from_t2 && to_t2 && from_pp != to_pp) {
+        // Asymmetric ping-pong <-> t2_skip clone: canonicalize active (S + conv4) into primary and zero parity.
+        if (!gdn_t2_save_to_dev(to.gdn_state, from, g, error)) return false;
+        if (!gdn_t2_zero_parity(to, error)) return false;
     } else {
         if (!acopy(to.gdn_state, from.gdn_state, zf.gdn)) return false;
         if (from_t2 && to_t2) {
@@ -1026,6 +1050,12 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             if (!acopy(to.gdn_state_alt, from.gdn_state_alt, alt_bytes) ||
                 !acopy(to.gdn_t2_parity, from.gdn_t2_parity, (size_t) from.gdn_alloc * sizeof(int32_t)))
                 return false;
+            if (from_pp && to_pp) {
+                const size_t conv_alt_bytes = (size_t) from.gdn_alloc * (size_t) g.ssm_conv_channels *
+                                              (size_t) (g.ssm_d_conv - 1) * sizeof(float);
+                if (!acopy(to.gdn_conv_alt, from.gdn_conv_alt, conv_alt_bytes)) return false;
+            }
+            to.gdn_host_cur_buf = from.gdn_host_cur_buf;
         } else if (to_t2) {
             if (!gdn_t2_zero_parity(to, error)) return false;
         }

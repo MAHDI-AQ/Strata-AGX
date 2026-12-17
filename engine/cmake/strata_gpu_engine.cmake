@@ -1052,7 +1052,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
     if(STRATA_GEOMETRY STREQUAL "q4_lite")
       add_executable(gdn_pingpong_parity tests/cuda/gdn_pingpong_parity.cu)
-      target_link_libraries(gdn_pingpong_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+      target_link_libraries(gdn_pingpong_parity PRIVATE strata_engine ${_strata_gpu_runtime_target})
       add_test(NAME gdn_pingpong_parity COMMAND gdn_pingpong_parity)
       set_tests_properties(gdn_pingpong_parity PROPERTIES
         ENVIRONMENT "STRATA_QWEN4_GDN_PINGPONG=1;STRATA_QWEN4_INGRAPH_ZERO_EPOCH=1;STRATA_THREAD_LOCAL_CUDA_DEV=1;STRATA_VERIFY_TLS_DEV=1"

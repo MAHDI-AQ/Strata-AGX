@@ -4,7 +4,9 @@
 #include "strata/core/device.hpp"
 #include "strata/core/layer.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #endif
 #include "strata/core/session.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -23,6 +25,10 @@ namespace {
 uint64_t align256(uint64_t n) { return (n + 255ull) & ~255ull; }
 
 struct ScopedDevice {
+#ifdef STRATA_Q4_OPT
+    OnDevice on;
+    explicit ScopedDevice(int dev) : on(dev) {}
+#else
     int prev = 0;
     bool switched = false;
     explicit ScopedDevice(int dev) {
@@ -33,6 +39,7 @@ struct ScopedDevice {
     ~ScopedDevice() {
         if (switched) (void) cudaSetDevice(prev);
     }
+#endif
 };
 
 bool env_flag_set(const char* name, bool& val) {
@@ -691,12 +698,46 @@ bool shared_kv_tier0_capture_stage(const SessionState& s, const ModelGeometry& g
     const uint64_t gdn_bytes = gdn_state_bytes_for_stage(s, g);
     if (gdn_bytes > 0 && s.gdn_state != nullptr) {
         out.gdn_state.resize((size_t) gdn_bytes);
+#ifdef STRATA_Q4_OPT
+        if (s.gdn_alloc > 0 && s.gdn_bf16_parity == nullptr &&
+            s.gdn_t2_parity != nullptr && s.gdn_state_alt != nullptr) {
+            void* tmp_dev = nullptr;
+            const cudaError_t ae = cudaMalloc(&tmp_dev, (size_t) gdn_bytes);
+            if (ae != cudaSuccess) {
+                err = std::string("shared_kv_pool: tier0 GDN active temp alloc failed: ") + cudaGetErrorString(ae);
+                return false;
+            }
+            const int64_t ssm_elems = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            const int64_t layer_stride = ssm_elems + (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+            strata::kernels::gdn_state_t2_active_copy(
+                s.gdn_state, s.gdn_state_alt, s.gdn_t2_parity, static_cast<float*>(tmp_dev),
+                s.gdn_alloc, ssm_elems, layer_stride, cs);
+            const cudaError_t ke = cudaGetLastError();
+            cudaError_t ce = (ke == cudaSuccess)
+                ? cudaMemcpyAsync(out.gdn_state.data(), tmp_dev, (size_t) gdn_bytes, cudaMemcpyDeviceToHost, cs)
+                : ke;
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(cs);
+            (void) cudaFree(tmp_dev);
+            if (ce != cudaSuccess) {
+                err = std::string("shared_kv_pool: tier0 GDN active D2H failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        } else {
+            const cudaError_t ce = cudaMemcpyAsync(out.gdn_state.data(), s.gdn_state, (size_t) gdn_bytes,
+                                                   cudaMemcpyDeviceToHost, cs);
+            if (ce != cudaSuccess) {
+                err = std::string("shared_kv_pool: tier0 GDN D2H failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+#else
         const cudaError_t ce = cudaMemcpyAsync(out.gdn_state.data(), s.gdn_state, (size_t) gdn_bytes,
                                                cudaMemcpyDeviceToHost, cs);
         if (ce != cudaSuccess) {
             err = std::string("shared_kv_pool: tier0 GDN D2H failed: ") + cudaGetErrorString(ce);
             return false;
         }
+#endif
     }
     const strata::kernels::QsaShapes qs = qsa_shapes(g);
     const size_t tail_bytes = (size_t) (qs.idx_block - 1) * (size_t) qs.idx_dim * sizeof(float);
@@ -792,6 +833,17 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
                                         max_slice_bytes)) {
             return false;
         }
+#ifdef STRATA_Q4_OPT
+        if (dst.gdn_t2_parity != nullptr && dst.gdn_alloc > 0) {
+            const cudaError_t pe = cudaMemsetAsync(dst.gdn_t2_parity, 0,
+                                                   (size_t) dst.gdn_alloc * sizeof(int32_t), cs);
+            if (pe != cudaSuccess) {
+                err = std::string("shared_kv_pool: tier0 GDN parity zero failed: ") + cudaGetErrorString(pe);
+                return false;
+            }
+        }
+        dst.gdn_host_cur_buf = 0;
+#endif
     }
     for (int64_t j = 0; j < dst.qsa_alloc && (size_t) j < anchor.qsa_idx_tail.size(); ++j) {
         QsaState& st = dst.qsa_states[dst.qsa_ord0 + j];
