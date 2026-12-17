@@ -86,6 +86,12 @@ class SuffixDrafter {
 public:
     static constexpr int WAYS = 8;
     static constexpr size_t kSamMaxTokens = 135168;
+#ifdef STRATA_Q4_OPT
+    static constexpr size_t kSamMaxTokens528K = 528384;
+    static constexpr size_t kSamStreamChunkTokens = 2048;
+    static constexpr size_t kSamTruncateHeadTokens = 4096;
+    static constexpr size_t kSamTruncateTailTokens = 65536;
+#endif
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
@@ -111,6 +117,20 @@ public:
     bool sam_mode() const { return sam_mode_; }
     size_t sam_state_count() const;
     size_t sam_memory_bytes() const;
+#ifdef STRATA_Q4_OPT
+    /// Opt-in lazy 528,384-token SAM (STRATA_SUFFIX_SAM_528K=1, or implied when STRATA_PIPED_SUFFIX=1).
+    static void set_sam_528k_default(bool on);
+    static bool sam_528k_default();
+    void set_sam_528k(bool on);
+    bool sam_528k() const { return sam_528k_; }
+    size_t sam_max_tokens() const { return sam_528k_ ? kSamMaxTokens528K : kSamMaxTokens; }
+    /// Backward truncation guard: shrinks history to `new_len` (< current size).
+    /// In 528K SAM mode, lazily rebuilds SAM over [0..4K) U [max(4K, new_len-64K)..new_len)
+    /// while a compact 6-gram interior index covers [4K..tail_start).
+    void truncate_to(size_t new_len);
+    bool sam_has_interior_gap() const;
+    size_t sam_chunks_streamed() const;
+#endif
     ~SuffixDrafter();
     SuffixDrafter(SuffixDrafter&&) noexcept;
     SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
@@ -206,6 +226,17 @@ private:
     bool cursor_confirmed_ = false;
     std::unique_ptr<ShadowState> shadow_;
     std::unique_ptr<SamEngine> sam_;
+#ifdef STRATA_Q4_OPT
+    struct Interior6Gram;
+    bool sam_528k_ = false;
+    bool sam_rebuild_pending_ = false;
+    size_t sam_gap_lo_ = 0;
+    size_t sam_gap_hi_ = 0;
+    std::unique_ptr<Interior6Gram> interior6_;
+    void ensure_sam_ready();
+    int propose_interior6(const int32_t* extra, int n_extra, int max_k, int32_t* out,
+                          int* match_out, uint32_t* end_pos_out) const;
+#endif
 };
 
 }  // namespace strata::spec

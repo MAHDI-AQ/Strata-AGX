@@ -61998,6 +61998,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PIPED_MTP_ADAPTIVE_DEPTH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 9601,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": false,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1562"
+   ],
+   "first_commit": "",
+   "first_date": "2026-12-18",
+   "since": "v0.2.33",
+   "last_commit": "",
+   "last_date": "2026-12-18",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Opt-in (default off, q4_lite): dynamically scales pipelined MTP and SAM draft depth by active batch concurrency (c<=4: 3 MTP / 5 SAM; c=5..8: 2 MTP / 4 SAM; c>=9: 1 MTP / 3 SAM) within the verifier window cap.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PIPED_READ_LEAD_IN_MIN_TOKENS",
    "backends": [
     "cuda-hip"
@@ -62077,6 +62112,12 @@
      "line": 9591,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/spec/suffix_drafter.cpp",
+     "line": 2027,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -62089,7 +62130,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:63",
-    "AGENTS.md:137"
+    "AGENTS.md:137",
+    "docs/DETAILS.md:1562"
    ],
    "first_commit": "1d416199eb",
    "first_date": "2026-11-19",
@@ -77175,7 +77217,7 @@
    "last_date": "2026-12-14",
    "status": "opt-in",
    "owner": "",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap — producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap \u2014 producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -93176,6 +93218,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SUFFIX_SAM_528K",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/suffix_drafter.cpp",
+     "line": 2026,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": false,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1562"
+   ],
+   "first_commit": "",
+   "first_date": "2026-12-18",
+   "since": "v0.2.33",
+   "last_commit": "",
+   "last_date": "2026-12-18",
+   "status": "opt-in",
+   "owner": "spec",
+   "note": "Opt-in (default off, q4_lite; implied when STRATA_PIPED_SUFFIX=1 unless explicitly set to 0): lazy-growing 528,384-token incremental suffix automaton with bounded 2,048-token chunked ingest and fast windowed rebuild plus 6-gram interior coverage on backward truncation.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SUFFIX_SHADOW",
    "backends": [
     "cuda-hip"
@@ -100588,5 +100665,6 @@
     "terminal/serve/server.py": "STRATA_VISION_IDLE_S"
    }
   }
- ]
+ ],
+ "count": 2520
 }
