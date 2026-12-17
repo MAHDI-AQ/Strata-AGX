@@ -7114,7 +7114,11 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     const block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
     float* __restrict__ out = out_;   // write-only after pdl_wait(); keeps TD=20 at STACK:0
     using F = Fmt<TD>;
+#ifdef STRATA_Q4_OPT
+    static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 10 || TD == 11 || TD == 12 || TD == 13 || TD == 14 || TD == 42)), "native_down_lds_kernel: NT = 512 is for the K-quant, Q2_0 and Q8_0 formats");
+#else
     static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
+#endif
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
 #if STRATA_IQ_W32
@@ -7345,6 +7349,42 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
             }
             continue;
         }
+#ifdef STRATA_Q4_OPT
+        if constexpr (NT == 512 && (TD == 10 || TD == 11)) {
+            for (int p = 0; p < LDS_RB / kWarps; ++p) {
+                const int r0 = blockIdx.x * LDS_RB + p * kWarps + warp;
+                if (r0 >= nrow) break;
+                const uint8_t* w0 = blob + L.down_off + (size_t) r0 * L.d_row;
+                auto pass1 = [&](auto ntc) {
+                    constexpr int NTC = decltype(ntc)::value;
+                    float s0[NTC];
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) s0[j] = 0.0f;
+                    for (int k = lane; k < n_items; k += 32) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        const auto rw0 = Split<TD>::template load<kStageSplit>(w0, kbx, iqs, sgrid);
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                            s0[j] += Split<TD>::apply(rw0, xk, iqs);
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const float a = warp_sum(s0[j]) * sd;
+                        if (lane == 0) out[(size_t) ent_dst[c0 + j] * L.n_embd + r0] = a;
+                    }
+                };
+                switch (cn) {
+                    case 1: pass1(std::integral_constant<int, 1>{}); break;
+                    case 2: pass1(std::integral_constant<int, 2>{}); break;
+                    case 3: pass1(std::integral_constant<int, 3>{}); break;
+                    default: pass1(std::integral_constant<int, 4>{}); break;
+                }
+            }
+            continue;
+        }
+#endif
         for (int p = 0; p < LDS_RB / (2 * kWarps); ++p) {
             const int r0 = blockIdx.x * LDS_RB + p * (2 * kWarps) + warp, r1 = r0 + kWarps;
             if (r0 >= nrow) break;
@@ -7359,6 +7399,35 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                 for (int k = lane; k < n_items; k += 32) {
                     const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                     if constexpr (kSplit<TD>) {
+#ifdef STRATA_Q4_OPT
+                        if constexpr (NT == 512 && TD == 42) {
+                            {
+                                const auto rw0 = Split<TD>::template load<kStageSplit>(w0, kbx, iqs, sgrid);
+#pragma unroll
+                                for (int j = 0; j < NTC; ++j) {
+                                    const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                    s0[j] += Split<TD>::apply(rw0, xk, iqs);
+                                }
+                            }
+                            {
+                                const auto rw1 = Split<TD>::template load<kStageSplit>(w1, kbx, iqs, sgrid);
+#pragma unroll
+                                for (int j = 0; j < NTC; ++j) {
+                                    const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                    s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                                }
+                            }
+                        } else {
+                            const auto rw0 = Split<TD>::template load<kStageSplit>(w0, kbx, iqs, sgrid);
+                            const auto rw1 = Split<TD>::template load<kStageSplit>(w1, kbx, iqs, sgrid);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const block_q8_1* xk = sh + (size_t) j * hb + kbx * (F::qk / 32);
+                                s0[j] += Split<TD>::apply(rw0, xk, iqs);
+                                s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                            }
+                        }
+#else
                         const auto rw0 = Split<TD>::template load<kStageSplit>(w0, kbx, iqs, sgrid);
                         const auto rw1 = Split<TD>::template load<kStageSplit>(w1, kbx, iqs, sgrid);
 #pragma unroll
@@ -7367,6 +7436,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                             s0[j] += Split<TD>::apply(rw0, xk, iqs);
                             s1[j] += Split<TD>::apply(rw1, xk, iqs);
                         }
+#endif
                     } else {
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
@@ -8206,6 +8276,35 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                             // has no specialization (e.g. 8/12/13); use the existing Split<TG>
                             // traits, which perform the same dot arithmetic, so nvcc never forms
                             // an incomplete type here.
+#ifdef STRATA_Q4_OPT
+                            if constexpr (NT == 512 && (TG == 10 || TG == 11 || TG == 42)) {
+                                {
+                                    const auto rw0 = Split<TG>::load(w0, kbx, iqs, nullptr);
+#pragma unroll
+                                    for (int j = 0; j < NTC; ++j) {
+                                        const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                        s0[j] += Split<TG>::apply(rw0, xk, iqs);
+                                    }
+                                }
+                                {
+                                    const auto rw1 = Split<TG>::load(w1, kbx, iqs, nullptr);
+#pragma unroll
+                                    for (int j = 0; j < NTC; ++j) {
+                                        const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                        s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                                    }
+                                }
+                            } else {
+                                const auto rw0 = Split<TG>::load(w0, kbx, iqs, nullptr);
+                                const auto rw1 = Split<TG>::load(w1, kbx, iqs, nullptr);
+#pragma unroll
+                                for (int j = 0; j < NTC; ++j) {
+                                    const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                    s0[j] += Split<TG>::apply(rw0, xk, iqs);
+                                    s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                                }
+                            }
+#else
                             const auto rw0 = Split<TG>::load(w0, kbx, iqs, nullptr);
                             const auto rw1 = Split<TG>::load(w1, kbx, iqs, nullptr);
 #pragma unroll
@@ -8214,6 +8313,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                                 s0[j] += Split<TG>::apply(rw0, xk, iqs);
                                 s1[j] += Split<TG>::apply(rw1, xk, iqs);
                             }
+#endif
                         }
                     }
 #pragma unroll
@@ -8721,7 +8821,7 @@ bool native_expert_sh9_enabled() {
     if (!sh9_dev_cc_ok()) return false;   // kernel bodies are guarded for __CUDA_ARCH__ >= 750 (Pascal/Volta safe)
     const int env_tri = native_expert_sh9_env_tri();
     if (env_tri >= 0) return env_tri != 0;
-    return native_expert_sh9_base_enabled(env_tri) || iq3_sh9_env() || moe_sh9_iq3s_enabled();
+    return native_expert_sh9_base_enabled(env_tri) || iq3_sh9_env() || moe_sh9_iq3s_enabled() || moe_sh9_kscalar_enabled();
 #else
     return false;
 #endif
@@ -8732,16 +8832,19 @@ bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_
     if (!sh9_dev_cc_ok()) return false;   // kernel bodies are guarded for __CUDA_ARCH__ >= 750 (Pascal/Volta safe)
     const bool iq_en = iq3_sh9_env();
     const bool iq3s = moe_sh9_iq3s_enabled();
-    const bool gu_base = moe_sh9_type_ok(gu_type, iq3s);
-    const bool dn_base = moe_sh9_type_ok(d_type, iq3s);
+    const bool ksc = moe_sh9_kscalar_enabled();
+    const bool gu_base = moe_sh9_type_ok(gu_type, iq3s) || (ksc && moe_sh9_kscalar_type_ok(gu_type));
+    const bool dn_base = moe_sh9_type_ok(d_type, iq3s) || (ksc && moe_sh9_kscalar_type_ok(d_type));
     const bool gu_iq = iq_en && moe_sh9_iq_type_ok(gu_type);
     const bool dn_iq = iq_en && moe_sh9_iq_type_ok(d_type);
     const bool types_ok = iq_en
-        ? ((gu_base || gu_iq) && (dn_base || dn_iq) && (native_expert_sh9_base_enabled(native_expert_sh9_env_tri()) || iq3s || gu_iq || dn_iq))
+        ? ((gu_base || gu_iq) && (dn_base || dn_iq) && (native_expert_sh9_base_enabled(native_expert_sh9_env_tri()) || iq3s || ksc || gu_iq || dn_iq))
         : (gu_base && dn_base);
     const bool em_ok = exp_mode() == 8 ||
                        (!iq_en && iq3s && g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr &&
-                        (gu_type == 21 || gu_type == 22) && (d_type == 21 || d_type == 22));
+                        (gu_type == 21 || gu_type == 22) && (d_type == 21 || d_type == 22)) ||
+                       (ksc && g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr &&
+                        moe_sh9_kscalar_type_ok(gu_type) && moe_sh9_kscalar_type_ok(d_type));
     return n_embd == 2048 && n_ff == 512 && types_ok &&
            !g_grouped_v1 && em_ok && iq3_sh9_nt512_ok(iq_en) && g_exp_phase == 0;
 #else
@@ -8756,8 +8859,9 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
                                const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
                                int sh_ntok, void* stream) {
 #if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+    const int max_sh_ntok = moe_sh9_kscalar_enabled() ? 16 : 8;
     if (!native_expert_sh9_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) || L.had_block != 0 || L.tail_off != 0 ||
-        nib_layout(L) || cap_groups <= 0 || cap_entries <= 0 || sh_ntok < 1 || sh_ntok > 8 ||
+        nib_layout(L) || cap_groups <= 0 || cap_entries <= 0 || sh_ntok < 1 || sh_ntok > max_sh_ntok ||
         !sh_gate || !sh_up || !sh_down || !sh_hq || !sh_out)
         return false;
     cudaStream_t s = (cudaStream_t) stream;
@@ -8774,6 +8878,8 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
     const size_t sh_gu = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
     switch (L.gu_type) {
         case 8:  launch_pdl(native_gu_fused_sh9_kernel<8>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 10: launch_pdl(native_gu_fused_sh9_kernel<10>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 11: launch_pdl(native_gu_fused_sh9_kernel<11>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 12: launch_pdl(native_gu_fused_sh9_kernel<12>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 13: launch_pdl(native_gu_fused_sh9_kernel<13>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
 #ifdef STRATA_Q6K_EXPERTS
@@ -8789,12 +8895,15 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
             else launch_pdl(native_gu_fused_sh9_kernel<22>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok);
             break;
         case 23: launch_pdl(native_gu_fused_iq_sh9_kernel<23, true>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 42: launch_pdl(native_gu_fused_sh9_kernel<42>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         default: return false;
     }
     const dim3 gl_dn((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) (cap_groups + 1));
     const size_t sh_dn = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
     switch (L.d_type) {
         case 8:  launch_pdl(native_down_lds_sh9_kernel<8>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+        case 10: launch_pdl(native_down_lds_sh9_kernel<10>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+        case 11: launch_pdl(native_down_lds_sh9_kernel<11>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         case 12: launch_pdl(native_down_lds_sh9_kernel<12>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         case 13: launch_pdl(native_down_lds_sh9_kernel<13>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
 #ifdef STRATA_Q6K_EXPERTS
@@ -8810,6 +8919,7 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
             else launch_pdl(native_down_lds_sh9_kernel<22>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok);
             break;
         case 23: launch_pdl(native_down_lds_iq_sh9_kernel<23, true>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
+        case 42: launch_pdl(native_down_lds_sh9_kernel<42>, gl_dn, dim3(512), sh_dn, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_d, sh_hq_p, sh_out, sh_ntok); break;
         default: return false;
     }
     strata::dispatch::kernel(strata::dispatch::kExpert, 2, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
@@ -8823,7 +8933,7 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #endif
 }
 
-#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
 #include "moe_tc_kq_w64.cuh"
 #endif
 
@@ -9161,8 +9271,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             return;
         }
     }
-#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
-    // Spec K7-2: Blackwell sm_120 Hot/Cold cnt>8 disjoint split + O(1) tile-split Swap-AB INT8 TC K-quant grouped MoE.
+#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+    // Spec K7-2 + Phase 3 sm_89 K-scalar: Hot/Cold cnt>8 disjoint split + O(1) tile-split Swap-AB INT8 TC grouped MoE.
     bool w64_tc_gu_done = false;
     bool w64_tc_hot_gu = false;
     bool w64_tc_hot_dn = false;
@@ -9170,7 +9280,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int32_t* w64_cold_idx = nullptr;
     if (!g_grouped_v1 && !nib_layout(L) && g_exp_mode < 0 && g_exp_phase == 0 &&
         (grid_groups == 0 || grid_groups >= cap_groups)) {
-        const bool hot_cold_ok = (exp_mode() == 8 && gu_nt512() && L.n_embd == 2048);
+        const bool q4_w64_opt = (moe_qwen4_w64_tc_env() > 0);
+        const bool hot_cold_ok = ((exp_mode() == 8 || (q4_w64_opt && std::getenv("STRATA_EXP_MODE") == nullptr)) &&
+                                  gu_nt512() && (L.n_embd == 2048 || (q4_w64_opt && L.n_embd <= 4096 && (L.n_embd % 256) == 0)));
         const int w64_rc = launch_moe_w64_tc_kq(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                                                 (const block_q8_1*) x_q8_1, scratch, out, hot_cold_ok, (cudaStream_t) stream,
                                                 &w64_cold_cnt, &w64_cold_idx);
@@ -9344,7 +9456,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
+#ifdef STRATA_Q4_OPT
+    const bool fused_gu = w64_tc_gu_done || w64_tc_hot_gu || (!nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+#else
     const bool fused_gu = w64_tc_gu_done || (!nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+#endif
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 19 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
@@ -9362,18 +9478,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
                                                                 || L.gu_type == 14
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                                                                || (L.gu_type == 42 && moe_sh9_kscalar_enabled())
+#endif
                                                                 );   // K-quant / Q8_0 gate-up of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
         if (w64_tc_hot_gu) {
             const dim3 gl_cold((unsigned) (L.n_ff / 32), (unsigned) (w64_cold_idx ? (cap_groups < 96 ? cap_groups : 96) : cap_groups));
             const int32_t* ng_cold = w64_cold_idx ? w64_cold_cnt : n_groups;
 #define STRATA_GU_FUSED_PDL_512_COLD(T) launch_pdl(native_gu_fused_kernel<T, 512, true>, gl_cold, dim3(512), sh, s, grp_ptr, grp_start, ng_cold, ent_tok, X, L, hq, w64_cold_idx)
             switch (L.gu_type) {
+                case 10: STRATA_GU_FUSED_PDL_512_COLD(10); break;
+                case 11: STRATA_GU_FUSED_PDL_512_COLD(11); break;
                 case 12: STRATA_GU_FUSED_PDL_512_COLD(12); break;
                 case 13: STRATA_GU_FUSED_PDL_512_COLD(13); break;
 #ifdef STRATA_Q6K_EXPERTS
                 case 14: STRATA_GU_FUSED_PDL_512_COLD(14); break;
 #endif
+                case 42: STRATA_GU_FUSED_PDL_512_COLD(42); break;
                 default: break;
             }
 #undef STRATA_GU_FUSED_PDL_512_COLD
@@ -9388,6 +9510,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 case 13: STRATA_GU_FUSED_PDL_512(13); break;
 #ifdef STRATA_Q6K_EXPERTS
                 case 14: STRATA_GU_FUSED_PDL_512(14); break;
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                case 42: STRATA_GU_FUSED_PDL_512(42); break;
 #endif
                 default: break;
             }
@@ -9643,21 +9768,28 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                               L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 ||
                               L.d_type == 22 || L.d_type == 23 ||
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
+#ifdef STRATA_Q4_OPT
+    if ((em0d == 7 || em0d == 8 || w64_tc_hot_dn) && lds_down_ok) {
+#else
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
+#endif
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
 #define STRATA_DOWN_LDS_PDL(T) launch_pdl(native_down_lds_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
 #define STRATA_DOWN_LDS_PDL_H(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
 #define STRATA_DOWN_LDS_PDL_512(T) launch_pdl(native_down_lds_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
         if (w64_tc_hot_dn) {
 #define STRATA_DOWN_LDS_PDL_512_COLD(T) launch_pdl(native_down_lds_kernel<T, 512, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
             switch (L.d_type) {
+                case 10: STRATA_DOWN_LDS_PDL_512_COLD(10); break;
+                case 11: STRATA_DOWN_LDS_PDL_512_COLD(11); break;
                 case 12: STRATA_DOWN_LDS_PDL_512_COLD(12); break;
                 case 13: STRATA_DOWN_LDS_PDL_512_COLD(13); break;
 #ifdef STRATA_Q6K_EXPERTS
                 case 14: STRATA_DOWN_LDS_PDL_512_COLD(14); break;
 #endif
+                case 42: STRATA_DOWN_LDS_PDL_512_COLD(42); break;
                 default: break;
             }
 #undef STRATA_DOWN_LDS_PDL_512_COLD
@@ -9667,13 +9799,23 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
                                                || L.d_type == 14
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                                               || (moe_sh9_kscalar_enabled() && (L.d_type == 10 || L.d_type == 11 || L.d_type == 42))
+#endif
                                                )) {   // K-quant / Q8_0 down of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
             switch (L.d_type) {
                 case 8:  STRATA_DOWN_LDS_PDL_512(8); break;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                case 10: STRATA_DOWN_LDS_PDL_512(10); break;
+                case 11: STRATA_DOWN_LDS_PDL_512(11); break;
+#endif
                 case 12: STRATA_DOWN_LDS_PDL_512(12); break;
                 case 13: STRATA_DOWN_LDS_PDL_512(13); break;
 #ifdef STRATA_Q6K_EXPERTS
                 case 14: STRATA_DOWN_LDS_PDL_512(14); break;
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                case 42: STRATA_DOWN_LDS_PDL_512(42); break;
 #endif
                 default: break;
             }

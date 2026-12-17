@@ -75866,6 +75866,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_DECODE_MOE_KSCALAR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/moe_sh9_q4.cuh",
+     "line": 527,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enable Q2_K/Q3_K/Q2_0/Q4_K/Q5_K 9th-route sh9 dp4a fused decode MoE (M=1..16) with exact 16-element Q2_K min sums.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_DEDUP_QSA_PROJ",
    "backends": [
     "cuda-hip"
@@ -76382,6 +76410,34 @@
    "status": "opt-in",
    "owner": "q4lite",
    "note": "q4_lite (STRATA_Q4_OPT): enable NC=8 grouped expert kernel on native_down_multi only, keeping standard native_gu_multi to avoid GPU 0 gu regression (0-ULP, default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_MOE_W64_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/moe_tc_kq_w64.cuh",
+     "line": 1080,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enable sm_89 Swap-AB INT8 Tensor Core grouped MoE (1=All-TC, 5=Hot-TC cnt>8 + Cold-DP4A) for Q2_K/Q3_K/Q2_0/Q4_K/Q5_K/Q6_K at M=16..64.",
    "retire_after": "",
    "retired_in": ""
   },
