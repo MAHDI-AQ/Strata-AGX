@@ -214,6 +214,10 @@ macro(strata_cuda_prompt_tests)
         target_link_libraries(q4_decode_moe_fused_test PRIVATE strata_prefill ${_strata_pf_tests_lib} $<TARGET_NAME_IF_EXISTS:strata_quant> ggml-base ${_strata_gpu_runtime_target})
         add_test(NAME q4_decode_moe_fused_test COMMAND q4_decode_moe_fused_test)
         set_tests_properties(q4_decode_moe_fused_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+        add_executable(prefill_kscalar_fp8_moe_parity tests/cuda/prefill_kscalar_fp8_moe_parity.cu)
+        target_link_libraries(prefill_kscalar_fp8_moe_parity PRIVATE ${_strata_pf_tests_lib} $<TARGET_NAME_IF_EXISTS:strata_quant> ggml-base ${_strata_gpu_runtime_target})
+        add_test(NAME prefill_kscalar_fp8_moe_parity COMMAND prefill_kscalar_fp8_moe_parity)
+        set_tests_properties(prefill_kscalar_fp8_moe_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
       endif()
       # one prompt layer of experts timed on every path the engine can take (MMQ where it is built, the dequantize + FP16 GEMM path with and without
       # the few-row experts, the grouped kernels, the fused kernels where the card has them), hash and error of each against a CPU reference; runs on
