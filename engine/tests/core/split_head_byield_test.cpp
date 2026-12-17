@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -115,9 +116,27 @@ void test_depth_adaptive_byield_and_main_ss_logic() {
           "15 decoders @ >256K -> 512");
     check(Prefill::resolve_depth_adaptive_chunk(400000, 16384, 4096, 0, true, false, 0, 0) == 512,
           "want_yield @ 400K -> 512");
-    // fused_bufs safety guard preserves stream_all_min / tail_room invariants
+    // fused_bufs safety guard preserves stream_all_min / tail_room invariants across the full remainder walk
     check(Prefill::resolve_depth_adaptive_chunk(300000, 640, 4096, 15, false, true, 1024, 256) == 4096,
           "fused_bufs guard refuses unsafe sub-min step");
+    check(Prefill::resolve_depth_adaptive_chunk(300000, 4096, 4096, 15, false, true, 1024, 256) == 4096,
+          "fused_bufs guard refuses eff=512 when stream_all_min=1024 and tail_room=256");
+    check(Prefill::resolve_depth_adaptive_chunk(300000, 4096, 4096, 15, false, true, 1024, 512) == 512,
+          "fused_bufs guard allows eff=512 when tail_room >= 512");
+    check(Prefill::resolve_depth_adaptive_chunk(131072, 2560, 4096, 15, false, true, 1024, 256) == 4096,
+          "fused_bufs tail walk rejects cur_pos=131072 rem=2560 eff=2048 leaving 512 tail (>256, <1024)");
+    check(Prefill::resolve_depth_adaptive_chunk(131072, 6656, 4096, 15, false, true, 1024, 256) == 4096,
+          "fused_bufs tail walk rejects multi-step rem=6656 leaving 512 tail");
+    check(Prefill::resolve_depth_adaptive_chunk(131072, 2304, 4096, 15, false, true, 1024, 256) == 2048,
+          "fused_bufs tail walk allows rem=2304 (2048 + 256 <= tail_room)");
+    check(Prefill::resolve_depth_adaptive_chunk(131072, 2200, 4096, 15, false, true, 1024, 256) == 2048,
+          "fused_bufs tail walk allows rem=2200 (tail 152 merges into 2200 >= stream_all_min)");
+    check(Prefill::resolve_depth_adaptive_chunk(131072, 4096, 4096, 15, false, true, 1024, 256) == 2048,
+          "fused_bufs tail walk allows exact multiple rem=4096 -> 2048");
+    check(Prefill::resolve_depth_adaptive_chunk(261632, 5320, 4096, 15, false, true, 1024, 0) == 4096,
+          "fused_bufs tail walk rejects cross-256K threshold trap leaving 200-tok tail");
+    check(Prefill::resolve_depth_adaptive_chunk(131072, 6344, 4096, 15, false, true, 1024, 0) == 4096,
+          "fused_bufs tail walk rejects mid-run 1->0 base_C drop trap leaving 200-tok tail");
 
     // main_ss idle auto-release safety predicate
     check(qwen4_main_ss_can_auto_release(true, 1024, false, false, false, false, false, true, true),
@@ -140,6 +159,74 @@ void test_depth_adaptive_byield_and_main_ss_logic() {
           "async_base_busy blocks auto-release");
     check(!qwen4_main_ss_can_auto_release(true, 1024, false, false, false, false, false, false, true),
           "solo cached main_ss (!handed_to_slot && live_ok) is preserved for turn-2");
+}
+
+void test_ple_lookahead_t_stability() {
+    using strata::prefill::Prefill;
+
+    // Simulate Prefill::run_impl chunk progression with live 1->0 and 0->1 active-decoder transitions
+    // occurring strictly between ple_gather(c1, T1) and the next iteration's step_T / ple_land(c1, T).
+    const int64_t pos0 = 300000;  // >256K: active_dec > 0 -> 512, active_dec == 0 -> 4096
+    const int64_t n = 10240;
+    const int64_t base_C = 4096;
+    const std::vector<int64_t> no_roots;
+
+    int live_dec = 1;
+    int live_eval_calls = 0;
+    auto run_chunk_len = [&](int64_t off) -> int64_t {
+        ++live_eval_calls;
+        const int64_t step_C = Prefill::resolve_depth_adaptive_chunk(
+            pos0 + off, n - off, base_C, live_dec, false, false, 0, 0);
+        return Prefill::resolve_run_chunk_len(
+            pos0, off, n, step_C, base_C, /*is_first=*/true, /*adaptive_micro=*/step_C < base_C,
+            /*merkle_active=*/false, 0, no_roots, /*fused_bufs=*/false, 0, 0);
+    };
+
+    int64_t ple_prefetched_T = 0;
+    int64_t gathered_c = -1;
+    int64_t gathered_T = -1;
+    int chunks = 0;
+    int64_t total_consumed = 0;
+
+    for (int64_t c0 = 0, step_T = 0; c0 < n; c0 += step_T) {
+        const int prev_evals = live_eval_calls;
+        const bool had_prefetch = ple_prefetched_T > 0;
+        step_T = Prefill::consume_or_resolve_run_chunk_len(ple_prefetched_T, [&] { return run_chunk_len(c0); });
+        check(ple_prefetched_T == 0, "ple_prefetched_T resets to 0 immediately upon consumption");
+        if (had_prefetch) {
+            check(live_eval_calls == prev_evals, "committed PLE lookahead T bypasses live re-evaluation");
+            check(c0 == gathered_c && step_T == gathered_T,
+                  "ple_land T strictly matches ple_gather T1 across 1<->0 decoder transitions");
+        } else {
+            // Chunk 0 gathers synchronously for (c0, step_T)
+            gathered_c = c0;
+            gathered_T = step_T;
+        }
+        // Verify expected sizes across transitions:
+        // chunk 0: live_dec=1 -> 512; lookahead chunk 1 with live_dec=1 -> 512, then live_dec flips 1->0 before chunk 1 lands!
+        // chunk 1: MUST consume committed 512 (not 4096!); lookahead chunk 2 with live_dec=0 -> 4096, then live_dec flips 0->1!
+        // chunk 2: MUST consume committed 4096 (not 512!); lookahead chunk 3 with live_dec=1 -> 512!
+        if (chunks == 0) check(step_T == 512, "chunk 0 starts at 512 under active decoder");
+        if (chunks == 1) check(step_T == 512, "chunk 1 keeps prefetched 512 even after 1->0 transition");
+        if (chunks == 2) check(step_T == 4096, "chunk 2 keeps prefetched 4096 even after 0->1 transition");
+        if (chunks == 3) check(step_T == 512, "chunk 3 adopts new 512 lookahead after 0->1 transition");
+
+        total_consumed += step_T;
+        if (c0 + step_T < n) {
+            const int64_t c1 = c0 + step_T;
+            const int64_t T1 = run_chunk_len(c1);
+            ple_prefetched_T = T1;
+            gathered_c = c1;
+            gathered_T = T1;
+            // Flip live decoder count AFTER lookahead launch and BEFORE next iteration's step_T:
+            if (chunks == 0) live_dec = 0;       // 1 -> 0 transition mid-flight
+            else if (chunks == 1) live_dec = 1;  // 0 -> 1 transition mid-flight
+            else if (chunks == 3) live_dec = 0;  // 1 -> 0 transition again
+        }
+        ++chunks;
+    }
+    check(total_consumed == n, "PLE lookahead simulation covers all tokens cleanly");
+    check(ple_prefetched_T == 0, "ple_prefetched_T is 0 at end of run");
 }
 
 void test_main_ss_auto_release_shared_kv_gpu() {
@@ -182,10 +269,34 @@ void test_main_ss_auto_release_shared_kv_gpu() {
     check(shared_kv_share_prefix(*main_b, *slot_b, 48, (void*) nonblock_cs, err), "CoW share_prefix main -> slot");
     check(slot_b->active_pages == 12 && arena->free_pages() == 20, "CoW share uses 0 extra pages (refcount=2)");
 
-    // Release idle main_ss on non-blocking stream: slot retains exclusive ownership (refcount 2 -> 1)!
+    // Release idle main_ss on non-blocking stream + immediate stream sync (matching maybe_auto_release_idle_main_ss):
+    // slot retains exclusive ownership (refcount 2 -> 1) and dev_page_table is cleanly cleared before cross-stream reuse!
     shared_kv_release_from(*main_b, 0, (void*) nonblock_cs);
+    cuda_check(cudaStreamSynchronize(nonblock_cs), "sync nonblock stream after main_ss release");
     check(main_b->active_pages == 0 && slot_b->active_pages == 12 && arena->free_pages() == 20,
           "main_ss auto-release drops refcount 2->1 while slot keeps all 12 pages");
+    {
+        int32_t host_verify[12] = {};
+        cuda_check(cudaMemcpy(host_verify, dev_main_pt, sizeof(host_verify), cudaMemcpyDeviceToHost),
+                   "read back cleared dev_main_pt");
+        for (int i = 0; i < 12; ++i) {
+            check(host_verify[i] == -1, "synced release leaves dev_main_pt entries cleared to -1");
+        }
+        cudaStream_t other_cs = nullptr;
+        cuda_check(cudaStreamCreateWithFlags(&other_cs, cudaStreamNonBlocking), "create second nonblock stream");
+        check(shared_kv_prepare_write(*main_b, 0, 16, (void*) other_cs, err),
+              "cross-stream reuse of main_ss after synced release");
+        cuda_check(cudaStreamSynchronize(other_cs), "sync second stream");
+        cuda_check(cudaMemcpy(host_verify, dev_main_pt, 4 * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                   "read back reused dev_main_pt");
+        for (int i = 0; i < 4; ++i) {
+            check(host_verify[i] >= 0 && host_verify[i] == main_b->host_page_table[i],
+                  "cross-stream dev_main_pt matches host_page_table with zero clobber");
+        }
+        shared_kv_release_from(*main_b, 0, (void*) other_cs);
+        cuda_check(cudaStreamSynchronize(other_cs), "sync second stream release");
+        cuda_check(cudaStreamDestroy(other_cs), "destroy second nonblock stream");
+    }
     // Now writing to slot's last page (pos 47) requires ZERO CoW duplication (exclusive refcount=1)!
     check(shared_kv_prepare_write(*slot_b, 47, 1, (void*) nonblock_cs, err), "slot exclusive write without CoW copy");
     check(arena->free_pages() == 20, "slot write after main_ss release costs 0 extra CoW pages");
@@ -220,6 +331,7 @@ int main() {
 #ifdef STRATA_Q4_OPT
     test_split_head_gpu0();
     test_depth_adaptive_byield_and_main_ss_logic();
+    test_ple_lookahead_t_stability();
     test_main_ss_auto_release_shared_kv_gpu();
     std::printf("PASS: split_head_byield_test (%d checks passed)\n", g_checks);
 #else
