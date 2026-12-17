@@ -257,49 +257,7 @@ SharedKvBinding::~SharedKvBinding() {
     }
 }
 
-void SharedKvTier0Index::put(SharedKvTier0Entry entry) {
-    if (entry.merkle_key64 == 0 || entry.prefix_tokens <= 0 || entry.stages.empty()) return;
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = map_.find(entry.merkle_key64);
-    if (it != map_.end()) {
-        it->second = std::move(entry);
-        return;
-    }
-    if (map_.size() >= max_entries_) {
-        auto victim = map_.begin();
-        for (auto cur = map_.begin(); cur != map_.end(); ++cur) {
-            if (cur->second.last_tick < victim->second.last_tick) victim = cur;
-        }
-        if (victim != map_.end()) map_.erase(victim);
-    }
-    const uint64_t k = entry.merkle_key64;
-    map_.emplace(k, std::move(entry));
-}
-
-bool SharedKvTier0Index::find_copy(uint64_t key64, uint64_t now_tick, SharedKvTier0Entry& out) {
-    if (key64 == 0) return false;
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = map_.find(key64);
-    if (it == map_.end()) return false;
-    it->second.last_tick = now_tick;
-    out = it->second;
-    return true;
-}
-
-void SharedKvTier0Index::erase(uint64_t key64) {
-    std::lock_guard<std::mutex> lk(mu_);
-    map_.erase(key64);
-}
-
-void SharedKvTier0Index::clear() {
-    std::lock_guard<std::mutex> lk(mu_);
-    map_.clear();
-}
-
-size_t SharedKvTier0Index::size() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return map_.size();
-}
+// SharedKvTier0Index methods are defined inline in shared_kv_pool.hpp under STRATA_Q4_OPT.
 
 std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
                                                       int64_t total_cells, int kv_format, bool kv_rot,
