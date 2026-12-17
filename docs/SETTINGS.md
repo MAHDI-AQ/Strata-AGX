@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (909)
+## Switches you can turn on (916)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -81,12 +81,15 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_COLD_TRACE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_CONC_SUBCHUNK` | number | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
 | `STRATA_CONVERSATION_CACHE_DIR` | on / off | NVIDIA and AMD | [README.md](../README.md) |
+| `STRATA_CONV_ADMIT_GDSF` | on / off | NVIDIA and AMD | - |
 | `STRATA_CONV_CACHE_MEM_FLOOR` | on / off | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
 | `STRATA_CONV_CKPT_POOL` | on / off | NVIDIA and AMD | - |
 | `STRATA_CONV_JEMALLOC_PURGE` | on / off | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
 | `STRATA_CONV_MADV_DONTNEED` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_CONV_NOHUGEPAGE` | on / off | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
 | `STRATA_CONV_NO_MLOCK` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
+| `STRATA_CONV_PARK_KEEP_CKPTS` | number | NVIDIA and AMD | - |
+| `STRATA_CONV_RAM_BASE_DEDUP` | on / off | NVIDIA and AMD | - |
 | `STRATA_CONV_RAM_CAP_GIB` | number | NVIDIA and AMD | - |
 | `STRATA_COPY_ENGINE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_COPY_HIP_PRIO` | number | NVIDIA and AMD | - |
@@ -484,12 +487,14 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_NVFP4_DEC_SM120` | on / off | NVIDIA | - |
 | `STRATA_NVME_DELTA_V2` | on / off | NVIDIA and AMD | - |
 | `STRATA_NVME_ENGINE_IDLE_MS` | number | NVIDIA and AMD | - |
+| `STRATA_NVME_FLUSH_MIN_DELTA_TOKENS` | number | NVIDIA and AMD | - |
 | `STRATA_NVME_HYDRATE_PUSH` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_NVME_HYDRATE_THREADS` | number | NVIDIA and AMD | - |
 | `STRATA_NVME_IDLE_FLUSH_MS` | number | NVIDIA and AMD | - |
 | `STRATA_NVME_MAX_FILE_BYTES` | number | NVIDIA and AMD | - |
 | `STRATA_NVME_PERSIST` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_NVME_PERSIST_DIR` | on / off | NVIDIA and AMD | [README.md](../README.md) |
+| `STRATA_NVME_STREAM_HYDRATE` | on / off | NVIDIA and AMD | - |
 | `STRATA_NVME_WRITE_QUEUE_MAX_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_NVME_WRITE_THREADS` | number | NVIDIA and AMD | - |
 | `STRATA_NV_Q4` | on / off | NVIDIA and AMD | [QWEN4_35B.md](QWEN4_35B.md), [DETAILS.md](DETAILS.md) |
@@ -896,6 +901,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SYCL_NO_XMX` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_TLA_ATTN` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYNC_MTP` | on / off | NVIDIA and AMD | - |
+| `STRATA_TBW_HARD_GB_DAY` | number | NVIDIA and AMD | - |
+| `STRATA_TBW_SOFT_GB_DAY` | number | NVIDIA and AMD | - |
 | `STRATA_TEST_BELL_SLEEP_US` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_THP_DISABLE` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md), [AGENTS.md](../AGENTS.md) |
 | `STRATA_TINY_CACHE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |

@@ -9,6 +9,9 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#ifdef STRATA_Q4_OPT
+#include <cmath>
+#endif
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -287,6 +290,81 @@ inline std::vector<ConversationCheckpoint> conversation_checkpoints_prefixing(
     return out;
 }
 
+#ifdef STRATA_Q4_OPT
+inline int conv_park_keep_ckpts() noexcept {
+    const char* v = std::getenv("STRATA_CONV_PARK_KEEP_CKPTS");
+    if (!v || v[0] == '\0') return 0;
+    const int n = std::atoi(v);
+    return n > 0 ? n : 0;
+}
+
+inline bool conv_ram_base_dedup_enabled() noexcept {
+    const char* v = std::getenv("STRATA_CONV_RAM_BASE_DEDUP");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+inline bool conv_admit_gdsf_enabled() noexcept {
+    const char* v = std::getenv("STRATA_CONV_ADMIT_GDSF");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+inline uint64_t nvme_flush_min_delta_tokens() noexcept {
+    const char* v = std::getenv("STRATA_NVME_FLUSH_MIN_DELTA_TOKENS");
+    if (!v || v[0] == '\0') return 0;
+    const long long n = std::atoll(v);
+    return n > 0 ? static_cast<uint64_t>(n) : 0;
+}
+
+/// Select which intermediate checkpoints to keep when parking under STRATA_CONV_PARK_KEEP_CKPTS=N.
+/// N <= 0: keep all. N == 1: live only (0 unpinned checkpoints; explicit pinned checkpoints preserved).
+/// N >= 2: live + root (earliest unpinned) + up to (N-2) deepest unpinned checkpoints + any pinned checkpoints.
+inline std::vector<size_t> select_kept_checkpoint_indices(const std::vector<ConversationCheckpoint>& cps,
+                                                          int keep_total) {
+    std::vector<size_t> out;
+    if (cps.empty()) return out;
+    if (keep_total <= 0) {
+        out.resize(cps.size());
+        for (size_t i = 0; i < cps.size(); ++i) out[i] = i;
+        return out;
+    }
+    std::vector<uint8_t> keep(cps.size(), 0);
+    std::vector<size_t> unpinned;
+    unpinned.reserve(cps.size());
+    for (size_t i = 0; i < cps.size(); ++i) {
+        if (cps[i].pinned) keep[i] = 1;
+        else unpinned.push_back(i);
+    }
+    const size_t unpinned_budget = static_cast<size_t>(std::max(0, keep_total - 1));
+    if (unpinned_budget > 0 && !unpinned.empty()) {
+        std::sort(unpinned.begin(), unpinned.end(), [&](size_t a, size_t b) {
+            if (cps[a].ids.size() != cps[b].ids.size()) return cps[a].ids.size() < cps[b].ids.size();
+            return a < b;
+        });
+        // Always keep root (earliest/smallest unpinned checkpoint) first
+        keep[unpinned.front()] = 1;
+        size_t rem = unpinned_budget - 1;
+        for (size_t k = unpinned.size(); k-- > 1 && rem > 0;) {
+            keep[unpinned[k]] = 1;
+            --rem;
+        }
+    }
+    for (size_t i = 0; i < cps.size(); ++i) {
+        if (keep[i]) out.push_back(i);
+    }
+    return out;
+}
+
+inline void prune_checkpoints_for_park(std::vector<ConversationCheckpoint>& cps, int keep_total) {
+    if (keep_total <= 0 || cps.empty()) return;
+    const auto kept = select_kept_checkpoint_indices(cps, keep_total);
+    if (kept.size() == cps.size()) return;
+    std::vector<ConversationCheckpoint> pruned;
+    pruned.reserve(kept.size());
+    for (size_t idx : kept) pruned.push_back(std::move(cps[idx]));
+    cps = std::move(pruned);
+}
+#endif
+
 struct SavedConversation {
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
@@ -321,6 +399,17 @@ struct SavedConversation {
     bool is_immutable_base = false;
     bool from_nvme = false;
     mutable std::shared_ptr<IoGuard> io_guard;
+#ifdef STRATA_Q4_OPT
+    // Opt-in in-RAM shared-base deduplication (STRATA_CONV_RAM_BASE_DEDUP=1): immutable const base ref
+    // sharing only completed causal QSA KV pages [0 .. base_tokens); GDN/tail states remain 100% private.
+    std::shared_ptr<const SavedConversation> base_ref;
+    int64_t base_tokens = 0;
+    // GDSF admission/eviction & eviction-only flush tracking (STRATA_CONV_ADMIT_GDSF=1 / TbwWriteGovernor).
+    mutable uint32_t gdsf_hits = 1;
+    mutable uint64_t last_active_ms = 0;
+    mutable uint64_t first_dirty_ms = 0;
+    mutable bool evicted_from_ram = false;
+#endif
 
     IoGuard& ensure_io_guard() const {
         if (!io_guard) io_guard = std::make_shared<IoGuard>();
@@ -383,6 +472,87 @@ struct SavedConversation {
         return n;
     }
 };
+
+#ifdef STRATA_Q4_OPT
+/// Deduplicate a mutable child SavedConversation's completed QSA KV prefix pages against an immutable `base`
+/// in RAM while keeping EVERY byte of GDN/conv4/tail/checkpoint state 100% private per child (KL = 0.0).
+inline bool deduplicate_conversation_against_base(SavedConversation& child,
+                                                  const std::shared_ptr<const SavedConversation>& base,
+                                                  bool verify_bytes = true) {
+    if (!base || child.is_immutable_base || base.get() == &child) return false;
+    if (base->live.ids.empty() || base->live.ids.size() > child.live.ids.size()) return false;
+    if (base->geometry != child.geometry || base->layer_lo != child.layer_lo ||
+        base->layer_hi != child.layer_hi || base->cvec != child.cvec) return false;
+#ifdef STRATA_WITH_LOOP
+    if (base->loop_key != child.loop_key) return false;
+#endif
+    if (base->stage_images.size() != child.stage_images.size()) return false;
+    const size_t btok = base->live.ids.size();
+    if (!std::equal(base->live.ids.begin(), base->live.ids.end(), child.live.ids.begin())) return false;
+    // Match image keys strictly below btok
+    size_t bi = 0;
+    for (const auto& img : child.live.imgs) {
+        if (img.start >= static_cast<int64_t>(btok)) continue;
+        if (bi >= base->live.imgs.size() || !(base->live.imgs[bi++] == img)) return false;
+    }
+    if (bi != base->live.imgs.size()) return false;
+
+    int64_t shared_whole_toks = 0;
+    bool any_deduped = false;
+    const size_t n_stages = 1 + child.stage_images.size();
+    for (size_t si = 0; si < n_stages; ++si) {
+        SavedConversation& cs = (si == 0) ? child : child.stage_images[si - 1];
+        const SavedConversation& bs = (si == 0) ? *base : base->stage_images[si - 1];
+        if (cs.geometry != bs.geometry || cs.layer_lo != bs.layer_lo || cs.layer_hi != bs.layer_hi) return false;
+        if (cs.kv.size() != bs.kv.size()) return false;
+        for (size_t l = 0; l < cs.kv.size(); ++l) {
+            ConversationKv& ck = cs.kv[l];
+            const ConversationKv& bk = bs.kv[l];
+            if (ck.format != bk.format || ck.heads != bk.heads || ck.head_dim != bk.head_dim ||
+                ck.page_size != bk.page_size || ck.idx_dim != bk.idx_dim) continue;
+            if (bk.page_size <= 0 || bk.cells <= 0 || ck.cells < bk.cells) continue;
+            // Strictly share only complete pages (< btok) so partial tail page & moving spare pooled row remain private.
+            const int64_t align_toks = std::max<int64_t>(bk.page_size, 4);
+            const int64_t whole_toks = (static_cast<int64_t>(btok) / align_toks) * align_toks;
+            if (whole_toks <= 0 || whole_toks > bk.cells || whole_toks > ck.cells) continue;
+
+            auto try_part = [&](ConversationBuffer& dst_buf, const ConversationBuffer& src_buf, size_t pfx) {
+                if (pfx == 0 || pfx > dst_buf.size() || pfx > src_buf.size()) return;
+                std::shared_ptr<const ConversationBuffer> alias(base, &src_buf);
+                if (dst_buf.deduplicate_prefix_with(std::move(alias), pfx, verify_bytes)) {
+                    any_deduped = true;
+                }
+            };
+            auto cell_pfx = [&](const ConversationBuffer& src_buf) -> size_t {
+                if (src_buf.empty() || (src_buf.size() % static_cast<size_t>(bk.cells)) != 0) return 0;
+                return static_cast<size_t>(whole_toks) * (src_buf.size() / static_cast<size_t>(bk.cells));
+            };
+            try_part(ck.k, bk.k, cell_pfx(bk.k));
+            try_part(ck.v, bk.v, cell_pfx(bk.v));
+            try_part(ck.k_scale, bk.k_scale, cell_pfx(bk.k_scale));
+            try_part(ck.v_scale, bk.v_scale, cell_pfx(bk.v_scale));
+            if (bk.pooled_rows > 0 && bk.idx_dim > 0 && !bk.pooled.empty() &&
+                (bk.pooled.size() % static_cast<size_t>(bk.pooled_rows)) == 0) {
+                const size_t row_bytes = bk.pooled.size() / static_cast<size_t>(bk.pooled_rows);
+                const int64_t complete_rows = std::min<int64_t>(whole_toks / align_toks,
+                                                                std::max<int64_t>(0, bk.pooled_rows - 1));
+                if (complete_rows > 0) {
+                    try_part(ck.pooled, bk.pooled, static_cast<size_t>(complete_rows) * row_bytes);
+                }
+            }
+            if (shared_whole_toks == 0 || whole_toks < shared_whole_toks) shared_whole_toks = whole_toks;
+        }
+    }
+    if (any_deduped) {
+        child.base_ref = base;
+        child.base_tokens = shared_whole_toks;
+        if (child.parent_base_key.empty() && !base->nvme_key.empty()) {
+            child.parent_base_key = base->nvme_key;
+        }
+    }
+    return any_deduped;
+}
+#endif
 
 /// `c` holds the state `ids` (with `images`) describes, or a continuation of it: its tokens start with `ids` and
 /// its pictures below ids.size() are exactly `images`.  What an idle batch slot holds is then parked already (or
@@ -576,6 +746,15 @@ public:
             consider(e.live, true);
             for (const auto& c : e.checkpoints) consider(c, false);
         }
+#ifdef STRATA_Q4_OPT
+        if (best.tokens > 0 && best.index < entries_.size() && gdsf_active()) {
+            const auto& hit_e = *entries_[best.index];
+            const uint32_t est = cms_touch_entry(hit_e);
+            if (est > hit_e.gdsf_hits) hit_e.gdsf_hits = est;
+            else if (hit_e.gdsf_hits < UINT32_MAX) ++hit_e.gdsf_hits;
+            hit_e.last_active_ms = SavedConversation::steady_ms_now();
+        }
+#endif
         return best;
     }
 
@@ -668,11 +847,27 @@ public:
     }
     std::vector<std::shared_ptr<SavedConversation>> dirty_nvme_entries(size_t min_tokens = 512) const {
         std::vector<std::shared_ptr<SavedConversation>> out;
+#ifdef STRATA_Q4_OPT
+        const uint64_t min_delta = nvme_flush_min_delta_tokens();
+        const uint64_t now_ms = min_delta > 0 ? SavedConversation::steady_ms_now() : 0;
+        constexpr uint64_t kMaxIdleDirtyAgeMs = 300000ULL;
+#endif
         for (const auto& ep : entries_) {
             if (!ep || ep->is_immutable_base || ep->nvme_key.empty() || ep->live.ids.size() < min_tokens) continue;
             const uint64_t clean = ep->io_guard
                 ? ep->io_guard->nvme_clean_seq.load(std::memory_order_acquire) : 0;
+#ifdef STRATA_Q4_OPT
+            if (clean < ep->live.ids.size()) {
+                if (min_delta > 0 && clean > 0) {
+                    const uint64_t delta = ep->live.ids.size() - clean;
+                    if (ep->first_dirty_ms == 0) ep->first_dirty_ms = now_ms;
+                    if (delta < min_delta && (now_ms - ep->first_dirty_ms) < kMaxIdleDirtyAgeMs) continue;
+                }
+                out.push_back(ep);
+            }
+#else
             if (clean < ep->live.ids.size()) out.push_back(ep);
+#endif
         }
         return out;
     }
@@ -704,9 +899,16 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+#ifdef STRATA_Q4_OPT
+        const size_t base_bytes = total_immutable_base_bytes();
+        auto stays = [&](size_t i) {
+            return stays_for(i, /*incoming_is_base=*/false, /*incoming_one_hit_giant=*/false, base_bytes);
+        };
+#else
         auto stays = [&](size_t i) {
             return entries_[i]->pinned() || entries_[i]->admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_);
         };
+#endif
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
@@ -752,6 +954,12 @@ public:
     }
     /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
     size_t oldest_evictable_bytes() const {
+#ifdef STRATA_Q4_OPT
+        if (gdsf_active()) {
+            const size_t pick = select_victim_index(nullptr, /*incoming_is_base=*/false, /*incoming_one_hit_giant=*/false);
+            return pick == SIZE_MAX ? 0 : entries_[pick]->bytes();
+        }
+#endif
         for (size_t i = 0; i < entries_.size(); ++i)
             if (!entries_[i]->pinned() && !entries_[i]->admission_pinned() && !(guarded_ != 0 && serials_[i] == guarded_))
                 return entries_[i]->bytes();
@@ -762,6 +970,15 @@ public:
     /// evicts nothing when even all of it would leave the park short.
     size_t evictable_bytes() const {
         size_t n = 0;
+#ifdef STRATA_Q4_OPT
+        if (gdsf_active()) {
+            const size_t base_bytes = total_immutable_base_bytes();
+            for (size_t i = 0; i < entries_.size(); ++i)
+                if (!stays_for(i, /*incoming_is_base=*/false, /*incoming_one_hit_giant=*/false, base_bytes))
+                    n += entries_[i]->bytes();
+            return n;
+        }
+#endif
         for (size_t i = 0; i < entries_.size(); ++i)
             if (!entries_[i]->pinned() && !entries_[i]->admission_pinned() && !(guarded_ != 0 && serials_[i] == guarded_))
                 n += entries_[i]->bytes();
@@ -830,6 +1047,9 @@ public:
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = *entries_[i];
             if (&e == skip) { ++i; continue; }
+#ifdef STRATA_Q4_OPT
+            if (e.is_immutable_base && (gdsf_active() || ram_base_dedup_active())) { ++i; continue; }
+#endif
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
@@ -937,6 +1157,154 @@ public:
     // #9486 + #9703: Transactional put() — drop superseded entries and validate non-evictable headroom FIRST
     // (zero allocations on ordinary refusal), then complete all fallible allocations (shared_ptr + deque pushes)
     // BEFORE evicting any non-superseded victims so std::bad_alloc never desyncs entries_/serials_ or loses entries.
+#ifdef STRATA_Q4_OPT
+    void set_gdsf_enabled_for_test(bool on) { gdsf_override_ = on ? 1 : 0; }
+    void set_ram_base_dedup_for_test(bool on) { ram_base_dedup_override_ = on ? 1 : 0; }
+    void set_gdsf_giant_threshold_bytes(size_t b) { gdsf_giant_threshold_bytes_ = b; }
+    void set_gdsf_base_partition_pct(size_t pct) { gdsf_base_partition_pct_ = std::min<size_t>(pct, 90); }
+    void set_gdsf_probation_pct(size_t pct) { gdsf_probation_pct_ = std::min<size_t>(pct, 90); }
+    uint64_t gdsf_giant_rejects() const noexcept { return gdsf_giant_rejects_; }
+
+    bool gdsf_active() const noexcept {
+        if (gdsf_override_ >= 0) return gdsf_override_ != 0;
+        return conv_admit_gdsf_enabled();
+    }
+    bool ram_base_dedup_active() const noexcept {
+        if (ram_base_dedup_override_ >= 0) return ram_base_dedup_override_ != 0;
+        return conv_ram_base_dedup_enabled();
+    }
+
+    bool can_admit_beside_fixed(size_t n, size_t held, bool incoming_is_base = false,
+                                bool incoming_one_hit_giant = false) {
+        const size_t base_bytes = total_immutable_base_bytes();
+        if (gdsf_active() && incoming_one_hit_giant) {
+            const size_t prob_cap = (budget_ * gdsf_probation_pct_) / 100;
+            const bool needs_evict = (entries_.size() >= slots_ || bytes() + held + n > budget_);
+            if (needs_evict && n > prob_cap) {
+                ++gdsf_giant_rejects_;
+                return false;
+            }
+        }
+        size_t kept = 0, kept_bytes = 0;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (stays_for(i, incoming_is_base, incoming_one_hit_giant, base_bytes)) {
+                ++kept; kept_bytes += entries_[i]->bytes();
+            }
+        if (kept >= slots_ || kept_bytes > budget_ - held - n) {
+            if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) guard_blocked_ = true;
+            if (gdsf_active() && incoming_one_hit_giant) ++gdsf_giant_rejects_;
+            return false;
+        }
+        return true;
+    }
+    bool put(SavedConversation&& image, size_t held = 0, uint64_t* serial_out = nullptr) {
+        if (ram_base_dedup_active() && !image.is_immutable_base && !image.base_ref) {
+            try_deduplicate_against_cached_bases(image);
+        }
+        const size_t n = image.bytes();
+        if (!enabled() || held > budget_ || n > budget_ - held) return false;
+        uint32_t incoming_hits = image.gdsf_hits;
+        if (gdsf_active()) {
+            const uint32_t est = cms_peek_entry(image) + 1u;
+            incoming_hits = std::max<uint32_t>(image.gdsf_hits, est);
+        }
+        const bool one_hit_giant = gdsf_active() && !image.is_immutable_base &&
+                                   n > gdsf_giant_threshold_bytes_ && incoming_hits < 2u;
+        if (one_hit_giant && !can_admit_beside_fixed(n, held, false, true)) return false;
+        if (!image.is_immutable_base) {
+#ifdef STRATA_WITH_LOOP
+            drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_key);
+#else
+            drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+#endif
+        }
+        if (!can_admit_beside_fixed(n, held, image.is_immutable_base, one_hit_giant)) return false;
+        if (gdsf_active()) {
+            const uint32_t recorded = cms_touch_entry(image);
+            image.gdsf_hits = std::max<uint32_t>(image.gdsf_hits, recorded);
+            image.last_active_ms = SavedConversation::steady_ms_now();
+            image.evicted_from_ram = false;
+        }
+        auto ptr = std::make_shared<SavedConversation>(std::move(image));
+        try {
+            if (!commit_shared_transactional(ptr, n, held, serial_out, /*already_dropped=*/true,
+                                             ptr->is_immutable_base, one_hit_giant)) {
+                image = std::move(*ptr);
+                return false;
+            }
+            return true;
+        } catch (...) {
+            image = std::move(*ptr);
+            throw;
+        }
+    }
+    bool put_shared(std::shared_ptr<SavedConversation> ptr, size_t held = 0, uint64_t* serial_out = nullptr) {
+        if (!ptr) return false;
+        if (ram_base_dedup_active() && !ptr->is_immutable_base && !ptr->base_ref && !ptr->pending && (!ptr->io_guard || ptr->io_guard->io_refcount.load(std::memory_order_acquire) == 0)) {
+            try_deduplicate_against_cached_bases(*ptr);
+        }
+        const size_t n = ptr->bytes();
+        if (!enabled() || held > budget_ || n > budget_ - held) return false;
+        uint32_t incoming_hits = ptr->gdsf_hits;
+        if (gdsf_active()) {
+            const uint32_t est = cms_peek_entry(*ptr) + 1u;
+            incoming_hits = std::max<uint32_t>(ptr->gdsf_hits, est);
+        }
+        const bool one_hit_giant = gdsf_active() && !ptr->is_immutable_base &&
+                                   n > gdsf_giant_threshold_bytes_ && incoming_hits < 2u;
+        if (one_hit_giant && !can_admit_beside_fixed(n, held, false, true)) return false;
+        if (!ptr->is_immutable_base) {
+#ifdef STRATA_WITH_LOOP
+            drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec, nullptr, ptr->loop_key, ptr.get());
+#else
+            drop_superseded(ptr->live.ids, ptr->live.imgs, ptr->checkpoints, ptr->cvec, nullptr, ptr.get());
+#endif
+        }
+        if (!can_admit_beside_fixed(n, held, ptr->is_immutable_base, one_hit_giant)) return false;
+        if (gdsf_active()) {
+            const uint32_t recorded = cms_touch_entry(*ptr);
+            ptr->gdsf_hits = std::max<uint32_t>(ptr->gdsf_hits, recorded);
+            ptr->last_active_ms = SavedConversation::steady_ms_now();
+            ptr->evicted_from_ram = false;
+        }
+        const bool is_base = ptr->is_immutable_base;
+        return commit_shared_transactional(std::move(ptr), n, held, serial_out, /*already_dropped=*/true,
+                                           is_base, one_hit_giant);
+    }
+    bool commit_shared_transactional(std::shared_ptr<SavedConversation> ptr, size_t n, size_t held,
+                                     uint64_t* serial_out, bool already_dropped,
+                                     bool incoming_is_base = false, bool incoming_one_hit_giant = false) {
+        (void) already_dropped;
+        const uint64_t ser = next_serial_;
+        serials_.push_back(ser);
+        try {
+            entries_.push_back(ptr);
+        } catch (...) {
+            serials_.pop_back();
+            throw;
+        }
+        const SavedConversation* self_ptr = ptr.get();
+        try {
+            trim_pool(held + n);
+        } catch (...) {
+            entries_.pop_back();
+            serials_.pop_back();
+            throw;
+        }
+        if (bytes() > budget_ - held - n) reuse_ = {};
+        while (entries_.size() > 1 && ((entries_.size() - 1) >= slots_ || bytes_ > budget_ - held - n)) {
+            if (!drop_oldest_excluding(self_ptr, incoming_is_base, incoming_one_hit_giant)) {
+                entries_.pop_back();
+                serials_.pop_back();
+                return false;
+            }
+        }
+        ++next_serial_;
+        bytes_ += n;
+        if (serial_out) *serial_out = ser;
+        return true;
+    }
+#else
     bool can_admit_beside_fixed(size_t n, size_t held) {
         auto stays = [&](size_t i) {
             return entries_[i]->pinned() || entries_[i]->admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_);
@@ -1019,6 +1387,7 @@ public:
         if (serial_out) *serial_out = ser;
         return true;
     }
+#endif
 
     // Exchange publication must finish every fallible step before removing old entries.
     bool put_exchanged(SavedConversation&& image, size_t held = 0) {
@@ -1057,6 +1426,186 @@ private:
         const size_t total = bytes() + pool_->idle_bytes();
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
+#ifdef STRATA_Q4_OPT
+    static uint64_t cms_hash_entry(const SavedConversation& e) noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        if (!e.nvme_key.empty()) {
+            for (unsigned char c : e.nvme_key) { h ^= c; h *= 1099511628211ULL; }
+            return h;
+        }
+        const size_t n = std::min<size_t>(e.live.ids.size(), 64);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t v = static_cast<uint32_t>(e.live.ids[i]);
+            for (int b = 0; b < 4; ++b) { h ^= (v & 0xFFu); h *= 1099511628211ULL; v >>= 8; }
+        }
+        h ^= static_cast<uint64_t>(e.is_immutable_base ? 0x9E3779B97F4A7C15ULL : 0ULL);
+        return h;
+    }
+    uint32_t cms_peek_entry(const SavedConversation& e) const noexcept {
+        const uint64_t h = cms_hash_entry(e);
+        uint32_t mn = 15u;
+        for (size_t r = 0; r < 4; ++r) {
+            const uint64_t mix = h ^ (0x9E3779B97F4A7C15ULL * (r + 1));
+            const size_t col = static_cast<size_t>((mix ^ (mix >> 33)) & 1023ULL);
+            const uint8_t byte = cms_nibbles_[r][col >> 1];
+            const uint32_t val = (col & 1) ? static_cast<uint32_t>(byte >> 4) : static_cast<uint32_t>(byte & 0xFu);
+            if (val < mn) mn = val;
+        }
+        return mn;
+    }
+    uint32_t cms_touch_entry(const SavedConversation& e) const noexcept {
+        if (++cms_ops_ >= 4096u) {
+            cms_ops_ = 0;
+            for (auto& row : cms_nibbles_) {
+                for (uint8_t& b : row) {
+                    const uint8_t lo = static_cast<uint8_t>((b & 0x0Fu) >> 1);
+                    const uint8_t hi = static_cast<uint8_t>(((b >> 4) & 0x0Fu) >> 1);
+                    b = static_cast<uint8_t>((hi << 4) | lo);
+                }
+            }
+        }
+        const uint64_t h = cms_hash_entry(e);
+        uint32_t mn = 15u;
+        for (size_t r = 0; r < 4; ++r) {
+            const uint64_t mix = h ^ (0x9E3779B97F4A7C15ULL * (r + 1));
+            const size_t col = static_cast<size_t>((mix ^ (mix >> 33)) & 1023ULL);
+            uint8_t& byte = cms_nibbles_[r][col >> 1];
+            uint32_t val = (col & 1) ? static_cast<uint32_t>(byte >> 4) : static_cast<uint32_t>(byte & 0xFu);
+            if (val < 15u) ++val;
+            if (col & 1) byte = static_cast<uint8_t>((byte & 0x0Fu) | (val << 4));
+            else byte = static_cast<uint8_t>((byte & 0xF0u) | (val & 0x0Fu));
+            if (val < mn) mn = val;
+        }
+        return mn;
+    }
+    size_t total_immutable_base_bytes(const SavedConversation* skip = nullptr) const noexcept {
+        size_t n = 0;
+        for (const auto& ep : entries_) {
+            if (ep && ep.get() != skip && ep->is_immutable_base) n += ep->bytes();
+        }
+        return n;
+    }
+    bool stays_for(size_t i, bool incoming_is_base, bool incoming_one_hit_giant, size_t base_bytes_total) const noexcept {
+        const auto& e = *entries_[i];
+        if (e.pinned() || e.admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_)) return true;
+        if (!gdsf_active()) return false;
+        const size_t base_cap = (budget_ * gdsf_base_partition_pct_) / 100;
+        if (e.is_immutable_base) {
+            if (incoming_one_hit_giant) return true;
+            if (!incoming_is_base && base_bytes_total <= base_cap) return true;
+        }
+        if (incoming_one_hit_giant && e.gdsf_hits >= 2u) return true;
+        return false;
+    }
+    double gdsf_keep_score(size_t i, uint64_t now_ms) const noexcept {
+        const auto& ep = entries_[i];
+        const auto& e = *ep;
+        const double fanout = e.is_immutable_base
+            ? (4.0 * static_cast<double>(std::max<long>(1L, ep.use_count())))
+            : 1.0;
+        const double hits = static_cast<double>(std::max<uint32_t>(1u, e.gdsf_hits));
+        const double toks = static_cast<double>(std::max<size_t>(1u, e.live.ids.size()));
+        const double sz = static_cast<double>(std::max<size_t>(1u, e.bytes()));
+        const double age_s = (now_ms > e.last_active_ms && e.last_active_ms > 0)
+            ? static_cast<double>(now_ms - e.last_active_ms) / 1000.0
+            : 0.0;
+        const double decay = std::exp2(-age_s / 1800.0);
+        return (fanout * (1.0 + std::log2(1.0 + hits)) * toks / sz) * decay;
+    }
+    size_t select_victim_index(const SavedConversation* skip, bool incoming_is_base,
+                               bool incoming_one_hit_giant) const noexcept {
+        const size_t base_bytes = total_immutable_base_bytes(skip);
+        if (!gdsf_active()) {
+            size_t pick = SIZE_MAX;
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (entries_[i].get() == skip) continue;
+                if (entries_[i]->pinned() || entries_[i]->admission_pinned() ||
+                    (guarded_ != 0 && serials_[i] == guarded_)) continue;
+                if (pick == SIZE_MAX) pick = i;
+                if (!shared_sink_) break;
+                const bool clean = entries_[i]->nvme_key.empty() ||
+                    (entries_[i]->io_guard &&
+                     entries_[i]->io_guard->nvme_clean_seq.load(std::memory_order_acquire) >= entries_[i]->live.ids.size());
+                if (clean) { pick = i; break; }
+            }
+            return pick;
+        }
+        const uint64_t now_ms = SavedConversation::steady_ms_now();
+        size_t best_clean = SIZE_MAX, best_any = SIZE_MAX;
+        double best_clean_score = 0.0, best_any_score = 0.0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].get() == skip) continue;
+            if (stays_for(i, incoming_is_base, incoming_one_hit_giant, base_bytes)) continue;
+            const double sc = gdsf_keep_score(i, now_ms);
+            if (best_any == SIZE_MAX || sc < best_any_score) {
+                best_any = i;
+                best_any_score = sc;
+            }
+            if (shared_sink_) {
+                const bool clean = entries_[i]->nvme_key.empty() ||
+                    (entries_[i]->io_guard &&
+                     entries_[i]->io_guard->nvme_clean_seq.load(std::memory_order_acquire) >= entries_[i]->live.ids.size());
+                if (clean && (best_clean == SIZE_MAX || sc < best_clean_score)) {
+                    best_clean = i;
+                    best_clean_score = sc;
+                }
+            }
+        }
+        return (shared_sink_ && best_clean != SIZE_MAX) ? best_clean : best_any;
+    }
+    void try_deduplicate_against_cached_bases(SavedConversation& child) const {
+        if (child.is_immutable_base || child.base_ref || child.live.ids.empty()) return;
+        std::shared_ptr<const SavedConversation> best_base;
+        size_t best_len = 0;
+        if (!child.parent_base_key.empty()) {
+            for (size_t i = entries_.size(); i-- > 0;) {
+                const auto& ep = entries_[i];
+                if (ep && ep->is_immutable_base && ep->nvme_key == child.parent_base_key &&
+                    ep->live.ids.size() <= child.live.ids.size()) {
+                    best_base = ep;
+                    best_len = ep->live.ids.size();
+                    break;
+                }
+            }
+        }
+        if (!best_base) {
+            for (size_t i = entries_.size(); i-- > 0;) {
+                const auto& ep = entries_[i];
+                if (!ep || !ep->is_immutable_base) continue;
+                const size_t btok = ep->live.ids.size();
+                if (btok <= best_len || btok > child.live.ids.size()) continue;
+                if (ep->geometry != child.geometry || ep->layer_lo != child.layer_lo ||
+                    ep->layer_hi != child.layer_hi || ep->cvec != child.cvec) continue;
+                if (std::equal(ep->live.ids.begin(), ep->live.ids.end(), child.live.ids.begin())) {
+                    best_base = ep;
+                    best_len = btok;
+                }
+            }
+        }
+        if (best_base) {
+            (void) deduplicate_conversation_against_base(child, best_base, /*verify_bytes=*/true);
+        }
+    }
+    bool drop_oldest() { return drop_oldest_excluding(nullptr, false, false); }
+    bool drop_oldest_excluding(const SavedConversation* skip, bool incoming_is_base = false,
+                               bool incoming_one_hit_giant = false) {
+        const size_t pick = select_victim_index(skip, incoming_is_base, incoming_one_hit_giant);
+        if (pick == SIZE_MAX) return false;
+        std::shared_ptr<SavedConversation> victim = std::move(entries_[pick]);
+        bytes_ -= victim->bytes();
+        if (!victim->nvme_key.empty()) record_evicted_key(victim->nvme_key);
+        erase(pick);
+        ++evictions_;
+        victim->evicted_from_ram = true;
+        if (shared_sink_) {
+            shared_sink_(std::move(victim));
+        } else if (sink_) {
+            victim->wait_io_idle(true);
+            sink_(std::move(*victim));   // (its RAM is freed when the sink is done with it)
+        }
+        return true;
+    }
+#else
     bool drop_oldest() { return drop_oldest_excluding(nullptr); }
     // evict_oldest() without handing the memory back (make_room's loop)
     bool drop_oldest_excluding(const SavedConversation* skip) {
@@ -1087,6 +1636,7 @@ private:
         }
         return true;
     }
+#endif
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
@@ -1107,6 +1657,16 @@ private:
     std::function<void(SavedConversation&&)> sink_;
     std::function<void(std::shared_ptr<SavedConversation>)> shared_sink_;
     std::vector<std::string> evicted_keys_;   // P2: where an evicted conversation goes (set_evict_sink)
+#ifdef STRATA_Q4_OPT
+    mutable std::array<std::array<uint8_t, 512>, 4> cms_nibbles_{};
+    mutable uint32_t cms_ops_ = 0;
+    int gdsf_override_ = -1;
+    int ram_base_dedup_override_ = -1;
+    size_t gdsf_giant_threshold_bytes_ = size_t(1536) << 20;  // 1.5 GiB one-hit giant filter
+    size_t gdsf_base_partition_pct_ = 30;                     // 30% protected immutable base partition
+    size_t gdsf_probation_pct_ = 15;                          // 15% probation cap for one-hit giants
+    uint64_t gdsf_giant_rejects_ = 0;
+#endif
 };
 
 } // namespace strata::core

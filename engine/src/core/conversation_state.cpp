@@ -1092,6 +1092,27 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     size_t ids = 0, images = 0, checkpoints = 0, layers = 0, tails = 0, dead = 0, positions = 0;
     const auto qsa = (uint64_t) owned_qsa(ss);
+#ifdef STRATA_Q4_OPT
+    const int keep_ckpts = conv_park_keep_ckpts();
+    const auto kept_idx = keep_ckpts > 0 ? select_kept_checkpoint_indices(view.checkpoints, keep_ckpts)
+                                         : std::vector<size_t>{};
+    const size_t n_kept_ckpts = keep_ckpts > 0 ? kept_idx.size() : view.checkpoints.size();
+    if (!product(ids, {view.ids.size(), sizeof(int32_t)}) ||
+        !product(images, {view.images.size(), sizeof(ConversationImageKey)}) ||
+        !product(checkpoints, {n_kept_ckpts, sizeof(ConversationCheckpoint)}) ||
+        !product(layers, {qsa + (draft ? 1 : 0), sizeof(ConversationKv)}) ||
+        !product(tails, {qsa, z.tail}) || !product(dead, {qsa, z.dead}) ||
+        !product(positions, {qsa, z.block_pos})) return fail(error, "snapshot metadata byte count overflow");
+    for (size_t n : {ids, images, checkpoints, layers, tails, dead, positions, z.gdn, ss.ple_hist ? z.ple : 0})
+        if (!add(bytes, n)) return fail(error, "snapshot byte count overflow");
+    if (keep_ckpts > 0) {
+        for (size_t idx : kept_idx)
+            if (!metadata_bytes(view.checkpoints[idx], bytes)) return fail(error, "checkpoint byte count overflow");
+    } else {
+        for (const auto& c : view.checkpoints)
+            if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
+    }
+#else
     if (!product(ids, {view.ids.size(), sizeof(int32_t)}) ||
         !product(images, {view.images.size(), sizeof(ConversationImageKey)}) ||
         !product(checkpoints, {view.checkpoints.size(), sizeof(ConversationCheckpoint)}) ||
@@ -1102,6 +1123,7 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
         if (!add(bytes, n)) return fail(error, "snapshot byte count overflow");
     for (const auto& c : view.checkpoints)
         if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
+#endif
     const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
     for (uint64_t i = 0; i < qsa + (draft ? 1 : 0); ++i) {
         const auto& st = i == qsa ? *draft : owned(ss, (size_t) i);
@@ -1177,6 +1199,42 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     captured.live.ids = view.ids; captured.live.imgs = view.images;
     const auto p1 = now();
     const long cf0 = ptr ? conversation_trace::thread_minflt() : 0;
+#ifdef STRATA_Q4_OPT
+    captured.cvec = view.cvec;
+#ifdef STRATA_WITH_LOOP
+    captured.loop_key = view.loop_key;
+#endif
+    const int keep_ckpts = conv_park_keep_ckpts();
+    if (keep_ckpts > 0) {
+        const auto kept_idx = select_kept_checkpoint_indices(view.checkpoints, keep_ckpts);
+        captured.checkpoints.reserve(kept_idx.size());
+        for (size_t idx : kept_idx) {
+            const auto& c = view.checkpoints[idx];
+            conversation_checkpoint_join(c.gdn.data());
+            if (storage != nullptr && !storage->empty()) {
+                captured.checkpoints.push_back(std::move(storage->back()));
+                storage->pop_back();
+                conversation_detail::copy_checkpoint_into(captured.checkpoints.back(), c);
+            } else {
+                captured.checkpoints.push_back(conversation_detail::copy_checkpoint_beating(c));
+            }
+        }
+    } else {
+        captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
+    }
+    const long ck_faults = ptr ? conversation_trace::thread_minflt() - cf0 : 0;
+    if (ptr)
+        for (const auto& c : captured.checkpoints)
+            std::fprintf(stderr, "strata parktrace: ckpt copy gdn %zu MB at %p (%s)\n", c.gdn.size() >> 20,
+                         (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
+    if (moved != nullptr) {
+        for (auto& c : *moved) {
+            conversation_checkpoint_join(c.gdn.data());
+            captured.checkpoints.push_back(std::move(c));
+        }
+        if (keep_ckpts > 0) prune_checkpoints_for_park(captured.checkpoints, keep_ckpts);
+    }
+#else
 #ifdef STRATA_WITH_LOOP
     captured.cvec = view.cvec; captured.loop_key = view.loop_key;
     captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
@@ -1193,6 +1251,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
             conversation_checkpoint_join(c.gdn.data());
             captured.checkpoints.push_back(std::move(c));
         }
+#endif
     const auto p2 = now();
     int64_t unchanged = reuse.kv.empty() ? 0 : reuse.unchanged_tokens;
     captured.kv = std::move(reuse.kv);
@@ -1327,11 +1386,30 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
     captured.live.ids = view.ids; captured.live.imgs = view.images;
+#ifdef STRATA_Q4_OPT
+    captured.cvec = view.cvec;
+#ifdef STRATA_WITH_LOOP
+    captured.loop_key = view.loop_key;
+#endif
+    const int keep_ckpts = conv_park_keep_ckpts();
+    if (keep_ckpts > 0) {
+        const auto kept_idx = select_kept_checkpoint_indices(view.checkpoints, keep_ckpts);
+        captured.checkpoints.reserve(kept_idx.size());
+        for (size_t idx : kept_idx) {
+            const auto& c = view.checkpoints[idx];
+            conversation_checkpoint_join(c.gdn.data());
+            captured.checkpoints.push_back(conversation_detail::copy_checkpoint_beating(c));
+        }
+    } else {
+        captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+    }
+#else
 #ifdef STRATA_WITH_LOOP
     captured.cvec = view.cvec; captured.loop_key = view.loop_key;
     captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
 #else
     captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+#endif
 #endif
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     // STRATA_CKPT_ASYNC: the caller writes `meta` to the session file at once, so the running state's copy lands first
@@ -1478,7 +1556,24 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
 #endif
         captured.live.ids = conversation_detail::copy_beating(active.ids);
         captured.live.imgs = conversation_detail::copy_beating(active.images);
+#ifdef STRATA_Q4_OPT
+        {
+            const int keep_ckpts = conv_park_keep_ckpts();
+            if (keep_ckpts > 0) {
+                const auto kept_idx = select_kept_checkpoint_indices(active.checkpoints, keep_ckpts);
+                captured.checkpoints.reserve(kept_idx.size());
+                for (size_t idx : kept_idx) {
+                    const auto& c = active.checkpoints[idx];
+                    conversation_checkpoint_join(c.gdn.data());
+                    captured.checkpoints.push_back(conversation_detail::copy_checkpoint_beating(c));
+                }
+            } else {
+                captured.checkpoints = conversation_detail::copy_checkpoints_beating(active.checkpoints);
+            }
+        }
+#else
         captured.checkpoints = conversation_detail::copy_checkpoints_beating(active.checkpoints);
+#endif
         bool staged = false;
         if (!checkpoint_save(captured.live, ss, g, error, staged) || staged) {
             if (staged) conversation_checkpoint_join(captured.live.gdn.data());
