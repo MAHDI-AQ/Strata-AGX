@@ -1,10 +1,10 @@
-// include/strata/program/piped_spec_cascade.hpp - opt-in Qwen4 P1+P3 piped speculation cascade.
+// include/strata/program/piped_spec_cascade.hpp - opt-in Qwen4 piped speculation cascade.
 //
 // Pure, deterministic planner for:
-//   - P1: Confidence-gated ragged Piped-Suffix (STRATA_PIPED_LOOKUP / STRATA_PIPED_SUFFIX)
-//         packing ragged sum(T_s) <= group_cap (never rectangular-padding non-matching slots)
-//         and full-group SAM blk.40 GPU launch skip.
-//   - P3: Concurrency-adaptive piped MTP / SAM depth (STRATA_PIPED_MTP_ADAPTIVE_DEPTH):
+//   - Confidence-gated ragged Piped-Suffix (STRATA_PIPED_LOOKUP / STRATA_PIPED_SUFFIX)
+//     packing ragged sum(T_s) <= group_cap (never rectangular-padding non-matching slots)
+//     and KV-preserving full-group SAM blk.40 draft-skip scheduling.
+//   - Concurrency-adaptive piped MTP / SAM depth (STRATA_PIPED_MTP_ADAPTIVE_DEPTH):
 //           c_active <= 4  -> pm_drafts = 3 (T=4), sam_k_suf = 5 (T=6)
 //           c_active = 5..8 -> pm_drafts = 2 (T=3), sam_k_suf = 4 (T=5)
 //           c_active >= 9  -> pm_drafts = 1 (T=2), sam_k_suf = 3 (T=4)
@@ -13,6 +13,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::program::piped_spec {
@@ -217,6 +218,78 @@ inline bool should_skip_group_blk40(const RaggedSlotInput* in,
         ++confident_sam;
     }
     return active_decode > 0 && need_drafts > 0 && confident_sam == need_drafts;
+}
+
+/// Return true iff every active slot in a skipped group has a valid accepted row count
+/// `1 <= keep <= drafter_max_t`, so KV-only `record_front` catch-up can populate every accepted
+/// `blk.40` KV cell without leaving unwritten holes or exceeding the drafter's row capacity.
+inline bool can_kv_catchup_group(const int* keep_rows,
+                                 const bool* active,
+                                 const int* drafter_max_t,
+                                 int n_slots) {
+    int n_act = 0;
+    for (int i = 0; i < n_slots; ++i) {
+        if (!active[i]) continue;
+        ++n_act;
+        if (keep_rows[i] < 1 || keep_rows[i] > drafter_max_t[i]) return false;
+    }
+    return n_act > 0;
+}
+
+/// Cap STRATA_SLOT_READ_WIDE / STRATA_SLOT_READ_AHEAD rows strictly by the per-slot drafter
+/// capacity (`pm_drafter_rows() <= kVerifyNarrowT`) so `slot_mtp_rows[b]` and `MtpDrafter::max_t_`
+/// can never overflow even when ragged/adaptive packing widens `group_cap` to 16.
+inline int wide_slot_read_cap(int group_cap, int drafter_rows) {
+    return std::max(1, std::min(group_cap, drafter_rows));
+}
+
+enum class BadmitSamReuseAction {
+    kResetAndRebuild = 0,
+    kReusePrefix = 1,
+    kTruncateToPfx = 2,
+};
+
+/// Reconcile a slot's SuffixDrafter history `h[0..h_len)` with a BADMIT prompt `all[0..n_all)`
+/// whose matched KV prefix length is `pfx`. Handles both forward continuation (`h_len <= n_all`
+/// with exact match) and multi-turn checkpoint rewinds where `pfx < h_len <= n_all` (for example
+/// stripping Turn 1 thinking tokens before appending a longer Turn 2 prompt) via `truncate_to(pfx)`.
+template <typename AllT, typename HashStepFn>
+inline BadmitSamReuseAction plan_badmit_sam_reuse(bool sam_528k,
+                                                  bool sfx_epoch,
+                                                  const int32_t* h,
+                                                  size_t h_len,
+                                                  const AllT* all,
+                                                  size_t n_all,
+                                                  size_t pfx,
+                                                  uint64_t sx_hash64,
+                                                  uint64_t slot_ids_hash64,
+                                                  HashStepFn step_hash64) {
+    bool reuse = false;
+    if (h_len > 0 && h_len <= n_all) {
+        if (sfx_epoch || sam_528k) {
+            if (h_len == pfx && sx_hash64 == slot_ids_hash64) {
+                reuse = true;
+            } else {
+                uint64_t th = 0;
+                for (size_t hi = 0; hi < h_len; ++hi) th = step_hash64(th, (int32_t) all[hi]);
+                reuse = (th == sx_hash64);
+            }
+        } else {
+            reuse = true;
+            for (size_t hi = 0; hi < h_len; ++hi) {
+                if (h[hi] != (int32_t) all[hi]) { reuse = false; break; }
+            }
+        }
+    }
+    if (reuse) return BadmitSamReuseAction::kReusePrefix;
+    if (sam_528k && pfx > 0 && h_len > pfx && pfx <= n_all) {
+        bool pfx_ok = true;
+        for (size_t hi = 0; hi < pfx; ++hi) {
+            if (h[hi] != (int32_t) all[hi]) { pfx_ok = false; break; }
+        }
+        if (pfx_ok) return BadmitSamReuseAction::kTruncateToPfx;
+    }
+    return BadmitSamReuseAction::kResetAndRebuild;
 }
 
 }  // namespace strata::program::piped_spec

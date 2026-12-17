@@ -62109,13 +62109,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 9591,
+     "line": 9594,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/spec/suffix_drafter.cpp",
-     "line": 2027,
+     "line": 2054,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77217,7 +77217,7 @@
    "last_date": "2026-12-14",
    "status": "opt-in",
    "owner": "",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap \u2014 producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap — producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -93225,7 +93225,7 @@
    "reads": [
     {
      "file": "engine/src/spec/suffix_drafter.cpp",
-     "line": 2026,
+     "line": 2053,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

@@ -397,6 +397,12 @@ MtpDrafter::~MtpDrafter() {
     if (d_cum_) cudaFree(d_cum_);
     if (h_gate_) cudaFreeHost(h_gate_);
 #ifdef STRATA_Q4_OPT
+    for (auto& e : kv_catchup_exec_) {
+        if (e) {
+            cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
+    }
     for (int cp_i = 0; cp_i < 2; ++cp_i)
         for (int ti = 0; ti < 9; ++ti)
             for (int ni = 0; ni < 9; ++ni)
@@ -1344,6 +1350,18 @@ void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t 
 }
 
 bool MtpDrafter::drain_pending(std::string& err) {
+#ifdef STRATA_Q4_OPT
+    if (chain_live_ && kv_catchup_only_) {
+        chain_live_ = false;
+        kv_catchup_only_ = false;
+        cs_busy_ = false;
+        if (cs_ != nullptr && cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = std::string("mtp: deferred kv catchup sync: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        return true;
+    }
+#endif
     if (!cs_busy_) return true;
     cs_busy_ = false;
     if (cs_ != nullptr && cudaStreamSynchronize(cs_) != cudaSuccess) {
@@ -3991,6 +4009,86 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     return true;
 }
 
+#ifdef STRATA_Q4_OPT
+bool MtpDrafter::capture_kv_catchup(int T, std::string& err) {
+    if (kv_catchup_exec_[T]) return true;
+    using namespace strata::kernels;
+    const int64_t HCN = g_->hc * g_->n_embd;
+    const int64_t NH = g_->n_head;
+    g_mp.init();
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "mtp: begin kv_catchup capture";
+        return false;
+    }
+    g_mp.base = -1;
+    const MappedCopy in[4] = {{tok_, m_tok_, T},
+                              {step_, m_step_, (int64_t) T * 4},
+                              {pos_, m_pos_, (int64_t) T * NH},
+                              {Rin_, window_R_, T * HCN}};
+    copy_from_mapped_multi(in, 4, cs_);
+    kv_defer_rec_ = false;
+    kv_pending_ = false;
+    q_in_xq2_ = false;
+    have_pre_rec_ = false;
+    pair_ctrl_rec_ = false;
+    const bool ok = record_front(T, 0, cs_, err);
+    return finish_capture(cs_, ok, kv_catchup_exec_[T], "kv_catchup", err);
+}
+
+bool MtpDrafter::chain_kv_catchup_launch(int T, const int32_t* tokens, int64_t p, cudaEvent_t wait_ev,
+                                         std::string& err) {
+    const OnDevice on_device(device_);
+    if (!drain_pending(err)) return false;
+    if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
+    if (!force_on_ || ev_chain_ == nullptr) { err = "mtp: kv catchup needs prepare_chain"; return false; }
+    if (T < 1 || T > max_t_ || T > 8 || tokens == nullptr || window_R_ == nullptr) {
+        err = "mtp: kv catchup arguments out of range";
+        return false;
+    }
+    for (int t = 0; t < T; ++t) {
+        if (n_vocab_ > 0 && (tokens[t] < 0 || tokens[t] >= n_vocab_)) {
+            err = "mtp: kv catchup token id out of range";
+            return false;
+        }
+    }
+    if (!capture_kv_catchup(T, err)) return false;
+    const Clock::time_point t0 = Clock::now();
+    (void) vocab_tier_.step_round(tokens, T);
+    const int64_t NH = g_->n_head;
+    for (int t = 0; t < T; ++t) {
+        h_tok_[t] = tokens[t];
+        const int64_t cell = p + t;
+        h_step_[t * 4 + 0] = (int32_t) cell;
+        h_step_[t * 4 + 1] = (int32_t) (cell + 1);
+        h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / 4);
+        h_step_[t * 4 + 3] = (int32_t) (cell + 1);
+        for (int64_t h = 0; h < NH; ++h) h_pos_[t * NH + h] = (int32_t) cell;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (wait_ev != nullptr && cudaStreamWaitEvent(cs_, wait_ev, 0) != cudaSuccess) {
+        err = std::string("mtp kv catchup wait: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (!stage_source_R(T, err)) return false;
+    if (cudaGraphLaunch(kv_catchup_exec_[T], cs_) != cudaSuccess ||
+        cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
+        err = std::string("mtp kv catchup: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+#ifdef _WIN32
+    (void) cudaStreamQuery(cs_);
+#endif
+    steps_seen_ = 0;
+    chain_live_ = true;
+    chain_n_ = 0;
+    chain_early_ = 0;
+    kv_catchup_only_ = true;
+    cs_busy_ = true;
+    ms_draft += ms_since(t0);
+    return true;
+}
+#endif
+
 bool MtpDrafter::chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, int64_t p0, int a0,
                                    int T1, const int32_t* tok1, int64_t p1, int a1, int n_out, std::string& err) {
     const OnDevice on_device(device_);
@@ -4260,6 +4358,12 @@ int MtpDrafter::chain_poll(std::string& err) {
     const cudaError_t q = cudaEventQuery(ev_chain_);
     if (q == cudaErrorNotReady) return 0;
     chain_live_ = false;
+#ifdef STRATA_Q4_OPT
+    if (kv_catchup_only_) {
+        kv_catchup_only_ = false;
+        cs_busy_ = false;
+    }
+#endif
     if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
     for (int j = 0; j < chain_n_; ++j) {
         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];

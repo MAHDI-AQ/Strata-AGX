@@ -1861,6 +1861,26 @@ struct SuffixDrafter::SamEngine {
             }
         };
 
+#ifdef STRATA_Q4_OPT
+        // Walk suffix links when the longest matching state only precedes kGapSentinel (or has no
+        // valid in-coverage continuation) so valid shorter suffixes are never dropped.
+        while (v > 0 && match_len >= min_match) {
+            n_top = 0;
+            total_occ = 0;
+            total_eff = 0;
+            max_end_pos = 0;
+            const State& sv = states_[(size_t) v];
+            if (sv.edge0_next >= 0) consider_edge(sv.edge0_tok, sv.edge0_next);
+            int scanned = 1;
+            for (int32_t e = sv.head_edge; e >= 0 && scanned < kMaxBranchScan; e = edges_[(size_t) e].next_from_state, ++scanned) {
+                consider_edge(edges_[(size_t) e].tok, edges_[(size_t) e].next);
+            }
+            if (n_top > 0 && total_occ > 0) break;
+            v = sv.link;
+            match_len = (v > 0) ? states_[(size_t) v].len : 0;
+        }
+        if (v <= 0 || match_len < min_match || n_top == 0 || total_occ == 0) return false;
+#else
         const State& sv = states_[(size_t) v];
         if (sv.edge0_next >= 0) consider_edge(sv.edge0_tok, sv.edge0_next);
         int scanned = 1;
@@ -1868,6 +1888,7 @@ struct SuffixDrafter::SamEngine {
             consider_edge(edges_[(size_t) e].tok, edges_[(size_t) e].next);
         }
         if (n_top == 0 || total_occ == 0) return false;
+#endif
 
         out.match_len = match_len;
         out.occ_count = total_occ;

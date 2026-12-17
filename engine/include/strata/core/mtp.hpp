@@ -248,6 +248,11 @@ public:
     /// `n_early`: an event after each of the first `n_early` outputs (chain_outputs_ready).
     bool chain_launch(int T, const int32_t* tokens, int64_t p, int a, const int32_t* force, int n_force, int n_out,
                       int n_early, std::string& err);
+#ifdef STRATA_Q4_OPT
+    /// KV-only asynchronous catch-up over `T` accepted cells from `p` (runs `record_front` / `kv_append`
+    /// into `st_` and `st_.host` without `record_rest`, attention, MoE, LM-head, or draft steps).
+    bool chain_kv_catchup_launch(int T, const int32_t* tokens, int64_t p, cudaEvent_t wait_ev, std::string& err);
+#endif
     /// STRATA_MTP_PAIR_T2=1: pair two same-device pipelined slot drafters into one T=2 asynchronous chain.
     /// STRATA_SPEC_COUPLED allocates one inverse token map per drafter, so only presence must agree, not identity.
     static bool dinv_compatible(const void* a, const void* b) { return coupled_dinv_compatible(a, b); }
@@ -331,6 +336,12 @@ public:
     bool idle(std::string& err) {
         if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
         cs_busy_ = false;
+#ifdef STRATA_Q4_OPT
+        if (chain_live_ && kv_catchup_only_) {
+            chain_live_ = false;
+            kv_catchup_only_ = false;
+        }
+#endif
         return true;
     }
 
@@ -559,6 +570,9 @@ private:
 #ifdef STRATA_Q4_OPT
     cudaGraphExec_t chain_exec_nout_[2][9][9] = {};
     cudaGraphExec_t get_or_capture_chain_nout(int T, int n_out, bool coupled, std::string& err);
+    cudaGraphExec_t kv_catchup_exec_[9] = {};
+    bool kv_catchup_only_ = false;
+    bool capture_kv_catchup(int T, std::string& err);
 #endif
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
