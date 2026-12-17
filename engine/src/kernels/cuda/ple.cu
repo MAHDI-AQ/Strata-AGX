@@ -429,8 +429,9 @@ __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_
     const uint8_t q = blk[2 + (j & 15)];
     out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
 }
-#ifdef STRATA_Q4_OPT
-// one thread a value: row r, block b (34 bytes: fp16 d, 32 int8 qs), element j of 32
+
+// one thread a value: row r, block b (34 bytes: fp16 d, 32 int8 codes), element j of 32 (bitwise identical to
+// strata::dequantize_q8_0: (float)(int8_t)qs[j] * d).
 __global__ void ple_q8_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -440,7 +441,16 @@ __global__ void ple_q8_0_dequant_kernel(const uint8_t* __restrict__ raw, int64_t
     const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
     out[i] = (float) (int8_t) blk[2 + j] * d;
 }
-#endif
+
+// one thread a value: row r (PLE_ROW_BYTES_BF16 bytes: PLE_HEAD_DIM little-endian BF16 values), element e.  BF16 is the top half of a float32,
+// so the value is its 16 bits shifted up: bitwise identical to bf16_dequant_row, no rounding anywhere.
+__global__ void ple_bf16_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint8_t* p = raw + i * 2;   // rows are contiguous and 2 bytes a value: value i is at byte 2i
+    const unsigned int bits = ((unsigned int) p[0] | ((unsigned int) p[1] << 8)) << 16;
+    out[i] = __uint_as_float(bits);
+}
 }  // namespace
 
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
@@ -448,13 +458,6 @@ void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* strea
     if (n <= 0) return;
     ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
 }
-#ifdef STRATA_Q4_OPT
-void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
-    const int64_t n = rows * PLE_HEAD_DIM;
-    if (n <= 0) return;
-    ple_q8_0_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
-}
-#endif
 
 void ple_block_projected_meta(const float* projected_key, const float* projected_value, const float* hidden,
                               int row_t, const BatchStepMeta* meta, float* const* slot_hists,
@@ -489,6 +492,18 @@ void ple_hist_snap_meta(int row_t, const BatchStepMeta* meta, float* const* slot
     const int blocks = (int) std::min<int64_t>(64, std::max<int64_t>(1, ((hs / 4) + 255) / 256));
     hist_snap_meta_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(row_t, meta, slot_hists, hist_snap, (long long) hs);
     ck(cudaGetLastError(), "hist snap meta launch");
+}
+
+void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
+    const int64_t n = rows * PLE_HEAD_DIM;
+    if (n <= 0) return;
+    ple_q8_0_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+}
+
+void ple_bf16_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
+    const int64_t n = rows * PLE_HEAD_DIM;
+    if (n <= 0) return;
+    ple_bf16_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
 }
 
 }  // namespace strata::kernels

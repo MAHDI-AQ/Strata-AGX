@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
                                     nullptr, c.bmax ? dbma.p : nullptr);
         // fused
         strata::prefill::gr_write_norm_rs(dRb.p, dbo.p, dinj.p, HC, dw.p, 1e-6f, drsb.p, dxb.p, T, s,
-                                          c.lo ? dlb.p : nullptr, c.ldx, c.f16, nullptr, c.bmax ? dbmb.p : nullptr);
+                                          c.lo ? dlb.p : nullptr, c.ldx, c.f16, false, nullptr, c.bmax ? dbmb.p : nullptr);
         cudaStreamSynchronize(s);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {

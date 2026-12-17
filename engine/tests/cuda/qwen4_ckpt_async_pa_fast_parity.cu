@@ -590,7 +590,7 @@ void test_pa_f16tc_fast(int dev, bool sanitizer_mode, bool bench_mode) {
         // Warmup + timed 50 iterations on gated+rot_out (the exact production Qwen4 cold-prefill kernel!)
         for (int i = 0; i < 10; ++i) {
             check(strata::kernels::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, cap, shapes,
-                                                               d_qf, d_o16, n_head * HD, n_q, st, true),
+                                                               d_qf, d_o16, n_head * HD, n_q, st, nullptr, true),
                   "bench warmup launch");
         }
         cuda_ok(cudaStreamSynchronize(st), "bench warmup sync");
@@ -601,7 +601,7 @@ void test_pa_f16tc_fast(int dev, bool sanitizer_mode, bool bench_mode) {
         cuda_ok(cudaEventRecord(e0, st), "rec e0");
         for (int i = 0; i < kIters; ++i) {
             strata::kernels::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, cap, shapes,
-                                                         d_qf, d_o16, n_head * HD, n_q, st, true);
+                                                         d_qf, d_o16, n_head * HD, n_q, st, nullptr, true);
         }
         cuda_ok(cudaEventRecord(e1, st), "rec e1");
         cuda_ok(cudaEventSynchronize(e1), "sync e1");
@@ -623,7 +623,7 @@ void test_pa_f16tc_fast(int dev, bool sanitizer_mode, bool bench_mode) {
         // 2. Gated FP16 (ROT_OUT=false)
         cuda_ok(cudaMemsetAsync(d_o16, 0, h_q.size() * sizeof(uint16_t), st), "zero o16 gated");
         check(strata::kernels::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, cap, shapes,
-                                                           d_qf, d_o16, n_head * HD, n_q, st, false),
+                                                           d_qf, d_o16, n_head * HD, n_q, st, nullptr, false),
               "qsa_prompt_attn_batch_gated (rot_out=false) launch");
         std::vector<uint16_t> h_o16_gated(h_q.size());
         cuda_ok(cudaMemcpyAsync(h_o16_gated.data(), d_o16, h_q.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, st), "D2H o16 gated");
@@ -632,7 +632,7 @@ void test_pa_f16tc_fast(int dev, bool sanitizer_mode, bool bench_mode) {
         // 3. Gated + FWHT256 FP16 (ROT_OUT=true — exercises S.w[warp].ep epilogue!)
         cuda_ok(cudaMemsetAsync(d_o16, 0, h_q.size() * sizeof(uint16_t), st), "zero o16 rot");
         check(strata::kernels::qsa_prompt_attn_batch_gated(d_q, pools, d_ids, d_steps, cap, shapes,
-                                                           d_qf, d_o16, n_head * HD, n_q, st, true),
+                                                           d_qf, d_o16, n_head * HD, n_q, st, nullptr, true),
               "qsa_prompt_attn_batch_gated (rot_out=true) launch");
         std::vector<uint16_t> h_o16_rot(h_q.size());
         cuda_ok(cudaMemcpyAsync(h_o16_rot.data(), d_o16, h_q.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, st), "D2H o16 rot");

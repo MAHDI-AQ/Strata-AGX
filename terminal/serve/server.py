@@ -5469,6 +5469,9 @@ class StrataEngine:
                 first_at = time.time()
             pending.append(t)
         prompt, left = list(ids), int(max_new)
+        # Qwen4 pictures (strata-q4-lite): the engine reads them only as the single request (GEN, image= keys) while no slot runs, and refuses a
+        # BGEN with them.  Such a request waits for the running ones, and is not moved to a slot when another one arrives: that one waits.
+        pictures = bool(getattr(self, "q4s_engine", False) is True and (sampling or {}).get("strata_hy4_images"))
 
         def leg_keys() -> str:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
@@ -5487,13 +5490,13 @@ class StrataEngine:
         if 0 < hyd_init < len(prompt):
             eff_plen = min(eff_plen, max(1, len(prompt) - hyd_init))
         admit_opts = ""
-        if BATCH_ADMIT and not embeddings and not want_lp:
+        if BATCH_ADMIT and not embeddings and not want_lp and not pictures:
             admit_opts = (f"{leg_keys()}{self.pen_from_key(orig_len, len(prompt))}"
                           f"{' slot_read=1' if self.slot_read else ''}")
         try:
             ok = yield from self._take_control(
                 cancel, eff_plen, new=True,
-                prompt=prompt if ((COALESCE_PREFILL > 1 or BATCH_ADMIT) and not embeddings and not want_lp) else None,
+                prompt=prompt if ((COALESCE_PREFILL > 1 or BATCH_ADMIT) and not embeddings and not want_lp and not pictures) else None,
                 max_new=left, admit_opts=admit_opts)
         finally:
             _release_prep_guard(cancel)
@@ -5541,6 +5544,27 @@ class StrataEngine:
                 skip_take = False
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
+                    slots_idle = not any(self.slot_busy)
+                if pictures and not slots_idle:
+                    # it waits until no slot is in use, without the control lines (a read that gave way needs them to go on)
+                    self.ctl.release()
+                    holding = False
+                    beat = time.monotonic()
+                    while not slots_idle:
+                        deadline = getattr(cancel, "_strata_queue_deadline", None)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        if cancel.is_set():
+                            return
+                        with self.slot_cv:
+                            slots_idle = not any(self.slot_busy)
+                            if not slots_idle:
+                                self.slot_cv.wait(timeout=0.5 if deadline is None else min(0.5, max(0, deadline - time.monotonic())))
+                                slots_idle = not any(self.slot_busy)
+                        if time.monotonic() - beat >= 10.0:     # a heartbeat every 10 s, as _take_control's
+                            beat = time.monotonic()
+                            yield None
+                    continue                            # with the control lines again: is it still the only one?
                 solo_allowed = (os.environ.get("STRATA_PARALLEL_SOLO") != "0" and
                                 (getattr(self, "env", None) or {}).get("STRATA_PARALLEL_SOLO") != "0")
                 session_has_lease = bool(session_id and hasattr(self, "session_leases") and self.session_leases.get_slot(session_id) is not None)
@@ -5548,7 +5572,7 @@ class StrataEngine:
                     solo = alone and left > 1 and solo_allowed and not session_id and not session_has_lease and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     pic_solo = getattr(self, "q4s", False) and bool((sampling or {}).get("strata_hy4_images"))
-                    solo = alone and (left > 1 or pic_solo) and solo_allowed and not session_id and not session_has_lease and (pic_solo or not (not embeddings and self._turn_in_slot(prompt)))
+                    solo = pictures or (alone and (left > 1 or pic_solo) and solo_allowed and not session_id and not session_has_lease and (pic_solo or not (not embeddings and self._turn_in_slot(prompt))))
                 if solo:
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
@@ -5599,7 +5623,8 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
-                    for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
+                    for x in self._control(cancel, arrived, stop_when=None if pictures else others,
+                                           on_quiet=None if pictures else give_way,
                                            want_lp=want_lp, **({"lines_q": lines_q} if lines_q is not None else {})):
                         while pending:
                             self._release_base_singleflight(self, cancel)
@@ -5607,7 +5632,8 @@ class StrataEngine:
                             out.append(t)
                             yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
-                            give_way()
+                            if not pictures:
+                                give_way()
                             yield None
                     phase = "none"                          # its DONE is read
                     self._release_base_singleflight(self, cancel)
@@ -7550,6 +7576,11 @@ def drafting_vram_mib(cfg: dict, backend: str | None, archs) -> float | None:
         arch = str((list(archs or [""]) or [""])[0]).lower()
         if len(gl) > 1 or arch in HIP_IGPU_ARCHS or arch == "sm_121":
             return None
+        if backend == "sycl":                                # Intel Arc: an iGPU that shares the computer's memory counts as "not known" (Auto then starts plain, qwen4_fit.mtp_auto_off_build)
+            from serve.telemetry import gpu_reader
+            g = gpu_reader((gl or [0])[0], amd=False)
+            if g.ok() and (g.read() or {}).get("unified"):
+                return None
         got = gpu_vram_mib(gl or [0], hip=(backend == "hip"))
         return float(next(iter(got.values()))) if got else None
     except Exception:                                        # noqa: BLE001 - an unreadable card keeps the plain 0.35, never stops a start
@@ -8032,6 +8063,9 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     qwen4_kind.with_exact_default_env(cfg, env)      # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
     if qwen4_kind.is_qwen4(cfg):                     # #8413: a Windows start of the GGUF build keeps RAM free for the system (STRATA_RAM_KEEP_GIB; a value of the person's stays)
         qwen4_kind.with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
+        qwen4_kind.with_batch_slot_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)      # a main-route tier with several requests at once: the slots' K/V grows on demand (the engine reserves the whole context per slot otherwise)
+        qwen4_kind.with_dense_arena_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)     # a main-route tier on NVIDIA: the dense projections in one VRAM slab (more expert slots)
+        qwen4_kind.with_rtx30_exact_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)      # one discrete RTX 30 (sm_86) card of 20 GiB or more: the engine's bit-exact kernels (STRATA_RTX30_Q4_EXACT=1; a name of the person's, =0 too, wins)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
     # the user already set OMP_NUM_THREADS explicitly.
     pw = _configured_pool_workers(cfg)
@@ -8761,10 +8795,10 @@ class Service:
 
     def has_vision(self) -> bool:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
-        or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
+        or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
         if self.vision is not None:
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "q4s", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number

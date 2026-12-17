@@ -109,4 +109,12 @@ void native_qsa_indexer_append_pair_ctrl(const PairChainCtrl* ctrl, int slot_mod
                                          const QsaShapes& shapes, bool pooled_fp16, int64_t max_cells_ref,
                                          const RopeScaling& scaling, void* stream);
 
+// R9700_Q4_TREE_EXACT: exact intra-window QSA indexer block scoring along each tree node's ancestor path.
+// Overwrites scores[t * max_blocks + b] for pos0/4 <= b < step_sel[t].n_bid without mutating idx_tail/idx_pooled.
+void native_qsa_tree_intra_block_scores(const float* idx_tail, const float* idx_raw, const float* gamma,
+                                        float epsilon, const float* q_idx, const int32_t* step_in,
+                                        const int32_t* step_sel, const uint32_t* d_anc_mask, int T,
+                                        int64_t max_blocks, const QsaShapes& shapes, const RopeScaling& scaling,
+                                        float* scores, void* stream);
+
 } // namespace strata::kernels

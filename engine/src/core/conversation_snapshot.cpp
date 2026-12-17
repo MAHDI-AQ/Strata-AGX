@@ -109,13 +109,8 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
-#ifdef STRATA_Q4_OPT
         (st.kv_mode == 0 && !st.shared_kv && st.n_slots < st.n_pages) ||
         (!st.shared_kv && l.pooled_rows > st.idx_pooled_rows) ||
-#else
-        (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
-        l.pooled_rows > st.idx_pooled_rows ||
-#endif
         (st.kv_mode == 2 && !st.host.present()) ||
         (st.kv_mode == 1 && !st.host.present() && l.cells / l.page_size > st.n_slots)) {
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
@@ -430,7 +425,6 @@ bool park_trace_on() {
     static const bool on = std::getenv("STRATA_PARK_TRACE") != nullptr;
     return on;
 }
-#ifdef STRATA_Q4_OPT
 struct SharedKvPinnedPool {
     static constexpr size_t kSlabBytes = size_t(4) << 20;
     std::mutex mu;
@@ -716,7 +710,6 @@ private:
     bool raw_queued_ = false;
     bool external_queued_ = false;
 };
-#endif
 
 bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (!n) return true;
@@ -991,7 +984,6 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
-#ifdef STRATA_Q4_OPT
     if (st.shared_kv) {
         const int arena_dev = st.shared_kv->arena ? st.shared_kv->arena->device : 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -1082,7 +1074,6 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         }
         return d2h_batch.finish(error);
     }
-#endif
     const bool use_kv_ring = conversation_detail::kv_park_ring_on();
     const bool stage_or_ring_enabled = park_async_on() || park_vram_budget() != 0 || use_kv_ring;
     int expected_dev = 0;
@@ -1420,7 +1411,6 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
     // `queued`: the copies are only queued, and a streamed state's refresh waits for them on the device (an event).
-#ifdef STRATA_Q4_OPT
     if (from.shared_kv && to.shared_kv && from.shared_kv->arena == to.shared_kv->arena) {
         cudaStream_t cs = nullptr;
         const cudaError_t se = conversation_detail::private_stream(cs);
@@ -1438,7 +1428,6 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         }
         return true;
     }
-#endif
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {
@@ -1482,7 +1471,6 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
-#ifdef STRATA_Q4_OPT
     if (st.shared_kv) {
         const int arena_dev = st.shared_kv->arena ? st.shared_kv->arena->device : 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -1552,7 +1540,6 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         }
         return h2d_batch.finish(error);
     }
-#endif
     std::array<size_t,5> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
@@ -1605,7 +1592,6 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
-#ifdef STRATA_Q4_OPT
     if (st.shared_kv) {
         const int arena_dev = st.shared_kv->arena ? st.shared_kv->arena->device : 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -1674,7 +1660,6 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         }
         return h2d_batch.finish(error);
     }
-#endif
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }

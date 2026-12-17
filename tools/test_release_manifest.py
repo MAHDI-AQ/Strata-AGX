@@ -33,6 +33,8 @@ class ReleaseManifest(unittest.TestCase):
         unheld = rm.expand({k: v for k, v in live.items() if k != "held_installers"})
         expected = [n for n in unheld if not any(n.endswith(h.split("-", 2)[-1]) for h in held)]
         self.assertEqual(rm.expand(live), expected)
+        m["held_installers"] = []                                  # nothing held: all three installers follow the product version
+        self.assertEqual(len(rm.expand(m)), 3)
         self.assertEqual(rm.held_installers(rm.load()), set(rm.load().get("held_installers") or []))
 
     def test_version_lines_are_rewritten_and_a_second_pass_changes_nothing(self):

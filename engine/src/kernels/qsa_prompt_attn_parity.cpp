@@ -438,7 +438,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             const bool rot_out = rot != 0;
             ck(cudaMemset(d_o16, 0x5a, (size_t) (nq * ld_pad) * sizeof(uint16_t)), "memset q4 o16");
             const bool took = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, ld_pad, nq,
-                                                             nullptr, rot_out);
+                                                             nullptr, nullptr, rot_out);
             if (expect_gated && !took) {
                 std::printf("FAIL q4_0 gated (rot=%d) ctx %lld, %lld queries: dispatcher returned false\n",
                             rot, (long long) ctx, (long long) nq);
@@ -492,7 +492,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             cudaEventRecord(e0);
             for (int r = 0; r < reps; ++r)
                 k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, NH * HD, nq, nullptr,
-                                               rot_out);
+                                               nullptr, rot_out);
             cudaEventRecord(e1);
             ck(cudaEventSynchronize(e1), "time q4 gated");
             cudaEventElapsedTime(&ms_gated, e0, e1);
@@ -671,8 +671,8 @@ int run_q4_edges() {
     ck(cudaMalloc(&scratch, nq * k::qsa_decode_attn_scratch_floats(cap, s) * 4), "malloc");
     k::qsa_decode_attn_batch(d_q, pl, d_ids, d_steps, cap, s, scratch, d_old, nq, nullptr);
     const bool ok_u = k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr);
-    const bool ok_g0 = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16_0, ld_pad, nq, nullptr, false);
-    const bool ok_g1 = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16_1, ld_pad, nq, nullptr, true);
+    const bool ok_g0 = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16_0, ld_pad, nq, nullptr, nullptr, false);
+    const bool ok_g1 = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16_1, ld_pad, nq, nullptr, nullptr, true);
     ck(cudaDeviceSynchronize(), "q4 edges sync");
     std::vector<float> o(q.size()), nw(q.size());
     std::vector<uint16_t> o16_0((size_t) (nq * ld_pad)), o16_1((size_t) (nq * ld_pad));

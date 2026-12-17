@@ -1,6 +1,6 @@
 # Strata guides
 
-**New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.29.
+**New here? Start with [Install Strata](INSTALL.md).** Download the one installer for your system (Windows, Linux or Mac), or install the Terminal with one line. Both use released engine packages. This documentation is for version 0.2.33.
 
 > **Strata-AGX (`sm_89`) Fork Note:** This repository adds opt-in NVIDIA Ada Lovelace (`4× RTX 4090`) multi-GPU optimizations for `Qwen4-35B-A3B` (`16×512K`) and `Qwen3.8-Flash-Next` (`8×512K`). See [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) for architecture and topology profiles and [BENCHMARKS.md](BENCHMARKS.md) for matched Vanilla vs. Strata-AGX serving and accuracy benchmarks.
 

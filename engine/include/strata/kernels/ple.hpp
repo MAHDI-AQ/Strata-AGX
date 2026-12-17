@@ -129,12 +129,6 @@ bool ple_block_available();
 /// STRATA_PLE_COMPACT: `rows` raw IQ4_NL PLE rows (PleTable::gather_raw_iq4nl, PLE_ROW_BYTES each) to 160 floats each,
 /// the floats iq4nl_dequant_row writes (d times the code's value, one multiply), on `stream`.
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
-#ifdef STRATA_Q4_OPT
-/// STRATA_QWEN4_PLE_COMPACT_Q8: `rows` raw Q8_0 PLE rows (PleTable::gather_raw_q8_0, PLE_ROW_BYTES_Q8_0 each) to
-/// PLE_HEAD_DIM floats each, bitwise identical to dequantize_q8_0, on `stream`.
-void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
-#endif
-
 void ple_block_projected_meta(const float* projected_key, const float* projected_value, const float* hidden,
                               int row_t, const BatchStepMeta* meta, float* const* slot_hists,
                               const PleWeights& w, PleOut& out, void* scratch, void* stream);
@@ -142,5 +136,13 @@ void ple_history_advance_meta(int row_t, const BatchStepMeta* meta, float* const
                               const float* normalized, void* stream);
 void ple_hist_snap_meta(int row_t, const BatchStepMeta* meta, float* const* slot_hists,
                         float* hist_snap, int64_t hs, void* stream);
+
+/// STRATA_PLE_COMPACT: `rows` raw Q8_0 PLE rows (PleTable::gather_raw_q8_0, PLE_ROW_BYTES_Q8_0 each) to PLE_HEAD_DIM
+/// floats each, bitwise identical to strata::dequantize_q8_0, on `stream`.
+void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
+
+/// STRATA_PLE_COMPACT: `rows` raw BF16 PLE rows (PleTable::gather_raw_bf16, PLE_ROW_BYTES_BF16 each) to PLE_HEAD_DIM
+/// floats each, bitwise identical to bf16_dequant_row (the top half of a float32: a shift, no rounding), on `stream`.
+void ple_bf16_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
 
 }  // namespace strata::kernels
