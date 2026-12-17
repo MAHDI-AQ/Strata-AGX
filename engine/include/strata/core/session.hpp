@@ -106,10 +106,9 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
-#ifdef STRATA_Q4_OPT
-    /// Opt-in Shared Paged KV Pool binding shared across all QSA layers of this session.
+    /// Opt-in Shared Paged KV Pool (#9057 + AGX co-paged idx_pooled): binding shared across all QSA layers of this session.
     std::shared_ptr<SharedKvBinding> shared_kv;
-#endif
+    bool borrowed_scratch = false;
 };
 
 inline int session_bounce_slot(const SessionState& ss) noexcept {
@@ -128,24 +127,23 @@ inline int session_bounce_slot(const SessionState& ss) noexcept {
 /// [layer_lo, layer_hi) carves only that range's per-layer state (a split stage runs a slice of the model);
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
-#ifdef STRATA_Q4_OPT
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1, bool share_rope = false,
-                       bool slim_serve_scratch = false, bool slim_block_scratch = false,
+                       int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
+/// Overload preserving AGX explicit slim-scratch / shared-arena callers without ambiguity on 5-6 arg calls.
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo,
+                       int64_t layer_hi, bool share_rope,
+                       bool slim_serve_scratch, bool slim_block_scratch = false,
                        const std::shared_ptr<SharedKvArena>& shared_arena = nullptr);
-uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* external_rope = nullptr,
-                      bool slim_serve_scratch = false, bool slim_block_scratch = false,
-                      const std::shared_ptr<SharedKvArena>& shared_arena = nullptr);
-#else
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1, bool share_rope = false,
-                       bool slim_serve_scratch = false, bool slim_block_scratch = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// Supports optional shared paged KV (`shared_kv->arena != nullptr`) and/or slim batch slots
+/// (`shared_kv->borrow_scratch == true`, borrowing `share_rope_from` and omitting single-token scratch).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* external_rope = nullptr,
-                      bool slim_serve_scratch = false, bool slim_block_scratch = false);
-#endif
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
+/// Overload preserving AGX explicit slim-scratch / shared-arena callers without ambiguity on 7-8 arg calls.
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                      int64_t layer_lo, int64_t layer_hi, const QsaState* external_rope,
+                      bool slim_serve_scratch, bool slim_block_scratch = false,
+                      const std::shared_ptr<SharedKvArena>& shared_arena = nullptr);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

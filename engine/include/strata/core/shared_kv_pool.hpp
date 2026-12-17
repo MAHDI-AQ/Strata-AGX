@@ -126,6 +126,16 @@ struct SharedKvBinding {
     ~SharedKvBinding();
 };
 
+/// Configuration passed optionally to session_bytes / session_init for shared paged KV and/or slim batch slots.
+/// When `arena` is null and `borrow_scratch` is true (STRATA_SLOT_SLIM), the session borrows `share_rope_from`
+/// and omits unused single-token scratch arenas (0-ULP).
+struct SharedKvSessionConfig {
+    std::shared_ptr<SharedKvArena> arena;
+    const QsaState* share_rope_from = nullptr;
+    bool borrow_scratch = false;
+    const SessionState* scratch_owner = nullptr;
+};
+
 /// Per-stage Tier-0 Merkle H_k anchor: active SharedKvArena page IDs + generation epochs + private GDN state.
 struct SharedKvTier0StageAnchor {
     int device = 0;
@@ -312,6 +322,10 @@ private:
 std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
                                                       int64_t total_cells, int kv_format, bool kv_rot,
                                                       bool idx_pooled_fp16, int device, std::string& err);
+/// Overload compatible with upstream 7-arg callers (defaults co-paged idx_pooled to FP32).
+std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
+                                                      int64_t total_cells, int kv_format, bool kv_rot, int device,
+                                                      std::string& err);
 
 /// Create a per-session binding backed by `dev_page_table` (length `max_pages` int32s in device memory).
 std::shared_ptr<SharedKvBinding> shared_kv_create_binding(const std::shared_ptr<SharedKvArena>& arena,

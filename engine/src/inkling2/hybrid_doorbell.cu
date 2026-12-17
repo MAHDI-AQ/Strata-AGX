@@ -25,7 +25,7 @@
 #include "strata/inkling2/inkling2_loop.hpp"
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
-#include <immintrin.h>
+#include <emmintrin.h>  // _mm_pause() without GCC 13 amxtileintrin.h on nvcc 12.4
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>

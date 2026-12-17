@@ -1,11 +1,11 @@
 // src/core/shared_kv_pool.cpp - Opt-in Shared Paged KV Pool, Co-Paged idx_pooled, CoW, and Tier-0 H_k Index.
-#ifdef STRATA_Q4_OPT
-
 #include "strata/core/shared_kv_pool.hpp"
 
 #include "strata/core/device.hpp"
 #include "strata/core/layer.hpp"
+#ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
+#endif
 #include "strata/core/session.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -135,13 +135,18 @@ bool zero_physical_page_tail(SharedKvArena& a, int32_t phys, int64_t rem, cudaSt
 
 bool shared_kv_pool_enabled() {
 #if defined(STRATA_GPU_METAL)
+    // Metal's window and slot copies do not use the shared page table.
     return false;
 #else
     static const bool on = [] {
         bool v = false;
         return env_flag_set("STRATA_SHARED_KV_POOL", v) && v;
     }();
+#ifdef STRATA_Q4_OPT
     return q4_opt_enabled() && on;
+#else
+    return on;
+#endif
 #endif
 }
 
@@ -151,7 +156,8 @@ bool prefix_cow_enabled() {
 #else
     static const bool on = [] {
         bool v = false;
-        return env_flag_set("STRATA_PREFIX_COW", v) && v;
+        if (env_flag_set("STRATA_PREFIX_COW", v)) return v;
+        return shared_kv_pool_enabled();
     }();
     return shared_kv_pool_enabled() && on;
 #endif
@@ -258,6 +264,13 @@ SharedKvBinding::~SharedKvBinding() {
 }
 
 // SharedKvTier0Index methods are defined inline in shared_kv_pool.hpp under STRATA_Q4_OPT.
+
+std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
+                                                      int64_t total_cells, int kv_format, bool kv_rot, int device,
+                                                      std::string& err) {
+    return shared_kv_create_arena(g, n_qsa_layers, qsa_ord0, total_cells, kv_format, kv_rot,
+                                  /*idx_pooled_fp16=*/false, device, err);
+}
 
 std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
                                                       int64_t total_cells, int kv_format, bool kv_rot,
@@ -561,6 +574,7 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
     return true;
 }
 
+#ifdef STRATA_Q4_OPT
 int32_t shared_kv_exclusive_phys_page(const SharedKvBinding& b, int64_t logical_page) {
     if (!b.arena || b.host_page_table == nullptr || logical_page < 0 || logical_page >= b.max_pages) return -1;
     SharedKvArena& a = *b.arena;
@@ -571,6 +585,7 @@ int32_t shared_kv_exclusive_phys_page(const SharedKvBinding& b, int64_t logical_
     }
     return -1;
 }
+#endif
 
 bool shared_kv_zero_partial_page_tail(const SharedKvBinding& b, int64_t local_layer, int64_t L, void* stream,
                                       std::string& err) {
@@ -878,5 +893,3 @@ bool shared_kv_check_vram_headroom(const std::vector<int>& devices, uint64_t min
 }
 
 }  // namespace strata::core
-
-#endif  // STRATA_Q4_OPT
