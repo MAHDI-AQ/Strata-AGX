@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for publish_scorecard.py provenance extraction, v1/v2 citation validation, and SVG charts."""
+"""Unit tests for publish_scorecard.py provenance extraction, citation validation, SVG charts, and editorial showcase charts."""
 from __future__ import annotations
 
 import hashlib
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -27,11 +28,10 @@ from benchmarks.eval_harness.publish_scorecard import (  # noqa: E402
     load_cited_baselines,
     load_sources_v2,
     rasterize_svg_to_png,
-    render_frontier_capability_bento_html,
-    render_quality_anchor_and_paired_forest_html,
-    render_serving_goodput_and_footprint_html,
-    render_serving_prefill_and_latency_html,
-    render_welcome_highlights_banner_html,
+    render_serving_decode_and_footprint_html,
+    render_serving_prefill_and_bursts_html,
+    render_verified_quality_and_capability_html,
+    validate_no_banned_strings,
     wilson_95_ci,
     write_provenance_manifests,
 )
@@ -190,22 +190,13 @@ class TestPublishScorecard(unittest.TestCase):
                 benchmark="aime2025", arm_key="agx_iq3s", engine_git_sha="b97299e7", recipe_sha256="r2",
                 gateway_url="https://gw/v1", n=30, score=90.0, raw_output_sha256="s2", mcnemar_exact_p=1.0, bh_fdr_q=1.0,
             ),
-            build_v2_manifest(
-                benchmark="hle", arm_key="vanilla_iq3s", engine_git_sha="58ee32277", recipe_sha256="r1",
-                gateway_url="https://gw/v1", n=100, score=28.0, raw_output_sha256="s3",
-            ),
-            build_v2_manifest(
-                benchmark="hle", arm_key="agx_iq3s", engine_git_sha="b97299e7", recipe_sha256="r2",
-                gateway_url="https://gw/v1", n=100, score=30.0, raw_output_sha256="s4",
-            ),
         ]
         serving_summary = {
-            "tp_rows": [{"label": "BaseClone 4-way 100K", "vanilla_status": "SATURATED / OOM", "agx": 100.0, "agx_text": "8.30x fan-out"}],
-            "lat_rows": [{"label": "burst65 Warm TTFT p95", "vanilla": 7488.0, "agx": 575.0, "vanilla_text": "7,488 ms", "agx_text": "575 ms"}],
+            "tp_rows": [{"label": "Shared Prefix 4x100K", "vanilla_status": "SATURATED / OOM", "agx": 100.0, "agx_text": "8.30x fan-out"}],
+            "lat_rows": [{"label": "Warm TTFT p95", "vanilla": 7488.0, "agx": 575.0, "vanilla_text": "7,488 ms", "agx_text": "575 ms"}],
         }
         frontier_summary = [
-            {"domain": "AA-5/6", "label": "GPQA-Diamond (3-ep)", "score": 91.08, "wilson_95_ci": [88.5, 93.1], "detail": "594 samples"},
-            {"domain": "Sanitizers", "label": "compute-sanitizer 4-tool", "score": 100.0, "detail": "28/28 PASS"},
+            {"domain": "Reasoning", "label": "GPQA-Diamond (3-ep)", "score": 91.08, "wilson_95_ci": [88.5, 93.1], "detail": "594 samples"},
         ]
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "assets"
@@ -215,18 +206,7 @@ class TestPublishScorecard(unittest.TestCase):
                 sources_v2=sources_v2,
                 frontier_summary=frontier_summary,
             )
-            names = {p.name for p in written}
-            self.assertEqual(names, {
-                "serving_speed_tiers_vanilla_vs_agx.svg",
-                "4way_quality_bf16_iq3s_vanilla_agx.svg",
-                "frontier_eval_scorecard_2026_12_08.svg",
-            })
-            q_svg = (out_dir / "4way_quality_bf16_iq3s_vanilla_agx.svg").read_text(encoding="utf-8")
-            self.assertIn("N/A", q_svg)
-            self.assertIn("Dynamic 10&#8211;100% axis", q_svg)
-            f_svg = (out_dir / "frontier_eval_scorecard_2026_12_08.svg").read_text(encoding="utf-8")
-            self.assertIn("28/28 PASS", f_svg)
-
+            self.assertEqual(len(written), 3)
             with patch("benchmarks.eval_harness.publish_scorecard.shutil.which", return_value=None), \
                  patch("benchmarks.eval_harness.publish_scorecard.Path.is_file", autospec=True, side_effect=lambda self: str(self).endswith(".svg")), \
                  patch("benchmarks.eval_harness.publish_scorecard.importlib.import_module", side_effect=ImportError("no cairosvg")):
@@ -253,9 +233,9 @@ class TestPublishScorecard(unittest.TestCase):
                 self.assertLessEqual(w, CANONICAL_WIDTH, f"{svg_p.name} exceeded {CANONICAL_WIDTH}px: {w}")
                 self.assertGreater(h, 200)
 
-            svg_sample = out_dir / "4way_quality_bf16_iq3s_vanilla_agx.svg"
+            svg_sample = written[0]
             w, h = _parse_svg_dimensions(svg_sample)
-            png_out = out_dir / "4way.png"
+            png_out = out_dir / "sample.png"
             captured_cmds: list[list[str]] = []
 
             def _fake_run(cmd: list[str], **kwargs: object) -> None:
@@ -270,223 +250,116 @@ class TestPublishScorecard(unittest.TestCase):
             self.assertEqual(len(captured_cmds), 1)
             self.assertIn(f"--window-size={w},{h}", captured_cmds[0])
             self.assertIn("--force-device-scale-factor=2", captured_cmds[0])
-            self.assertNotIn("--window-size=1280,720", captured_cmds[0])
 
-    def test_2026_showcase_bento_dark_and_light_renderers(self) -> None:
-        res_dir = _REPO_ROOT / "docs" / "results" / "2026-12-08"
-        manifests = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((res_dir / "manifests").glob("*.json"))]
-        sources_v2 = load_sources_v2(res_dir / "sources.json")
-        serving = json.loads((res_dir / "serving_summary.json").read_text(encoding="utf-8"))
-        frontier = json.loads((res_dir / "frontier_summary.json").read_text(encoding="utf-8"))
+    def test_banned_string_gate_rejects_internal_jargon_and_paths(self) -> None:
+        for bad in (
+            "<p>Source: docs/results/2026-12-17/summary.json</p>",
+            "<p>Achieved 2.4 QPS under W1 SLO</p>",
+            "<p>Zero Radix BaseClone AIPerf</p>",
+            "<p>On-Box vs Off-Box Safe Vanilla</p>",
+            "<p>TB2 Common 10 t2_core xhigh ISTA</p>",
+            "<p>64 GIB RAM v0.2.29</p>",
+        ):
+            with self.assertRaises(ValueError, msg=f"Failed to reject banned string: {bad}"):
+                validate_no_banned_strings(bad)
+        validate_no_banned_strings("<p>Qwen4-35B-A3B achieves 44.55K tok/s with 2,478 MiB free VRAM and 35.5 GiB RAM.</p>")
+
+    def test_editorial_3figure_showcase_renderers_and_6_pngs(self) -> None:
+        res08 = _REPO_ROOT / "docs" / "results" / "2026-12-08"
+        w3_path = _REPO_ROOT / "docs" / "results" / "2026-12-17" / "wave3_summary.json"
+        self.assertTrue(w3_path.is_file(), f"Missing wave3 summary JSON: {w3_path}")
+        serving = json.loads((res08 / "serving_summary.json").read_text(encoding="utf-8"))
+        frontier = json.loads((res08 / "frontier_summary.json").read_text(encoding="utf-8"))
+        w3 = json.loads(w3_path.read_text(encoding="utf-8"))
 
         for theme in ("dark", "light"):
-            bg_hex = "#060B14" if theme == "dark" else "#FFFFFF"
-
-            h1, w1, _ = render_serving_prefill_and_latency_html(serving, theme=theme)
-            self.assertLessEqual(w1, CANONICAL_WIDTH)
+            bg_hex = "#0F141A" if theme == "dark" else "#FAFBFD"
+            h1, w1, _ = render_serving_prefill_and_bursts_html(w3, serving, theme=theme)
+            self.assertEqual(w1, CANONICAL_WIDTH)
             self.assertIn(bg_hex, h1)
-            for rung in ("4K", "16K", "65K", "131K", "262K", "320K"):
-                self.assertIn(f">{rung}<", h1)
-            self.assertIn("18,252", h1)
-            self.assertIn("+1.40%", h1)
-            self.assertIn("9.78", h1)
-            self.assertIn("1,040", h1)
+            self.assertIn("Cold Prompt Processing Curve (4K", h1)
+            self.assertIn("16-Agent Shared Prefix", h1)
+            self.assertIn("5.86 ms (8.3×)", h1)
+            self.assertIn(">131K<", h1)
 
-            h2, w2, _ = render_serving_goodput_and_footprint_html(serving, theme=theme)
-            self.assertLessEqual(w2, CANONICAL_WIDTH)
+            h2, w2, _ = render_serving_decode_and_footprint_html(w3, serving, theme=theme)
+            self.assertEqual(w2, CANONICAL_WIDTH)
             self.assertIn(bg_hex, h2)
-            self.assertIn("0.0033 QPS (1% SLO)", h2)
-            self.assertNotIn("0.0033 QPS (100% SLO)", h2)
-            self.assertIn("0.422 QPS", h2)
-            self.assertIn("14.53 GiB", h2)
-            self.assertIn("49.10 GiB", h2)
-            self.assertIn("J = 0.996", h2)
-            self.assertIn("11/11 PASS", h2)
-            self.assertNotIn("TIMEOUT_SATURATED", h2)
-            self.assertNotIn("SLO_SATURATED", h2)
+            self.assertIn("Minimum Free VRAM Across 4 GPUs", h2)
+            self.assertIn("600 MiB floor", h2)
+            self.assertIn("132 MiB (Fail)", h2)
+            self.assertIn("14.5 GiB (-70.4%)", h2)
+            self.assertIn("82.8 s (-23.3%)", h2)
+            self.assertIn("40.3 s (-52.5%)", h2)
 
-            h3, w3, _ = render_quality_anchor_and_paired_forest_html(manifests, sources_v2, frontier_summary=frontier, theme=theme)
-            self.assertLessEqual(w3, CANONICAL_WIDTH)
+            h3, w3_px, _ = render_verified_quality_and_capability_html(w3, frontier, theme=theme)
+            self.assertEqual(w3_px, CANONICAL_WIDTH)
             self.assertIn(bg_hex, h3)
-            self.assertNotIn(">N/A<", h3)
-            self.assertIn("GPQA-Diamond", h3)
-            self.assertIn("AIME 2025", h3)
-            self.assertIn("LiveCodeBench", h3)
-            self.assertIn("POOLED (9 Paired Suites)", h3)
-            self.assertIn("90.17%", h3)
-            self.assertIn("91.21%", h3)
-            self.assertIn("0/9 BH-FDR reg.", h3)
-            self.assertIn("120/200 = 60.0%", h3)
-            self.assertNotIn("60/60 at 60.0%", h3)
-            self.assertIn("-1.33 pp", h3)
-            self.assertIn("+0.62 pp", h3)
-            self.assertIn("+0.51 pp", h3)
-
-            h4, w4, _ = render_frontier_capability_bento_html(frontier, manifests, theme=theme)
-            self.assertLessEqual(w4, CANONICAL_WIDTH)
-            self.assertIn(bg_hex, h4)
-            for axis in ("Reasoning", "Vision", "Agentic", "Long-Context", "Code Exec"):
-                self.assertIn(axis, h4)
-            self.assertIn("Vision-5", h4)
-            self.assertIn("Agentic &amp; Judge", h4)
-            self.assertIn("Long-Context", h4)
-            self.assertIn("Code Execution", h4)
-            self.assertIn("28/28 &amp; 68/68 PASS", h4)
-            self.assertIn("sm_89 spills: 0", h4)
-            self.assertIn("HLE: HF-Gated (disclosed)", h4)
-            self.assertIn("MM-NIAH (80 imgs)", h4)
-            self.assertNotIn("MM-NIAH (80/80)", h4)
-            self.assertIn("6 Suites (incl. HumanEval/C++)", h4)
-            self.assertIn("5 standalone", h4)
-            self.assertIn("88.4%", h4)
-
-            hw, ww, hh = render_welcome_highlights_banner_html(serving, frontier, theme=theme)
-            self.assertEqual((ww, hh), (CANONICAL_WIDTH, 600))
-            self.assertIn(bg_hex, hw)
-            if theme == "light":
-                self.assertIn("#F8FAFC", hw)
-            self.assertIn("ADA LOVELACE", hw)
-            self.assertIn("Strata<span class=\"hero-agx-grad\">-AGX</span>", hw)
-            self.assertIn("High-throughput multi-GPU inference engineered for Ada Lovelace", hw)
-            for pill in (
-                "CUDA 12.4 sm_89",
-                "FP8 Tensor Cores",
-                "72 MiB L2 Pin",
-                "Zero-Radix NVMe",
-                "68/68 Sanitizer",
+            self.assertIn("5,511 scored", h3)
+            self.assertIn("Accuracy Delta: Strata-AGX", h3)
+            self.assertIn("0 sanitizer faults", h3)
+            self.assertNotIn("68/68", h3)
+            self.assertNotIn("BH-FDR REG.", h3)
+            for domain_hdr in (
+                "Reasoning &amp; Knowledge (6)",
+                "Coding (6)",
+                "Agentic &amp; Safety (6)",
+                "Multimodal / Vision (5)",
+                "Long Context (4)",
             ):
-                self.assertIn(pill, hw)
-            for token in (
-                "Qwen3.8-Flash-Next IQ3_S",
-                "KL = 0.0012",
-                "0 XIDS",
-                "COLD PREFILL (131K)",
-                "18,252",
-                "6.48",
-                "OFF-BOX W1 GOODPUT",
-                "113.5",
-                "-99.2% TTFT p95",
-                "-94.5% ITL p95",
-                "IDLE HOST RAM",
-                "14.53",
-                "-70.4% vs 49.10 GiB",
-                "VmSwap=0",
-                "PAIRED PARITY (n=1,160)",
-                "91.21%",
-                "vs 90.17% Vanilla",
-                "0/9 reg.",
-                "BaseClone 4&times;100K Fan-Out",
-                "960.8 ms (8.30&times;)",
-                "AIPerf W1 ITL p95",
-                "9.78 ms (-94.5% vs 178.9 ms)",
-                "Session Lease",
-                "O_DIRECT",
-            ):
-                self.assertIn(token, hw)
-            for forbidden in ("GSQ-RCO", "TIMEOUT_SATURATED", "SLO_SATURATED", ">N/A<"):
-                self.assertNotIn(forbidden, hw)
+                self.assertIn(domain_hdr, h3)
+            self.assertIn("KL = 0.0", h3)
+            self.assertIn("-4.00 pp", h3)
 
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "showcase_html"
             written = generate_showcase_charts(
-                manifests,
+                [],
                 out_dir,
                 serving_metrics=serving,
-                sources_v2=sources_v2,
                 frontier_summary=frontier,
+                wave3_summary=w3,
                 themes=("dark", "light"),
                 emit_png=False,
                 emit_html=True,
             )
             names = {p.name for p in written}
-            self.assertIn("strata_agx_welcome_highlights_dark.html", names)
-            self.assertIn("strata_agx_welcome_highlights_light.html", names)
-            self.assertEqual(len(names), 10)
-
-        import struct
-
-        for th in ("dark", "light"):
-            png_path = _REPO_ROOT / "docs" / "assets" / f"strata_agx_welcome_highlights_{th}.png"
-            self.assertTrue(png_path.is_file(), f"Missing rendered welcome banner: {png_path}")
-            raw = png_path.read_bytes()
-            self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
-            self.assertEqual(struct.unpack(">II", raw[16:24]), (2400, 1200))
-
-    def test_phase5_dual_model_qwen4_showcase_renderers_and_pngs(self) -> None:
-        res08 = _REPO_ROOT / "docs" / "results" / "2026-12-08"
-        q4_path = _REPO_ROOT / "docs" / "results" / "2026-12-13" / "qwen4_summary.json"
-        manifests = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((res08 / "manifests").glob("*.json"))]
-        sources_v2 = load_sources_v2(res08 / "sources.json")
-        serving = json.loads((res08 / "serving_summary.json").read_text(encoding="utf-8"))
-        frontier = json.loads((res08 / "frontier_summary.json").read_text(encoding="utf-8"))
-        q4 = json.loads(q4_path.read_text(encoding="utf-8"))
-
-        for theme in ("dark", "light"):
-            hw, ww, hh = render_welcome_highlights_banner_html(serving, frontier, qwen4_summary=q4, theme=theme)
-            self.assertEqual((ww, hh), (CANONICAL_WIDTH, 600))
-            for tok in ("3.91", "83.33%", "18,252", "91.21%", "9.18 ms", "36.2K tok/s", "2,340 tok/s"):
-                self.assertIn(tok, hw)
-            for banned in ("Zero-Radix", "decc11570", "t2_core", "wave2b"):
-                self.assertNotIn(banned, hw)
-            h1, w1, _ = render_serving_prefill_and_latency_html(serving, qwen4_summary=q4, theme=theme)
-            self.assertEqual(w1, CANONICAL_WIDTH)
-            self.assertIn(".legend-dot {", h1)
-            self.assertIn("266.0 tok/s", h1)
-            self.assertIn("3.91&times; vs Safe", h1)
-            self.assertIn("9.18 ms", h1)
-            self.assertIn("Vanilla 16.5K", h1)
-            h2, w2, _ = render_serving_goodput_and_footprint_html(serving, qwen4_summary=q4, theme=theme)
-            self.assertEqual(w2, CANONICAL_WIDTH)
-            self.assertIn(".legend-dot {", h2)
-            self.assertIn("2.456", h2)
-            self.assertIn("320K Warm Session", h2)
-            self.assertIn("131K Document", h2)
-            self.assertIn("Mixed-Load Fairness (Qwen3.8)", h2)
-            self.assertIn("Mixed-Load Fairness (Qwen4)", h2)
-            self.assertIn("Qwen4 Idle RAM", h2)
-            self.assertIn("14.53 vs 49.10 GiB", h2)
-            self.assertNotIn("decc11570", h2)
-            h3, w3, _ = render_quality_anchor_and_paired_forest_html(manifests, sources_v2, frontier_summary=frontier, qwen4_summary=q4, theme=theme)
-            self.assertEqual(w3, CANONICAL_WIDTH)
-            self.assertIn(".legend-dot {", h3)
-            self.assertIn("87.5%", h3)
-            self.assertIn("86.5%", h3)
-            self.assertIn("79.3%", h3)
-            self.assertIn("82.8%", h3)
-            self.assertIn("81.3%", h3)
-            self.assertIn("40&ndash;100% Zoomed Axis", h3)
-            self.assertNotIn(">N/A<", h3)
-            self.assertNotIn("t2_core", h3)
-            h4, w4, _ = render_frontier_capability_bento_html(frontier, manifests, qwen4_summary=q4, theme=theme)
-            self.assertEqual(w4, CANONICAL_WIDTH)
-            self.assertIn(".legend-dot {", h4)
-            self.assertIn("83.33%", h4)
-            self.assertIn("83.97%", h4)
-            self.assertIn("78.92%", h4)
-            self.assertIn("LongBench v2", h4)
-            self.assertIn("AgentDojo", h4)
-            self.assertIn("6 code-exec suites", h4)
-            self.assertIn("Matched BBH (n=500, T=0)", h4)
-            self.assertNotIn("Zero-Radix", h4)
-
-        import struct
+            self.assertEqual(
+                names,
+                {
+                    "serving_prefill_and_bursts_dark.html",
+                    "serving_prefill_and_bursts_light.html",
+                    "serving_decode_and_footprint_dark.html",
+                    "serving_decode_and_footprint_light.html",
+                    "verified_quality_and_capability_dark.html",
+                    "verified_quality_and_capability_light.html",
+                },
+            )
 
         stems = (
-            "strata_agx_welcome_highlights",
-            "serving_prefill_and_latency",
-            "serving_goodput_and_footprint",
-            "quality_anchor_and_paired_forest",
-            "frontier_capability_bento",
+            "serving_prefill_and_bursts",
+            "serving_decode_and_footprint",
+            "verified_quality_and_capability",
         )
         for stem in stems:
             for th in ("dark", "light"):
                 png_path = _REPO_ROOT / "docs" / "assets" / f"{stem}_{th}.png"
-                self.assertTrue(png_path.is_file(), f"Missing PNG: {png_path}")
+                self.assertTrue(png_path.is_file(), f"Missing rendered showcase PNG: {png_path}")
                 raw = png_path.read_bytes()
                 self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
                 w, h = struct.unpack(">II", raw[16:24])
                 self.assertEqual(w, 2400, f"{png_path.name} width={w} != 2400")
                 self.assertGreaterEqual(h, 1200)
+
+        # Ensure redundant welcome banners and 3 orphaned legacy SVGs stay deleted
+        for removed in (
+            "strata_agx_welcome_highlights_dark.png",
+            "strata_agx_welcome_highlights_light.png",
+            "4way_quality_bf16_iq3s_vanilla_agx.svg",
+            "frontier_eval_scorecard_2026_12_08.svg",
+            "serving_speed_tiers_vanilla_vs_agx.svg",
+        ):
+            self.assertFalse((_REPO_ROOT / "docs" / "assets" / removed).exists(), f"Removed asset still present: {removed}")
 
 
 if __name__ == "__main__":

@@ -30,11 +30,10 @@ try:
         THEMES as SHOWCASE_THEMES,
         generate_showcase_charts,
         rasterize_html_to_png,
-        render_frontier_capability_bento_html,
-        render_quality_anchor_and_paired_forest_html,
-        render_serving_goodput_and_footprint_html,
-        render_serving_prefill_and_latency_html,
-        render_welcome_highlights_banner_html,
+        render_serving_decode_and_footprint_html,
+        render_serving_prefill_and_bursts_html,
+        render_verified_quality_and_capability_html,
+        validate_no_banned_strings,
     )
 except ImportError:
     from showcase_charts import (  # type: ignore[no-redef]
@@ -42,11 +41,10 @@ except ImportError:
         THEMES as SHOWCASE_THEMES,
         generate_showcase_charts,
         rasterize_html_to_png,
-        render_frontier_capability_bento_html,
-        render_quality_anchor_and_paired_forest_html,
-        render_serving_goodput_and_footprint_html,
-        render_serving_prefill_and_latency_html,
-        render_welcome_highlights_banner_html,
+        render_serving_decode_and_footprint_html,
+        render_serving_prefill_and_bursts_html,
+        render_verified_quality_and_capability_html,
+        validate_no_banned_strings,
     )
 
 SCHEMA_VERSION = "agx-provenance-manifest/v1"

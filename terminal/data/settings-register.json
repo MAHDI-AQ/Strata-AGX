@@ -87581,6 +87581,376 @@
    "where": {
     "terminal/serve/server.py": "STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS"
    }
+  },
+  {
+   "name": "STRATA_QWEN4_SCHED_HRRN_LREM",
+   "kind": "env",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "note": "Highest-response-ratio-next (HRRN) remaining-length priority for Qwen4-35B-A3B admission scheduling (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_QWEN4_SCHED_HRRN_LREM"
+   }
+  },
+  {
+   "name": "STRATA_ADMIT_FIFO",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Strict FIFO admission ordering when set to 1; default 0 allows short-first / priority admission.",
+   "where": {
+    "terminal/serve/server.py": "STRATA_ADMIT_FIFO"
+   }
+  },
+  {
+   "name": "STRATA_ADMIT_INTERLEAVE_AGED",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Interleave aged long-prompt waiters with short interactive turns under admission backpressure (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_ADMIT_INTERLEAVE_AGED"
+   }
+  },
+  {
+   "name": "STRATA_ADMIT_MAX_WAIT_S",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Aging deadline in seconds after which a waiting long prompt is promoted ahead of newer short turns (default 30).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_ADMIT_MAX_WAIT_S"
+   }
+  },
+  {
+   "name": "STRATA_ADMIT_SHORT_FIRST",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Token threshold below which interactive turns are admitted ahead of deep prefills (0 disables; e.g. 2048).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_ADMIT_SHORT_FIRST"
+   }
+  },
+  {
+   "name": "STRATA_BADMIT_HEAVY_MAX_DELTA",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Maximum delta-token ceiling for grouping heavy prefill tickets in batch admission (e.g. 5120).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_BADMIT_HEAVY_MAX_DELTA"
+   }
+  },
+  {
+   "name": "STRATA_BADMIT_HEAVY_PREP_WINDOW_MS",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Coalescing preparation window in milliseconds for heavy batch-admission tickets (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_BADMIT_HEAVY_PREP_WINDOW_MS"
+   }
+  },
+  {
+   "name": "STRATA_BADMIT_STEAL_IDLE_LEASE",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Allow batch admission to reclaim idle session slot leases without stalling pending cohorts (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_BADMIT_STEAL_IDLE_LEASE"
+   }
+  },
+  {
+   "name": "STRATA_BASE_MIN_TOKENS",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Minimum shared root prefix length in tokens before base-prefix capture and cloning activates (default 2048).",
+   "where": {
+    "terminal/serve/session_router.py": "STRATA_BASE_MIN_TOKENS"
+   }
+  },
+  {
+   "name": "STRATA_BASE_PREFIX_CLONE",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Enable zero-leak shared-prefix cloning across concurrent sessions sharing a common root prompt (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_BASE_PREFIX_CLONE"
+   }
+  },
+  {
+   "name": "STRATA_BATCH_ADMIT_PREP_WINDOW_MS",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Short coalescing preparation window in milliseconds before dispatching a batch-admit cohort (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_BATCH_ADMIT_PREP_WINDOW_MS"
+   }
+  },
+  {
+   "name": "STRATA_BINARY_IPC",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Use compact binary token-ID IPC framing between the Python server and the native engine process (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_BINARY_IPC"
+   }
+  },
+  {
+   "name": "STRATA_CANONICAL_TOOLS",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Canonicalize tool-definition ordering and formatting to maximize prompt-prefix cache hit rate (default 0).",
+   "where": {
+    "terminal/serve/frontend.py": "STRATA_CANONICAL_TOOLS"
+   }
+  },
+  {
+   "name": "STRATA_DELTA_ADMIT",
+   "kind": "env",
+   "family": "serve",
+   "status": "rollback",
+   "note": "On by default (1); set to 0 to disable delta-token admission accounting for warm multi-turn sessions.",
+   "where": {
+    "terminal/serve/server.py": "STRATA_DELTA_ADMIT"
+   }
+  },
+  {
+   "name": "STRATA_DELTA_ADMIT_TIER2",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Extend delta-token admission accounting to tier-2 (NVMe/host-cached) session resumes (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_DELTA_ADMIT_TIER2"
+   }
+  },
+  {
+   "name": "STRATA_HASH_V2_PREHYDRATE",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Trigger speculative NVMe session pre-hydration on v2 prefix-hash matches before slot prepare (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_HASH_V2_PREHYDRATE"
+   }
+  },
+  {
+   "name": "STRATA_HTTP_KEEPALIVE",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Enable HTTP/1.1 persistent keep-alive connections on the OpenAI-compatible server socket (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_HTTP_KEEPALIVE"
+   }
+  },
+  {
+   "name": "STRATA_IPC_DELTA",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Send only new suffix token IDs over binary IPC when a resident session continues in-place (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_IPC_DELTA"
+   }
+  },
+  {
+   "name": "STRATA_LOGPROBS_OPENAI_COMPAT",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Emit OpenAI-compatible top_logprobs schema fields on chat/completions responses (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_LOGPROBS_OPENAI_COMPAT"
+   }
+  },
+  {
+   "name": "STRATA_MSG_PREFIX_CACHE",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Cache tokenized message prefixes in the server frontend (1 = standard, 2 = fast orjson path; default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_MSG_PREFIX_CACHE"
+   }
+  },
+  {
+   "name": "STRATA_NVME_BIN_TOKENS",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Store session token arrays in compact binary format inside NVMe session streamer checkpoints (default 0).",
+   "where": {
+    "terminal/serve/nvme_session_streamer.py": "STRATA_NVME_BIN_TOKENS"
+   }
+  },
+  {
+   "name": "STRATA_NVME_HIGH_GIB",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "High-watermark disk usage threshold in GiB at which the NVMe cache reaper starts LRU eviction (default 700).",
+   "where": {
+    "terminal/serve/nvme_reaper.py": "STRATA_NVME_HIGH_GIB"
+   }
+  },
+  {
+   "name": "STRATA_NVME_LOW_GIB",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Low-watermark target in GiB to which the NVMe cache reaper trims persisted sessions during eviction (default 600).",
+   "where": {
+    "terminal/serve/nvme_reaper.py": "STRATA_NVME_LOW_GIB"
+   }
+  },
+  {
+   "name": "STRATA_NVME_MIN_FREE_GIB",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Emergency filesystem free-space floor in GiB enforced by the NVMe cache reaper via statvfs (default 350).",
+   "where": {
+    "terminal/serve/nvme_reaper.py": "STRATA_NVME_MIN_FREE_GIB"
+   }
+  },
+  {
+   "name": "STRATA_NVME_PREHYDRATE_OVERLAP",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Overlap speculative NVMe checkpoint hydration with request preparation in session_router (default 0).",
+   "where": {
+    "terminal/serve/session_router.py": "STRATA_NVME_PREHYDRATE_OVERLAP"
+   }
+  },
+  {
+   "name": "STRATA_NVME_REAPER",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Start the background NVMe session-cache reaper daemon enforcing TTL, watermarks, and free-space floor (default 0).",
+   "where": {
+    "terminal/serve/nvme_reaper.py": "STRATA_NVME_REAPER"
+   }
+  },
+  {
+   "name": "STRATA_NVME_TTL_SEC",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Maximum age in seconds before idle NVMe session checkpoints expire under the background reaper (default 604800 = 7 days).",
+   "where": {
+    "terminal/serve/nvme_reaper.py": "STRATA_NVME_TTL_SEC"
+   }
+  },
+  {
+   "name": "STRATA_PARALLEL_SOLO",
+   "kind": "env",
+   "family": "serve",
+   "status": "rollback",
+   "note": "Set to 0 to keep single-user requests in the unified batch slot path rather than switching to solo buffers.",
+   "where": {
+    "terminal/serve/server.py": "STRATA_PARALLEL_SOLO"
+   }
+  },
+  {
+   "name": "STRATA_SESSION_HASH",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Derive deterministic session routing IDs from conversation message prefixes when clients omit explicit IDs (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_SESSION_HASH"
+   }
+  },
+  {
+   "name": "STRATA_SESSION_HASH_V2",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Enable version-2 multi-depth prefix hashing in the session router for faster cache lookup and base cloning (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_SESSION_HASH_V2"
+   }
+  },
+  {
+   "name": "STRATA_SLOT_HELD_FAST_META",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Use fast metadata lookup for sessions already holding a live VRAM slot lease during admission (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_SLOT_HELD_FAST_META"
+   }
+  },
+  {
+   "name": "STRATA_STRICT_SESSION_LEASE",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Prevent pass-1 slot stealing from active leased sessions so multi-turn state stays resident in VRAM (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_STRICT_SESSION_LEASE"
+   }
+  },
+  {
+   "name": "STRATA_TOK_OFFLOAD_WORKERS",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Number of background worker threads for offloading long-prompt tokenization off the async HTTP event loop.",
+   "where": {
+    "terminal/serve/server.py": "STRATA_TOK_OFFLOAD_WORKERS"
+   }
+  },
+  {
+   "name": "STRATA_TOOL_MARKUP_RETRY",
+   "kind": "env",
+   "family": "serve",
+   "status": "rollback",
+   "note": "On by default (1); set to 0 to pass malformed tool-call markup through as text instead of issuing a retry.",
+   "where": {
+    "terminal/serve/server.py": "STRATA_TOOL_MARKUP_RETRY"
+   }
+  },
+  {
+   "name": "STRATA_UNIFIED_SESSION_LEASE",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Route Chat Completions and Responses API traffic through the unified session lease manager (default 0).",
+   "where": {
+    "terminal/serve/responses.py": "STRATA_UNIFIED_SESSION_LEASE"
+   }
+  },
+  {
+   "name": "STRATA_VISION_LAZY",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Load the vision encoder on demand and unload after idle timeout so text-only workloads keep maximum VRAM headroom (default 0).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_VISION_LAZY"
+   }
+  },
+  {
+   "name": "STRATA_VISION_IDLE_S",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Idle timeout in seconds before a lazily loaded vision encoder is unloaded (default 300).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_VISION_IDLE_S"
+   }
   }
  ]
 }

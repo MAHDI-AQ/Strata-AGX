@@ -608,6 +608,20 @@ def render_page(entries):
         for e in q4:
             out.append(f"| `{e['name'].replace('|', '/')}` | {e['note'].replace('|', '/')} | {e['kind']} | {e['status']} |")
         out.append("")
+    srv = [e for e in launch_settings() if e.get("family") == "serve"]
+    if srv:
+        out += [
+            "",
+            f"## Serve-side scheduling, session, vision & NVMe switches (Terminal) ({len(srv)})",
+            "",
+            "Environment variables read by the Python serving frontend (`terminal/serve/`). All opt-in switches stay off unless enabled.",
+            "",
+            "| Setting | What it does | Kind | Status |",
+            "|---|---|---|---|",
+        ]
+        for e in srv:
+            out.append(f"| `{e['name'].replace('|', '/')}` | {e['note'].replace('|', '/')} | {e['kind']} | {e['status']} |")
+        out.append("")
     out.append("")
     return "\n".join(out)
 

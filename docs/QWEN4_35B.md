@@ -4,6 +4,8 @@ Qwen4-35B-A3B is the first public model on the `qwen4exp` architecture at the `q
 shape (`-DSTRATA_GEOMETRY=q4_lite`); the published GGUF needs three conversions first.  This page is the recipe that
 ran on 3x V100-PCIE-16GB (GPUs 1-3, 48 GiB total), CUDA 12.6, engine 0.1.73.
 
+> **Strata-AGX (`sm_89`) Note:** The guide below covers the upstream `3× V100` setup. For `Strata-AGX`'s opt-in Ada Lovelace (`4× RTX 4090`, `16×512K`) `q4_lite` configuration, Merkle prefix caching, and matched benchmarks, see [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) and [BENCHMARKS.md](BENCHMARKS.md).
+
 ## 1. Build
 
 ```sh
