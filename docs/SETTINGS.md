@@ -1097,7 +1097,7 @@ except the thinking default (off) and the memory tier (chosen for your computer 
 | `--mtp FILE --spec mtp (Mac)` | the Metal engine takes the MTP sidecar like the CUDA and HIP ones since its command line was aligned (L32-METAL f9fbc1d186): --mtp FILE --spec mtp --spec-adaptive, only when its --info FILE --kv says mtp=1; a Mac keeps the whole model in memory: no tiers, no pictures | engine-flag | default |
 
 
-## Qwen4-35B-A3B options (25)
+## Qwen4-35B-A3B options (26)
 
 These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,
 except the build and the PLE table (chosen for your computer), pictures and the MTP sidecar (on by default; `--mtp off` and `--vision off` leave them out).
@@ -1130,4 +1130,49 @@ The engine flags named here are provisional until the engine's own list is final
 | `STRATA_QWEN4_BADMIT_COLD_COALESCE_INIT_MS` | Python-side stage-1 adaptive cold BADMIT coalescing wait in ms when active_decode == 0 and STRATA_QWEN4_BADMIT_CONC_PREFILL=1 (clamped to [0.0, 50.0], default 7.0; 0 disables solo hold). | env | opt-in |
 | `STRATA_QWEN4_BADMIT_COLD_COALESCE_GAP_MS` | Python-side stage-2 sliding inter-arrival gap in ms for cold BADMIT coalescing once >= 2 cold burst tickets arrive under STRATA_QWEN4_BADMIT_CONC_PREFILL=1 (clamped to [0.0, 20.0], default 2.5). | env | opt-in |
 | `STRATA_QWEN4_BADMIT_COLD_COALESCE_MAX_MS` | Python-side hard upper bound in ms for adaptive cold BADMIT coalescing when active_decode == 0 and STRATA_QWEN4_BADMIT_CONC_PREFILL=1 (clamped to [0.0, 50.0], default 14.0). | env | opt-in |
+| `STRATA_QWEN4_SCHED_HRRN_LREM` | Highest-response-ratio-next (HRRN) remaining-length priority for Qwen4-35B-A3B admission scheduling (default 0). | env | opt-in |
+
+
+## Serve-side scheduling, session, vision & NVMe switches (Terminal) (36)
+
+Environment variables read by the Python serving frontend (`terminal/serve/`). All opt-in switches stay off unless enabled.
+
+| Setting | What it does | Kind | Status |
+|---|---|---|---|
+| `STRATA_ADMIT_FIFO` | Strict FIFO admission ordering when set to 1; default 0 allows short-first / priority admission. | env | opt-in |
+| `STRATA_ADMIT_INTERLEAVE_AGED` | Interleave aged long-prompt waiters with short interactive turns under admission backpressure (default 0). | env | opt-in |
+| `STRATA_ADMIT_MAX_WAIT_S` | Aging deadline in seconds after which a waiting long prompt is promoted ahead of newer short turns (default 30). | env | opt-in |
+| `STRATA_ADMIT_SHORT_FIRST` | Token threshold below which interactive turns are admitted ahead of deep prefills (0 disables; e.g. 2048). | env | opt-in |
+| `STRATA_BADMIT_HEAVY_MAX_DELTA` | Maximum delta-token ceiling for grouping heavy prefill tickets in batch admission (e.g. 5120). | env | opt-in |
+| `STRATA_BADMIT_HEAVY_PREP_WINDOW_MS` | Coalescing preparation window in milliseconds for heavy batch-admission tickets (default 0). | env | opt-in |
+| `STRATA_BADMIT_STEAL_IDLE_LEASE` | Allow batch admission to reclaim idle session slot leases without stalling pending cohorts (default 0). | env | opt-in |
+| `STRATA_BASE_MIN_TOKENS` | Minimum shared root prefix length in tokens before base-prefix capture and cloning activates (default 2048). | env | opt-in |
+| `STRATA_BASE_PREFIX_CLONE` | Enable zero-leak shared-prefix cloning across concurrent sessions sharing a common root prompt (default 0). | env | opt-in |
+| `STRATA_BATCH_ADMIT_PREP_WINDOW_MS` | Short coalescing preparation window in milliseconds before dispatching a batch-admit cohort (default 0). | env | opt-in |
+| `STRATA_BINARY_IPC` | Use compact binary token-ID IPC framing between the Python server and the native engine process (default 0). | env | opt-in |
+| `STRATA_CANONICAL_TOOLS` | Canonicalize tool-definition ordering and formatting to maximize prompt-prefix cache hit rate (default 0). | env | opt-in |
+| `STRATA_DELTA_ADMIT` | On by default (1); set to 0 to disable delta-token admission accounting for warm multi-turn sessions. | env | rollback |
+| `STRATA_DELTA_ADMIT_TIER2` | Extend delta-token admission accounting to tier-2 (NVMe/host-cached) session resumes (default 0). | env | opt-in |
+| `STRATA_HASH_V2_PREHYDRATE` | Trigger speculative NVMe session pre-hydration on v2 prefix-hash matches before slot prepare (default 0). | env | opt-in |
+| `STRATA_HTTP_KEEPALIVE` | Enable HTTP/1.1 persistent keep-alive connections on the OpenAI-compatible server socket (default 0). | env | opt-in |
+| `STRATA_IPC_DELTA` | Send only new suffix token IDs over binary IPC when a resident session continues in-place (default 0). | env | opt-in |
+| `STRATA_LOGPROBS_OPENAI_COMPAT` | Emit OpenAI-compatible top_logprobs schema fields on chat/completions responses (default 0). | env | opt-in |
+| `STRATA_MSG_PREFIX_CACHE` | Cache tokenized message prefixes in the server frontend (1 = standard, 2 = fast orjson path; default 0). | env | opt-in |
+| `STRATA_NVME_BIN_TOKENS` | Store session token arrays in compact binary format inside NVMe session streamer checkpoints (default 0). | env | opt-in |
+| `STRATA_NVME_HIGH_GIB` | High-watermark disk usage threshold in GiB at which the NVMe cache reaper starts LRU eviction (default 700). | env | opt-in |
+| `STRATA_NVME_LOW_GIB` | Low-watermark target in GiB to which the NVMe cache reaper trims persisted sessions during eviction (default 600). | env | opt-in |
+| `STRATA_NVME_MIN_FREE_GIB` | Emergency filesystem free-space floor in GiB enforced by the NVMe cache reaper via statvfs (default 350). | env | opt-in |
+| `STRATA_NVME_PREHYDRATE_OVERLAP` | Overlap speculative NVMe checkpoint hydration with request preparation in session_router (default 0). | env | opt-in |
+| `STRATA_NVME_REAPER` | Start the background NVMe session-cache reaper daemon enforcing TTL, watermarks, and free-space floor (default 0). | env | opt-in |
+| `STRATA_NVME_TTL_SEC` | Maximum age in seconds before idle NVMe session checkpoints expire under the background reaper (default 604800 = 7 days). | env | opt-in |
+| `STRATA_PARALLEL_SOLO` | Set to 0 to keep single-user requests in the unified batch slot path rather than switching to solo buffers. | env | rollback |
+| `STRATA_SESSION_HASH` | Derive deterministic session routing IDs from conversation message prefixes when clients omit explicit IDs (default 0). | env | opt-in |
+| `STRATA_SESSION_HASH_V2` | Enable version-2 multi-depth prefix hashing in the session router for faster cache lookup and base cloning (default 0). | env | opt-in |
+| `STRATA_SLOT_HELD_FAST_META` | Use fast metadata lookup for sessions already holding a live VRAM slot lease during admission (default 0). | env | opt-in |
+| `STRATA_STRICT_SESSION_LEASE` | Prevent pass-1 slot stealing from active leased sessions so multi-turn state stays resident in VRAM (default 0). | env | opt-in |
+| `STRATA_TOK_OFFLOAD_WORKERS` | Number of background worker threads for offloading long-prompt tokenization off the async HTTP event loop. | env | opt-in |
+| `STRATA_TOOL_MARKUP_RETRY` | On by default (1); set to 0 to pass malformed tool-call markup through as text instead of issuing a retry. | env | rollback |
+| `STRATA_UNIFIED_SESSION_LEASE` | Route Chat Completions and Responses API traffic through the unified session lease manager (default 0). | env | opt-in |
+| `STRATA_VISION_LAZY` | Load the vision encoder on demand and unload after idle timeout so text-only workloads keep maximum VRAM headroom (default 0). | env | opt-in |
+| `STRATA_VISION_IDLE_S` | Idle timeout in seconds before a lazily loaded vision encoder is unloaded (default 300). | env | opt-in |
 
