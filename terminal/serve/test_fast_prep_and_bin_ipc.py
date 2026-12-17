@@ -20,10 +20,13 @@ import hashlib
 import json
 import os
 import random
+import contextlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -146,11 +149,46 @@ class _DummySvc:
 
 
 class TestCSessionHash64Parity(unittest.TestCase):
-    def test_c_session_hash64_fuzz_parity_all_lengths_and_buffers(self) -> None:
-        if os.name != "nt":
+    @contextlib.contextmanager
+    def _ensure_linux_c_hash64(self):
+        if os.name == "nt":
+            yield
+            return
+        if os.path.exists(nvme_reaper._NVME_STREAMER_SO):
             ptr_fn, bytes_fn = nvme_reaper._load_c_session_hash64()
             self.assertIsNotNone(ptr_fn, "libnvme_streamer.so must export strata_session_hash64 on Linux")
             self.assertIsNotNone(bytes_fn)
+            yield
+            return
+
+        c_src = Path(__file__).with_name("nvme_streamer.c")
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        self.assertIsNotNone(cc, "A C compiler (cc/gcc/clang) is required to build nvme_streamer.c on Linux")
+        orig_so = nvme_reaper._NVME_STREAMER_SO
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_so = os.path.join(tmpdir, "libnvme_streamer.so")
+            subprocess.run(
+                [cc, "-O3", "-shared", "-fPIC", "-pthread", str(c_src), "-o", tmp_so],
+                check=True,
+                timeout=30,
+            )
+            nvme_reaper._NVME_STREAMER_SO = tmp_so
+            nvme_reaper._C_HASH64_PTR_FN = nvme_reaper._C_HASH64_UNLOADED
+            nvme_reaper._C_HASH64_BYTES_FN = nvme_reaper._C_HASH64_UNLOADED
+            try:
+                ptr_fn, bytes_fn = nvme_reaper._load_c_session_hash64()
+                self.assertIsNotNone(ptr_fn, "compiled libnvme_streamer.so must export strata_session_hash64")
+                self.assertIsNotNone(bytes_fn)
+                yield
+            finally:
+                nvme_reaper._NVME_STREAMER_SO = orig_so
+                nvme_reaper._C_HASH64_PTR_FN = nvme_reaper._C_HASH64_UNLOADED
+                nvme_reaper._C_HASH64_BYTES_FN = nvme_reaper._C_HASH64_UNLOADED
+
+    def test_c_session_hash64_fuzz_parity_all_lengths_and_buffers(self) -> None:
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(self._ensure_linux_c_hash64())
 
         rng = random.Random(20261217)
         lengths = [0, 1, 2, 7, 8, 9, 15, 16, 31, 32, 33, 47, 63, 64, 65, 255, 1024, 4097, 172073]

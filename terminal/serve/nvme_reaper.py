@@ -67,6 +67,7 @@ _UNPACK_1Q = struct.Struct("<Q").unpack_from
 _PACK_64I = struct.Struct("<64i").pack
 
 
+_NVME_STREAMER_SO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libnvme_streamer.so")
 _C_HASH64_UNLOADED = object()
 _C_HASH64_PTR_FN = _C_HASH64_UNLOADED
 _C_HASH64_BYTES_FN = _C_HASH64_UNLOADED
@@ -80,7 +81,7 @@ def _load_c_session_hash64():
     _C_HASH64_BYTES_FN = None
     if os.name == "nt":
         return None, None
-    so_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libnvme_streamer.so")
+    so_path = _NVME_STREAMER_SO
     if not os.path.exists(so_path):
         return None, None
     try:
