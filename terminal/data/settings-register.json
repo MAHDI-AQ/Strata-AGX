@@ -76045,6 +76045,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_GEMM_BOOT_INVARIANCE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 492,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md:52"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA, default=0): snapshot post-boot effective free VRAM once before any prompt runs and account w8_/w16_ cache usage via exact 2 MiB CUDA slabs so dense FP8 prefill weight caching (w8_n) is invariant to T>=256 (PF-9 w8i_/cuBLASLt) vs T<256 arrival order while keeping the 800 MiB hard live physical OOM floor on every cudaMalloc.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_GRAPH_COALESCE",
    "backends": [
     "cuda-hip"
@@ -77107,7 +77137,7 @@
    "last_date": "2026-12-14",
    "status": "opt-in",
    "owner": "",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap — producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap \u2014 producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -100457,5 +100487,6 @@
     "terminal/serve/server.py": "STRATA_VISION_IDLE_S"
    }
   }
- ]
+ ],
+ "count": 2516
 }

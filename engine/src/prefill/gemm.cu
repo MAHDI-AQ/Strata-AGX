@@ -4,6 +4,7 @@
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 #include "strata/core/q4_opt.hpp"
+#include "strata/prefill/gemm_boot_budget.hpp"
 #endif
 #include "strata/core/emulate.hpp"
 #ifdef STRATA_Q4_OPT
@@ -4411,6 +4412,22 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     const bool w8i_t256_active = (w8i_t256_mode_ > 0);
     const bool w8i_t256_skip_w16 = (w8i_t256_mode_ == 1);
+    const bool w8_boot_inv_on = strata::core::qwen4_gemm_boot_invariance_enabled();
+    if (w8_boot_inv_on && !fb_boot_eff_set_ && w8_budget_ > 0 && w8_dev_ok) {
+        const uint64_t ready_fb_eff = strata::core::qwen4_boot_ready_fb_eff_bytes(dev_);
+        if (ready_fb_eff > 0) {
+            fb_boot_eff_ = ready_fb_eff;
+            fb_boot_eff_set_ = true;
+        } else if (w8_.empty() && w16_.empty() && w8i_.empty()) {
+            size_t fb0 = 0, tb0 = 0;
+            if (cudaMemGetInfo(&fb0, &tb0) == cudaSuccess) {
+                fb_boot_eff_ = static_cast<uint64_t>(fb0) + strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
+                fb_boot_eff_set_ = true;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
     const bool shape_i8_ok_top = N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0);
     // PF-9 (STRATA_QWEN4_PF_W8I8_T256=1|2, opt-in): route T>=256 dense GEMMs across all GPUs (K>=N + N>K)
     // onto 660 TOPS INT8 TC (w8i_mode=2, 800 MiB VRAM floor), leaving T<256 (Suite A) 0-ULP identical to baseline.
@@ -4543,6 +4560,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 // Keep split_peer_offload strictly equal to qwen4_split_head_peer_vram_bytes(dev_) (identical to main).
                 const size_t prewarm_credit = strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
                 size_t fb_eff = fb + prewarm_credit;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                if (w8_boot_inv_on && fb_boot_eff_set_) {
+                    fb_eff = static_cast<size_t>(strata::prefill::compute_boot_invariant_fb_eff(
+                        fb_boot_eff_, w8_phys_used_, w8_scale_alloc_bytes_, !w8_.empty(), w16_phys_used_));
+                }
+#endif
                 const int64_t split_peer_offload = (int64_t) strata::core::qwen4_split_head_peer_vram_bytes(dev_);
                 const int64_t shared_kv_saved = strata::core::qwen4_shared_kv_vram_saved_bytes(dev_);
                 const int64_t raw_reserve = std::max<int64_t>(w8_reserve_, STRATA_W8_AUTO_RESERVE_BYTES);
@@ -4559,10 +4582,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 // Weights unlocked in the reserve band below kW8AutoReserve (1400 MiB) (e.g. GPU 3 layers 11..21).
                 // GPUs/weights already above 1400 MiB (GPU 0/1/2) stay untouched for exact baseline parity.
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-                const int64_t fb_band_i64 = w8i_t256_active
-                    ? std::max<int64_t>(0, (int64_t) fb_eff + w8i_used_ - w16_skipped_bytes_)
-                    : (int64_t) fb_eff;
-                const size_t fb_band = (size_t) fb_band_i64;
+                const size_t fb_band = (w8_boot_inv_on && fb_boot_eff_set_)
+                    ? static_cast<size_t>(strata::prefill::compute_boot_invariant_fb_band(
+                          fb_eff, w8i_t256_active, w16_skipped_bytes_))
+                    : (size_t) (w8i_t256_active
+                          ? std::max<int64_t>(0, (int64_t) fb_eff + w8i_used_ - w16_skipped_bytes_)
+                          : (int64_t) fb_eff);
 #else
                 const size_t fb_band = fb_eff;
 #endif
@@ -4608,14 +4633,25 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #endif
                     if (!side_scratch_ && !w16_zone2_frozen_ && !stream_capturing_safe(stream_)) {
                         const int64_t w16_bytes = N * K * 2;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                        const int64_t w16_entry_phys = strata::prefill::gemm_w16_entry_phys_bytes(w16_bytes);
+                        const bool w16_live_phys_ok = (w8_boot_inv_on && fb_boot_eff_set_)
+                            ? strata::prefill::live_physical_floor_ok(fb, w16_bytes, w16_entry_phys)
+                            : (fb >= (size_t) w16_bytes + (800ull << 20));
+#else
+                        const bool w16_live_phys_ok = (fb >= (size_t) w16_bytes + (800ull << 20));
+#endif
                         if (w8_used_ + w16_used_ + w16_bytes <= w8_budget_ &&
-                            fb >= (size_t) w16_bytes + (800ull << 20) &&
+                            w16_live_phys_ok &&
                             fb_eff > (size_t) w16_bytes + (size_t) effective_reserve) {
                             uint16_t* cw = nullptr;
                             if (cudaMalloc((void**) &cw, (size_t) w16_bytes) == cudaSuccess) {
                                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
                                 w16_.push_back({W_blocks, ggml_type, N, K, cw});
                                 w16_used_ += w16_bytes;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                                w16_phys_used_ += w16_entry_phys;
+#endif
                                 f16(X, cw, Y, T, N, K, ldy, beta);
                                 return;
                             }
@@ -4633,7 +4669,15 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 for (;;) {
                     bool amax_alloc_failed = false;
 #ifdef STRATA_Q4_OPT
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                    const int64_t w8_entry_phys = strata::prefill::gemm_w8_entry_phys_bytes(alloc_bytes);
+                    const bool w8_live_phys_ok = (w8_boot_inv_on && fb_boot_eff_set_)
+                        ? strata::prefill::live_physical_floor_ok(fb, total_bytes, w8_entry_phys)
+                        : (fb >= (size_t) total_bytes + (800ull << 20));
+                    if (w8_live_phys_ok &&
+#else
                     if (fb >= (size_t) total_bytes + (800ull << 20) &&
+#endif
                         fb_eff > (size_t) total_bytes + (size_t) effective_reserve &&
 #else
                     if (fb > (size_t) total_bytes + (size_t) effective_reserve &&
@@ -4662,7 +4706,14 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                     (const half*) scratch_, cw8, N * K, d_max_w_, d_scale_w);
                             }
 #ifdef STRATA_Q4_OPT
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                            w8_.push_back({W_blocks, ggml_type, N, K, cw8, d_scale_w, per_row, total_bytes, entry_no_small_t,
+                                           w8_entry_phys, alloc_scale_bytes});
+                            w8_phys_used_ += w8_entry_phys;
+                            w8_scale_alloc_bytes_ += alloc_scale_bytes;
+#else
                             w8_.push_back({W_blocks, ggml_type, N, K, cw8, d_scale_w, per_row, total_bytes, entry_no_small_t});
+#endif
                             cw8_no_small_t = entry_no_small_t;
 #else
                             w8_.push_back({W_blocks, ggml_type, N, K, cw8, d_scale_w, per_row, total_bytes});
@@ -4709,12 +4760,25 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                             W8Entry& e = w8_[smallest];
                             (void) cudaFree(e.d);
                             (void) cudaFree(e.scale_w);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                            w8_phys_used_ = std::max<int64_t>(0, w8_phys_used_ - e.phys_bytes);
+                            w8_scale_alloc_bytes_ = std::max<int64_t>(0, w8_scale_alloc_bytes_ - e.scale_alloc_bytes);
+#endif
                             w8_used_ -= smallest_bytes;
                             w8_.erase(w8_.begin() + smallest);
                             // Re-check free VRAM before the retry; the hard floor is unchanged.
                             retried = cudaMemGetInfo(&fb, &tb) == cudaSuccess;
 #ifdef STRATA_Q4_OPT
-                            if (retried) fb_eff = fb + prewarm_credit;
+                            if (retried) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                                fb_eff = (w8_boot_inv_on && fb_boot_eff_set_)
+                                    ? static_cast<size_t>(strata::prefill::compute_boot_invariant_fb_eff(
+                                          fb_boot_eff_, w8_phys_used_, w8_scale_alloc_bytes_, !w8_.empty(), w16_phys_used_))
+                                    : (fb + prewarm_credit);
+#else
+                                fb_eff = fb + prewarm_credit;
+#endif
+                            }
 #endif
                         }
                     }
@@ -4867,6 +4931,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
                                 w16_.push_back({W_blocks, ggml_type, N, K, cw});
                                 w16_used_ += bytes;
+                                w16_phys_used_ += strata::prefill::gemm_w16_entry_phys_bytes(bytes);
                                 if (!w8i_logged_) {
                                     w8i_logged_ = true;
                                     std::fprintf(stderr,

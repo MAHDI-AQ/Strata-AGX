@@ -20878,6 +20878,30 @@ int main(int argc, char** argv) {
                          dropped_fds, (double) file_bytes / 1073741824.0, (double) mmap_dropped_bytes / 1073741824.0);
         }
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (strata::core::qwen4_gemm_boot_invariance_enabled()) {
+            auto snap_dev_boot_fb = [](int dev) {
+                if (dev < 0 || dev >= 16) return;
+                const strata::core::OnDevice on(dev);
+                size_t fb_now = 0, tb_now = 0;
+                if (cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess) {
+                    const uint64_t pc = strata::core::qwen4_boot_prewarm_vram_bytes(dev);
+                    strata::core::qwen4_set_boot_ready_fb_eff_bytes(dev, static_cast<uint64_t>(fb_now) + pc);
+                } else {
+                    (void) cudaGetLastError();
+                }
+            };
+            int dev0 = 0;
+            if (cudaGetDevice(&dev0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dev0 = 0;
+            }
+            snap_dev_boot_fb(dev0);
+            for (const auto& stp : stages) {
+                snap_dev_boot_fb(stp->dev);
+            }
+        }
+#endif
 #ifdef STRATA_Q4_OPT
         if (merkle_cache_on) {
             std::string h0_model_id;
