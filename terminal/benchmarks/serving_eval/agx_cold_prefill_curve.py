@@ -37,22 +37,64 @@ from benchmarks.serving_eval.agx_suite_a_plusplus import (
 )
 from tools.eval_core.telemetry_collector import TelemetryCollector
 
-DEFAULT_COLD_PREFILL_RUNGS: tuple[int, ...] = (
+FULL_4K_TO_512K_RUNGS: tuple[int, ...] = (
     4096,
+    8192,
     16384,
+    32768,
     65536,
     131072,
     262144,
     327680,
-    358400,
+    409600,
+    491520,
     512000,
 )
+FAST_GATE_PREFILL_RUNGS: tuple[int, ...] = (
+    4096,
+    32768,
+    131072,
+    262144,
+    327680,
+    491520,
+)
+DEFAULT_COLD_PREFILL_RUNGS: tuple[int, ...] = FULL_4K_TO_512K_RUNGS
+PREFILL_RUNG_PRESETS: dict[str, tuple[int, ...]] = {
+    "default": DEFAULT_COLD_PREFILL_RUNGS,
+    "full-512k": FULL_4K_TO_512K_RUNGS,
+    "fast-gate": FAST_GATE_PREFILL_RUNGS,
+}
+
+
+def parse_rung_spec(raw: str) -> tuple[int, ...]:
+    """Parse comma-separated token rungs accepting both raw integers and k-shorthand (e.g. '4k,131k,480k,512k')."""
+    out: list[int] = []
+    for part in str(raw).split(","):
+        tok = part.strip().lower()
+        if not tok:
+            continue
+        if tok.endswith("k"):
+            val = int(round(float(tok[:-1]) * 1024))
+            # Clamp 512k (524288) to 512000 so system/user wrapper + output fits cleanly inside 524,288 context.
+            if val >= 524288:
+                val = 512000
+            out.append(val)
+        else:
+            out.append(int(tok))
+    if not out:
+        raise ValueError("--rungs must contain at least one integer or K-shorthand token count")
+    return tuple(out)
 
 
 def _format_context_label(target_tokens: int) -> str:
-    if target_tokens == 512000:
+    t = int(target_tokens)
+    if t in (512000, 524288):
         return "512K"
-    return f"{round(int(target_tokens) / 1024)}K"
+    if t in (480000, 491520):
+        return "480K"
+    if t in (400000, 409600):
+        return "400K"
+    return f"{round(t / 1024)}K"
 
 
 def run_cold_prefill_curve(
@@ -215,9 +257,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--base-url", default=os.environ.get("STRATA_BASE_URL", "http://127.0.0.1:8080/v1"))
     ap.add_argument("--model", default="default")
     ap.add_argument(
+        "--preset",
+        choices=("default", "full-512k", "fast-gate"),
+        default="default",
+        help="Named rung preset: default/full-512k (11 rungs 4K..512K) or fast-gate (6 rungs 4K..480K)",
+    )
+    ap.add_argument(
         "--rungs",
-        default=",".join(str(x) for x in DEFAULT_COLD_PREFILL_RUNGS),
-        help="Comma-separated context token rungs (default: 4096..512000)",
+        default=None,
+        help="Optional comma-separated context token rungs (ints or shorthand like 4k,32k,128k,400k,480k,512k)",
     )
     ap.add_argument("--reps", type=int, default=3, help="Repeats per rung (default: 3)")
     ap.add_argument("--api-key-file", type=Path, default=None)
@@ -231,9 +279,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     clean_base = validate_gateway_base_url(args.base_url)
     enforce_model_policy(args.model)
-    rungs = tuple(int(x.strip()) for x in str(args.rungs).split(",") if x.strip())
-    if not rungs:
-        raise ValueError("--rungs must contain at least one integer")
+    rungs = parse_rung_spec(args.rungs) if args.rungs is not None else PREFILL_RUNG_PRESETS[args.preset]
 
     if args.mode == "dry-plan":
         plan = {

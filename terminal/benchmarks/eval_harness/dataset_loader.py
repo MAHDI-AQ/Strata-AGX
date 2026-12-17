@@ -145,7 +145,12 @@ def resolve_pinned_dataset_dir(
     manifest = load_manifest_lock(manifest_path)
     entry = manifest["datasets"].get(dataset_key)
     if not isinstance(entry, Mapping):
-        raise KeyError(f"Dataset {dataset_key!r} is not pinned in {manifest_path}")
+        lower_key = dataset_key.lower()
+        if lower_key in manifest["datasets"] and isinstance(manifest["datasets"][lower_key], Mapping):
+            dataset_key = lower_key
+            entry = manifest["datasets"][lower_key]
+        else:
+            raise KeyError(f"Dataset {dataset_key!r} is not pinned in {manifest_path}")
     revision = str(entry["revision"])
     expected_repo_id = str(entry["repo_id"])
     expected_source_type = str(entry["source_type"])
@@ -727,6 +732,36 @@ def load_aime2025_samples(
         }
         for r in rows
     ]
+
+
+def load_hmmt_feb_2025_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+) -> list[dict[str, Any]]:
+    """Load pinned `MathArena/hmmt_feb_2025` (HMMT Feb 2025, n=30) rows."""
+    rows = load_pinned_task_rows("matharena/hmmt_feb_2025", cache_root=cache_root, manifest_path=manifest_path)
+    out: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        pid = r.get("problem_idx")
+        if pid is None:
+            pid = r.get("id", idx)
+        raw_types = r.get("problem_type")
+        if isinstance(raw_types, list):
+            ptypes = [str(x) for x in raw_types]
+        elif raw_types:
+            ptypes = [str(raw_types)]
+        else:
+            ptypes = []
+        out.append(
+            {
+                "task_id": f"hmmt_feb_2025_{pid}",
+                "prompt": f"{str(r['problem']).strip()}\n\nPut your final answer inside \\boxed{{...}}.",
+                "answer": str(r["answer"]).strip(),
+                "problem_type": ptypes,
+            }
+        )
+    return out
 
 
 def load_ifeval_samples(
@@ -1640,15 +1675,129 @@ def hydrate_nolima_cache(
     return ds_dir
 
 
+RULER_STANDARD_RUNGS: tuple[int, ...] = (64000, 128000, 320000, 480000)
+RULER_STANDARD_TASK_FAMILIES: tuple[str, ...] = ("mk_niah", "mv_niah", "vt", "cwe_qa")
+RULER_STANDARD_SAMPLES: int = 96
+
+
+def _build_ruler_sample_row(
+    *,
+    idx: int,
+    rung: int,
+    family: str,
+    niah_template: str,
+    needle_fmt: str,
+    filler_unit: str,
+    word_keys: Sequence[str],
+    rng: random.Random,
+) -> dict[str, Any]:
+    """Construct one deterministic RULER sample across `mk_niah`, `mv_niah`, `vt`, or `cwe_qa`."""
+    target_chars = max(512, int(rung) * 4)
+    k1 = word_keys[(idx * 97) % len(word_keys)]
+    k2 = word_keys[(idx * 97 + 13) % len(word_keys)]
+    k3 = word_keys[(idx * 97 + 29) % len(word_keys)]
+    if k2 == k1:
+        k2 = f"{k2}_alt"
+    if k3 in (k1, k2):
+        k3 = f"{k3}_aux"
+
+    def _assemble_with_inserts(inserts: Sequence[str]) -> str:
+        insert_block_len = sum(len(s) + 2 for s in inserts)
+        filler_budget = max(len(filler_unit), target_chars - insert_block_len)
+        n_segs = len(inserts) + 1
+        seg_chars = max(len(filler_unit), filler_budget // n_segs)
+        seg_reps = max(1, seg_chars // len(filler_unit))
+        seg = (filler_unit * seg_reps)[:seg_chars]
+        parts: list[str] = [seg]
+        for ins in inserts:
+            parts.append(f"\n{ins}\n")
+            parts.append(seg)
+        return "".join(parts)
+
+    if family == "mk_niah":
+        v1 = f"{rng.randint(1000000, 9999999)}"
+        d1 = f"{rng.randint(1000000, 9999999)}"
+        d2 = f"{rng.randint(1000000, 9999999)}"
+        n_target = needle_fmt.format(type_needle_v="numbers", key=k1, value=v1)
+        n_dist1 = needle_fmt.format(type_needle_v="numbers", key=k2, value=d1)
+        n_dist2 = needle_fmt.format(type_needle_v="numbers", key=k3, value=d2)
+        ctx = _assemble_with_inserts([n_dist1, n_target, n_dist2])
+        prompt = niah_template.format(type_needle_v="numbers", context=ctx, query=k1)
+        expected = [v1]
+    elif family == "mv_niah":
+        v1 = f"{rng.randint(1000000, 9999999)}"
+        v2 = f"{rng.randint(1000000, 9999999)}"
+        while v2 == v1:
+            v2 = f"{rng.randint(1000000, 9999999)}"
+        n1 = needle_fmt.format(type_needle_v="numbers", key=k1, value=v1)
+        n2 = needle_fmt.format(type_needle_v="numbers", key=k1, value=v2)
+        ctx = _assemble_with_inserts([n1, n2])
+        prompt = niah_template.format(type_needle_v="numbers", context=ctx, query=k1)
+        expected = [v1, v2]
+    elif family == "vt":
+        val = f"{rng.randint(1000000, 9999999)}"
+        var_a = f"VAR_{idx}_A"
+        var_b = f"VAR_{idx}_B"
+        var_c = f"VAR_{idx}_C"
+        hop1 = f"ASSIGN {var_a} = {val}."
+        hop2 = f"ASSIGN {var_b} = {var_a}."
+        hop3 = f"ASSIGN {var_c} = {var_b}."
+        ctx = _assemble_with_inserts([hop1, hop2, hop3])
+        prompt = (
+            "Memorize the variable assignments dispersed in the text below and trace the final value.\n\n"
+            f"{ctx}\n\n"
+            f"Question: What is the numeric value of {var_c}? Reply with the exact number."
+        )
+        expected = [val]
+    elif family == "cwe_qa":
+        tag1 = f"CW_{k1}_{rng.randint(100, 999)}"
+        tag2 = f"CW_{k2}_{rng.randint(100, 999)}"
+        while tag2 == tag1:
+            tag2 = f"CW_{k2}_{rng.randint(100, 999)}"
+        dist = f"CW_{k3}_{rng.randint(100, 999)}"
+        inserts = [
+            f"Record token: {tag1}.",
+            f"Record token: {tag2}.",
+            f"Record token: {tag1}.",
+            f"Record token: {dist}.",
+            f"Record token: {tag2}.",
+            f"Record token: {tag1}.",
+            f"Record token: {tag2}.",
+        ]
+        ctx = _assemble_with_inserts(inserts)
+        prompt = (
+            "Identify the two most frequently repeated Record token identifiers in the document below.\n\n"
+            f"{ctx}\n\n"
+            "Question: List both most frequent Record token identifiers."
+        )
+        expected = [tag1, tag2]
+    else:
+        raise ValueError(f"Unsupported RULER task family: {family!r}")
+
+    for needle in expected:
+        if needle not in prompt:
+            raise ValueError(
+                f"RULER generated prompt truncated expected needle {needle!r} at idx={idx}, family={family}, rung={rung}"
+            )
+    return {
+        "task_id": f"ruler_{family}_{rung}_{idx:04d}",
+        "task_family": family,
+        "prompt": prompt,
+        "expected_needles": expected,
+        "context_tokens_rung": int(rung),
+    }
+
+
 def hydrate_ruler_cache(
     cache_root: Path,
     *,
     repo_dir: Path,
-    n_samples: int = 42,
-    rungs: tuple[int, ...] = (64000, 100000, 150000, 200000, 260000, 320000, 400000),
+    n_samples: int = RULER_STANDARD_SAMPLES,
+    rungs: tuple[int, ...] = RULER_STANDARD_RUNGS,
+    task_families: tuple[str, ...] = RULER_STANDARD_TASK_FAMILIES,
     manifest_path: Path = MANIFEST_LOCK_PATH,
 ) -> Path:
-    """Build pinned offline `NVIDIA/RULER` multi-needle JSONL strictly from upstream RULER assets."""
+    """Build pinned offline `NVIDIA/RULER` standardized n=96 (4 lengths x 4 task families x 6) JSONL."""
     import importlib.util
 
     manifest = load_manifest_lock(manifest_path)
@@ -1696,40 +1845,47 @@ def hydrate_ruler_cache(
         word_keys = []
     if not word_keys:
         raise DatasetCacheMissingError(f"No English word keys found in {words_file}")
+    if not rungs:
+        raise ValueError("rungs must be non-empty")
+    if not task_families:
+        raise ValueError("task_families must be non-empty")
 
     rng = random.Random(42)
     rows_lines: list[str] = []
+    n_fam = len(task_families)
     for idx in range(int(n_samples)):
-        rung = rungs[idx % len(rungs)]
-        target_chars = int(rung) * 4
-        k1 = word_keys[(idx * 97) % len(word_keys)]
-        v1 = f"{rng.randint(1000000, 9999999)}"
-        v2 = f"{rng.randint(1000000, 9999999)}"
-        n1 = needle_fmt.format(type_needle_v="numbers", key=k1, value=v1)
-        n2 = needle_fmt.format(type_needle_v="numbers", key=k1, value=v2)
-        repeats = max(1, target_chars // len(filler_unit))
-        half = repeats // 2
-        ctx = (filler_unit * (half // 2)) + f"\n{n1}\n" + (filler_unit * (half // 2)) + f"\n{n2}\n" + (filler_unit * half)
-        prompt = niah_template.format(type_needle_v="numbers", context=ctx[:target_chars], query=k1)
-        if v1 not in prompt or v2 not in prompt:
-            raise ValueError(f"RULER generated prompt truncated needle values at idx={idx}, rung={rung}")
-        rows_lines.append(
-            json.dumps(
-                {
-                    "task_id": f"ruler_niah_{rung}_{idx:04d}",
-                    "prompt": prompt,
-                    "expected_needles": [v1, v2],
-                    "context_tokens_rung": int(rung),
-                },
-                ensure_ascii=False,
-            )
+        family = task_families[idx % n_fam]
+        rung = rungs[(idx // n_fam) % len(rungs)]
+        row = _build_ruler_sample_row(
+            idx=idx,
+            rung=int(rung),
+            family=str(family),
+            niah_template=niah_template,
+            needle_fmt=needle_fmt,
+            filler_unit=filler_unit,
+            word_keys=word_keys,
+            rng=rng,
         )
+        rows_lines.append(json.dumps(row, ensure_ascii=False))
 
     ds_dir = _dataset_cache_subdir(Path(cache_root).expanduser(), "nvidia/ruler", revision)
     ds_dir.mkdir(parents=True, exist_ok=True)
     (ds_dir / "data.jsonl").write_text("\n".join(rows_lines) + "\n", encoding="utf-8")
     (ds_dir / "manifest_pin.json").write_text(
-        json.dumps({"dataset": "nvidia/ruler", "repo_id": repo_id, "revision": revision, "source_type": source_type, "split": "validation", "row_count": len(rows_lines)}, indent=2) + "\n",
+        json.dumps(
+            {
+                "dataset": "nvidia/ruler",
+                "repo_id": repo_id,
+                "revision": revision,
+                "source_type": source_type,
+                "split": "validation",
+                "row_count": len(rows_lines),
+                "rungs": [int(r) for r in rungs],
+                "task_families": [str(f) for f in task_families],
+            },
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
     return ds_dir

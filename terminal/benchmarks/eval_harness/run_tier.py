@@ -514,6 +514,7 @@ def build_tier_execution_plan(
             for task_fn, subdir, ds_key in AA_SUITE_TASKS:
                 if ds_key not in req_datasets:
                     req_datasets.append(ds_key)
+                aa_max_tokens = 16384 if task_fn == "agx_aa_livecodebench_task" else 4096
                 commands.append(
                     build_inspect_docker_command(
                         task_target=f"terminal/benchmarks/eval_harness/inspect_tasks.py@{task_fn}",
@@ -523,6 +524,7 @@ def build_tier_execution_plan(
                         log_dir=work_dir / subdir,
                         temperature=0.0,
                         seed=42,
+                        max_tokens=aa_max_tokens,
                         limit=limit,
                         ca_cert_path=ca_cert_path,
                     )
@@ -629,6 +631,9 @@ def build_tier_execution_plan(
         verified_pins["soak_schedule"] = f"{n_bins}_bins_{len(sched)}_requests"
     if verify_cache and req_datasets:
         for ds_key in req_datasets:
+            if str(ds_key).startswith("builtin/"):
+                verified_pins[ds_key] = f"builtin:{ds_key}"
+                continue
             try:
                 ds_dir, entry = resolve_pinned_dataset_dir(ds_key, cache_root=resolved_cache)
                 verified_pins[ds_key] = f"{entry['source_type']}:{entry['repo_id']}@{entry['revision']} ({ds_dir})"
@@ -1015,9 +1020,446 @@ def execute_tier_run(
     }
 
 
+
+EVAL_PROFILES: dict[str, dict[str, Any]] = {
+    "fast-gate": {
+        "name": "profile_fast_gate_7cat",
+        "description": "<= 15 min 7-category fast lever/quant gate (cold prefill 4K..480K, NEEDLE_GATE 15/15, MRCR/GPQA/MMLU-Pro/AIME/MATH/LCB-16K/HumanEval+/Polyglot/Hermes/BFCL/Concurrency)",
+        "wall_budget_s": 900,
+        "avg3_suites": (),
+    },
+    "full-pub": {
+        "name": "profile_full_pub_7cat_avg3",
+        "description": "Stage 6 / Dual-Quant 7-category publication suite with k=3 avg@3 statistical power on small/medium suites, 4K..512K prefill, NEEDLE_GATE 15/15, RULER n=96, HMMT Feb 2025, LCB 16K, and Hermes tool recovery",
+        "wall_budget_s": 14400,
+        "avg3_suites": ("gpqa_diamond", "livebench_reasoning", "aime2025", "hmmt_feb_2025", "humanevalplus", "mrcr"),
+    },
+}
+
+
+def build_profile_execution_plan(
+    *,
+    profile: str,
+    base_url: str,
+    model: str,
+    cache_dir: Path | None = None,
+    hf_cache_dir: Path | None = None,
+    work_dir: Path = Path("artifacts/eval_profile"),
+    ca_cert_path: Path | None = None,
+    verify_cache: bool = True,
+    limit: int | None = None,
+    local_lab_root: Path | None = None,
+    local_lab_profile: str | None = None,
+    api_key_file: Path | None = None,
+    insecure_tls: bool = False,
+    mode: str = "plan",
+    skip_gated: bool = False,
+    skip_harbor: bool = False,
+) -> dict[str, Any]:
+    """Build a 7-category `--profile fast-gate` (<=15 min) or `--profile full-pub` (k=3 avg@3) plan."""
+    if profile not in EVAL_PROFILES:
+        raise ValueError(f"Unsupported profile {profile!r}; expected one of {sorted(EVAL_PROFILES)}")
+
+    clean_model = assert_no_banned_model_identifier(model)
+    clean_url = validate_gateway_base_url(base_url)
+    manifest = load_manifest_lock(MANIFEST_LOCK_PATH)
+    resolved_cache = cache_dir or Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
+    if hf_cache_dir is not None:
+        os.environ["HF_HOME"] = str(hf_cache_dir.expanduser())
+
+    key_args = ["--api-key-file", str(api_key_file)] if api_key_file is not None else []
+    tls_args = ["--insecure-tls"] if insecure_tls else []
+    ca_args = ["--ca-cert", str(ca_cert_path)] if ca_cert_path is not None else []
+    serv_mode = "live" if mode == "run" else "dry-plan"
+    sweep_mode = "knee-sweep" if mode == "run" else "dry-plan"
+
+    commands: list[list[str]] = []
+    req_datasets: list[str] = []
+    categories: dict[str, list[str]] = {
+        "speed_and_latency": [],
+        "knowledge": [],
+        "mathematics": [],
+        "coding": [],
+        "agentic_tool_use": [],
+        "long_context": [],
+        "multi_agent_concurrency": [],
+    }
+    skipped_harbor_suites: list[str] = []
+    subsample_specs: dict[str, dict[str, Any]] = {}
+
+    def _add_inspect(
+        category: str,
+        label: str,
+        task_fn: str,
+        ds_key: str,
+        *,
+        epochs: int = 1,
+        temperature: float = 0.0,
+        max_tokens: int = 4096,
+        max_connections: int = 8,
+        timeout_s: int = 180,
+        context_tokens: int = 32768,
+        default_limit: int | None = None,
+        sample_shuffle: int | None = None,
+    ) -> None:
+        if ds_key not in req_datasets:
+            req_datasets.append(ds_key)
+        eff_limit = limit if limit is not None else default_limit
+        if eff_limit is not None:
+            subsample_specs[label] = {
+                "subsample_limit": int(eff_limit),
+                **({"shuffle_seed": int(sample_shuffle)} if sample_shuffle is not None else {}),
+            }
+        categories[category].append(label)
+        commands.append(
+            build_inspect_docker_command(
+                task_target=f"terminal/benchmarks/eval_harness/inspect_tasks.py@{task_fn}",
+                base_url=clean_url,
+                model=clean_model,
+                cache_dir=resolved_cache,
+                log_dir=work_dir / f"inspect_{label}",
+                max_connections=max_connections,
+                temperature=temperature,
+                epochs=epochs,
+                seed=42,
+                timeout_s=timeout_s,
+                attempt_timeout_s=timeout_s,
+                max_retries=1,
+                max_tokens=max_tokens,
+                limit=int(eff_limit) if eff_limit is not None else None,
+                sample_shuffle=sample_shuffle,
+                context_tokens=context_tokens,
+                ca_cert_path=ca_cert_path,
+            )
+        )
+
+    if profile == "fast-gate":
+        # Category 1: Speed & Latency (~3.5 min)
+        categories["speed_and_latency"].extend(["cold_prefill_fast_gate", "suite_a_kl"])
+        commands.extend([
+            [
+                sys.executable,
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_cold_prefill_curve.py"),
+                "--mode", serv_mode, "--preset", "fast-gate", "--reps", "1",
+                "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args,
+                "--output", str(work_dir / "cold_prefill_fast_gate.json"),
+            ],
+            [
+                sys.executable,
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"),
+                "--mode", serv_mode, "--concurrency", "1",
+                "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args,
+                "--output", str(work_dir / "suite_a_kl.json"),
+            ],
+        ])
+        # Category 6: Long Context (~2.0 min)
+        categories["long_context"].append("needle_gate_15")
+        commands.append([
+            sys.executable,
+            str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_needle_gate.py"),
+            "--mode", serv_mode, "--preset", "15",
+            "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args,
+            "--output", str(work_dir / "needle_gate_15.json"),
+        ])
+        _add_inspect(
+            "long_context", "mrcr_fast", "agx_tier2_mrcr_task", "openai/mrcr",
+            epochs=1, temperature=0.0, max_tokens=4096, max_connections=2, timeout_s=300,
+            context_tokens=524288, default_limit=16, sample_shuffle=42,
+        )
+        # Category 2: Knowledge (~2.0 min)
+        _add_inspect(
+            "knowledge", "gpqa_fast", "agx_aa_gpqa_diamond_task", "fingertap/gpqa-diamond",
+            epochs=1, temperature=0.0, max_tokens=16384, max_connections=8, timeout_s=240,
+            context_tokens=32768, default_limit=48, sample_shuffle=42,
+        )
+        _add_inspect(
+            "knowledge", "mmlu_pro_fast", "agx_aa_mmlu_pro_task", "tiger-lab/mmlu-pro",
+            epochs=1, temperature=0.0, max_tokens=4096, max_connections=16, timeout_s=150,
+            context_tokens=8192, default_limit=200, sample_shuffle=42,
+        )
+        # Category 3: Mathematics (~1.5 min)
+        _add_inspect(
+            "mathematics", "aime2025_fast", "agx_aime2025_task", "math-ai/aime25",
+            epochs=1, temperature=0.0, max_tokens=16384, max_connections=8, timeout_s=300,
+            context_tokens=32768, default_limit=15, sample_shuffle=42,
+        )
+        _add_inspect(
+            "mathematics", "math500_fast", "agx_aa_math500_task", "huggingfaceh4/math-500",
+            epochs=1, temperature=0.0, max_tokens=8192, max_connections=8, timeout_s=180,
+            context_tokens=16384, default_limit=50, sample_shuffle=42,
+        )
+        # Category 4: Coding (~2.0 min)
+        _add_inspect(
+            "coding", "humanevalplus_fast", "agx_tier2_coding_and_schema_task", "evalplus/humanevalplus",
+            epochs=1, temperature=0.0, max_tokens=4096, max_connections=8, timeout_s=150,
+            context_tokens=16384, default_limit=32, sample_shuffle=42,
+        )
+        _add_inspect(
+            "coding", "livecodebench_fast", "agx_aa_livecodebench_task", "livecodebench/code_generation_lite",
+            epochs=1, temperature=0.0, max_tokens=16384, max_connections=8, timeout_s=300,
+            context_tokens=32768, default_limit=32, sample_shuffle=42,
+        )
+        _add_inspect(
+            "coding", "multifile_diff_fast", "agx_aider_polyglot_task", "aider-ai/polyglot-benchmark",
+            epochs=1, temperature=0.0, max_tokens=4096, max_connections=4, timeout_s=180,
+            context_tokens=32768, default_limit=16, sample_shuffle=42,
+        )
+        # Category 5: Agentic / Tool Use (~1.5 min)
+        _add_inspect(
+            "agentic_tool_use", "hermes_tool_recovery_fast", "agx_hermes_tool_recovery_task", "builtin/hermes_tool_recovery",
+            epochs=1, temperature=0.0, max_tokens=4096, max_connections=8, timeout_s=120,
+            context_tokens=16384, default_limit=48,
+        )
+        _add_inspect(
+            "agentic_tool_use", "bfcl_multiturn_fast", "agx_bfcl_multiturn_task", "gorilla-llm/bfcl",
+            epochs=1, temperature=0.0, max_tokens=2048, max_connections=8, timeout_s=150,
+            context_tokens=32768, default_limit=50, sample_shuffle=42,
+        )
+        # Category 7: Multi-Agent Concurrency (~2.0 min)
+        categories["multi_agent_concurrency"].extend(["scheduler_fairness", "baseclone_4way"])
+        commands.extend([
+            [
+                sys.executable,
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_scheduler_fairness_gate.py"),
+                "--mode", serv_mode, "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args,
+                "--output", str(work_dir / "scheduler_fairness_fast.json"),
+            ],
+            [
+                sys.executable,
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"),
+                "--mode", serv_mode, "--base-url", clean_url, "--model", clean_model,
+                "--base-clone-4way", *key_args, *ca_args, *tls_args,
+                "--output", str(work_dir / "baseclone_fast.json"),
+            ],
+        ])
+    else:
+        # full-pub: Full 7-category publication suite with k=3 avg@3 on small/medium suites
+        # Category 1: Speed & Latency
+        categories["speed_and_latency"].extend([
+            "cold_prefill_full_512k", "gateway_contract", "suite_a_kl", "scheduler_fairness", "goodput_w4",
+        ])
+        commands.extend([
+            [
+                sys.executable,
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_cold_prefill_curve.py"),
+                "--mode", serv_mode, "--preset", "full-512k", "--reps", "3",
+                "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args,
+                "--output", str(work_dir / "cold_prefill_full_512k.json"),
+            ],
+            [
+                sys.executable,
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_gateway_contract_gate.py"),
+                "--mode", serv_mode, "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args,
+                "--output", str(work_dir / "gateway_contract.json"),
+            ],
+            [
+                sys.executable,
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"),
+                "--mode", serv_mode, "--concurrency", "1",
+                "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args,
+                "--output", str(work_dir / "suite_a_kl.json"),
+            ],
+            [
+                sys.executable,
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_scheduler_fairness_gate.py"),
+                "--mode", serv_mode, "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args,
+                "--output", str(work_dir / "scheduler_fairness.json"),
+            ],
+            [
+                sys.executable,
+                str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_stateful_goodput_sweep.py"),
+                "--mode", sweep_mode, "--base-url", clean_url, "--model", clean_model,
+                "--workload", "W4", *key_args, *tls_args,
+                "--output", str(work_dir / "goodput_w4.json"),
+            ],
+        ])
+        # Category 2: Knowledge (T=0 paired + avg@3 on GPQA & LiveBench)
+        _add_inspect(
+            "knowledge", "gpqa_diamond_t0", "agx_aa_gpqa_diamond_task", "fingertap/gpqa-diamond",
+            epochs=1, temperature=0.0, max_tokens=16384, max_connections=8, timeout_s=240, context_tokens=32768,
+        )
+        _add_inspect(
+            "knowledge", "gpqa_diamond_avg3", "agx_aa_gpqa_diamond_task", "fingertap/gpqa-diamond",
+            epochs=3, temperature=0.7, max_tokens=16384, max_connections=8, timeout_s=240, context_tokens=32768,
+        )
+        _add_inspect(
+            "knowledge", "mmlu_pro", "agx_aa_mmlu_pro_task", "tiger-lab/mmlu-pro",
+            epochs=1, temperature=0.0, max_tokens=4096, max_connections=8, timeout_s=150,
+            context_tokens=8192, default_limit=1000, sample_shuffle=42,
+        )
+        _add_inspect(
+            "knowledge", "livebench_reasoning_avg3", "agx_tier2_livebench_reasoning_task", "livebench/reasoning",
+            epochs=3, temperature=0.7, max_tokens=4096, max_connections=8, timeout_s=180, context_tokens=16384,
+        )
+        # Category 3: Mathematics (AIME 2025 + HMMT Feb 2025 T=0 & avg@3 + MATH-500)
+        _add_inspect(
+            "mathematics", "aime2025_t0", "agx_aime2025_task", "math-ai/aime25",
+            epochs=1, temperature=0.0, max_tokens=16384, max_connections=8, timeout_s=300, context_tokens=32768,
+        )
+        _add_inspect(
+            "mathematics", "aime2025_avg3", "agx_aime2025_task", "math-ai/aime25",
+            epochs=3, temperature=0.7, max_tokens=16384, max_connections=8, timeout_s=300, context_tokens=32768,
+        )
+        _add_inspect(
+            "mathematics", "hmmt_feb_2025_t0", "agx_hmmt2025_task", "matharena/hmmt_feb_2025",
+            epochs=1, temperature=0.0, max_tokens=16384, max_connections=8, timeout_s=300, context_tokens=32768,
+        )
+        _add_inspect(
+            "mathematics", "hmmt_feb_2025_avg3", "agx_hmmt2025_task", "matharena/hmmt_feb_2025",
+            epochs=3, temperature=0.7, max_tokens=16384, max_connections=8, timeout_s=300, context_tokens=32768,
+        )
+        _add_inspect(
+            "mathematics", "math500", "agx_aa_math500_task", "huggingfaceh4/math-500",
+            epochs=1, temperature=0.0, max_tokens=8192, max_connections=8, timeout_s=180, context_tokens=16384,
+        )
+        # Category 4: Coding (LiveCodeBench 16K + HumanEval+ avg@3 + Aider Polyglot + LoCoDiff)
+        _add_inspect(
+            "coding", "livecodebench_16k", "agx_aa_livecodebench_task", "livecodebench/code_generation_lite",
+            epochs=1, temperature=0.0, max_tokens=16384, max_connections=8, timeout_s=300,
+            context_tokens=32768, default_limit=400, sample_shuffle=42,
+        )
+        _add_inspect(
+            "coding", "humanevalplus_avg3", "agx_tier2_coding_and_schema_task", "evalplus/humanevalplus",
+            epochs=3, temperature=0.7, max_tokens=4096, max_connections=8, timeout_s=180, context_tokens=16384,
+        )
+        _add_inspect(
+            "coding", "aider_polyglot", "agx_aider_polyglot_task", "aider-ai/polyglot-benchmark",
+            epochs=1, temperature=0.0, max_tokens=4096, max_connections=4, timeout_s=180,
+            context_tokens=32768, default_limit=60,
+        )
+        _add_inspect(
+            "coding", "locodiff", "agx_tier3_locodiff_task", "abanteai/locodiff-bench",
+            epochs=1, temperature=0.0, max_tokens=4096, max_connections=2, timeout_s=300,
+            context_tokens=256000, default_limit=60,
+        )
+        # Category 5: Agentic / Tool Use (BFCL schema + multiturn + Hermes recovery n=120 + Harbor TB2)
+        _add_inspect(
+            "agentic_tool_use", "bfcl_schema", "agx_tier2_bfcl_schema_task", "gorilla-llm/bfcl",
+            epochs=1, temperature=0.0, max_tokens=2048, max_connections=8, timeout_s=150, context_tokens=32768,
+        )
+        _add_inspect(
+            "agentic_tool_use", "bfcl_multiturn", "agx_bfcl_multiturn_task", "gorilla-llm/bfcl",
+            epochs=1, temperature=0.0, max_tokens=2048, max_connections=8, timeout_s=150,
+            context_tokens=32768, default_limit=150,
+        )
+        _add_inspect(
+            "agentic_tool_use", "hermes_tool_recovery", "agx_hermes_tool_recovery_task", "builtin/hermes_tool_recovery",
+            epochs=1, temperature=0.0, max_tokens=4096, max_connections=8, timeout_s=120,
+            context_tokens=16384, default_limit=120,
+        )
+        if skip_harbor:
+            skipped_harbor_suites.append("terminal_bench_2")
+        else:
+            categories["agentic_tool_use"].append("terminal_bench_2")
+            commands.append(
+                build_harbor_suite_command(
+                    "terminal_bench_2",
+                    base_url=clean_url,
+                    model=clean_model,
+                    jobs_dir=work_dir / "harbor_terminal_bench_2",
+                    ca_cert_path=ca_cert_path,
+                )
+            )
+        # Category 6: Long Context (NEEDLE_GATE 15/15 + MRCR avg@3 + RULER n=96)
+        categories["long_context"].append("needle_gate_15")
+        commands.append([
+            sys.executable,
+            str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_needle_gate.py"),
+            "--mode", serv_mode, "--preset", "15",
+            "--base-url", clean_url, "--model", clean_model, *key_args, *ca_args, *tls_args,
+            "--output", str(work_dir / "needle_gate_15.json"),
+        ])
+        _add_inspect(
+            "long_context", "mrcr_avg3", "agx_tier2_mrcr_task", "openai/mrcr",
+            epochs=3, temperature=0.7, max_tokens=4096, max_connections=2, timeout_s=300, context_tokens=524288,
+        )
+        _add_inspect(
+            "long_context", "ruler_n96", "agx_tier3_ruler_task", "nvidia/ruler",
+            epochs=1, temperature=0.0, max_tokens=1024, max_connections=2, timeout_s=300,
+            context_tokens=524288, default_limit=96,
+        )
+        # Category 7: Multi-Agent Concurrency
+        categories["multi_agent_concurrency"].append("baseclone_4way")
+        commands.append([
+            sys.executable,
+            str(_STRATA_ROOT / "terminal/benchmarks/serving_eval/agx_suite_a_plusplus.py"),
+            "--mode", serv_mode, "--base-url", clean_url, "--model", clean_model,
+            "--base-clone-4way", *key_args, *ca_args, *tls_args,
+            "--output", str(work_dir / "baseclone_4way_100k.json"),
+        ])
+        if local_lab_root is not None:
+            categories["multi_agent_concurrency"].append("local_agent_lab_workspaces")
+            commands.extend(
+                build_local_agent_lab_commands(
+                    lab_root=local_lab_root,
+                    base_url=clean_url,
+                    model=clean_model,
+                    profile_id=local_lab_profile,
+                    dry_run=(mode != "run"),
+                    work_dir=work_dir,
+                )
+            )
+
+    verified_pins: dict[str, str] = {}
+    skipped_gated_datasets: dict[str, dict[str, str]] = {}
+    gated_keys = {"cais/hle"}
+    if verify_cache and req_datasets:
+        for ds_key in req_datasets:
+            if str(ds_key).startswith("builtin/"):
+                verified_pins[ds_key] = f"builtin:{ds_key}"
+                continue
+            try:
+                ds_dir, entry = resolve_pinned_dataset_dir(ds_key, cache_root=resolved_cache)
+                verified_pins[ds_key] = f"{entry['source_type']}:{entry['repo_id']}@{entry['revision']} ({ds_dir})"
+            except DatasetCacheMissingError as exc:
+                entry = manifest.get("datasets", {}).get(ds_key, {})
+                is_gated = bool(entry.get("gated")) or ds_key in gated_keys
+                if skip_gated and is_gated:
+                    skipped_gated_datasets[ds_key] = {
+                        "status": "SKIPPED_HF_GATED",
+                        "repo_id": str(entry.get("repo_id", ds_key)),
+                        "revision": str(entry.get("revision", "")),
+                        "error": str(exc),
+                    }
+                    continue
+                raise
+
+    spec = EVAL_PROFILES[profile]
+    return {
+        "tier": None,
+        "profile": profile,
+        "tier_name": spec["name"],
+        "wall_budget_s": int(spec["wall_budget_s"]),
+        "avg3_suites": list(spec["avg3_suites"]),
+        "categories": categories,
+        "track": "text",
+        "suite": profile,
+        "gateway_base_url": clean_url,
+        "model": clean_model,
+        "manifest_schema": manifest["schema_version"],
+        "required_datasets": req_datasets,
+        "verified_pins": verified_pins,
+        "skipped_gated_datasets": skipped_gated_datasets,
+        "subsample_specs": subsample_specs,
+        "skipped_suites": (
+            {
+                "harbor": {
+                    "status": "SKIPPED_HOST_HARBOR_AND_D_VHDX_GUARD",
+                    "suites": skipped_harbor_suites,
+                }
+            }
+            if skipped_harbor_suites
+            else {}
+        ),
+        "command_count": len(commands),
+        "commands": commands,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Strata-AGX Unified Tier 0-4 Evaluation Orchestrator")
-    ap.add_argument("--tier", type=int, choices=(0, 1, 2, 3, 4), required=True)
+    ap.add_argument("--tier", type=int, choices=(0, 1, 2, 3, 4), default=None)
+    ap.add_argument("--profile", choices=("fast-gate", "full-pub"), default=None, help="7-category evaluation profile: fast-gate (<=15 min) or full-pub (k=3 avg@3)")
     ap.add_argument("--track", choices=("text", "vision"), default="text")
     ap.add_argument("--suite", choices=("core", "aa", "wave2b", "wave3a", "wave3b", "frontier", "vision", "all"), default="core")
     ap.add_argument("--mode", choices=("plan", "run"), default="plan")
@@ -1046,35 +1488,57 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--output", type=Path)
     args = ap.parse_args(argv)
 
+    if args.profile is None and args.tier is None:
+        ap.error("one of --tier or --profile is required")
     if args.mode == "run" and args.no_verify_cache:
         raise ValueError("--no-verify-cache is forbidden under --mode run (fail-closed dataset pin required)")
 
     try:
-        plan = build_tier_execution_plan(
-            tier=args.tier,
-            base_url=args.base_url,
-            model=args.model,
-            track=args.track,
-            suite=args.suite,
-            cache_dir=args.cache_dir,
-            hf_cache_dir=args.hf_cache_dir,
-            work_dir=args.work_dir,
-            ca_cert_path=args.ca_cert,
-            verify_cache=(not args.no_verify_cache) if args.mode == "plan" else True,
-            soak_hours=args.soak_hours,
-            soak_qps=args.soak_qps,
-            limit=args.limit,
-            local_lab_root=args.local_lab_root,
-            local_lab_profile=args.lab_profile,
-            api_key_file=args.api_key_file,
-            insecure_tls=args.insecure_tls,
-            mode=args.mode,
-            reference_json=args.reference_json,
-            alpha_telemetry_json=args.alpha_telemetry_json,
-            positions_per_bucket=args.positions_per_bucket,
-            skip_gated=args.skip_gated,
-            skip_harbor=args.skip_harbor,
-        )
+        if args.profile is not None:
+            plan = build_profile_execution_plan(
+                profile=args.profile,
+                base_url=args.base_url,
+                model=args.model,
+                cache_dir=args.cache_dir,
+                hf_cache_dir=args.hf_cache_dir,
+                work_dir=args.work_dir,
+                ca_cert_path=args.ca_cert,
+                verify_cache=(not args.no_verify_cache) if args.mode == "plan" else True,
+                limit=args.limit,
+                local_lab_root=args.local_lab_root,
+                local_lab_profile=args.lab_profile,
+                api_key_file=args.api_key_file,
+                insecure_tls=args.insecure_tls,
+                mode=args.mode,
+                skip_gated=args.skip_gated,
+                skip_harbor=args.skip_harbor,
+            )
+        else:
+            plan = build_tier_execution_plan(
+                tier=args.tier,
+                base_url=args.base_url,
+                model=args.model,
+                track=args.track,
+                suite=args.suite,
+                cache_dir=args.cache_dir,
+                hf_cache_dir=args.hf_cache_dir,
+                work_dir=args.work_dir,
+                ca_cert_path=args.ca_cert,
+                verify_cache=(not args.no_verify_cache) if args.mode == "plan" else True,
+                soak_hours=args.soak_hours,
+                soak_qps=args.soak_qps,
+                limit=args.limit,
+                local_lab_root=args.local_lab_root,
+                local_lab_profile=args.lab_profile,
+                api_key_file=args.api_key_file,
+                insecure_tls=args.insecure_tls,
+                mode=args.mode,
+                reference_json=args.reference_json,
+                alpha_telemetry_json=args.alpha_telemetry_json,
+                positions_per_bucket=args.positions_per_bucket,
+                skip_gated=args.skip_gated,
+                skip_harbor=args.skip_harbor,
+            )
     except DatasetCacheMissingError as exc:
         if args.mode == "run":
             receipt = build_receipt_v1(
@@ -1104,7 +1568,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "ignore_eos": False,
                 "temp": 0.0,
                 "seed": 42,
-                "flags_active": [f"tier={args.tier}", f"track={args.track}", f"suite={args.suite}"],
+                "flags_active": (
+                    [f"profile={args.profile}", f"track={args.track}"]
+                    if args.profile is not None
+                    else [f"tier={args.tier}", f"track={args.track}", f"suite={args.suite}"]
+                ),
             },
             metrics=plan,
             statistical_tests={},
@@ -1128,7 +1596,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "ignore_eos": False,
                 "temp": 0.0,
                 "seed": 42,
-                "flags_active": [f"tier={args.tier}", f"track={args.track}", f"suite={args.suite}", "mode=run"],
+                "flags_active": (
+                    [f"profile={args.profile}", f"track={args.track}", "mode=run"]
+                    if args.profile is not None
+                    else [f"tier={args.tier}", f"track={args.track}", f"suite={args.suite}", "mode=run"]
+                ),
             },
             metrics={**plan, "gate_decision": run_out["verdict"], "execution": run_out["execution"], "fail_reasons": run_out["fail_reasons"]},
             statistical_tests=run_out["statistical_tests"],

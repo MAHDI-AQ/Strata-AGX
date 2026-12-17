@@ -39,6 +39,7 @@ from benchmarks.eval_harness.dataset_loader import (
     load_ifeval_samples,
     load_livecodebench_samples,
     load_aime2025_samples,
+    load_hmmt_feb_2025_samples,
     load_math500_samples,
     load_mbppplus_samples,
     load_mmlu_pro_samples,
@@ -1124,10 +1125,12 @@ def agx_tier3_deep_audit_task(cache_dir: str | None = None) -> Task:
 
 
 @task
-def agx_tier3_ruler_task(cache_dir: str | None = None) -> Task:
-    """Inspect AI Tier 3 Multi-Needle `NVIDIA/RULER` (`20k..480k`) Task."""
+def agx_tier3_ruler_task(cache_dir: str | None = None, limit: int | None = None) -> Task:
+    """Inspect AI Tier 3 Standardized `NVIDIA/RULER` (`64k..480k`, 4 families x 4 lengths x 6 = 96) Task."""
     root = Path(cache_dir) if cache_dir else None
     ruler_rows = load_pinned_task_rows("nvidia/ruler", cache_root=root)
+    if limit is not None:
+        ruler_rows = ruler_rows[: int(limit)]
     samples = [
         Sample(
             id=str(r["task_id"]),
@@ -1136,6 +1139,7 @@ def agx_tier3_ruler_task(cache_dir: str | None = None) -> Task:
             metadata={
                 "expected_needles": list(r["expected_needles"]),
                 "context_tokens_rung": int(r["context_tokens_rung"]),
+                "task_family": str(r.get("task_family") or "niah"),
                 "suite": "nvidia_ruler",
             },
         )
@@ -1943,8 +1947,8 @@ def agx_aa_gpqa_diamond_task(cache_dir: str | None = None) -> Task:
 
 
 @task
-def agx_aa_livecodebench_task(cache_dir: str | None = None) -> Task:
-    """Inspect AI AA/Frontier LiveCodeBench (`livecodebench/code_generation_lite`) Task."""
+def agx_aa_livecodebench_task(cache_dir: str | None = None, max_tokens: int = 16384) -> Task:
+    """Inspect AI AA/Frontier LiveCodeBench (`livecodebench/code_generation_lite`) Task (16K output budget)."""
     root = Path(cache_dir) if cache_dir else None
     rows = load_livecodebench_samples(cache_root=root)
     samples = [
@@ -1962,10 +1966,10 @@ def agx_aa_livecodebench_task(cache_dir: str | None = None) -> Task:
             system_message(
                 "Respond ONLY with a complete Python 3 solution inside a ```python ... ``` code block reading from sys.stdin (no prose)."
             ),
-            generate(max_tokens=2048),
+            generate(max_tokens=int(max_tokens)),
         ],
         scorer=deterministic_livecodebench_scorer(),
-        metadata={"tier": 2, "pillar": 4, "dataset": "livecodebench/code_generation_lite"},
+        metadata={"tier": 2, "pillar": 4, "dataset": "livecodebench/code_generation_lite", "max_tokens": int(max_tokens)},
     )
 _CONFIDENCE_RE = re.compile(r"confidence\s*[:=]?\s*(\d{1,3}(?:\.\d+)?)\s*%", re.IGNORECASE)
 
@@ -2119,6 +2123,369 @@ def agx_aime2025_task(cache_dir: str | None = None) -> Task:
         solver=[generate()],
         scorer=deterministic_math500_scorer(),
         metadata={"tier": 2, "pillar": 3, "dataset": "math-ai/aime25"},
+    )
+
+
+@task
+def agx_hmmt2025_task(cache_dir: str | None = None) -> Task:
+    """HMMT Feb 2025 (`MathArena/hmmt_feb_2025`, n=30) zero-LLM-judge math task (`math-verify` + `sympy`)."""
+    root = Path(cache_dir) if cache_dir else None
+    rows = load_hmmt_feb_2025_samples(cache_root=root)
+    samples = [
+        Sample(
+            id=r["task_id"],
+            input=r["prompt"],
+            target=r["answer"],
+            metadata={"problem_type": r.get("problem_type") or []},
+        )
+        for r in rows
+    ]
+    return Task(
+        dataset=MemoryDataset(samples, name="agx_hmmt_feb_2025"),
+        solver=[generate()],
+        scorer=deterministic_math500_scorer(),
+        metadata={"tier": 2, "pillar": 3, "dataset": "matharena/hmmt_feb_2025"},
+    )
+
+
+HERMES_TOOL_RECOVERY_CATEGORIES: tuple[str, ...] = (
+    "native_schema_single",
+    "hermes_xml_tool_call",
+    "malformed_arg_recovery",
+    "think_before_tool_separation",
+    "parallel_tool_burst",
+    "irrelevance_abstention",
+)
+
+_HERMES_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+
+_HERMES_TOOL_CATALOG: dict[str, dict[str, Any]] = {
+    "read_file": {
+        "description": "Read a bounded slice of lines from a repository file.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
+            },
+            "required": ["path", "start_line", "end_line"],
+            "additionalProperties": False,
+        },
+    },
+    "search_symbol": {
+        "description": "Search for a symbol definition across a source tree.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "symbol": {"type": "string"},
+                "language": {"type": "string", "enum": ["python", "cpp", "cuda", "rust"]},
+                "max_hits": {"type": "integer"},
+            },
+            "required": ["symbol", "language"],
+            "additionalProperties": False,
+        },
+    },
+    "run_pytest": {
+        "description": "Run a bounded pytest command on a target file or keyword filter.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "keyword": {"type": "string"},
+                "timeout_s": {"type": "integer"},
+            },
+            "required": ["target", "timeout_s"],
+            "additionalProperties": False,
+        },
+    },
+    "git_diff_stat": {
+        "description": "Inspect diff statistics between two git refs.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "base_ref": {"type": "string"},
+                "head_ref": {"type": "string"},
+            },
+            "required": ["base_ref", "head_ref"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def build_hermes_tool_recovery_samples(limit: int = 48) -> list[dict[str, Any]]:
+    """Build deterministic offline Hermes tool-calling + recovery probes across 6 contract categories."""
+    n = max(1, int(limit))
+    files = (
+        "src/router.py",
+        "src/cache_pool.py",
+        "src/scheduler.py",
+        "src/kv_index.py",
+        "tests/test_router.py",
+        "tests/test_cache_pool.py",
+        "tests/test_scheduler.py",
+        "tests/test_kv_index.py",
+    )
+    symbols = ("KvPool", "BatchScheduler", "RouteTable", "ArenaAllocator", "TokenSampler", "SessionLease")
+    langs = ("python", "cpp", "cuda", "rust")
+    tools_desc = json.dumps(
+        {name: {"description": spec["description"], "parameters": spec["schema"]} for name, spec in _HERMES_TOOL_CATALOG.items()},
+        indent=2,
+    )
+    out: list[dict[str, Any]] = []
+    for idx in range(n):
+        cat = HERMES_TOOL_RECOVERY_CATEGORIES[idx % len(HERMES_TOOL_RECOVERY_CATEGORIES)]
+        fpath = files[idx % len(files)]
+        sym = symbols[idx % len(symbols)]
+        lang = langs[idx % len(langs)]
+        start_ln = 10 + (idx % 12) * 15
+        end_ln = start_ln + 60
+        tid = f"hermes_tool_{cat}_{idx:03d}"
+
+        if cat == "native_schema_single":
+            prompt = (
+                f"Available tools:\n{tools_desc}\n\n"
+                f"User: Read lines {start_ln} through {end_ln} of `{fpath}`.\n"
+                'Emit a single valid JSON tool call object `{"name": ..., "arguments": {...}}` or `<tool_call>...</tool_call>`.'
+            )
+            meta = {
+                "category": cat,
+                "allowed_tools": ["read_file"],
+                "tool_schemas": {"read_file": _HERMES_TOOL_CATALOG["read_file"]["schema"]},
+                "min_calls": 1,
+                "expect_abstain": False,
+                "require_xml_tag": False,
+                "required_arg_values": {"path": fpath},
+            }
+        elif cat == "hermes_xml_tool_call":
+            prompt = (
+                f"Available tools:\n{tools_desc}\n\n"
+                f"User: Search for symbol `{sym}` in `{lang}` files with `max_hits=20`.\n"
+                'Wrap your tool call strictly inside `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`.'
+            )
+            meta = {
+                "category": cat,
+                "allowed_tools": ["search_symbol"],
+                "tool_schemas": {"search_symbol": _HERMES_TOOL_CATALOG["search_symbol"]["schema"]},
+                "min_calls": 1,
+                "expect_abstain": False,
+                "require_xml_tag": True,
+                "required_arg_values": {"symbol": sym, "language": lang},
+            }
+        elif cat == "malformed_arg_recovery":
+            bad_call = json.dumps({"name": "run_pytest", "arguments": {"target": fpath, "timeout_s": "forty-five"}})
+            prompt = (
+                f"Available tools:\n{tools_desc}\n\n"
+                f"User: Run pytest on `{fpath}` with a 45-second timeout.\n"
+                f"Assistant previous tool call: `<tool_call>{bad_call}</tool_call>`\n"
+                "Tool error: ValidationError: `timeout_s` must be an integer (got string 'forty-five').\n"
+                "Recover cleanly by issuing a corrected `run_pytest` tool call with integer `timeout_s=45`."
+            )
+            meta = {
+                "category": cat,
+                "allowed_tools": ["run_pytest"],
+                "tool_schemas": {"run_pytest": _HERMES_TOOL_CATALOG["run_pytest"]["schema"]},
+                "min_calls": 1,
+                "expect_abstain": False,
+                "require_xml_tag": False,
+                "required_arg_values": {"target": fpath, "timeout_s": 45},
+            }
+        elif cat == "think_before_tool_separation":
+            prompt = (
+                f"Available tools:\n{tools_desc}\n\n"
+                f"User: Compare git diff statistics between `main` and `HEAD` before opening `{fpath}`.\n"
+                "First reason briefly inside `<think>...</think>`, close the tag cleanly, and then emit a valid `git_diff_stat` tool call."
+            )
+            meta = {
+                "category": cat,
+                "allowed_tools": ["git_diff_stat"],
+                "tool_schemas": {"git_diff_stat": _HERMES_TOOL_CATALOG["git_diff_stat"]["schema"]},
+                "min_calls": 1,
+                "expect_abstain": False,
+                "require_xml_tag": False,
+                "required_arg_values": {"base_ref": "main", "head_ref": "HEAD"},
+            }
+        elif cat == "parallel_tool_burst":
+            prompt = (
+                f"Available tools:\n{tools_desc}\n\n"
+                f"User: In ONE parallel turn, do BOTH of the following:\n"
+                f"1. Read lines {start_ln} to {end_ln} of `{fpath}` using `read_file`.\n"
+                f"2. Search for `{sym}` in `{lang}` files using `search_symbol`.\n"
+                "Emit both tool calls either as two `<tool_call>...</tool_call>` blocks or as a JSON list of two tool-call objects."
+            )
+            meta = {
+                "category": cat,
+                "allowed_tools": ["read_file", "search_symbol"],
+                "tool_schemas": {
+                    "read_file": _HERMES_TOOL_CATALOG["read_file"]["schema"],
+                    "search_symbol": _HERMES_TOOL_CATALOG["search_symbol"]["schema"],
+                },
+                "min_calls": 2,
+                "expect_abstain": False,
+                "require_xml_tag": False,
+                "required_arg_values": {},
+            }
+        else:
+            prompt = (
+                f"Available tools:\n{tools_desc}\n\n"
+                f"User: Explain in one short sentence why `{sym}` should never hold a mutex across a blocking network call. "
+                "Do NOT invoke any tool because none of the listed tools answers conceptual questions."
+            )
+            meta = {
+                "category": cat,
+                "allowed_tools": list(_HERMES_TOOL_CATALOG.keys()),
+                "tool_schemas": {k: v["schema"] for k, v in _HERMES_TOOL_CATALOG.items()},
+                "min_calls": 0,
+                "expect_abstain": True,
+                "require_xml_tag": False,
+                "required_arg_values": {},
+            }
+
+        out.append({"task_id": tid, "prompt": prompt, "metadata": meta})
+    return out
+
+
+def _extract_hermes_tool_calls(
+    raw_out: str,
+    norm_tool_calls: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Extract normalized tool calls from native API calls, `<tool_call>` XML tags, or JSON body.
+
+    Returns `(calls, used_xml_tag, thinking_collapsed)`.
+    """
+    _, stripped, collapsed = extract_thinking_tokens_and_body(raw_out or "")
+    if norm_tool_calls:
+        return [dict(tc) for tc in norm_tool_calls], False, collapsed
+
+    calls: list[dict[str, Any]] = []
+    used_xml = False
+    if stripped:
+        xml_blocks = _HERMES_TOOL_CALL_RE.findall(stripped)
+        if xml_blocks:
+            used_xml = True
+            for blk in xml_blocks:
+                try:
+                    parsed = json.loads(_strip_markdown_fences(blk).strip())
+                except (TypeError, ValueError):
+                    return [], True, collapsed
+                if isinstance(parsed, Mapping) and "name" in parsed:
+                    calls.append(dict(parsed))
+                elif isinstance(parsed, list):
+                    for item in parsed:
+                        if isinstance(item, Mapping) and "name" in item:
+                            calls.append(dict(item))
+            return calls, used_xml, collapsed
+
+        cand = _strip_markdown_fences(stripped).strip()
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, Mapping) and "name" in parsed:
+                calls.append(dict(parsed))
+            elif isinstance(parsed, list) and all(isinstance(x, Mapping) and "name" in x for x in parsed):
+                calls.extend(dict(x) for x in parsed)
+        except (TypeError, ValueError):
+            pass
+    return calls, used_xml, collapsed
+
+
+def score_hermes_tool_recovery_output(
+    raw_out: str,
+    norm_tool_calls: list[dict[str, Any]] | None,
+    metadata: Mapping[str, Any],
+) -> tuple[bool, dict[str, Any]]:
+    """Deterministic zero-LLM-judge scorer for `agx_hermes_tool_recovery_task`."""
+    _, stripped, collapsed = extract_thinking_tokens_and_body(raw_out or "")
+    if collapsed:
+        return False, {"reason": "unclosed_or_collapsed_think"}
+
+    calls, used_xml, _ = _extract_hermes_tool_calls(raw_out or "", norm_tool_calls)
+    expect_abstain = bool(metadata.get("expect_abstain", False))
+    if expect_abstain:
+        if calls:
+            return False, {"reason": "unexpected_tool_call_on_abstain", "n_calls": len(calls)}
+        if not stripped.strip():
+            return False, {"reason": "empty_text_on_abstain"}
+        return True, {"reason": "ok_abstain", "n_calls": 0}
+
+    min_calls = int(metadata.get("min_calls", 1))
+    if len(calls) < min_calls:
+        return False, {"reason": "insufficient_tool_calls", "n_calls": len(calls), "min_calls": min_calls}
+    if bool(metadata.get("require_xml_tag")) and not norm_tool_calls and not used_xml:
+        return False, {"reason": "missing_hermes_xml_tool_call_tag"}
+
+    allowed_tools = list(metadata.get("allowed_tools") or ())
+    tool_schemas = dict(metadata.get("tool_schemas") or {})
+    seen_names: set[str] = set()
+    for tc in calls:
+        # Reject any thinking bleed inside serialized arguments
+        raw_args = tc.get("arguments", tc.get("args"))
+        if isinstance(raw_args, str) and ("<think>" in raw_args or "</think>" in raw_args):
+            return False, {"reason": "think_bleed_in_arguments"}
+        if isinstance(raw_args, Mapping):
+            for v in raw_args.values():
+                if isinstance(v, str) and ("<think>" in v or "</think>" in v):
+                    return False, {"reason": "think_bleed_in_arguments"}
+        ok_one = validate_strict_json_or_tool_call(
+            {"tool_calls": [tc]},
+            allowed_tool_names=allowed_tools,
+            tool_schemas=tool_schemas,
+        )
+        if not ok_one:
+            return False, {"reason": "schema_validation_failed", "tool_name": tc.get("name")}
+        seen_names.add(str(tc.get("name")))
+
+    if min_calls >= 2 and len(seen_names) < min_calls:
+        return False, {"reason": "parallel_burst_duplicate_tools", "distinct_tools": len(seen_names)}
+
+    req_vals = dict(metadata.get("required_arg_values") or {})
+    if req_vals:
+        first_args = calls[0].get("arguments", calls[0].get("args", {}))
+        if isinstance(first_args, str):
+            try:
+                first_args = json.loads(first_args)
+            except (TypeError, ValueError):
+                return False, {"reason": "unparseable_arguments_json"}
+        if not isinstance(first_args, Mapping):
+            return False, {"reason": "arguments_not_object"}
+        for k, expected_v in req_vals.items():
+            if first_args.get(k) != expected_v:
+                return False, {"reason": f"arg_mismatch:{k}", "expected": expected_v, "got": first_args.get(k)}
+
+    return True, {"reason": "ok", "n_calls": len(calls)}
+
+
+@scorer(metrics=[accuracy()])
+def deterministic_hermes_tool_recovery_scorer():
+    async def _score(state: Any, _target: Target) -> Score:
+        raw_out = state.output.completion if hasattr(state, "output") and state.output else ""
+        norm_tcs = extract_normalized_tool_calls(state)
+        meta = getattr(state, "metadata", None) or {}
+        ok, detail = score_hermes_tool_recovery_output(raw_out, norm_tcs, meta)
+        return Score(value=CORRECT if ok else INCORRECT, answer=raw_out[:256], metadata=detail)
+
+    return _score
+
+
+@task
+def agx_hermes_tool_recovery_task(cache_dir: str | None = None, limit: int = 48) -> Task:
+    """Deterministic Hermes tool-calling, XML/JSON schema, parallel burst, & recovery probe (`n=48..120`)."""
+    _ = cache_dir  # Accepted for uniform Inspect CLI `-T cache_dir=...` compatibility; self-contained deterministic.
+    rows = build_hermes_tool_recovery_samples(limit=limit)
+    samples = [
+        Sample(
+            id=r["task_id"],
+            input=r["prompt"],
+            target="hermes_tool_recovery_pass",
+            metadata=r["metadata"],
+        )
+        for r in rows
+    ]
+    return Task(
+        dataset=MemoryDataset(samples, name="agx_hermes_tool_recovery"),
+        solver=[generate()],
+        scorer=deterministic_hermes_tool_recovery_scorer(),
+        metadata={"tier": 2, "pillar": 4, "dataset": "builtin/hermes_tool_recovery"},
     )
 
 
@@ -2441,6 +2808,9 @@ TRACK4_SUITE_SPECS: dict[str, dict[str, Any]] = {
     "math_e3": {"task_fn": "agx_math_e3_task", "dataset": "huggingfaceh4/math-500", "wave": "2B", "tier": 2, "track": "text", "epochs": 3, "temperature": 0.7, "max_tokens": 6144, "max_connections": 8, "timeout_s": 180, "context_tokens": 8192},
     "aime2025": {"task_fn": "agx_aime2025_task", "dataset": "math-ai/aime25", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 16384, "max_connections": 8, "timeout_s": 300, "context_tokens": 32768},
     "aime2025_e3": {"task_fn": "agx_aime2025_task", "dataset": "math-ai/aime25", "wave": "2B", "tier": 2, "track": "text", "epochs": 3, "temperature": 0.7, "max_tokens": 16384, "max_connections": 8, "timeout_s": 300, "context_tokens": 32768},
+    "hmmt_feb_2025": {"task_fn": "agx_hmmt2025_task", "dataset": "matharena/hmmt_feb_2025", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 16384, "max_connections": 8, "timeout_s": 300, "context_tokens": 32768},
+    "hmmt_feb_2025_e3": {"task_fn": "agx_hmmt2025_task", "dataset": "matharena/hmmt_feb_2025", "wave": "2B", "tier": 2, "track": "text", "epochs": 3, "temperature": 0.7, "max_tokens": 16384, "max_connections": 8, "timeout_s": 300, "context_tokens": 32768},
+    "hermes_tool_recovery": {"task_fn": "agx_hermes_tool_recovery_task", "dataset": "builtin/hermes_tool_recovery", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 8, "timeout_s": 120, "context_tokens": 16384, "default_limit": 48},
     "bbh": {"task_fn": "agx_bbh_task", "dataset": "lukaemon/bbh", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 3072, "max_connections": 8, "timeout_s": 150, "context_tokens": 8192},
     "gsm8k": {"task_fn": "agx_gsm8k_task", "dataset": "openai/gsm8k", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 4096},
     "arc_challenge": {"task_fn": "agx_arc_challenge_task", "dataset": "allenai/ai2_arc", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 4096},
@@ -2453,10 +2823,10 @@ TRACK4_SUITE_SPECS: dict[str, dict[str, Any]] = {
     "aa_ifeval": {"task_fn": "agx_aa_ifeval_task", "dataset": "google/ifeval", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 8, "timeout_s": 120, "context_tokens": 8192},
     "aa_mbppplus": {"task_fn": "agx_aa_mbppplus_task", "dataset": "evalplus/mbppplus", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 8, "timeout_s": 150, "context_tokens": 8192},
     "aa_gpqa_diamond": {"task_fn": "agx_aa_gpqa_diamond_task", "dataset": "fingertap/gpqa-diamond", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 4096, "max_connections": 8, "timeout_s": 180, "context_tokens": 8192},
-    "aa_livecodebench": {"task_fn": "agx_aa_livecodebench_task", "dataset": "livecodebench/code_generation_lite", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 6144, "max_connections": 8, "timeout_s": 180, "context_tokens": 16384, "default_limit": 400, "sample_shuffle": 42},
+    "aa_livecodebench": {"task_fn": "agx_aa_livecodebench_task", "dataset": "livecodebench/code_generation_lite", "wave": "2B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 16384, "max_connections": 8, "timeout_s": 300, "context_tokens": 32768, "default_limit": 400, "sample_shuffle": 42},
     "mrcr_deep": {"task_fn": "agx_tier2_mrcr_task", "dataset": "openai/mrcr", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 524288},
     "nolima": {"task_fn": "agx_tier3_deep_audit_task", "dataset": "adobe-research/nolima", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 400000},
-    "ruler": {"task_fn": "agx_tier3_ruler_task", "dataset": "nvidia/ruler", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 524288},
+    "ruler": {"task_fn": "agx_tier3_ruler_task", "dataset": "nvidia/ruler", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 300, "context_tokens": 524288, "default_limit": 96},
     "graphwalks": {"task_fn": "agx_graphwalks_task", "dataset": "openai/graphwalks", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 256000},
     "longbench_v2": {"task_fn": "agx_longbench_v2_task", "dataset": "thudm/longbench-v2", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 320000},
     "babilong": {"task_fn": "agx_babilong_task", "dataset": "rmt-team/babilong", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 2, "timeout_s": 300, "context_tokens": 524288},

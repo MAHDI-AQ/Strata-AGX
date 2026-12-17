@@ -59,9 +59,12 @@
       "context_rungs": [
         20000,
         50000,
+        64000,
         100000,
+        128000,
         200000,
         260000,
+        320000,
         358400,
         400000,
         480000,
@@ -663,6 +666,19 @@
         "problem",
         "answer",
         "id"
+      ]
+    },
+    "matharena/hmmt_feb_2025": {
+      "source_type": "huggingface",
+      "repo_id": "MathArena/hmmt_feb_2025",
+      "hf_repo_id": "MathArena/hmmt_feb_2025",
+      "revision": "6fdc4277120810ff75aa22d2d5489b91f7a262a1",
+      "split": "train",
+      "pillar": 3,
+      "tier": 2,
+      "required_fields": [
+        "problem",
+        "answer"
       ]
     }
   }
