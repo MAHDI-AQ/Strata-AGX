@@ -322,5 +322,125 @@ int main() {
               "no EOS + sufficient remaining keeps full N=4 GraphSpec");
     }
 
+#ifdef STRATA_Q4_OPT
+    // ---- Merkle BGEND non-inflation, O(1) base capture planning, BaseClone 4096 preservation, and Tier-0 gate ----
+    {
+        using namespace strata::program::conv_cache;
+        MerkleRingTable ring;
+        const auto h0 = merkle_h0("qwen4-unit-test");
+        std::vector<int32_t> prompt_400k(380013);
+        for (size_t i = 0; i < prompt_400k.size(); ++i) prompt_400k[i] = static_cast<int32_t>((i * 1315423911u) & 0xFFFFu);
+        const auto ladder = merkle_ladder(h0, prompt_400k.data(), prompt_400k.size());
+        check(ladder.size() == 185, "380,013-token prompt produces 185 2K Merkle boundaries");
+
+        // Initial cold dispatch (is_bdelta=false) observes all 185 boundaries -> hits == 1.
+        std::vector<uint16_t> hits_cold(ladder.size(), 0);
+        for (size_t k = 0; k < ladder.size(); ++k) {
+            const uint64_t k64 = merkle_key64(ladder[k]);
+            hits_cold[k] = merkle_observe_or_lookup(ring, k64, static_cast<uint32_t>((k + 1) * 2048), 1, false);
+        }
+        bool all_one = true;
+        for (uint16_t h : hits_cold) if (h != 1) all_one = false;
+        check(all_one, "cold prompt dispatch records hits == 1 at every boundary");
+
+        // Eight consecutive BGEND resumes (is_bdelta=true) MUST NOT inflate hit counts!
+        std::vector<uint16_t> hits_after_bgend(ladder.size(), 0);
+        for (uint32_t cycle = 0; cycle < 8; ++cycle) {
+            for (size_t k = 0; k < ladder.size(); ++k) {
+                const uint64_t k64 = merkle_key64(ladder[k]);
+                hits_after_bgend[k] = merkle_observe_or_lookup(ring, k64, static_cast<uint32_t>((k + 1) * 2048), 2 + cycle, true);
+            }
+        }
+        bool still_one = true;
+        for (uint16_t h : hits_after_bgend) if (h != 1) still_one = false;
+        check(still_one, "8x BGEND resumes never self-inflate merkle_ring hits past 1");
+
+        // Real Qwen4 snapshot size formula: 67,088,384 + 14,327,808 * (mdone / 2048).
+        auto qwen4_est_bytes = [](int64_t mdone) -> uint64_t {
+            const uint64_t k = static_cast<uint64_t>(mdone / kMerkleChunkTokens);
+            return 67088384ULL + 14327808ULL * k;
+        };
+        std::vector<uint8_t> none_captured(ladder.size(), 0);
+
+        // Cold BYIELDed 400K prompt schedules 0 NVMe base captures.
+        const auto plan_cold = plan_merkle_nvme_capture_targets(
+            380013, 55296, hits_after_bgend, none_captured, qwen4_est_bytes);
+        check(plan_cold.empty(), "cold 400K prompt after 8x BGEND schedules 0 NVMe base captures");
+
+        // Second genuinely distinct 400K prompt sharing all 185 boundaries raises hits to 2.
+        std::vector<uint16_t> hits_shared(ladder.size(), 0);
+        for (size_t k = 0; k < ladder.size(); ++k) {
+            const uint64_t k64 = merkle_key64(ladder[k]);
+            hits_shared[k] = merkle_observe_or_lookup(ring, k64, static_cast<uint32_t>((k + 1) * 2048), 10, false);
+        }
+        check(hits_shared.front() == 2 && hits_shared.back() == 2,
+              "second distinct prompt raises shared prefix hits to 2");
+
+        // Planner MUST emit O(1) (<= 2) captures totaling <= 2 GiB instead of 185 O(N^2) captures!
+        const auto plan_400k = plan_merkle_nvme_capture_targets(
+            380013, 0, hits_shared, none_captured, qwen4_est_bytes);
+        uint64_t plan_400k_bytes = 0;
+        for (int64_t t : plan_400k) plan_400k_bytes += qwen4_est_bytes(t);
+        check(!plan_400k.empty() && plan_400k.size() <= kMerkleMaxBaseWritesPerReq,
+              "400K prompt with 185 hits>=2 boundaries emits O(1) (<= 2) NVMe base captures");
+        check(plan_400k_bytes <= kMerkleMaxBaseBytesPerReq,
+              "400K planned NVMe base captures stay <= 2 GiB total");
+
+        // Smaller per-token byte model where both mid-anchor and deepest fit <= 2 GiB: emits <= 2 with geometric stride.
+        auto compact_est_bytes = [](int64_t mdone) -> uint64_t {
+            return (16ULL << 20) + static_cast<uint64_t>(mdone) * 2048ULL;
+        };
+        const auto plan_geom = plan_merkle_nvme_capture_targets(
+            380013, 0, hits_shared, none_captured, compact_est_bytes);
+        check(plan_geom.size() == 2, "compact 400K prompt emits exactly 2 geometric base anchors");
+        check(plan_geom[1] == 185 * 2048 &&
+              (plan_geom[1] - plan_geom[0]) >= std::max<int64_t>(kMerkleMinGeometricStride, plan_geom[1] / 2),
+              "geometric anchors preserve stride >= max(32768, deep/2) and deepest reuse boundary");
+
+        // BaseClone 4608-token shared prefix (hits >= 2 at 2048 and 4096): MUST capture cleanly at 4096!
+        std::vector<uint16_t> bc_hits = {2, 2};
+        std::vector<uint8_t> bc_cap = {0, 0};
+        const auto plan_bc = plan_merkle_nvme_capture_targets(4608, 0, bc_hits, bc_cap, qwen4_est_bytes);
+        check(plan_bc.size() == 1 && plan_bc[0] == 4096,
+              "BaseClone 4608-token shared prefix captures cleanly at deepest boundary 4096");
+
+        // Runtime budget caps follower + planned writes to <= 2 writes / <= 2 GiB / geometric stride.
+        MerkleReqBaseBudget budget;
+        check(!budget.allow(2048, qwen4_est_bytes(2048), false, true),
+              "runtime budget rejects 2048-token NVMe base below 4096 min");
+        check(budget.allow(4096, qwen4_est_bytes(4096), true, false),
+              "runtime budget allows BaseClone 4096 capture");
+        budget.record(4096, qwen4_est_bytes(4096));
+        check(!budget.allow(6144, qwen4_est_bytes(6144), false, true),
+              "runtime budget rejects consecutive 2K capture violating geometric stride");
+        check(budget.allow(65536, qwen4_est_bytes(65536), false, true),
+              "runtime budget allows second capture once geometric stride is satisfied");
+        budget.record(65536, qwen4_est_bytes(65536));
+        check(!budget.allow(131072, qwen4_est_bytes(131072), true, true),
+              "runtime budget enforces hard cap of <= 2 base writes per request");
+
+        // Tier-0 capture gate: cold 400K prompt captures ONLY 8 coarse anchors (16K..128K), never every 2K!
+        size_t cold_tier0_count = 0;
+        for (size_t k = 0; k < ladder.size(); ++k) {
+            const int64_t mdone = static_cast<int64_t>((k + 1) * kMerkleChunkTokens);
+            if (should_capture_merkle_tier0(mdone, 1, 0, false)) ++cold_tier0_count;
+        }
+        check(cold_tier0_count == 8,
+              "cold 400K prompt gates Tier-0 to 8 coarse anchors <= 128K (not 185 per-2K syncs)");
+        check(!should_capture_merkle_tier0(2048, 1, 0, false) &&
+              !should_capture_merkle_tier0(4096, 1, 0, false) &&
+              !should_capture_merkle_tier0(147456, 1, 0, false),
+              "cold prompt skips Tier-0 at 2K, 4K, and > 128K");
+        // BaseClone 4608 2nd hit: skips 2048 and captures 4096 cleanly!
+        const int64_t bc_deep = find_deepest_merkle_hit2_boundary(4608, bc_hits);
+        check(bc_deep == 4096, "find_deepest_merkle_hit2_boundary finds 4096 for BaseClone");
+        check(!should_capture_merkle_tier0(2048, 2, bc_deep, false) &&
+              should_capture_merkle_tier0(4096, 2, bc_deep, false),
+              "Tier-0 captures BaseClone 4096 boundary cleanly on reuse without stalling at 2048");
+        check(should_capture_merkle_tier0(4096, 1, 0, true),
+              "Tier-0 honors mid-flight follower trigger");
+    }
+#endif
+
 return g_fail ? 1 : 0;
 }

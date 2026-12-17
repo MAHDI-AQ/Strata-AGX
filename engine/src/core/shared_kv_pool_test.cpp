@@ -1,5 +1,8 @@
 // src/core/shared_kv_pool_test.cpp - Pure-CPU unit tests for SharedKvPageCore, CoW, Tier-0 epochs, and eviction.
 #include "strata/core/shared_kv_plan.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/shared_kv_pool.hpp"
+#endif
 
 #include <cstdio>
 
@@ -139,6 +142,62 @@ int main() {
         });
         REQUIRE(trimmed_slot == 0 && trimmed_keep == 11);
     }
+
+#ifdef STRATA_Q4_OPT
+    // 5. SharedKvTier0Index strict total-byte cap (default 1024 MiB), LRU eviction, and evict_to_budget()
+    {
+        SharedKvTier0Index def_idx;
+        REQUIRE(def_idx.max_bytes() == (uint64_t(1024) << 20));
+        REQUIRE(def_idx.total_bytes() == 0);
+
+        auto make_tier0_entry = [](uint64_t key, int64_t toks, uint64_t tick, size_t gdn_bytes) {
+            SharedKvTier0Entry ent;
+            ent.merkle_key64 = key;
+            ent.prefix_tokens = toks;
+            ent.last_tick = tick;
+            SharedKvTier0StageAnchor anc;
+            anc.device = 0;
+            anc.prefix_tokens = toks;
+            anc.gdn_state.assign(gdn_bytes, 0x5A);
+            ent.stages.push_back(std::move(anc));
+            return ent;
+        };
+
+        // Strict 10 MiB byte cap with 4 MiB entries -> holds at most 2 entries (8 MiB <= 10 MiB).
+        const uint64_t cap_10m = uint64_t(10) << 20;
+        const size_t entry_4m = size_t(4) << 20;
+        SharedKvTier0Index idx(64, cap_10m);
+        idx.put(make_tier0_entry(101, 16384, 1, entry_4m));
+        idx.put(make_tier0_entry(102, 32768, 2, entry_4m));
+        REQUIRE(idx.size() == 2);
+        REQUIRE(idx.total_bytes() == 2ULL * entry_4m);
+        REQUIRE(idx.total_bytes() <= cap_10m);
+
+        // Touch key 101 so key 102 becomes oldest LRU, then insert 103 -> MUST evict 102, keep 101 & 103!
+        SharedKvTier0Entry got;
+        REQUIRE(idx.find_copy(101, 5, got) && got.prefix_tokens == 16384);
+        idx.put(make_tier0_entry(103, 49152, 6, entry_4m));
+        REQUIRE(idx.size() == 2);
+        REQUIRE(idx.total_bytes() <= cap_10m);
+        REQUIRE(idx.contains(101) && idx.contains(103) && !idx.contains(102));
+
+        // Oversized entry (> cap_10m) MUST be refused without blowing budget or corrupting existing entries.
+        idx.put(make_tier0_entry(104, 65536, 7, size_t(12) << 20));
+        REQUIRE(!idx.contains(104));
+        REQUIRE(idx.size() == 2 && idx.total_bytes() == 2ULL * entry_4m);
+
+        // evict_to_budget(4 MiB) evicts oldest (101, tick=5) and leaves 103 (4 MiB <= 4 MiB).
+        const uint64_t freed1 = idx.evict_to_budget(entry_4m);
+        REQUIRE(freed1 == entry_4m);
+        REQUIRE(idx.size() == 1 && idx.total_bytes() == entry_4m);
+        REQUIRE(!idx.contains(101) && idx.contains(103));
+
+        // evict_to_budget(0) frees all remaining entries (simulating conv_floor_evict pressure recovery).
+        const uint64_t freed2 = idx.evict_to_budget(0);
+        REQUIRE(freed2 == entry_4m);
+        REQUIRE(idx.size() == 0 && idx.total_bytes() == 0);
+    }
+#endif
 
     std::printf("shared_kv_pool_test: ALL PASS\n");
     return 0;

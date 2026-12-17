@@ -17,6 +17,9 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_segment_pool.hpp"
 #include "strata/core/nvme_delta_v2.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/conversation_memory.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1874,6 +1877,10 @@ public:
         } else {
             write_queue_max_bytes_ = uint64_t(4096) << 20;
         }
+#ifdef STRATA_Q4_OPT
+        write_queue_max_bytes_atomic_.store(write_queue_max_bytes_, std::memory_order_release);
+        spill_dropped_queue_full_.store(0, std::memory_order_release);
+#endif
         bool push_on = false;
         if (const char* hp = std::getenv("STRATA_NVME_HYDRATE_PUSH"); hp != nullptr && hp[0] != '\0') {
             push_on = (hp[0] != '0');
@@ -1933,6 +1940,9 @@ public:
         uint64_t spill_write_bytes_leaf = 0;
         uint64_t spill_read_bytes = 0;
         uint64_t spill_cancelled = 0;
+#ifdef STRATA_Q4_OPT
+        uint64_t spill_dropped_queue_full = 0;
+#endif
     };
     Telemetry telemetry() const {
         return Telemetry{
@@ -1946,15 +1956,33 @@ public:
             spill_write_bytes_leaf_.load(std::memory_order_relaxed),
             spill_read_bytes_.load(std::memory_order_relaxed),
             spill_cancelled_.load(std::memory_order_relaxed),
+#ifdef STRATA_Q4_OPT
+            spill_dropped_queue_full_.load(std::memory_order_relaxed),
+#endif
         };
     }
+#ifdef STRATA_Q4_OPT
+    uint64_t spill_dropped_queue_full() const noexcept {
+        return spill_dropped_queue_full_.load(std::memory_order_relaxed);
+    }
+#endif
     void emit_metrics_log() const {
+#ifdef STRATA_Q4_OPT
+        std::fprintf(stderr,
+                     "strata nvme: metrics write_base=%llu write_leaf=%llu read=%llu cancelled=%llu dropped_qfull=%llu\n",
+                     (unsigned long long) spill_write_bytes_base_.load(std::memory_order_relaxed),
+                     (unsigned long long) spill_write_bytes_leaf_.load(std::memory_order_relaxed),
+                     (unsigned long long) spill_read_bytes_.load(std::memory_order_relaxed),
+                     (unsigned long long) spill_cancelled_.load(std::memory_order_relaxed),
+                     (unsigned long long) spill_dropped_queue_full_.load(std::memory_order_relaxed));
+#else
         std::fprintf(stderr,
                      "strata nvme: metrics write_base=%llu write_leaf=%llu read=%llu cancelled=%llu\n",
                      (unsigned long long) spill_write_bytes_base_.load(std::memory_order_relaxed),
                      (unsigned long long) spill_write_bytes_leaf_.load(std::memory_order_relaxed),
                      (unsigned long long) spill_read_bytes_.load(std::memory_order_relaxed),
                      (unsigned long long) spill_cancelled_.load(std::memory_order_relaxed));
+#endif
     }
     void note_evict_spill() { evict_spills_.fetch_add(1, std::memory_order_relaxed); }
     void note_idle_flush() { idle_flushes_.fetch_add(1, std::memory_order_relaxed); }
@@ -1981,6 +2009,63 @@ public:
         bypass_preempt_.store(bp, std::memory_order_release);
         if (bp) cv_pause_.notify_all();
     }
+#ifdef STRATA_Q4_OPT
+    static constexpr uint64_t kMaxSpeculativeBaseQueueBytes = uint64_t(2048) << 20;
+
+    uint64_t write_queue_cap_for(bool is_base) const noexcept {
+        const uint64_t max_b = write_queue_max_bytes_atomic_.load(std::memory_order_acquire);
+        return is_base ? std::min<uint64_t>(max_b, kMaxSpeculativeBaseQueueBytes) : max_b;
+    }
+
+    void set_write_queue_max_bytes(uint64_t bytes) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            write_queue_max_bytes_ = bytes;
+            write_queue_max_bytes_atomic_.store(bytes, std::memory_order_release);
+        }
+        refresh_bypass_preempt();
+    }
+
+    void set_host_mem_floor_bytes(uint64_t bytes) noexcept {
+        host_mem_floor_bytes_.store(bytes, std::memory_order_release);
+    }
+
+    void set_test_host_avail_bytes(uint64_t bytes) noexcept {
+        test_host_avail_bytes_.store(bytes, std::memory_order_release);
+    }
+
+    void record_tbw_write_for_test(uint64_t bytes, bool is_base) {
+        std::lock_guard<std::mutex> lk(mu_);
+        tbw_gov_.record_write(bytes, is_base);
+    }
+
+    bool host_memory_allows_base(uint64_t est_bytes) const noexcept {
+        const uint64_t floor = host_mem_floor_bytes_.load(std::memory_order_acquire);
+        const uint64_t ov = test_host_avail_bytes_.load(std::memory_order_acquire);
+        std::optional<uint64_t> avail;
+        if (ov != UINT64_MAX) {
+            avail = ov;
+        } else if (const auto mem = sample_host_memory()) {
+            avail = mem->available;
+        }
+        if (!avail) return floor == 0;
+        if (*avail < floor) return false;
+        return est_bytes <= (*avail - floor);
+    }
+
+    // Fast lock-free pre-check before GPU sync / host buffer allocation.
+    bool can_accept_write(uint64_t est_bytes, bool is_base) const noexcept {
+        if (!active() || stop_.load(std::memory_order_acquire) ||
+            cancel_writes_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const uint64_t cap = write_queue_cap_for(is_base);
+        const uint64_t queued = queued_write_bytes_.load(std::memory_order_acquire);
+        if (est_bytes > cap || queued > cap - est_bytes) return false;
+        if (is_base && !host_memory_allows_base(est_bytes)) return false;
+        return true;
+    }
+#endif
 
     uint64_t committed_seq(const std::string& raw_key) const {
         const std::string k = NvmePersistStore::normalize_key(raw_key);
@@ -2142,6 +2227,93 @@ public:
     }
 
     // Queue coalesced async write-behind (session or immutable base).
+#ifdef STRATA_Q4_OPT
+    bool enqueue_write(std::shared_ptr<SavedConversation> img, const std::string& raw_key,
+                       bool is_base = false, const std::string& parent_base_key = {},
+                       bool speculative_base = false) {
+        if (!active() || !img || cancel_writes_.load(std::memory_order_acquire)) return false;
+        const std::string k = NvmePersistStore::normalize_key(raw_key);
+        if (k.empty()) return false;
+        // Drain all async GPU->host DMA copies once BEFORE locking mu_ or publishing img to base_cache_/write_queue_.
+        img->wait_all_pending();
+        const uint64_t seq = img->live.ids.size();
+        const uint64_t img_bytes = img->bytes();
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_.load(std::memory_order_acquire)) return false;
+        if (is_base && store_.file_exists(store_.base_path(k))) {
+            if (base_clone_cache_on_.load(std::memory_order_relaxed) && host_memory_allows_base(img_bytes)) {
+                put_base_cache_locked(k, img);
+            }
+            return true; // write-once immutable base already persisted
+        }
+        if (nvme_delta_v2_enabled()) {
+            const uint64_t kh = FlatCacheRingTable::hash_key(k);
+            const uint16_t hits = flat_ring_.touch(kh, static_cast<uint32_t>(seq),
+                                                   static_cast<uint32_t>(std::max<uint64_t>(1, img_bytes >> 10)), is_base);
+            if (!tbw_gov_.allow_write(is_base, seq, hits, img_bytes)) {
+                return false;
+            }
+        } else if (is_base && (speculative_base || tbw_gov_.regime() == TbwWriteGovernor::Regime::Hard)) {
+            const uint64_t kh = FlatCacheRingTable::hash_key(k);
+            const uint16_t hits = flat_ring_.touch(kh, static_cast<uint32_t>(seq),
+                                                   static_cast<uint32_t>(std::max<uint64_t>(1, img_bytes >> 10)), true);
+            if (!tbw_gov_.allow_write(true, seq, hits, img_bytes)) {
+                return false;
+            }
+        }
+        if (!is_base) {
+            auto it = committed_seq_.find(k);
+            if (it != committed_seq_.end() && it->second >= seq) return true;
+        }
+        const uint64_t cap = write_queue_cap_for(is_base);
+        for (auto& q : write_queue_) {
+            if (q.key == k && q.is_base == is_base) {
+                if (q.image->live.ids.size() <= seq) {
+                    const uint64_t cur = queued_write_bytes_.load(std::memory_order_acquire);
+                    const uint64_t base_cur = cur >= q.bytes ? cur - q.bytes : 0;
+                    if (img_bytes > cap || base_cur > cap - img_bytes ||
+                        (is_base && !host_memory_allows_base(img_bytes))) {
+                        spill_dropped_queue_full_.fetch_add(1, std::memory_order_relaxed);
+                        return false;
+                    }
+                    if (is_base && base_clone_cache_on_.load(std::memory_order_relaxed)) {
+                        put_base_cache_locked(k, img);
+                    } else if (!is_base) {
+                        auto ifit = in_flight_writes_.find(k);
+                        if (ifit == in_flight_writes_.end() || !ifit->second || ifit->second->live.ids.size() <= seq) {
+                            in_flight_writes_[k] = img;
+                        }
+                    }
+                    queued_write_bytes_.store(base_cur + img_bytes, std::memory_order_release);
+                    q.image = std::move(img);
+                    q.parent_base_key = parent_base_key;
+                    q.bytes = img_bytes;
+                    refresh_bypass_preempt();
+                }
+                return true;
+            }
+        }
+        const uint64_t cur = queued_write_bytes_.load(std::memory_order_acquire);
+        if (img_bytes > cap || cur > cap - img_bytes ||
+            (is_base && !host_memory_allows_base(img_bytes))) {
+            spill_dropped_queue_full_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (is_base && base_clone_cache_on_.load(std::memory_order_relaxed)) {
+            put_base_cache_locked(k, img);
+        } else if (!is_base) {
+            auto ifit = in_flight_writes_.find(k);
+            if (ifit == in_flight_writes_.end() || !ifit->second || ifit->second->live.ids.size() <= seq) {
+                in_flight_writes_[k] = img;
+            }
+        }
+        queued_write_bytes_.fetch_add(img_bytes, std::memory_order_acq_rel);
+        write_queue_.push_back(WriteJob{std::move(img), k, parent_base_key, is_base, img_bytes});
+        refresh_bypass_preempt();
+        cv_write_.notify_one();
+        return true;
+    }
+#else
     bool enqueue_write(std::shared_ptr<SavedConversation> img, const std::string& raw_key,
                        bool is_base = false, const std::string& parent_base_key = {}) {
         if (!active() || !img || cancel_writes_.load(std::memory_order_acquire)) return false;
@@ -2197,6 +2369,7 @@ public:
         cv_write_.notify_one();
         return true;
     }
+#endif
 
     // Non-blocking pre-hydrate start. Returns: "MISS" or "QUEUED <req_id>".
     std::string start_hydrate(const std::string& req_id, const std::string& raw_key,
@@ -3223,6 +3396,12 @@ private:
     std::atomic<uint64_t> spill_write_bytes_leaf_{0};
     std::atomic<uint64_t> spill_read_bytes_{0};
     std::atomic<uint64_t> spill_cancelled_{0};
+#ifdef STRATA_Q4_OPT
+    std::atomic<uint64_t> spill_dropped_queue_full_{0};
+    std::atomic<uint64_t> write_queue_max_bytes_atomic_{uint64_t(4096) << 20};
+    std::atomic<uint64_t> host_mem_floor_bytes_{0};
+    std::atomic<uint64_t> test_host_avail_bytes_{UINT64_MAX};
+#endif
     uint64_t unified_base_budget_bytes_ = uint64_t(24576) << 20;  // 24 GiB inside 32 GiB SegPool V2
     FlatCacheRingTable flat_ring_;
     TbwWriteGovernor tbw_gov_;

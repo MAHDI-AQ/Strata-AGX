@@ -495,6 +495,139 @@ private:
     std::unordered_map<std::array<uint8_t, 32>, std::shared_ptr<InflightMerkleCapture>, MerkleHashHasher, MerkleHashEqual> active_;
 };
 
+#ifdef STRATA_Q4_OPT
+inline constexpr int64_t kMerkleMinNvmeBaseTokens = 4096;
+inline constexpr size_t kMerkleMaxBaseWritesPerReq = 2;
+inline constexpr uint64_t kMerkleMaxBaseBytesPerReq = uint64_t(2048) << 20;
+inline constexpr int64_t kMerkleMinGeometricStride = 32768;
+inline constexpr int64_t kMerkleTier0ColdStride = 16384;
+inline constexpr int64_t kMerkleTier0ColdMaxTokens = 131072;
+
+/// Read-only lookup on BGEND resumes (is_bdelta=true) so BYIELD cycles never self-inflate hit counts;
+/// mutating observe() on fresh dispatches (is_bdelta=false).
+inline uint16_t merkle_observe_or_lookup(
+    MerkleRingTable& ring,
+    uint64_t key64,
+    uint32_t chunk_len,
+    uint32_t now_tick,
+    bool is_bdelta,
+    uint8_t extra_flags = kMerkleFlagIsBase) {
+    if (is_bdelta) {
+        MerkleRingEntry cur{};
+        return ring.lookup(key64, now_tick, &cur) ? cur.hits : 0;
+    }
+    return ring.observe(key64, chunk_len, now_tick, extra_flags);
+}
+
+/// Deepest 2K boundary strictly below `prompt_tokens` with observed hits >= 2 (0 if none).
+inline int64_t find_deepest_merkle_hit2_boundary(
+    int64_t prompt_tokens,
+    const std::vector<uint16_t>& hits) noexcept {
+    for (size_t k = hits.size(); k >= 1; --k) {
+        const int64_t mdone = static_cast<int64_t>(k) * kMerkleChunkTokens;
+        if (mdone >= prompt_tokens) continue;
+        if (hits[k - 1] >= 2) return mdone;
+    }
+    return 0;
+}
+
+/// Plan O(1) speculative NVMe Merkle base capture boundaries for one request:
+/// selects ONLY the deepest uncaptured reuse boundary (hits >= 2, >= 4096 tok, est_bytes <= max_total_bytes)
+/// plus at most one geometric mid-anchor (stride >= max(32768, deep/2)) when both fit within max_total_bytes.
+/// Strictly bounded to <= max_writes (default 2) and <= max_total_bytes (default 2 GiB).
+template <class EstBytesFn>
+inline std::vector<int64_t> plan_merkle_nvme_capture_targets(
+    int64_t prompt_tokens,
+    int64_t resume_tokens,
+    const std::vector<uint16_t>& hits,
+    const std::vector<uint8_t>& already_captured,
+    EstBytesFn est_bytes_fn,
+    uint64_t max_total_bytes = kMerkleMaxBaseBytesPerReq,
+    size_t max_writes = kMerkleMaxBaseWritesPerReq) {
+    std::vector<int64_t> targets;
+    if (max_writes == 0 || max_total_bytes == 0 || hits.empty()) return targets;
+
+    size_t deep_idx = hits.size();
+    int64_t deep_mdone = 0;
+    uint64_t deep_bytes = 0;
+    for (size_t k = hits.size(); k >= 1; --k) {
+        const size_t idx = k - 1;
+        const int64_t mdone = static_cast<int64_t>(k) * kMerkleChunkTokens;
+        if (mdone >= prompt_tokens || mdone <= resume_tokens || mdone < kMerkleMinNvmeBaseTokens) continue;
+        if (hits[idx] < 2) continue;
+        if (idx < already_captured.size() && already_captured[idx] != 0) continue;
+        const uint64_t eb = static_cast<uint64_t>(est_bytes_fn(mdone));
+        if (eb == 0 || eb > max_total_bytes) continue;
+        deep_idx = idx;
+        deep_mdone = mdone;
+        deep_bytes = eb;
+        break;
+    }
+    if (deep_idx == hits.size()) return targets;
+
+    if (max_writes >= 2 && deep_mdone >= 2 * kMerkleMinGeometricStride) {
+        const int64_t req_stride = std::max<int64_t>(kMerkleMinGeometricStride, deep_mdone / 2);
+        const int64_t max_mid_mdone = deep_mdone - req_stride;
+        for (size_t k = deep_idx; k >= 1; --k) {
+            const size_t idx = k - 1;
+            const int64_t mdone = static_cast<int64_t>(k) * kMerkleChunkTokens;
+            if (mdone > max_mid_mdone) continue;
+            if (mdone <= resume_tokens || mdone < kMerkleMinNvmeBaseTokens) break;
+            if (hits[idx] < 2) continue;
+            if (idx < already_captured.size() && already_captured[idx] != 0) continue;
+            const uint64_t eb = static_cast<uint64_t>(est_bytes_fn(mdone));
+            if (eb > 0 && eb <= max_total_bytes - deep_bytes) {
+                targets.push_back(mdone);
+                break;
+            }
+        }
+    }
+    targets.push_back(deep_mdone);
+    return targets;
+}
+
+/// Per-request runtime cap for speculative Merkle NVMe base writes (<= 2 writes, <= 2 GiB, geometric stride).
+struct MerkleReqBaseBudget {
+    size_t max_writes = kMerkleMaxBaseWritesPerReq;
+    uint64_t max_total_bytes = kMerkleMaxBaseBytesPerReq;
+    size_t writes_done = 0;
+    uint64_t bytes_done = 0;
+    int64_t last_captured_mdone = 0;
+
+    bool allow(int64_t mdone, uint64_t est_bytes, bool is_planned_target, bool follower_due) const noexcept {
+        if (!is_planned_target && !follower_due) return false;
+        if (mdone < kMerkleMinNvmeBaseTokens) return false;
+        if (writes_done >= max_writes) return false;
+        if (est_bytes == 0 || est_bytes > max_total_bytes || bytes_done > max_total_bytes - est_bytes) return false;
+        if (last_captured_mdone > 0) {
+            const int64_t stride = std::max<int64_t>(kMerkleMinGeometricStride, mdone / 2);
+            if (mdone < last_captured_mdone || (mdone - last_captured_mdone) < stride) return false;
+        }
+        return true;
+    }
+
+    void record(int64_t mdone, uint64_t est_bytes) noexcept {
+        ++writes_done;
+        bytes_done += est_bytes;
+        last_captured_mdone = mdone;
+    }
+};
+
+/// Tier-0 in-RAM anchor capture gate: avoids per-2K sync/D2H storms on cold long prompts while
+/// preserving reuse boundaries (e.g. BaseClone 4096) and coarse cold anchors <= 128K.
+inline bool should_capture_merkle_tier0(
+    int64_t mdone,
+    uint16_t hits,
+    int64_t deepest_hit2_mdone,
+    bool follower_due) noexcept {
+    if (mdone < kMerkleChunkTokens || (mdone % kMerkleChunkTokens) != 0) return false;
+    if (follower_due) return true;
+    if (hits >= 2 && (mdone == deepest_hit2_mdone || (mdone % kMerkleTier0ColdStride) == 0)) return true;
+    if ((mdone % kMerkleTier0ColdStride) == 0 && mdone <= kMerkleTier0ColdMaxTokens) return true;
+    return false;
+}
+#endif
+
 /// #9729 Qwen4 12-tok preamble fix + <2K-capable 4-tok-aligned semantic root finder.
 /// Qwen4 prepends a short `<|im_start|>system\nReasoning effort is set to <word>.<|im_end|>` (~12 tokens);
 /// the legacy loop broke on that first `turn_token` and left `root_at = -1` for every Qwen4 prompt.

@@ -15629,7 +15629,16 @@ int main(int argc, char** argv) {
         static const bool short_ckpt_gate_on = strata::core::qwen4_short_ckpt_gate_enabled();
         std::unique_ptr<strata::program::conv_cache::MerkleRingTable> merkle_ring;
         strata::program::conv_cache::InflightBaseRegistry merkle_inflight;
-        strata::core::SharedKvTier0Index shared_kv_tier0(64);
+        static const uint64_t shared_kv_tier0_max_bytes = [] {
+            const char* v = std::getenv("STRATA_SHARED_KV_TIER0_MAX_MIB");
+            if (v != nullptr && v[0] != '\0') {
+                const long long mb = std::atoll(v);
+                return mb >= 0 ? (static_cast<uint64_t>(mb) << 20)
+                               : strata::core::SharedKvTier0Index::kDefaultMaxBytes;
+            }
+            return strata::core::SharedKvTier0Index::kDefaultMaxBytes;
+        }();
+        strata::core::SharedKvTier0Index shared_kv_tier0(64, shared_kv_tier0_max_bytes);
         std::array<uint8_t, 32> merkle_h0_seed{};
         uint32_t merkle_tick = 0;
         if (merkle_cache_on) {
@@ -15686,6 +15695,16 @@ int main(int argc, char** argv) {
                     ++ev;
                     mem = strata::core::sample_host_memory();
                 }
+#ifdef STRATA_Q4_OPT
+                if (mem && mem->available < floor_bytes && shared_kv_tier0.total_bytes() > 0) {
+                    const uint64_t deficit = floor_bytes - mem->available;
+                    const uint64_t cur = shared_kv_tier0.total_bytes();
+                    const uint64_t target = cur > deficit ? (cur - deficit) : 0;
+                    if (shared_kv_tier0.evict_to_budget(target) > 0) {
+                        (void) strata::core::release_free_heap();
+                    }
+                }
+#endif
             }
         };
         // K21 4C-ii / 4B-lite opt-in switches (default OFF: unset / 0 keeps the host K/V resident exactly as before).
@@ -15947,6 +15966,10 @@ int main(int argc, char** argv) {
                     const uint64_t floor_b = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
                     size_t tmp_cleaned = 0;
                     if (nvme_mgr.start(nvme_root, nid, ls, floor_b, nerr, &tmp_cleaned)) {
+#ifdef STRATA_Q4_OPT
+                        nvme_mgr.set_host_mem_floor_bytes(
+                            static_cast<uint64_t>(std::max<int64_t>(o.conversation_cache_min_free_mib, 0)) << 20);
+#endif
                         nvme_sig_exit::install(
                             {},
                             [&] {
@@ -16810,6 +16833,20 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+#ifdef STRATA_Q4_OPT
+            if (conv_mem_floor && o.conversation_cache_min_free_mib > 0 && shared_kv_tier0.total_bytes() > 0) {
+                const uint64_t floor_bytes = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                auto mem = strata::core::sample_host_memory();
+                if (mem && mem->available < floor_bytes) {
+                    const uint64_t deficit = floor_bytes - mem->available;
+                    const uint64_t cur = shared_kv_tier0.total_bytes();
+                    const uint64_t target = cur > deficit ? (cur - deficit) : 0;
+                    if (shared_kv_tier0.evict_to_budget(target) > 0) {
+                        (void) strata::core::release_free_heap();
+                    }
+                }
+            }
+#endif
             ConvCheckpoint c = parts == nullptr ? ckpt_pool.take() : ConvCheckpoint{};   // (STRATA_CKPT_POOL)
             if (parts == nullptr && ckpt_pool.on()) (c.gdn.empty() ? ck_fresh : ck_from_pool)++;
             if (parts == nullptr) pool_topup();   // the next save finds one ready (between requests only)
@@ -27161,9 +27198,9 @@ int main(int argc, char** argv) {
                                     break;
                                 } catch (const std::bad_alloc&) {}
                             }
-                        } else {
-                            // Signal any active in-flight leader prefilling this H_k to capture at btok
-                            (void) merkle_inflight.signal_follower(ladder[k - 1], btok);
+                        } else if (btok >= strata::program::conv_cache::kMerkleMinNvmeBaseTokens) {
+                            // Signal the deepest matching active in-flight leader to capture at btok (never overwrite with smaller k)
+                            if (merkle_inflight.signal_follower(ladder[k - 1], btok)) break;
                         }
                     }
                 }
@@ -29633,8 +29670,13 @@ int main(int argc, char** argv) {
             std::mutex merkle_part_mu;
             std::mutex merkle_dev0_mu;
             std::map<int64_t, bool> merkle_stage_want;
+            std::map<int64_t, bool> tier0_stage_want;
             std::map<int64_t, std::vector<std::optional<strata::core::SavedConversation>>> merkle_stage_parts;
             std::map<int64_t, std::vector<std::optional<strata::core::SharedKvTier0StageAnchor>>> tier0_stage_anchors;
+            std::vector<int64_t> merkle_nvme_targets;
+            int64_t merkle_deepest_hit2 = 0;
+            uint64_t merkle_fixed_base_bytes = 0;
+            strata::program::conv_cache::MerkleReqBaseBudget merkle_base_budget;
             struct MerkleHookGuard {
                 std::vector<strata::prefill::Prefill*> ps;
                 strata::program::conv_cache::InflightBaseRegistry* reg = nullptr;
@@ -29659,12 +29701,19 @@ int main(int argc, char** argv) {
                 for (size_t mi = 0; mi < ids.size(); ++mi) m_toks[mi] = (int32_t) ids[mi];
                 req_merkle_ladder = strata::program::conv_cache::merkle_ladder(merkle_h0_seed, m_toks.data(), m_toks.size());
                 req_merkle_hits.resize(req_merkle_ladder.size(), 0);
+                std::vector<uint8_t> req_merkle_already_cap(req_merkle_ladder.size(), 0);
                 req_inflight_cap = std::make_shared<strata::program::conv_cache::InflightMerkleCapture>();
                 for (size_t k = 0; k < req_merkle_ladder.size(); ++k) {
                     const uint64_t k64 = strata::program::conv_cache::merkle_key64(req_merkle_ladder[k]);
                     const uint32_t clen = static_cast<uint32_t>((k + 1) * (size_t) strata::program::conv_cache::kMerkleChunkTokens);
-                    req_merkle_hits[k] = merkle_ring->observe(k64, clen, merkle_tick,
-                                                              strata::program::conv_cache::kMerkleFlagIsBase);
+                    req_merkle_hits[k] = strata::program::conv_cache::merkle_observe_or_lookup(
+                        *merkle_ring, k64, clen, merkle_tick, bdelta,
+                        strata::program::conv_cache::kMerkleFlagIsBase);
+                    strata::program::conv_cache::MerkleRingEntry cur_e{};
+                    if (merkle_ring->lookup(k64, merkle_tick, &cur_e) &&
+                        (cur_e.flags & strata::program::conv_cache::kMerkleFlagCapturedRam) != 0) {
+                        req_merkle_already_cap[k] = 1;
+                    }
                     merkle_inflight.register_leader(req_merkle_ladder[k], req_inflight_cap);
                 }
                 merkle_hook_guard.reg = &merkle_inflight;
@@ -29672,6 +29721,34 @@ int main(int argc, char** argv) {
                 merkle_hook_guard.cap = req_inflight_cap.get();
 
                 const size_t total_stages = 1 + stages.size();
+                for (size_t sj = 0; sj < total_stages; ++sj) {
+                    const strata::core::SessionState& st_s = (sj == 0) ? ss : stages[sj - 1]->ss;
+                    const ConvStateSizes z = conv_state_sizes(g, st_s);
+                    const uint64_t layers = static_cast<uint64_t>(std::max<int64_t>(st_s.qsa_alloc, 0));
+                    merkle_fixed_base_bytes += static_cast<uint64_t>(z.gdn) +
+                                               (st_s.ple_hist != nullptr ? static_cast<uint64_t>(z.ple) : 0) +
+                                               layers * (static_cast<uint64_t>(z.tail) + z.dead + z.block_pos);
+                }
+                auto estimate_merkle_base_bytes = [&ss, &stages, &g, use_mtp, &mtp, merkle_fixed_base_bytes, total_stages](int64_t mdone) -> uint64_t {
+                    uint64_t total = merkle_fixed_base_bytes + static_cast<uint64_t>(std::max<int64_t>(mdone, 0)) * sizeof(int32_t);
+                    for (size_t sj = 0; sj < total_stages; ++sj) {
+                        const strata::core::SessionState& st_s = (sj == 0) ? ss : stages[sj - 1]->ss;
+                        for (int64_t qj = 0; qj < st_s.qsa_alloc; ++qj) {
+                            total += strata::core::conversation_kv_bytes(st_s.qsa_states[st_s.qsa_ord0 + qj], g, mdone, true);
+                        }
+                    }
+                    if (use_mtp) {
+                        total += strata::core::conversation_kv_bytes(mtp.kv_state(), g, mdone, false);
+                    }
+                    return total;
+                };
+                merkle_deepest_hit2 = strata::program::conv_cache::find_deepest_merkle_hit2_boundary(n, req_merkle_hits);
+                merkle_nvme_targets = strata::program::conv_cache::plan_merkle_nvme_capture_targets(
+                    n, read_from, req_merkle_hits, req_merkle_already_cap, estimate_merkle_base_bytes);
+                auto is_planned_nvme_target = [&merkle_nvme_targets](int64_t mdone) -> bool {
+                    return std::find(merkle_nvme_targets.begin(), merkle_nvme_targets.end(), mdone) != merkle_nvme_targets.end();
+                };
+
                 merkle_hook_guard.ps.reserve(total_stages);
                 for (size_t si = 0; si < total_stages; ++si) {
                     strata::prefill::Prefill& stage_sp = (si == 0) ? sp : stages[si - 1]->sp;
@@ -29682,30 +29759,45 @@ int main(int argc, char** argv) {
                     // Only Stage 0 (the leading pipeline stage) owns and consumes the follower capture latch
                     stage_sp.inflight_base_capture = (si == 0) ? &req_inflight_cap->capture_requested : nullptr;
                     strata::core::SessionState* const stage_ss_ptr = &stage_ss;
-                    stage_sp.on_merkle_needs_capture = [&, si, stage_ss_ptr](int64_t mdone) -> bool {
+                    stage_sp.on_merkle_needs_capture = [&, si, stage_ss_ptr, estimate_merkle_base_bytes, is_planned_nvme_target](int64_t mdone) -> bool {
                         const int64_t chunk_sz = strata::program::conv_cache::kMerkleChunkTokens;
                         if (mdone < chunk_sz || (mdone % chunk_sz) != 0) return false;
                         const size_t kidx = static_cast<size_t>(mdone / chunk_sz) - 1;
                         if (kidx >= req_merkle_ladder.size() || mdone >= n) return false;
-                        if (req_imgs.empty() && !want_cvec && stage_ss_ptr->shared_kv && strata::core::prefix_cow_enabled()) {
-                            return true;
+                        const uint64_t k64 = strata::program::conv_cache::merkle_key64(req_merkle_ladder[kidx]);
+                        const bool cap_req = req_inflight_cap && req_inflight_cap->capture_requested.load(std::memory_order_acquire);
+                        if (req_imgs.empty() && !want_cvec && stage_ss_ptr->shared_kv &&
+                            strata::core::prefix_cow_enabled() && shared_kv_tier0.max_bytes() > 0 &&
+                            !shared_kv_tier0.contains(k64)) {
+                            if (strata::program::conv_cache::should_capture_merkle_tier0(
+                                    mdone, req_merkle_hits[kidx], merkle_deepest_hit2, false)) {
+                                return true;
+                            }
+                            if (si == 0 && cap_req) return true;
+                            if (si > 0) {
+                                std::lock_guard<std::mutex> lk(merkle_part_mu);
+                                auto it = tier0_stage_want.find(mdone);
+                                if (it != tier0_stage_want.end() && it->second) return true;
+                            }
                         }
                         if (!nvme_persist_on || !nvme_mgr.active()) return false;
                         if (si == 0) {
-                            const uint64_t k64 = strata::program::conv_cache::merkle_key64(req_merkle_ladder[kidx]);
                             strata::program::conv_cache::MerkleRingEntry cur_e{};
                             const bool already_cap =
                                 merkle_ring->lookup(k64, merkle_tick, &cur_e) &&
                                 (cur_e.flags & strata::program::conv_cache::kMerkleFlagCapturedRam) != 0;
                             if (already_cap) return false;
-                            if (req_merkle_hits[kidx] >= 2) return true;
-                            return req_inflight_cap && req_inflight_cap->capture_requested.load(std::memory_order_acquire);
+                            const bool planned = is_planned_nvme_target(mdone);
+                            if (!planned && !cap_req) return false;
+                            const uint64_t est_bytes = estimate_merkle_base_bytes(mdone);
+                            if (!merkle_base_budget.allow(mdone, est_bytes, planned, cap_req)) return false;
+                            return nvme_mgr.can_accept_write(est_bytes, /*is_base=*/true);
                         }
                         std::lock_guard<std::mutex> lk(merkle_part_mu);
                         auto it = merkle_stage_want.find(mdone);
                         return it != merkle_stage_want.end() && it->second;
                     };
-                    stage_sp.on_merkle_boundary = [&, si, stage_dev, total_stages](int64_t mdone, bool follower_triggered, std::string& merr) -> bool {
+                    stage_sp.on_merkle_boundary = [&, si, stage_dev, total_stages, estimate_merkle_base_bytes, is_planned_nvme_target](int64_t mdone, bool follower_triggered, std::string& merr) -> bool {
                         const int64_t chunk_sz = strata::program::conv_cache::kMerkleChunkTokens;
                         if (mdone < chunk_sz || (mdone % chunk_sz) != 0) return true;
                         const size_t kidx = static_cast<size_t>(mdone / chunk_sz) - 1;
@@ -29714,7 +29806,31 @@ int main(int argc, char** argv) {
                             return true;
                         }
                         const uint64_t k64 = strata::program::conv_cache::merkle_key64(req_merkle_ladder[kidx]);
-                        if (req_imgs.empty() && !want_cvec && stage_ss.shared_kv && strata::core::prefix_cow_enabled()) {
+                        bool due = false;
+                        if (si == 0) {
+                            req_inflight_cap->advance_chunk(mdone);
+                            due = follower_triggered || req_inflight_cap->consume_if_due(mdone);
+                        }
+                        const bool tier0_eligible =
+                            req_imgs.empty() && !want_cvec && stage_ss.shared_kv &&
+                            strata::core::prefix_cow_enabled() && shared_kv_tier0.max_bytes() > 0;
+                        bool want_tier0 = false;
+                        if (tier0_eligible) {
+                            if (si == 0) {
+                                want_tier0 = !shared_kv_tier0.contains(k64) &&
+                                             strata::program::conv_cache::should_capture_merkle_tier0(
+                                                 mdone, req_merkle_hits[kidx], merkle_deepest_hit2, due);
+                                if (want_tier0) {
+                                    std::lock_guard<std::mutex> lk(merkle_part_mu);
+                                    tier0_stage_want[mdone] = true;
+                                }
+                            } else {
+                                std::lock_guard<std::mutex> lk(merkle_part_mu);
+                                auto it = tier0_stage_want.find(mdone);
+                                want_tier0 = (it != tier0_stage_want.end() && it->second);
+                            }
+                        }
+                        if (want_tier0) {
                             const strata::core::OnDevice on_t0(stage_dev);
                             if (!stage_sp.sync_compute_stream(merr)) return false;
                             strata::core::SharedKvTier0StageAnchor t0_anc;
@@ -29733,6 +29849,7 @@ int main(int argc, char** argv) {
                                     if (ready) {
                                         done_t0 = std::move(vec);
                                         tier0_stage_anchors.erase(mdone);
+                                        tier0_stage_want.erase(mdone);
                                     }
                                 }
                                 if (!done_t0.empty()) {
@@ -29744,24 +29861,35 @@ int main(int argc, char** argv) {
                                     for (size_t j = 0; j < total_stages; ++j) ent.stages.push_back(std::move(*done_t0[j]));
                                     shared_kv_tier0.put(std::move(ent));
                                 }
+                            } else {
+                                std::lock_guard<std::mutex> lk(merkle_part_mu);
+                                tier0_stage_want.erase(mdone);
+                                tier0_stage_anchors.erase(mdone);
                             }
                         }
                         if (!nvme_persist_on || !nvme_mgr.active()) {
-                            if (si == 0) req_inflight_cap->advance_chunk(mdone);
                             return true;
                         }
                         bool should_capture = false;
                         if (si == 0) {
-                            req_inflight_cap->advance_chunk(mdone);
                             strata::program::conv_cache::MerkleRingEntry cur_e{};
                             const bool already_cap =
                                 merkle_ring->lookup(k64, merkle_tick, &cur_e) &&
                                 (cur_e.flags & strata::program::conv_cache::kMerkleFlagCapturedRam) != 0;
-                            const bool due = follower_triggered || req_inflight_cap->consume_if_due(mdone);
-                            should_capture = !already_cap && (due || req_merkle_hits[kidx] >= 2);
-                            std::lock_guard<std::mutex> lk(merkle_part_mu);
-                            merkle_stage_want[mdone] = should_capture;
-                            if (should_capture) merkle_stage_parts[mdone].resize(total_stages);
+                            const bool planned = is_planned_nvme_target(mdone);
+                            if (!already_cap && (planned || due)) {
+                                const uint64_t est_bytes = estimate_merkle_base_bytes(mdone);
+                                if (merkle_base_budget.allow(mdone, est_bytes, planned, due) &&
+                                    nvme_mgr.can_accept_write(est_bytes, /*is_base=*/true)) {
+                                    should_capture = true;
+                                    merkle_base_budget.record(mdone, est_bytes);
+                                }
+                            }
+                            if (should_capture) {
+                                std::lock_guard<std::mutex> lk(merkle_part_mu);
+                                merkle_stage_want[mdone] = true;
+                                merkle_stage_parts[mdone].resize(total_stages);
+                            }
                         } else {
                             std::lock_guard<std::mutex> lk(merkle_part_mu);
                             auto it = merkle_stage_want.find(mdone);
@@ -29853,8 +29981,9 @@ int main(int argc, char** argv) {
                                 }
                                 base_img->is_immutable_base = true;
                                 base_img->nvme_key = hkey;
-                                nvme_mgr.enqueue_write(base_img, hkey, true);
-                                merkle_ring->mark_captured(k64, strata::program::conv_cache::kMerkleFlagCapturedRam);
+                                if (nvme_mgr.enqueue_write(base_img, hkey, /*is_base=*/true, /*parent_base_key=*/{}, /*speculative_base=*/true)) {
+                                    merkle_ring->mark_captured(k64, strata::program::conv_cache::kMerkleFlagCapturedRam);
+                                }
                             }
                         }
                         return true;

@@ -140,6 +140,18 @@ struct SharedKvTier0StageAnchor {
     std::vector<int32_t> qsa_idx_block_pos;
     // Stage-private PLE history if present.
     std::vector<uint8_t> ple_hist;
+#ifdef STRATA_Q4_OPT
+    uint64_t bytes() const noexcept {
+        uint64_t total = static_cast<uint64_t>(phys_pages.size()) * sizeof(int32_t) +
+                         static_cast<uint64_t>(page_gens.size()) * sizeof(uint64_t) +
+                         static_cast<uint64_t>(gdn_state.size()) +
+                         static_cast<uint64_t>(qsa_idx_block_pos.size()) * sizeof(int32_t) +
+                         static_cast<uint64_t>(ple_hist.size());
+        for (const auto& t : qsa_idx_tail) total += static_cast<uint64_t>(t.size());
+        for (const auto& d : qsa_idx_dead) total += static_cast<uint64_t>(d.size());
+        return total;
+    }
+#endif
 };
 
 /// Multi-stage Tier-0 Merkle H_k index entry (bounded LRU; holds 0 pinned VRAM refcounts so eviction never leaks).
@@ -148,8 +160,136 @@ struct SharedKvTier0Entry {
     int64_t prefix_tokens = 0;
     uint64_t last_tick = 0;
     std::vector<SharedKvTier0StageAnchor> stages;
+#ifdef STRATA_Q4_OPT
+    uint64_t bytes() const noexcept {
+        uint64_t total = 0;
+        for (const auto& st : stages) total += st.bytes();
+        return total;
+    }
+#endif
 };
 
+#ifdef STRATA_Q4_OPT
+class SharedKvTier0Index {
+public:
+    static constexpr uint64_t kDefaultMaxBytes = uint64_t(1024) << 20;  // 1024 MiB
+
+    explicit SharedKvTier0Index(size_t max_entries = 64, uint64_t max_bytes = kDefaultMaxBytes)
+        : max_entries_(max_entries > 0 ? max_entries : 1), max_bytes_(max_bytes) {}
+
+    void put(SharedKvTier0Entry entry) {
+        if (entry.merkle_key64 == 0 || entry.prefix_tokens <= 0 || entry.stages.empty()) return;
+        const uint64_t eb = entry.bytes();
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint64_t k = entry.merkle_key64;
+        auto it = map_.find(k);
+        if (it != map_.end()) {
+            const uint64_t old_b = it->second.bytes();
+            total_bytes_ = total_bytes_ >= old_b ? (total_bytes_ - old_b) : 0;
+            map_.erase(it);
+        }
+        if (max_bytes_ == 0 || eb > max_bytes_) return;
+        while (!map_.empty() && (map_.size() >= max_entries_ || total_bytes_ > max_bytes_ - eb)) {
+            if (evict_oldest_locked() == 0) break;
+        }
+        if (map_.size() >= max_entries_ || total_bytes_ > max_bytes_ - eb) return;
+        map_.emplace(k, std::move(entry));
+        total_bytes_ += eb;
+    }
+
+    bool find_copy(uint64_t key64, uint64_t now_tick, SharedKvTier0Entry& out) {
+        if (key64 == 0) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(key64);
+        if (it == map_.end()) return false;
+        it->second.last_tick = now_tick;
+        out = it->second;
+        return true;
+    }
+
+    bool contains(uint64_t key64) const {
+        if (key64 == 0) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        return map_.find(key64) != map_.end();
+    }
+
+    void erase(uint64_t key64) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(key64);
+        if (it == map_.end()) return;
+        const uint64_t b = it->second.bytes();
+        total_bytes_ = total_bytes_ >= b ? (total_bytes_ - b) : 0;
+        map_.erase(it);
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        map_.clear();
+        total_bytes_ = 0;
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return map_.size();
+    }
+
+    uint64_t total_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return total_bytes_;
+    }
+
+    uint64_t max_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return max_bytes_;
+    }
+
+    void set_max_bytes(uint64_t max_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        max_bytes_ = max_bytes;
+        while (!map_.empty() && total_bytes_ > max_bytes_) {
+            if (evict_oldest_locked() == 0) break;
+        }
+    }
+
+    uint64_t evict_oldest() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return evict_oldest_locked();
+    }
+
+    uint64_t evict_to_budget(uint64_t target_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        uint64_t freed = 0;
+        while (!map_.empty() && total_bytes_ > target_bytes) {
+            const uint64_t b = evict_oldest_locked();
+            if (b == 0) break;
+            freed += b;
+        }
+        return freed;
+    }
+
+private:
+    uint64_t evict_oldest_locked() {
+        if (map_.empty()) return 0;
+        auto victim = map_.begin();
+        for (auto cur = map_.begin(); cur != map_.end(); ++cur) {
+            if (cur->second.last_tick < victim->second.last_tick ||
+                (cur->second.last_tick == victim->second.last_tick && cur->first < victim->first)) {
+                victim = cur;
+            }
+        }
+        const uint64_t b = victim->second.bytes();
+        total_bytes_ = total_bytes_ >= b ? (total_bytes_ - b) : 0;
+        map_.erase(victim);
+        return b;
+    }
+
+    size_t max_entries_ = 64;
+    uint64_t max_bytes_ = kDefaultMaxBytes;
+    uint64_t total_bytes_ = 0;
+    mutable std::mutex mu_;
+    std::unordered_map<uint64_t, SharedKvTier0Entry> map_;
+};
+#else
 class SharedKvTier0Index {
 public:
     explicit SharedKvTier0Index(size_t max_entries = 64) : max_entries_(max_entries > 0 ? max_entries : 1) {}
@@ -165,6 +305,7 @@ private:
     mutable std::mutex mu_;
     std::unordered_map<uint64_t, SharedKvTier0Entry> map_;
 };
+#endif
 
 /// Allocate a SharedKvArena on `device` for `n_qsa_layers` layers holding `total_cells` pooled cells
 /// and co-paged `idx_pooled` (FP16 256 B/page when `idx_pooled_fp16` is true, else FP32 512 B/page).

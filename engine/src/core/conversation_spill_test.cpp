@@ -509,6 +509,113 @@ int main() {
             check(!any_tmp, "zero .tmp files left after cancel_and_drain_writes");
             mgr2.shutdown();
         }
+
+#ifdef STRATA_Q4_OPT
+        // ---- Hard cap on NvmeIoManager::write_queue_, host RAM floor, and speculative base TBW governor ----
+        {
+            const fs::path cap_root = root / "persist_queue_cap";
+            NvmeIoManager cap_mgr;
+            check(cap_mgr.start(cap_root, vid, {14, 27, 39, 64}, 0, err), "cap_mgr starts");
+
+            // Verify default speculative base cap is strictly <= 2048 MiB while session cap defaults to 4096 MiB.
+            check(cap_mgr.write_queue_cap_for(false) == (uint64_t(4096) << 20),
+                  "default session write_queue cap is 4096 MiB");
+            check(cap_mgr.write_queue_cap_for(true) == (uint64_t(2048) << 20),
+                  "default speculative base write_queue cap is 2048 MiB");
+
+            // Tighten queue cap to 1 MiB and pause background writer via gpu_busy so queued bytes remain deterministic.
+            const uint64_t tiny_cap = 1024ULL * 1024ULL;
+            cap_mgr.set_write_queue_max_bytes(tiny_cap);
+            cap_mgr.set_host_mem_floor_bytes(0);
+            cap_mgr.set_test_host_avail_bytes(uint64_t(64) << 30);
+            cap_mgr.set_gpu_busy(true);
+            check(cap_mgr.write_queue_cap_for(true) == tiny_cap,
+                  "speculative base cap obeys min(write_queue_max_bytes, 2048 MiB)");
+
+            auto make_sized_img = [](size_t ntok, size_t gdn_bytes) {
+                auto p = std::make_shared<SavedConversation>();
+                p->live.ids.resize(ntok);
+                for (size_t i = 0; i < ntok; ++i) p->live.ids[i] = static_cast<int32_t>(i + 1);
+                p->live.gdn.assign(gdn_bytes, 0x3C);
+                p->cvec = true;
+                return p;
+            };
+
+            // First 400 KiB session write fits inside 1 MiB cap.
+            auto img_a = make_sized_img(4096, 400 * 1024);
+            const uint64_t a_bytes = img_a->bytes();
+            check(a_bytes < tiny_cap, "test image A fits under 1 MiB cap");
+            check(cap_mgr.can_accept_write(a_bytes, false), "can_accept_write allows first 400 KiB session write");
+            const std::string key_a(64, '1');
+            check(cap_mgr.enqueue_write(img_a, key_a, false), "enqueue session A succeeds");
+
+            // Enqueue distinct 400 KiB base keys until the 1 MiB cap rejects; queued bytes must NEVER exceed tiny_cap!
+            size_t accepted = 1;
+            size_t rejected = 0;
+            for (int i = 0; i < 6; ++i) {
+                auto img_i = make_sized_img(4096, 400 * 1024);
+                const std::string ki(64, static_cast<char>('a' + i));
+                const bool ok = cap_mgr.enqueue_write(img_i, ki, true, "", true);
+                if (ok) ++accepted;
+                else ++rejected;
+                check(cap_mgr.telemetry().queued_write_bytes <= tiny_cap,
+                      "queued_write_bytes never exceeds write_queue_max_bytes hard cap");
+            }
+            check(rejected > 0, "over-cap writes are rejected instead of growing write_queue unboundedly");
+            check(cap_mgr.spill_dropped_queue_full() == rejected &&
+                  cap_mgr.telemetry().spill_dropped_queue_full == rejected,
+                  "spill_dropped_queue_full counter matches rejected writes");
+
+            // Single write larger than cap is rejected by both lock-free can_accept_write and enqueue_write,
+            // and never leaks into in_flight_writes_.
+            auto huge_img = make_sized_img(4096, 1200 * 1024);
+            const std::string key_huge(64, '9');
+            check(!cap_mgr.can_accept_write(huge_img->bytes(), false),
+                  "can_accept_write rejects write exceeding session cap");
+            check(!cap_mgr.enqueue_write(huge_img, key_huge, false),
+                  "enqueue_write rejects write exceeding session cap");
+            check(cap_mgr.find_in_flight(key_huge) == nullptr,
+                  "rejected session write does not leak into in_flight_writes_");
+
+            // Drain queue and verify host RAM floor check in can_accept_write + enqueue_write for is_base=true.
+            cap_mgr.set_gpu_busy(false);
+            check(cap_mgr.wait_writes_idle_for(5000), "cap_mgr drains accepted writes");
+
+            cap_mgr.set_write_queue_max_bytes(uint64_t(64) << 20);
+            cap_mgr.set_host_mem_floor_bytes(uint64_t(2048) << 20);
+            auto base_ok = make_sized_img(4096, 256 * 1024);
+            const uint64_t b_bytes = base_ok->bytes();
+            // Available RAM below floor + est_bytes -> rejected before enqueue.
+            cap_mgr.set_test_host_avail_bytes((uint64_t(2048) << 20) + b_bytes - 1);
+            check(!cap_mgr.can_accept_write(b_bytes, true),
+                  "can_accept_write rejects speculative base when host available < floor + est_bytes");
+            const uint64_t drops_before = cap_mgr.spill_dropped_queue_full();
+            const std::string key_lowram(64, '7');
+            check(!cap_mgr.enqueue_write(base_ok, key_lowram, true, "", true),
+                  "enqueue_write rejects speculative base under host memory pressure");
+            check(cap_mgr.spill_dropped_queue_full() == drops_before + 1,
+                  "host memory rejection increments spill_dropped_queue_full");
+
+            // Restore generous host RAM and verify TBW governor applies to speculative bases even when DELTA_V2=0.
+            cap_mgr.set_test_host_avail_bytes(uint64_t(64) << 30);
+            check(cap_mgr.can_accept_write(b_bytes, true),
+                  "can_accept_write accepts base when queue and host RAM have room");
+            auto short_spec_base = make_sized_img(2048, 64 * 1024);
+            const std::string key_short(64, '8');
+            check(!cap_mgr.enqueue_write(short_spec_base, key_short, true, "", true),
+                  "speculative Merkle base < 4096 tokens rejected by tbw_gov even with STRATA_NVME_DELTA_V2=0");
+
+            // Simulate crossing 300 GB/day Hard TBW regime -> 4096-token speculative base must be rejected.
+            cap_mgr.record_tbw_write_for_test(301ULL * 1000ULL * 1000ULL * 1000ULL, true);
+            check(cap_mgr.tbw_regime() == TbwWriteGovernor::Regime::Hard,
+                  "TBW governor transitions to Hard regime past 300 GB/day");
+            const std::string key_hard(64, '6');
+            check(!cap_mgr.enqueue_write(base_ok, key_hard, true, "", true),
+                  "Hard TBW regime rejects 4096-token speculative base even with STRATA_NVME_DELTA_V2=0");
+
+            cap_mgr.shutdown();
+        }
+#endif
     }
 #endif
 
