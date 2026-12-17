@@ -385,7 +385,9 @@ struct PairCase {
 
 void run_pair_e2e(const PairCase& pc, int T, int n_expert, int blob_shift, bool force_sync, std::mt19937& rng,
                   std::vector<float>* capture_out = nullptr, std::vector<int32_t>* capture_slot = nullptr) {
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC", "0");
     set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", "1");
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", "0");
     set_env_var("STRATA_QWEN4_PF_MOE_ASYNC_PIPE", force_sync ? "0" : "1");
 
     const size_t gu_row = strata::quant::row_bytes((int) pc.gu, N);
@@ -596,6 +598,238 @@ void run_pair_e2e(const PairCase& pc, int T, int n_expert, int blob_shift, bool 
                      pc.label, T, rel_l2, cos_sim, rel_l2_e8, cos_sim_e8);
         std::exit(1);
     }
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", nullptr);
+}
+
+void quantize_vec_q8_32(const float* x, float* x_q8, int len) {
+    for (int b = 0; b < len; b += 32) {
+        float am = 0.0f;
+        for (int j = 0; j < 32; ++j) am = std::fmax(am, std::fabs(x[b + j]));
+        const float d = am / 127.0f;
+        const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const int q = (inv != 0.0f) ? std::max(-127, std::min(127, (int) std::nearbyint(x[b + j] * inv))) : 0;
+            x_q8[b + j] = (float) q * d;
+        }
+    }
+}
+
+void run_pair_e2e_i8tc(const PairCase& pc, int T, int n_expert, int blob_shift, bool use_batch_api,
+                       bool adversarial_q2k_s32_zero, std::mt19937& rng) {
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", "0");
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC", "1");
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", "0");
+
+    const size_t gu_row = strata::quant::row_bytes((int) pc.gu, N);
+    const size_t d_row = strata::quant::row_bytes((int) pc.d, FF);
+    const size_t up_off = (size_t) FF * gu_row;
+    const size_t down_off = 2u * up_off;
+    const size_t blob_bytes = down_off + (size_t) N * d_row;
+
+    std::vector<std::vector<uint8_t>> h_blobs(n_expert);
+    std::vector<std::unique_ptr<DevBuf>> d_blobs;
+    fused::WideBatch wb;
+    wb.e0 = 0;
+    wb.e1 = n_expert;
+    const size_t gu_nb = (size_t) (N / strata::quant::type_info(pc.gu)->blck);
+    const size_t d_nb = (size_t) (FF / strata::quant::type_info(pc.d)->blck);
+    for (int e = 0; e < n_expert; ++e) {
+        h_blobs[e].resize(blob_bytes);
+        fill_kscalar_blocks(pc.gu, h_blobs[e].data(), (size_t) (2 * FF) * gu_nb, rng, e == 0);
+        fill_kscalar_blocks(pc.d, h_blobs[e].data() + down_off, (size_t) N * d_nb, rng, e == 0);
+        if (adversarial_q2k_s32_zero && pc.gu == QType::Q2_K) {
+            // Force strongly asymmetric 16-elem min pairs (m_even=15, m_odd=0) on all Q2_K GU blocks
+            // so any 32-elem sum bug with sum_32==0 activations produces catastrophic error!
+            for (size_t bi = 0; bi < (size_t) (2 * FF) * gu_nb; ++bi) {
+                uint8_t* bp = h_blobs[e].data() + bi * 84u;
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t sc = bp[j] & 0xFu;
+                    const uint8_t mn = (j & 1) == 0 ? 15u : 0u;
+                    bp[j] = (uint8_t) (sc | (mn << 4));
+                }
+            }
+        }
+        d_blobs.push_back(std::make_unique<DevBuf>((size_t) blob_shift + blob_bytes));
+        if (blob_shift > 0) ck(cudaMemset(d_blobs.back()->p, 0xCC, (size_t) blob_shift), "memset blob_shift i8tc");
+        ck(cudaMemcpy(d_blobs.back()->as<uint8_t>() + blob_shift, h_blobs[e].data(), blob_bytes, cudaMemcpyHostToDevice), "h2d expert i8tc");
+        wb.blob[e] = d_blobs.back()->as<uint8_t>() + blob_shift;
+    }
+
+    std::vector<float> h_x32((size_t) T * N, 0.0f);
+    std::vector<uint16_t> h_x16((size_t) T * N, 0);
+    std::normal_distribution<float> norm(0.0f, 0.45f);
+    for (int t = 1; t < T; ++t) {
+        if (adversarial_q2k_s32_zero) {
+            // Exact sum_32 == 0 while half-sums are +16*127 and -16*127!
+            for (int c = 0; c < N; ++c) {
+                const float mag = 0.18f + 0.005f * (float) (t & 7);
+                const float v = ((c & 31) < 16) ? mag : -mag;
+                const uint16_t h = f32_to_f16_bits(v);
+                h_x16[(size_t) t * N + c] = h;
+                h_x32[(size_t) t * N + c] = __half2float(__ushort_as_half(h));
+            }
+        } else {
+            for (int c = 0; c < N; ++c) {
+                const float v = std::max(-4.0f, std::min(4.0f, norm(rng)));
+                const uint16_t h = f32_to_f16_bits(v);
+                h_x16[(size_t) t * N + c] = h;
+                h_x32[(size_t) t * N + c] = __half2float(__ushort_as_half(h));
+            }
+        }
+    }
+
+    const int64_t n_rows = (int64_t) T * K;
+    std::vector<int32_t> h_ids((size_t) n_rows);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < K; ++k) {
+            int e;
+            if (t == 0 && k == 0) e = 1;
+            else if (k < 4) e = 1 + (k % 3);
+            else e = 1 + ((t * 7 + k * 3) % (n_expert - 1));
+            h_ids[(size_t) t * K + k] = e;
+        }
+    }
+
+    DevBuf d_x16((size_t) T * N * sizeof(uint16_t));
+    DevBuf d_xa(fused::act_bytes(T, N));
+    DevBuf d_ids((size_t) n_rows * sizeof(int32_t));
+    DevBuf d_scratch(fused::group_bytes(n_rows, n_expert));
+    DevBuf d_slot((size_t) n_rows * sizeof(int32_t));
+    DevBuf d_src((size_t) n_rows * sizeof(int32_t));
+    // Deliberately size H to exact act_bytes(n_rows, FF) = n_rows * 640 B (NOT 1024 B!) to prove zero extra H VRAM!
+    const size_t h_bytes = fused::act_bytes(n_rows, FF);
+    DevBuf d_ha(h_bytes);
+    DevBuf d_dm((size_t) n_rows * N * sizeof(float));
+
+    ck(cudaMemcpy(d_x16.p, h_x16.data(), (size_t) T * N * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d x16 i8tc");
+    ck(cudaMemcpy(d_ids.p, h_ids.data(), (size_t) n_rows * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d ids i8tc");
+    ck(cudaMemset(d_dm.p, 0, (size_t) n_rows * N * sizeof(float)), "memset dm i8tc");
+
+    fused::group(d_ids.as<int32_t>(), n_rows, K, n_expert, d_scratch.p, d_slot.as<int32_t>(), d_src.as<int32_t>(), nullptr);
+    fused::p1a_input(d_x16.p, h_bytes);
+    fused::q4_f16a_set_tokens(T);
+    const fused::NativeGeom ng{(int) pc.gu, (int) pc.d, gu_row, d_row, up_off, down_off};
+    if (use_batch_api && n_expert <= fused::kMaxBatch) {
+        fused::Batch bb;
+        bb.e0 = 0;
+        bb.e1 = n_expert;
+        for (int e = 0; e < n_expert; ++e) bb.blob[e] = wb.blob[e];
+        fused::experts_native(bb, ng, n_expert, n_rows, d_scratch.p, d_xa.p, d_src.as<int32_t>(), d_ha.p, d_dm.as<float>(), nullptr);
+    } else {
+        fused::experts_native(wb, ng, n_expert, n_rows, d_scratch.p, d_xa.p, d_src.as<int32_t>(), d_ha.p, d_dm.as<float>(), nullptr);
+    }
+    fused::p1a_input(nullptr, 0);
+    ck(cudaDeviceSynchronize(), "experts_native i8tc sync");
+
+    std::vector<float> h_dm((size_t) n_rows * N);
+    std::vector<int32_t> h_src((size_t) n_rows);
+    ck(cudaMemcpy(h_dm.data(), d_dm.p, h_dm.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h dm i8tc");
+    ck(cudaMemcpy(h_src.data(), d_src.p, h_src.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h src i8tc");
+
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const float* row = h_dm.data() + r * N;
+        const bool is_zero_tok = (h_src[r] == 0);
+        for (int c = 0; c < N; ++c) {
+            if (!std::isfinite(row[c])) {
+                std::fprintf(stderr, "FAIL [I8TC]: non-finite output in %s T=%d r=%lld c=%d val=%g\n",
+                             pc.label, T, (long long) r, c, row[c]);
+                std::exit(1);
+            }
+            if (is_zero_tok && row[c] != 0.0f) {
+                std::fprintf(stderr, "FAIL [I8TC]: non-zero output on zero token in %s T=%d r=%lld c=%d val=%g\n",
+                             pc.label, T, (long long) r, c, row[c]);
+                std::exit(1);
+            }
+        }
+    }
+
+    std::vector<int32_t> cnt(n_expert, 0), off(n_expert + 1, 0);
+    for (int64_t i = 0; i < n_rows; ++i) ++cnt[h_ids[i]];
+    for (int e = 0; e < n_expert; ++e) off[e + 1] = off[e] + cnt[e];
+
+    std::vector<float> wg_buf((size_t) FF * N), wu_buf((size_t) FF * N), wd_buf((size_t) N * FF);
+    double sum_sq_err = 0.0, sum_sq_ref = 0.0, dot_pr = 0.0, sum_sq_got = 0.0;
+    double sum_sq_err_q8 = 0.0, sum_sq_ref_q8 = 0.0, dot_pr_q8 = 0.0;
+    int checked_rows = 0;
+    for (int e = 0; e < n_expert; ++e) {
+        const int ne = off[e + 1] - off[e];
+        if (ne == 0) continue;
+        std::vector<int> picks = {0};
+        if (ne > 1) picks.push_back(ne - 1);
+        if (ne > 64) picks.push_back(64);
+        if (ne > 128) picks.push_back(128);
+        if (e > 4 && e != n_expert - 1) continue;
+
+        for (int f = 0; f < FF; ++f) {
+            strata::quant::dequant_row(pc.gu, h_blobs[e].data() + (size_t) f * gu_row, wg_buf.data() + (size_t) f * N, N);
+            strata::quant::dequant_row(pc.gu, h_blobs[e].data() + up_off + (size_t) f * gu_row, wu_buf.data() + (size_t) f * N, N);
+        }
+        for (int o = 0; o < N; ++o) {
+            strata::quant::dequant_row(pc.d, h_blobs[e].data() + down_off + (size_t) o * d_row, wd_buf.data() + (size_t) o * FF, FF);
+        }
+
+        std::vector<double> h_ref(FF);
+        std::vector<float> x_q8(N), h_q8_in(FF), h_q8(FF);
+        for (int local_r : picks) {
+            const int r = off[e] + local_r;
+            const int tok = h_src[r];
+            if (tok == 0) continue;
+            const float* x = h_x32.data() + (size_t) tok * N;
+            quantize_vec_q8_32(x, x_q8.data(), N);
+            for (int f = 0; f < FF; ++f) {
+                double gt = 0.0, up = 0.0;
+                double gt_q8 = 0.0, up_q8 = 0.0;
+                const float* wgr = wg_buf.data() + (size_t) f * N;
+                const float* wur = wu_buf.data() + (size_t) f * N;
+                for (int c = 0; c < N; ++c) {
+                    gt += (double) x[c] * (double) wgr[c];
+                    up += (double) x[c] * (double) wur[c];
+                    gt_q8 += (double) x_q8[c] * (double) wgr[c];
+                    up_q8 += (double) x_q8[c] * (double) wur[c];
+                }
+                h_ref[f] = (gt / (1.0 + std::exp(-gt))) * up;
+                const float gf = (float) gt_q8, uf = (float) up_q8;
+                const float hf = (gf / (1.0f + std::exp(-gf))) * uf;
+                h_q8_in[f] = std::isfinite(hf) ? hf : 0.0f;
+            }
+            quantize_vec_q8_32(h_q8_in.data(), h_q8.data(), FF);
+            const float* got = h_dm.data() + (size_t) r * N;
+            for (int o = 0; o < N; ++o) {
+                double ref_v = 0.0, ref_q8 = 0.0;
+                const float* wdr = wd_buf.data() + (size_t) o * FF;
+                for (int f = 0; f < FF; ++f) {
+                    ref_v += h_ref[f] * (double) wdr[f];
+                    ref_q8 += (double) h_q8[f] * (double) wdr[f];
+                }
+                const double g_v = (double) got[o];
+                const double diff = g_v - ref_v;
+                const double diff_q8 = g_v - ref_q8;
+                sum_sq_err += diff * diff;
+                sum_sq_ref += ref_v * ref_v;
+                sum_sq_got += g_v * g_v;
+                dot_pr += g_v * ref_v;
+                sum_sq_err_q8 += diff_q8 * diff_q8;
+                sum_sq_ref_q8 += ref_q8 * ref_q8;
+                dot_pr_q8 += g_v * ref_q8;
+            }
+            ++checked_rows;
+        }
+    }
+    const double rel_l2 = (sum_sq_ref > 0.0) ? std::sqrt(sum_sq_err / sum_sq_ref) : 0.0;
+    const double cos_sim = (sum_sq_ref > 0.0 && sum_sq_got > 0.0) ? (dot_pr / std::sqrt(sum_sq_ref * sum_sq_got)) : 1.0;
+    const double rel_l2_q8 = (sum_sq_ref_q8 > 0.0) ? std::sqrt(sum_sq_err_q8 / sum_sq_ref_q8) : 0.0;
+    const double cos_sim_q8 = (sum_sq_ref_q8 > 0.0 && sum_sq_got > 0.0) ? (dot_pr_q8 / std::sqrt(sum_sq_ref_q8 * sum_sq_got)) : 1.0;
+    const char* tag = adversarial_q2k_s32_zero ? "i8tc-adv-s16" : (use_batch_api ? "i8tc-batch" : "i8tc");
+    std::printf("  [PASS] %-14s T=%3d shift=%2d mode=%-12s | rows=%2d fp64(rel=%.5f cos=%.6f) q8_sim(rel=%.6f cos=%.8f)\n",
+                pc.label, T, blob_shift, tag, checked_rows, rel_l2, cos_sim, rel_l2_q8, cos_sim_q8);
+    // Strict I8TC gate: 6x tighter than FP8 (rel_l2 <= 0.02, cos >= 0.9998 vs FP64; exact integer math <= 1e-3 vs Q8_1 sim)!
+    if (rel_l2 > 0.02 || cos_sim < 0.9998 || rel_l2_q8 > 1e-3 || cos_sim_q8 < 0.999999) {
+        std::fprintf(stderr, "FAIL [I8TC]: parity drift in %s T=%d tag=%s fp64(rel=%.5f cos=%.6f) q8_sim(rel=%.6f cos=%.8f)\n",
+                     pc.label, T, tag, rel_l2, cos_sim, rel_l2_q8, cos_sim_q8);
+        std::exit(1);
+    }
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", nullptr);
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC", "0");
 }
 
 }  // namespace
@@ -618,8 +852,9 @@ int main(int argc, char** argv) {
     ck(cudaGetDevice(&dev), "cudaGetDevice");
     ck(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev), "cc maj");
     ck(cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev), "cc min");
-    if (maj * 10 + min < 89) {
-        std::printf("prefill_kscalar_fp8_moe_parity: sm_%d%d < sm_89 -> skip (77)\n", maj, min);
+    const int cc = maj * 10 + min;
+    if (cc < 80) {
+        std::printf("prefill_kscalar_fp8_moe_parity: sm_%d%d < sm_80 -> skip (77)\n", maj, min);
         return 77;
     }
     std::printf("prefill_kscalar_fp8_moe_parity: running on dev=%d sm_%d%d (N=%d FF=%d K=%d smoke=%d)\n",
@@ -640,25 +875,18 @@ int main(int argc, char** argv) {
         {QType::Q5_K, QType::Q5_K, "Q5_K / Q5_K"},
     };
 
-    // Gate 1: Opt-in native_supported contract (OFF -> Q2_K/Q3_K unsupported; ON -> ALL 12 K-scalar pairs
-    // supported AND mixed K-scalar/non-K-scalar pairs strictly rejected even under STRATA_PF_FUSED=1 + Q8D/Q50).
+    // Gate 1: Opt-in native_supported + T>=256 gate contract (I8TC on sm_80+, FP8 on sm_89+)
     set_env_var("STRATA_PF_FUSED", "1");
     set_env_var("STRATA_PF_FUSED_Q8D", "1");
     set_env_var("STRATA_PF_FUSED_Q50", "1");
     set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", "0");
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC", "0");
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", nullptr);
     if (fused::native_supported((int) QType::Q2_K, (int) QType::Q2_K) ||
         fused::native_supported((int) QType::Q3_K, (int) QType::Q3_K)) {
-        std::fprintf(stderr, "FAIL: native_supported returned true for Q2_K/Q3_K when STRATA_QWEN4_PF_MOE_KSCALAR_FP8=0\n");
+        std::fprintf(stderr, "FAIL: native_supported returned true for Q2_K/Q3_K when both I8TC=0 and FP8=0\n");
         return 1;
     }
-    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", "1");
-    for (const auto& pc : pairs) {
-        if (!fused::native_supported((int) pc.gu, (int) pc.d)) {
-            std::fprintf(stderr, "FAIL: native_supported returned false for %s when STRATA_QWEN4_PF_MOE_KSCALAR_FP8=1\n", pc.label);
-            return 1;
-        }
-    }
-    // Negative mixed-pair assertions: one-sided K-scalar pairs MUST NOT leak into legacy dispatch.
     const PairCase mixed_reject_pairs[] = {
         {QType::Q3_K, QType::IQ4_NL, "Q3_K / IQ4_NL"},
         {QType::Q2_K, QType::IQ4_NL, "Q2_K / IQ4_NL"},
@@ -670,32 +898,66 @@ int main(int argc, char** argv) {
         {QType::Q2_K, QType::Q5_0, "Q2_K / Q5_0"},
         {QType::IQ4_XS, QType::Q5_K, "IQ4_XS / Q5_K"},
     };
-    for (const auto& pc : mixed_reject_pairs) {
-        if (fused::native_supported((int) pc.gu, (int) pc.d)) {
-            std::fprintf(stderr, "FAIL: native_supported leaked mixed pair %s when STRATA_QWEN4_PF_MOE_KSCALAR_FP8=1\n", pc.label);
+    auto check_gate_contract = [&](const char* env_name) -> int {
+        set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC", "0");
+        set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", "0");
+        set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", nullptr);
+        set_env_var(env_name, "1");
+        for (const auto& pc : pairs) {
+            if (!fused::native_supported((int) pc.gu, (int) pc.d)) {
+                std::fprintf(stderr, "FAIL: native_supported returned false for %s when %s=1\n", pc.label, env_name);
+                return 1;
+            }
+        }
+        for (const auto& pc : mixed_reject_pairs) {
+            if (fused::native_supported((int) pc.gu, (int) pc.d)) {
+                std::fprintf(stderr, "FAIL: native_supported leaked mixed pair %s when %s=1\n", pc.label, env_name);
+                return 1;
+            }
+        }
+        {
+            const int prev_ov = strata::prefill::pf_fused_override().exchange(0, std::memory_order_relaxed);
+            const bool ov_sup = fused::native_supported((int) QType::Q2_K, (int) QType::Q3_K);
+            strata::prefill::pf_fused_override().store(prev_ov, std::memory_order_relaxed);
+            if (ov_sup) {
+                std::fprintf(stderr, "FAIL: native_supported ignored pf_fused_override==0 under %s=1\n", env_name);
+                return 1;
+            }
+        }
+        // T < 256 gate (default MIN_T=256) + STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T override check:
+        if (fused::q4_kscalar_prefill_t_ok((int) QType::Q2_K, (int) QType::Q2_K, 40) ||
+            fused::q4_kscalar_prefill_t_ok((int) QType::Q2_K, (int) QType::Q2_K, 255) ||
+            fused::q4_kscalar_prefill_t_ok((int) QType::Q3_K, (int) QType::Q3_K, 65) ||
+            fused::q4_kscalar_prefill_t_ok((int) QType::Q2_0, (int) QType::Q2_K, 65) ||
+            fused::q4_kscalar_prefill_t_ok((int) QType::Q2_0, (int) QType::Q4_K, 65) ||
+            !fused::q4_kscalar_prefill_t_ok((int) QType::Q2_K, (int) QType::Q2_K, 256) ||
+            !fused::q4_kscalar_prefill_t_ok((int) QType::Q3_K, (int) QType::Q3_K, 512)) {
+            std::fprintf(stderr, "FAIL: default T>=256 gate failed under %s=1\n", env_name);
             return 1;
         }
-    }
-    // Respect pf_fused_override == 0 even when STRATA_QWEN4_PF_MOE_KSCALAR_FP8=1.
-    {
-        const int prev_ov = strata::prefill::pf_fused_override().exchange(0, std::memory_order_relaxed);
-        const bool ov_sup = fused::native_supported((int) QType::Q2_K, (int) QType::Q3_K);
-        strata::prefill::pf_fused_override().store(prev_ov, std::memory_order_relaxed);
-        if (ov_sup) {
-            std::fprintf(stderr, "FAIL: native_supported ignored pf_fused_override==0 for Q2_K / Q3_K\n");
+        set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", "0");
+        if (!fused::q4_kscalar_prefill_t_ok((int) QType::Q2_K, (int) QType::Q2_K, 1)) {
+            std::fprintf(stderr, "FAIL: MIN_T=0 override failed under %s=1\n", env_name);
             return 1;
         }
-    }
-    std::printf("  [PASS] opt-in native_supported gate verified (OFF=false, ON=12/12 true, 9/9 mixed pairs false, override=0 false)\n");
+        set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", "128");
+        if (fused::q4_kscalar_prefill_t_ok((int) QType::Q2_K, (int) QType::Q2_K, 127) ||
+            !fused::q4_kscalar_prefill_t_ok((int) QType::Q2_K, (int) QType::Q2_K, 128)) {
+            std::fprintf(stderr, "FAIL: MIN_T=128 override failed under %s=1\n", env_name);
+            return 1;
+        }
+        set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", nullptr);
+        set_env_var(env_name, "0");
+        std::printf("  [PASS] opt-in & T>=256 gate verified for %s (OFF=false, 12/12 true, 9/9 mixed false, T<256 blocked, MIN_T override OK)\n", env_name);
+        return 0;
+    };
+    if (check_gate_contract("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC") != 0) return 1;
+    if (cc >= 89 && check_gate_contract("STRATA_QWEN4_PF_MOE_KSCALAR_FP8") != 0) return 1;
 
-    // Gate 2: Odd block counts (1 & 3) + 2-byte-shifted tight allocation E4M3 unit check
     std::mt19937 rng(20261217u);
-    run_odd_block_unit_checks(rng);
 
-    // Gate 3: Full experts_native E2E parity across ALL pairs & odd-tail T = 129, 255, 257, 513 (+ 65!)
+    // Gate 2 (PRIMARY, sm_80+): Exact INT8 TC K-scalar E2E parity (rel_l2 <= 0.02, cos >= 0.9998 vs FP64)
     if (sanitizer_smoke) {
-        // Fast memcheck coverage of all 5 types on BOTH GU and Down, odd-tail sync (T=129) & async (T=257),
-        // with 2-byte-shifted tight allocations!
         const PairCase smoke_pairs[] = {
             {QType::Q2_K, QType::Q3_K, "Q2_K / Q3_K"},
             {QType::Q2_0, QType::Q4_K, "Q2_0 / Q4_K"},
@@ -703,49 +965,69 @@ int main(int argc, char** argv) {
             {QType::Q3_K, QType::Q2_0, "Q3_K / Q2_0"},
             {QType::Q4_K, QType::Q5_K, "Q4_K / Q5_K"},
         };
-        for (const auto& pc : smoke_pairs) {
-            run_pair_e2e(pc, 129, 12, 6, false, rng);
-            run_pair_e2e(pc, 257, 12, 14, false, rng);
+        for (size_t i = 0; i < sizeof(smoke_pairs) / sizeof(smoke_pairs[0]); ++i) {
+            run_pair_e2e_i8tc(smoke_pairs[i], 129, 12, 6, i == 0, false, rng);
+            run_pair_e2e_i8tc(smoke_pairs[i], 257, 12, 14, false, false, rng);
+        }
+        run_pair_e2e_i8tc({QType::Q2_K, QType::Q2_K, "Q2_K / Q2_K"}, 65, 8, 2, false, true, rng);
+        if (cc >= 89) {
+            for (const auto& pc : smoke_pairs) {
+                run_pair_e2e(pc, 129, 12, 6, false, rng);
+                run_pair_e2e(pc, 257, 12, 14, false, rng);
+            }
         }
     } else {
-        // Full battery: all 12 pairs at T=129 (sync) and T=257 (async), plus T=65, 255, 513 and 0-ULP sync==async check!
         for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
             const int shift = (int) ((i % 4) * 2 + 2); // 2, 4, 6, 8
-            run_pair_e2e(pairs[i], 129, 16, shift, false, rng);
-            run_pair_e2e(pairs[i], 257, 16, 14, false, rng);
+            run_pair_e2e_i8tc(pairs[i], 129, 16, shift, i == 0, false, rng);
+            run_pair_e2e_i8tc(pairs[i], 257, 16, 14, false, false, rng);
         }
-        // Extra odd-tail shapes (T=65, T=255, T=513) on core GSQ-RCO pairs
-        run_pair_e2e({QType::Q2_K, QType::Q2_K, "Q2_K / Q2_K"}, 65, 16, 2, false, rng);
-        run_pair_e2e({QType::Q3_K, QType::Q3_K, "Q3_K / Q3_K"}, 255, 16, 6, false, rng);
-        run_pair_e2e({QType::Q2_K, QType::Q3_K, "Q2_K / Q3_K"}, 513, 16, 14, false, rng);
-        run_pair_e2e({QType::Q2_0, QType::Q2_K, "Q2_0 / Q2_K"}, 513, 16, 2, false, rng);
+        // Odd tails + adversarial Q2_K sum_32 == 0 (proves exact 16-elem s16 subtraction!)
+        run_pair_e2e_i8tc({QType::Q2_K, QType::Q2_K, "Q2_K / Q2_K"}, 65, 16, 2, false, false, rng);
+        run_pair_e2e_i8tc({QType::Q2_K, QType::Q2_K, "Q2_K / Q2_K"}, 65, 12, 2, false, true, rng);
+        run_pair_e2e_i8tc({QType::Q3_K, QType::Q3_K, "Q3_K / Q3_K"}, 255, 16, 6, false, false, rng);
+        run_pair_e2e_i8tc({QType::Q2_K, QType::Q3_K, "Q2_K / Q3_K"}, 513, 16, 14, false, false, rng);
+        run_pair_e2e_i8tc({QType::Q2_0, QType::Q2_K, "Q2_0 / Q2_K"}, 513, 16, 2, false, false, rng);
 
-        // Bit-exact async vs sync check at T=257 (identical RNG seed -> identical inputs -> 0-ULP agreement!)
-        const PairCase eq_pairs[] = {
-            {QType::Q2_K, QType::Q3_K, "Q2_K / Q3_K"},
-            {QType::Q2_0, QType::Q4_K, "Q2_0 / Q4_K"},
-            {QType::Q5_K, QType::Q2_K, "Q5_K / Q2_K"},
-        };
-        for (const auto& pc : eq_pairs) {
-            std::vector<float> out_async, out_sync;
-            std::vector<int32_t> slot_async, slot_sync;
-            std::mt19937 r1(999111u), r2(999111u);
-            run_pair_e2e(pc, 257, 12, 6, false, r1, &out_async, &slot_async);
-            run_pair_e2e(pc, 257, 12, 6, true, r2, &out_sync, &slot_sync);
-            float max_diff = 0.0f;
-            const size_t n_rows = slot_async.size();
-            for (size_t i = 0; i < n_rows; ++i) {
-                const float* ra = out_async.data() + (size_t) slot_async[i] * N;
-                const float* rs = out_sync.data() + (size_t) slot_sync[i] * N;
-                for (int c = 0; c < N; ++c) {
-                    max_diff = std::max(max_diff, std::fabs(ra[c] - rs[c]));
-                }
+        if (cc >= 89) {
+            // Gate 3 (sm_89+): Legacy FP8 E4M3 odd-block unit checks + E2E parity + sync==async check
+            run_odd_block_unit_checks(rng);
+            for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+                const int shift = (int) ((i % 4) * 2 + 2);
+                run_pair_e2e(pairs[i], 129, 16, shift, false, rng);
+                run_pair_e2e(pairs[i], 257, 16, 14, false, rng);
             }
-            std::printf("  [PASS] async == sync bit-parity %-14s T=257: max_abs_diff=%.6g (slot-aligned across %zu rows)\n",
-                        pc.label, max_diff, n_rows);
-            if (max_diff > 1e-5f) {
-                std::fprintf(stderr, "FAIL: async vs sync mismatch in %s: max_abs_diff=%g\n", pc.label, max_diff);
-                return 1;
+            run_pair_e2e({QType::Q2_K, QType::Q2_K, "Q2_K / Q2_K"}, 65, 16, 2, false, rng);
+            run_pair_e2e({QType::Q3_K, QType::Q3_K, "Q3_K / Q3_K"}, 255, 16, 6, false, rng);
+            run_pair_e2e({QType::Q2_K, QType::Q3_K, "Q2_K / Q3_K"}, 513, 16, 14, false, rng);
+            run_pair_e2e({QType::Q2_0, QType::Q2_K, "Q2_0 / Q2_K"}, 513, 16, 2, false, rng);
+
+            const PairCase eq_pairs[] = {
+                {QType::Q2_K, QType::Q3_K, "Q2_K / Q3_K"},
+                {QType::Q2_0, QType::Q4_K, "Q2_0 / Q4_K"},
+                {QType::Q5_K, QType::Q2_K, "Q5_K / Q2_K"},
+            };
+            for (const auto& pc : eq_pairs) {
+                std::vector<float> out_async, out_sync;
+                std::vector<int32_t> slot_async, slot_sync;
+                std::mt19937 r1(999111u), r2(999111u);
+                run_pair_e2e(pc, 257, 12, 6, false, r1, &out_async, &slot_async);
+                run_pair_e2e(pc, 257, 12, 6, true, r2, &out_sync, &slot_sync);
+                float max_diff = 0.0f;
+                const size_t n_rows = slot_async.size();
+                for (size_t i = 0; i < n_rows; ++i) {
+                    const float* ra = out_async.data() + (size_t) slot_async[i] * N;
+                    const float* rs = out_sync.data() + (size_t) slot_sync[i] * N;
+                    for (int c = 0; c < N; ++c) {
+                        max_diff = std::max(max_diff, std::fabs(ra[c] - rs[c]));
+                    }
+                }
+                std::printf("  [PASS] async == sync bit-parity %-14s T=257: max_abs_diff=%.6g (slot-aligned across %zu rows)\n",
+                            pc.label, max_diff, n_rows);
+                if (max_diff > 1e-5f) {
+                    std::fprintf(stderr, "FAIL: async vs sync mismatch in %s: max_abs_diff=%g\n", pc.label, max_diff);
+                    return 1;
+                }
             }
         }
     }

@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (908)
+## Switches you can turn on (912)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -761,6 +761,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PF_MOE_ASYNC_PIPE` | on / off | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_MOE_GROUPED` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_MOE_KSCALAR_FP8` | on / off | NVIDIA | - |
+| `STRATA_QWEN4_PF_MOE_KSCALAR_I8TC` | on / off | NVIDIA | - |
+| `STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T` | number | NVIDIA | - |
 | `STRATA_QWEN4_PF_NOBLOCK_SYNC` | on / off | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_PIPELINE_OVERLAP` | on / off | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_POOL_BARRIERS` | on / off | NVIDIA and AMD | [README.md](../README.md) |
@@ -1084,7 +1086,7 @@ version made it the default.
 | `STRATA_MMVQ_A2` | number | Intel Arc | v0.2.16 | [INTEL.md](INTEL.md) |
 | `STRATA_MMVQ_IL` | on / off | NVIDIA and AMD | v0.2.16 | [OLDER_GPUS.md](OLDER_GPUS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md) |
 | `STRATA_MMVQ_IL_SM80` | on / off | NVIDIA and AMD | v0.2.16 | [release-notes-0.2.7.md](release-notes-0.2.7.md), [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
-| `STRATA_MOE_W64_TC` | number | NVIDIA and AMD | v0.2.29 | - |
+| `STRATA_MOE_W64_TC` | on / off | NVIDIA and AMD | v0.2.29 | - |
 | `STRATA_MTP_BATCH_F16` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
 | `STRATA_MTP_BATCH_RING` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
 | `STRATA_NAN_GUARD` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
