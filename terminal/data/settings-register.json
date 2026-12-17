@@ -100486,6 +100486,26 @@
    "where": {
     "terminal/serve/server.py": "STRATA_VISION_IDLE_S"
    }
+  },
+  {
+   "name": "STRATA_VISION_GPU_DEV",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "CUDA device index for the GPU vision encoder (e.g. '0'), or 'auto'/'max_free' to pick the GPU with maximum free VRAM (default unset; falls back to existing cuda_device=2 under STRATA_VISION_LAZY=1).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_VISION_GPU_DEV"
+   }
+  },
+  {
+   "name": "--lora FILE[:SCALE] (engine)",
+   "kind": "engine-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "note": "Single-pass (passes=1) PEFT Safetensors LoRA loader for dense projections (GDN, QSA, shared expert, router gate) on q4_lite CUDA builds; compatible with --batch, CUDA graphs, --pipeline-windows, and MTP (default off).",
+   "where": {
+    "engine/src/program/generate.cpp": "--lora"
+   }
   }
  ],
  "count": 2516

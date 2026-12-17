@@ -1,5 +1,6 @@
 // src/kernels/cuda/loop_adapter.cu - Looped Qwen3.8-Flash-Next (qwen4_exp) safetensors loader & CUDA kernels.
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/kernels/peft_lora_loader.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
@@ -252,6 +253,8 @@ struct LoopAdapterStore {
     std::vector<LoopLoraPair> core_loras;
     // Coda LoRAs: [coda_lora_layers][kCount]
     std::vector<LoopLoraPair> coda_loras;
+    // Single-pass PEFT LoRAs (--lora): [n_layers][kCount]
+    std::vector<LoopLoraPair> single_pass_loras;
 
     // Fixed scratch buffers (zero token-path allocs, CUDA-Graph safe)
     float* d_lora_tmp = nullptr;     // [kChunkTok, kMaxRank]
@@ -303,6 +306,7 @@ struct LoopAdapterStore {
         mixers.clear();
         core_loras.clear();
         coda_loras.clear();
+        single_pass_loras.clear();
         d_lora_tmp = nullptr;
         d_sh_lora_tmp = nullptr;
         d_f16_tmp = nullptr;
@@ -1072,7 +1076,55 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 
 const LoopAdapter& loop_adapter() { return g_pub; }
 
+bool upload_single_pass_to_store(LoopAdapterStore& st, int dev, const peft_lora::PeftLoraBundle& bundle,
+                                 LoopAdapter& cfg, std::string& err) {
+    st.reset();
+    st.device = dev;
+    const size_t n_tgt = (size_t) LoopTarget::kCount;
+    st.single_pass_loras.resize((size_t) cfg.n_layers * n_tgt);
+    int total_hooks = 0;
+    int max_in_dim = (int) cfg.n_embd;
+    for (const auto& m : bundle.matrices) {
+        const size_t idx = (size_t) m.layer * n_tgt + (size_t) m.target;
+        LoopLoraPair& dst = st.single_pass_loras[idx];
+        dst.a = st.upload_f32(m.a, err);
+        if (!dst.a) { st.reset(); return false; }
+        dst.b_eff = st.upload_f32(m.b_eff, err);
+        if (!dst.b_eff) { st.reset(); return false; }
+        dst.in_dim = m.in_dim;
+        dst.out_dim = m.out_dim;
+        dst.rank = m.rank;
+        ++total_hooks;
+        if (m.in_dim > max_in_dim) max_in_dim = m.in_dim;
+    }
+    st.max_f16_in_dim = max_in_dim;
+    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
+    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
+    st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in_dim * sizeof(float), err));
+    if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp) {
+        st.reset();
+        return false;
+    }
+    if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) {
+        st.blas = nullptr;
+    }
+    cfg.total_lora_hooks = total_hooks;
+    st.ready = true;
+    return true;
+}
+
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
+    if (has_single_pass_lora()) {
+        if (pass != 0 || layer < 0 || layer >= n_layers) return nullptr;
+        const LoopAdapterStore& st = current_store();
+        if (!st.ready) return nullptr;
+        const int ti = (int) target;
+        if (ti < 0 || ti >= (int) LoopTarget::kCount) return nullptr;
+        const size_t idx = (size_t) layer * (size_t) LoopTarget::kCount + (size_t) ti;
+        if (idx < st.single_pass_loras.size() && st.single_pass_loras[idx].valid())
+            return &st.single_pass_loras[idx];
+        return nullptr;
+    }
     if (!loaded()) return nullptr;
     const LoopAdapterStore& st = current_store();
     if (!st.ready) return nullptr;
@@ -1242,10 +1294,62 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     return true;
 }
 
+bool loop_lora_load(const std::string& spec, int64_t n_layers, int64_t n_embd, int64_t hc,
+                    std::string& summary, std::string& err) {
+    loop_adapter_free();
+    std::string path;
+    float user_scale = 1.0f;
+    if (!peft_lora::parse_lora_spec(spec, path, user_scale, err)) return false;
+    peft_lora::PeftLoraBundle bundle;
+    if (!peft_lora::load_peft_lora_host(path, user_scale, n_layers, kMaxRank, bundle, err)) return false;
+
+    LoopAdapter cfg;
+    cfg.num_passes = 1;
+    cfg.single_pass_lora = true;
+    cfg.lora_scale = user_scale;
+    cfg.lora_alpha = bundle.config_alpha;
+    cfg.n_layers = n_layers;
+    cfg.n_embd = n_embd;
+    cfg.hc = hc;
+    cfg.hc_dim = hc * n_embd;
+    cfg.core_start = 0;
+    cfg.core_end = 0;
+    cfg.coda_lora_layers = 0;
+    cfg.mode = "peft_lora";
+    cfg.ckpt_path = bundle.safetensors_path;
+
+    const int dev = current_dev();
+    if (!upload_single_pass_to_store(g_stores[dev], dev, bundle, cfg, err)) return false;
+
+    cfg.is_loaded = true;
+    g_pub = cfg;
+
+    char buf[384];
+    if (bundle.skipped_tensors > 0) {
+        std::snprintf(buf, sizeof buf,
+                      "passes=1 hooks=%d r=%d alpha=%g scale=%g mode=peft_lora skipped=%d (%s)",
+                      cfg.total_lora_hooks, bundle.config_r, bundle.config_alpha, user_scale,
+                      bundle.skipped_tensors, bundle.first_skipped.c_str());
+    } else {
+        std::snprintf(buf, sizeof buf, "passes=1 hooks=%d r=%d alpha=%g scale=%g mode=peft_lora",
+                      cfg.total_lora_hooks, bundle.config_r, bundle.config_alpha, user_scale);
+    }
+    summary = buf;
+    return true;
+}
+
 bool loop_adapter_replicate(std::string& err) {
-    if (!g_pub.loaded()) return true;
+    if (!g_pub.has_any_adapter()) return true;
     const int dev = current_dev();
     if (g_stores[dev].ready) return true;
+    if (g_pub.has_single_pass_lora()) {
+        peft_lora::PeftLoraBundle bundle;
+        if (!peft_lora::load_peft_lora_host(g_pub.ckpt_path, g_pub.lora_scale, g_pub.n_layers, kMaxRank,
+                                            bundle, err))
+            return false;
+        LoopAdapter cfg_copy = g_pub;
+        return upload_single_pass_to_store(g_stores[dev], dev, bundle, cfg_copy, err);
+    }
     std::map<std::string, HostTensor> tensors;
     if (!load_safetensors_cpu(g_pub.ckpt_path, tensors, err)) return false;
     LoopAdapter cfg_copy = g_pub;   // (dual_coda, coda_sel, core range and cd table travel in the copy)
@@ -1598,8 +1702,11 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
-    // Note: shared_expert in verify decode runs on a side stream (n_tok <= 8); prefill is single-stream.
-    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
+    // Note: during CUDA Graph capture (verify decode / --batch), always use the allocation-free custom
+    // kernels so cuBLAS lazy workspace init or shared-handle cublasSetStream never races with side streams.
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(cs, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+    const bool use_blas = !capturing && (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
@@ -1630,7 +1737,9 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
-    const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr && st.d_f16_tmp != nullptr &&
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(cs, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+    const bool use_blas = !capturing && (n_tok >= kCublasMinTok && st.blas != nullptr && st.d_f16_tmp != nullptr &&
                            lp->in_dim <= st.max_f16_in_dim);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);

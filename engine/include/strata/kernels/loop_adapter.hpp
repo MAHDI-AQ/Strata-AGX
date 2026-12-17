@@ -89,8 +89,12 @@ struct LoopAdapter {
                                    ///< LoRAs on the block outputs (scale 0.25), coda LoRA delta * (after </think> ? cd_omega[l] : 1)
     std::string coda_sel = "universal";  ///< "universal" | "compact" (coda_lora.<sel>.*)
     std::vector<float> coda_cd;    ///< meta.cd_omega, one per coda layer (host copy)
+    bool single_pass_lora = false; ///< true when loaded via --lora FILE[:SCALE] (passes == 1, no recurrence)
+    float lora_scale = 1.0f;       ///< user scale from --lora FILE[:SCALE]
 
     bool loaded() const { return is_loaded && num_passes >= 2; }
+    bool has_single_pass_lora() const { return is_loaded && single_pass_lora && total_lora_hooks > 0; }
+    bool has_any_adapter() const { return loaded() || has_single_pass_lora(); }
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
 
@@ -122,6 +126,11 @@ const LoopAdapter& loop_adapter();
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
                        int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking = false,
                        int32_t think_start_id = 248068, int32_t think_end_id = 248069);
+
+/// Load a single-pass PEFT Safetensors LoRA checkpoint (`--lora <dir_or_file.safetensors>[:<scale>]`) onto the
+/// current CUDA device (passes == 1; compatible with `--batch`, CUDA graphs, `--pipeline-windows`, and MTP).
+bool loop_lora_load(const std::string& spec, int64_t n_layers, int64_t n_embd, int64_t hc,
+                    std::string& summary, std::string& err);
 
 /// strata_dual_coda_loop_v1 files only: which coda LoRA set to use ("universal" for Ultra / Balanced / GGUF quants,
 /// "compact" for the Compact tier). Call before loop_adapter_load. Default "universal".
@@ -215,8 +224,30 @@ inline uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omeg
     return h < 2 ? h + 2 : h;
 }
 
+/// Conversation-cache / checkpoint compatibility key for single-pass `--lora` adapters.
+/// Returns 0 when inactive, or a deterministic hash >= 2 encoding `(ckpt_path, lora_scale, hooks)`.
+inline uint64_t loop_cache_key_for_single_pass(bool active, const std::string& ckpt_path, float lora_scale,
+                                               int total_hooks) {
+    if (!active) return 0;
+    uint32_t sbits = 0;
+    if (lora_scale != 0.0f) std::memcpy(&sbits, &lora_scale, sizeof sbits);
+    uint64_t h = 1469598103934665603ull;
+    auto mix_byte = [&](uint8_t b) {
+        h ^= b;
+        h *= 1099511628211ull;
+    };
+    for (unsigned char c : ckpt_path) mix_byte(c);
+    for (int i = 0; i < 4; ++i) mix_byte((uint8_t) ((sbits >> (i * 8)) & 0xffu));
+    const uint64_t th = (uint64_t) (uint32_t) total_hooks;
+    for (int i = 0; i < 8; ++i) mix_byte((uint8_t) ((th >> (i * 8)) & 0xffu));
+    return h < 2 ? h + 2 : h;
+}
+
 inline uint64_t loop_cache_key(int active_passes, float cd_omega, bool cd_thinking) {
     const LoopAdapter& la = loop_adapter();
+    if (la.has_single_pass_lora()) {
+        return loop_cache_key_for_single_pass(true, la.ckpt_path, la.lora_scale, la.total_lora_hooks);
+    }
     return loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id, la.think_end_id);
 }
 

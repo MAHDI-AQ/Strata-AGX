@@ -14290,13 +14290,63 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
     return name in (vision_reader.CPU_READER, vision_reader.CPU_READER + ".exe")
 
 
+def _pick_max_free_vram_gpu() -> int | None:
+    """Query nvidia-smi for the CUDA device index with the highest free VRAM (MiB). Returns None if unavailable."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            text=True,
+        )
+    except Exception:  # noqa: BLE001 - optional host probe
+        return None
+    best_dev: int | None = None
+    best_free = -1
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            idx = int(parts[0])
+            free_mib = int(float(parts[1]))
+        except ValueError:
+            continue
+        if idx >= 0 and free_mib > best_free:
+            best_free = free_mib
+            best_dev = idx
+    return best_dev
+
+
+def _resolve_vision_gpu_dev(raw: str | None) -> int | None:
+    """Parse STRATA_VISION_GPU_DEV: non-negative GPU index, or 'auto'/'max_free' to pick max-free-VRAM GPU."""
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.lower() in ("auto", "max_free"):
+        return _pick_max_free_vram_gpu()
+    try:
+        dev = int(s)
+    except ValueError:
+        return None
+    return dev if dev >= 0 else None
+
+
 def apply_vision_lazy_env(cfg: dict) -> dict:
     """Opt-in (default OFF): STRATA_VISION_LAZY=1 makes the image reader elastic with a long idle
     (STRATA_VISION_IDLE_S, default 300 s) so a tool-image turn does not unload it on the next idle poll.
-    When vision.gpu is True under STRATA_VISION_LAZY=1, pin strata-vision to Stage 2 (cuda_device=2) and
-    pass --vision-reserve-mib 1280 (strata-q4-lite) or --vram-reserve-mib 1280 (strata / strata-q4lite)
-    unless already overridden; when gpu is False, reserve stays untouched (0)."""
+    STRATA_VISION_GPU_DEV (default unset) optionally pins GPU vision encoding to an explicit CUDA device
+    index (e.g. '0') or 'auto'/'max_free' (picks the GPU with maximum free VRAM).
+    When vision.gpu is True under STRATA_VISION_LAZY=1, pins strata-vision to STRATA_VISION_GPU_DEV if set
+    (falling back to cuda_device=2 when unset) and passes --vision-reserve-mib 1280 (strata-q4-lite) or
+    --vram-reserve-mib 1280 (strata / strata-q4lite) unless already overridden; when gpu is False, reserve
+    stays untouched (0)."""
+    gpu_dev = _resolve_vision_gpu_dev(os.environ.get("STRATA_VISION_GPU_DEV"))
     if os.environ.get("STRATA_VISION_LAZY") != "1":
+        if gpu_dev is not None and isinstance(cfg.get("vision"), dict) and cfg["vision"].get("gpu") is True:
+            cfg["vision"] = {**cfg["vision"], "cuda_device": gpu_dev}
         return cfg
     try:
         idle = float(os.environ.get("STRATA_VISION_IDLE_S", "300.0"))
@@ -14305,7 +14355,10 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
     v = cfg.get("vision") or {}
     nv = {**v, "elastic": True, "elastic_idle_s": idle}
     if nv.get("gpu") is True:
-        nv.setdefault("cuda_device", 2)
+        if gpu_dev is not None:
+            nv["cuda_device"] = gpu_dev
+        else:
+            nv.setdefault("cuda_device", 2)
         flag = "--vision-reserve-mib" if qwen4_kind.is_strata_build(cfg) else "--vram-reserve-mib"
         args = list(cfg.get("args") or [])
         if flag not in args and not any(isinstance(a, str) and a.startswith(f"{flag}=") for a in args):
