@@ -3242,8 +3242,9 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
     const int64_t tail_tokens = tail >= 0 ? std::min<int64_t>(tail, std::max<int64_t>(stream_all_min() - 1, 0)) : stream_all_min() - 1;
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, tail_tokens);   // MMQ's last small chunk
     // STRATA_PF_P1A=1 (gfx1151 only; on by default on Windows gfx1151) and a pack with P1A layers: H holds FP16 rows (n_ff halves a routed row)
-#if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
+#if defined(STRATA_Q4_OPT)
     size_t h_p1a = p1a_pack() ? (T * K * kFF * 2 + 3) / 4 : 0;
+#if defined(STRATA_PF_OWN_ONLY)
     {
         static const bool q4_moe_grp_fz = [] {
             const char* v = std::getenv("STRATA_QWEN4_PF_MOE_GROUPED");
@@ -3256,6 +3257,14 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
             h_p1a = std::max<size_t>(h_p1a, h_f16_min);
         }
     }
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (strata::core::q4_opt_enabled() && env_exactly_1("STRATA_QWEN4_PF_MOE_KSCALAR_FP8")) {
+        // K-scalar FP8 E4M3 MoE prefill writes full FP16 H (T * K * kFF * 2 B) across every T in fused_layout
+        // (including T=512..4096 and tail=0 lent layouts); moe_set_bytes() calls moe_bufs() so both stay in sync.
+        h_p1a = std::max<size_t>(h_p1a, (T * K * kFF * sizeof(uint16_t) + 3) / 4);
+    }
+#endif
 #else
     const size_t h_p1a = p1a_pack() ? (T * K * kFF * 2 + 3) / 4 : 0;
 #endif

@@ -1763,6 +1763,21 @@ __host__ __device__ constexpr size_t q4_f16a_i8tc_smem_bytes(int t) {
     return body > 32768u ? body : 32768u;
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+constexpr int T_Q2_K = (int) strata::quant::Type::Q2_K;
+constexpr int T_Q3_K = (int) strata::quant::Type::Q3_K;
+static_assert(sizeof(block_q2_K) == 84 && sizeof(block_q3_K) == 110, "K-scalar FP8 MoE block sizes");
+__host__ __device__ constexpr bool q4_kscalar_fp8_type(int t) {
+    return t == T_Q2_K || t == T_Q3_K || t == T_Q2_0 || t == T_Q4_K || t == T_Q5_K;
+}
+__host__ __device__ constexpr int q4_f16a_block_bytes(int t) {
+    return t == T_Q2_K ? 84 : t == T_Q3_K ? 110 : block_bytes(t);
+}
+#else
+__host__ __device__ constexpr bool q4_kscalar_fp8_type(int) { return false; }
+__host__ __device__ constexpr int q4_f16a_block_bytes(int t) { return block_bytes(t); }
+#endif
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 __device__ __forceinline__ void mma32_e4m3(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -1791,8 +1806,203 @@ __device__ __forceinline__ uint2 q4_f16x8_e4m3x8(uint4 v) {
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(c3) : "f"(f3.y * 0.5f), "f"(f3.x * 0.5f));
     return make_uint2((uint32_t) c0 | ((uint32_t) c1 << 16), (uint32_t) c2 | ((uint32_t) c3 << 16));
 }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+// Aligned 16 B slab reader with blob-edge guard: never casts a 2-byte-aligned block pointer
+// (odd 110 B Q3_K or 18 B Q2_0 blocks) to uint32_t*/uint4* and never reads past row_end.
+__device__ __forceinline__ uint4 q4_ld16_aligned_guarded(const uint8_t* __restrict__ sp,
+                                                         const uint8_t* __restrict__ lo_valid,
+                                                         const uint8_t* __restrict__ row_end) {
+    if (sp + 16 <= row_end) {
+        return __ldg(reinterpret_cast<const uint4*>(sp));
+    }
+    uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+    const uint8_t* p0 = sp + 0;
+    if (p0 >= lo_valid && p0 + 2 <= row_end) w0 |= ld16(p0);
+    if (p0 + 2 >= lo_valid && p0 + 4 <= row_end) w0 |= (ld16(p0 + 2) << 16);
+    const uint8_t* p1 = sp + 4;
+    if (p1 >= lo_valid && p1 + 2 <= row_end) w1 |= ld16(p1);
+    if (p1 + 2 >= lo_valid && p1 + 4 <= row_end) w1 |= (ld16(p1 + 2) << 16);
+    const uint8_t* p2 = sp + 8;
+    if (p2 >= lo_valid && p2 + 2 <= row_end) w2 |= ld16(p2);
+    if (p2 + 2 >= lo_valid && p2 + 4 <= row_end) w2 |= (ld16(p2 + 2) << 16);
+    const uint8_t* p3 = sp + 12;
+    if (p3 >= lo_valid && p3 + 2 <= row_end) w3 |= ld16(p3);
+    if (p3 + 2 >= lo_valid && p3 + 4 <= row_end) w3 |= (ld16(p3 + 2) << 16);
+    return make_uint4(w0, w1, w2, w3);
+}
+
+// Read 16 consecutive bytes (4 uint32_t words) from 2-byte-aligned p (p + 16 <= row_end)
+// via aligned 16 B slabs + __funnelshift_r (0 dynamic indexing, 0 local memory).
+__device__ __forceinline__ void q4_ld4_slab16(const uint8_t* __restrict__ p,
+                                              const uint8_t* __restrict__ row_end,
+                                              uint32_t (&out)[4]) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    const uint32_t off = (uint32_t) (addr & 15u);
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(addr & ~(uintptr_t) 15u);
+    const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(base));
+    if (off == 0u) {
+        out[0] = v0.x; out[1] = v0.y; out[2] = v0.z; out[3] = v0.w;
+        return;
+    }
+    const uint4 v1 = q4_ld16_aligned_guarded(base + 16, p, row_end);
+    uint32_t r0 = v0.x, r1 = v0.y, r2 = v0.z, r3 = v0.w;
+    uint32_t r4 = v1.x, r5 = v1.y, r6 = v1.z, r7 = v1.w;
+    const uint32_t w0 = off >> 2;
+    if (w0 & 2u) { r0 = r2; r1 = r3; r2 = r4; r3 = r5; r4 = r6; r5 = r7; }
+    if (w0 & 1u) { r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; }
+    if (off & 2u) {
+        out[0] = __funnelshift_r(r0, r1, 16);
+        out[1] = __funnelshift_r(r1, r2, 16);
+        out[2] = __funnelshift_r(r2, r3, 16);
+        out[3] = __funnelshift_r(r3, r4, 16);
+    } else {
+        out[0] = r0; out[1] = r1; out[2] = r2; out[3] = r3;
+    }
+}
+
+// Read 4 consecutive bytes (1 uint32_t word) from 2-byte-aligned p (p + 4 <= row_end)
+// via aligned 16 B slab(s) + __funnelshift_r (0 dynamic indexing, 0 local memory).
+__device__ __forceinline__ uint32_t q4_ld1_slab16(const uint8_t* __restrict__ p,
+                                                  const uint8_t* __restrict__ row_end) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    const uint32_t off = (uint32_t) (addr & 15u);
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(addr & ~(uintptr_t) 15u);
+    const uint4 v0 = q4_ld16_aligned_guarded(base, p, row_end);
+    if (off == 14u) {
+        const uint4 v1 = q4_ld16_aligned_guarded(base + 16, p, row_end);
+        return __funnelshift_r(v0.w, v1.x, 16);
+    }
+    uint32_t r0 = v0.x, r1 = v0.y, r2 = v0.z, r3 = v0.w;
+    const uint32_t w0 = off >> 2;
+    if (w0 & 2u) { r0 = r2; r1 = r3; }
+    if (w0 & 1u) { r0 = r1; r1 = r2; }
+    return (off & 2u) ? __funnelshift_r(r0, r1, 16) : r0;
+}
+
+__device__ __forceinline__ uint32_t q4_u8x4_affine_e4m3x4(uint32_t u4, float sc, float neg_m) {
+    // u4 holds 4 unsigned codes in [0..31]; converts exact (float)u via 2^23 trick without folding -m into -2^23*sc.
+    constexpr float kBias = 8388608.0f;
+    const float f0 = fmaf(__uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7650u)) - kBias, sc, neg_m);
+    const float f1 = fmaf(__uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7651u)) - kBias, sc, neg_m);
+    const float f2 = fmaf(__uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7652u)) - kBias, sc, neg_m);
+    const float f3 = fmaf(__uint_as_float(__byte_perm(u4, 0x4B000000u, 0x7653u)) - kBias, sc, neg_m);
+    uint16_t lo16, hi16;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(lo16) : "f"(f1), "f"(f0));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(hi16) : "f"(f3), "f"(f2));
+    return (uint32_t) lo16 | ((uint32_t) hi16 << 16);
+}
+
+__device__ __forceinline__ uint32_t q4_q2_byte_to_prmt_sel(uint32_t b) {
+    const uint32_t t0 = (b & 0x0Fu) | ((b & 0xF0u) << 4);
+    return (t0 & 0x0303u) | ((t0 & 0x0C0Cu) << 2);
+}
+
+// Register-LUT PRMT converter for GSQ-RCO K-scalar formats (Q2_K, Q3_K, Q2_0, Q4_K, Q5_K):
+// Pre-scales weights by exact K_W_SCALE = 64.0f (2^6) to keep |w| in [2^-12, 7.0] in full-precision
+// normal E4M3 with satfinite saturation (never 0x7f NaN), undone by exact * 0.015625f (1/64) in epilogue.
+template <int WT, int HALF>
+__device__ __forceinline__ uint4 q4_kscalar_e4m3_half(const uint8_t* __restrict__ bp,
+                                                      const uint8_t* __restrict__ row_end,
+                                                      int ib) {
+    constexpr float K_W_SCALE = 64.0f;
+    if constexpr (WT == T_Q2_K) {
+        const int n = ib >> 2;
+        const int shift = 2 * (ib & 3);
+        const uint32_t sc_b = (uint32_t) bp[2 * ib + HALF];
+        const float d = half_at(ld16(bp + 80));
+        const float dmin = half_at(ld16(bp + 82));
+        const float S_j = (K_W_SCALE * d) * (float) (sc_b & 0xFu);
+        const float M_j = (K_W_SCALE * dmin) * (float) (sc_b >> 4);
+        uint16_t lo16, hi16;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(lo16) : "f"(S_j - M_j), "f"(-M_j));
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(hi16) : "f"(fmaf(3.0f, S_j, -M_j)), "f"(fmaf(2.0f, S_j, -M_j)));
+        const uint32_t lut4 = (uint32_t) lo16 | ((uint32_t) hi16 << 16);
+        uint32_t qw[4];
+        q4_ld4_slab16(bp + 16 + 32 * n + 16 * HALF, row_end, qw);
+        uint32_t e[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t c = (qw[k] >> shift) & 0x03030303u;
+            const uint32_t sel = __byte_perm(c | (c >> 4), 0u, 0x4420u);
+            e[k] = __byte_perm(lut4, 0u, sel);
+        }
+        return make_uint4(e[0], e[1], e[2], e[3]);
+    } else if constexpr (WT == T_Q2_0) {
+        // PrismML Q2_0: (q - 1) * d -> {-1, 0, +1, +2} * d (NOT q - 2).
+        const float S = K_W_SCALE * half_at(ld16(bp));
+        uint16_t lo16, hi16;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(lo16) : "f"(0.0f), "f"(-S));
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(hi16) : "f"(2.0f * S), "f"(S));
+        const uint32_t lut4 = (uint32_t) lo16 | ((uint32_t) hi16 << 16);
+        const uint32_t q4b = q4_ld1_slab16(bp + 2 + 8 * ib + 4 * HALF, row_end);
+        return make_uint4(__byte_perm(lut4, 0u, q4_q2_byte_to_prmt_sel(q4b & 0xFFu)),
+                          __byte_perm(lut4, 0u, q4_q2_byte_to_prmt_sel((q4b >> 8) & 0xFFu)),
+                          __byte_perm(lut4, 0u, q4_q2_byte_to_prmt_sel((q4b >> 16) & 0xFFu)),
+                          __byte_perm(lut4, 0u, q4_q2_byte_to_prmt_sel(q4b >> 24)));
+    } else if constexpr (WT == T_Q3_K) {
+        const int n = ib >> 2;
+        const int shift = 2 * (ib & 3);
+        const int is = 2 * ib + HALF;
+        const uint32_t lo4 = ((uint32_t) bp[96 + (is & 7)] >> (4 * (is >> 3))) & 0xFu;
+        const uint32_t hi2 = ((uint32_t) bp[104 + (is & 3)] >> (2 * (is >> 2))) & 3u;
+        const int sc6 = (int) (lo4 | (hi2 << 4)) - 32;
+        const float S_j = (K_W_SCALE * half_at(ld16(bp + 108))) * (float) sc6;
+        uint16_t h01, h23, m4_pad;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(h01) : "f"(S_j), "f"(0.0f));
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(h23) : "f"(3.0f * S_j), "f"(2.0f * S_j));
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(m4_pad) : "f"(0.0f), "f"(-4.0f * S_j));
+        const uint32_t lut_hi = (uint32_t) h01 | ((uint32_t) h23 << 16);
+        const uint32_t lut_lo = __byte_perm(lut_hi, (uint32_t) m4_pad, 0x1234u) ^ 0x80808000u;
+        uint32_t qw[4], hm[4];
+        q4_ld4_slab16(bp + 32 + 32 * n + 16 * HALF, row_end, qw);
+        q4_ld4_slab16(bp + 16 * HALF, row_end, hm);
+        uint32_t e[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t c = ((qw[k] >> shift) & 0x03030303u) | (((hm[k] >> ib) & 0x01010101u) << 2);
+            const uint32_t sel = __byte_perm(c | (c >> 4), 0u, 0x4420u);
+            e[k] = __byte_perm(lut_lo, lut_hi, sel);
+        }
+        return make_uint4(e[0], e[1], e[2], e[3]);
+    } else if constexpr (WT == T_Q4_K || WT == T_Q5_K) {
+        constexpr int QS_OFF = (WT == T_Q4_K) ? 16 : 48;
+        const int j64 = ib >> 1;
+        const int hi_sh = 4 * (ib & 1);
+        uint32_t sc, mn;
+        if (ib < 4) {
+            sc = bp[4 + ib] & 63u;
+            mn = bp[8 + ib] & 63u;
+        } else {
+            sc = (bp[8 + ib] & 0xFu) | ((bp[ib] >> 6) << 4);
+            mn = (bp[8 + ib] >> 4) | ((bp[4 + ib] >> 6) << 4);
+        }
+        const float S_j = (K_W_SCALE * half_at(ld16(bp))) * (float) sc;
+        const float neg_M_j = -((K_W_SCALE * half_at(ld16(bp + 2))) * (float) mn);
+        uint32_t qw[4];
+        q4_ld4_slab16(bp + QS_OFF + 32 * j64 + 16 * HALF, row_end, qw);
+        if constexpr (WT == T_Q5_K) {
+            uint32_t hw[4];
+            q4_ld4_slab16(bp + 16 + 16 * HALF, row_end, hw);
+            return make_uint4(
+                q4_u8x4_affine_e4m3x4(((qw[0] >> hi_sh) & 0x0F0F0F0Fu) | (((hw[0] >> ib) & 0x01010101u) << 4), S_j, neg_M_j),
+                q4_u8x4_affine_e4m3x4(((qw[1] >> hi_sh) & 0x0F0F0F0Fu) | (((hw[1] >> ib) & 0x01010101u) << 4), S_j, neg_M_j),
+                q4_u8x4_affine_e4m3x4(((qw[2] >> hi_sh) & 0x0F0F0F0Fu) | (((hw[2] >> ib) & 0x01010101u) << 4), S_j, neg_M_j),
+                q4_u8x4_affine_e4m3x4(((qw[3] >> hi_sh) & 0x0F0F0F0Fu) | (((hw[3] >> ib) & 0x01010101u) << 4), S_j, neg_M_j));
+        } else {
+            return make_uint4(
+                q4_u8x4_affine_e4m3x4((qw[0] >> hi_sh) & 0x0F0F0F0Fu, S_j, neg_M_j),
+                q4_u8x4_affine_e4m3x4((qw[1] >> hi_sh) & 0x0F0F0F0Fu, S_j, neg_M_j),
+                q4_u8x4_affine_e4m3x4((qw[2] >> hi_sh) & 0x0F0F0F0Fu, S_j, neg_M_j),
+                q4_u8x4_affine_e4m3x4((qw[3] >> hi_sh) & 0x0F0F0F0Fu, S_j, neg_M_j));
+        }
+    } else {
+        return make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+#endif
+
 // Coalesced down epilogue with per-row FP32 scale (for in-place per-row scaled E4M3 H activations).
-template <int WW, int NB>
+template <int WW, int NB, bool K_W_INV = false>
 __device__ __forceinline__ void down_epilogue_coalesced_rowscale(uint8_t* __restrict__ smem_base, float* __restrict__ dm,
                                                                  const float (&acc)[4][NB][4], int row0, int nrows,
                                                                  int rbase, const uint8_t* __restrict__ h_e8_base) {
@@ -1815,8 +2025,9 @@ __device__ __forceinline__ void down_epilogue_coalesced_rowscale(uint8_t* __rest
         if (n == 0 || (n == 1 ? ep_on1 : (ep_nb0 + 8 * n < nrows))) {
             const int r_a = ep_nb0 + 8 * n + 2 * ep_tig;
             const int r_b = r_a + 1;
-            const float sc_a = (r_a < nrows) ? *reinterpret_cast<const float*>(h_e8_base + (size_t) (row0 + r_a) * H_STRIDE + D_ROWS_K) : 0.0f;
-            const float sc_b = (r_b < nrows) ? *reinterpret_cast<const float*>(h_e8_base + (size_t) (row0 + r_b) * H_STRIDE + D_ROWS_K) : 0.0f;
+            float sc_a = (r_a < nrows) ? *reinterpret_cast<const float*>(h_e8_base + (size_t) (row0 + r_a) * H_STRIDE + D_ROWS_K) : 0.0f;
+            float sc_b = (r_b < nrows) ? *reinterpret_cast<const float*>(h_e8_base + (size_t) (row0 + r_b) * H_STRIDE + D_ROWS_K) : 0.0f;
+            if constexpr (K_W_INV) { sc_a *= 0.015625f; sc_b *= 0.015625f; }
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
 #pragma unroll
@@ -1925,8 +2136,11 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;
     constexpr int ACT_LD_H = GU ? GU_ROWS_K : D_ROWS_K;
-    constexpr int BS = block_bytes(WT);
-    constexpr int RAW = raw_words(WT) > 5 ? raw_words(WT) : 5;
+    constexpr bool IS_KSCALAR = q4_kscalar_fp8_type(WT);
+    constexpr bool IS_BLK64 = (WT == T_Q2_0);
+    constexpr int BS = q4_f16a_block_bytes(WT);
+    constexpr int RAW = IS_KSCALAR ? 1 : (raw_words(WT) > 5 ? raw_words(WT) : 5);
+    constexpr int NP_K = IS_KSCALAR ? 1 : NP;
 
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t* wt = smem;                                       // [2][128][80] E4M3 weights (20 KB)
@@ -1965,14 +2179,29 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
         const uint8_t* wrow = GU ? blob + ((ur & 8) ? geo.up_off : 0) +
                                        (size_t) (fb * (WR / 2) + 8 * (ur >> 4) + (ur & 7)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
+        const uint8_t* row_end = wrow + (GU ? geo.gu_row : geo.d_row);
 
-        auto unit = [&](int s) -> const uint8_t* { return wrow + (s >> 2) * BS; };
-        auto sub = [&](int s) -> int { return 2 * (s & 3) + uj; };
+        auto unit = [&](int s) -> const uint8_t* {
+            if constexpr (IS_BLK64) return wrow + (size_t) s * BS;
+            else return wrow + (size_t) (s >> 2) * BS;
+        };
+        auto sub = [&](int s) -> int {
+            if constexpr (IS_BLK64) return uj;
+            else return 2 * (s & 3) + uj;
+        };
         auto prefetch_sb = [&](int sb) {
-            if (sb >= NS / 4) return;
-            const uint8_t* p = wrow + sb * BS;
-            pf_l2(p);
-            if (BS > 64) pf_l2(p + 64);
+            if constexpr (IS_BLK64) {
+                if (sb * 4 >= NS) return;
+                const uint8_t* p = wrow + (size_t) (sb * 4) * BS;
+                pf_l2(p);
+                pf_l2(p + 64);
+            } else {
+                if (sb >= NS / 4) return;
+                const uint8_t* p = wrow + (size_t) sb * BS;
+                pf_l2(p);
+                if (BS > 64) pf_l2(p + 64);
+                if (BS > 128) pf_l2(p + 128);
+            }
         };
         constexpr int PF = 2;
         if constexpr (GU) {
@@ -2006,14 +2235,27 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
             else *reinterpret_cast<uint4*>(st + dr * AB_E8 + dq * 16) = make_uint4(0u, 0u, 0u, 0u);
         };
         auto put = [&](const uint32_t (&raw)[RAW], int buf) {
-            uint32_t q[8];
-            float s0, s1;
-            convert<WT>(raw, sgrid, kv, q, s0, s1);
-            uint4* d = reinterpret_cast<uint4*>(wt + buf * WT_BYTES + ur * WLD_E8 + 32 * uj);
-            d[0] = make_uint4(q4_i8x4_f32_e4m3x4(q[0], s0), q4_i8x4_f32_e4m3x4(q[1], s0),
-                              q4_i8x4_f32_e4m3x4(q[2], s0), q4_i8x4_f32_e4m3x4(q[3], s0));
-            d[1] = make_uint4(q4_i8x4_f32_e4m3x4(q[4], s1), q4_i8x4_f32_e4m3x4(q[5], s1),
-                              q4_i8x4_f32_e4m3x4(q[6], s1), q4_i8x4_f32_e4m3x4(q[7], s1));
+            if constexpr (!IS_KSCALAR) {
+                uint32_t q[8];
+                float s0, s1;
+                convert<WT>(raw, sgrid, kv, q, s0, s1);
+                uint4* d = reinterpret_cast<uint4*>(wt + buf * WT_BYTES + ur * WLD_E8 + 32 * uj);
+                d[0] = make_uint4(q4_i8x4_f32_e4m3x4(q[0], s0), q4_i8x4_f32_e4m3x4(q[1], s0),
+                                  q4_i8x4_f32_e4m3x4(q[2], s0), q4_i8x4_f32_e4m3x4(q[3], s0));
+                d[1] = make_uint4(q4_i8x4_f32_e4m3x4(q[4], s1), q4_i8x4_f32_e4m3x4(q[5], s1),
+                                  q4_i8x4_f32_e4m3x4(q[6], s1), q4_i8x4_f32_e4m3x4(q[7], s1));
+            }
+        };
+        auto put_kscalar = [&](int s_stage, int buf) {
+            if constexpr (IS_KSCALAR) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                uint4* d = reinterpret_cast<uint4*>(wt + buf * WT_BYTES + ur * WLD_E8 + 32 * uj);
+                const uint8_t* bp = unit(s_stage);
+                const int ib = sub(s_stage);
+                d[0] = q4_kscalar_e4m3_half<WT, 0>(bp, row_end, ib);
+                d[1] = q4_kscalar_e4m3_half<WT, 1>(bp, row_end, ib);
+#endif
+            }
         };
 
         if constexpr (GU) {
@@ -2024,13 +2266,21 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
         }
 
         uint32_t raw[RAW] = {};
-        uint32_t pc[NP];
-        auto issue = [&](int s) { LdIssue l{pc, 0}; uint32_t tmp[5]; load_unit_l<WT>(l, unit(s), sub(s), tmp); };
-        auto take = [&](int s) { LdTake l{pc, 0}; load_unit_l<WT>(l, unit(s), sub(s), raw); };
-        load_unit<WT>(unit(0), sub(0), raw);
-        if (2 < NS) issue(2);
-        put(raw, 0);
-        if (1 < NS) load_unit<WT>(unit(1), sub(1), raw);
+        uint32_t pc[NP_K];
+        auto issue = [&](int s) {
+            if constexpr (!IS_KSCALAR) { LdIssue l{pc, 0}; uint32_t tmp[5]; load_unit_l<WT>(l, unit(s), sub(s), tmp); }
+        };
+        auto take = [&](int s) {
+            if constexpr (!IS_KSCALAR) { LdTake l{pc, 0}; load_unit_l<WT>(l, unit(s), sub(s), raw); }
+        };
+        if constexpr (IS_KSCALAR) {
+            put_kscalar(0, 0);
+        } else {
+            load_unit<WT>(unit(0), sub(0), raw);
+            if (2 < NS) issue(2);
+            put(raw, 0);
+            if (1 < NS) load_unit<WT>(unit(1), sub(1), raw);
+        }
 
         const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
         float acc[4][2][4];
@@ -2091,10 +2341,14 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
             }
             if (s + 1 < NS) {
                 if constexpr (GU) store_act_gu((s + 1) & 1, v0_next, v1_next);
-                put(raw, (s + 1) & 1);
-                if (s + 2 < NS) {
-                    take(s + 2);
-                    if (s + 3 < NS) issue(s + 3);
+                if constexpr (IS_KSCALAR) {
+                    put_kscalar(s + 1, (s + 1) & 1);
+                } else {
+                    put(raw, (s + 1) & 1);
+                    if (s + 2 < NS) {
+                        take(s + 2);
+                        if (s + 3 < NS) issue(s + 3);
+                    }
                 }
             }
         }
@@ -2110,8 +2364,9 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
                         if (r < nrows) {
                             uint16_t* oh = out + (size_t) (row0 + r) * D_ROWS_K + (WR / 2) * fb + 32 * wf + g;
 #pragma unroll
+                            constexpr float kGuScale = IS_KSCALAR ? 0.03125f : 2.0f;
                             for (int i = 0; i < 4; ++i) {
-                                const float gt = acc[i][n][c] * 2.0f, up = acc[i][n][2 + c] * 2.0f;
+                                const float gt = acc[i][n][c] * kGuScale, up = acc[i][n][2 + c] * kGuScale;
                                 const float hv = (gt / (1.0f + expf(-gt))) * up;
                                 oh[8 * i] = __half_as_ushort(__float2half(isfinite(hv) ? fminf(fmaxf(hv, -65504.0f), 65504.0f) : 0.0f));
                             }
@@ -2119,7 +2374,7 @@ native_f16a_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables tb
                     }
                 }
             } else {
-                down_epilogue_coalesced_rowscale<2, 2>(smem, dm, acc, row0, nrows, rbase, act_u8);
+                down_epilogue_coalesced_rowscale<2, 2, IS_KSCALAR>(smem, dm, acc, row0, nrows, rbase, act_u8);
             }
         }
         if constexpr (!GU) __syncthreads();
@@ -2234,7 +2489,7 @@ __device__ __forceinline__ uint4 q4_iq_e4m3_half(const uint32_t (&w)[NW], const 
                       q4_u8x4_f32_e4m3x4_sign(u3, sc, neg_bias_sc, s_b >> 4));
 }
 
-template <int WW>
+template <int WW, bool K_W_INV = false>
 __device__ __forceinline__ void down_epilogue_coalesced_rowscale_split64(
     uint8_t* __restrict__ smem_base, float* __restrict__ dm, const float (&acc)[4][4][4],
     int row0, int nrows, int rbase, const uint8_t* __restrict__ h_e8_base) {
@@ -2257,8 +2512,9 @@ __device__ __forceinline__ void down_epilogue_coalesced_rowscale_split64(
         if (rbase_n < nrows) {
             const int r_a = rbase_n + 2 * ep_tig;
             const int r_b = r_a + 1;
-            const float sc_a = (r_a < nrows) ? *reinterpret_cast<const float*>(h_e8_base + (size_t) (row0 + r_a) * H_STRIDE + D_ROWS_K) : 0.0f;
-            const float sc_b = (r_b < nrows) ? *reinterpret_cast<const float*>(h_e8_base + (size_t) (row0 + r_b) * H_STRIDE + D_ROWS_K) : 0.0f;
+            float sc_a = (r_a < nrows) ? *reinterpret_cast<const float*>(h_e8_base + (size_t) (row0 + r_a) * H_STRIDE + D_ROWS_K) : 0.0f;
+            float sc_b = (r_b < nrows) ? *reinterpret_cast<const float*>(h_e8_base + (size_t) (row0 + r_b) * H_STRIDE + D_ROWS_K) : 0.0f;
+            if constexpr (K_W_INV) { sc_a *= 0.015625f; sc_b *= 0.015625f; }
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
 #pragma unroll
@@ -2314,8 +2570,11 @@ native_f16a_i8tc_async_kernel(const WideBatch b, const NativeGeom geo, const Tab
     constexpr int ACT_STAGE = 2 * ACT_HALF;   // 8192 B (128-row paired tile, 2x = 16 KB)
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;
-    constexpr int BS = block_bytes(WT);
-    constexpr int RAW = raw_words(WT) > 5 ? raw_words(WT) : 5;
+    constexpr bool IS_KSCALAR = q4_kscalar_fp8_type(WT);
+    constexpr bool IS_BLK64 = (WT == T_Q2_0);
+    constexpr int BS = q4_f16a_block_bytes(WT);
+    constexpr int RAW = IS_KSCALAR ? 1 : (raw_words(WT) > 5 ? raw_words(WT) : 5);
+    constexpr int NP_K = IS_KSCALAR ? 1 : NP;
     static_assert(kBatchRoom <= 512, "pair_ps scan assumes kBatchRoom <= 512");
     static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) 2 * WT_BYTES + (size_t) 2 * ACT_STAGE,
                   "down epilogue scratch exceeds wt+stages SMEM");
@@ -2400,14 +2659,29 @@ native_f16a_i8tc_async_kernel(const WideBatch b, const NativeGeom geo, const Tab
         const uint8_t* wrow = GU ? blob + ((ur & 8) ? geo.up_off : 0) +
                                        (size_t) (fb * (WR / 2) + 8 * (ur >> 4) + (ur & 7)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (fb * WR + ur) * geo.d_row;
+        const uint8_t* row_end = wrow + (GU ? geo.gu_row : geo.d_row);
 
-        auto unit = [&](int s) -> const uint8_t* { return wrow + (s >> 2) * BS; };
-        auto sub = [&](int s) -> int { return 2 * (s & 3) + uj; };
+        auto unit = [&](int s) -> const uint8_t* {
+            if constexpr (IS_BLK64) return wrow + (size_t) s * BS;
+            else return wrow + (size_t) (s >> 2) * BS;
+        };
+        auto sub = [&](int s) -> int {
+            if constexpr (IS_BLK64) return uj;
+            else return 2 * (s & 3) + uj;
+        };
         auto prefetch_sb = [&](int sb) {
-            if (sb >= NS / 4) return;
-            const uint8_t* p = wrow + sb * BS;
-            pf_l2(p);
-            if (BS > 64) pf_l2(p + 64);
+            if constexpr (IS_BLK64) {
+                if (sb * 4 >= NS) return;
+                const uint8_t* p = wrow + (size_t) (sb * 4) * BS;
+                pf_l2(p);
+                pf_l2(p + 64);
+            } else {
+                if (sb >= NS / 4) return;
+                const uint8_t* p = wrow + (size_t) sb * BS;
+                pf_l2(p);
+                if (BS > 64) pf_l2(p + 64);
+                if (BS > 128) pf_l2(p + 128);
+            }
         };
         constexpr int PF = 2;
         if constexpr (GU) {
@@ -2451,24 +2725,47 @@ native_f16a_i8tc_async_kernel(const WideBatch b, const NativeGeom geo, const Tab
             }
         };
         auto put_h0 = [&](const uint32_t (&raw)[RAW], int buf) {
-            *reinterpret_cast<uint4*>(wt + buf * WT_BYTES + wt_off0) = q4_iq_e4m3_half<WT, 0>(raw, sgrid);
+            if constexpr (!IS_KSCALAR) {
+                *reinterpret_cast<uint4*>(wt + buf * WT_BYTES + wt_off0) = q4_iq_e4m3_half<WT, 0>(raw, sgrid);
+            }
         };
         auto put_h1 = [&](const uint32_t (&raw)[RAW], int buf) {
-            *reinterpret_cast<uint4*>(wt + buf * WT_BYTES + (wt_off0 ^ 16)) = q4_iq_e4m3_half<WT, 1>(raw, sgrid);
+            if constexpr (!IS_KSCALAR) {
+                *reinterpret_cast<uint4*>(wt + buf * WT_BYTES + (wt_off0 ^ 16)) = q4_iq_e4m3_half<WT, 1>(raw, sgrid);
+            }
+        };
+        auto put_ks_h0 = [&](int s_stage, int buf) {
+            if constexpr (IS_KSCALAR) {
+                *reinterpret_cast<uint4*>(wt + buf * WT_BYTES + wt_off0) = q4_kscalar_e4m3_half<WT, 0>(unit(s_stage), row_end, sub(s_stage));
+            }
+        };
+        auto put_ks_h1 = [&](int s_stage, int buf) {
+            if constexpr (IS_KSCALAR) {
+                *reinterpret_cast<uint4*>(wt + buf * WT_BYTES + (wt_off0 ^ 16)) = q4_kscalar_e4m3_half<WT, 1>(unit(s_stage), row_end, sub(s_stage));
+            }
         };
 
         load_act(0);
         cp_commit();
 
         uint32_t raw[RAW] = {};
-        uint32_t pc[NP];
-        auto issue = [&](int s) { LdIssue l{pc, 0}; uint32_t tmp[5]; load_unit_l<WT>(l, unit(s), sub(s), tmp); };
-        auto take = [&](int s) { LdTake l{pc, 0}; load_unit_l<WT>(l, unit(s), sub(s), raw); };
-        load_unit<WT>(unit(0), sub(0), raw);
-        if (2 < NS) issue(2);
-        put_h0(raw, 0);
-        put_h1(raw, 0);
-        if (1 < NS) load_unit<WT>(unit(1), sub(1), raw);
+        uint32_t pc[NP_K];
+        auto issue = [&](int s) {
+            if constexpr (!IS_KSCALAR) { LdIssue l{pc, 0}; uint32_t tmp[5]; load_unit_l<WT>(l, unit(s), sub(s), tmp); }
+        };
+        auto take = [&](int s) {
+            if constexpr (!IS_KSCALAR) { LdTake l{pc, 0}; load_unit_l<WT>(l, unit(s), sub(s), raw); }
+        };
+        if constexpr (IS_KSCALAR) {
+            put_ks_h0(0, 0);
+            put_ks_h1(0, 0);
+        } else {
+            load_unit<WT>(unit(0), sub(0), raw);
+            if (2 < NS) issue(2);
+            put_h0(raw, 0);
+            put_h1(raw, 0);
+            if (1 < NS) load_unit<WT>(unit(1), sub(1), raw);
+        }
 
         const bool on0 = nb0 < nrows;
         const bool on1 = nb0 + 8 < nrows;
@@ -2543,13 +2840,20 @@ native_f16a_i8tc_async_kernel(const WideBatch b, const NativeGeom geo, const Tab
             };
             // Interleave h=0 MMA with next-stage half-0 weight dequant, then h=1 MMA with half-1 + take/issue
             mma_half(0);
-            if (s + 1 < NS) put_h0(raw, (s + 1) & 1);
+            if (s + 1 < NS) {
+                if constexpr (IS_KSCALAR) put_ks_h0(s + 1, (s + 1) & 1);
+                else put_h0(raw, (s + 1) & 1);
+            }
             mma_half(1);
             if (s + 1 < NS) {
-                put_h1(raw, (s + 1) & 1);
-                if (s + 2 < NS) {
-                    take(s + 2);
-                    if (s + 3 < NS) issue(s + 3);
+                if constexpr (IS_KSCALAR) {
+                    put_ks_h1(s + 1, (s + 1) & 1);
+                } else {
+                    put_h1(raw, (s + 1) & 1);
+                    if (s + 2 < NS) {
+                        take(s + 2);
+                        if (s + 3 < NS) issue(s + 3);
+                    }
                 }
             }
         }
@@ -2569,8 +2873,9 @@ native_f16a_i8tc_async_kernel(const WideBatch b, const NativeGeom geo, const Tab
                         if (r < nrows) {
                             uint16_t* oh = out + (size_t) (row0 + r) * D_ROWS_K + (WR / 2) * fb + 32 * ep_wf + ep_g;
 #pragma unroll
+                            constexpr float kGuScale = IS_KSCALAR ? 0.03125f : 2.0f;
                             for (int i = 0; i < 4; ++i) {
-                                const float gt = acc[i][n][c] * 2.0f, up = acc[i][n][2 + c] * 2.0f;
+                                const float gt = acc[i][n][c] * kGuScale, up = acc[i][n][2 + c] * kGuScale;
                                 const float hv = (gt / (1.0f + expf(-gt))) * up;
                                 oh[8 * i] = __half_as_ushort(__float2half(isfinite(hv) ? fminf(fmaxf(hv, -65504.0f), 65504.0f) : 0.0f));
                             }
@@ -2578,7 +2883,7 @@ native_f16a_i8tc_async_kernel(const WideBatch b, const NativeGeom geo, const Tab
                     }
                 }
             } else {
-                down_epilogue_coalesced_rowscale_split64<2>(smem, dm, acc, row0, nrows, fb * WR, act_u8);
+                down_epilogue_coalesced_rowscale_split64<2, IS_KSCALAR>(smem, dm, acc, row0, nrows, fb * WR, act_u8);
             }
         }
         if constexpr (!GU) __syncthreads();
@@ -4762,6 +5067,8 @@ struct DevInfo {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     int occ_f16a_i8tc_async = 0; // min blocks/SM for swizzled async-pipe FP8-TC F16A kernels (STRATA_QWEN4_PF_MOE_ASYNC_PIPE=1)
     int occ_f16a_i8tc_async_type[64][2] = {};
+    int occ_kscalar_fp8_sync = 0;  // min blocks/SM for K-scalar FP8 E4M3 sync kernels (T<256, STRATA_QWEN4_PF_MOE_KSCALAR_FP8=1)
+    int occ_kscalar_fp8_async = 0; // min blocks/SM for K-scalar FP8 E4M3 async kernels (T>=256, STRATA_QWEN4_PF_MOE_KSCALAR_FP8=1)
 #endif
     int occ_f16a_smallm = 0; // min blocks/SM for small-M register-LUT F16A kernels (STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1|2)
     int occ_f16a_exact = 0;  // min blocks/SM for exact M in [2,16] HMMA+__expf F16A kernels (STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1)
@@ -4970,6 +5277,15 @@ inline int q4_pf_f16a_fast() {
 inline bool q4_pf_moe_async_pipe() {
     const char* v = std::getenv("STRATA_QWEN4_PF_MOE_ASYNC_PIPE");
     return strata::core::q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+inline bool q4_pf_moe_kscalar_fp8() {
+    const char* v = std::getenv("STRATA_QWEN4_PF_MOE_KSCALAR_FP8");
+    return strata::core::q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+inline bool q4_kscalar_fp8_pair_active(int gu_type, int d_type, const DevInfo& d) {
+    if constexpr (!kKqDownGeo) return false;
+    return q4_pf_moe_kscalar_fp8() && !d.ws && d.occ_kscalar_fp8_sync > 0 &&
+           q4_kscalar_fp8_type(gu_type) && q4_kscalar_fp8_type(d_type);
 }
 #endif
 inline int q4_decode_moe_fused_iq_mode() {
@@ -5443,6 +5759,30 @@ const DevInfo& dev_info() {
         }
 #endif
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if constexpr (kKqDownGeo) {
+        if (d.ok && !f16c_requested()) {
+            int oks_sync = 1 << 20;
+            const bool ok_ks_sync =
+                setup_f16a_i8tc<T_Q2_K, true>(oks_sync, &d) && setup_f16a_i8tc<T_Q3_K, true>(oks_sync, &d) &&
+                setup_f16a_i8tc<T_Q2_0, true>(oks_sync, &d) && setup_f16a_i8tc<T_Q4_K, true>(oks_sync, &d) &&
+                setup_f16a_i8tc<T_Q5_K, true>(oks_sync, &d) &&
+                setup_f16a_i8tc<T_Q2_K, false>(oks_sync, &d) && setup_f16a_i8tc<T_Q3_K, false>(oks_sync, &d) &&
+                setup_f16a_i8tc<T_Q2_0, false>(oks_sync, &d) && setup_f16a_i8tc<T_Q4_K, false>(oks_sync, &d) &&
+                setup_f16a_i8tc<T_Q5_K, false>(oks_sync, &d);
+            d.occ_kscalar_fp8_sync = ok_ks_sync ? oks_sync : 0;
+            int oks_async = 1 << 20;
+            const bool ok_ks_async =
+                setup_f16a_i8tc_async<T_Q2_K, true>(oks_async, &d) && setup_f16a_i8tc_async<T_Q3_K, true>(oks_async, &d) &&
+                setup_f16a_i8tc_async<T_Q2_0, true>(oks_async, &d) && setup_f16a_i8tc_async<T_Q4_K, true>(oks_async, &d) &&
+                setup_f16a_i8tc_async<T_Q5_K, true>(oks_async, &d) &&
+                setup_f16a_i8tc_async<T_Q2_K, false>(oks_async, &d) && setup_f16a_i8tc_async<T_Q3_K, false>(oks_async, &d) &&
+                setup_f16a_i8tc_async<T_Q2_0, false>(oks_async, &d) && setup_f16a_i8tc_async<T_Q4_K, false>(oks_async, &d) &&
+                setup_f16a_i8tc_async<T_Q5_K, false>(oks_async, &d);
+            d.occ_kscalar_fp8_async = ok_ks_async ? oks_async : 0;
+        }
+    }
+#endif
     if (d.ok && ws_requested()) {
         d.ws = setup_ws<T_IQ2_XXS, true>() && setup_ws<T_IQ2_XS, true>() && setup_ws<T_IQ2_S, true>() &&
                setup_ws<T_IQ3_XXS, true>() && setup_ws<T_IQ3_S, true>() && setup_ws<T_IQ4_XS, true>() &&
@@ -5981,6 +6321,14 @@ bool native_supported(int gu_type, int d_type) {
     // the small-card prompt path (pf_fused_override.hpp) reads an unset STRATA_PF_FUSED as 1
     const int env = strata::prefill::pf_fused_env_effective(env_set, strata::prefill::pf_fused_override().load(std::memory_order_relaxed));
     if (off || env == 0) return false;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    {
+        const DevInfo& d = dev_info();
+        if (q4_kscalar_fp8_pair_active(gu_type, d_type, d)) {
+            return strata::prefill::pf_fused_override().load(std::memory_order_relaxed) != 0 && d.ok;
+        }
+    }
+#endif
     bool covered = gu_covered(gu_type);
 #if !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD)
     // The native W4A4 kernels are independent of W4A8 setup: a failed W4A8 occupancy check must not
@@ -6270,7 +6618,11 @@ void p1a_input(const void* x16, size_t h_bytes) {
     g_p1a_x16 = (p1a_wanted() || h11p_wanted()) ? x16 : nullptr;
     g_p1a_h_bytes = g_p1a_x16 != nullptr ? h_bytes : 0;
 #elif defined(STRATA_Q4_OPT)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    g_q4_f16a_x16 = (q4_pf_moe_grouped() || q4_decode_moe_fused_iq() || q4_pf_moe_kscalar_fp8()) ? x16 : nullptr;
+#else
     g_q4_f16a_x16 = (q4_pf_moe_grouped() || q4_decode_moe_fused_iq()) ? x16 : nullptr;
+#endif
     g_q4_f16a_h_bytes = g_q4_f16a_x16 != nullptr ? h_bytes : 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     g_q4_f16a_tokens = 0;
@@ -6310,6 +6662,13 @@ void set_down_rotation(bool on, const float* signs) { g_rot_on = on; g_rot_signs
 bool q4_f16a_will_use_async(int gu_type, int d_type, int64_t n, size_t h_bytes, const void* x16, const void* xa) {
     if constexpr (!kKqDownGeo) return false;
     if (g_rot_on) return false;
+    {
+        const DevInfo& d = dev_info();
+        if (q4_kscalar_fp8_pair_active(gu_type, d_type, d)) {
+            if (x16 == nullptr) return false;
+            return h_bytes >= (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t);
+        }
+    }
     if (!q4_pf_moe_async_pipe() || q4_pf_f16a_fast() != 2) return false;
     if (!(q4_pf_moe_grouped() || q4_decode_moe_fused_iq())) return false;
     const int64_t k_used = strata::core::kCompiledGeometry.n_expert_used;
@@ -6359,10 +6718,19 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                         || (d.w12 && r9700_fused_moe_on())
 #endif
                        );
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const bool kscalar_fp8_pair = q4_kscalar_fp8_pair_active(g.gu_type, g.d_type, d);
+    const bool legacy_pair_ok = gu_ok && (d_covered_on(g.d_type, d) || kqd_pair) && !t75_missing;
+    if (!d.ok || (!legacy_pair_ok && !kscalar_fp8_pair)) {
+        std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
+        std::exit(1);
+    }
+#else
     if (!d.ok || !gu_ok || (!d_covered_on(g.d_type, d) && !kqd_pair) || t75_missing) {
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
     }
+#endif
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
 #if defined(__HIPCC__)
@@ -6714,7 +7082,23 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                          d.occ_f16a, d.occ_f16a_smallm, d.occ_f16a_exact);
         }
     }
-    const bool use_wide = f16a_ok || (d.occ_nt > 0 && (!iq_down_format(g.d_type) || (q4_iq_moe && q4_iq_down_nt256(g.d_type) && d.occ_nt_iq_down > 0))) || d.ws;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const size_t kscalar_need_h = (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t);
+    const bool kscalar_fp8_b = kscalar_fp8_pair && !g_rot_on &&
+                               g_q4_f16a_x16 != nullptr &&
+                               g_q4_f16a_h_bytes >= kscalar_need_h;
+    if (kscalar_fp8_pair && !kscalar_fp8_b &&
+        (!legacy_pair_ok || g.gu_type == T_Q2_K || g.gu_type == T_Q3_K || g.d_type == T_Q2_K || g.d_type == T_Q3_K)) {
+        std::fprintf(stderr,
+                     "prefill fused experts (native, KSCALAR_FP8): types %d / %d require FP16 input/H scratch "
+                     "(rot=%d x16=%p h_bytes=%zu need=%zu)\n",
+                     g.gu_type, g.d_type, g_rot_on ? 1 : 0, g_q4_f16a_x16, g_q4_f16a_h_bytes, kscalar_need_h);
+        std::exit(1);
+    }
+#else
+    constexpr bool kscalar_fp8_b = false;
+#endif
+    const bool use_wide = f16a_ok || kscalar_fp8_b || (d.occ_nt > 0 && (!iq_down_format(g.d_type) || (q4_iq_moe && q4_iq_down_nt256(g.d_type) && d.occ_nt_iq_down > 0))) || d.ws;
     if (use_wide) {
 #else
     if (d.occ_nt > 0 || d.ws) {   // STRATA_PF_FUSED_NT=256 / _F16 / _WS: the kernels that take a WideBatch
@@ -6894,10 +7278,107 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
         }
     }
     const DevInfo& d = dev_info();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if constexpr (kKqDownGeo) {
+        if (q4_kscalar_fp8_pair_active(g.gu_type, g.d_type, d)) {
+            const size_t kscalar_need_h = (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t);
+            if (g_rot_on || g_q4_f16a_x16 == nullptr || g_q4_f16a_h_bytes < kscalar_need_h) {
+                if (g.gu_type == T_Q2_K || g.gu_type == T_Q3_K || g.d_type == T_Q2_K || g.d_type == T_Q3_K ||
+                    !gu_covered(g.gu_type) || !d_covered_on(g.d_type, d)) {
+                    std::fprintf(stderr,
+                                 "prefill fused experts (native, wide KSCALAR_FP8): types %d / %d require FP16 input/H scratch "
+                                 "(rot=%d x16=%p h_bytes=%zu need=%zu)\n",
+                                 g.gu_type, g.d_type, g_rot_on ? 1 : 0, g_q4_f16a_x16, g_q4_f16a_h_bytes, kscalar_need_h);
+                    std::exit(1);
+                }
+            } else {
+            const cudaStream_t sf = (cudaStream_t) stream;
+            const Tables tbf = tables(const_cast<void*>(scratch), n_expert);
+            const int64_t k_used = strata::core::kCompiledGeometry.n_expert_used;
+            const int64_t tilesf = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+            const char* async_v = std::getenv("STRATA_QWEN4_PF_MOE_ASYNC_PIPE");
+            const bool async_allowed = (async_v == nullptr || async_v[0] == '\0' || async_v[0] == '1');
+            const bool use_async =
+                async_allowed &&
+                (n >= (int64_t) 256 * k_used) &&
+                d.occ_kscalar_fp8_async > 0 &&
+                xa != nullptr && xa != g_q4_f16a_x16 && ha != nullptr &&
+                ((reinterpret_cast<uintptr_t>(g_q4_f16a_x16) | reinterpret_cast<uintptr_t>(xa) | reinterpret_cast<uintptr_t>(ha)) & 15u) == 0 &&
+                g_q4_f16a_tokens > 0;
+            const int occ_gu_f = use_async
+                ? (d.occ_f16a_i8tc_async_type[g.gu_type][1] > 0 ? d.occ_f16a_i8tc_async_type[g.gu_type][1] : d.occ_kscalar_fp8_async)
+                : (d.occ_f16a_i8tc_type[g.gu_type][1] > 0 ? d.occ_f16a_i8tc_type[g.gu_type][1] : d.occ_kscalar_fp8_sync);
+            const int occ_d_f = use_async
+                ? (d.occ_f16a_i8tc_async_type[g.d_type][0] > 0 ? d.occ_f16a_i8tc_async_type[g.d_type][0] : d.occ_kscalar_fp8_async)
+                : (d.occ_f16a_i8tc_type[g.d_type][0] > 0 ? d.occ_f16a_i8tc_type[g.d_type][0] : d.occ_kscalar_fp8_sync);
+            const unsigned g_gu_f = (unsigned) std::min<int64_t>(tilesf * (GU_ROWS_N / weight_rows(2)), (int64_t) d.sms * std::max(1, occ_gu_f));
+            const unsigned g_d_f = (unsigned) std::min<int64_t>(tilesf * (D_ROWS_N / weight_rows(2)), (int64_t) d.sms * std::max(1, occ_d_f));
+            const uint16_t* x16 = static_cast<const uint16_t*>(g_q4_f16a_x16);
+            const uint16_t* gu_act = x16;
+            if (use_async) {
+                uint8_t* x_e8 = const_cast<uint8_t*>(static_cast<const uint8_t*>(xa));
+                const int64_t n_tok = g_q4_f16a_tokens;
+                if (g_q4_f16a_e8_src != g_q4_f16a_x16 || g_q4_f16a_e8_dst != xa ||
+                    g_q4_f16a_e8_tok < n_tok || g_q4_f16a_e8_stream != stream) {
+                    const int64_t n_vec16 = (n_tok * (int64_t) GU_ROWS_K) / 16;
+                    if (n_vec16 > 0) {
+                        const unsigned qgrid = (unsigned) std::min<int64_t>((n_vec16 + 255) / 256, (int64_t) d.sms * 16);
+                        q4_x16_to_e4m3_kernel<<<qgrid, 256, 0, sf>>>(x16, x_e8, n_vec16);
+                    }
+                    g_q4_f16a_e8_src = g_q4_f16a_x16;
+                    g_q4_f16a_e8_dst = xa;
+                    g_q4_f16a_e8_tok = n_tok;
+                    g_q4_f16a_e8_stream = stream;
+                }
+                gu_act = reinterpret_cast<const uint16_t*>(x_e8);
+            }
+            uint16_t* h16 = static_cast<uint16_t*>(ha);
+            auto launch_ks = [&](auto tag_wt, auto tag_gu, unsigned grid_k, const uint16_t* act_k, uint16_t* out_k, float* dm_k) {
+                constexpr int WT = decltype(tag_wt)::value;
+                constexpr bool GU = decltype(tag_gu)::value;
+                if (use_async) {
+                    native_f16a_i8tc_async_kernel<WT, GU><<<grid_k, 256, q4_f16a_i8tc_async_smem_bytes(WT), sf>>>(
+                        b, g, tbf, reinterpret_cast<const uint8_t*>(act_k), src, out_k, dm_k);
+                } else {
+                    native_f16a_i8tc_kernel<WT, GU><<<grid_k, 256, q4_f16a_i8tc_smem_bytes(WT), sf>>>(
+                        b, g, tbf, act_k, src, out_k, dm_k);
+                }
+            };
+            switch (g.gu_type) {
+                case T_Q2_K: launch_ks(std::integral_constant<int, T_Q2_K>{}, std::true_type{}, g_gu_f, gu_act, h16, nullptr); break;
+                case T_Q3_K: launch_ks(std::integral_constant<int, T_Q3_K>{}, std::true_type{}, g_gu_f, gu_act, h16, nullptr); break;
+                case T_Q2_0: launch_ks(std::integral_constant<int, T_Q2_0>{}, std::true_type{}, g_gu_f, gu_act, h16, nullptr); break;
+                case T_Q4_K: launch_ks(std::integral_constant<int, T_Q4_K>{}, std::true_type{}, g_gu_f, gu_act, h16, nullptr); break;
+                default:     launch_ks(std::integral_constant<int, T_Q5_K>{}, std::true_type{}, g_gu_f, gu_act, h16, nullptr); break;
+            }
+            if (n > 0) {
+                const unsigned qgrid = (unsigned) std::min<int64_t>(n, (int64_t) d.sms * 16);
+                q4_h16_inplace_e4m3_kernel<<<qgrid, 128, 0, sf>>>(reinterpret_cast<uint8_t*>(h16), tbf.off, b.e0, b.e1);
+            }
+            switch (g.d_type) {
+                case T_Q2_K: launch_ks(std::integral_constant<int, T_Q2_K>{}, std::false_type{}, g_d_f, h16, nullptr, dm); break;
+                case T_Q3_K: launch_ks(std::integral_constant<int, T_Q3_K>{}, std::false_type{}, g_d_f, h16, nullptr, dm); break;
+                case T_Q2_0: launch_ks(std::integral_constant<int, T_Q2_0>{}, std::false_type{}, g_d_f, h16, nullptr, dm); break;
+                case T_Q4_K: launch_ks(std::integral_constant<int, T_Q4_K>{}, std::false_type{}, g_d_f, h16, nullptr, dm); break;
+                default:     launch_ks(std::integral_constant<int, T_Q5_K>{}, std::false_type{}, g_d_f, h16, nullptr, dm); break;
+            }
+            ck(cudaGetLastError(), "experts_native (KSCALAR_FP8)");
+            return;
+            }
+        }
+    }
+#endif
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)
+#ifdef STRATA_Q4_OPT
+    const bool q50 = g.d_type == T_Q5_0 || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.d_type == T_Q5_1 || g.d_type == T_Q8_0 ||
+                     is_tq(g.gu_type) || is_tq(g.d_type) || g.gu_type == T_NVFP4 ||
+                     g.gu_type == T_Q2_K || g.gu_type == T_Q3_K || g.gu_type == T_Q6_K ||
+                     g.d_type == T_Q2_K || g.d_type == T_Q3_K || g.d_type == T_Q4_K || g.d_type == T_Q5_K || g.d_type == T_Q6_K;
+#else
     const bool q50 = g.d_type == T_Q5_0 || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.d_type == T_Q5_1 || g.d_type == T_Q8_0 ||
                      is_tq(g.gu_type) || is_tq(g.d_type) || g.gu_type == T_NVFP4;
+#endif
 #else
     constexpr bool q50 = false;
 #endif
