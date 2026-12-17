@@ -4861,8 +4861,9 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_fast_kernel(GrMulti m,
             for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            const float d = q8_1_finite(q81_div(amax, 127.0f));
-            const int8_t q = q8_1_quant(xi, d, amax);
+            const bool ieee = m.a[0].q8_ieee;
+            const float d = q8_1_finite(q81_div_sel(amax, 127.0f, ieee));
+            const int8_t q = q8_1_quant_sel(xi, d, amax, ieee);
             GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + (d0 / 32);
             y->qs[lane] = q;
             if (lane == 0) y->ds = q8_1_ds(d, sum);
@@ -5009,8 +5010,9 @@ __device__ __forceinline__ void gr_q8_tail_n_4w(const GrMulti& m, int d0) {
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-        const float d = q8_1_finite(q81_div(amax, 127.0f));
-        const int8_t q = q8_1_quant(xi, d, amax);
+        const bool ieee = m.a[0].q8_ieee;
+        const float d = q8_1_finite(q81_div_sel(amax, 127.0f, ieee));
+        const int8_t q = q8_1_quant_sel(xi, d, amax, ieee);
         GrQ81* y = reinterpret_cast<GrQ81*>(m.a[tk].q8_mixed) + c0 / 32;
         y->qs[lane] = q;
         if (lane == 0) y->ds = q8_1_ds(d, sum);
@@ -5199,7 +5201,10 @@ gr_down_q8_soa128_kernel(GrMulti m, float* __restrict__ part, float* __restrict_
 #if STRATA_GR_FAST_SSP_LOCKED
                     if (rg == 0) ssp[k] = gr_ssp4_locked(r);   // locked FMA order (prevents CUDA 13.x contraction drift)
 #else
-                    if (rg == 0) ssp[k] += gr_ssp4_released(r);   // CUDA <= 13.1 / HIP: match gr_down_q8_fast_kernel released order (0-ULP)
+                    if (rg == 0) {
+                        if constexpr (T == 1) ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, __fmul_rn(r.x, r.x))));
+                        else ssp[k] += gr_ssp4_released(r);
+                    }
 #endif
                     *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
                 }
@@ -5409,8 +5414,9 @@ gr_up_q8_soa4_kernel(GrMulti m, const float* part, const float* ssg) {
                 for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-                const float d = q8_1_finite(q81_div(amax, 127.0f));
-                const int8_t q = q8_1_quant(xi, d, amax);
+                const bool ieee = m.a[0].q8_ieee;
+                const float d = q8_1_finite(q81_div_sel(amax, 127.0f, ieee));
+                const int8_t q = q8_1_quant_sel(xi, d, amax, ieee);
                 GrQ81* y = reinterpret_cast<GrQ81*>(m.a[tok_i].q8_mixed) + (d0 / 32);
                 y->qs[lane] = q;
                 if (lane == 0) y->ds = q8_1_ds(d, sum);

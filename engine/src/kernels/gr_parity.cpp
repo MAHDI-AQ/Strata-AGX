@@ -28,6 +28,10 @@
 #include "strata/kernels/native_mmvq.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #include "strata/kernels/pdl.hpp"
+#if defined(STRATA_Q4_OPT)
+#include "strata/core/boot_weight_crc.hpp"
+#include "strata/kernels/hc_soa128_contract.hpp"
+#endif
 #endif
 
 #include <cuda_runtime.h>
@@ -839,61 +843,127 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                     }
                     cudaFree(d_bf_aos); cudaFree(d_bf_soa);
 
-                    // 2. T=1..8 0-ULP decode/verify parity vs AoS (both w_inject and q8_inject).
-                    //    Every T and qinj runs to completion (no early exit) and every field is reported, so one
-                    //    width cannot hide the others.
+                    // 1b. GPU in-place repack vs CPU hc_soa128_contract bijection + boot CRC64 parity.
+                    {
+                        std::vector<uint8_t> h_qd_aos(qd_bytes), h_qd_gpu(qd_bytes);
+                        std::vector<uint8_t> h_qu_aos(qu_bytes), h_qu_gpu(qu_bytes);
+                        check(cudaMemcpy(h_qd_aos.data(), d_qd, qd_bytes, cudaMemcpyDeviceToHost), "soa crc qd aos");
+                        check(cudaMemcpy(h_qd_gpu.data(), d_qd_soa, qd_bytes, cudaMemcpyDeviceToHost), "soa crc qd gpu");
+                        check(cudaMemcpy(h_qu_aos.data(), d_qu, qu_bytes, cudaMemcpyDeviceToHost), "soa crc qu aos");
+                        check(cudaMemcpy(h_qu_gpu.data(), d_qu_soa, qu_bytes, cudaMemcpyDeviceToHost), "soa crc qu gpu");
+                        const auto h_qd_cpu = strata::kernels::hc_soa128_contract::repack_hc_down_soa128(h_qd_aos);
+                        const auto h_qu_cpu = strata::kernels::hc_soa128_contract::repack_hc_up4_soa128(h_qu_aos);
+                        const uint64_t crc_d_cpu = strata::core::boot_crc64_host(h_qd_cpu.data(), qd_bytes);
+                        const uint64_t crc_d_gpu = strata::core::boot_crc64_host(h_qd_gpu.data(), qd_bytes);
+                        const uint64_t crc_u_cpu = strata::core::boot_crc64_host(h_qu_cpu.data(), qu_bytes);
+                        const uint64_t crc_u_gpu = strata::core::boot_crc64_host(h_qu_gpu.data(), qu_bytes);
+                        if (h_qd_cpu != h_qd_gpu || crc_d_cpu != crc_d_gpu) {
+                            std::printf("    *** STRATA_HC_SOA128 down GPU repack != CPU contract / CRC ***\n");
+                            ++soa_bad;
+                        }
+                        if (h_qu_cpu != h_qu_gpu || crc_u_cpu != crc_u_gpu) {
+                            std::printf("    *** STRATA_HC_SOA128 up4 GPU repack != CPU contract / CRC ***\n");
+                            ++soa_bad;
+                        }
+                    }
+
+                    // 2. T=1..8 0-ULP decode/verify parity vs AoS (both w_inject and q8_inject, q8_ieee=0 and 1).
+                    //    Every T, qinj, and qieee runs to completion (no early exit) and every field is reported, so one
+                    //    width or mode cannot hide the others.
                     for (int tt = 1; tt <= T; ++tt) {
                         for (int qinj = 0; qinj < 2; ++qinj) {
-                            Snapshot s_aos, s_soa;
-                            std::vector<uint8_t> q_aos((size_t) tt * (N / 32) * 36);
-                            std::vector<uint8_t> q_soa(q_aos.size());
-                            for (int mode = 0; mode < 2; ++mode) {
-                                set_soa(mode == 0 ? "0" : "1");
-                                std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
-                                for (int t = 0; t < tt; ++t) {
-                                    qa[t].q8_down = mode == 0 ? d_qd : d_qd_soa;
-                                    qa[t].q8_up = mode == 0 ? d_qu : d_qu_soa;
-                                    qa[t].w_inject = qinj ? nullptr : d_inject;
-                                    qa[t].q8_inject = qinj ? d_qi : nullptr;
-                                    qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
-                                    qa[t].q8_cnt = d_cnt;
+                            for (int qieee = 0; qieee < 2; ++qieee) {
+                                Snapshot s_aos, s_soa;
+                                std::vector<uint8_t> q_aos((size_t) tt * (N / 32) * 36);
+                                std::vector<uint8_t> q_soa(q_aos.size());
+                                for (int mode = 0; mode < 2; ++mode) {
+                                    set_soa(mode == 0 ? "0" : "1");
+                                    std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                                    for (int t = 0; t < tt; ++t) {
+                                        qa[t].q8_down = mode == 0 ? d_qd : d_qd_soa;
+                                        qa[t].q8_up = mode == 0 ? d_qu : d_qu_soa;
+                                        qa[t].w_inject = qinj ? nullptr : d_inject;
+                                        qa[t].q8_inject = qinj ? d_qi : nullptr;
+                                        qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
+                                        qa[t].q8_cnt = d_cnt;
+                                        qa[t].q8_ieee = qieee != 0;
+                                    }
+                                    check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soa R");
+                                    check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "soa q");
+                                    const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
+                                    check(cudaStreamSynchronize(stream), "soa sync");
+                                    if (!wrote) { ++soa_bad; break; }
+                                    if (mode == 0) {
+                                        s_aos = snapshot();
+                                        check(cudaMemcpy(q_aos.data(), d_q, q_aos.size(), cudaMemcpyDeviceToHost), "soa qaos");
+                                    } else {
+                                        s_soa = snapshot();
+                                        check(cudaMemcpy(q_soa.data(), d_q, q_soa.size(), cudaMemcpyDeviceToHost), "soa qsoa");
+                                    }
                                 }
-                                check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soa R");
-                                check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "soa q");
-                                const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
-                                check(cudaStreamSynchronize(stream), "soa sync");
-                                if (!wrote) { ++soa_bad; break; }
-                                if (mode == 0) {
-                                    s_aos = snapshot();
-                                    check(cudaMemcpy(q_aos.data(), d_q, q_aos.size(), cudaMemcpyDeviceToHost), "soa qaos");
-                                } else {
-                                    s_soa = snapshot();
-                                    check(cudaMemcpy(q_soa.data(), d_q, q_soa.size(), cudaMemcpyDeviceToHost), "soa qsoa");
+                                // compare only when both modes produced snapshots (!wrote breaks with empty vectors);
+                                // soa_bad stays counted so every T, qinj, and qieee still reports its own diff
+                                if (!s_aos.rs.empty() && !s_soa.rs.empty() &&
+                                    (std::memcmp(s_soa.r_out.data(), s_aos.r_out.data(), (size_t) tt * D * 4) != 0 ||
+                                     std::memcmp(s_soa.rs.data(), s_aos.rs.data(), (size_t) tt * HC * 4) != 0 ||
+                                     std::memcmp(s_soa.inject.data(), s_aos.inject.data(), (size_t) tt * HC * 4) != 0 ||
+                                     std::memcmp(s_soa.mixed.data(), s_aos.mixed.data(), (size_t) tt * N * 4) != 0 ||
+                                     std::memcmp(q_soa.data(), q_aos.data(), q_aos.size()) != 0)) {
+                                    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
+                                        float md = 0.0f;
+                                        for (size_t i = 0; i < n; ++i) md = (std::max)(md, std::fabs(a[i] - b[i]));
+                                        return md;
+                                    };
+                                    std::printf("    *** STRATA_HC_SOA128 vs AoS T=%d qinj=%d qieee=%d DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                                tt, qinj, qieee,
+                                                max_diff(s_soa.r_out, s_aos.r_out, (size_t) tt * D),
+                                                max_diff(s_soa.rs, s_aos.rs, (size_t) tt * HC),
+                                                max_diff(s_soa.inject, s_aos.inject, (size_t) tt * HC),
+                                                max_diff(s_soa.mixed, s_aos.mixed, (size_t) tt * N),
+                                                std::memcmp(q_soa.data(), q_aos.data(), q_aos.size()) != 0);
+                                    ++soa_bad;
                                 }
-                            }
-                            // compare only when both modes produced snapshots (!wrote breaks with empty vectors);
-                            // soa_bad stays counted so every T and qinj still reports its own diff
-                            if (!s_aos.rs.empty() && !s_soa.rs.empty() &&
-                                (std::memcmp(s_soa.r_out.data(), s_aos.r_out.data(), (size_t) tt * D * 4) != 0 ||
-                                 std::memcmp(s_soa.rs.data(), s_aos.rs.data(), (size_t) tt * HC * 4) != 0 ||
-                                 std::memcmp(s_soa.inject.data(), s_aos.inject.data(), (size_t) tt * HC * 4) != 0 ||
-                                 std::memcmp(s_soa.mixed.data(), s_aos.mixed.data(), (size_t) tt * N * 4) != 0 ||
-                                 std::memcmp(q_soa.data(), q_aos.data(), q_aos.size()) != 0)) {
-                                auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
-                                    float md = 0.0f;
-                                    for (size_t i = 0; i < n; ++i) md = (std::max)(md, std::fabs(a[i] - b[i]));
-                                    return md;
-                                };
-                                std::printf("    *** STRATA_HC_SOA128 vs AoS T=%d qinj=%d DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
-                                            tt, qinj,
-                                            max_diff(s_soa.r_out, s_aos.r_out, (size_t) tt * D),
-                                            max_diff(s_soa.rs, s_aos.rs, (size_t) tt * HC),
-                                            max_diff(s_soa.inject, s_aos.inject, (size_t) tt * HC),
-                                            max_diff(s_soa.mixed, s_aos.mixed, (size_t) tt * N),
-                                            std::memcmp(q_soa.data(), q_aos.data(), q_aos.size()) != 0);
-                                ++soa_bad;
                             }
                         }
+                    }
+
+                    // 2b. 100-seed T=8 q8_ieee=1 sweep (~1.64M elements) vs quantize_q8_1_rows to catch div.full.f32 drift.
+                    {
+                        uint8_t* d_ref_ieee = nullptr;
+                        check(cudaMalloc(&d_ref_ieee, qbytes), "soa ieee ref");
+                        std::vector<uint8_t> q_soa_i(qbytes), q_ref_i(qbytes);
+                        std::vector<float> r_ieee(r.size());
+                        std::mt19937 soa_irng(0x50a1eee1u);
+                        std::normal_distribution<float> soa_idist(0.0f, 0.3f);
+                        set_soa("1");
+                        std::vector<FusedGrArgs> qa(args.begin(), args.begin() + T);
+                        for (int t = 0; t < T; ++t) {
+                            qa[t].q8_down = d_qd_soa;
+                            qa[t].q8_up = d_qu_soa;
+                            qa[t].w_inject = d_inject;
+                            qa[t].q8_inject = nullptr;
+                            qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
+                            qa[t].q8_cnt = d_cnt;
+                            qa[t].q8_ieee = true;
+                        }
+                        for (int seed = 0; seed < 100; ++seed) {
+                            for (auto& x : r_ieee) x = soa_idist(soa_irng);
+                            check(cudaMemcpyAsync(d_r, r_ieee.data(), r_ieee.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soa ieee R");
+                            check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "soa ieee q");
+                            const bool wrote = fused_gr_read_multi(qa.data(), T, d_xn, stream);
+                            strata::kernels::quantize_q8_1_rows(d_mixed, T, N, d_ref_ieee, stream);
+                            check(cudaStreamSynchronize(stream), "soa ieee sync");
+                            check(cudaMemcpy(q_soa_i.data(), d_q, qbytes, cudaMemcpyDeviceToHost), "soa ieee q read");
+                            check(cudaMemcpy(q_ref_i.data(), d_ref_ieee, qbytes, cudaMemcpyDeviceToHost), "soa ieee ref read");
+                            if (!wrote || std::memcmp(q_soa_i.data(), q_ref_i.data(), qbytes) != 0) {
+                                std::printf("    *** STRATA_HC_SOA128 q8_ieee=1 seed=%d DIFFER vs quantize_q8_1_rows ***\n", seed);
+                                ++soa_bad;
+                                break;
+                            }
+                        }
+                        check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "soa restore R");
+                        check(cudaStreamSynchronize(stream), "soa restore sync");
+                        cudaFree(d_ref_ieee);
                     }
                 }
                 // 3. Use the same contiguous window in both modes, including when HC_WIDE=0 forces slices.
