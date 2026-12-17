@@ -400,6 +400,11 @@ public:
     /// Opt-in (STRATA_QWEN4_ADAPTIVE_BYIELD=1 + STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE=1024):
     /// adaptive PP4 micro-chunking (n >= 2048, C_eff % 256 == 0, <256 tail merge into <= C_eff+256).
     static bool adaptive_byield_env();
+    static bool depth_adaptive_byield_env();
+    static int64_t resolve_depth_adaptive_chunk(int64_t cur_pos, int64_t rem, int64_t base_C,
+                                                int active_decodes, bool want_yield,
+                                                bool fused_bufs, int64_t stream_all_min_tok,
+                                                int64_t tail_room_tok);
     static int64_t pf_micro_chunk_active_env();
     static int64_t resolve_adaptive_pf_micro_chunk(int64_t n, int64_t chunk_size, int64_t micro_chunk,
                                                    int64_t active_micro_chunk, int active_decodes, bool want_yield,
