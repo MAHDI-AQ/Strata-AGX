@@ -644,9 +644,10 @@ def check_request(req: dict) -> None:
     reasoning = req.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ResponsesError("reasoning must be an object", "reasoning")
-    trunc = req.get("truncation")
-    if trunc is not None and trunc not in ("auto", "disabled"):
-        raise ResponsesError("truncation must be 'auto' or 'disabled'", "truncation")
+    if _cache_telemetry_on():
+        trunc = req.get("truncation")
+        if trunc is not None and trunc not in ("auto", "disabled"):
+            raise ResponsesError("truncation must be 'auto' or 'disabled'", "truncation")
 
 
 def template_kwargs(req: dict, shared: dict) -> dict:
@@ -657,6 +658,10 @@ def template_kwargs(req: dict, shared: dict) -> dict:
         return effort_kwargs(effort)
     except ValueError as e:
         raise ResponsesError(str(e), "reasoning.effort") from None
+
+
+def _cache_telemetry_on() -> bool:
+    return os.environ.get("STRATA_CACHE_TELEMETRY", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 # ------------------------------------------------------------------------------------------------ output
@@ -672,11 +677,13 @@ class Assembler:
         self.item = None                             # the open output item
         self.json_text = []                          # structured output: the answer, held until it is checked
         self.called = False                          # a tool call was made: this turn is not the final answer
-        self.parallel_tool_calls = (req.get("parallel_tool_calls", True) is not False) or not bool(req.get("tools"))
+        telemetry_on = _cache_telemetry_on()
+        has_tools = bool(req.get("tools")) or bool(names)
+        self.parallel_tool_calls = (not telemetry_on) or (req.get("parallel_tool_calls", True) is not False) or not has_tools
         self._allowed_call_id = None                 # enforces parallel_tool_calls=false (at most 1 tool call)
         self._req = req
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
-        trunc = req.get("truncation") if req.get("truncation") in ("auto", "disabled") else "disabled"
+        trunc = (req.get("truncation") if req.get("truncation") in ("auto", "disabled") else "disabled") if telemetry_on else "disabled"
         self.response = {
             "id": new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
             "background": False, "error": None, "incomplete_details": None,
@@ -689,7 +696,7 @@ class Assembler:
             "tool_choice": req.get("tool_choice", "auto"), "tools": req.get("tools") or [],
             "top_p": req.get("top_p"), "truncation": trunc, "usage": None, "user": None,
             "metadata": req.get("metadata") or {}}
-        if isinstance(req.get("service_tier"), str) and req["service_tier"].strip():
+        if telemetry_on and isinstance(req.get("service_tier"), str) and req["service_tier"].strip():
             self.response["service_tier"] = req["service_tier"].strip()
 
     # --- events
@@ -880,7 +887,7 @@ class Assembler:
         cached = min(done.get("reused") or 0, prompt)
         in_details = {"cached_tokens": cached}
         out_details = {"reasoning_tokens": done.get("reasoning_tokens", 0)}
-        if os.environ.get("STRATA_CACHE_TELEMETRY", "0").strip().lower() in ("1", "true", "yes", "on"):
+        if _cache_telemetry_on():
             cinfo = done.get("cache_info")
             if isinstance(cinfo, dict):
                 cw = int(cinfo.get("cache_write_tokens", max(0, prompt - cached)))
