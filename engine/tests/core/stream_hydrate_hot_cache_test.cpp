@@ -256,10 +256,26 @@ void test_delta_v2_stride_compat(const fs::path& root) {
 // ---- Test 2: Always-On Non-Stalling TbwWriteGovernor ----
 void test_tbw_governor(const fs::path& root) {
     std::printf("[Test 2] Always-on non-stalling TbwWriteGovernor (150/200 GB/d, 0ms sleep, JSON, hook)...\n");
+    // Default TbwWriteGovernor::Config{} MUST preserve upstream defaults (cache_p1a_falsifiers_test compatibility!)
     TbwWriteGovernor::Config def_cfg{};
-    check(def_cfg.soft_bytes_per_day == 150ULL * 1000ULL * 1000ULL * 1000ULL, "default soft == 150 GB/day");
-    check(def_cfg.hard_bytes_per_day == 200ULL * 1000ULL * 1000ULL * 1000ULL, "default hard == 200 GB/day");
-    check(def_cfg.soft_leaf_pace_bps == 0ULL, "default soft_leaf_pace_bps == 0 (0 ms sleep stall)");
+    check(def_cfg.soft_bytes_per_day == 150ULL * 1000ULL * 1000ULL * 1000ULL, "default Config soft == 150 GB/day");
+    check(def_cfg.hard_bytes_per_day == 300ULL * 1000ULL * 1000ULL * 1000ULL, "default Config hard == 300 GB/day");
+    check(def_cfg.soft_leaf_pace_bps == 1740000ULL, "default Config preserves 1.74 MB/s pace for legacy falsifiers");
+    {
+        TbwWriteGovernor legacy_gov;
+        legacy_gov.set_force_ram_only_path("");
+        legacy_gov.record_write(160ULL * 1000ULL * 1000ULL * 1000ULL, false, 100000);
+        check(legacy_gov.soft_pace_delay_ms(false, 1740000, 100000) == 1000,
+              "default-constructed TbwWriteGovernor preserves soft_pace_delay_ms == 1000");
+    }
+
+    // Opt-in runtime Config::from_env() defaults to 150/200 GB/day + 0 ms sleep stall!
+    set_env_var("STRATA_TBW_SOFT_GB_DAY", nullptr);
+    set_env_var("STRATA_TBW_HARD_GB_DAY", nullptr);
+    const auto rt_cfg = TbwWriteGovernor::Config::from_env();
+    check(rt_cfg.soft_bytes_per_day == 150ULL * 1000ULL * 1000ULL * 1000ULL, "from_env() default soft == 150 GB/day");
+    check(rt_cfg.hard_bytes_per_day == 200ULL * 1000ULL * 1000ULL * 1000ULL, "from_env() default hard == 200 GB/day");
+    check(rt_cfg.soft_leaf_pace_bps == 0ULL, "from_env() soft_leaf_pace_bps == 0 (0 ms sleep stall)");
 
     // Env overrides
     set_env_var("STRATA_TBW_SOFT_GB_DAY", "120");
@@ -267,12 +283,13 @@ void test_tbw_governor(const fs::path& root) {
     const auto env_cfg = TbwWriteGovernor::Config::from_env();
     check(env_cfg.soft_bytes_per_day == 120ULL * 1000ULL * 1000ULL * 1000ULL, "STRATA_TBW_SOFT_GB_DAY=120 parsed");
     check(env_cfg.hard_bytes_per_day == 180ULL * 1000ULL * 1000ULL * 1000ULL, "STRATA_TBW_HARD_GB_DAY=180 parsed");
+    check(env_cfg.soft_leaf_pace_bps == 0ULL, "env override preserves 0 ms sleep stall");
     set_env_var("STRATA_TBW_SOFT_GB_DAY", nullptr);
     set_env_var("STRATA_TBW_HARD_GB_DAY", nullptr);
     set_env_var("STRATA_NVME_DELTA_V2", "0");
 
-    // 0 ms sleep in Soft regime
-    TbwWriteGovernor gov;
+    // 0 ms sleep in Soft regime under Config::from_env()
+    TbwWriteGovernor gov(rt_cfg);
     gov.set_force_ram_only_path("");
     gov.record_write(160ULL * 1000ULL * 1000ULL * 1000ULL, false);
     check(gov.regime() == TbwWriteGovernor::Regime::Soft, "160 GB/day enters Soft regime");
@@ -305,10 +322,24 @@ void test_tbw_governor(const fs::path& root) {
             ofs << "1\n";
         }
         check(mgr.tbw_regime() == TbwWriteGovernor::Regime::Hard, "force_ram_only file hook triggers Hard regime");
+        {
+            TbwWriteGovernor hook_gov(TbwWriteGovernor::Config::from_env());
+            hook_gov.set_force_ram_only_path(hook_file.string());
+            check(!hook_gov.allow_write(false, 65536, 10, 10ULL << 20),
+                  "force_ram_only allow_write blocks mutable leaf (0 B)");
+            check(!hook_gov.allow_write(true, 16384, 5, 10ULL << 20),
+                  "force_ram_only allow_write blocks immutable base (0 B)");
+        }
         const std::string key_blocked(64, 'b');
         auto blocked_img = make_synthetic_conv(40000, 0x33, 0x44, false, key_blocked, 0, 16384);
         check(!mgr.enqueue_write(blocked_img, key_blocked, false, "", false, true),
               "Hard force_ram_only blocks leaf write even on eviction with DELTA_V2=0");
+        const std::string key_blocked_base(64, 'z');
+        auto blocked_base = make_synthetic_conv(16384, 0x39, 0x49, true, key_blocked_base, 0, 16384);
+        check(!mgr.enqueue_write(blocked_base, key_blocked_base, /*is_base=*/true, "", false, false),
+              "Hard force_ram_only blocks immutable base write too (0 B total NVMe writes)");
+        check(!fs::exists(v2dir / "bases" / (key_blocked_base + ".strsess")),
+              "force_ram_only wrote 0 B for immutable base");
 
         // Verify NVMe READS remain 100% unrestricted during Hard RAM-Only Fallback!
         const std::string hresp = mgr.start_hydrate("req-hard-read", key_seed, "", 1024, "", {}, false, 1024, 0);
@@ -567,6 +598,150 @@ void test_ram_base_dedup_and_gdsf() {
         check(cache.gdsf_giant_rejects() >= 1, "gdsf_giant_rejects counter incremented");
         check(cache.size() == entries_before_giant, "zero active agents evicted when one-hit giant rejected");
         check(cache.find_by_nvme_key(std::string(64, 'B')) != nullptr, "immutable base untouched by giant");
+    }
+
+    // 4C: Regression for Blocker 1 — async-park pending DMA / active I/O MUST block RAM base dedup recursively!
+    {
+        auto make_staged_conv = [](size_t n_tok, uint8_t kv_seed, uint8_t gdn_seed, bool is_base,
+                                   const std::string& key) {
+            auto sc = make_synthetic_conv(n_tok, kv_seed, gdn_seed, is_base, key, 0, 16384);
+            auto stg = make_synthetic_conv(n_tok, static_cast<uint8_t>(kv_seed ^ 0x11), gdn_seed, is_base, {}, 0, 16384);
+            sc->stage_images.push_back(std::move(*stg));
+            return sc;
+        };
+        auto base = make_staged_conv(1024, 0x2A, 0x71, true, std::string(64, 'R'));
+        ConversationCache cache(size_t(128) << 20, 32);
+        cache.set_ram_base_dedup_for_test(true);
+        check(cache.put_shared(base), "park settled staged immutable base");
+
+        // (1) child.pending via put() (rvalue path!)
+        {
+            auto c = make_staged_conv(1280, 0x2A, 0x72, false, std::string(64, '1'));
+            c->pending = std::make_shared<int>(1);
+            uint64_t ser = 0;
+            check(cache.put(std::move(*c), 0, &ser), "put() accepts child with pending DMA");
+            const auto* stored = cache.find(ser);
+            check(stored && !stored->base_ref && !stored->kv[0].k.has_shared_prefix(),
+                  "put() skips RAM base dedup when child.pending != nullptr");
+        }
+        // (2) child.live_pending via put_shared()
+        {
+            auto c = make_staged_conv(1280, 0x2A, 0x73, false, std::string(64, '2'));
+            c->live_pending = std::make_shared<int>(1);
+            check(cache.put_shared(c), "put_shared() accepts child with live_pending");
+            check(!c->base_ref && !c->kv[0].k.has_shared_prefix(),
+                  "put_shared() skips RAM base dedup when child.live_pending != nullptr");
+        }
+        // (3) child.kv[0].pending via put_shared()
+        {
+            auto c = make_staged_conv(1280, 0x2A, 0x74, false, std::string(64, '3'));
+            c->kv[0].pending = std::make_shared<int>(1);
+            check(cache.put_shared(c), "put_shared() accepts child with kv[0].pending");
+            check(!c->base_ref && !c->kv[0].k.has_shared_prefix(),
+                  "put_shared() skips RAM base dedup when child.kv[0].pending != nullptr");
+        }
+        // (4) child.stage_images[0].pending & stage_images[0].kv[0].pending
+        {
+            auto c1 = make_staged_conv(1280, 0x2A, 0x75, false, std::string(64, '4'));
+            c1->stage_images[0].pending = std::make_shared<int>(1);
+            check(cache.put_shared(c1) && !c1->base_ref && !c1->kv[0].k.has_shared_prefix(),
+                  "put_shared() skips RAM base dedup when stage_images[0].pending != nullptr");
+            auto c2 = make_staged_conv(1280, 0x2A, 0x76, false, std::string(64, '5'));
+            c2->stage_images[0].kv[0].pending = std::make_shared<int>(1);
+            check(cache.put_shared(c2) && !c2->base_ref && !c2->kv[0].k.has_shared_prefix(),
+                  "put_shared() skips RAM base dedup when stage_images[0].kv[0].pending != nullptr");
+        }
+        // (5) child active IoPin (io_refcount > 0)
+        {
+            auto c = make_staged_conv(1280, 0x2A, 0x77, false, std::string(64, '6'));
+            SavedConversation::IoPin pin(*c);
+            check(!deduplicate_conversation_against_base(*c, base, true),
+                  "deduplicate_conversation_against_base skips child with active io_refcount > 0");
+            check(cache.put_shared(c) && !c->base_ref && !c->kv[0].k.has_shared_prefix(),
+                  "put_shared() skips RAM base dedup when child io_refcount > 0");
+        }
+        // (6) base pending / kv[0].pending / stage_images[0].kv[0].pending / io_refcount > 0
+        {
+            auto settled_child = make_staged_conv(1280, 0x2A, 0x78, false, std::string(64, '7'));
+            base->pending = std::make_shared<int>(1);
+            check(!deduplicate_conversation_against_base(*settled_child, base, true),
+                  "deduplicate_conversation_against_base skips base with pending != nullptr");
+            base->pending.reset();
+
+            base->kv[0].pending = std::make_shared<int>(1);
+            check(!deduplicate_conversation_against_base(*settled_child, base, true),
+                  "deduplicate_conversation_against_base skips base with kv[0].pending != nullptr");
+            base->kv[0].pending.reset();
+
+            base->stage_images[0].kv[0].pending = std::make_shared<int>(1);
+            check(!deduplicate_conversation_against_base(*settled_child, base, true),
+                  "deduplicate_conversation_against_base skips base with stage_images[0].kv[0].pending != nullptr");
+            base->stage_images[0].kv[0].pending.reset();
+
+            {
+                SavedConversation::IoPin bpin(*base);
+                check(!deduplicate_conversation_against_base(*settled_child, base, true),
+                      "deduplicate_conversation_against_base skips base with io_refcount > 0");
+            }
+
+            // Once settled, put() and put_shared() deduplicate cleanly!
+            uint64_t ser_ok = 0;
+            check(cache.put(std::move(*settled_child), 0, &ser_ok), "put() accepts settled child");
+            const auto* stored_ok = cache.find(ser_ok);
+            check(stored_ok && stored_ok->base_ref == base && stored_ok->kv[0].k.has_shared_prefix() &&
+                  stored_ok->stage_images[0].kv[0].k.has_shared_prefix(),
+                  "put() deduplicates settled child across all stages against settled base");
+        }
+    }
+
+    // 4D: Regression for Blocker 5 — GDSF 30% base-partition transactional admission when base_bytes > base_cap!
+    {
+        const size_t budget = 10ULL << 20; // 10 MiB; base_cap = 30% = 3 MiB
+        const size_t base_cap = (budget * 30) / 100;
+        ConversationCache cache(budget, 16);
+        cache.set_gdsf_enabled_for_test(true);
+        cache.set_gdsf_giant_threshold_bytes(size_t(16) << 20); // disable giant filter so base_cap floor is tested directly
+
+        // Park 2 unpinned immutable bases totaling ~4.6 MiB > base_cap (3 MiB), plus 1 leaf (~0.6 MiB)
+        auto b1 = make_synthetic_conv(1920, 0x21, 0x31, true, std::string(64, 'X'), 0, 65536);
+        auto b2 = make_synthetic_conv(1920, 0x22, 0x32, true, std::string(64, 'Y'), 0, 65536);
+        for (size_t t = 0; t < b2->live.ids.size(); ++t) b2->live.ids[t] = 50000 + static_cast<int32_t>(t);
+        auto l1 = make_synthetic_conv(400, 0x23, 0x33, false, std::string(64, 'L'), 0, 32768);
+        for (size_t t = 0; t < l1->live.ids.size(); ++t) l1->live.ids[t] = 80000 + static_cast<int32_t>(t);
+        check(b1->bytes() + b2->bytes() > base_cap, "two bases exceed 30% base_cap");
+        check(b1->bytes() < base_cap && b2->bytes() < base_cap, "each single base <= base_cap");
+        check(cache.put_shared(b1) && cache.put_shared(b2) && cache.put_shared(l1),
+              "park 2 bases (> base_cap) + 1 leaf");
+
+        const size_t total_before = b1->bytes() + b2->bytes() + l1->bytes();
+        const size_t expected_evictable = total_before - base_cap;
+        check(cache.evictable_bytes() == expected_evictable,
+              "evictable_bytes() enforces exact min(base_bytes_total, base_cap) protected floor");
+
+        // Attempt to admit a leaf of 7.5 MiB (budget - 7.5 = 2.5 MiB < 3.0 MiB base_cap):
+        // MUST fail transactionally BEFORE evicting ANY entry!
+        const size_t too_big_n = (size_t(75) << 20) / 10; // 7.5 MiB
+        check(!cache.make_room(too_big_n, 0), "make_room() refuses leaf breaching 30% base floor");
+        check(cache.size() == 3 && cache.evictions() == 0,
+              "make_room() refusal evicts ZERO entries when base_bytes > base_cap");
+
+        auto big_leaf = make_synthetic_conv(6400, 0x24, 0x34, false, std::string(64, 'M'), 0, 65536);
+        for (size_t t = 0; t < big_leaf->live.ids.size(); ++t) big_leaf->live.ids[t] = 120000 + static_cast<int32_t>(t);
+        check(big_leaf->bytes() > budget - base_cap && big_leaf->bytes() < budget,
+              "big_leaf fits budget but breaches 30% base_cap floor");
+        check(!cache.put_shared(big_leaf), "put_shared() refuses leaf breaching 30% base floor");
+        check(cache.size() == 3 && cache.evictions() == 0 &&
+              cache.find_by_nvme_key(std::string(64, 'X')) != nullptr &&
+              cache.find_by_nvme_key(std::string(64, 'Y')) != nullptr &&
+              cache.find_by_nvme_key(std::string(64, 'L')) != nullptr,
+              "commit_shared_transactional() preserves ALL entries on base-floor refusal (0 evictions)");
+
+        // Leaf of ~6.2 MiB (budget - 6.2 = 3.8 MiB >= 3.0 MiB base_cap) MUST succeed by evicting excess!
+        auto fit_leaf = make_synthetic_conv(5200, 0x25, 0x35, false, std::string(64, 'N'), 0, 65536);
+        for (size_t t = 0; t < fit_leaf->live.ids.size(); ++t) fit_leaf->live.ids[t] = 160000 + static_cast<int32_t>(t);
+        check(fit_leaf->bytes() <= budget - base_cap, "fit_leaf leaves >= base_cap room");
+        check(cache.put_shared(fit_leaf), "put_shared() admits leaf leaving >= base_cap room");
+        check(cache.find_by_nvme_key(std::string(64, 'N')) != nullptr, "admitted leaf present in cache");
     }
 }
 
@@ -867,6 +1042,99 @@ void test_stream_hydrate_cuda_gpu(const fs::path& root) {
     check(restore_mismatch == 0, "conversation_kv_restore bulk scatter 100% bit-exact (0 mismatches)");
     set_env_var("STRATA_NVME_STREAM_HYDRATE", nullptr);
 
+    // 7. Regression for Blocker 2: bounds/format validation in conversation_stream_hydrate_v2_to_sessions!
+    // 7A: seq_upto (1024) > ss_small.max_cells (512) MUST fail cleanly without touching VRAM or OOB!
+    {
+        const int64_t small_cells = 512;
+        const uint64_t sm_bytes = session_bytes(g, small_cells, 8, layer_lo, layer_hi, &sk_cfg);
+        void* dev_small = nullptr;
+        check(cudaMalloc(&dev_small, sm_bytes) == cudaSuccess && dev_small != nullptr, "cudaMalloc ss_small");
+        if (dev_small) {
+            SessionState ss_small{};
+            (void) session_init(g, small_cells, 8, dev_small, ss_small, layer_lo, layer_hi, &sk_cfg);
+            std::vector<StreamHydrateStageTarget> t_small{StreamHydrateStageTarget{&ss_small, &g, nullptr, dev}};
+            std::vector<int32_t> o_toks;
+            std::vector<ConversationImageKey> o_imgs;
+            bool o_cvec = false;
+            std::string b_err;
+            check(!conversation_stream_hydrate_v2_to_sessions(
+                      gpu_file.string(), id, t_small, o_toks, o_imgs, o_cvec, b_err, limits, ro, 64u << 10, nullptr),
+                  "stream hydrate rejects seq_upto > target max_cells cleanly");
+            check(!b_err.empty(), "stream hydrate max_cells rejection reports error message");
+            session_release(ss_small);
+            (void) cudaFree(dev_small);
+        }
+    }
+    // 7B: Contiguous (non-SharedKvArena) GPU session: format mismatch rejected AND valid Q4 contiguous hydrate succeeds!
+    {
+        // Format mismatch: non-Q4 (FP16) contiguous target vs Q4 file MUST fail cleanly in on_meta_ready!
+        qsa_set_kv_q4(false);
+        const uint64_t fp16_bytes = session_bytes(g, max_cells, 8, layer_lo, layer_hi, nullptr);
+        void* dev_fp16 = nullptr;
+        check(cudaMalloc(&dev_fp16, fp16_bytes) == cudaSuccess && dev_fp16 != nullptr, "cudaMalloc ss_fp16");
+        if (dev_fp16) {
+            SessionState ss_fp16{};
+            (void) session_init(g, max_cells, 8, dev_fp16, ss_fp16, layer_lo, layer_hi, nullptr);
+            std::vector<StreamHydrateStageTarget> t_fp16{StreamHydrateStageTarget{&ss_fp16, &g, nullptr, dev}};
+            std::vector<int32_t> o_toks;
+            std::vector<ConversationImageKey> o_imgs;
+            bool o_cvec = false;
+            std::string f_err;
+            check(!conversation_stream_hydrate_v2_to_sessions(
+                      gpu_file.string(), id, t_fp16, o_toks, o_imgs, o_cvec, f_err, limits, ro, 64u << 10, nullptr),
+                  "stream hydrate rejects KV format mismatch (FP16 target vs Q4 file) cleanly");
+            check(!f_err.empty(), "stream hydrate format mismatch reports error message");
+            session_release(ss_fp16);
+            (void) cudaFree(dev_fp16);
+        }
+        qsa_set_kv_q4(true);
+
+        // Matching Q4 contiguous (non-SharedKvArena) target: bounds-checked hydrate succeeds bit-exactly,
+        // and smaller contiguous target (max_cells=512) is rejected cleanly with 0 OOB!
+        const uint64_t q4_contig_bytes = session_bytes(g, max_cells, 8, layer_lo, layer_hi, nullptr);
+        void* dev_contig = nullptr;
+        check(cudaMalloc(&dev_contig, q4_contig_bytes) == cudaSuccess && dev_contig != nullptr, "cudaMalloc ss_contig");
+        if (dev_contig) {
+            SessionState ss_contig{};
+            (void) session_init(g, max_cells, 8, dev_contig, ss_contig, layer_lo, layer_hi, nullptr);
+            check(cudaMemset(ss_contig.gdn_state, 0, sz.gdn) == cudaSuccess, "zero ss_contig GDN");
+            std::vector<StreamHydrateStageTarget> t_contig{StreamHydrateStageTarget{&ss_contig, &g, nullptr, dev}};
+            std::vector<int32_t> o_toks;
+            std::vector<ConversationImageKey> o_imgs;
+            bool o_cvec = false;
+            std::string c_err;
+            const bool c_ok = conversation_stream_hydrate_v2_to_sessions(
+                gpu_file.string(), id, t_contig, o_toks, o_imgs, o_cvec, c_err, limits, ro, 64u << 10, nullptr);
+            if (!c_ok) std::fprintf(stderr, "  [Test 5B] contig hydrate err=%s\n", c_err.c_str());
+            check(c_ok, "stream hydrate succeeds on matching contiguous (non-SharedKvArena) GPU session");
+            std::vector<uint8_t> cgdn(sz.gdn);
+            check(cudaMemcpy(cgdn.data(), ss_contig.gdn_state, sz.gdn, cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "read back ss_contig GDN");
+            check(cgdn == ref_gdn, "contiguous GPU session GDN bit-exact after stream hydrate");
+            session_release(ss_contig);
+            (void) cudaFree(dev_contig);
+        }
+
+        const uint64_t q4_sm_bytes = session_bytes(g, 512, 8, layer_lo, layer_hi, nullptr);
+        void* dev_contig_sm = nullptr;
+        check(cudaMalloc(&dev_contig_sm, q4_sm_bytes) == cudaSuccess && dev_contig_sm != nullptr,
+              "cudaMalloc ss_contig_sm");
+        if (dev_contig_sm) {
+            SessionState ss_contig_sm{};
+            (void) session_init(g, 512, 8, dev_contig_sm, ss_contig_sm, layer_lo, layer_hi, nullptr);
+            std::vector<StreamHydrateStageTarget> t_csm{StreamHydrateStageTarget{&ss_contig_sm, &g, nullptr, dev}};
+            std::vector<int32_t> o_toks;
+            std::vector<ConversationImageKey> o_imgs;
+            bool o_cvec = false;
+            std::string sm_err;
+            check(!conversation_stream_hydrate_v2_to_sessions(
+                      gpu_file.string(), id, t_csm, o_toks, o_imgs, o_cvec, sm_err, limits, ro, 64u << 10, nullptr),
+                  "stream hydrate rejects non-SharedKvArena target with seq_upto > max_cells (0 OOB)");
+            session_release(ss_contig_sm);
+            (void) cudaFree(dev_contig_sm);
+        }
+    }
+
     session_release(ss_dst);
     session_release(ss_frag);
     session_release(ss_src);
@@ -887,10 +1155,10 @@ int main(int argc, char** argv) {
     }
 #ifndef STRATA_Q4_OPT
     (void) cpu_only;
-    std::printf("w6_a1_hot_cache_test: skipped (STRATA_Q4_OPT not defined)\n");
+    std::printf("stream_hydrate_hot_cache_test: skipped (STRATA_Q4_OPT not defined)\n");
     return 0;
 #else
-    const fs::path root = fs::temp_directory_path() / ("strata_w6_a1_test_" + std::to_string(
+    const fs::path root = fs::temp_directory_path() / ("strata_stream_hydrate_test_" + std::to_string(
 #if defined(_WIN32)
         0
 #else
@@ -911,7 +1179,7 @@ int main(int argc, char** argv) {
     }
 
     fs::remove_all(root, ec);
-    std::printf("w6_a1_hot_cache_test: %d checks, %d failed\n", g_checks, g_failures);
+    std::printf("stream_hydrate_hot_cache_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 #endif
 }

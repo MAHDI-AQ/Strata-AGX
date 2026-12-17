@@ -447,6 +447,27 @@ struct SavedConversation {
         }
         for (const auto& s : stage_images) s.wait_all_pending();
     }
+#ifdef STRATA_Q4_OPT
+    /// Recursively verify zero in-flight async GPU->host DMA copies on this image, all kv layers, and all stage_images.
+    bool has_any_pending_dma() const noexcept {
+        if (pending || live_pending) return true;
+        for (const auto& k : kv) {
+            if (k.pending) return true;
+        }
+        for (const auto& s : stage_images) {
+            if (s.has_any_pending_dma()) return true;
+        }
+        return false;
+    }
+    /// Recursively verify zero in-flight NVMe/I/O pins on this image and all stage_images.
+    bool has_any_active_io() const noexcept {
+        if (io_guard && io_guard->io_refcount.load(std::memory_order_acquire) != 0) return true;
+        for (const auto& s : stage_images) {
+            if (s.has_any_active_io()) return true;
+        }
+        return false;
+    }
+#endif
     static uint64_t steady_ms_now() {
         return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -480,6 +501,8 @@ inline bool deduplicate_conversation_against_base(SavedConversation& child,
                                                   const std::shared_ptr<const SavedConversation>& base,
                                                   bool verify_bytes = true) {
     if (!base || child.is_immutable_base || base.get() == &child) return false;
+    if (child.has_any_pending_dma() || child.has_any_active_io()) return false;
+    if (base->has_any_pending_dma() || base->has_any_active_io()) return false;
     if (base->live.ids.empty() || base->live.ids.size() > child.live.ids.size()) return false;
     if (base->geometry != child.geometry || base->layer_lo != child.layer_lo ||
         base->layer_hi != child.layer_hi || base->cvec != child.cvec) return false;
@@ -900,15 +923,18 @@ public:
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
 #ifdef STRATA_Q4_OPT
-        const size_t base_bytes = total_immutable_base_bytes();
-        auto stays = [&](size_t i) {
-            return stays_for(i, /*incoming_is_base=*/false, /*incoming_one_hit_giant=*/false, base_bytes);
-        };
+        {
+            size_t kept = 0, kept_bytes = 0;
+            protected_floor(/*incoming_is_base=*/false, /*incoming_one_hit_giant=*/false, kept, kept_bytes);
+            if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
+                if (kept >= slots_ || kept_bytes > budget_ - held - incoming) { guard_blocked_ = true; return false; }
+            }
+            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) return false;
+        }
 #else
         auto stays = [&](size_t i) {
             return entries_[i]->pinned() || entries_[i]->admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_);
         };
-#endif
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
@@ -926,6 +952,7 @@ public:
                 if (stays(i)) { ++kept; kept_bytes += entries_[i]->bytes(); }
             if (kept >= slots_ || kept_bytes > budget_ - held - incoming) return false;
         }
+#endif
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
         // the ones the cache makes with no pool
         trim_pool(held + incoming);
@@ -972,11 +999,11 @@ public:
         size_t n = 0;
 #ifdef STRATA_Q4_OPT
         if (gdsf_active()) {
-            const size_t base_bytes = total_immutable_base_bytes();
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (!stays_for(i, /*incoming_is_base=*/false, /*incoming_one_hit_giant=*/false, base_bytes))
-                    n += entries_[i]->bytes();
-            return n;
+            size_t kept_slots = 0, kept_bytes = 0;
+            protected_floor(/*incoming_is_base=*/false, /*incoming_one_hit_giant=*/false, kept_slots, kept_bytes);
+            size_t total = 0;
+            for (size_t i = 0; i < entries_.size(); ++i) total += entries_[i]->bytes();
+            return total > kept_bytes ? (total - kept_bytes) : 0;
         }
 #endif
         for (size_t i = 0; i < entries_.size(); ++i)
@@ -1176,7 +1203,6 @@ public:
 
     bool can_admit_beside_fixed(size_t n, size_t held, bool incoming_is_base = false,
                                 bool incoming_one_hit_giant = false) {
-        const size_t base_bytes = total_immutable_base_bytes();
         if (gdsf_active() && incoming_one_hit_giant) {
             const size_t prob_cap = (budget_ * gdsf_probation_pct_) / 100;
             const bool needs_evict = (entries_.size() >= slots_ || bytes() + held + n > budget_);
@@ -1186,10 +1212,7 @@ public:
             }
         }
         size_t kept = 0, kept_bytes = 0;
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (stays_for(i, incoming_is_base, incoming_one_hit_giant, base_bytes)) {
-                ++kept; kept_bytes += entries_[i]->bytes();
-            }
+        protected_floor(incoming_is_base, incoming_one_hit_giant, kept, kept_bytes);
         if (kept >= slots_ || kept_bytes > budget_ - held - n) {
             if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) guard_blocked_ = true;
             if (gdsf_active() && incoming_one_hit_giant) ++gdsf_giant_rejects_;
@@ -1198,7 +1221,8 @@ public:
         return true;
     }
     bool put(SavedConversation&& image, size_t held = 0, uint64_t* serial_out = nullptr) {
-        if (ram_base_dedup_active() && !image.is_immutable_base && !image.base_ref) {
+        if (ram_base_dedup_active() && !image.is_immutable_base && !image.base_ref &&
+            !image.has_any_pending_dma() && !image.has_any_active_io()) {
             try_deduplicate_against_cached_bases(image);
         }
         const size_t n = image.bytes();
@@ -1240,7 +1264,8 @@ public:
     }
     bool put_shared(std::shared_ptr<SavedConversation> ptr, size_t held = 0, uint64_t* serial_out = nullptr) {
         if (!ptr) return false;
-        if (ram_base_dedup_active() && !ptr->is_immutable_base && !ptr->base_ref && !ptr->pending && (!ptr->io_guard || ptr->io_guard->io_refcount.load(std::memory_order_acquire) == 0)) {
+        if (ram_base_dedup_active() && !ptr->is_immutable_base && !ptr->base_ref &&
+            !ptr->has_any_pending_dma() && !ptr->has_any_active_io()) {
             try_deduplicate_against_cached_bases(*ptr);
         }
         const size_t n = ptr->bytes();
@@ -1485,6 +1510,53 @@ private:
         }
         return n;
     }
+    /// Exact protected floor matching stays_for() + select_victim_index() across all evictions:
+    /// guarantees commit_shared_transactional() and make_room() never evict entries and then fail.
+    void protected_floor(bool incoming_is_base, bool incoming_one_hit_giant,
+                         size_t& kept_slots, size_t& kept_bytes) const noexcept {
+        kept_slots = 0;
+        kept_bytes = 0;
+        if (!gdsf_active()) {
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                const auto& e = *entries_[i];
+                if (e.pinned() || e.admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_)) {
+                    ++kept_slots;
+                    kept_bytes += e.bytes();
+                }
+            }
+            return;
+        }
+        size_t fixed_slots = 0;
+        size_t fixed_nonbase_bytes = 0;
+        size_t fixed_base_bytes = 0;
+        size_t unpinned_base_slots = 0;
+        size_t unpinned_base_bytes = 0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = *entries_[i];
+            const size_t eb = e.bytes();
+            const bool strictly_fixed =
+                e.pinned() || e.admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_) ||
+                (incoming_one_hit_giant && (e.is_immutable_base || e.gdsf_hits >= 2u));
+            if (strictly_fixed) {
+                ++fixed_slots;
+                if (e.is_immutable_base) fixed_base_bytes += eb;
+                else fixed_nonbase_bytes += eb;
+            } else if (e.is_immutable_base) {
+                ++unpinned_base_slots;
+                unpinned_base_bytes += eb;
+            }
+        }
+        if (incoming_is_base || incoming_one_hit_giant) {
+            kept_slots = fixed_slots;
+            kept_bytes = fixed_nonbase_bytes + fixed_base_bytes;
+            return;
+        }
+        const size_t base_cap = (budget_ * gdsf_base_partition_pct_) / 100;
+        const size_t base_bytes_total = fixed_base_bytes + unpinned_base_bytes;
+        const size_t protected_base_bytes = std::max(fixed_base_bytes, std::min(base_bytes_total, base_cap));
+        kept_bytes = fixed_nonbase_bytes + protected_base_bytes;
+        kept_slots = (base_bytes_total <= base_cap) ? (fixed_slots + unpinned_base_slots) : fixed_slots;
+    }
     bool stays_for(size_t i, bool incoming_is_base, bool incoming_one_hit_giant, size_t base_bytes_total) const noexcept {
         const auto& e = *entries_[i];
         if (e.pinned() || e.admission_pinned() || (guarded_ != 0 && serials_[i] == guarded_)) return true;
@@ -1555,12 +1627,14 @@ private:
     }
     void try_deduplicate_against_cached_bases(SavedConversation& child) const {
         if (child.is_immutable_base || child.base_ref || child.live.ids.empty()) return;
+        if (child.has_any_pending_dma() || child.has_any_active_io()) return;
         std::shared_ptr<const SavedConversation> best_base;
         size_t best_len = 0;
         if (!child.parent_base_key.empty()) {
             for (size_t i = entries_.size(); i-- > 0;) {
                 const auto& ep = entries_[i];
-                if (ep && ep->is_immutable_base && ep->nvme_key == child.parent_base_key &&
+                if (ep && ep->is_immutable_base && !ep->has_any_pending_dma() && !ep->has_any_active_io() &&
+                    ep->nvme_key == child.parent_base_key &&
                     ep->live.ids.size() <= child.live.ids.size()) {
                     best_base = ep;
                     best_len = ep->live.ids.size();
@@ -1571,7 +1645,7 @@ private:
         if (!best_base) {
             for (size_t i = entries_.size(); i-- > 0;) {
                 const auto& ep = entries_[i];
-                if (!ep || !ep->is_immutable_base) continue;
+                if (!ep || !ep->is_immutable_base || ep->has_any_pending_dma() || ep->has_any_active_io()) continue;
                 const size_t btok = ep->live.ids.size();
                 if (btok <= best_len || btok > child.live.ids.size()) continue;
                 if (ep->geometry != child.geometry || ep->layer_lo != child.layer_lo ||

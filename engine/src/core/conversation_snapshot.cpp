@@ -1102,6 +1102,7 @@ struct SharedKvBulkScatterEngine {
                                int64_t logical_start, uint32_t n_pages, uint32_t page_bytes,
                                cudaStream_t stream, std::string& err) {
         if (n_pages == 0 || page_bytes == 0) return true;
+        ScopedCudaDevice on(dev, false);
         CuFunction fn = nullptr;
         CuLaunchKernelFn launch_fn = nullptr;
         if (!ensure_kernel(dev, fn, launch_fn)) {
@@ -1162,15 +1163,16 @@ bool restore_shared_kv_array_bulk_scatter(const SharedKvBinding& b, int64_t loca
     std::lock_guard<std::mutex> plk(pool.mu);
     uint8_t* hbuf = pool.ensure(arena_dev);
     const size_t host_cap = hbuf ? SharedKvPinnedPool::kSlabBytes : 0;
-    const size_t step_pages = (host_cap >= pb) ? std::min(batch_pages, host_cap / pb) : batch_pages;
+    const bool use_pinned = (hbuf != nullptr && host_cap >= pb);
+    const size_t step_pages = use_pinned ? std::min(batch_pages, host_cap / pb) : batch_pages;
     std::vector<uint8_t> fallback_host;
-    if (!hbuf) fallback_host.resize(step_pages * pb);
+    if (!use_pinned) fallback_host.resize(step_pages * pb);
 
     int64_t page_cur = 0;
     while (page_cur < arr_pages) {
         const size_t np = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(step_pages), arr_pages - page_cur));
         const size_t nb = np * pb;
-        uint8_t* hdst = hbuf ? hbuf : fallback_host.data();
+        uint8_t* hdst = use_pinned ? hbuf : fallback_host.data();
         if (!src_buf.read(hdst, static_cast<size_t>(page_cur) * pb, nb)) {
             error = "conversation snapshot scatter: host read failed";
             return false;
@@ -1590,6 +1592,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * (st.idx_pooled_fp16 ? 2 : 4) : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+#ifdef STRATA_Q4_OPT
+        if (unchanged_tokens == 0 && dst[i]->has_shared_prefix()) dst[i]->clear_shared_prefix();
+#endif
         if (fast_host && i < 4) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
             const bool trace = park_trace_on();
@@ -3143,6 +3148,9 @@ bool conversation_stream_hydrate_v2_to_sessions(
         bool use_scatter = false;
         int64_t n_pages = 0;
         std::vector<SharedKvPageRun> runs;
+        std::vector<std::array<size_t, 5>> main_part_bytes;
+        std::array<size_t, 5> draft_part_bytes{};
+        bool has_validated_draft = false;
         // Partial-page carry buffer per (layer, part) for pages straddling 64 MiB slab boundaries
         struct CarryKey {
             uint32_t layer = 0;
@@ -3257,6 +3265,91 @@ bool conversation_stream_hydrate_v2_to_sessions(
 
         for (size_t s = 0; s < targets.size(); ++s) {
             SessionState& ss = *targets[s].session;
+            const ModelGeometry& g = *targets[s].geom;
+            const auto& sd = descs[s];
+            if (seq_upto < 0 || seq_upto > ss.max_cells) {
+                err = "stream hydrate gpu: token count exceeds session max_cells";
+                return false;
+            }
+            if (ss.qsa_alloc < 0 || (ss.qsa_alloc > 0 && !ss.qsa_states)) {
+                err = "stream hydrate gpu: invalid target session QSA state";
+                return false;
+            }
+            gctx[s].main_part_bytes.assign(static_cast<size_t>(ss.qsa_alloc), std::array<size_t, 5>{});
+            gctx[s].draft_part_bytes = {};
+            gctx[s].has_validated_draft = false;
+
+            auto validate_kv_layer = [&](const stream_hydrate_detail::StageMetaDesc::KvMeta& km,
+                                         const QsaState& qst, bool index,
+                                         std::array<size_t, 5>& out_sizes) -> bool {
+                Layout lay{};
+                if (!layout(qst, g, seq_upto, index, lay, err)) return false;
+                if (!valid(qst, lay, seq_upto, err)) return false;
+                const bool idx_ok = index ? (km.idx_dim == g.idx_key_dim)
+                                          : (km.idx_dim == 0 || km.idx_dim == g.idx_key_dim);
+                if (km.format != lay.format || km.cells != lay.cells || km.heads != g.n_head_kv ||
+                    km.head_dim != g.head_dim || km.page_size != lay.page_size ||
+                    km.pooled_rows != lay.pooled_rows || !idx_ok) {
+                    err = "stream hydrate gpu: incompatible K/V geometry or format";
+                    return false;
+                }
+                const std::array<size_t, 5> expected = {
+                    lay.data, lay.value_data, lay.scales, lay.value_scales, lay.pooled
+                };
+                const auto dsts = pools(qst);
+                for (size_t p = 0; p < 5u; ++p) {
+                    if (km.sizes[p] != expected[p]) {
+                        err = "stream hydrate gpu: invalid K/V payload size";
+                        return false;
+                    }
+                    if (expected[p] > 0) {
+                        if (qst.shared_kv && qst.shared_kv->arena) {
+                            const int arr_idx = (p == 4u) ? kSharedKvIdxPooledArray : static_cast<int>(p);
+                            const size_t pb = qst.shared_kv->arena->array_page_bytes[arr_idx];
+                            if (pb == 0 || (expected[p] % pb) != 0) {
+                                err = "stream hydrate gpu: SharedKvArena page byte mismatch";
+                                return false;
+                            }
+                        } else if (!dsts[p]) {
+                            err = "stream hydrate gpu: missing target K/V state buffer";
+                            return false;
+                        }
+                    }
+                }
+                out_sizes = expected;
+                return true;
+            };
+
+            size_t main_layers_seen = 0;
+            for (size_t idx = 0; idx < sd.kv.size(); ++idx) {
+                const auto& km = sd.kv[idx];
+                if (stream_hydrate_detail::is_draft_kv_meta(sd, idx)) {
+                    if (targets[s].draft != nullptr) {
+                        if (!validate_kv_layer(km, *targets[s].draft, /*index=*/false, gctx[s].draft_part_bytes)) {
+                            return false;
+                        }
+                        gctx[s].has_validated_draft = true;
+                    }
+                    continue;
+                }
+                if (static_cast<int64_t>(idx) >= ss.qsa_alloc) {
+                    err = "stream hydrate gpu: QSA layer count exceeds session qsa_alloc";
+                    return false;
+                }
+                const QsaState& qst = ss.qsa_states[static_cast<size_t>(ss.qsa_ord0) + idx];
+                if (!validate_kv_layer(km, qst, /*index=*/true, gctx[s].main_part_bytes[idx])) {
+                    return false;
+                }
+                ++main_layers_seen;
+            }
+            if (main_layers_seen != static_cast<size_t>(ss.qsa_alloc)) {
+                err = "stream hydrate gpu: QSA layer count mismatch between file and session";
+                return false;
+            }
+        }
+
+        for (size_t s = 0; s < targets.size(); ++s) {
+            SessionState& ss = *targets[s].session;
             if (ss.qsa_alloc > 0) {
                 const QsaState& q0 = ss.qsa_states[static_cast<size_t>(ss.qsa_ord0)];
                 if (q0.shared_kv) {
@@ -3315,7 +3408,11 @@ bool conversation_stream_hydrate_v2_to_sessions(
         if (ctx.use_scatter && b.dev_page_table != nullptr && clamped_pages > 1) {
             const size_t total_b = static_cast<size_t>(clamped_pages) * pb;
             if (ensure_dev_scratch(ctx, total_b)) {
-                const size_t max_pages = std::max<size_t>(1, ctx.dev_scratch_bytes / pb);
+                if (ctx.dev_scratch_bytes < pb) {
+                    err = "stream hydrate gpu: device scratch smaller than K/V page size";
+                    return false;
+                }
+                const size_t max_pages = ctx.dev_scratch_bytes / pb;
                 uint64_t done = 0;
                 while (done < clamped_pages) {
                     const uint64_t batch_p = std::min<uint64_t>(max_pages, clamped_pages - done);
@@ -3394,6 +3491,10 @@ bool conversation_stream_hydrate_v2_to_sessions(
 
             // Complete any partial page carried over from the previous slab edge
             if (carry.active) {
+                if (cur_off != carry.page_idx * static_cast<uint64_t>(pb) + carry.buf.size()) {
+                    err = "stream hydrate gpu: non-contiguous partial-page carry offset";
+                    return false;
+                }
                 const size_t need = pb - carry.buf.size();
                 const size_t take = std::min(rem, need);
                 carry.buf.insert(carry.buf.end(), cur_ptr, cur_ptr + take);
@@ -3460,8 +3561,22 @@ bool conversation_stream_hydrate_v2_to_sessions(
         }
 
         // Non-SharedKvArena layer (contiguous VRAM or host-mapped MTP draft)
+        if (part >= 5u) {
+            err = "stream hydrate gpu: invalid K/V part index";
+            return false;
+        }
+        const size_t dst_bytes = is_draft
+            ? (gctx[s].has_validated_draft ? gctx[s].draft_part_bytes[part] : size_t(0))
+            : (l < gctx[s].main_part_bytes.size() ? gctx[s].main_part_bytes[l][part] : size_t(0));
+        if (logical_off > dst_bytes || len > dst_bytes - static_cast<size_t>(logical_off)) {
+            err = "stream hydrate gpu: K/V slice write out of bounds";
+            return false;
+        }
         const auto dsts = pools(*qst);
-        if (part >= dsts.size() || !dsts[part]) return true;
+        if (part >= dsts.size() || !dsts[part]) {
+            err = "stream hydrate gpu: missing target K/V buffer";
+            return false;
+        }
         const bool dst_is_host = (qst->kv_mode != 0 && qst->host.present() && part < 4u);
         if (dst_is_host) {
             std::memcpy(static_cast<uint8_t*>(dsts[part]) + logical_off, slab_ptr, len);
@@ -3497,6 +3612,12 @@ bool conversation_stream_hydrate_v2_to_sessions(
 
     cb.on_finish = [&](std::string& err) -> bool {
         for (size_t s = 0; s < gctx.size(); ++s) {
+            for (const auto& carry : gctx[s].carries) {
+                if (carry.active) {
+                    err = "stream hydrate gpu: trailing partial-page bytes left in carry buffer";
+                    return false;
+                }
+            }
             ScopedCudaDevice on(gctx[s].dev, false);
             const cudaError_t sy = cudaStreamSynchronize(gctx[s].restore_stream);
             if (sy != cudaSuccess) {
