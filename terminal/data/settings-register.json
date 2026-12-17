@@ -100587,6 +100587,27 @@
    "where": {
     "terminal/serve/server.py": "STRATA_VISION_IDLE_S"
    }
+  },
+  {
+   "name": "STRATA_HTTP_TCP_NODELAY",
+   "kind": "env",
+   "family": "serve",
+   "status": "rollback",
+   "note": "On by default (1); set to 0 to disable TCP_NODELAY (disable_nagle_algorithm) on HTTP and SSE server sockets.",
+   "where": {
+    "terminal/serve/server.py": "STRATA_HTTP_TCP_NODELAY",
+    "terminal/serve/server_parts/http_api.py": "STRATA_HTTP_TCP_NODELAY"
+   }
+  },
+  {
+   "name": "STRATA_SSE_KEEPALIVE_S",
+   "kind": "env",
+   "family": "serve",
+   "status": "opt-in",
+   "note": "Opt-in interval in seconds to emit SSE keepalive comment heartbeats while a streaming request waits in queue or runs a long prefill (default 0, disabled).",
+   "where": {
+    "terminal/serve/server.py": "STRATA_SSE_KEEPALIVE_S"
+   }
   }
  ]
 }

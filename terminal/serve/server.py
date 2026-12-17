@@ -525,6 +525,7 @@ from serve.session_router import (  # noqa: E402
     canonicalize_tools as _canonicalize_tools,
     extract_base_prefix as _extract_base_prefix,
     record_turn_lineage as _record_turn_lineage,
+    request_hash_scope as _request_hash_scope,
     resolve_and_acquire_session as _resolve_and_acquire_session,
 )
 
@@ -632,6 +633,84 @@ def _admit_interleave_aged_on() -> bool:
     if "STRATA_ADMIT_INTERLEAVE_AGED" in os.environ:
         return os.environ["STRATA_ADMIT_INTERLEAVE_AGED"].strip() == "1"
     return bool(ADMIT_INTERLEAVE_AGED)
+
+
+def _hrrn_affinity_on() -> bool:
+    return (
+        os.environ.get("STRATA_HRRN_AFFINITY", "0").strip() == "1"
+        or os.environ.get("STRATA_MERKLE_CACHE", "0").strip() == "1"
+    )
+
+
+def _sse_keepalive_s() -> float:
+    """Opt-in SSE `: keepalive\n\n` comment heartbeat interval in seconds (`STRATA_SSE_KEEPALIVE_S`, default 0)."""
+    raw = os.environ.get("STRATA_SSE_KEEPALIVE_S", "0").strip()
+    if not raw or raw == "0":
+        return 0.0
+    try:
+        val = float(raw)
+    except ValueError:
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return max(0.05, val)
+
+
+class _SseKeepalivePump:
+    """Opt-in background SSE `: keepalive\n\n` emitter (`STRATA_SSE_KEEPALIVE_S > 0`).
+
+    Emits an SSE comment heartbeat every `interval_s` seconds while a stream waits in queue
+    or runs a long cold prefill so upstream proxies/tunnels never hit idle read timeouts.
+    """
+
+    def __init__(self, interval_s: float, ensure_sse, wfile, cancel: threading.Event, on_disconnect):
+        self.interval_s = float(interval_s)
+        self.lock = threading.Lock()
+        self._ensure_sse = ensure_sse
+        self._wfile = wfile
+        self._cancel = cancel
+        self._on_disconnect = on_disconnect
+        self._stop = threading.Event()
+        self._last_tx = time.monotonic()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> "_SseKeepalivePump":
+        self._last_tx = time.monotonic()
+        t = threading.Thread(target=self._run, daemon=True, name="strata-sse-keepalive")
+        self._thread = t
+        t.start()
+        return self
+
+    def mark_tx(self) -> None:
+        self._last_tx = time.monotonic()
+
+    def stop(self) -> None:
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=max(1.0, min(5.0, self.interval_s * 2.0)))
+
+    def _run(self) -> None:
+        while not self._stop.is_set() and not self._cancel.is_set():
+            elapsed = time.monotonic() - self._last_tx
+            wait = self.interval_s - elapsed
+            if wait > 0.0:
+                if self._stop.wait(timeout=wait):
+                    return
+                continue
+            with self.lock:
+                if self._stop.is_set() or self._cancel.is_set():
+                    return
+                if time.monotonic() - self._last_tx < self.interval_s:
+                    continue
+                try:
+                    self._ensure_sse()
+                    self._wfile.write(b": keepalive\n\n")
+                    self._wfile.flush()
+                    self._last_tx = time.monotonic()
+                except OSError:
+                    self._on_disconnect()
+                    return
 
 def _parse_prep_window_ms_env() -> int:
     raw = (os.environ.get("STRATA_BATCH_ADMIT_PREP_WINDOW_MS") or "").strip().lower()
@@ -3885,6 +3964,42 @@ class StrataEngine:
         l_rem, hit = self._hrrn_lrem_and_hit(e[0], prompt_e, cancel_e)
         return self._hrrn_priority_key(l_rem, e[1], now_ts, hit)
 
+    def _aged_starvation_pick(self, candidates, now: float, l_rem_fn):
+        """Bounded-wait anti-starvation promotion (and optional 1-for-1 interleaving) for HRRN schedulers.
+
+        When ADMIT_MAX_WAIT_S > 0 and at least one candidate has waited >= ADMIT_MAX_WAIT_S,
+        promote aged entries ahead of continuous warm l_rem < 2048 bursts. When
+        STRATA_ADMIT_INTERLEAVE_AGED=1 and an aged heavy turn was just admitted, admit 1
+        waiting non-aged short/warm turn before admitting the next aged heavy turn.
+        Returns None when no candidate has aged past ADMIT_MAX_WAIT_S.
+        """
+        if ADMIT_MAX_WAIT_S <= 0:
+            return None
+        aged = [e for e in candidates if (now - float(e[1])) >= ADMIT_MAX_WAIT_S]
+        if not aged:
+            return None
+
+        def _is_heavy(e) -> bool:
+            if self._entry_is_heavy(e):
+                return True
+            return l_rem_fn(e) >= 2048
+
+        if _admit_interleave_aged_on() and bool(getattr(self, "_last_admitted_aged_heavy", False)):
+            def _is_short(e) -> bool:
+                lr = l_rem_fn(e)
+                if ADMIT_SHORT_FIRST > 0:
+                    return (not self._entry_is_heavy(e)) and lr <= ADMIT_SHORT_FIRST
+                return lr < 2048
+
+            short_waiters = [
+                e for e in candidates
+                if (now - float(e[1])) < ADMIT_MAX_WAIT_S and _is_short(e)
+            ]
+            if short_waiters:
+                return min(short_waiters, key=lambda e: (l_rem_fn(e), float(e[1])))
+
+        return min(aged, key=lambda e: (0 if _is_heavy(e) else 1, float(e[1])))
+
     def _admit_next_fifo(self, fifo_q):
         """Pick the next eligible waiter in deterministic FIFO order (with optional ADMIT_SHORT_FIRST + ADMIT_MAX_WAIT_S).
         Caller holds self.slot_cv."""
@@ -3893,6 +4008,13 @@ class StrataEngine:
         if not eligible:
             return None
         if _qwen4_sched_hrrn_lrem_on():
+            rescued = self._aged_starvation_pick(
+                eligible,
+                now,
+                lambda e: self._hrrn_lrem_and_hit(e[0], e[3] if len(e) > 3 else None, e[4] if len(e) > 4 else None)[0],
+            )
+            if rescued is not None:
+                return rescued
             return min(eligible, key=lambda e: self._hrrn_entry_key(e, now))
         if ADMIT_SHORT_FIRST > 0:
             oldest = eligible[0]
@@ -4765,7 +4887,7 @@ class StrataEngine:
                     if got:
                         break
                 else:
-                    order_active = ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on()
+                    order_active = ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on()
                     with self.slot_cv:
                         turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
                         if turn and new and order_active:
@@ -4783,12 +4905,18 @@ class StrataEngine:
                             if deadline is not None and time.monotonic() >= deadline:
                                 self.ctl.release()
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                            if new and ADMIT_SHORT_FIRST > 0 and _admit_interleave_aged_on():
+                            if new and order_active and _admit_interleave_aged_on():
+                                l_rem_entry = self._hrrn_lrem_and_hit(
+                                    entry[0],
+                                    entry[3] if len(entry) > 3 else None,
+                                    entry[4] if len(entry) > 4 else None,
+                                )[0]
+                                is_heavy_entry = self._entry_is_heavy(entry) or (ADMIT_SHORT_FIRST <= 0 and l_rem_entry >= 2048)
                                 with self.slot_cv:
                                     self._last_admitted_aged_heavy = (
                                         ADMIT_MAX_WAIT_S > 0
                                         and (time.monotonic() - entry[1]) >= ADMIT_MAX_WAIT_S
-                                        and self._entry_is_heavy(entry)
+                                        and is_heavy_entry
                                     )
                             break
                         self.ctl.release()                  # it died (or is being restarted) while this one was getting
@@ -4799,7 +4927,7 @@ class StrataEngine:
                             # notification sent in between is gone.  Read it again under the lock and only wait when this
                             # request still has to.
                             eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                            if eligible and new and (ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on()):
+                            if eligible and new and order_active:
                                 eligible = self._admit_next() is entry
                             if not eligible or not self.alive():
                                 self.slot_cv.wait(timeout=min(0.5, max(0, left)))
@@ -4894,7 +5022,7 @@ class StrataEngine:
     def _ticket_can_lead(self, ticket) -> bool:
         """Under ADMIT_SHORT_FIRST or STRATA_QWEN4_SCHED_HRRN_LREM, a ticket must not preempt a higher-priority
         serial request already selected by _admit_next() without an active admit ticket."""
-        hrrn_on = _qwen4_sched_hrrn_lrem_on()
+        hrrn_on = _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on()
         if not hrrn_on and ADMIT_SHORT_FIRST <= 0:
             return True
         with self.slot_cv:
@@ -4937,12 +5065,15 @@ class StrataEngine:
         if not ordered:
             return None
         if _qwen4_sched_hrrn_lrem_on():
+            rescued = self._aged_starvation_pick(
+                ordered,
+                now,
+                lambda e: self._hrrn_lrem_and_hit(e[0], e[3] if len(e) > 3 else None, e[4] if len(e) > 4 else None)[0],
+            )
+            if rescued is not None:
+                return rescued
             return min(ordered, key=lambda e: self._hrrn_entry_key(e, now))
-        hrrn_on = (
-            os.environ.get("STRATA_HRRN_AFFINITY", "0").strip() == "1"
-            or os.environ.get("STRATA_MERKLE_CACHE", "0").strip() == "1"
-        )
-        if hrrn_on:
+        if _hrrn_affinity_on():
             try:
                 max_cold = max(1, int(os.environ.get("STRATA_MAX_CONCURRENT_COLD_PREFILLS", "2")))
             except ValueError:
@@ -4974,10 +5105,14 @@ class StrataEngine:
                 if warm_only:
                     candidates = warm_only
 
+            rescued = self._aged_starvation_pick(candidates, now, _l_rem)
+            if rescued is not None:
+                return rescued
+
             def _hrrn_key(entry):
                 l_rem = _l_rem(entry)
                 wait_s = max(0.0, now - float(entry[1]))
-                service_s = max(0.01, float(l_rem) / 4000.0)
+                service_s = max(0.015, float(l_rem) / 35000.0)
                 hrrn = (wait_s + service_s) / service_s
                 # Prefer warm/cached turns and highest HRRN score (negative for min()).
                 return (0 if l_rem < 2048 else 1, -hrrn, l_rem, float(entry[1]))
@@ -12341,10 +12476,12 @@ def body_limit() -> int:
 
 def make_handler(svc: Service):
     _http_keepalive = os.environ.get("STRATA_HTTP_KEEPALIVE", "0") == "1"
+    _tcp_nodelay = os.environ.get("STRATA_HTTP_TCP_NODELAY", "1").strip() != "0"
 
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
         protocol_version = "HTTP/1.1" if _http_keepalive else "HTTP/1.0"   # opt-in keep-alive for JSON; SSE still closes
+        disable_nagle_algorithm = _tcp_nodelay
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -12352,12 +12489,29 @@ def make_handler(svc: Service):
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
 
+        def setup(self):
+            # StreamRequestHandler.setup() initializes self.connection = self.request and calls
+            # setsockopt without catching OSError when disable_nagle_algorithm is True. Keep the
+            # class attribute intact for introspection, run super().setup() first, then apply
+            # TCP_NODELAY safely so mock/non-TCP sockets never raise OSError.
+            self.disable_nagle_algorithm = False
+            try:
+                super().setup()
+            finally:
+                del self.disable_nagle_algorithm
+            if self.disable_nagle_algorithm:
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
         def log_message(self, fmt, *args):
             pass
 
         def handle_one_request(self):
             self.answer_started = False
-            super().handle_one_request()
+            with _request_hash_scope():
+                super().handle_one_request()
             self._drain_body()
 
         def send_response(self, code, message=None):
@@ -13987,14 +14141,17 @@ def make_handler(svc: Service):
                             has_tools = True
                             for tc in delta["tool_calls"]:
                                 idx = tc.get("index", 0)
-                                slot_tc = stream_calls.setdefault(idx, {"id": tc.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}})
+                                slot_tc = stream_calls.setdefault(
+                                    idx,
+                                    {"id": tc.get("id", ""), "type": "function", "function": {"_name_parts": [], "_arg_parts": []}},
+                                )
                                 if tc.get("id"):
                                     slot_tc["id"] = tc["id"]
                                 fn = tc.get("function") or {}
                                 if fn.get("name"):
-                                    slot_tc["function"]["name"] += fn["name"]
+                                    slot_tc["function"]["_name_parts"].append(fn["name"])
                                 if fn.get("arguments"):
-                                    slot_tc["function"]["arguments"] += fn["arguments"]
+                                    slot_tc["function"]["_arg_parts"].append(fn["arguments"])
                     if split_usage and ch.get("usage") is not None:
                         head = {k: v for k, v in ch.items() if k not in ("usage", "strata_cache")}
                         tail = {"id": ch["id"], "object": ch["object"], "created": ch["created"], "model": ch["model"],
@@ -14029,23 +14186,43 @@ def make_handler(svc: Service):
                             _emit_openai_chunk(pc)
                         pending_chunks.clear()
 
+                ka_s = _sse_keepalive_s()
+                ka_pump = None
+                if ka_s > 0.0:
+                    def _openai_ka_disc():
+                        self._note(outcome="disconnected")
+                        svc.note_client_disconnect(cancel)
+                    ka_pump = _SseKeepalivePump(ka_s, _ensure_openai_sse, self.wfile, cancel, _openai_ka_disc).start()
                 try:
-                    for c in chunks:
-                        if c is None:
-                            if not sse_started:
-                                if time.monotonic() - stream_wait_start < 15.0:
-                                    continue
-                                _ensure_openai_sse()
-                            self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
-                        else:
-                            if not sse_started:
-                                if not getattr(cancel, "_strata_prefill_done", False) and "strata_cache" not in c and "prompt_progress" not in c:
-                                    pending_chunks.append(c)
-                                    continue
-                                _ensure_openai_sse(c)
-                            _emit_openai_chunk(c)
-                        if c is None or not getattr(cancel, "_strata_burst_pending", False):
-                            self.wfile.flush()
+                    try:
+                        for c in chunks:
+                            if ka_pump is not None:
+                                ka_pump.lock.acquire()
+                            try:
+                                if c is None:
+                                    if not sse_started:
+                                        wait_thresh = min(15.0, ka_s) if ka_s > 0.0 else 15.0
+                                        if time.monotonic() - stream_wait_start < wait_thresh:
+                                            continue
+                                        _ensure_openai_sse()
+                                    self.wfile.write(b": keepalive\n\n" if ka_s > 0.0 else b": keep-alive\n\n")
+                                else:
+                                    if not sse_started:
+                                        if not getattr(cancel, "_strata_prefill_done", False) and "strata_cache" not in c and "prompt_progress" not in c:
+                                            pending_chunks.append(c)
+                                            continue
+                                        _ensure_openai_sse(c)
+                                    _emit_openai_chunk(c)
+                                if c is None or not getattr(cancel, "_strata_burst_pending", False):
+                                    self.wfile.flush()
+                                    if ka_pump is not None:
+                                        ka_pump.mark_tx()
+                            finally:
+                                if ka_pump is not None:
+                                    ka_pump.lock.release()
+                    finally:
+                        if ka_pump is not None:
+                            ka_pump.stop()
                     _ensure_openai_sse()
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
@@ -14084,7 +14261,17 @@ def make_handler(svc: Service):
                         if stream_reasoning:
                             asst_msg["reasoning_content"] = "".join(stream_reasoning)
                         if stream_calls:
-                            asst_msg["tool_calls"] = [stream_calls[k] for k in sorted(stream_calls)]
+                            asst_msg["tool_calls"] = [
+                                {
+                                    "id": tc["id"],
+                                    "type": tc["type"],
+                                    "function": {
+                                        "name": "".join(tc["function"]["_name_parts"]),
+                                        "arguments": "".join(tc["function"]["_arg_parts"]),
+                                    },
+                                }
+                                for _k, tc in sorted(stream_calls.items())
+                            ]
                         try:
                             _record_turn_lineage(
                                 svc, self.headers, sres,
@@ -14126,7 +14313,7 @@ def make_handler(svc: Service):
             try:
                 for e in events:
                     self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                                     _json_dumps_bytes(e) + b"\n\n")
                     self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -14285,7 +14472,7 @@ def make_handler(svc: Service):
 
                 def send(e):
                     self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                                     _json_dumps_bytes(e) + b"\n\n")
 
                 def _ensure_resp_sse(ev_hint: dict | None = None) -> None:
                     nonlocal sse_started
@@ -14312,32 +14499,54 @@ def make_handler(svc: Service):
                         pending_events.clear()
 
                 final_resp_obj = None
+                ka_s = _sse_keepalive_s()
+                ka_pump = None
+                if ka_s > 0.0:
+                    def _resp_ka_disc():
+                        self._note(outcome="disconnected")
+                        svc.note_client_disconnect(cancel)
+                    ka_pump = _SseKeepalivePump(ka_s, _ensure_resp_sse, self.wfile, cancel, _resp_ka_disc).start()
                 try:
-                    for e in items:
-                        if e is None:
-                            # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
-                            # prompt is read, a response.in_progress every 15 s tells it the server is still working
-                            if not sse_started:
-                                if time.monotonic() - last < 15:
-                                    continue
-                                _ensure_resp_sse()
-                            if time.monotonic() - last >= 15:
-                                send(asm.in_progress())
-                                last = time.monotonic()
-                            else:
-                                self.wfile.write(b": keep-alive\n\n")
-                        else:
-                            if not sse_started:
-                                if not getattr(cancel, "_strata_prefill_done", False) and e.get("type") not in ("response.completed", "response.incomplete", "response.failed"):
-                                    pending_events.append(e)
-                                    continue
-                                _ensure_resp_sse(e)
-                            if e.get("type") in ("response.completed", "response.incomplete"):
-                                final_resp_obj = e.get("response")
-                            send(e)
-                            last = time.monotonic()
-                        self.wfile.flush()
+                    try:
+                        for e in items:
+                            if ka_pump is not None:
+                                ka_pump.lock.acquire()
+                            try:
+                                if e is None:
+                                    # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
+                                    # prompt is read, a response.in_progress every 15 s tells it the server is still working
+                                    if not sse_started:
+                                        wait_thresh = min(15.0, ka_s) if ka_s > 0.0 else 15.0
+                                        if time.monotonic() - last < wait_thresh:
+                                            continue
+                                        _ensure_resp_sse()
+                                    if time.monotonic() - last >= 15:
+                                        send(asm.in_progress())
+                                        last = time.monotonic()
+                                    else:
+                                        self.wfile.write(b": keepalive\n\n" if ka_s > 0.0 else b": keep-alive\n\n")
+                                else:
+                                    if not sse_started:
+                                        if not getattr(cancel, "_strata_prefill_done", False) and e.get("type") not in ("response.completed", "response.incomplete", "response.failed"):
+                                            pending_events.append(e)
+                                            continue
+                                        _ensure_resp_sse(e)
+                                    if e.get("type") in ("response.completed", "response.incomplete"):
+                                        final_resp_obj = e.get("response")
+                                    send(e)
+                                    last = time.monotonic()
+                                if e is None or not getattr(cancel, "_strata_burst_pending", False):
+                                    self.wfile.flush()
+                                    if ka_pump is not None:
+                                        ka_pump.mark_tx()
+                            finally:
+                                if ka_pump is not None:
+                                    ka_pump.lock.release()
+                    finally:
+                        if ka_pump is not None:
+                            ka_pump.stop()
                     _ensure_resp_sse()
+                    self.wfile.flush()
                 except OSError:
                     self._note(outcome="disconnected")
                     svc.note_client_disconnect(cancel)           # client went away: stop the engine
@@ -14790,7 +14999,7 @@ def make_handler(svc: Service):
                     elif name == "message_delta":
                         anth_stop = (e.get("delta") or {}).get("stop_reason")
                     self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                                     _json_dumps_bytes(e) + b"\n\n")
 
                 def _ensure_anth_sse(ev_hint: dict | None = None) -> None:
                     nonlocal sse_started
@@ -14815,24 +15024,46 @@ def make_handler(svc: Service):
                             _emit_anth_item(pname, pe)
                         pending_items.clear()
 
+                ka_s = _sse_keepalive_s()
+                ka_pump = None
+                if ka_s > 0.0:
+                    def _anth_ka_disc():
+                        self._note(outcome="disconnected")
+                        svc.note_client_disconnect(cancel)
+                    ka_pump = _SseKeepalivePump(ka_s, _ensure_anth_sse, self.wfile, cancel, _anth_ka_disc).start()
                 try:
-                    for item in events:
-                        if item is None:
-                            if not sse_started:
-                                if time.monotonic() - stream_wait_start < 15.0:
-                                    continue
-                                _ensure_anth_sse()
-                            self.wfile.write(b": keep-alive\n\n")
-                        else:
-                            name, e = item
-                            if not sse_started:
-                                if not getattr(cancel, "_strata_prefill_done", False) and name not in ("message_delta", "message_stop"):
-                                    pending_items.append((name, e))
-                                    continue
-                                _ensure_anth_sse(e)
-                            _emit_anth_item(name, e)
-                        self.wfile.flush()
+                    try:
+                        for item in events:
+                            if ka_pump is not None:
+                                ka_pump.lock.acquire()
+                            try:
+                                if item is None:
+                                    if not sse_started:
+                                        wait_thresh = min(15.0, ka_s) if ka_s > 0.0 else 15.0
+                                        if time.monotonic() - stream_wait_start < wait_thresh:
+                                            continue
+                                        _ensure_anth_sse()
+                                    self.wfile.write(b": keepalive\n\n" if ka_s > 0.0 else b": keep-alive\n\n")
+                                else:
+                                    name, e = item
+                                    if not sse_started:
+                                        if not getattr(cancel, "_strata_prefill_done", False) and name not in ("message_delta", "message_stop"):
+                                            pending_items.append((name, e))
+                                            continue
+                                        _ensure_anth_sse(e)
+                                    _emit_anth_item(name, e)
+                                if item is None or not getattr(cancel, "_strata_burst_pending", False):
+                                    self.wfile.flush()
+                                    if ka_pump is not None:
+                                        ka_pump.mark_tx()
+                            finally:
+                                if ka_pump is not None:
+                                    ka_pump.lock.release()
+                    finally:
+                        if ka_pump is not None:
+                            ka_pump.stop()
                     _ensure_anth_sse()
+                    self.wfile.flush()
                 except OSError:
                     self._note(outcome="disconnected")
                     svc.note_client_disconnect(cancel)

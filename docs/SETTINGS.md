@@ -1287,7 +1287,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `STRATA_QWEN4_SCHED_HRRN_LREM` | Highest-response-ratio-next (HRRN) remaining-length priority for Qwen4-35B-A3B admission scheduling (default 0). | env | opt-in |
 
 
-## Serve-side scheduling, session, vision & NVMe switches (Terminal) (39)
+## Serve-side scheduling, session, vision & NVMe switches (Terminal) (41)
 
 Environment variables read by the Python serving frontend (`terminal/serve/`). All opt-in switches stay off unless enabled.
 
@@ -1332,4 +1332,6 @@ Environment variables read by the Python serving frontend (`terminal/serve/`). A
 | `STRATA_UNIFIED_SESSION_LEASE` | Route Chat Completions and Responses API traffic through the unified session lease manager (default 0). | env | opt-in |
 | `STRATA_VISION_LAZY` | Load the vision encoder on demand and unload after idle timeout so text-only workloads keep maximum VRAM headroom (default 0). | env | opt-in |
 | `STRATA_VISION_IDLE_S` | Idle timeout in seconds before a lazily loaded vision encoder is unloaded (default 300). | env | opt-in |
+| `STRATA_HTTP_TCP_NODELAY` | On by default (1); set to 0 to disable TCP_NODELAY (disable_nagle_algorithm) on HTTP and SSE server sockets. | env | rollback |
+| `STRATA_SSE_KEEPALIVE_S` | Opt-in interval in seconds to emit SSE keepalive comment heartbeats while a streaming request waits in queue or runs a long prefill (default 0, disabled). | env | opt-in |
 
