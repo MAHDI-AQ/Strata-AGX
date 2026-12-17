@@ -1677,13 +1677,395 @@ def extract_session_id(headers, req: dict | None = None, messages: list[dict] | 
     return sid
 
 
-def maybe_acquire_session_lease(svc, session_id: str, cancel: threading.Event, finish_reason: str | None, has_tools: bool):
+def _cache_telemetry_on() -> bool:
+    """Opt-in 2026 OpenAI/Anthropic prompt cache write/tier/TTL telemetry & headers (default 0)."""
+    return os.environ.get("STRATA_CACHE_TELEMETRY", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+_CACHE_TTL_MAP: dict[str, float] = {
+    "5m": 300.0,
+    "10m": 600.0,
+    "30m": 1800.0,
+    "1h": 3600.0,
+    "12h": 43200.0,
+    "24h": 86400.0,
+    "in_memory": 600.0,
+}
+
+
+def _parse_cache_ttl(raw) -> tuple[str | None, float | None]:
+    if raw is None or isinstance(raw, bool):
+        return None, None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val > 0:
+            return f"{int(val)}s", val
+        return None, None
+    s = str(raw).strip().lower()
+    if not s:
+        return None, None
+    if s in _CACHE_TTL_MAP:
+        return s, _CACHE_TTL_MAP[s]
+    if s.endswith("m") and s[:-1].isdigit():
+        return s, float(int(s[:-1]) * 60)
+    if s.endswith("h") and s[:-1].isdigit():
+        return s, float(int(s[:-1]) * 3600)
+    if s.endswith("s") and s[:-1].isdigit():
+        return s, float(int(s[:-1]))
+    return None, None
+
+
+def _extract_anthropic_cache_control_ttl(req: dict) -> tuple[str | None, float | None]:
+    """Scan Anthropic system/messages/tools blocks for cache_control.ttl ('5m' | '1h'), picking the longest."""
+    best_label: str | None = None
+    best_sec: float | None = None
+
+    def _consider(cc):
+        nonlocal best_label, best_sec
+        if isinstance(cc, dict) and cc.get("ttl") is not None:
+            lbl, sec = _parse_cache_ttl(cc.get("ttl"))
+            if sec is not None and (best_sec is None or sec > best_sec):
+                best_label, best_sec = lbl, sec
+
+    sys_val = req.get("system")
+    if isinstance(sys_val, list):
+        for blk in sys_val:
+            if isinstance(blk, dict):
+                _consider(blk.get("cache_control"))
+    for msg in req.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict):
+                    _consider(blk.get("cache_control"))
+    for tool in req.get("tools") or []:
+        if isinstance(tool, dict):
+            _consider(tool.get("cache_control"))
+    return best_label, best_sec
+
+
+def _parse_cache_control_options(req: dict | None, api: str = "openai") -> dict:
+    """Parse 2026 prompt_cache_retention, prompt_cache_options, and Anthropic cache_control.ttl safely."""
+    out = {
+        "retention": None,
+        "ttl_label": None,
+        "ttl_seconds": None,
+        "mode": None,
+        "prewarm": False,
+        "anthropic_ttl_label": None,
+    }
+    if not isinstance(req, dict):
+        return out
+    ret = req.get("prompt_cache_retention")
+    if isinstance(ret, str) and ret.strip():
+        ret_l = ret.strip().lower()
+        out["retention"] = ret_l
+        lbl, sec = _parse_cache_ttl(ret_l)
+        if sec is not None:
+            out["ttl_label"] = "12h" if ret_l == "24h" else ("30m" if ret_l == "in_memory" else lbl)
+            out["ttl_seconds"] = sec
+    opts = req.get("prompt_cache_options")
+    if isinstance(opts, dict):
+        if isinstance(opts.get("mode"), str) and opts["mode"].strip():
+            out["mode"] = opts["mode"].strip().lower()
+        if opts.get("prewarm") is True:
+            out["prewarm"] = True
+        if opts.get("ttl") is not None:
+            lbl, sec = _parse_cache_ttl(opts.get("ttl"))
+            if sec is not None:
+                out["ttl_label"] = lbl
+                out["ttl_seconds"] = sec
+    if api == "anthropic":
+        albl, asec = _extract_anthropic_cache_control_ttl(req)
+        if asec is not None:
+            out["anthropic_ttl_label"] = albl
+            if out["ttl_seconds"] is None or asec > out["ttl_seconds"]:
+                out["ttl_label"] = albl
+                out["ttl_seconds"] = asec
+    return out
+
+
+_SERVICE_TIER_TO_PRIO: dict[str, str] = {
+    "priority": "high",
+    "flex": "background",
+    "default": "interactive",
+    "auto": "interactive",
+}
+
+
+def _resolve_request_priority(headers, req: dict | None) -> tuple[str, str | None]:
+    """Map X-Priority header (wins when explicit) or OpenAI service_tier into internal _prio."""
+    explicit = ""
+    if headers is not None:
+        explicit = (headers.get("X-Priority") or "").strip().lower()
+    st_raw = req.get("service_tier") if isinstance(req, dict) else None
+    st = st_raw.strip().lower() if isinstance(st_raw, str) and st_raw.strip() else None
+    if explicit:
+        return explicit, st
+    if st in _SERVICE_TIER_TO_PRIO:
+        return _SERVICE_TIER_TO_PRIO[st], st
+    return "interactive", st
+
+
+def _snapshot_pre_cache_state(svc, sid: str, cancel: threading.Event | None) -> None:
+    """Capture pre-request session lease tier/expiry on cancel before generation or lease renewal."""
+    if cancel is None or not _cache_telemetry_on():
+        return
+    if not sid or not hasattr(svc, "session_leases"):
+        return
+    try:
+        lease = svc.session_leases.get_lease(sid)
+        tier, _ = svc.session_leases.get_session_tier(sid)
+        if lease is not None:
+            setattr(cancel, "_strata_pre_lease", dict(lease))
+        if tier and tier != "not_cached":
+            setattr(cancel, "_strata_pre_cache_tier", tier)
+    except Exception:
+        pass
+
+
+def _build_cache_telemetry(
+    svc,
+    req: dict | None,
+    cancel: threading.Event | None,
+    prompt_tokens: int,
+    reused: int,
+    *,
+    timings: dict | None = None,
+    lease: dict | None = None,
+    api: str = "openai",
+    pre_stream: bool = False,
+) -> dict:
+    """Compute 2026 cache write, tier, status, and TTL telemetry from existing runtime state."""
+    opts = _parse_cache_control_options(req, api=api)
+    now = time.time()
+    pt = max(0, int(prompt_tokens or 0))
+    cached = max(0, min(int(reused or 0), pt))
+    mode = opts.get("mode")
+    sid = ""
+    if cancel is not None:
+        sid = str(getattr(cancel, "_strata_session_id", "") or "")
+    if not sid and isinstance(req, dict):
+        sid = str(req.get("_session_id") or "")
+
+    pre_lease = getattr(cancel, "_strata_pre_lease", None) if cancel is not None else None
+    pre_tier = str(getattr(cancel, "_strata_pre_cache_tier", "") or "") if cancel is not None else ""
+    if lease is None and sid and hasattr(svc, "session_leases"):
+        try:
+            lease = svc.session_leases.get_lease(sid)
+        except Exception:
+            lease = None
+
+    # Resolve cache tier
+    base_cloned = int(getattr(cancel, "_strata_base_cloned_tokens", 0) or 0) if cancel is not None else 0
+    merkle_toks = int(getattr(cancel, "_strata_merkle_cached_tokens", 0) or 0) if cancel is not None else 0
+    nvme_toks = int(getattr(cancel, "_strata_nvme_hydrated_tokens", 0) or 0) if cancel is not None else 0
+    ram_hit = bool(getattr(cancel, "_strata_tier2_ram_hit", False)) if cancel is not None else False
+    has_base_key = bool(getattr(cancel, "_strata_base_key", "")) if cancel is not None else False
+    is_turn1 = bool(getattr(cancel, "_strata_is_turn1", False)) if cancel is not None else False
+
+    if mode == "bypass":
+        tier = "none"
+        status = "bypass"
+    elif pre_stream:
+        if base_cloned > 0 or merkle_toks > 0:
+            tier = "baseclone"
+            status = "hit"
+        elif nvme_toks > 0 or pre_tier == "nvme":
+            tier = "nvme"
+            status = "warm"
+        elif ram_hit or pre_tier == "ram":
+            tier = "ram"
+            status = "warm"
+        elif pre_tier == "vram" or (isinstance(pre_lease, dict) and pre_lease.get("tier") == "vram"):
+            tier = "vram"
+            status = "hit"
+        else:
+            tier = "none"
+            status = "cold"
+    else:
+        if cached <= 0 and nvme_toks <= 0 and merkle_toks <= 0 and base_cloned <= 0:
+            tier = "none"
+            status = "cold"
+        else:
+            if base_cloned > 0 or merkle_toks > 0 or (has_base_key and is_turn1 and cached > 0):
+                tier = "baseclone"
+            elif nvme_toks > 0 or pre_tier == "nvme":
+                tier = "nvme"
+            elif ram_hit or pre_tier == "ram":
+                tier = "ram"
+            else:
+                tier = "vram"
+            if cached <= 0:
+                status = "warm"
+            elif cached >= pt * 0.5 or (pt > 64 and (pt - cached) <= 64):
+                status = "hit"
+            else:
+                status = "warm"
+
+    cache_write_tokens = 0 if mode == "bypass" else max(0, pt - cached)
+
+    leases_reg = getattr(svc, "session_leases", None)
+    default_vram = int(getattr(leases_reg, "default_ttl", 600) or 600)
+    ram_ttl = int(getattr(leases_reg, "ram_ttl", 1800) or 1800)
+    nvme_persist = _nvme_env_flag("STRATA_NVME_PERSIST", "0")
+    nvme_ttl = 604800 if nvme_persist else (86400 if opts["retention"] == "24h" else 0)
+    hot_ttl = int(opts["ttl_seconds"]) if opts["ttl_seconds"] is not None else default_vram
+
+    active_lease = lease or (pre_lease if pre_stream else None)
+    if isinstance(active_lease, dict) and active_lease.get("expires_at"):
+        exp_f = float(active_lease["expires_at"])
+        ttl_sec = max(0, int(round(exp_f - now)))
+        expires_at = int(round(exp_f))
+    else:
+        ttl_sec = hot_ttl
+        expires_at = int(round(now + hot_ttl))
+    expires_at_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at))
+
+    long_ttl = (
+        nvme_persist
+        or opts["retention"] == "24h"
+        or opts["ttl_label"] in ("12h", "24h")
+        or (opts["ttl_seconds"] is not None and opts["ttl_seconds"] >= 43200.0)
+    )
+    cw_details = (
+        {"ttl_30m_tokens": 0, "ttl_12h_tokens": cache_write_tokens}
+        if long_ttl
+        else {"ttl_30m_tokens": cache_write_tokens, "ttl_12h_tokens": 0}
+    )
+
+    anth_long = (
+        opts.get("anthropic_ttl_label") == "1h"
+        or opts["ttl_label"] in ("1h", "12h", "24h")
+        or (opts["ttl_seconds"] is not None and opts["ttl_seconds"] >= 3600.0)
+    )
+    anth_write = max(0, cache_write_tokens - 1) if cache_write_tokens > 0 else 0
+    anth_cache_creation = (
+        {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": anth_write}
+        if anth_long
+        else {"ephemeral_5m_input_tokens": anth_write, "ephemeral_1h_input_tokens": 0}
+    )
+
+    strata_cache = {
+        "status": status,
+        "tier": tier,
+        "cached_tokens": cached,
+        "cache_write_tokens": cache_write_tokens,
+        "hot_ttl_seconds": hot_ttl,
+        "ram_ttl_seconds": ram_ttl,
+        "nvme_ttl_seconds": nvme_ttl,
+        "ttl_seconds": ttl_sec,
+        "expires_at": expires_at,
+        "expires_at_iso": expires_at_iso,
+    }
+    if sid:
+        strata_cache["session_id"] = sid
+
+    return {
+        "cache_write_tokens": cache_write_tokens,
+        "cache_write_tokens_details": cw_details,
+        "anthropic_cache_creation": anth_cache_creation,
+        "strata_cache": strata_cache,
+    }
+
+
+def _refresh_strata_cache_from_lease(strata_cache: dict | None, lease: dict | None) -> None:
+    """Update strata_cache TTL/expires_at after maybe_acquire_session_lease renews or creates a lease."""
+    if not isinstance(strata_cache, dict) or not isinstance(lease, dict):
+        return
+    exp = lease.get("expires_at")
+    if not exp:
+        return
+    now = time.time()
+    exp_i = int(round(float(exp)))
+    strata_cache["expires_at"] = exp_i
+    strata_cache["expires_at_iso"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exp_i))
+    strata_cache["ttl_seconds"] = max(0, int(round(float(exp) - now)))
+
+
+def _build_cache_headers(strata_cache: dict, timings: dict | None = None) -> dict[str, str]:
+    """Build 2026 X-Strata-Cache-*, X-Cache, and W3C Server-Timing response headers."""
+    status = str(strata_cache.get("status") or "cold")
+    tier = str(strata_cache.get("tier") or "none")
+    ttl_s = int(strata_cache.get("ttl_seconds") or 0)
+    exp_at = int(strata_cache.get("expires_at") or 0)
+    x_cache = "HIT" if status in ("hit", "warm") else "MISS"
+
+    st_parts: list[str] = []
+    if isinstance(timings, dict):
+        if timings.get("prompt_ms") is not None:
+            try:
+                st_parts.append(f"prefill;dur={float(timings['prompt_ms']):.1f}")
+            except (TypeError, ValueError):
+                pass
+        if timings.get("ttft_ms") is not None:
+            try:
+                st_parts.append(f"ttft;dur={float(timings['ttft_ms']):.1f}")
+            except (TypeError, ValueError):
+                pass
+        if timings.get("predicted_ms") is not None:
+            try:
+                st_parts.append(f"decode;dur={float(timings['predicted_ms']):.1f}")
+            except (TypeError, ValueError):
+                pass
+    st_parts.append(f'cache;desc="{status}:{tier}"')
+
+    return {
+        "X-Strata-Cache-Status": status,
+        "X-Strata-Cache-Tier": tier,
+        "X-Strata-Cache-TTL-Seconds": str(ttl_s),
+        "X-Strata-Cache-Expires-At": str(exp_at),
+        "X-Cache": x_cache,
+        "Server-Timing": ", ".join(st_parts),
+    }
+
+
+def _truncate_oldest_non_system(messages: list[dict]) -> list[dict] | None:
+    """Drop the oldest non-system/developer turn (keeping tool call+result pairs clean) while preserving >=1 non-system message."""
+    first_non_sys = None
+    non_sys_count = 0
+    for idx, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("role") not in ("system", "developer"):
+            if first_non_sys is None:
+                first_non_sys = idx
+            non_sys_count += 1
+    if first_non_sys is None or non_sys_count <= 1:
+        return None
+    drop_end = first_non_sys + 1
+    # If dropping an assistant message with tool_calls, also drop its immediately following tool result messages
+    # so the remaining history keeps valid tool-result pairing (never dropping the very last message).
+    if messages[first_non_sys].get("tool_calls"):
+        while drop_end < len(messages) - 1 and messages[drop_end].get("role") == "tool":
+            drop_end += 1
+    # Also sweep any leading orphaned tool messages directly after the drop point.
+    while drop_end < len(messages) - 1 and messages[drop_end].get("role") == "tool":
+        drop_end += 1
+    return messages[:first_non_sys] + messages[drop_end:]
+
+
+def maybe_acquire_session_lease(
+    svc,
+    session_id: str,
+    cancel: threading.Event,
+    finish_reason: str | None,
+    has_tools: bool,
+    req: dict | None = None,
+    api: str = "openai",
+):
     """Registers or renews a VRAM slot lease when a turn completes with tool calls or when session_id is supplied."""
     if getattr(cancel, "_strata_session_release", False):
         return None
+    opts = _parse_cache_control_options(req, api=api) if req is not None else {}
+    if opts.get("mode") == "bypass":
+        return None
     slot = getattr(cancel, "_strata_slot", None)
     if slot is None:
-        return None
+        if _cache_telemetry_on() and not batch_slots_on(getattr(svc, "engine", None)):
+            slot = 0
+        else:
+            return None
     if not (finish_reason == "tool_calls" or has_tools or session_id):
         return None
     if not session_id:
@@ -1700,8 +2082,11 @@ def maybe_acquire_session_lease(svc, session_id: str, cancel: threading.Event, f
     if held_tokens == 0:
         held_tokens = getattr(cancel, "_strata_held_count", 0)
 
-    # Standardize VRAM lease TTL to 10 minutes (600s) across all sessions (Owner mandate 2026-11-12)
+    # Standardize VRAM lease TTL to 10 minutes (600s) unless request explicitly supplies cache retention/TTL
     ttl = 600.0
+    req_ttl = opts.get("ttl_seconds")
+    if req_ttl is not None:
+        ttl = max(60.0, min(float(req_ttl), 86400.0 * 7))
     lease = svc.session_leases.acquire(session_id=session_id, slot=slot, ttl=ttl, held_count=held_tokens, token_ids=token_ids, session_key=getattr(cancel, "_strata_nvme_key", ""))
     return lease
 
@@ -11235,6 +11620,19 @@ class Service:
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
         if cancel is not None:
             setattr(cancel, "_strata_generated_ids", list(raw_ids))
+        if _cache_telemetry_on():
+            if cancel is not None and timings:
+                setattr(cancel, "_strata_last_timings", timings)
+            pt_eff = prompt_total if prompt_total else len(ids)
+            done["cache_info"] = _build_cache_telemetry(
+                self,
+                sampling if isinstance(sampling, dict) else None,
+                cancel,
+                pt_eff,
+                done["reused"],
+                timings=timings,
+                api=str(getattr(cancel, "_strata_api_kind", "openai") or "openai") if cancel is not None else "openai",
+            )
         yield "done", done
 
 
@@ -11419,6 +11817,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came (#211)
+    allow_parallel = req.get("parallel_tool_calls", True) is not False
+    allowed_call_id = None
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
     for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
@@ -11444,17 +11844,29 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield from first()
                 yield with_lp(chunk({"content": ev.text}), "content")
             elif ev.kind == "tool_start":
+                if not allow_parallel:
+                    if allowed_call_id is not None and ev.call.id != allowed_call_id:
+                        continue
+                    allowed_call_id = ev.call.id
                 streamed[ev.call.id] = calls
                 calls += 1
                 yield from first()
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name, "arguments": ""}}]})
             elif ev.kind == "tool_args":
+                if not allow_parallel and ev.call.id != allowed_call_id:
+                    continue
+                if ev.call.id not in streamed:
+                    continue
                 yield from first()
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
             elif ev.kind == "tool_call":
+                if not allow_parallel:
+                    if allowed_call_id is not None and ev.call.id != allowed_call_id:
+                        continue
+                    allowed_call_id = ev.call.id
                 yield from first()
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
@@ -11478,6 +11890,15 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 last["usage"]["completion_tokens_details"]["accepted_prediction_tokens"] = timings["draft_n_accepted"]
             if "draft_n" in timings and "draft_n_accepted" in timings:
                 last["usage"]["completion_tokens_details"]["rejected_prediction_tokens"] = max(0, timings["draft_n"] - timings["draft_n_accepted"])
+            if _cache_telemetry_on():
+                cinfo = x.get("cache_info")
+                if not isinstance(cinfo, dict):
+                    cinfo = _build_cache_telemetry(svc, req, cancel, pt, x.get("reused") or 0, timings=timings, api="openai")
+                last["usage"]["prompt_tokens_details"]["cache_write_tokens"] = cinfo["cache_write_tokens"]
+                last["usage"]["prompt_tokens_details"]["cache_write_tokens_details"] = dict(cinfo["cache_write_tokens_details"])
+                last["strata_cache"] = dict(cinfo["strata_cache"])
+            if isinstance(req.get("service_tier"), str) and req["service_tier"].strip():
+                last["service_tier"] = req["service_tier"].strip()
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             if x.get("rejected_tool_calls"):
@@ -11557,6 +11978,12 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     def close():
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
+    tc_req = req.get("tool_choice")
+    allow_parallel = (
+        req.get("parallel_tool_calls", True) is not False
+        and not (isinstance(tc_req, dict) and tc_req.get("disable_parallel_tool_use") is True)
+    )
+    allowed_call_id = None
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
                            deferred=deferred):
@@ -11566,12 +11993,18 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         if kind == "event":
             ev: Event = x
             if ev.kind == "tool_args":
+                if not allow_parallel and ev.call.id != allowed_call_id:
+                    continue
                 yield "content_block_delta", {"type": "content_block_delta", "index": index,
                                               "delta": {"type": "input_json_delta", "partial_json": ev.text}}
                 continue
             if ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
                 continue
+            if ev.kind in ("tool_start", "tool_call") and not allow_parallel:
+                if allowed_call_id is not None and ev.call.id != allowed_call_id:
+                    continue
+                allowed_call_id = ev.call.id
             want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
             if ev.kind not in ("tool_call", "tool_start") and not ev.text:
                 continue
@@ -11614,6 +12047,24 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             delta_event = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
                            "usage": {"input_tokens": 1, "cache_creation_input_tokens": read_now - 1,
                                      "cache_read_input_tokens": reused, "output_tokens": x["completion_tokens"]}}
+            if _cache_telemetry_on():
+                cinfo = x.get("cache_info")
+                if not isinstance(cinfo, dict):
+                    cinfo = _build_cache_telemetry(svc, req, cancel, whole, reused, timings=x.get("timings"), api="anthropic")
+                opts_a = _parse_cache_control_options(req, api="anthropic")
+                anth_long = (
+                    opts_a.get("anthropic_ttl_label") == "1h"
+                    or opts_a.get("ttl_label") in ("1h", "12h", "24h")
+                    or (opts_a.get("ttl_seconds") is not None and opts_a["ttl_seconds"] >= 3600.0)
+                )
+                cc_write = max(0, read_now - 1)
+                delta_event["usage"]["cache_creation"] = (
+                    {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": cc_write}
+                    if anth_long
+                    else {"ephemeral_5m_input_tokens": cc_write, "ephemeral_1h_input_tokens": 0}
+                )
+                delta_event["usage"]["output_tokens_details"] = {"thinking_tokens": int(x.get("reasoning_tokens") or 0)}
+                delta_event["strata_cache"] = dict(cinfo["strata_cache"])
             if x.get("rejected_tool_calls"):
                 delta_event["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796
             if x.get("unread_tool_markup"):
@@ -11869,6 +12320,12 @@ def make_handler(svc: Service):
             asked = self.headers.get("Access-Control-Request-Headers")
             self.send_header("Access-Control-Allow-Headers",
                              asked or "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta")
+            if _cache_telemetry_on():
+                self.send_header(
+                    "Access-Control-Expose-Headers",
+                    "X-Strata-Cache-Status, X-Strata-Cache-Tier, X-Strata-Cache-TTL-Seconds, "
+                    "X-Strata-Cache-Expires-At, X-Cache, Server-Timing",
+                )
             self.send_header("Access-Control-Max-Age", "600")
 
         def do_OPTIONS(self):
@@ -12382,10 +12839,11 @@ def make_handler(svc: Service):
                              "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
                                               "output_modalities": ["text"]},
                              "supported_parameters": [
-                                 "tools", "tool_choice", "response_format", "guided_json", "guided_choice", "guided_regex", "reasoning_effort",
+                                 "tools", "tool_choice", "parallel_tool_calls", "response_format", "guided_json", "guided_choice", "guided_regex", "reasoning_effort",
                                  "max_tokens", "max_completion_tokens", "temperature", "top_p",
                                  "top_k", "min_p", "presence_penalty", "frequency_penalty",
-                                 "stop", "seed", "stream"
+                                 "stop", "seed", "stream", "service_tier",
+                                 "prompt_cache_key", "prompt_cache_retention", "prompt_cache_options", "truncation"
                              ],
                              "pricing": {"prompt": "0.0", "completion": "0.0", "request": "0.0", "image": "0.0"},
                              "backend": {
@@ -12394,6 +12852,17 @@ def make_handler(svc: Service):
                                  "direct_storage": True,
                                  "mtp_speculative": True
                              }}
+                    if _cache_telemetry_on():
+                        model["cache_telemetry"] = True
+                        nvme_on = _nvme_env_flag("STRATA_NVME_PERSIST", "0")
+                        leases_reg = getattr(svc, "session_leases", None)
+                        model["prompt_caching"] = {
+                            "enabled": True,
+                            "tiers": ["vram", "ram", "nvme"] if nvme_on else ["vram", "ram"],
+                            "hot_ttl_seconds": int(getattr(leases_reg, "default_ttl", 600) or 600),
+                            "ram_ttl_seconds": int(getattr(leases_reg, "ram_ttl", 1800) or 1800),
+                            "nvme_ttl_seconds": 604800 if nvme_on else 0,
+                        }
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                         loaded = True
@@ -12911,12 +13380,14 @@ def make_handler(svc: Service):
                   if shared else "[strata] other apps use their own settings again", flush=True)
             self._json(200, {"shared": bool(shared), "defaults": shared})
 
-        def _sse(self):
+        def _sse(self, headers=None):
             self._note(http_status=200)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
+            for k, v in (headers or {}).items():
+                self.send_header(k, str(v))
             if _http_keepalive:
                 self.send_header("Connection", "close")
                 self.close_connection = True
@@ -13044,8 +13515,8 @@ def make_handler(svc: Service):
                     rf = {"type": "json_schema", "json_schema": {"name": "guided_choice_schema", "schema": {"type": "object", "properties": {"choice": {"type": "string", "enum": choices}}, "required": ["choice"]}, "strict": True}}
                 elif req.get("guided_regex"):
                     rf = {"type": "json_schema", "json_schema": {"name": "guided_regex_schema", "schema": {"type": "object", "properties": {"pattern": {"type": "string", "pattern": req["guided_regex"]}}, "required": ["pattern"]}, "strict": True}}
-            # Tier 7: Priority header logging & session tracking
-            prio = self.headers.get("X-Priority", "interactive").lower()
+            # Tier 7: Priority header logging (with OpenAI service_tier fallback) & session tracking
+            prio, _ = _resolve_request_priority(self.headers, req)
             sid = extract_session_id(self.headers, req, messages)
             self._note(priority=prio)
             req["_prio"] = prio
@@ -13113,12 +13584,17 @@ def make_handler(svc: Service):
                 else:
                     sres = None
                     sid = extract_session_id(self.headers, req, messages)
-                prio = self.headers.get("X-Priority", "interactive").lower()
+                prio, _ = _resolve_request_priority(self.headers, req)
                 req["_prio"] = prio
                 req["_session_id"] = sid
                 if eff_tools is not None:
                     setattr(cancel, "_strata_canonical_tools_id", id(eff_tools))
                 setattr(cancel, "_strata_session_id", sid)
+                setattr(cancel, "_strata_api_kind", "openai")
+                _snapshot_pre_cache_state(svc, sid, cancel)
+                if _cache_telemetry_on() and _parse_cache_control_options(req, api="openai").get("prewarm"):
+                    max_new = 1
+                    req.setdefault("strata_checkpoint", True)
                 if sres is not None:
                     setattr(cancel, "_strata_nvme_key", sres.session_key)
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
@@ -13184,8 +13660,9 @@ def make_handler(svc: Service):
                         prep_guard.release()
                     fr = res["choices"][0].get("finish_reason")
                     has_tools = bool(res["choices"][0]["message"].get("tool_calls"))
+                    lease = None
                     try:
-                        maybe_acquire_session_lease(svc, sid, cancel, fr, has_tools)
+                        lease = maybe_acquire_session_lease(svc, sid, cancel, fr, has_tools, req=req, api="openai")
                     except Exception:
                         logger.warning("_openai non-stream maybe_acquire_session_lease failed", exc_info=True)
                     if sres is not None and sres.session_key:
@@ -13201,13 +13678,22 @@ def make_handler(svc: Service):
                             )
                         except Exception:
                             logger.warning("_openai non-stream _record_turn_lineage failed", exc_info=True)
-                    return self._json(200, res)
+                    resp_headers = None
+                    if _cache_telemetry_on():
+                        if isinstance(res.get("strata_cache"), dict):
+                            _refresh_strata_cache_from_lease(res["strata_cache"], lease)
+                            resp_headers = _build_cache_headers(res["strata_cache"], res.get("timings"))
+                    return self._json(200, res, headers=resp_headers)
                 last_fr = None
                 has_tools = False
                 stream_content: list[str] = []
                 stream_reasoning: list[str] = []
                 stream_calls: dict[int, dict] = {}
-                self._sse()
+                sse_headers = None
+                if _cache_telemetry_on():
+                    pre_ci = _build_cache_telemetry(svc, req, cancel, len(ids), 0, api="openai", pre_stream=True)
+                    sse_headers = _build_cache_headers(pre_ci["strata_cache"])
+                self._sse(headers=sse_headers)
                 # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
                 # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
                 # finish_reason chunk and recounts the tokens itself, too low). Without the option the chunk is unchanged.
@@ -13243,9 +13729,11 @@ def make_handler(svc: Service):
                                         if fn.get("arguments"):
                                             slot_tc["function"]["arguments"] += fn["arguments"]
                             if split_usage and c.get("usage") is not None:
-                                head = {k: v for k, v in c.items() if k != "usage"}
+                                head = {k: v for k, v in c.items() if k not in ("usage", "strata_cache")}
                                 tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                         "choices": [], "usage": c["usage"]}
+                                if "strata_cache" in c:
+                                    tail["strata_cache"] = c["strata_cache"]
                                 for part in (head, tail):
                                     self.wfile.write(b"data: " + _json_dumps_bytes(part) + b"\n\n")
                             else:
@@ -13275,7 +13763,7 @@ def make_handler(svc: Service):
                 finally:
                     prep_guard.release()
                     try:
-                        maybe_acquire_session_lease(svc, sid, cancel, last_fr, has_tools)
+                        maybe_acquire_session_lease(svc, sid, cancel, last_fr, has_tools, req=req, api="openai")
                     except Exception:
                         logger.warning("_openai stream maybe_acquire_session_lease failed", exc_info=True)
                     if sres is not None and sres.session_key and last_fr is not None:
@@ -13389,14 +13877,22 @@ def make_handler(svc: Service):
                 items = self._capture(events(), "responses")
                 def _finish_resp_lease(resp_obj: dict | None):
                     rctx = getattr(cancel, "_strata_resp_ctx", None)
-                    if rctx is None:
-                        return
-                    r_sres, r_msgs, r_tools, r_kw = rctx
                     has_t = bool(asm.called)
                     fr = "tool_calls" if has_t else "stop"
-                    if r_sres.session_id:
+                    lease = None
+                    if rctx is None:
+                        fallback_sid = str(getattr(cancel, "_strata_session_id", "") or req.get("_session_id") or "")
+                        if fallback_sid and _cache_telemetry_on():
+                            try:
+                                lease = maybe_acquire_session_lease(svc, fallback_sid, cancel, fr, has_t, req=req, api="responses")
+                            except Exception:
+                                logger.warning("_responses maybe_acquire_session_lease failed", exc_info=True)
+                        return lease
+                    r_sres, r_msgs, r_tools, r_kw = rctx
+                    eff_sid = r_sres.session_id or str(getattr(cancel, "_strata_session_id", "") or "")
+                    if eff_sid:
                         try:
-                            maybe_acquire_session_lease(svc, r_sres.session_id, cancel, fr, has_t)
+                            lease = maybe_acquire_session_lease(svc, eff_sid, cancel, fr, has_t, req=req, api="responses")
                         except Exception:
                             logger.warning("_responses maybe_acquire_session_lease failed", exc_info=True)
                     if r_sres.session_key and isinstance(resp_obj, dict) and resp_obj.get("status") in ("completed", "incomplete"):
@@ -13436,6 +13932,7 @@ def make_handler(svc: Service):
                             )
                         except Exception:
                             logger.warning("_responses _record_turn_lineage failed", exc_info=True)
+                    return lease
 
                 if not req.get("stream"):
                     try:
@@ -13459,9 +13956,17 @@ def make_handler(svc: Service):
                         return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
                     except ValueError as e:                      # the engine's ERR line
                         return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
-                    _finish_resp_lease(result)
-                    return self._json(200, result)
-                self._sse()
+                    lease = _finish_resp_lease(result)
+                    resp_headers = None
+                    if _cache_telemetry_on() and isinstance(result.get("strata_cache"), dict):
+                        _refresh_strata_cache_from_lease(result["strata_cache"], lease)
+                        resp_headers = _build_cache_headers(result["strata_cache"], result.get("timings"))
+                    return self._json(200, result, headers=resp_headers)
+                sse_headers = None
+                if _cache_telemetry_on():
+                    pre_ci = _build_cache_telemetry(svc, req, cancel, len(ids), 0, api="responses", pre_stream=True)
+                    sse_headers = _build_cache_headers(pre_ci["strata_cache"])
+                self._sse(headers=sse_headers)
                 last = time.monotonic()
 
                 def send(e):
@@ -13525,6 +14030,17 @@ def make_handler(svc: Service):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
+            prio, _ = _resolve_request_priority(self.headers, req)
+            self._note(priority=prio)
+            req = {**req, "_prio": prio}
+            resp_sid = extract_session_id(self.headers, req, messages)
+            if resp_sid:
+                req["_session_id"] = resp_sid
+                if cancel is not None:
+                    setattr(cancel, "_strata_session_id", resp_sid)
+            if cancel is not None:
+                setattr(cancel, "_strata_api_kind", "responses")
+                _snapshot_pre_cache_state(svc, resp_sid, cancel)
             use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
                           or _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"))
             if tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0"):
@@ -13614,17 +14130,49 @@ def make_handler(svc: Service):
                     eng_spec.nvme_maybe_speculative_hydrate(
                         cancel, sres.session_id, sres.session_key, getattr(svc, "nvme_reaper", None)
                     )
+                req_max_out = int(req.get("max_output_tokens") or 0)
+                if _cache_telemetry_on() and _parse_cache_control_options(req, api="responses").get("prewarm"):
+                    req_max_out = 1
+                    req.setdefault("strata_checkpoint", True)
+                auto_truncate = req.get("truncation") == "auto"
                 with svc.admit_preparing(cancel):
                     try:
+                        def _prepare_once(_msgs, _shown):
+                            return svc.prepare(_msgs, _shown, kw, req_max_out, force=force, req=req, cancel=cancel)
                         try:
-                            ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                                  req=req, cancel=cancel)
-                        except ValueError:
-                            if shown is tools:
-                                raise
-                            shown = tools                            # too long with the kept tools: the request as sent
-                            ids, thinking, max_new = svc.prepare(messages, shown, kw, int(req.get("max_output_tokens") or 0), force=force,
-                                                                  req=req, cancel=cancel)
+                            ids, thinking, max_new = _prepare_once(messages, shown)
+                        except ValueError as first_err:
+                            if shown is not tools:
+                                shown = tools                            # too long with the kept tools: the request as sent
+                                try:
+                                    ids, thinking, max_new = _prepare_once(messages, shown)
+                                except ValueError as second_err:
+                                    first_err = second_err
+                                else:
+                                    first_err = None
+                            if first_err is not None:
+                                if auto_truncate and (isinstance(first_err, ContextOverflow) or "context" in str(first_err).lower()):
+                                    cur_msgs = list(messages)
+                                    fitted = None
+                                    while True:
+                                        nxt = _truncate_oldest_non_system(cur_msgs)
+                                        if nxt is None:
+                                            break
+                                        cur_msgs = nxt
+                                        try:
+                                            fitted = _prepare_once(cur_msgs, shown)
+                                            break
+                                        except ValueError as te:
+                                            if isinstance(te, ContextOverflow) or "context" in str(te).lower():
+                                                first_err = te
+                                                continue
+                                            raise
+                                    if fitted is None:
+                                        raise first_err
+                                    messages = cur_msgs
+                                    ids, thinking, max_new = fitted
+                                else:
+                                    raise first_err
                     except BaseException as e:
                         if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
                             eng_spec.nvme_cleanup_speculative_hydrate(cancel)
@@ -13720,12 +14268,17 @@ def make_handler(svc: Service):
                     )
                 if eff_tools is not None:
                     setattr(cancel, "_strata_canonical_tools_id", id(eff_tools))
+                setattr(cancel, "_strata_api_kind", "anthropic")
+                anth_sid = (sres.session_id if (sres is not None and sres.session_id) else "") or extract_session_id(self.headers, req, messages)
+                if anth_sid:
+                    req["_session_id"] = anth_sid
+                    setattr(cancel, "_strata_session_id", anth_sid)
                 if sres is not None and sres.session_id:
-                    setattr(cancel, "_strata_session_id", sres.session_id)
                     setattr(cancel, "_strata_nvme_key", sres.session_key)
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
                     setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
+                _snapshot_pre_cache_state(svc, anth_sid, cancel)
                 self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
                 eng_spec = getattr(svc, "engine", None)
                 if (
@@ -13781,14 +14334,17 @@ def make_handler(svc: Service):
                         res = anthropic_collect(events)
                     finally:
                         anth_guard.release()
-                    if sres is not None and sres.session_id:
-                        sr = res.get("stop_reason")
-                        has_t = (sr == "tool_use")
-                        fr = "tool_calls" if has_t else "stop"
+                    lease = None
+                    sr = res.get("stop_reason")
+                    has_t = (sr == "tool_use")
+                    fr = "tool_calls" if has_t else "stop"
+                    eff_anth_sid = (sres.session_id if (sres is not None and sres.session_id) else "") or anth_sid
+                    if eff_anth_sid and ((sres is not None and sres.session_id) or _cache_telemetry_on()):
                         try:
-                            maybe_acquire_session_lease(svc, sres.session_id, cancel, fr, has_t)
+                            lease = maybe_acquire_session_lease(svc, eff_anth_sid, cancel, fr, has_t, req=req, api="anthropic")
                         except Exception:
                             logger.warning("_anthropic non-stream maybe_acquire_session_lease failed", exc_info=True)
+                    if sres is not None and sres.session_id:
                         asst_txt = []
                         asst_rsn = []
                         asst_calls = []
@@ -13816,8 +14372,16 @@ def make_handler(svc: Service):
                             )
                         except Exception:
                             logger.warning("_anthropic non-stream _record_turn_lineage failed", exc_info=True)
-                    return self._json(200, res)
-                self._sse()
+                    resp_headers = None
+                    if _cache_telemetry_on() and isinstance(res.get("strata_cache"), dict):
+                        _refresh_strata_cache_from_lease(res["strata_cache"], lease)
+                        resp_headers = _build_cache_headers(res["strata_cache"], getattr(cancel, "_strata_last_timings", None))
+                    return self._json(200, res, headers=resp_headers)
+                sse_headers = None
+                if _cache_telemetry_on():
+                    pre_ci = _build_cache_telemetry(svc, req, cancel, len(ids), 0, api="anthropic", pre_stream=True)
+                    sse_headers = _build_cache_headers(pre_ci["strata_cache"])
+                self._sse(headers=sse_headers)
                 anth_stop = None
                 anth_txt: list[str] = []
                 anth_rsn: list[str] = []
@@ -13871,13 +14435,15 @@ def make_handler(svc: Service):
                     self._anthropic_failed(self._stream_crashed(), "api_error")
                 finally:
                     anth_guard.release()
-                    if sres is not None and sres.session_id and anth_stop is not None:
+                    eff_anth_sid = (sres.session_id if (sres is not None and sres.session_id) else "") or anth_sid
+                    if eff_anth_sid and anth_stop is not None and ((sres is not None and sres.session_id) or _cache_telemetry_on()):
                         has_t = (anth_stop == "tool_use")
                         fr = "tool_calls" if has_t else "stop"
                         try:
-                            maybe_acquire_session_lease(svc, sres.session_id, cancel, fr, has_t)
+                            maybe_acquire_session_lease(svc, eff_anth_sid, cancel, fr, has_t, req=req, api="anthropic")
                         except Exception:
                             logger.warning("_anthropic stream maybe_acquire_session_lease failed", exc_info=True)
+                    if sres is not None and sres.session_id and anth_stop is not None:
                         asst_calls = []
                         for idx in sorted(anth_blocks):
                             blk = anth_blocks[idx]

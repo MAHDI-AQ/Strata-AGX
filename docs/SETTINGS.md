@@ -1285,7 +1285,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `STRATA_QWEN4_SCHED_HRRN_LREM` | Highest-response-ratio-next (HRRN) remaining-length priority for Qwen4-35B-A3B admission scheduling (default 0). | env | opt-in |
 
 
-## Serve-side scheduling, session, vision & NVMe switches (Terminal) (36)
+## Serve-side scheduling, session, vision & NVMe switches (Terminal) (37)
 
 Environment variables read by the Python serving frontend (`terminal/serve/`). All opt-in switches stay off unless enabled.
 
@@ -1302,6 +1302,7 @@ Environment variables read by the Python serving frontend (`terminal/serve/`). A
 | `STRATA_BASE_PREFIX_CLONE` | Enable zero-leak shared-prefix cloning across concurrent sessions sharing a common root prompt (default 0). | env | opt-in |
 | `STRATA_BATCH_ADMIT_PREP_WINDOW_MS` | Short coalescing preparation window in milliseconds before dispatching a batch-admit cohort (default 0). | env | opt-in |
 | `STRATA_BINARY_IPC` | Use compact binary token-ID IPC framing between the Python server and the native engine process (default 0). | env | opt-in |
+| `STRATA_CACHE_TELEMETRY` | Emit 2026 prompt cache write/tier/TTL telemetry in usage JSON and X-Strata-Cache-* / Server-Timing HTTP headers, and honor prompt_cache_retention, prompt_cache_options, and Anthropic cache_control.ttl (default 0). | env | opt-in |
 | `STRATA_CANONICAL_TOOLS` | Canonicalize tool-definition ordering and formatting to maximize prompt-prefix cache hit rate (default 0). | env | opt-in |
 | `STRATA_DELTA_ADMIT` | On by default (1); set to 0 to disable delta-token admission accounting for warm multi-turn sessions. | env | rollback |
 | `STRATA_DELTA_ADMIT_TIER2` | Extend delta-token admission accounting to tier-2 (NVMe/host-cached) session resumes (default 0). | env | opt-in |

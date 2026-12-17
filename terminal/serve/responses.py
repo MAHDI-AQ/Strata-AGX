@@ -644,6 +644,9 @@ def check_request(req: dict) -> None:
     reasoning = req.get("reasoning")
     if reasoning is not None and not isinstance(reasoning, dict):
         raise ResponsesError("reasoning must be an object", "reasoning")
+    trunc = req.get("truncation")
+    if trunc is not None and trunc not in ("auto", "disabled"):
+        raise ResponsesError("truncation must be 'auto' or 'disabled'", "truncation")
 
 
 def template_kwargs(req: dict, shared: dict) -> dict:
@@ -669,7 +672,11 @@ class Assembler:
         self.item = None                             # the open output item
         self.json_text = []                          # structured output: the answer, held until it is checked
         self.called = False                          # a tool call was made: this turn is not the final answer
+        self.parallel_tool_calls = (req.get("parallel_tool_calls", True) is not False) or not bool(req.get("tools"))
+        self._allowed_call_id = None                 # enforces parallel_tool_calls=false (at most 1 tool call)
+        self._req = req
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+        trunc = req.get("truncation") if req.get("truncation") in ("auto", "disabled") else "disabled"
         self.response = {
             "id": new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
             "background": False, "error": None, "incomplete_details": None,
@@ -680,8 +687,10 @@ class Assembler:
             "store": False, "temperature": req.get("temperature"),
             "text": req.get("text") if isinstance(req.get("text"), dict) else {"format": {"type": "text"}},
             "tool_choice": req.get("tool_choice", "auto"), "tools": req.get("tools") or [],
-            "top_p": req.get("top_p"), "truncation": "disabled", "usage": None, "user": None,
+            "top_p": req.get("top_p"), "truncation": trunc, "usage": None, "user": None,
             "metadata": req.get("metadata") or {}}
+        if isinstance(req.get("service_tier"), str) and req["service_tier"].strip():
+            self.response["service_tier"] = req["service_tier"].strip()
 
     # --- events
     def event(self, kind, **data) -> dict:
@@ -771,10 +780,16 @@ class Assembler:
             out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text, logprobs=[]))
         elif kind == "tool_start":
+            if not self.parallel_tool_calls:
+                if self._allowed_call_id is not None and ev.call.id != self._allowed_call_id:
+                    return out
+                self._allowed_call_id = ev.call.id
             out += self.close()
             out += self._call_started()
             out += self._open(self._call_item(ev))
         elif kind == "tool_args":
+            if not self.parallel_tool_calls and ev.call.id != self._allowed_call_id:
+                return out
             item = self.item
             if item is None or item.get("call_id") != ev.call.id:
                 return out
@@ -783,6 +798,10 @@ class Assembler:
                 out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                       output_index=self.index, delta=ev.text))
         elif kind == "tool_call":
+            if not self.parallel_tool_calls:
+                if self._allowed_call_id is not None and ev.call.id != self._allowed_call_id:
+                    return out
+                self._allowed_call_id = ev.call.id
             item = self.item
             if item is None or item.get("call_id") != ev.call.id:     # a call that was not announced while written
                 out += self.close()
@@ -858,9 +877,52 @@ class Assembler:
                 out += self._release(validate(text, done.get("finish")))
         n = done.get("completion_tokens", 0)
         prompt = done.get("prompt_tokens", self.prompt_tokens)
+        cached = min(done.get("reused") or 0, prompt)
+        in_details = {"cached_tokens": cached}
+        out_details = {"reasoning_tokens": done.get("reasoning_tokens", 0)}
+        if os.environ.get("STRATA_CACHE_TELEMETRY", "0").strip().lower() in ("1", "true", "yes", "on"):
+            cinfo = done.get("cache_info")
+            if isinstance(cinfo, dict):
+                cw = int(cinfo.get("cache_write_tokens", max(0, prompt - cached)))
+                cwd = cinfo.get("cache_write_tokens_details")
+                if not isinstance(cwd, dict):
+                    cwd = {"ttl_30m_tokens": cw, "ttl_12h_tokens": 0}
+                in_details["cache_write_tokens"] = cw
+                in_details["cache_write_tokens_details"] = dict(cwd)
+                if isinstance(cinfo.get("strata_cache"), dict):
+                    self.response["strata_cache"] = dict(cinfo["strata_cache"])
+            else:
+                cw = max(0, prompt - cached)
+                nvme_on = os.environ.get("STRATA_NVME_PERSIST", "0").strip().lower() in ("1", "true", "yes", "on")
+                opts = self._req.get("prompt_cache_options") if isinstance(self._req.get("prompt_cache_options"), dict) else {}
+                retention = str(self._req.get("prompt_cache_retention") or "").strip().lower()
+                long_ttl = nvme_on or retention == "24h" or str(opts.get("ttl") or "").strip().lower() in ("12h", "24h")
+                in_details["cache_write_tokens"] = cw
+                in_details["cache_write_tokens_details"] = (
+                    {"ttl_30m_tokens": 0, "ttl_12h_tokens": cw} if long_ttl
+                    else {"ttl_30m_tokens": cw, "ttl_12h_tokens": 0}
+                )
+                now = int(time.time())
+                hot_ttl = 600
+                status = "cold" if cached <= 0 else ("hit" if (cached >= prompt * 0.5 or (prompt > 64 and prompt - cached <= 64)) else "warm")
+                tier = "vram" if cached > 0 else "none"
+                exp = now + hot_ttl
+                self.response["strata_cache"] = {
+                    "status": status, "tier": tier,
+                    "cached_tokens": cached, "cache_write_tokens": cw,
+                    "hot_ttl_seconds": hot_ttl, "ram_ttl_seconds": 1800,
+                    "nvme_ttl_seconds": 604800 if nvme_on else (86400 if retention == "24h" else 0),
+                    "ttl_seconds": hot_ttl, "expires_at": exp,
+                    "expires_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(exp)),
+                }
+            timings = done.get("timings") or {}
+            if "draft_n_accepted" in timings:
+                out_details["accepted_prediction_tokens"] = timings["draft_n_accepted"]
+            if "draft_n" in timings and "draft_n_accepted" in timings:
+                out_details["rejected_prediction_tokens"] = max(0, timings["draft_n"] - timings["draft_n_accepted"])
         self.response["usage"] = {
-            "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
-            "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
+            "input_tokens": prompt, "input_tokens_details": in_details,
+            "output_tokens": n, "output_tokens_details": out_details,
             "total_tokens": prompt + n}
         # #3796 / (a): the markers /v1/chat/completions carries, at the top level of the response object
         if done.get("rejected_tool_calls"):
