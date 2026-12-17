@@ -174,7 +174,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
 
     # 3A. Async-commit UAF guard + mandatory deferred post-commit drain in batch_step.
     m_async = re.search(r"commit_slot_prefixes_async\s*\(", generate_src)
-    m_bdone = re.search(r'std::printf\("BDONE %d %lld %s %.1f%s\\n", b,', generate_src)
+    m_bdone = re.search(r'(?:std::|serve_)printf\("BDONE %d %lld %s %.1f%s\\n", b,', generate_src)
     if m_async and m_bdone and m_async.start() < m_bdone.start():
         search_from = m_async.start()
         m_guard = re.search(r"\}\s*[A-Za-z0-9_]*commit_guard\s*\{[^}]*\};", generate_src[search_from : m_bdone.start()])
@@ -195,7 +195,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         if trunc_in_loop and not waits_before_trunc:
             errors.append("ASYNC_COMMIT_TRUNCATE_RACE")
         # Also verify deferred release is actually drained AFTER commit_slot_prefixes_wait!
-        m_wait = re.search(r"ver\.commit_slot_prefixes_wait\s*\(\s*err\s*\)", generate_src[end_pos : end_pos + 12000])
+        m_wait = re.search(r"ver\.commit_slot_prefixes_wait\s*\(\s*err\s*\)", generate_src[end_pos : end_pos + 18000])
         if m_wait:
             after_wait = generate_src[end_pos + m_wait.end() : end_pos + m_wait.end() + 600]
             if not (
@@ -215,7 +215,9 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         pmtp_body = generate_src[m_pmtp_commit.end() : m_pmtp_settle.start()]
         if _has_truncate_or_helper(pmtp_body):
             errors.append("ASYNC_COMMIT_TRUNCATE_RACE:pmtp")
-        settle_body = generate_src[m_pmtp_settle.start() : m_pmtp_settle.start() + 1400]
+        settle_window = generate_src[m_pmtp_settle.start() : m_pmtp_settle.start() + 2400]
+        m_settle_end = re.search(r"\n        \};", settle_window)
+        settle_body = settle_window[: m_settle_end.end()] if m_settle_end else settle_window
         m_sync = re.search(r"cudaStreamSynchronize\s*\(\s*vk\.stream\(\)\s*\)", settle_body)
         if not (
             m_sync
@@ -255,9 +257,12 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         errors.append("ANCHOR_NOT_FOUND:pump_batch_launch")
 
     # 5. Borrow path must guard parked.serial across evict_idle_shared_kv AND re-acquire donor before restore.
-    m_borrow = re.search(r"if \(borrow\) \{\s*\n\s*const auto t0 = Clock::now\(\);", generate_src)
+    m_borrow = re.search(
+        r"if \(borrow\) \{(?:(?!\bif \(borrow\) \{)[\s\S]){0,900}?const auto t0 = Clock::now\(\);",
+        generate_src,
+    )
     if m_borrow:
-        borrow_block = generate_src[m_borrow.start() : m_borrow.start() + 3600]
+        borrow_block = generate_src[m_borrow.end() : m_borrow.end() + 3600]
         m_ev = re.search(r"\bevict_idle_shared_kv\s*\(", borrow_block)
         m_rest = re.search(r"conversation_snapshot_restore_prefix\s*\(\s*\*donor", borrow_block)
         if m_ev and m_rest and m_ev.start() < m_rest.start():
@@ -344,9 +349,11 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         if not (re.search(r"SharedKvMainUse\s+\w+\(main_ss_in_use\);", generate_src)
                 and re.search(r"if \(allow_evict_main && !main_ss_in_use && do_sync", generate_src)):
             errors.append("MAIN_SESSION_NOT_PROTECTED")
-        if not (re.search(r"in_conc_prompt_read = true;\s*sp\.stop_at_chunk =", generate_src)
+        if not (re.search(r"in_conc_prompt_read = true;[\s\S]{0,900}?sp\.stop_at_chunk =", generate_src)
                 and re.search(r"reader\.join\(\);[^\n]*\n\s*in_conc_prompt_read = false;\s*"
-                              r"sp\.stop_at_chunk = nullptr;\s*if \(!pump_ok \|\| !pipe_drain\(\)\)", generate_src)
+                              r"sp\.stop_at_chunk = nullptr;[\s\S]{0,260}?"
+                              r"if \(!pump_ok \|\| (?:\(\(!pf_noblock_sync_on \|\| pipe_skv_drain\) && !pipe_drain\(\)\)|!pipe_drain\(\)\))",
+                              generate_src)
                 and "const bool can_sync = !in_conc_prompt_read;" in generate_src):
             errors.append("PIPE_READER_LIFETIME")
         if not ("while (pipe_inflight() || pipe_skv_drain)" in generate_src
@@ -357,7 +364,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
     # 10. Both MTP copy paths must use the actual packed row count, even when fusion declines.
     if require_all_sites:
         if not ("const int extra = skv_no_drafts ? 0" in generate_src
-                and "batch_mtp && !skv_no_drafts &&" in before_pick
+                and re.search(r"(?:\(batch_mtp\s*\|\|\s*batch_df2\)|batch_mtp)\s*&&\s*!skv_no_drafts\s*&&", before_pick)
                 and "shared_kv_retry_without_drafts(S, A, deficit_before, force_victim)" in before_pick):
             errors.append("MTP_MISSING_BARE_RETRY")
         for width, start in (("nrow[t]", "first[t]"), ("pm.nrow", "pm.first")):
@@ -370,7 +377,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
     # 11. Keep the owner of the overflow, and preserve that mapping through launch and verdict.
     if require_all_sites:
         if not (generate_src.count("pipe_skv_blocked = pick;") == 2
-                and "shared_kv_pick_window_victim(" in generate_src
+                and "shared_kv_pick_window_victim(G.rows, G.S, deficit," in generate_src
                 and "pg[(size_t) pipe_skv_blocked]" in generate_src):
             errors.append("PIPE_VICTIM_SCOPE")
         if not (generate_src.count("G.compact = true;") == 2
@@ -452,10 +459,10 @@ class TestSharedKvPoolContract(unittest.TestCase):
             ("remove_pump_finish_release", "if (!sl.cached) release_slot_shared_kv(b);", "",
              "MISSING_SLOT_TRUNCATE:pump_bdone"),
             ("forget_group", "pipe_skv_blocked = pick;", "pipe_skv_blocked = -1;", "PIPE_VICTIM_SCOPE"),
-            ("global_victim", "shared_kv_pick_window_victim(", "shared_kv_pick_active_victim(", "PIPE_VICTIM_SCOPE"),
+            ("global_victim", "shared_kv_pick_window_victim(G.rows, G.S, deficit,", "shared_kv_pick_active_victim(G.rows, G.S, deficit,", "PIPE_VICTIM_SCOPE"),
             ("skip_selected_launch", ".batch_launch_selected(G.rows,", ".batch_launch(", "PIPE_ROW_MAPPING"),
             ("drop_repack", "batch_repack_rows(", "no_repack(", "PIPE_ROW_MAPPING"),
-            ("omit_mtp_fallback", "batch_mtp && !skv_no_drafts &&", "batch_df2 && !skv_no_drafts &&",
+            ("omit_mtp_fallback", "(batch_mtp || batch_df2) && !skv_no_drafts &&", "batch_df2 && !skv_no_drafts &&",
              "MTP_MISSING_BARE_RETRY"),
             ("force_proposal", "const int extra = skv_no_drafts ? 0", "const int extra = false ? 0",
              "MTP_MISSING_BARE_RETRY"),
@@ -468,6 +475,8 @@ class TestSharedKvPoolContract(unittest.TestCase):
             ("omit_request_scope", "SharedKvMainUse request_main(main_ss_in_use);", "", "MAIN_SESSION_NOT_PROTECTED"),
             ("join_loses_ownership", "in_conc_prompt_read = false;\n                        sp.stop_at_chunk = nullptr;",
              "in_prompt_read = false;\n                        sp.stop_at_chunk = nullptr;", "PIPE_READER_LIFETIME"),
+            ("omit_noblock_skv_drain", "if (!pump_ok || ((!pf_noblock_sync_on || pipe_skv_drain) && !pipe_drain())) {",
+             "if (!pump_ok || (!pf_noblock_sync_on && !pipe_drain())) {", "PIPE_READER_LIFETIME"),
             (
                 "remove_batch_groups_pad_release",
                 "if (!sl.active) { sl.cached = false; release_slot_shared_kv(pick * GS + t); }   // its pad row writes its state",
@@ -500,8 +509,8 @@ class TestSharedKvPoolContract(unittest.TestCase):
             ),
             (
                 "remove_pmtp_settle_deferred_drain",
-                "if (bs[(size_t) b].shared_kv_release_pending) {\n                    bs[(size_t) b].shared_kv_release_pending = false;\n                    release_slot_shared_kv(b);\n                }",
-                "// removed pmtp settle drain",
+                "bs[(size_t) b].commit_pending = false;\n                if (bs[(size_t) b].shared_kv_release_pending && !bs[(size_t) b].active) {\n                    bs[(size_t) b].shared_kv_release_pending = false;\n                    release_slot_shared_kv(b);\n                }",
+                "bs[(size_t) b].commit_pending = false;\n                // removed pmtp settle drain",
                 "MISSING_DEFERRED_RELEASE:pmtp_settle",
             ),
             (

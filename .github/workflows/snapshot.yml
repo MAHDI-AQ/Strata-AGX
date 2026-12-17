@@ -58,8 +58,8 @@ jobs:
         # 2026-12-15: 80 tests now (Linux CI 9m26s); the Windows job reached 50 of them in the 1800 s and timed out on the pushes of 12-12 to 12-15.  So the Windows job is
         # four jobs, each a quarter of the test files (tools/check --shard, as for the Python tests); the slowest quarter is the drafting round trips, ~3 min on a Linux box.
         include:
-          - os: ubuntu-24.04
-            timeout_scale: 1
+          - { os: ubuntu-24.04, timeout_scale: 1.5, shard: "1/2" }
+          - { os: ubuntu-24.04, timeout_scale: 1.5, shard: "2/2" }
           - { os: windows-2022, timeout_scale: 2.5, shard: "1/4" }
           - { os: windows-2022, timeout_scale: 2.5, shard: "2/4" }
           - { os: windows-2022, timeout_scale: 2.5, shard: "3/4" }
