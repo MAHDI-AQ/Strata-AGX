@@ -531,6 +531,78 @@ inline bool suffix_batch_append_enabled() {
     const char* v = std::getenv("STRATA_SUFFIX_BATCH_APPEND");
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 }
+
+/// Opt-in (STRATA_QWEN4_SPLIT_HEAD_GPU0=1, default 0): when STRATA_QWEN4_SPLIT_HEAD_HOST=1
+/// is active on a multi-GPU layer split, place the split output head's peer half on primary
+/// GPU0 (primary_dev) instead of the preceding stage GPU (e.g. bottleneck GPU2), reclaiming
+/// ~199 MiB on GPU2 with 0-ULP parity (KL = 0.0).
+inline bool qwen4_split_head_gpu0_enabled() {
+#if defined(STRATA_GPU_METAL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_SPLIT_HEAD_GPU0");
+    return q4_opt_enabled() && v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+#endif
+}
+
+inline int qwen4_resolve_split_head_peer_dev(bool is_last_stage, bool split_head_host,
+                                             bool split_head_gpu0, int primary_dev,
+                                             int prev_stage_dev, int last_stage_dev) noexcept {
+    if (!is_last_stage || !split_head_host) return -1;
+    if (split_head_gpu0 && primary_dev >= 0 && primary_dev != last_stage_dev) {
+        return primary_dev;
+    }
+    return prev_stage_dev >= 0 ? prev_stage_dev : 0;
+}
+
+/// Opt-in (STRATA_ADAPTIVE_BYIELD=1, default 0): depth-adaptive BYIELD chunk scaling by active
+/// context depth (<=128K -> 2048, 128K..256K -> 1024, >256K -> 512) during concurrent batch
+/// decoding so long prefills never stall active decoding agents, plus idle main_ss SharedKvArena
+/// auto-release after batch handoff/yield (KL = 0.0).
+inline bool qwen4_depth_adaptive_byield_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_ADAPTIVE_BYIELD");
+    return q4_opt_enabled() && v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+#endif
+}
+
+/// Context-depth-adaptive BYIELD chunk threshold:
+///   depth_tok <= 131072 (128K) -> 2048
+///   131072 < depth_tok <= 262144 (256K) -> 1024
+///   depth_tok > 262144 (>256K) -> 512
+inline int64_t qwen4_depth_adaptive_byield_chunk(int64_t depth_tok) noexcept {
+    if (depth_tok <= 131072) return 2048;
+    if (depth_tok <= 262144) return 1024;
+    return 512;
+}
+
+/// Opt-in (STRATA_MAIN_SS_AUTO_RELEASE=1, default 0; also enabled when STRATA_ADAPTIVE_BYIELD=1
+/// unless explicitly set to 0): auto-release idle main_ss SharedKvArena pages after batch slot
+/// handoff or invalidation once all async main_ss copies and base captures settle (KL = 0.0).
+inline bool qwen4_main_ss_auto_release_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    if (!q4_opt_enabled()) return false;
+    const char* v = std::getenv("STRATA_MAIN_SS_AUTO_RELEASE");
+    if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+    return qwen4_depth_adaptive_byield_enabled();
+#endif
+}
+
+inline bool qwen4_main_ss_can_auto_release(bool enabled, int64_t active_pages,
+                                           bool main_ss_in_use, bool in_prompt_read,
+                                           bool in_conc_prompt_read, bool main_ss_copy_inflight,
+                                           bool async_base_busy, bool handed_to_slot,
+                                           bool live_ok) noexcept {
+    if (!enabled || active_pages <= 0) return false;
+    if (main_ss_in_use || in_prompt_read || in_conc_prompt_read || main_ss_copy_inflight || async_base_busy) {
+        return false;
+    }
+    return handed_to_slot || !live_ok;
+}
 #endif
 
 }  // namespace strata::core

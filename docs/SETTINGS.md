@@ -10,12 +10,13 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (909)
+## Switches you can turn on (912)
 
 Off unless you set them. The last column says where each one is described.
 
 | Setting | Value | Applies to | Described in |
 |---|---|---|---|
+| `STRATA_ADAPTIVE_BYIELD` | number | NVIDIA | - |
 | `STRATA_ADAPT_FETCH_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_ADAPT_OVERLAP` | text | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md), [DETAILS.md](DETAILS.md), [SECOND_GPU.md](SECOND_GPU.md) |
 | `STRATA_ALLOW_PIPED_MTP` | text | NVIDIA and AMD | - |
@@ -420,6 +421,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_LOGITS_DUMP` | on / off | NVIDIA and AMD, Intel Arc | [KVA.md](KVA.md), [DETERMINISTIC.md](DETERMINISTIC.md) |
 | `STRATA_LOGPOS_TOPK` | number | NVIDIA and AMD, Intel Arc | [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [QUANTS.md](QUANTS.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
 | `STRATA_LOOKUP_MAX_T` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_MAIN_SS_AUTO_RELEASE` | number | NVIDIA | - |
 | `STRATA_MEGAKERNEL` | number | NVIDIA and AMD | - |
 | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_MERKLE_CACHE` | text | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
@@ -775,6 +777,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_QSA_TPSCORE_FP16_TC` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_SHORT_CKPT_GATE` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_SHORT_CKPT_MIN_TOKENS` | number | NVIDIA and AMD | - |
+| `STRATA_QWEN4_SPLIT_HEAD_GPU0` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_SPLIT_HEAD_HOST` | number | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_W8_RESERVE_MIB` | on / off | NVIDIA and AMD | - |
 | `STRATA_QWEN4_W8_SAFE` | number | NVIDIA and AMD | [README.md](../README.md) |
