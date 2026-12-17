@@ -247,6 +247,7 @@ void p1a_input(const void*, size_t) {}
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 void q4_f16a_set_tokens(int64_t) {}
 bool q4_f16a_will_use_async(int, int, int64_t, size_t, const void*, const void*) { return false; }
+bool q4_kscalar_prefill_t_ok(int, int, int64_t) { return true; }
 #endif
 bool p1a_used() { return false; }
 bool p1a_takes_pair(int, int) { return false; }
@@ -9146,6 +9147,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
                                            (!q4_moe_grp_f128 || T >= 128 || q4_dec_moe_fz_f) &&
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                           ((m.fused_bufs && (T >= stream_all_min() || (m.tail_req >= 0 && T > m.tail_req))) ||
+                                            fused::q4_kscalar_prefill_t_ok(mmq_gt, mmq_dt, T)) &&
+#endif
                                            ((((!had_gu && !had_d) || fold_ok) && fused::native_supported(mmq_gt, mmq_dt)) || fp8_supported);
 #if defined(STRATA_PF_OWN_ONLY)
                     const bool fused_l = ((use_mmq || fused_only) && known_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
@@ -9984,6 +9989,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
 #if defined(STRATA_Q4_OPT) && defined(STRATA_PF_OWN_ONLY)
                                                (!q4_moe_grp_t128 || T >= 128 || decode_moe_fused_iq_enabled()) &&
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                               ((m.fused_bufs && (m.tail_req >= 0 && T > m.tail_req)) ||
+                                                fused::q4_kscalar_prefill_t_ok(mmq_gt, mmq_dt, T)) &&
 #endif
                                                (fused::native_supported(mmq_gt, mmq_dt) || fp8_supported);
                         // OWN-I8 (STRATA_EXPERT_I8=1 on any card; unset: the default of the HIP cards gfx1030 / 1031 / 1032, i8_expert_rule.hpp; =0 off): the MMQ groups of a native layer on our own
@@ -15294,7 +15303,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             return v != nullptr && v[0] == '1';
         }();
         static const bool q4_dec_moe_fz_lm = decode_moe_fused_iq_enabled();
-        const bool q4_lm_t_ok = !q4_moe_grp_lm_t128 || Sn >= 128 || q4_dec_moe_fz_lm;
+        const bool q4_ks_lm_ok = !lay.native || l < 0 || (size_t) l >= lay.fmt.size() ||
+                                 (m.fused_bufs && m.tail_req >= 0 && Sn > m.tail_req) ||
+                                 fused::q4_kscalar_prefill_t_ok(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type, Sn);
+        const bool q4_lm_t_ok = (!q4_moe_grp_lm_t128 || Sn >= 128 || q4_dec_moe_fz_lm) && q4_ks_lm_ok;
         if (q4_lm_t_ok && lm_gpu_group_eligible(l)) {
 #else
         if (lm_gpu_group_eligible(l)) {
@@ -15714,7 +15726,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fp8_mxf_tc::want_dm_f16(false);
                 fused::p1a_input(lb.mixed_h, m.H_bytes);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                if (m.H_bytes >= (size_t) G * (size_t) kFF * sizeof(uint16_t)) fused::q4_f16a_set_tokens(Sn);
+                if (m.H_bytes >= (size_t) G * (size_t) kFF * sizeof(uint16_t) ||
+                    m.H_bytes >= fused::act_bytes(G, kFF))
+                    fused::q4_f16a_set_tokens(Sn);
 #endif
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else if (lm_fp8) fp8_mxf_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
@@ -15919,6 +15933,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 return v != nullptr && v[0] == '1';
             }();
             if (q4_moe_grp_chk && Sn < 128) return false;
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (lay.native && l_cur >= 0 && (size_t) l_cur < lay.fmt.size() &&
+                !(m.fused_bufs && m.tail_req >= 0 && Sn > m.tail_req) &&
+                !fused::q4_kscalar_prefill_t_ok(lay.fmt[(size_t) l_cur].gu_type, lay.fmt[(size_t) l_cur].d_type, Sn))
+                return false;
 #endif
             if (!lm_gpu_group_eligible(l_cur)) return false;
             const int64_t ldx_chk = lm_ldx_for(Sn);

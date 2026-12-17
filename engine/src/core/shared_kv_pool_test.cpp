@@ -495,6 +495,41 @@ void run_upstream_tests() {
     check(pool.used_pages == 0 && pool.free_list.size() == 32 && actA == 0 && actB == 0,
           "releasing all slots returns 100% of physical pages (0 leaks)");
 
+#ifdef STRATA_Q4_OPT
+    // 9b. LIFO free_list page-order preservation: alloc -> release -> realloc must preserve 1 contiguous run.
+    {
+        SharedKvPageCore lifo;
+        lifo.init(512, 4);
+        std::vector<int32_t> pt(512, -1);
+        int64_t act = 0;
+        std::string lerr;
+        std::vector<SharedKvPageRun> lruns;
+
+        auto r0 = lifo.prepare_write(pt.data(), 512, act, 0, 256 * 4, lerr);
+        check(r0.ok && act == 256 && shared_kv_coalesce_runs(pt.data(), act, lruns, lerr) &&
+                  lruns.size() == 1 && lruns[0].phys_start == 0 && lruns[0].count == 256,
+              "LIFO initial 256-page alloc coalesces into 1 ascending run [0..255]");
+
+        lifo.release_from(pt.data(), act, 0);
+        auto r1 = lifo.prepare_write(pt.data(), 512, act, 0, 256 * 4, lerr);
+        check(r1.ok && act == 256 && shared_kv_coalesce_runs(pt.data(), act, lruns, lerr) &&
+                  lruns.size() == 1 && lruns[0].phys_start == 0 && lruns[0].count == 256,
+              "LIFO alloc -> full release -> realloc preserves 1 ascending run [0..255]");
+
+        lifo.release_from(pt.data(), act, 100);
+        auto r2 = lifo.prepare_write(pt.data(), 512, act, 100 * 4, 156 * 4, lerr);
+        check(r2.ok && act == 256 && shared_kv_coalesce_runs(pt.data(), act, lruns, lerr) &&
+                  lruns.size() == 1 && lruns[0].phys_start == 0 && lruns[0].count == 256,
+              "LIFO partial truncate -> realloc preserves 1 ascending run [0..255]");
+
+        lifo.release_from(pt.data(), act, 0);
+        auto r3 = lifo.prepare_write(pt.data(), 512, act, 0, 320 * 4, lerr);
+        check(r3.ok && act == 320 && shared_kv_coalesce_runs(pt.data(), act, lruns, lerr) &&
+                  lruns.size() == 1 && lruns[0].phys_start == 0 && lruns[0].count == 320,
+              "LIFO release -> larger 320-page realloc stays 1 contiguous run [0..319]");
+    }
+#endif
+
     // 10. PR #9141 regression: two sequential >50%-pool distinct prompts with 0 active slots
     //     Reproduces RTX 4090 48 GB Run 3 (STRATA_SHARED_KV_CELLS=1048576 -> 262144 pages,
     //     req0 = 548329 prompt + 13 decode -> 137086 pages pinned by idle cached slot 0).
