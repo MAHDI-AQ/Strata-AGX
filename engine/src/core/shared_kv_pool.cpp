@@ -682,7 +682,14 @@ void shared_kv_fill_prefix_dedup_meta(const std::vector<SessionState*>& slots,
         grp[g_n++] = i;
         for (int j = i + 1; j < n_cand; ++j) {
             if (!used[j] && cands[j].arena == cands[i].arena && cands[j].p0_phys == cands[i].p0_phys) {
-                grp[g_n++] = j;
+                bool dup_slot = false;
+                for (int k = 0; k < g_n; ++k) {
+                    if (cands[grp[k]].slot == cands[j].slot) {
+                        dup_slot = true;
+                        break;
+                    }
+                }
+                if (!dup_slot) grp[g_n++] = j;
             }
         }
         if (g_n < 2) continue;

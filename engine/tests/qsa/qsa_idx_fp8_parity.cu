@@ -1334,6 +1334,308 @@ int test_shared_prefix_dedup_cow_boundary(cudaStream_t st) {
     return 0;
 }
 
+// -----------------------------------------------------------------------------
+// Test 10: Red-Team Regressions
+//   (a) STRATA_QSA_ROWS_RUNS=1 + qsa_block_scores_rows / qsa_block_scores_rows_paged
+//       with defer_uncomm=true on multi-token speculative runs crossing 4-token
+//       block boundaries (uncommitted FP8 rows poisoned to -448.0f / 0xFE!).
+//   (b) Contiguous multi-token speculative run with T=10 > kScoreRowsPagedMax (8)
+//       crossing both 4-token block and 8-row boundaries (linear + paged).
+//   (c) gvr_guess_kernel defensive k_need > kGvrGuessK fallback guard (width=2120).
+//   (d) shared_kv_fill_prefix_dedup_meta distinct-slot guard on non-contiguous
+//       duplicate-slot runs {slot 0, slot 1, slot 0}.
+// -----------------------------------------------------------------------------
+int test_rows_runs_defer_uncomm_and_hardening(cudaStream_t st) {
+    const QsaShapes s = qsa_real_shapes();
+    const int64_t b_comm0 = 800;
+    const int64_t b_comm1 = 801;
+    const int64_t pos0_s0 = b_comm0 * 4 + 2;   // 3202 -> 3 tokens cross 800 -> 801
+    const int64_t pos0_s1 = b_comm1 * 4 + 2;   // 3206 -> 5 tokens cross 801 -> 802 -> 803
+    constexpr int kN0 = 3;
+    constexpr int kN1 = 5;
+    constexpr int kT8 = kN0 + kN1;             // 8 rows (2 slots)
+    constexpr int kT10 = 10;                   // 10 rows (> MQ = 8, single contiguous slot run)
+    const int64_t max_blocks = b_comm1 + 16;
+    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
+
+    std::mt19937 rng(20261221u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    std::vector<uint8_t> h_fp8_0((size_t) max_blocks * s.idx_dim);
+    std::vector<uint8_t> h_fp8_1((size_t) max_blocks * s.idx_dim);
+    for (int64_t b = 0; b < max_blocks; ++b) {
+        for (int64_t d = 0; d < s.idx_dim; ++d) {
+            h_fp8_0[(size_t) (b * s.idx_dim + d)] =
+                (b >= b_comm0) ? uint8_t{0xFEu} : host_f32_to_e4m3_satfinite(nd(rng));
+            h_fp8_1[(size_t) (b * s.idx_dim + d)] =
+                (b >= b_comm1) ? uint8_t{0xFEu} : host_f32_to_e4m3_satfinite(nd(rng));
+        }
+    }
+    std::vector<float> h_dead0((size_t) s.idx_dim), h_dead1((size_t) s.idx_dim);
+    std::vector<float> h_q((size_t) kT10 * s.idx_n_head * s.idx_dim);
+    for (float& x : h_dead0) x = nd(rng);
+    for (float& x : h_dead1) x = nd(rng);
+    for (float& x : h_q) x = nd(rng);
+
+    // Non-identity reversed page tables to exercise paged paths simultaneously
+    std::vector<int32_t> h_pt0((size_t) max_blocks), h_pt1((size_t) max_blocks);
+    for (int64_t b = 0; b < max_blocks; ++b) {
+        h_pt0[(size_t) b] = (int32_t) (max_blocks - 1 - b);
+        h_pt1[(size_t) b] = (int32_t) ((b * 7 + 13) % max_blocks);
+    }
+    std::vector<uint8_t> h_fp8_p0((size_t) max_blocks * s.idx_dim);
+    std::vector<uint8_t> h_fp8_p1((size_t) max_blocks * s.idx_dim);
+    for (int64_t b = 0; b < max_blocks; ++b) {
+        std::memcpy(h_fp8_p0.data() + (size_t) h_pt0[(size_t) b] * s.idx_dim,
+                    h_fp8_0.data() + (size_t) b * s.idx_dim, (size_t) s.idx_dim);
+        std::memcpy(h_fp8_p1.data() + (size_t) h_pt1[(size_t) b] * s.idx_dim,
+                    h_fp8_1.data() + (size_t) b * s.idx_dim, (size_t) s.idx_dim);
+    }
+
+    uint8_t *d_fp8_0 = nullptr, *d_fp8_1 = nullptr, *d_fp8_p0 = nullptr, *d_fp8_p1 = nullptr;
+    int32_t *d_pt0 = nullptr, *d_pt1 = nullptr, *d_steps8 = nullptr, *d_steps10 = nullptr;
+    int32_t *d_ids_ref = nullptr, *d_ids_got = nullptr;
+    float *d_dead0 = nullptr, *d_dead1 = nullptr, *d_q = nullptr;
+    float *d_sc_ref = nullptr, *d_sc_got = nullptr;
+
+    CHECK_CUDA(cudaMalloc(&d_fp8_0, h_fp8_0.size()));
+    CHECK_CUDA(cudaMalloc(&d_fp8_1, h_fp8_1.size()));
+    CHECK_CUDA(cudaMalloc(&d_fp8_p0, h_fp8_p0.size()));
+    CHECK_CUDA(cudaMalloc(&d_fp8_p1, h_fp8_p1.size()));
+    CHECK_CUDA(cudaMalloc(&d_pt0, h_pt0.size() * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_pt1, h_pt1.size() * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_dead0, h_dead0.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_dead1, h_dead1.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_steps8, (size_t) kT8 * kStepCount * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_steps10, (size_t) kT10 * kStepCount * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_sc_ref, (size_t) kT10 * (size_t) max_blocks * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_sc_got, (size_t) kT10 * (size_t) max_blocks * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_ids_ref, (size_t) kT10 * (size_t) cap * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_ids_got, (size_t) kT10 * (size_t) cap * sizeof(int32_t)));
+
+    CHECK_CUDA(cudaMemcpy(d_fp8_0, h_fp8_0.data(), h_fp8_0.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_fp8_1, h_fp8_1.data(), h_fp8_1.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_fp8_p0, h_fp8_p0.data(), h_fp8_p0.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_fp8_p1, h_fp8_p1.data(), h_fp8_p1.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pt0, h_pt0.data(), h_pt0.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pt1, h_pt1.data(), h_pt1.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_dead0, h_dead0.data(), h_dead0.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_dead1, h_dead1.data(), h_dead1.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    // (a) 2-slot batch T=8 with defer_uncomm=true: exercises qsa_block_scores_rows (with STRATA_QSA_ROWS_RUNS=1!)
+    //     and qsa_block_scores_rows_paged against per-slot exact reference.
+    std::vector<int32_t> h_steps8((size_t) kT8 * kStepCount);
+    for (int t = 0; t < kN0; ++t) qsa_step_fill(h_steps8.data() + t * kStepCount, pos0_s0 + t, s);
+    for (int t = 0; t < kN1; ++t) qsa_step_fill(h_steps8.data() + (kN0 + t) * kStepCount, pos0_s1 + t, s);
+    CHECK_CUDA(cudaMemcpy(d_steps8, h_steps8.data(), h_steps8.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    CHECK_CUDA(cudaMemset(d_sc_ref, 0, (size_t) kT8 * (size_t) max_blocks * sizeof(float)));
+    qsa_block_scores(reinterpret_cast<const float*>(d_fp8_0), d_dead0, d_q, d_steps8, kN0, max_blocks, s,
+                     d_sc_ref, st, -1, false, nullptr, true, /*defer_uncomm=*/true);
+    qsa_block_scores(reinterpret_cast<const float*>(d_fp8_1), d_dead1, d_q + (size_t) kN0 * s.idx_n_head * s.idx_dim,
+                     d_steps8 + (size_t) kN0 * kStepCount, kN1, max_blocks, s,
+                     d_sc_ref + (size_t) kN0 * max_blocks, st, -1, false, nullptr, true, /*defer_uncomm=*/true);
+    qsa_block_topk_ref(d_sc_ref, d_steps8, kT8, max_blocks, cap, s, d_ids_ref, st);
+
+    auto verify_batch8 = [&](const char* tag) -> int {
+        qsa_block_topk_ref(d_sc_got, d_steps8, kT8, max_blocks, cap, s, d_ids_got, st);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        std::vector<float> h_sref((size_t) kT8 * (size_t) max_blocks), h_sgot((size_t) kT8 * (size_t) max_blocks);
+        std::vector<int32_t> h_iref((size_t) kT8 * (size_t) cap), h_igot((size_t) kT8 * (size_t) cap);
+        CHECK_CUDA(cudaMemcpy(h_sref.data(), d_sc_ref, h_sref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_sgot.data(), d_sc_got, h_sgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_iref.data(), d_ids_ref, h_iref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_igot.data(), d_ids_got, h_igot.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < kT8; ++t) {
+            const int64_t b_comm = (t < kN0) ? b_comm0 : b_comm1;
+            const int64_t n_bid = h_steps8[(size_t) t * kStepCount + kStepNBid];
+            const int32_t n_kv_t = h_steps8[(size_t) t * kStepCount + kStepNKv];
+            const int32_t w = h_steps8[(size_t) t * kStepCount + kStepWidth];
+            for (int64_t b = 0; b <= n_bid; ++b) {
+                const float r = h_sref[(size_t) t * max_blocks + b];
+                const float g = h_sgot[(size_t) t * max_blocks + b];
+                if (std::memcmp(&r, &g, sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL %s row=%d b=%lld ref=%g got=%g\n", tag, t, (long long) b, r, g);
+                    return 1;
+                }
+                if (b >= b_comm && b < n_bid) {
+                    REQUIRE(g >= 1e9f, "Uncommitted draft-completed block was NOT force-selected (+1e9f)");
+                }
+            }
+            std::set<int32_t> sel_set;
+            for (int32_t i = 0; i < w; ++i) {
+                REQUIRE(h_iref[(size_t) t * cap + i] == h_igot[(size_t) t * cap + i],
+                        "Top-K IDs diverged from exact defer_uncomm reference");
+                sel_set.insert(h_igot[(size_t) t * cap + i]);
+            }
+            for (int32_t c = (int32_t) (b_comm * 4); c < n_kv_t; ++c) {
+                REQUIRE(sel_set.count(c) == 1, "Trailing uncommitted causal cell missing from top-K");
+            }
+        }
+        return 0;
+    };
+
+    // Linear QsaScoreRows (directly triggers rows_runs_on guard when STRATA_QSA_ROWS_RUNS=1!)
+    QsaScoreRows sr{};
+    sr.n = kT8;
+    sr.pooled_fp8 = true;
+    sr.defer_uncomm = true;
+    for (int i = 0; i < kT8; ++i) {
+        sr.pooled[i] = reinterpret_cast<const float*>(i < kN0 ? d_fp8_0 : d_fp8_1);
+        sr.dead[i] = (i < kN0) ? d_dead0 : d_dead1;
+    }
+    CHECK_CUDA(cudaMemset(d_sc_got, 0, (size_t) kT8 * (size_t) max_blocks * sizeof(float)));
+    qsa_block_scores_rows(sr, d_q, d_steps8, kT8, max_blocks, s, d_sc_got, st);
+    if (verify_batch8("qsa_block_scores_rows(defer_uncomm)") != 0) return 1;
+
+    // Paged QsaScoreRowsPaged
+    QsaScoreRowsPaged srp{};
+    srp.n = kT8;
+    srp.pooled_fp8 = true;
+    srp.defer_uncomm = true;
+    for (int i = 0; i < kT8; ++i) {
+        srp.pooled[i] = reinterpret_cast<const float*>(i < kN0 ? d_fp8_p0 : d_fp8_p1);
+        srp.dead[i] = (i < kN0) ? d_dead0 : d_dead1;
+        srp.page_table[i] = (i < kN0) ? d_pt0 : d_pt1;
+        srp.run_head[i] = (uint8_t) (i < kN0 ? 0 : kN0);
+    }
+    CHECK_CUDA(cudaMemset(d_sc_got, 0, (size_t) kT8 * (size_t) max_blocks * sizeof(float)));
+    qsa_block_scores_rows_paged(srp, d_q, d_steps8, kT8, max_blocks, s, d_sc_got, st);
+    if (verify_batch8("qsa_block_scores_rows_paged(defer_uncomm)") != 0) return 1;
+
+    // (b) Contiguous speculative run T=10 (> kScoreRowsPagedMax = 8) crossing BOTH 4-token block
+    //     boundaries (800 -> 801 -> 802) and the 8-row boundary (rows 8, 9 must keep b_comm = pos0/4 = 800!)
+    std::vector<int32_t> h_steps10((size_t) kT10 * kStepCount);
+    for (int t = 0; t < kT10; ++t) qsa_step_fill(h_steps10.data() + t * kStepCount, pos0_s0 + t, s);
+    CHECK_CUDA(cudaMemcpy(d_steps10, h_steps10.data(), h_steps10.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    for (int paged = 0; paged < 2; ++paged) {
+        CHECK_CUDA(cudaMemset(d_sc_got, 0, (size_t) kT10 * (size_t) max_blocks * sizeof(float)));
+        qsa_block_scores(reinterpret_cast<const float*>(paged ? d_fp8_p0 : d_fp8_0), d_dead0, d_q, d_steps10,
+                         kT10, max_blocks, s, d_sc_got, st, -1, false, paged ? d_pt0 : nullptr, true,
+                         /*defer_uncomm=*/true);
+        qsa_block_topk_ref(d_sc_got, d_steps10, kT10, max_blocks, cap, s, d_ids_got, st);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        std::vector<float> h_sgot((size_t) kT10 * (size_t) max_blocks);
+        std::vector<int32_t> h_igot((size_t) kT10 * (size_t) cap);
+        CHECK_CUDA(cudaMemcpy(h_sgot.data(), d_sc_got, h_sgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_igot.data(), d_ids_got, h_igot.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < kT10; ++t) {
+            const int64_t n_bid = h_steps10[(size_t) t * kStepCount + kStepNBid];
+            const int32_t n_kv_t = h_steps10[(size_t) t * kStepCount + kStepNKv];
+            const int32_t w = h_steps10[(size_t) t * kStepCount + kStepWidth];
+            for (int64_t b = b_comm0; b < n_bid; ++b) {
+                REQUIRE(h_sgot[(size_t) t * max_blocks + b] >= 1e9f,
+                        "T=10 contiguous defer_uncomm run failed to force-select uncommitted block past row 8");
+            }
+            std::set<int32_t> sel_set;
+            for (int32_t i = 0; i < w; ++i) sel_set.insert(h_igot[(size_t) t * cap + i]);
+            for (int32_t c = (int32_t) (b_comm0 * 4); c < n_kv_t; ++c) {
+                REQUIRE(sel_set.count(c) == 1, "T=10 contiguous run dropped uncommitted causal cell");
+            }
+        }
+    }
+
+    // (c) gvr_guess_kernel defensive k_need > kGvrGuessK fallback guard (width = 2120 -> k_need = 530 > 520)
+    {
+        const int64_t big_w = 2120;
+        const int64_t big_cap = big_w;
+        const int64_t big_nkv = b_comm0 * 4;   // 3200 cells, 800 full blocks
+        int32_t h_st_big[kStepCount]{};
+        h_st_big[kStepPos] = (int32_t) (big_nkv - 1);
+        h_st_big[kStepNKv] = (int32_t) big_nkv;
+        h_st_big[kStepNBid] = (int32_t) (big_nkv / 4);
+        h_st_big[kStepWidth] = (int32_t) big_w;
+
+        int32_t *d_st_big = nullptr, *d_id_big_ref = nullptr, *d_id_big_gvr = nullptr, *d_prev_big = nullptr;
+        GvrHeader* d_hdr_big = nullptr;
+        uint64_t* d_cand_big = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_st_big, sizeof(h_st_big)));
+        CHECK_CUDA(cudaMalloc(&d_id_big_ref, (size_t) big_cap * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_id_big_gvr, (size_t) big_cap * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_prev_big, (size_t) kGvrGuessK * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_hdr_big, sizeof(GvrHeader)));
+        CHECK_CUDA(cudaMalloc(&d_cand_big, (size_t) kGvrCandCap * sizeof(uint64_t)));
+        CHECK_CUDA(cudaMemcpy(d_st_big, h_st_big, sizeof(h_st_big), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(d_prev_big, 0xFF, (size_t) kGvrGuessK * sizeof(int32_t)));
+
+        qsa_block_scores(reinterpret_cast<const float*>(d_fp8_0), d_dead0, d_q, d_st_big, 1, max_blocks, s,
+                         d_sc_ref, st, -1, false, nullptr, true, false);
+        qsa_block_topk_ref(d_sc_ref, d_st_big, 1, max_blocks, big_cap, s, d_id_big_ref, st);
+        qsa_gvr_select(reinterpret_cast<const float*>(d_fp8_0), d_dead0, d_q, d_st_big, 1, max_blocks, big_cap, s,
+                       d_id_big_gvr, d_hdr_big, d_cand_big, d_sc_got, d_prev_big, 0, st, false, nullptr, true, false);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        GvrHeader h_hdr{};
+        std::vector<int32_t> h_big_ref((size_t) big_cap), h_big_gvr((size_t) big_cap);
+        CHECK_CUDA(cudaMemcpy(&h_hdr, d_hdr_big, sizeof(GvrHeader), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_big_ref.data(), d_id_big_ref, h_big_ref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_big_gvr.data(), d_id_big_gvr, h_big_gvr.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        REQUIRE(h_hdr.fallback[0] == 1 && h_hdr.fallback[kGvrMaxQ] == 1,
+                "k_need > kGvrGuessK (width=2120) must force exact GVR fallback");
+        for (int64_t i = 0; i < big_w; ++i) {
+            REQUIRE(h_big_ref[(size_t) i] == h_big_gvr[(size_t) i],
+                    "GVR k_need > kGvrGuessK fallback IDs diverged from exact reference");
+        }
+        cudaFree(d_st_big); cudaFree(d_id_big_ref); cudaFree(d_id_big_gvr);
+        cudaFree(d_prev_big); cudaFree(d_hdr_big); cudaFree(d_cand_big);
+    }
+
+    // (d) shared_kv_fill_prefix_dedup_meta distinct-slot hardening on non-contiguous duplicate-slot runs {0, 1, 0}
+    {
+        const strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
+        int dev = 0;
+        CHECK_CUDA(cudaGetDevice(&dev));
+        std::string err;
+        auto arena = strata::core::shared_kv_create_arena(
+            g, /*n_qsa_layers=*/1, /*qsa_ord0=*/0, /*total_cells=*/8192,
+            kKvQ4, /*kv_rot=*/true, /*idx_pooled_fp16=*/false, dev, err, /*idx_pooled_fp8=*/true);
+        REQUIRE(arena != nullptr, err.c_str());
+
+        int32_t *d_p0 = nullptr, *d_p1 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_p0, 600 * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_p1, 600 * sizeof(int32_t)));
+        strata::core::SessionState s0, s1;
+        s0.shared_kv = strata::core::shared_kv_create_binding(arena, d_p0, 600, err);
+        s1.shared_kv = strata::core::shared_kv_create_binding(arena, d_p1, 600, err);
+        REQUIRE(s0.shared_kv != nullptr && s1.shared_kv != nullptr, err.c_str());
+        REQUIRE(strata::core::shared_kv_prepare_write(*s0.shared_kv, 0, 1600, st, err), err.c_str());
+        REQUIRE(strata::core::shared_kv_share_prefix(*s0.shared_kv, *s1.shared_kv, 1600, st, err), err.c_str());
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        // 3 runs with non-contiguous duplicate slot 0: {slot 0, slot 1, slot 0}; shared prefix has refcount == 2!
+        BatchStepMeta m{};
+        m.active_S = 3;
+        m.n_runs = 3;
+        m.run_slot[0] = 0; m.run_first[0] = 0; m.run_ntok[0] = 1;
+        m.run_slot[1] = 1; m.run_first[1] = 1; m.run_ntok[1] = 1;
+        m.run_slot[2] = 0; m.run_first[2] = 2; m.run_ntok[2] = 1;
+        int64_t rpos[3] = {1600, 1600, 1601};
+        std::vector<strata::core::SessionState*> sptrs = {&s0, &s1};
+        strata::core::shared_kv_fill_prefix_dedup_meta(sptrs, rpos, m, /*min_blocks=*/64);
+        REQUIRE(m.n_prefix_groups == 1, "Distinct-slot dedup must form 1 group for {slot 0, slot 1, slot 0}");
+        REQUIRE(m.pgrp_shared_blocks[0] == 400, "Distinct-slot dedup must preserve shared_blocks=400 with refcount=2");
+        REQUIRE(m.pgrp_n_rows[0] == 2, "Duplicate slot run must not be double-counted into group (min_rc=2)");
+        REQUIRE(m.row_shared_blocks[0] == 400 && m.row_shared_blocks[1] == 400 && m.row_shared_blocks[2] == 0,
+                "Only distinct-slot runs should enter the prefix group");
+        s0.shared_kv.reset();
+        s1.shared_kv.reset();
+        cudaFree(d_p0);
+        cudaFree(d_p1);
+    }
+
+    cudaFree(d_fp8_0); cudaFree(d_fp8_1); cudaFree(d_fp8_p0); cudaFree(d_fp8_p1);
+    cudaFree(d_pt0); cudaFree(d_pt1); cudaFree(d_dead0); cudaFree(d_dead1);
+    cudaFree(d_q); cudaFree(d_steps8); cudaFree(d_steps10);
+    cudaFree(d_sc_ref); cudaFree(d_sc_got); cudaFree(d_ids_ref); cudaFree(d_ids_got);
+    const char* rr_env = std::getenv("STRATA_QSA_ROWS_RUNS");
+    const int rr_on = (rr_env != nullptr && rr_env[0] != '\0' && rr_env[0] != '0') ? 1 : 0;
+    std::printf("  [PASS] Test 10: red-team regressions (STRATA_QSA_ROWS_RUNS=%d + defer_uncomm rows/rows_paged, T=10>8 run-head, GVR width=2120 fallback, distinct-slot prefix dedup)\n", rr_on);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1368,6 +1670,7 @@ int main() {
     if (test_speculative_verify_causality_fp8(st) != 0) return 1;
     if (test_gvr_512k_exact_ties_and_fallback(st) != 0) return 1;
     if (test_shared_prefix_dedup_cow_boundary(st) != 0) return 1;
+    if (test_rows_runs_defer_uncomm_and_hardening(st) != 0) return 1;
     CHECK_CUDA(cudaStreamDestroy(st));
     std::printf("ALL qsa_idx_fp8_parity CHECKS PASSED\n");
     return 0;
