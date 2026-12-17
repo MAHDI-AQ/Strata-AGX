@@ -5156,7 +5156,11 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
         const char* v = std::getenv("STRATA_QSA_ROWS_RUNS");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
+#ifdef STRATA_Q4_OPT
+    if (rows_runs_on && !(rows.pooled_fp8 && rows.defer_uncomm)) {
+#else
     if (rows_runs_on) {
+#endif
         for (int64_t r0 = 0; r0 < nq;) {
             int64_t r1 = r0 + 1;
             while (r1 < nq && r1 - r0 < 4 &&
@@ -11089,6 +11093,13 @@ __global__ void __launch_bounds__(256, 2) gvr_guess_kernel(
     const int64_t valid_nbid = n_bid < max_blocks ? n_bid : (max_blocks - 1);
     const int wtail = (n_bid < max_blocks) ? (int) (n_kv - n_bid * R) : 0;
     const int k_need = (int) ((width - wtail + R - 1) / R);
+    if (k_need <= 0 || k_need > kGvrGuessK) {
+        if (t == 0) {
+            hdr->fallback[qi] = 1;
+            hdr->t_guess[qi] = ~0ull;
+        }
+        return;
+    }
 
     __shared__ __align__(16) float s_q[IDX_HEADS * IDX_DIM];
     __shared__ uint32_t s_b[1024];
@@ -11361,7 +11372,7 @@ __global__ void __launch_bounds__(512, 2) gvr_refine_kernel(
     }
 
     const int cnt = hdr->cand_count[qi];
-    if (cnt <= 0 || cnt > kGvrCandCap) {
+    if (hdr->fallback[qi] != 0 || cnt <= 0 || cnt > kGvrCandCap) {
         if (t == 0) {
             hdr->fallback[qi] = 1;
             hdr->fallback[kGvrMaxQ] = 1;

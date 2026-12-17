@@ -3683,7 +3683,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         } else {
                             for (int t = tb; t < te;) {
                                 const int first = t;
+#ifdef STRATA_Q4_OPT
+                                t = run_end(first, te, slot_runs || (slot_ss(first).qsa_states[qi].idx_pooled_fp8 && !keep_rows));
+#else
                                 t = run_end(first, te, slot_runs);
+#endif
                                 const int m = t - first;
                                 const QsaState& sx = slot_ss(first).qsa_states[qi];
 #ifdef STRATA_Q4_OPT
@@ -4154,12 +4158,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     strata::kernels::QsaAttnPoolsRows pr;
                     pr.n = n_rows;
                     bool any_sr_skv = false;
+                    bool any_defer_uncomm = false;
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
                         pr.p[t - tb] = qsa_attn_pools(sx);
                         if (sx.shared_kv != nullptr) any_sr_skv = true;
+                        if (sx.idx_pooled_fp8 && !keep_rows) any_defer_uncomm = true;
                     }
-                    if (any_sr_skv) {
+                    if (any_defer_uncomm) {
+                        for (int t = tb; t < te;) {
+                            const int first = t;
+                            t = run_end(first, te, true);
+                            const int m = t - first;
+                            const QsaState& sx = slot_ss(first).qsa_states[qi];
+                            qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID,
+                                             step_ + first * kStepCount, m, max_blocks_, s,
+                                             scores_ + (size_t) first * max_blocks_, cs, -1, sx.idx_pooled_fp16,
+                                             sx.shared_kv ? sx.page_table : nullptr, sx.idx_pooled_fp8,
+                                             sx.idx_pooled_fp8 && !keep_rows);
+                        }
+                    } else if (any_sr_skv) {
                         for (int t0 = tb; t0 < te; t0 += strata::kernels::kScoreRowsPagedMax) {
                             const int m = std::min(te - t0, strata::kernels::kScoreRowsPagedMax);
                             strata::kernels::QsaScoreRowsPaged srp;
@@ -4169,10 +4187,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 srp.pooled[i] = sx.idx_pooled;
                                 srp.pooled_fp16 = sx.idx_pooled_fp16;
                                 srp.pooled_fp8 = sx.idx_pooled_fp8;
-                                srp.defer_uncomm = sx.idx_pooled_fp8 && !keep_rows;
-                                int rh = i;
-                                while (rh > 0 && brow_[t0 + rh - 1] == brow_[t0 + i]) --rh;
-                                srp.run_head[i] = (uint8_t) rh;
+                                srp.defer_uncomm = false;
+                                srp.run_head[i] = 0;
                                 srp.dead[i] = sx.idx_dead;
                                 srp.page_table[i] = sx.shared_kv ? sx.page_table : nullptr;
                             }
@@ -4189,9 +4205,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 sr.pooled[i] = sx.idx_pooled;
                                 sr.pooled_fp16 = sx.idx_pooled_fp16;
                                 sr.pooled_fp8 = sx.idx_pooled_fp8;
-                                sr.defer_uncomm = sx.idx_pooled_fp8 && !keep_rows;
-                                int rh = i;
-                                while (rh > 0 && brow_[t0 + rh - 1] == brow_[t0 + i]) --rh;
+                                sr.defer_uncomm = false;
                                 sr.dead[i] = sx.idx_dead;
                             }
                             qsa_block_scores_rows(sr, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m, max_blocks_, s,
@@ -4228,12 +4242,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     strata::kernels::QsaAttnPoolsRows pr;
                     pr.n = n_rows;
                     bool any_sr_skv = false;
+                    bool any_defer_uncomm = false;
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
                         pr.p[t - tb] = qsa_attn_pools(sx);
                         if (sx.shared_kv != nullptr) any_sr_skv = true;
+                        if (sx.idx_pooled_fp8 && !keep_rows) any_defer_uncomm = true;
                     }
-                    if (any_sr_skv) {
+                    if (any_defer_uncomm) {
+                        for (int t = tb; t < te;) {
+                            const int first = t;
+                            t = run_end(first, te, true);
+                            const int m = t - first;
+                            const QsaState& sx = slot_ss(first).qsa_states[qi];
+                            qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID,
+                                             step_ + first * kStepCount, m, max_blocks_, s,
+                                             scores_ + (size_t) first * max_blocks_, cs, -1, sx.idx_pooled_fp16,
+                                             sx.shared_kv ? sx.page_table : nullptr, sx.idx_pooled_fp8,
+                                             sx.idx_pooled_fp8 && !keep_rows);
+                        }
+                    } else if (any_sr_skv) {
                         for (int t0 = tb; t0 < te; t0 += strata::kernels::kScoreRowsPagedMax) {
                             const int m = std::min(te - t0, strata::kernels::kScoreRowsPagedMax);
                             strata::kernels::QsaScoreRowsPaged srp;
@@ -4243,10 +4271,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 srp.pooled[i] = sx.idx_pooled;
                                 srp.pooled_fp16 = sx.idx_pooled_fp16;
                                 srp.pooled_fp8 = sx.idx_pooled_fp8;
-                                srp.defer_uncomm = sx.idx_pooled_fp8 && !keep_rows;
-                                int rh = i;
-                                while (rh > 0 && brow_[t0 + rh - 1] == brow_[t0 + i]) --rh;
-                                srp.run_head[i] = (uint8_t) rh;
+                                srp.defer_uncomm = false;
+                                srp.run_head[i] = 0;
                                 srp.dead[i] = sx.idx_dead;
                                 srp.page_table[i] = sx.shared_kv ? sx.page_table : nullptr;
                             }
@@ -4263,9 +4289,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 sr.pooled[i] = sx.idx_pooled;
                                 sr.pooled_fp16 = sx.idx_pooled_fp16;
                                 sr.pooled_fp8 = sx.idx_pooled_fp8;
-                                sr.defer_uncomm = sx.idx_pooled_fp8 && !keep_rows;
-                                int rh = i;
-                                while (rh > 0 && brow_[t0 + rh - 1] == brow_[t0 + i]) --rh;
+                                sr.defer_uncomm = false;
                                 sr.dead[i] = sx.idx_dead;
                             }
                             qsa_block_scores_rows(sr, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m, max_blocks_, s,
@@ -4333,6 +4357,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     // the rows' block scores, top-k and attention, up to 8 rows per launch.  The rows only read
                     // their slots' keys and K/V here and write their own scores/sel/scratch/attn rows, so running
                     // each step for all rows before the next is the per-row loop's result
+#ifdef STRATA_Q4_OPT
+                    bool scores_precomputed = false;
+                    if (!keep_rows) {
+                        bool any_defer_uncomm = false;
+                        for (int t = tb; t < te; ++t)
+                            if (slot_ss(t).qsa_states[qi].idx_pooled_fp8) { any_defer_uncomm = true; break; }
+                        if (any_defer_uncomm) {
+                            for (int t = tb; t < te;) {
+                                const int first = t;
+                                t = run_end(first, te, true);
+                                const int m = t - first;
+                                const QsaState& sx = slot_ss(first).qsa_states[qi];
+                                qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID,
+                                                 step_ + first * kStepCount, m, max_blocks_, s,
+                                                 scores_ + (size_t) first * max_blocks_, cs, -1, sx.idx_pooled_fp16,
+                                                 sx.shared_kv ? sx.page_table : nullptr, sx.idx_pooled_fp8,
+                                                 sx.idx_pooled_fp8 && !keep_rows);
+                            }
+                            scores_precomputed = true;
+                        }
+                    }
+#endif
                     for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
                         const int m = std::min(te - t0, kQsaAttnMaxSlots);
                         const float* pooled[kQsaAttnMaxSlots];
@@ -4347,18 +4393,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         // a launcher that would not run the per-row call's kernel launches nothing: per-row calls
                         const bool fp16_p = slot_ss(t0).qsa_states[qi].idx_pooled_fp16;
 #ifdef STRATA_Q4_OPT
-                        const bool fp8_p = slot_ss(t0).qsa_states[qi].idx_pooled_fp8;
-                        bool any_skv = false;
-                        for (int i = 0; i < m; ++i)
-                            if (slot_ss(t0 + i).qsa_states[qi].shared_kv != nullptr) { any_skv = true; break; }
-                        if (any_skv || (fp8_p && !keep_rows) || !qsa_block_scores_slots(pooled, dead, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m,
-                                                    max_blocks_, s, scores_ + (size_t) t0 * max_blocks_, cs, fp16_p, fp8_p))
-                            for (int t = t0; t < t0 + m; ++t) {
-                                const QsaState& sxt = slot_ss(t).qsa_states[qi];
-                                qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID, step_ + t * kStepCount,
-                                                 1, max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs, -1, fp16_p,
-                                                 sxt.shared_kv ? sxt.page_table : nullptr, fp8_p, fp8_p && !keep_rows);
-                            }
+                        if (!scores_precomputed) {
+                            const bool fp8_p = slot_ss(t0).qsa_states[qi].idx_pooled_fp8;
+                            bool any_skv = false;
+                            for (int i = 0; i < m; ++i)
+                                if (slot_ss(t0 + i).qsa_states[qi].shared_kv != nullptr ||
+                                    slot_ss(t0 + i).qsa_states[qi].idx_pooled_fp16 != fp16_p ||
+                                    slot_ss(t0 + i).qsa_states[qi].idx_pooled_fp8 != fp8_p) {
+                                    any_skv = true; break;
+                                }
+                            if (any_skv || !qsa_block_scores_slots(pooled, dead, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m,
+                                                        max_blocks_, s, scores_ + (size_t) t0 * max_blocks_, cs, fp16_p, fp8_p))
+                                for (int t = t0; t < t0 + m; ++t) {
+                                    const QsaState& sxt = slot_ss(t).qsa_states[qi];
+                                    qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID, step_ + t * kStepCount,
+                                                     1, max_blocks_, s, scores_ + (size_t) t * max_blocks_, cs, -1, sxt.idx_pooled_fp16,
+                                                     sxt.shared_kv ? sxt.page_table : nullptr, sxt.idx_pooled_fp8, false);
+                                }
+                        }
 #else
                         if (!qsa_block_scores_slots(pooled, dead, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount, m,
                                                     max_blocks_, s, scores_ + (size_t) t0 * max_blocks_, cs, fp16_p))
@@ -4443,6 +4495,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             return strata::core::r9700_q4_active();
                         }();
                         const int attn_group = wide_attn_on ? kQsaAttnMaxSlots : 8;
+#ifdef STRATA_Q4_OPT
+                        bool scores_precomputed = false;
+                        if (!keep_rows) {
+                            bool any_defer_uncomm = false;
+                            for (int t = tb; t < te; ++t)
+                                if (slot_ss(t).qsa_states[qi].idx_pooled_fp8) { any_defer_uncomm = true; break; }
+                            if (any_defer_uncomm) {
+                                for (int t = tb; t < te;) {
+                                    const int first = t;
+                                    t = run_end(first, te, true);
+                                    const int m = t - first;
+                                    const QsaState& sx = slot_ss(first).qsa_states[qi];
+                                    qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID,
+                                                     step_ + first * kStepCount, m, max_blocks_, s,
+                                                     scores_ + (size_t) first * max_blocks_, cs, -1, sx.idx_pooled_fp16,
+                                                     sx.shared_kv ? sx.page_table : nullptr, sx.idx_pooled_fp8,
+                                                     sx.idx_pooled_fp8 && !keep_rows);
+                                }
+                                scores_precomputed = true;
+                            }
+                        }
+#endif
                         for (int t0 = tb; t0 < te; t0 += attn_group) {
                             const int m = std::min(te - t0, attn_group);
                             const float* pooled[kQsaAttnMaxSlots];
@@ -4459,26 +4533,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 const int count = std::min(m - j, 8);
                                 const int first = t0 + j;
 #ifdef STRATA_Q4_OPT
-                                const QsaState& sx0 = slot_ss(first).qsa_states[qi];
-                                bool any_skv2 = false;
-                                for (int t = first; t < first + count; ++t)
-                                    if (slot_ss(t).qsa_states[qi].shared_kv != nullptr ||
-                                        slot_ss(t).qsa_states[qi].idx_pooled_fp16 != sx0.idx_pooled_fp16 ||
-                                        slot_ss(t).qsa_states[qi].idx_pooled_fp8 != sx0.idx_pooled_fp8) {
-                                        any_skv2 = true; break;
-                                    }
-                                if (any_skv2 || (sx0.idx_pooled_fp8 && !keep_rows) || !qsa_block_scores_slots(pooled + j, dead + j, qidx_ + first * IQ * ID,
-                                                            step_ + first * kStepCount, count, max_blocks_, s,
-                                                            scores_ + (size_t) first * max_blocks_, cs,
-                                                            sx0.idx_pooled_fp16, sx0.idx_pooled_fp8))
-                                    for (int t = first; t < first + count; ++t) {
-                                        const QsaState& sxt = slot_ss(t).qsa_states[qi];
-                                        qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID,
-                                                         step_ + t * kStepCount, 1, max_blocks_, s,
-                                                         scores_ + (size_t) t * max_blocks_, cs, -1, sxt.idx_pooled_fp16,
-                                                         sxt.shared_kv ? sxt.page_table : nullptr, sxt.idx_pooled_fp8,
-                                                         sxt.idx_pooled_fp8 && !keep_rows);
-                                    }
+                                if (!scores_precomputed) {
+                                    const QsaState& sx0 = slot_ss(first).qsa_states[qi];
+                                    bool any_skv2 = false;
+                                    for (int t = first; t < first + count; ++t)
+                                        if (slot_ss(t).qsa_states[qi].shared_kv != nullptr ||
+                                            slot_ss(t).qsa_states[qi].idx_pooled_fp16 != sx0.idx_pooled_fp16 ||
+                                            slot_ss(t).qsa_states[qi].idx_pooled_fp8 != sx0.idx_pooled_fp8) {
+                                            any_skv2 = true; break;
+                                        }
+                                    if (any_skv2 || !qsa_block_scores_slots(pooled + j, dead + j, qidx_ + first * IQ * ID,
+                                                                step_ + first * kStepCount, count, max_blocks_, s,
+                                                                scores_ + (size_t) first * max_blocks_, cs,
+                                                                sx0.idx_pooled_fp16, sx0.idx_pooled_fp8))
+                                        for (int t = first; t < first + count; ++t) {
+                                            const QsaState& sxt = slot_ss(t).qsa_states[qi];
+                                            qsa_block_scores(pooled[t - t0], dead[t - t0], qidx_ + t * IQ * ID,
+                                                             step_ + t * kStepCount, 1, max_blocks_, s,
+                                                             scores_ + (size_t) t * max_blocks_, cs, -1, sxt.idx_pooled_fp16,
+                                                             sxt.shared_kv ? sxt.page_table : nullptr, sxt.idx_pooled_fp8,
+                                                             false);
+                                        }
+                                }
 #else
                                 if (!qsa_block_scores_slots(pooled + j, dead + j, qidx_ + first * IQ * ID,
                                                             step_ + first * kStepCount, count, max_blocks_, s,
@@ -4516,7 +4592,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     for (int t = tb; t < te;) {
                         const int first = t;
+#ifdef STRATA_Q4_OPT
+                        t = run_end(first, te, slot_runs || (slot_ss(first).qsa_states[qi].idx_pooled_fp8 && !keep_rows));
+#else
                         t = run_end(first, te, slot_runs);
+#endif
                         const int m = t - first;
                         const QsaState& sx = slot_ss(first).qsa_states[qi];
                         if (!sidem) {
