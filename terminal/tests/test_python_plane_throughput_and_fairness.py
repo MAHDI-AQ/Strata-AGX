@@ -734,5 +734,307 @@ class SessionRouterHashingAndLockTest(unittest.TestCase):
             self.assertEqual(loaded["messages"], big_msgs)
 
 
+class PythonPlaneEdgeCaseRegressionTest(unittest.TestCase):
+    """Regression tests for SSE keepalive safety, orjson fallback, and scheduler fairness."""
+
+    def test_json_dumps_bytes_and_fast_json_bytes_orjson_typeerror_fallback(self):
+        big_payload = {
+            "uint64_overflow": 2**64,
+            "int64_underflow": -(2**63) - 1,
+            "nested": {"huge": 10**30},
+        }
+        expected_sse = json.dumps(big_payload, ensure_ascii=False).encode("utf-8")
+        got_sse = server._json_dumps_bytes(big_payload)
+        self.assertEqual(json.loads(got_sse.decode("utf-8")), big_payload)
+        self.assertEqual(got_sse, expected_sse)
+
+        int_key_payload = {1: "one", 2: "two"}
+        expected_int_keys = json.dumps(int_key_payload, ensure_ascii=False).encode("utf-8")
+        self.assertEqual(server._json_dumps_bytes(int_key_payload), expected_int_keys)
+
+        # session_router._fast_json_bytes handles >64-bit ints, non-str keys, and default=str objects
+        expected_fast_big = json.dumps(
+            big_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+        ).encode("utf-8")
+        self.assertEqual(session_router._fast_json_bytes(big_payload), expected_fast_big)
+
+        expected_fast_int = json.dumps(
+            int_key_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+        ).encode("utf-8")
+        self.assertEqual(session_router._fast_json_bytes(int_key_payload), expected_fast_int)
+
+        custom_payload = {"path": Path("/tmp/strata-example"), "big": 2**64}
+        expected_custom = json.dumps(
+            custom_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+        ).encode("utf-8")
+        self.assertEqual(session_router._fast_json_bytes(custom_payload), expected_custom)
+
+    def test_immutable_fast_key_distinguishes_positive_and_negative_zero(self):
+        with session_router.request_hash_scope() as memo:
+            k_pos = session_router._immutable_fast_key({"v": 0.0}, memo)
+            k_neg = session_router._immutable_fast_key({"v": -0.0}, memo)
+            self.assertIsNotNone(k_pos)
+            self.assertIsNotNone(k_neg)
+            self.assertNotEqual(k_pos, k_neg)
+            # Digests must remain distinct rather than colliding in memo.msg_digests.
+            d_pos = session_router._msg_digest({"role": "user", "val": 0.0}, memo)
+            d_neg = session_router._msg_digest({"role": "user", "val": -0.0}, memo)
+            self.assertNotEqual(d_pos, d_neg)
+
+    def test_admit_interleave_aged_works_under_admit_fifo_and_merkle_lrem(self):
+        e = _make_admit_engine(batch=16)
+        admitted_order: list[str] = []
+        admitted_flags: list[bool] = []
+        order_lock = threading.Lock()
+        entered_sem = threading.Semaphore(0)
+        release_sem = threading.Semaphore(0)
+
+        def _spawn_waiter(name: str, plen: int, expected_q_len: int):
+            cancel = threading.Event()
+            prompt = [1] * plen
+
+            def _worker():
+                gen = e._take_control(cancel, new=True, plen=plen, prompt=prompt)
+                ok = False
+                try:
+                    for _ in gen:
+                        pass
+                    ok = True
+                except StopIteration as st:
+                    ok = bool(st.value)
+                if ok:
+                    with order_lock:
+                        admitted_order.append(name)
+                        admitted_flags.append(bool(getattr(e, "_last_admitted_aged_heavy", False)))
+                    entered_sem.release()
+                    release_sem.acquire(timeout=3.0)
+                    e._release_control()
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with e.slot_cv:
+                    fifo_q = e.__dict__.get("_ctl_fifo_q")
+                    if fifo_q is not None and len(fifo_q) >= expected_q_len:
+                        break
+                time.sleep(0.005)
+            return t
+
+        with mock.patch.object(server, "ADMIT_FIFO", True), \
+             mock.patch.object(server, "ADMIT_MAX_WAIT_S", 0.25), \
+             mock.patch.object(server, "ADMIT_SHORT_FIRST", 0), \
+             mock.patch.dict(os.environ, {
+                 "STRATA_QWEN4_SCHED_HRRN_LREM": "1",
+                 "STRATA_ADMIT_INTERLEAVE_AGED": "1",
+             }, clear=False):
+            # Hold control while 2 heavy waiters queue and age past ADMIT_MAX_WAIT_S.
+            e.ctl.acquire()
+            e._ctl_owner = "holder"
+            t1 = _spawn_waiter("aged_heavy_1", 4096, 1)
+            time.sleep(0.01)  # ensure distinct monotonic arrival timestamps
+            t2 = _spawn_waiter("aged_heavy_2", 4096, 2)
+            time.sleep(0.28)
+            # Queue 2 fresh short waiters while the 2 heavy waiters are aged.
+            t3 = _spawn_waiter("short_1", 128, 3)
+            time.sleep(0.01)
+            t4 = _spawn_waiter("short_2", 128, 4)
+            threads = [t1, t2, t3, t4]
+
+            # Release initial holder and step through each admitted waiter deterministically.
+            e._release_control()
+            for _ in range(4):
+                self.assertTrue(entered_sem.acquire(timeout=3.0), f"timed out waiting; got {admitted_order}")
+                release_sem.release()
+
+            for t in threads:
+                t.join(timeout=3.0)
+                self.assertFalse(t.is_alive())
+
+        self.assertEqual(admitted_order, ["aged_heavy_1", "short_1", "aged_heavy_2", "short_2"])
+        self.assertEqual(admitted_flags, [True, False, True, False])
+
+        # P2 alignment: under STRATA_MERKLE_CACHE=1 (_hrrn_affinity_on), _record_admitted_aged_heavy
+        # uses _merkle_affinity_lrem so a Merkle-cached turn (l_rem < 2048) is not misclassified as heavy.
+        e2 = _make_admit_engine(batch=16)
+        rq_cached = threading.Event()
+        rq_cached._strata_merkle_cached_tokens = 3900
+        # prompt length 4096 (< 32K, so _entry_is_heavy is False when ADMIT_SHORT_FIRST=0),
+        # eff_e=4096, cached=3900 -> _merkle_affinity_lrem = 196 < 2048 (warm, NOT heavy).
+        cached_entry = (4096, time.monotonic() - 10.0, True, [1] * 4096, rq_cached, None)
+        with mock.patch.object(server, "ADMIT_MAX_WAIT_S", 5.0), \
+             mock.patch.object(server, "ADMIT_SHORT_FIRST", 0), \
+             mock.patch.dict(os.environ, {
+                 "STRATA_QWEN4_SCHED_HRRN_LREM": "0",
+                 "STRATA_MERKLE_CACHE": "1",
+                 "STRATA_ADMIT_INTERLEAVE_AGED": "1",
+             }, clear=False):
+            with e2.slot_cv:
+                e2._record_admitted_aged_heavy(cached_entry)
+            self.assertFalse(getattr(e2, "_last_admitted_aged_heavy", True))
+
+    def test_hrrn_affinity_cancelled_leader_wakes_waiting_slots_immediately(self):
+        e = _make_admit_engine(batch=16)
+        acquired: list[tuple[str, float]] = []
+        acq_lock = threading.Lock()
+        follow_acquired_ev = threading.Event()
+        lead_done_ev = threading.Event()
+
+        def _run_waiter(name: str, plen: int, cancel: threading.Event, expect_expire: bool = False):
+            gen = e._take_control(cancel, new=True, plen=plen, prompt=[1] * plen)
+            try:
+                for _ in gen:
+                    pass
+                with acq_lock:
+                    acquired.append((name, time.monotonic()))
+                follow_acquired_ev.set()
+                e._release_control()
+            except server.QueueWaitExpired:
+                if not expect_expire:
+                    raise
+                lead_done_ev.set()
+
+        with mock.patch.object(server, "ADMIT_FIFO", False), \
+             mock.patch.object(server, "ADMIT_SHORT_FIRST", 0), \
+             mock.patch.dict(os.environ, {
+                 "STRATA_QWEN4_SCHED_HRRN_LREM": "0",
+                 "STRATA_HRRN_AFFINITY": "1",
+             }, clear=False):
+            e.ctl.acquire()
+            c_lead = threading.Event()
+            c_lead._strata_queue_deadline = time.monotonic() + 0.08
+            c_f1 = threading.Event()
+            c_f2 = threading.Event()
+
+            t_lead = threading.Thread(target=_run_waiter, args=("lead", 128, c_lead, True), daemon=True)
+            t_f1 = threading.Thread(target=_run_waiter, args=("follow_1", 4096, c_f1, False), daemon=True)
+            t_f2 = threading.Thread(target=_run_waiter, args=("follow_2", 8192, c_f2, False), daemon=True)
+            t_lead.start()
+            t_f1.start()
+            t_f2.start()
+
+            # Wait until all 3 waiters are queued (waiting == 3 so leader exit leaves waiting == 2 > 1).
+            dl = time.monotonic() + 2.0
+            while time.monotonic() < dl:
+                with e.slot_cv:
+                    if e.waiting == 3:
+                        break
+                time.sleep(0.005)
+            self.assertEqual(e.waiting, 3)
+
+            # Let followers park inside slot_cv.wait(timeout=0.5) and let leader pass its deadline.
+            time.sleep(0.10)
+            t0 = time.monotonic()
+            e.ctl.release()
+
+            self.assertTrue(lead_done_ev.wait(timeout=1.0), "leader should expire cleanly")
+            self.assertTrue(follow_acquired_ev.wait(timeout=1.0), "follower should acquire control")
+            t_lead.join(timeout=2.0)
+            t_f1.join(timeout=2.0)
+            t_f2.join(timeout=2.0)
+
+        self.assertGreaterEqual(len(acquired), 1)
+        first_name, first_ts = acquired[0]
+        self.assertEqual(first_name, "follow_1")
+        wake_latency_s = first_ts - t0
+        # Without _hrrn_affinity_on() in finally:, follow_1 stalls in slot_cv.wait(0.5) for ~0.40s.
+        self.assertLess(
+            wake_latency_s,
+            0.22,
+            f"follower stalled {wake_latency_s*1000:.1f}ms instead of waking immediately on leader exit",
+        )
+
+    def test_sse_keepalive_pump_slow_and_wedged_wfile_safe_stop_zero_errors(self):
+        # Case 1: Slow wfile finishes within join_timeout -> clean stop + guarded post-loop [DONE].
+        in_write = threading.Event()
+        allow_finish = threading.Event()
+        reentrant_errors: list[Exception] = []
+        frames: list[bytes] = []
+
+        class _SlowWfile:
+            def __init__(self):
+                self._active = False
+                self._guard = threading.Lock()
+                self.closed = False
+
+            def write(self, data: bytes):
+                with self._guard:
+                    if self._active:
+                        err = RuntimeError("reentrant call inside wfile.write")
+                        reentrant_errors.append(err)
+                        raise err
+                    self._active = True
+                try:
+                    if data == b": keepalive\n\n":
+                        in_write.set()
+                        allow_finish.wait(timeout=2.0)
+                    if self.closed:
+                        raise ValueError("write to closed file")
+                    frames.append(data)
+                finally:
+                    with self._guard:
+                        self._active = False
+
+            def flush(self):
+                with self._guard:
+                    if self._active:
+                        err = RuntimeError("reentrant call inside wfile.flush")
+                        reentrant_errors.append(err)
+                        raise err
+                if self.closed:
+                    raise ValueError("flush on closed file")
+
+        w1 = _SlowWfile()
+        cancel1 = threading.Event()
+        disc1 = []
+        pump1 = server._SseKeepalivePump(0.05, lambda: None, w1, cancel1, lambda: disc1.append(True)).start()
+        self.assertTrue(in_write.wait(timeout=2.0), "pump did not begin keepalive write")
+        threading.Timer(0.04, allow_finish.set).start()
+        clean = pump1.stop(join_timeout=1.0)
+        self.assertTrue(clean)
+        self.assertFalse(pump1.wedged)
+        with server._sse_post_loop_guard(pump1) as can_write:
+            self.assertTrue(can_write)
+            w1.write(b"data: [DONE]\n\n")
+            w1.flush()
+        self.assertEqual(reentrant_errors, [])
+        self.assertEqual(frames, [b": keepalive\n\n", b"data: [DONE]\n\n"])
+        self.assertEqual(disc1, [])
+
+        # Case 2: Wedged wfile exceeds join_timeout -> stop() returns False, post-loop guard skips
+        # concurrent writes, and closing wfile later causes _run() to catch ValueError cleanly.
+        in_write.clear()
+        allow_finish.clear()
+        w2 = _SlowWfile()
+        cancel2 = threading.Event()
+        disc2 = []
+        unhandled: list[threading.ExceptHookArgs] = []
+        orig_hook = threading.excepthook
+
+        def _capture_hook(args):
+            unhandled.append(args)
+
+        threading.excepthook = _capture_hook
+        try:
+            pump2 = server._SseKeepalivePump(0.05, lambda: None, w2, cancel2, lambda: disc2.append(True)).start()
+            self.assertTrue(in_write.wait(timeout=2.0), "pump2 did not enter wedged write")
+            clean2 = pump2.stop(join_timeout=0.05)
+            self.assertFalse(clean2)
+            self.assertTrue(pump2.wedged)
+            with server._sse_post_loop_guard(pump2) as can_write2:
+                self.assertFalse(can_write2, "post-loop guard MUST skip concurrent wfile writes when wedged")
+            # Simulate StreamRequestHandler.finish() closing wfile while wedged write unblocks.
+            w2.closed = True
+            allow_finish.set()
+            pump2._thread.join(timeout=2.0)
+            self.assertFalse(pump2._thread.is_alive())
+        finally:
+            threading.excepthook = orig_hook
+
+        self.assertEqual(reentrant_errors, [])
+        self.assertEqual(unhandled, [], f"unexpected thread exceptions: {unhandled}")
+        self.assertEqual(disc2, [True])
+
+
 if __name__ == "__main__":
     unittest.main()

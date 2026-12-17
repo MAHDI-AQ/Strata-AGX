@@ -35,7 +35,7 @@ def wire(body) -> bytes:
 
 
 class PeerStall(unittest.TestCase):
-    def server(self, script: str):
+    def server(self, script: str, *, sndbuf: int | None = None):
         """A server whose handler was built with the short deadline.  PEER_STALL_S is read where the handler class is
         made, so it has to be patched around serve() rather than around the requests."""
         with mock.patch.object(server, "PEER_STALL_S", STALL):
@@ -43,6 +43,11 @@ class PeerStall(unittest.TestCase):
             svc = Service(MockEngine(tok, script, max_context=65536), tok,
                           ChatTemplate(ROOT / "serve/chat_template.jinja"))
             httpd = serve(svc, port=0)
+        if sndbuf is not None:
+            try:
+                httpd.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sndbuf)
+            except OSError:
+                pass
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         return httpd.server_address[1]
@@ -65,8 +70,17 @@ class PeerStall(unittest.TestCase):
             s.close()
 
     def test_a_stream_nobody_reads_does_not_hold_the_turn(self):
-        port = self.server(LONG)
-        slow = socket.create_connection(("127.0.0.1", port), timeout=30)
+        # Cap loopback socket buffers so compact orjson + TCP_NODELAY streams deterministically
+        # saturate the socket buffer and exercise the PEER_STALL_S write deadline on Linux hosts
+        # with large tcp_wmem/tcp_rmem autotuning.
+        port = self.server(LONG, sndbuf=32768)
+        slow = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        except OSError:
+            pass
+        slow.settimeout(30)
+        slow.connect(("127.0.0.1", port))
         other = None
         try:
             slow.sendall(wire({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20000, "stream": True}))
