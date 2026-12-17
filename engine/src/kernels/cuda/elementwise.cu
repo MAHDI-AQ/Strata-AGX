@@ -110,6 +110,45 @@ __global__ void rms_norm_weighted_kernel(float* __restrict__ x, const float* __r
     inv = __shfl_sync(0xFFFFFFFFu, inv, 0);
     for (int64_t c = lane; c < cols; c += 32) r[c] = (w ? r[c] * w[c] : r[c]) * inv;
 }
+#ifdef STRATA_Q4_OPT
+// Adapted from Niko1221/Strata PR #9090 (MIT License): opt-in register-cached weight hoist above warp reduction (0-ULP exact).
+__global__ void rms_norm_weighted_hoist_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t rows,
+                                               int64_t cols, float eps) {
+    const int lane = threadIdx.x & 31;
+    const int64_t row = ((int64_t) blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    float* r = x + row * cols;
+    float xv[8];
+    float wv[8];
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int64_t c = lane + (int64_t) k * 32;
+        if (c < cols) {
+            const float v = r[c];
+            xv[k] = v;
+            wv[k] = w ? w[c] : 1.0f;
+            acc += v * v;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    float inv = 0.0f;
+    if (lane == 0) inv = rsqrtf(acc / (float) cols + eps);
+    inv = __shfl_sync(0xFFFFFFFFu, inv, 0);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int64_t c = lane + (int64_t) k * 32;
+        if (c < cols) r[c] = (w ? xv[k] * wv[k] : xv[k]) * inv;
+    }
+}
+static bool rmsnorm_hoist_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_RMSNORM_HOIST");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return on;
+}
+#endif
 
 void sync_if_needed(void* stream, const char* what) {
     if (stream != nullptr) return;
@@ -694,7 +733,15 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     // launching a block per row for a 2-row call.
     const unsigned warps_per_block = 4;
     const unsigned grid = (unsigned) ((rows + warps_per_block - 1) / warps_per_block);
+#ifdef STRATA_Q4_OPT
+    if (cols <= 256 && rmsnorm_hoist_enabled()) {
+        rms_norm_weighted_hoist_kernel<<<grid, warps_per_block * 32, 0, (cudaStream_t) stream>>>(x, w, rows, cols, eps);
+    } else {
+        rms_norm_weighted_kernel<<<grid, warps_per_block * 32, 0, (cudaStream_t) stream>>>(x, w, rows, cols, eps);
+    }
+#else
     rms_norm_weighted_kernel<<<grid, warps_per_block * 32, 0, (cudaStream_t) stream>>>(x, w, rows, cols, eps);
+#endif
     check_launch("rms_norm_weighted");
     sync_if_needed(stream, "rms_norm_weighted");
 }

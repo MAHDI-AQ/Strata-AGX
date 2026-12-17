@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (909)
+## Switches you can turn on (916)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -20,6 +20,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_ADAPT_OVERLAP` | text | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md), [DETAILS.md](DETAILS.md), [SECOND_GPU.md](SECOND_GPU.md) |
 | `STRATA_ALLOW_PIPED_MTP` | text | NVIDIA and AMD | - |
 | `STRATA_AMD_COMMUNITY_TUNING` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_AMPERE_SM86_STAGE` | number | NVIDIA | - |
 | `STRATA_ARENA_COPY_REGISTER` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_ARENA_FALLBACK_RESIDENT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_ARENA_MMAP` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-03-community-2x-mi50/README.md) |
@@ -46,6 +47,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_BATCH_DECODE_SHARE` | number | NVIDIA and AMD, Intel Arc | [QWEN4_35B.md](QWEN4_35B.md), [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [BATCHING.md](BATCHING.md) |
 | `STRATA_BATCH_DOORBELL` | text | NVIDIA and AMD | - |
 | `STRATA_BATCH_FIXED_GRAPH` | number | NVIDIA and AMD | - |
+| `STRATA_BATCH_FIXED_GRAPH_BUCKETS` | on / off | NVIDIA and AMD | - |
 | `STRATA_BATCH_GRAPH_CAP` | number | NVIDIA and AMD | [2026-11-27-badmit-stage2.md](bench-results/2026-11-27-badmit-stage2.md) |
 | `STRATA_BATCH_GROUPS` | number | NVIDIA and AMD | - |
 | `STRATA_BATCH_HANDOFF` | on / off | NVIDIA and AMD | - |
@@ -145,6 +147,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_FUSED_ATTN` | on / off | NVIDIA and AMD | - |
 | `STRATA_GDN_CHUNK` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md), [GDN_CONTRACT.md](GDN_CONTRACT.md), [RESULTS.md](bench-results/2026-10-02-gdn-chunk/RESULTS.md) |
 | `STRATA_GDN_DEFERRED` | on / off | NVIDIA and AMD | - |
+| `STRATA_GDN_GROUPS_QFUSE_COMMIT` | on / off | NVIDIA and AMD | - |
 | `STRATA_GDN_NORM_QFUSE` | number | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
 | `STRATA_GDN_NORM_WARP` | on / off | NVIDIA and AMD | - |
 | `STRATA_GDN_PARK_BF16_LZ4` | on / off | NVIDIA and AMD | - |
@@ -197,6 +200,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HANDOFF_FP8_ASYNC` | on / off | NVIDIA and AMD | - |
 | `STRATA_HANDOFF_PACK_ASYNC` | on / off | NVIDIA and AMD | - |
 | `STRATA_HANDOFF_PIPE` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
+| `STRATA_HC_BF16TC` | number | NVIDIA and AMD | - |
 | `STRATA_HC_PERSIST` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/README.md), [README.md](bench-results/2026-10-12-hc-persist-gfx1030/README.md) |
 | `STRATA_HC_Q8_BF16TC` | number | NVIDIA and AMD | - |
 | `STRATA_HC_Q8_FAST` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -688,7 +692,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q4_STAGE_PROF` | on / off | Intel Arc | - |
 | `STRATA_Q4_SUBLAYER_MEGA` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q4_SUBLAYER_MEGA_EXACT` | text | NVIDIA and AMD | - |
+| `STRATA_Q6K_BM64_DEC` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q6_PLANAR` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_Q8_BM64_DEC` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q8_GATHER_WIDE` | on / off | NVIDIA | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_Q8_INPLACE` | on / off | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_Q8_INPLACE_MIN_OUT` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
@@ -801,6 +807,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_RESIDENT_EXPERTS_ONLY` | on / off | NVIDIA and AMD | - |
 | `STRATA_RESIDENT_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_RESIDENT_PLAN_FAST` | on / off | NVIDIA and AMD | - |
+| `STRATA_RMSNORM_HOIST` | on / off | NVIDIA and AMD | - |
 | `STRATA_ROCBLAS_TUNING` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md) |
 | `STRATA_ROCBLAS_VERBOSE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md) |
 | `STRATA_ROPE_TABLE_SKIP` | on / off | NVIDIA and AMD | - |

@@ -334,6 +334,18 @@ int main() {
           !bg::df2_canonical_slot_order(false, false, true, 4, 8),
           "df2 backoff: canonical ascending slot order when all active slots fit in one window");
 
+#ifdef STRATA_Q4_OPT
+    check(bg::batch_prefix_bucket(1, 4, 2, 2) == 2,
+          "fixed-graph buckets: active {0,1} on 4 slots -> bucket 2");
+    check(bg::batch_prefix_bucket(2, 4, 3, 2) == 4,
+          "fixed-graph buckets: active {0,1,2} on 4 slots -> bucket 4");
+    check(bg::batch_prefix_bucket(3, 4, 2, 2) == 0,
+          "fixed-graph buckets: active {0,3} exceeds slack=1 -> 0 (unpadded)");
+    check(bg::batch_prefix_bucket(5, 8, 5, 2) == 6 &&
+          bg::batch_prefix_bucket(7, 8, 7, 2) == 8 &&
+          bg::batch_prefix_bucket(1, 8, 1, 2) == 0,
+          "fixed-graph buckets: canonical {2,4,6,8} ladder and min_active guard");
+#endif
     std::printf("%s\n", g_fail == 0 ? "batch_groups_test: all passed" : "batch_groups_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }
