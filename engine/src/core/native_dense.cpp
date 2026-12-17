@@ -10,6 +10,9 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+#include "strata/kernels/hc_soa128_contract.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -118,6 +121,30 @@ bool hc_q8_name(const std::string& name) {
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+void record_hc_q8_boot_crc(int crc_dev, const std::string& name, const void* dev_ptr, uint64_t bytes,
+                           int64_t ne0, int64_t ne1, const void* host_aos, bool hc_soa_on) {
+    const std::string tag = name + "#hcq";
+    if (hc_soa_on && name.rfind("blk.", 0) == 0 && hc_q8_name(name)) {
+        namespace soa = strata::kernels::hc_soa128_contract;
+        const bool is_down = name.ends_with("_down.weight");
+        const bool is_up = name.ends_with("_up.weight");
+        const bool down_ok = is_down && ne0 == soa::kD && ne1 == soa::kLR &&
+                             bytes == (uint64_t) (soa::kD / 32) * soa::kQ8B * soa::kLR;
+        const bool up_ok = is_up && ne0 == soa::kLR && ne1 == soa::kD &&
+                           bytes == (uint64_t) (soa::kLR / 32) * soa::kQ8B * soa::kD;
+        if (down_ok || up_ok) {
+            const auto* bp = static_cast<const uint8_t*>(host_aos);
+            std::vector<uint8_t> aos(bp, bp + bytes);
+            const std::vector<uint8_t> repacked = is_up ? soa::repack_hc_up4_soa128(aos)
+                                                        : soa::repack_hc_down_soa128(aos);
+            boot_crc_record(crc_dev, "dense", tag.c_str(), dev_ptr, bytes, repacked.data());
+            return;
+        }
+    }
+    boot_crc_record(crc_dev, "dense", tag.c_str(), dev_ptr, bytes, host_aos);
+}
+#endif
 // S25: the GGUF keeps the inject rows as F32 - quantized here to Q8_0 (ggml's reference rounding) so the Q8_0 read
 // covers every hc projection
 uint16_t half_bits(float f) {
@@ -394,6 +421,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         dev_ = crc_dev;
         boot_crc_clear_holder(crc_dev, "dense");
     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    const bool hc_soa_crc = crc_on && hc_q8_env() && strata::kernels::fused_gr_hc_soa128_enabled();
+#endif
     try {
         std::vector<Pending> pending;
         std::set<std::string> seen;
@@ -691,7 +721,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                    cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
                     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                    if (crc_on) record_hc_q8_boot_crc(crc_dev, tensor.name, p, bytes, ref.ne0, ref.ne1,
+                                                      f32_inject ? (const void*) q8.data() : gguf.tensor_data(tensor),
+                                                      hc_soa_crc);
+#else
                     if (crc_on) boot_crc_record(crc_dev, "dense", (tensor.name + "#hcq").c_str(), p, bytes, f32_inject ? (const void*) q8.data() : gguf.tensor_data(tensor));
+#endif
                     ref.hc_q8 = p;
                     if (hc_own) weights_.push_back(hc_own.release());
                     hc_q8_bytes += bytes;
@@ -726,7 +762,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (cudaMemcpy(p, q8.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = "native dense (STRATA_HC_Q8) upload " + name; return false;
                     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                    if (crc_on) record_hc_q8_boot_crc(crc_dev, name, p, bytes, ref.ne0, ref.ne1, q8.data(), hc_soa_crc);
+#else
                     if (crc_on) boot_crc_record(crc_dev, "dense", (name + "#hcq").c_str(), p, bytes, q8.data());
+#endif
                 } else {
                     strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) p, (int64_t) nb, nullptr);
                 }
