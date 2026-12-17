@@ -17,6 +17,7 @@ from __future__ import annotations
 import array
 import bisect
 import collections
+import contextlib
 import hashlib
 import json
 import logging
@@ -66,6 +67,168 @@ def _fast_json_bytes(obj: Any) -> bytes:
     if _orjson is not None:
         return _orjson.dumps(obj, option=_orjson.OPT_SORT_KEYS)
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+
+
+class _RequestHashMemo:
+    """Per-request lock-free memoization for message-history canonical digests.
+
+    Pinned string/object references are released automatically when the enclosing
+    `request_hash_scope()` exits, preventing `id()` reuse and eliminating redundant
+    full-history serialization/hashing across resolve_session, extract_base_prefix,
+    _encode_messages_no_gen_prompt, and record_turn_lineage.
+    """
+
+    __slots__ = ("msg_digests", "tk_digests", "_pinned", "msg_hits", "msg_misses", "tk_hits", "tk_misses")
+
+    def __init__(self) -> None:
+        self.msg_digests: dict[tuple, bytes] = {}
+        self.tk_digests: dict[tuple, bytes] = {}
+        self._pinned: list[Any] = []
+        self.msg_hits: int = 0
+        self.msg_misses: int = 0
+        self.tk_hits: int = 0
+        self.tk_misses: int = 0
+
+
+_REQUEST_HASH_LOCAL = threading.local()
+
+
+def get_active_request_hash_memo() -> _RequestHashMemo | None:
+    stack = getattr(_REQUEST_HASH_LOCAL, "stack", None)
+    return stack[-1] if stack else None
+
+
+@contextlib.contextmanager
+def request_hash_scope():
+    """Scope per-message canonical hash memoization to a single request lifecycle."""
+    stack = getattr(_REQUEST_HASH_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _REQUEST_HASH_LOCAL.stack = stack
+    memo = _RequestHashMemo()
+    stack.append(memo)
+    try:
+        yield memo
+    finally:
+        stack.pop()
+        memo.msg_digests.clear()
+        memo.tk_digests.clear()
+        memo._pinned.clear()
+
+
+def _immutable_fast_key(obj: Any, memo: _RequestHashMemo, depth: int = 0) -> tuple | None:
+    """Return a mutation-safe structural key for dicts/lists of immutable leaves within a request scope.
+
+    Strings are keyed by `(str, id(s))` while pinned in `memo._pinned` for the request
+    lifetime so their address cannot be recycled and in-place dict replacement always misses.
+    """
+    if depth > 4:
+        return None
+    t = type(obj)
+    if t is str:
+        memo._pinned.append(obj)
+        return ("s", id(obj))
+    if obj is None or t is bool or t is int or t is float:
+        return ("p", t, obj)
+    if t is dict:
+        if len(obj) > 16:
+            return None
+        items = []
+        for k, v in obj.items():
+            if type(k) is not str:
+                return None
+            vk = _immutable_fast_key(v, memo, depth + 1)
+            if vk is None:
+                return None
+            items.append((k, vk))
+        items.sort(key=lambda kv: kv[0])
+        return ("d", tuple(items))
+    if t is list or t is tuple:
+        if len(obj) > 16:
+            return None
+        parts = []
+        for elem in obj:
+            ek = _immutable_fast_key(elem, memo, depth + 1)
+            if ek is None:
+                return None
+            parts.append(ek)
+        return ("l", tuple(parts))
+    return None
+
+
+def _msg_digest(msg: Any, memo: _RequestHashMemo | None = None) -> bytes:
+    fk = _immutable_fast_key(msg, memo) if memo is not None else None
+    if fk is not None:
+        hit = memo.msg_digests.get(fk)
+        if hit is not None:
+            memo.msg_hits += 1
+            return hit
+    digest = hashlib.sha256(_fast_json_bytes(msg)).digest()
+    if memo is not None:
+        memo.msg_misses += 1
+        if fk is not None:
+            memo.msg_digests[fk] = digest
+    return digest
+
+
+def _tools_kw_digest(tools: list[dict] | None, kw: dict | None, memo: _RequestHashMemo | None = None) -> bytes:
+    tools_seq = tools or []
+    kw_dict = kw or {}
+    fk = None
+    if memo is not None:
+        kw_key = _immutable_fast_key(kw_dict, memo)
+        if kw_key is not None:
+            if not tools_seq:
+                fk = ("tk", (), kw_key)
+            else:
+                # Key each tool entry cleanly so large tool lists are only serialized once per request.
+                t_keys = []
+                ok = True
+                for item in tools_seq:
+                    ik = _immutable_fast_key(item, memo)
+                    if ik is None:
+                        ok = False
+                        break
+                    t_keys.append(ik)
+                if ok:
+                    fk = ("tk", tuple(t_keys), kw_key)
+        if fk is not None:
+            hit = memo.tk_digests.get(fk)
+            if hit is not None:
+                memo.tk_hits += 1
+                return hit
+    digest = hashlib.sha256(_fast_json_bytes({"t": tools_seq, "k": kw_dict})).digest()
+    if memo is not None:
+        memo.tk_misses += 1
+        if fk is not None:
+            memo.tk_digests[fk] = digest
+    return digest
+
+
+def _canonical_prefix_hasher(
+    messages: Sequence[dict],
+    tools: list[dict] | None,
+    kw: dict | None,
+    memo: _RequestHashMemo | None = None,
+):
+    if memo is None:
+        memo = get_active_request_hash_memo()
+    h = hashlib.sha256()
+    h.update(b"strata-canon-v2\x00")
+    h.update(_tools_kw_digest(tools, kw, memo))
+    h.update(b"\x00")
+    for m in messages:
+        h.update(_msg_digest(m, memo))
+    return h
+
+
+def _canonical_messages_sha(
+    messages: Sequence[dict],
+    tools: list[dict] | None,
+    kw: dict | None,
+    memo: _RequestHashMemo | None = None,
+) -> str:
+    return _canonical_prefix_hasher(messages, tools, kw, memo=memo).hexdigest()
 
 
 def clear_router_caches() -> None:
@@ -396,15 +559,24 @@ class ResponseLineageStore:
     def _apply_sql_batch(self, batch: list[tuple]) -> None:
         if not batch:
             return
+        # Serialize potentially multi-megabyte message histories OUTSIDE self._lock so concurrent
+        # HTTP request threads calling get_alias/get_response/get_conversation never stall on JSON.
+        prepared: list[tuple] = []
+        for item in batch:
+            if item[0] == "response":
+                _, response_id, session_key, session_id, seq_len, prompt_crc32, messages, now = item
+                msg_json = _fast_json_bytes(messages).decode("utf-8") if messages is not None else None
+                prepared.append(("response", response_id, session_key, session_id, int(seq_len), int(prompt_crc32), msg_json, now))
+            else:
+                prepared.append(item)
         with self._lock:
             if self._closed:
                 return
             conn = self._ensure_conn()
-            for item in batch:
+            for item in prepared:
                 op = item[0]
                 if op == "response":
-                    _, response_id, session_key, session_id, seq_len, prompt_crc32, messages, now = item
-                    msg_json = _fast_json_bytes(messages).decode("utf-8") if messages is not None else None
+                    _, response_id, session_key, session_id, seq_len, prompt_crc32, msg_json, now = item
                     conn.execute(
                         """
                         INSERT INTO response_lineage(response_id, session_key, session_id, seq_len, prompt_crc32, messages_json, updated_at)
@@ -417,7 +589,7 @@ class ResponseLineageStore:
                             messages_json=excluded.messages_json,
                             updated_at=excluded.updated_at
                         """,
-                        (response_id, session_key, session_id, int(seq_len), int(prompt_crc32), msg_json, now),
+                        (response_id, session_key, session_id, seq_len, prompt_crc32, msg_json, now),
                     )
                 elif op == "conversation":
                     _, conversation_id, session_key, session_id, last_response_id, seq_len, now = item
@@ -580,7 +752,7 @@ class ResponseLineageStore:
         msgs = None
         if row[4]:
             try:
-                msgs = json.loads(row[4])
+                msgs = _orjson.loads(row[4]) if _orjson is not None else json.loads(row[4])
             except Exception:
                 msgs = None
         res = {
@@ -1163,7 +1335,7 @@ def _encode_messages_no_gen_prompt(
     kw["add_generation_prompt"] = False
     mfp = model_fingerprint(svc)
     tfp = template_fingerprint(svc, kw)
-    canonical_sha = hashlib.sha256(_fast_json_bytes({"m": messages, "t": tools or [], "k": kw})).hexdigest()
+    canonical_sha = _canonical_messages_sha(messages, tools, kw)
     ckey = (mfp, tfp, canonical_sha)
     with _PREFIX_TOKEN_CACHE_LOCK:
         cached = _PREFIX_TOKEN_CACHE.get(ckey)
@@ -1380,9 +1552,7 @@ def resolve_and_acquire_session(
                 kw_ng["add_generation_prompt"] = False
                 mfp_c = model_fingerprint(svc)
                 tfp_c = template_fingerprint(svc, kw_ng)
-                c_sha = hashlib.sha256(
-                    _fast_json_bytes({"m": msgs[: last_asst_idx + 1], "t": tools or [], "k": kw_ng})
-                ).hexdigest()
+                c_sha = _canonical_messages_sha(msgs[: last_asst_idx + 1], tools, kw_ng)
                 ckey_c = (mfp_c, tfp_c, c_sha)
                 with _PREFIX_TOKEN_CACHE_LOCK:
                     _PREFIX_TOKEN_CACHE[ckey_c] = tuple(prefix_tokens)
@@ -1550,6 +1720,8 @@ def record_turn_lineage(
                         kw_no_gen_lin = dict(kwargs or {})
                         kw_no_gen_lin["add_generation_prompt"] = False
                         tfp_no_gen_lin = template_fingerprint(svc, kw_no_gen_lin)
+                    base_lin_hasher = None
+                    active_memo = get_active_request_hash_memo()
                     for variant in _assistant_variants(norm_asst, tools, _already_normalized=True):
                         var_ids = (
                             _encode_assistant_variant_tail(svc, stripped_ctx[0], stripped_ctx[1], kwargs, variant)
@@ -1568,10 +1740,11 @@ def record_turn_lineage(
                                 prefix_crc32=rcrc,
                             )
                             if prehydrate_v2 and stripped_ctx is not None and kw_no_gen_lin is not None:
-                                cand_msgs = list(messages) + [variant]
-                                c_sha = hashlib.sha256(
-                                    _fast_json_bytes({"m": cand_msgs, "t": tools or [], "k": kw_no_gen_lin})
-                                ).hexdigest()
+                                if base_lin_hasher is None:
+                                    base_lin_hasher = _canonical_prefix_hasher(messages, tools, kw_no_gen_lin, memo=active_memo)
+                                vh = base_lin_hasher.copy()
+                                vh.update(_msg_digest(variant, active_memo))
+                                c_sha = vh.hexdigest()
                                 ckey = (mfp, tfp_no_gen_lin, c_sha)
                                 full_prefix_tup = tuple(stripped_ctx[2]) + tuple(var_ids)
                                 with _PREFIX_TOKEN_CACHE_LOCK:
@@ -1826,7 +1999,7 @@ def extract_base_prefix(
     tfp = template_fingerprint(svc, kwargs)
     kw = dict(kwargs or {})
     kw["add_generation_prompt"] = False
-    root_canon_sha = hashlib.sha256(_fast_json_bytes({"m": root_msgs, "t": tools or [], "k": kw})).hexdigest()
+    root_canon_sha = _canonical_messages_sha(root_msgs, tools, kw)
     b_cache_key = (mfp, tfp, root_canon_sha)
 
     with _BASE_PREFIX_CACHE_LOCK:
