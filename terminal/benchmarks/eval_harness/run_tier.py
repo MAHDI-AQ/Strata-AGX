@@ -889,7 +889,10 @@ def execute_tier_run(
 
     try:
         for cmd in plan.get("commands") or ():
-            cname = f"agx-tier{plan['tier']}-{uuid.uuid4().hex[:8]}"
+            tier_val = plan.get("tier")
+            prof_val = plan.get("profile")
+            cname_tag = f"tier{tier_val}" if tier_val is not None else (str(prof_val) if prof_val else "eval")
+            cname = f"agx-{cname_tag}-{uuid.uuid4().hex[:8]}"
             try:
                 if cmd and cmd[0] == "docker":
                     docker_cmd = list(cmd)
@@ -1110,6 +1113,11 @@ def build_profile_execution_plan(
                 "subsample_limit": int(eff_limit),
                 **({"shuffle_seed": int(sample_shuffle)} if sample_shuffle is not None else {}),
             }
+        extra_inspect_args: tuple[str, ...] = (
+            ("-T", f"limit={int(eff_limit)}")
+            if (task_fn == "agx_hermes_tool_recovery_task" and eff_limit is not None)
+            else ()
+        )
         categories[category].append(label)
         commands.append(
             build_inspect_docker_command(
@@ -1128,6 +1136,7 @@ def build_profile_execution_plan(
                 max_tokens=max_tokens,
                 limit=int(eff_limit) if eff_limit is not None else None,
                 sample_shuffle=sample_shuffle,
+                extra_inspect_args=extra_inspect_args,
                 context_tokens=context_tokens,
                 ca_cert_path=ca_cert_path,
             )
@@ -1451,6 +1460,8 @@ def build_profile_execution_plan(
             if skipped_harbor_suites
             else {}
         ),
+        "api_key_file": str(api_key_file) if api_key_file is not None else None,
+        "ca_cert": str(ca_cert_path) if ca_cert_path is not None else None,
         "command_count": len(commands),
         "commands": commands,
     }
@@ -1546,7 +1557,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 binary_sha256="off_box_http",
                 config_sha256="off_box_http",
                 hardware_coord="4x_rtx4090_openai_gateway",
-                regime={"concurrency": 1, "prompt_len": 0, "ignore_eos": False, "temp": 0.0, "seed": 42, "flags_active": [f"tier={args.tier}", "mode=run"]},
+                regime={
+                    "concurrency": 1,
+                    "prompt_len": 0,
+                    "ignore_eos": False,
+                    "temp": 0.0,
+                    "seed": 42,
+                    "flags_active": (
+                        [f"profile={args.profile}", "mode=run"]
+                        if args.profile is not None
+                        else [f"tier={args.tier}", "mode=run"]
+                    ),
+                },
                 metrics={"error": str(exc)},
                 statistical_tests={},
                 hardware_safety={"collector_ok": False, "new_xids": 0, "min_vram_free_mib": 0.0, "max_temp_c": 0.0, "vm_swap_kb": 0, "sm89_disallowed_spills": 0},

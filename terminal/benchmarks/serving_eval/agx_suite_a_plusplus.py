@@ -1046,6 +1046,7 @@ def _send_base_clone_request(
     api_key: str = "",
     ca_cert_path: Path | None = None,
     insecure_tls: bool = False,
+    max_tokens: int = 32,
     stall_timeout_s: float = 180.0,
     total_timeout_s: float = 300.0,
 ) -> dict[str, Any]:
@@ -1068,7 +1069,7 @@ def _send_base_clone_request(
     body = {
         "model": model,
         "messages": list(messages),
-        "max_tokens": 32,
+        "max_tokens": int(max_tokens),
         "temperature": 0.0,
         "seed": 42,
         "stream": True,
