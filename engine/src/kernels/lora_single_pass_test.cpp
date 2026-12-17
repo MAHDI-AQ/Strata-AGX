@@ -435,17 +435,141 @@ void test_single_pass_loop_adapter_invariants() {
     CHECK(la.has_single_pass_lora());
     CHECK(la.has_any_adapter());
 
-    // Distinct cache keys: unloaded=0, single-pass LoRA >= 2, different scale -> different key.
-    const uint64_t k0 = loop_cache_key_for_single_pass(false, "", 1.0f, 0);
-    const uint64_t k1 = loop_cache_key_for_single_pass(true, la.ckpt_path, 0.75f, 12);
-    const uint64_t k2 = loop_cache_key_for_single_pass(true, la.ckpt_path, 1.0f, 12);
-    const uint64_t k3 = loop_cache_key_for_single_pass(true, "/tmp/other/adapter_model.safetensors", 0.75f, 12);
+    // Distinct cache keys: unloaded=0, single-pass LoRA >= 2, different scale/path/content_hash -> different key.
+    const uint64_t k0 = loop_cache_key_for_single_pass(false, "", 1.0f, 0, 0);
+    const uint64_t k1 = loop_cache_key_for_single_pass(true, la.ckpt_path, 0.75f, 12, 0x1111222233334444ull);
+    const uint64_t k2 = loop_cache_key_for_single_pass(true, la.ckpt_path, 1.0f, 12, 0x1111222233334444ull);
+    const uint64_t k3 = loop_cache_key_for_single_pass(true, "/tmp/other/adapter_model.safetensors", 0.75f, 12, 0x1111222233334444ull);
+    const uint64_t k4 = loop_cache_key_for_single_pass(true, la.ckpt_path, 0.75f, 12, 0x5555666677778888ull);
     CHECK(k0 == 0);
     CHECK(k1 >= 2);
     CHECK(k2 >= 2);
     CHECK(k3 >= 2);
+    CHECK(k4 >= 2);
     CHECK(k1 != k2);
     CHECK(k1 != k3);
+    CHECK(k1 != k4);
+}
+
+void test_geometry_validation_content_hash_and_oob_safetensors() {
+    using namespace strata::kernels;
+    using namespace strata::kernels::peft_lora;
+    namespace fs = std::filesystem;
+
+    const fs::path tmp_root = fs::temp_directory_path() / "strata_lora_p0_test";
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+    fs::create_directories(tmp_root, ec);
+
+    // Build a small synthetic Qwen4-like geometry (n_layers=8, qsa_interval=4 => QSA at layers 3 and 7)
+    LoraGeometrySpec geo;
+    geo.n_layers = 8;
+    geo.n_embd = 24;
+    geo.hc = 4;
+    geo.qsa_interval = 4;
+    geo.validate_geometry = true;
+    geo.is_qsa = {0, 0, 0, 1, 0, 0, 0, 1};
+    geo.expected_in[(int) LoopTarget::kGdnQkv] = 24; geo.expected_out[(int) LoopTarget::kGdnQkv] = 48;
+    geo.expected_in[(int) LoopTarget::kGdnZ]   = 24; geo.expected_out[(int) LoopTarget::kGdnZ]   = 32;
+    geo.expected_in[(int) LoopTarget::kGdnA]   = 24; geo.expected_out[(int) LoopTarget::kGdnA]   = 8;
+    geo.expected_in[(int) LoopTarget::kGdnB]   = 24; geo.expected_out[(int) LoopTarget::kGdnB]   = 8;
+    geo.expected_in[(int) LoopTarget::kGdnOut] = 32; geo.expected_out[(int) LoopTarget::kGdnOut] = 24;
+    geo.expected_in[(int) LoopTarget::kQsaQ]   = 24; geo.expected_out[(int) LoopTarget::kQsaQ]   = 64; // interleaved [Q|gate]
+    geo.expected_in[(int) LoopTarget::kQsaK]   = 24; geo.expected_out[(int) LoopTarget::kQsaK]   = 16;
+    geo.expected_in[(int) LoopTarget::kQsaV]   = 24; geo.expected_out[(int) LoopTarget::kQsaV]   = 16;
+    geo.expected_in[(int) LoopTarget::kQsaO]   = 32; geo.expected_out[(int) LoopTarget::kQsaO]   = 24;
+    geo.expected_in[(int) LoopTarget::kMoeGate] = 24; geo.expected_out[(int) LoopTarget::kMoeGate] = 16;
+    geo.expected_in[(int) LoopTarget::kShGate] = 24; geo.expected_out[(int) LoopTarget::kShGate] = 20;
+    geo.expected_in[(int) LoopTarget::kShUp]   = 24; geo.expected_out[(int) LoopTarget::kShUp]   = 20;
+    geo.expected_in[(int) LoopTarget::kShDown] = 20; geo.expected_out[(int) LoopTarget::kShDown] = 24;
+
+    // 1. Valid geometry adapter passes & produces non-zero deterministic content hash.
+    const fs::path ok_dir = tmp_root / "ok";
+    fs::create_directories(ok_dir, ec);
+    {
+        std::ofstream cfg(ok_dir / "adapter_config.json");
+        cfg << R"({"r": 4, "lora_alpha": 8.0, "use_rslora": false})";
+    }
+    std::vector<float> a_q(4 * 24, 0.25f), b_q(64 * 4, 0.5f);
+    std::vector<float> a_g(4 * 24, 0.125f), b_g(48 * 4, -0.25f);
+    write_safetensors(ok_dir / "adapter_model.safetensors", {
+        {"model.layers.0.linear_attn.in_proj_qkv.lora_A.weight", "F32", {4, 24}, a_g},
+        {"model.layers.0.linear_attn.in_proj_qkv.lora_B.weight", "F32", {48, 4}, b_g},
+        {"model.layers.3.self_attn.q_proj.lora_A.weight", "F32", {4, 24}, a_q},
+        {"model.layers.3.self_attn.q_proj.lora_B.weight", "F32", {64, 4}, b_q},
+    });
+    PeftLoraBundle b1, b2, b3, b4;
+    std::string err;
+    CHECK(load_peft_lora_host(ok_dir.string(), 1.0f, 8, 128, b1, err, &geo));
+    CHECK(load_peft_lora_host(ok_dir.string(), 1.0f, 8, 128, b2, err, &geo));
+    CHECK(b1.content_hash != 0);
+    CHECK(b1.content_hash == b2.content_hash);
+
+    // Editing adapter_config.json at the SAME path must change content_hash!
+    {
+        std::ofstream cfg(ok_dir / "adapter_config.json");
+        cfg << R"({"r": 4, "lora_alpha": 16.0, "use_rslora": false})";
+    }
+    CHECK(load_peft_lora_host(ok_dir.string(), 1.0f, 8, 128, b3, err, &geo));
+    CHECK(b3.content_hash != b1.content_hash);
+
+    // Overwriting a weight value at the SAME path must change content_hash!
+    b_q[0] = 0.75f;
+    write_safetensors(ok_dir / "adapter_model.safetensors", {
+        {"model.layers.0.linear_attn.in_proj_qkv.lora_A.weight", "F32", {4, 24}, a_g},
+        {"model.layers.0.linear_attn.in_proj_qkv.lora_B.weight", "F32", {48, 4}, b_g},
+        {"model.layers.3.self_attn.q_proj.lora_A.weight", "F32", {4, 24}, a_q},
+        {"model.layers.3.self_attn.q_proj.lora_B.weight", "F32", {64, 4}, b_q},
+    });
+    CHECK(load_peft_lora_host(ok_dir.string(), 1.0f, 8, 128, b4, err, &geo));
+    CHECK(b4.content_hash != b3.content_hash);
+
+    // 2. Wrong hidden size (in_dim=32 instead of 24) -> hard reject
+    write_safetensors(tmp_root / "wrong_hidden.safetensors", {
+        {"model.layers.0.mlp.gate.lora_A.weight", "F32", {4, 32}, std::vector<float>(4 * 32, 0.1f)},
+        {"model.layers.0.mlp.gate.lora_B.weight", "F32", {16, 4}, std::vector<float>(16 * 4, 0.1f)},
+    });
+    CHECK(!load_peft_lora_host((tmp_root / "wrong_hidden.safetensors").string(), 1.0f, 8, 128, b1, err, &geo));
+    CHECK(err.find("dimension mismatch") != std::string::npos);
+
+    // 3. Non-gated q_proj [32, 24] instead of interleaved [Q|gate] [64, 24] -> hard reject
+    write_safetensors(tmp_root / "nongated_q.safetensors", {
+        {"model.layers.3.self_attn.q_proj.lora_A.weight", "F32", {4, 24}, std::vector<float>(4 * 24, 0.1f)},
+        {"model.layers.3.self_attn.q_proj.lora_B.weight", "F32", {32, 4}, std::vector<float>(32 * 4, 0.1f)},
+    });
+    CHECK(!load_peft_lora_host((tmp_root / "nongated_q.safetensors").string(), 1.0f, 8, 128, b1, err, &geo));
+    CHECK(err.find("dimension mismatch") != std::string::npos);
+
+    // 4. GDN target on QSA layer 3 -> hard reject
+    write_safetensors(tmp_root / "gdn_on_qsa.safetensors", {
+        {"model.layers.3.linear_attn.in_proj_qkv.lora_A.weight", "F32", {4, 24}, std::vector<float>(4 * 24, 0.1f)},
+        {"model.layers.3.linear_attn.in_proj_qkv.lora_B.weight", "F32", {48, 4}, std::vector<float>(48 * 4, 0.1f)},
+    });
+    CHECK(!load_peft_lora_host((tmp_root / "gdn_on_qsa.safetensors").string(), 1.0f, 8, 128, b1, err, &geo));
+    CHECK(err.find("GDN target") != std::string::npos);
+
+    // 5. QSA target on GDN layer 0 -> hard reject
+    write_safetensors(tmp_root / "qsa_on_gdn.safetensors", {
+        {"model.layers.0.self_attn.q_proj.lora_A.weight", "F32", {4, 24}, std::vector<float>(4 * 24, 0.1f)},
+        {"model.layers.0.self_attn.q_proj.lora_B.weight", "F32", {64, 4}, std::vector<float>(64 * 4, 0.1f)},
+    });
+    CHECK(!load_peft_lora_host((tmp_root / "qsa_on_gdn.safetensors").string(), 1.0f, 8, 128, b1, err, &geo));
+    CHECK(err.find("QSA target") != std::string::npos);
+
+    // 6. Malicious/truncated safetensors with huge off1 beyond file_size -> rejected before raw.resize()
+    {
+        const fs::path bad_sf = tmp_root / "oob_offsets.safetensors";
+        const std::string hdr = R"({"model.layers.0.mlp.gate.lora_A.weight":{"dtype":"F32","shape":[4,24],"data_offsets":[0,100000000000]}})";
+        const uint64_t hlen = hdr.size();
+        std::ofstream f(bad_sf, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), (std::streamsize) hlen);
+        f.close();
+        CHECK(!load_peft_lora_host(bad_sf.string(), 1.0f, 8, 128, b1, err, &geo));
+        CHECK(err.find("out of file bounds") != std::string::npos);
+    }
+
+    fs::remove_all(tmp_root, ec);
 }
 
 }  // namespace
@@ -455,6 +579,7 @@ int main() {
     test_module_name_mapping_all_12_qwen4_targets();
     test_safetensors_loading_and_delta_parity();
     test_single_pass_loop_adapter_invariants();
+    test_geometry_validation_content_hash_and_oob_safetensors();
     if (g_failed != 0) {
         std::fprintf(stderr, "lora_single_pass_test: %d/%d checks FAILED\n", g_failed, g_checks);
         return 1;

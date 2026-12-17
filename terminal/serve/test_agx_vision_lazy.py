@@ -126,6 +126,29 @@ class VisionLazyEnv(unittest.TestCase):
                 apply_vision_lazy_env(cfg)
             self.assertEqual(cfg["vision"]["cuda_device"], 2)
 
+    def test_vision_gpu_dev_auto_respects_cuda_visible_devices_indices(self):
+        cfg = {"vision": {"gpu": True}, "args": []}
+        # Physical GPU 0 has most VRAM, but only physical GPUs 2 and 3 are visible (logical 0=phys2, 1=phys3).
+        fake_smi = "0, 9999\n1, 1400\n2, 1950\n3, 4200\n"
+        with mock.patch("serve.server.subprocess.check_output", return_value=fake_smi), \
+                mock.patch.dict(os.environ, {
+                    "STRATA_VISION_LAZY": "1",
+                    "STRATA_VISION_GPU_DEV": "auto",
+                    "CUDA_VISIBLE_DEVICES": "2,3",
+                }, clear=True):
+            apply_vision_lazy_env(cfg)
+        self.assertEqual(cfg["vision"]["cuda_device"], 1)
+
+    def test_vision_gpu_dev_auto_respects_cuda_visible_devices_empty(self):
+        cfg = {"vision": {"gpu": True}, "args": []}
+        with mock.patch.dict(os.environ, {
+            "STRATA_VISION_LAZY": "1",
+            "STRATA_VISION_GPU_DEV": "auto",
+            "CUDA_VISIBLE_DEVICES": "",
+        }, clear=True):
+            apply_vision_lazy_env(cfg)
+        self.assertEqual(cfg["vision"]["cuda_device"], 2)
+
 
 class VisionIdleDown(unittest.TestCase):
     """_vision_idle_down: a recent picture (user or tool) keeps the elastic reader up; a long idle stops it."""
