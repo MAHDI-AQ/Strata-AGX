@@ -751,6 +751,118 @@ bool shared_kv_tier0_capture_stage(const SessionState& s, const ModelGeometry& g
     return true;
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+SharedKvBasePin::SharedKvBasePin(SharedKvBasePin&& o) noexcept
+    : arena(std::move(o.arena)),
+      phys_pages(std::move(o.phys_pages)),
+      prefix_tokens(o.prefix_tokens),
+      device(o.device),
+      ready_event(o.ready_event) {
+    o.prefix_tokens = 0;
+    o.device = -1;
+    o.ready_event = nullptr;
+}
+
+SharedKvBasePin& SharedKvBasePin::operator=(SharedKvBasePin&& o) noexcept {
+    if (this == &o) return *this;
+    release();
+    arena = std::move(o.arena);
+    phys_pages = std::move(o.phys_pages);
+    prefix_tokens = o.prefix_tokens;
+    device = o.device;
+    ready_event = o.ready_event;
+    o.prefix_tokens = 0;
+    o.device = -1;
+    o.ready_event = nullptr;
+    return *this;
+}
+
+void SharedKvBasePin::release() noexcept {
+    if (ready_event != nullptr) {
+        if (device >= 0) {
+            const ScopedDevice on(device);
+            (void) cudaEventDestroy(static_cast<cudaEvent_t>(ready_event));
+            (void) cudaGetLastError();
+        } else {
+            (void) cudaEventDestroy(static_cast<cudaEvent_t>(ready_event));
+            (void) cudaGetLastError();
+        }
+        ready_event = nullptr;
+    }
+    if (arena != nullptr && !phys_pages.empty()) {
+        std::lock_guard<std::mutex> lk(arena->mu);
+        arena->core.unpin_pages(phys_pages);
+    }
+    phys_pages.clear();
+    arena.reset();
+    prefix_tokens = 0;
+    device = -1;
+}
+
+bool shared_kv_pin_prefix(const SessionState& s, int64_t prefix_tokens, void* compute_stream,
+                          SharedKvBasePin& out, std::string& err) {
+    out.release();
+    if (!s.shared_kv || !s.shared_kv->arena || prefix_tokens <= 0) {
+        err = "shared_kv_pool: pin_prefix requires active shared_kv binding and positive prefix_tokens";
+        return false;
+    }
+    const SharedKvBinding& b = *s.shared_kv;
+    std::shared_ptr<SharedKvArena> arena = b.arena;
+    std::vector<int32_t> pinned;
+    {
+        std::lock_guard<std::mutex> lk(arena->mu);
+        if (!arena->core.pin_pages(b.host_page_table, b.max_pages, prefix_tokens, pinned, err)) {
+            return false;
+        }
+    }
+    out.arena = std::move(arena);
+    out.phys_pages = std::move(pinned);
+    out.prefix_tokens = prefix_tokens;
+    out.device = out.arena->device;
+
+    const ScopedDevice on(out.device);
+    cudaEvent_t ev = nullptr;
+    cudaError_t ce = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    if (ce != cudaSuccess) {
+        err = std::string("shared_kv_pool: pin_prefix event create failed: ") + cudaGetErrorString(ce);
+        out.release();
+        return false;
+    }
+    ce = cudaEventRecord(ev, static_cast<cudaStream_t>(compute_stream));
+    if (ce != cudaSuccess) {
+        (void) cudaEventDestroy(ev);
+        (void) cudaGetLastError();
+        err = std::string("shared_kv_pool: pin_prefix event record failed: ") + cudaGetErrorString(ce);
+        out.release();
+        return false;
+    }
+    out.ready_event = static_cast<void*>(ev);
+    return true;
+}
+
+bool shared_kv_save_pinned_layer_array(
+    const SharedKvArena& arena, const std::vector<int32_t>& phys_pages, int64_t local_layer,
+    int array_idx, int64_t n_pages,
+    const std::function<bool(size_t logical_off, const void* dev_src, size_t bytes)>& emit,
+    std::string& err) {
+    if (array_idx < 0 || array_idx >= 5 || n_pages <= 0) return true;
+    if ((int64_t) phys_pages.size() < n_pages) {
+        err = "shared_kv_pool: pinned page table shorter than requested n_pages";
+        return false;
+    }
+    const size_t pb = arena.array_page_bytes[array_idx];
+    const uint8_t* base = static_cast<const uint8_t*>(arena.layer_array_ptr(local_layer, array_idx));
+    if (pb == 0 || base == nullptr) return true;
+    std::vector<SharedKvPageRun> runs;
+    if (!shared_kv_coalesce_runs(phys_pages.data(), n_pages, runs, err)) return false;
+    for (const SharedKvPageRun& r : runs) {
+        if (!emit((size_t) r.logical_start * pb, base + (size_t) r.phys_start * pb, (size_t) r.count * pb))
+            return false;
+    }
+    return true;
+}
+#endif
+
 bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, SessionState& dst, const ModelGeometry& g,
                                   void* stream, std::string& err, size_t max_slice_bytes) {
     if (!dst.shared_kv || !dst.shared_kv->arena || anchor.phys_pages.empty()) {

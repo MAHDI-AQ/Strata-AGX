@@ -268,6 +268,51 @@ struct SharedKvPageCore {
         return true;
     }
 
+#ifdef STRATA_Q4_OPT
+    /// Pin [0, ceil(upto_cells / page_size)) physical pages (refcount++ under caller's arena mutex)
+    /// so post-TTFT async D2H reads an immutable snapshot while subsequent writes CoW-copy any shared
+    /// boundary page cleanly. O(n_pages) pure CPU, 0 B extra VRAM.
+    bool pin_pages(const int32_t* host_pt, int64_t max_pages, int64_t upto_cells,
+                   std::vector<int32_t>& out_phys, std::string& err) {
+        out_phys.clear();
+        const int64_t n_pages = upto_cells > 0 ? (upto_cells + page_size - 1) / page_size : 0;
+        if (n_pages <= 0) return true;
+        if (host_pt == nullptr || n_pages > max_pages) {
+            err = "shared_kv_pool: pin_pages invalid extent";
+            return false;
+        }
+        // Validate every page before mutating refcounts (atomic all-or-nothing).
+        for (int64_t p = 0; p < n_pages; ++p) {
+            const int32_t phys = host_pt[p];
+            if (phys < 0 || (size_t) phys >= refcount.size() || refcount[(size_t) phys] == 0u) {
+                err = "shared_kv_pool: pin_pages encountered unmapped page " + std::to_string(p);
+                return false;
+            }
+        }
+        out_phys.resize((size_t) n_pages);
+        for (int64_t p = 0; p < n_pages; ++p) {
+            const int32_t phys = host_pt[p];
+            ++refcount[(size_t) phys];
+            out_phys[(size_t) p] = phys;
+        }
+        return true;
+    }
+
+    /// Release physical pages previously pinned by pin_pages() under caller's arena mutex.
+    /// Any CoW-orphaned page whose refcount drops to 0 has its page_gen bumped and returns to free_list.
+    void unpin_pages(const std::vector<int32_t>& phys_pages) noexcept {
+        for (const int32_t phys : phys_pages) {
+            if (phys < 0 || (size_t) phys >= refcount.size() || refcount[(size_t) phys] == 0u) continue;
+            if (--refcount[(size_t) phys] == 0u) {
+                ++page_gen[(size_t) phys];
+                free_list.push_back(phys);
+                if (used_pages > 0) --used_pages;
+                ++free_ops;
+            }
+        }
+    }
+#endif
+
     /// Atomically validate that every page in `phys_pages` is still live (refcount > 0) with the exact
     /// recorded generation `page_gens`, then attach `to_pt[0..n_pages)` via refcount++ (0 QSA H2D bytes).
     bool attach_snapshot_pages(const std::vector<int32_t>& phys_pages, const std::vector<uint64_t>& page_gens,

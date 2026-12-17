@@ -371,6 +371,43 @@ bool shared_kv_zero_partial_page_tail(const SharedKvBinding& b, int64_t local_la
 bool shared_kv_tier0_capture_stage(const SessionState& s, const ModelGeometry& g, int64_t prefix_tokens, int device,
                                    void* stream, SharedKvTier0StageAnchor& out, std::string& err);
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+/// RAII refcount pin over [0, ceil(prefix_tokens / page_size)) physical pages inside a SharedKvArena.
+/// Holds refcount++ so subsequent writes to a shared boundary page trigger automatic CoW (leaving the
+/// pinned physical page immutable for post-TTFT async D2H), and guarantees unpin + event cleanup on all
+/// normal, error, cancel, BYIELD, OOM, and shutdown paths (0 B extra VRAM).
+struct SharedKvBasePin {
+    std::shared_ptr<SharedKvArena> arena;
+    std::vector<int32_t> phys_pages;
+    int64_t prefix_tokens = 0;
+    int device = -1;
+    void* ready_event = nullptr;  // cudaEvent_t (cudaEventDisableTiming) recorded on compute_stream
+
+    SharedKvBasePin() = default;
+    SharedKvBasePin(SharedKvBasePin&& o) noexcept;
+    SharedKvBasePin& operator=(SharedKvBasePin&& o) noexcept;
+    SharedKvBasePin(const SharedKvBasePin&) = delete;
+    SharedKvBasePin& operator=(const SharedKvBasePin&) = delete;
+    ~SharedKvBasePin() { release(); }
+
+    bool valid() const noexcept { return arena != nullptr && !phys_pages.empty(); }
+    void release() noexcept;
+};
+
+/// Pin [0, prefix_tokens) physical pages of `s`'s SharedKvBinding under arena->mu and record a
+/// non-blocking CUDA event on `compute_stream` (zero host sync, 0 B extra VRAM).
+bool shared_kv_pin_prefix(const SessionState& s, int64_t prefix_tokens, void* compute_stream,
+                          SharedKvBasePin& out, std::string& err);
+
+/// Coalesce contiguous physical runs from an explicit pinned physical page table (`phys_pages`)
+/// instead of a live SessionState's mutable `host_page_table`.
+bool shared_kv_save_pinned_layer_array(
+    const SharedKvArena& arena, const std::vector<int32_t>& phys_pages, int64_t local_layer,
+    int array_idx, int64_t n_pages,
+    const std::function<bool(size_t logical_off, const void* dev_src, size_t bytes)>& emit,
+    std::string& err);
+#endif
+
 /// Atomically attach a Tier-0 Merkle H_k anchor to `dst`: validates every page epoch under arena mutex,
 /// increments refcounts (0 QSA H2D bytes!), uploads only int32 page_table, and H2D-DMAs only the private
 /// GDN Anchor Snapshot in <= `max_slice_bytes` paced slices plus QSA idx metadata.
