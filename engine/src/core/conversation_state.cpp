@@ -1232,7 +1232,13 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
             conversation_checkpoint_join(c.gdn.data());
             captured.checkpoints.push_back(std::move(c));
         }
-        if (keep_ckpts > 0) prune_checkpoints_for_park(captured.checkpoints, keep_ckpts);
+        if (keep_ckpts > 0) {
+            prune_checkpoints_for_park(captured.checkpoints, keep_ckpts);
+            std::stable_sort(captured.checkpoints.begin(), captured.checkpoints.end(),
+                             [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
+                                 return a.ids.size() < b.ids.size();
+                             });
+        }
     }
 #else
 #ifdef STRATA_WITH_LOOP

@@ -832,11 +832,7 @@ public:
 
     struct Config {
         uint64_t soft_bytes_per_day = 150ULL * 1000ULL * 1000ULL * 1000ULL;  // 150 GB/day
-#ifdef STRATA_Q4_OPT
-        uint64_t hard_bytes_per_day = 200ULL * 1000ULL * 1000ULL * 1000ULL;  // 200 GB/day graceful RAM-only fallback
-#else
         uint64_t hard_bytes_per_day = 300ULL * 1000ULL * 1000ULL * 1000ULL;  // 300 GB/day
-#endif
         uint64_t hard_base_trickle_per_day = 16ULL * 1000ULL * 1000ULL * 1000ULL; // 16 GB/day for unseen >= 8K bases
         uint64_t base_min_tokens = 4096;
         uint64_t hard_base_min_tokens = 8192;
@@ -844,10 +840,12 @@ public:
         uint64_t leaf_min_tokens_soft = 32768;
         uint16_t leaf_min_hits_green = 2;
         uint16_t leaf_min_hits_soft = 3;
+        uint64_t soft_leaf_pace_bps = 1740000ULL;  // 1.74 MB/s
 #ifdef STRATA_Q4_OPT
-        uint64_t soft_leaf_pace_bps = 0ULL;        // 0 ms sleep stall: non-stalling admission-only throttling
         static Config from_env() noexcept {
             Config c{};
+            c.hard_bytes_per_day = 200ULL * 1000ULL * 1000ULL * 1000ULL;  // 200 GB/day graceful RAM-only fallback
+            c.soft_leaf_pace_bps = 0ULL;                                  // 0 ms sleep stall: non-stalling admission-only throttling
             if (const char* sv = std::getenv("STRATA_TBW_SOFT_GB_DAY"); sv != nullptr && sv[0] != '\0') {
                 const long long gb = std::atoll(sv);
                 if (gb > 0) c.soft_bytes_per_day = static_cast<uint64_t>(gb) * 1000ULL * 1000ULL * 1000ULL;
@@ -859,8 +857,6 @@ public:
             if (c.hard_bytes_per_day < c.soft_bytes_per_day) c.hard_bytes_per_day = c.soft_bytes_per_day;
             return c;
         }
-#else
-        uint64_t soft_leaf_pace_bps = 1740000ULL;  // 1.74 MB/s
 #endif
     };
 
@@ -1029,6 +1025,9 @@ public:
     }
 
     bool allow_write(bool is_base, uint64_t tokens, uint16_t hits, uint64_t bytes, uint64_t now_s = 0) const noexcept {
+#ifdef STRATA_Q4_OPT
+        if (force_ram_only_active()) return false; // Watchdog force_ram_only: block 100% of NVMe writes (leaves AND bases, 0 B)
+#endif
         if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
         const Regime r = regime(now_s);
         if (is_base) {
@@ -3490,11 +3489,14 @@ public:
             return true; // write-once immutable base already persisted
         }
         // Always-on non-stalling TbwWriteGovernor (runs EVEN WHEN STRATA_NVME_DELTA_V2=0!):
-        //   - Hard (>= 200 GB/day or /run/nvme-tbw-watchdog/force_ram_only): Graceful RAM-Only Fallback (0 B leaf writes, full-speed NVMe reads).
+        //   - force_ram_only (/run/nvme-tbw-watchdog/force_ram_only): 0 B ALL NVMe writes (BOTH leaves AND bases), full-speed NVMe reads.
+        //   - Hard (>= 200 GB/day): Graceful RAM-Only Fallback (0 B leaf writes; base trickle <= 16 GB/day), full-speed NVMe reads.
         //   - Soft (150..200 GB/day): eviction-only leaf flush (>= 32K tok, hits >= 3, 0 ms sleep).
         //   - Green (< 150 GB/day): full governor on DELTA_V2=1 or speculative bases; min-delta debounce on non-eviction leaves.
+        const bool force_ram_only = tbw_gov_.force_ram_only_active();
         const TbwWriteGovernor::Regime gov_reg = tbw_gov_.regime();
         tbw_gov_.maybe_log_regime_transition(gov_reg);
+        if (force_ram_only) return false; // Watchdog force_ram_only: block 100% of NVMe writes (leaves AND bases, 0 B)
         const uint64_t kh = FlatCacheRingTable::hash_key(k);
         const uint16_t hits = flat_ring_.touch(kh, static_cast<uint32_t>(seq),
                                                static_cast<uint32_t>(std::max<uint64_t>(1, img_bytes >> 10)), is_base);
@@ -4271,7 +4273,17 @@ private:
                 });
             }
 
+#ifdef STRATA_Q4_OPT
+            bool force_ram_now = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                force_ram_now = tbw_gov_.force_ram_only_active();
+            }
+            if (!stop_.load(std::memory_order_acquire) && !cancel_writes_.load(std::memory_order_acquire) &&
+                !force_ram_now && job.image) {
+#else
             if (!stop_.load(std::memory_order_acquire) && !cancel_writes_.load(std::memory_order_acquire) && job.image) {
+#endif
                 SavedConversation::IoPin pin(*job.image);
                 job.image->wait_all_pending();
 
