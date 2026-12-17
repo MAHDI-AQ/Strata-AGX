@@ -528,4 +528,42 @@ inline bool shared_kv_is_pool_oom_error(const std::string& err) {
            err.find("shared_kv_pool: clone_prefix out of physical pages") != std::string::npos;
 }
 
+/// Default cell capacity for SharedKvArena.
+/// Under Strata-AGX (`agx_opt = true`, STRATA_Q4_OPT), preserves the 8,388,608-cell (2,097,152-page)
+/// cap so `--batch 16 --max-context 524288` allocates full 10,240 / 15,360 MiB arenas even with CoW on.
+/// Under upstream (`agx_opt = false`, flash_next), preserves upstream #9057's 2x/4x multiplier.
+inline int64_t shared_kv_default_pool_cells(int64_t batch, int64_t max_context, int64_t env_cells,
+                                            bool prefix_cow, bool agx_opt) {
+    if (max_context <= 0) return 0;
+    if (env_cells > 0) return std::max<int64_t>(env_cells, max_context);
+    const int64_t slots = std::max<int64_t>(batch + 1, 1);
+    if (agx_opt) {
+        return std::min<int64_t>(slots * max_context, 8388608LL);
+    }
+    const int64_t mult = prefix_cow ? 2 : std::min<int64_t>(slots, 4);
+    return std::min<int64_t>(slots * max_context, max_context * mult);
+}
+
+/// Net physical VRAM saved by SharedKvPool across main + `n_slots` batch sessions minus the stage arena.
+/// Rounds each independent `cudaMalloc` up to CUDA's 2 MiB physical allocation granularity so W8 parity
+/// accounting (`parity_kW8`) matches actual `cudaMemGetInfo` deltas when per-session page-table sharing
+/// crosses a 2 MiB boundary.
+inline int64_t shared_kv_cuda_vram_saved_bytes(uint64_t base_main, uint64_t opt_main,
+                                               uint64_t base_slot, uint64_t opt_slot,
+                                               int64_t n_slots, uint64_t arena_bytes,
+                                               uint64_t alloc_granularity = (2ULL << 20)) {
+    auto round_up = [alloc_granularity](uint64_t b) -> uint64_t {
+        if (alloc_granularity <= 1 || b == 0) return b;
+        return ((b + alloc_granularity - 1) / alloc_granularity) * alloc_granularity;
+    };
+    const uint64_t bm = round_up(base_main);
+    const uint64_t om = round_up(opt_main);
+    const uint64_t bs = round_up(base_slot);
+    const uint64_t os = round_up(opt_slot);
+    const uint64_t ar = round_up(arena_bytes);
+    const int64_t dm = (bm >= om) ? (int64_t) (bm - om) : -(int64_t) (om - bm);
+    const int64_t ds = (bs >= os) ? (int64_t) (bs - os) : -(int64_t) (os - bs);
+    return dm + n_slots * ds - (int64_t) ar;
+}
+
 }  // namespace strata::core

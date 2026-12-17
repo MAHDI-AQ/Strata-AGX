@@ -7,6 +7,14 @@
 //
 // CUDA, and HIP on gfx12 (the native_w11_kernel launches; the gfx11 F16 kernels of moe_f16_kq.cu are not part of this copy: its f16kq namespace is a stub below).
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Under CUDA q4_lite (n_embd == 2048, n_ff == 512), strata::prefill::fused in moe_fused_iq.cu
+// already compiles the identical (2048, 512) kernels and exports strata::prefill::fused_q36::*
+// directly, avoiding 3.07 MiB/GPU of duplicate sm_89 device code.
+#include "strata/core/geometry.hpp"
+static_assert(strata::core::kCompiledGeometry.n_embd == 2048 && strata::core::kCompiledGeometry.n_ff == 512,
+              "moe_fused_iq_q36 deduplication requires (2048, 512) geometry");
+#else
 // the headers the original includes, processed once here before the rename (none declares a name `fused`)
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -211,3 +219,4 @@ void experts_native_ext(const Batch& b, const NativeGeom& g, int n_expert, int64
 }
 #endif
 }  // namespace strata::prefill::fused_q36
+#endif  // !(defined(STRATA_Q4_OPT) && !defined(__HIPCC__))

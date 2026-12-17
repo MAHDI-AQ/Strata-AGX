@@ -7095,4 +7095,144 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     ck(cudaGetLastError(), "experts_native (NT = 256)");
 }
 #endif
+
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD) && !defined(STRATA_FUSED_DECODE_ONLY)
+namespace {
+struct KqDownQ36 {
+    bool ok = false;
+    int occ5 = 1, occ6 = 1;
+};
+
+const KqDownQ36& kqdown_info_q36() {
+    static std::mutex mu;
+    static KqDownQ36 per[32];
+    static bool done[32] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        (void) cudaGetLastError();
+        static const KqDownQ36 unavailable{};
+        return unavailable;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    KqDownQ36& k = per[dev];
+    if (done[dev]) return k;
+    done[dev] = true;
+    const DevInfo& d = dev_info();
+    int o5 = 1 << 20, o6 = 1 << 20;
+    if (d.ok && d.kq &&
+        (d.t75 ? setup_ww<T_Q5_K, false, 2>(o5) && setup_ww<T_Q6_K, false, 2>(o6)
+               : setup_one<T_Q5_K, false>(o5) && setup_one<T_Q6_K, false>(o6))) {
+        k.ok = true;
+        k.occ5 = o5;
+        k.occ6 = o6;
+    }
+    cudaGetLastError();
+    return k;
+}
+
+bool is_kq_down_pair_q36(int gu_type, int d_type) {
+    return (gu_type == T_Q4_K || gu_type == T_Q5_K) && (d_type == T_Q5_K || d_type == T_Q6_K);
+}
+}  // namespace
+
+namespace detail {
+bool q36_native_supported_ext_impl(int gu_type, int d_type) {
+    if (is_kq_down_pair_q36(gu_type, d_type)) return native_supported(gu_type, T_Q5_1) && kqdown_info_q36().ok;
+    return native_supported(gu_type, d_type);
+}
+
+bool q36_native_layer_ext_impl(int gu_type, int d_type) {
+    static const int env = strata::prefill::fused_tile::pf_env(std::getenv("STRATA_PF_FUSED"));
+    static const int sm40_env = strata::prefill::fused_tile::sm40_env_of(std::getenv("STRATA_PF_FUSED_SM40"));
+    if (env == 0 || !q36_native_supported_ext_impl(gu_type, d_type)) return false;
+    const DevInfo& d = dev_info();
+    const bool down_ok = sw_on(d_type, false) || d_type == T_IQ4_NL || d_type == T_Q2_0;
+    return strata::prefill::fused_tile::q36_takes(env, {d.s120, d.s121, d.sms, d.s86}, sm40_env,
+                                                  sw_on(gu_type, true), down_ok, true);
+}
+
+void q36_experts_native_ext_impl(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch,
+                                 const void* xa, const int32_t* src, void* ha, float* dm, void* stream) {
+    if (!is_kq_down_pair_q36(g.gu_type, g.d_type)) {
+        experts_native(b, g, n_expert, n, scratch, xa, src, ha, dm, stream);
+        return;
+    }
+    if (b.e1 <= b.e0 || n <= 0) return;
+    const DevInfo& d = dev_info();
+    const KqDownQ36& kd = kqdown_info_q36();
+    if (!d.ok || !d.kq || !kd.ok) {
+        std::fprintf(stderr, "prefill fused experts (Qwen3.6): types %d / %d are not covered here\n",
+                     g.gu_type, g.d_type);
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    const Tables tb = tables(const_cast<void*>(scratch), n_expert);
+    const bool staged = sw_on(g.gu_type, true) || sw_on(g.d_type, false);
+    const int ww = launch_ww(b, g, n, n_expert, staged,
+                             strata::prefill::fused_tile::wide_pair(g.gu_type, g.d_type));
+    const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
+    const unsigned k_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)),
+                                                       (int64_t) d.sms * d.occ_kq);
+    const unsigned k_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)),
+                                                      (int64_t) d.sms * (g.d_type == T_Q5_K ? kd.occ5 : kd.occ6));
+    if (g.gu_type == T_Q4_K) launch<T_Q4_K, true>(ww, k_gu, b, g, tb, xa, src, ha, nullptr, s);
+    else launch<T_Q5_K, true>(ww, k_gu, b, g, tb, xa, src, ha, nullptr, s);
+    if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, k_d, b, g, tb, ha, src, nullptr, dm, s);
+    else launch<T_Q6_K, false>(ww, k_d, b, g, tb, ha, src, nullptr, dm, s);
+    ck(cudaGetLastError(), "experts_native_ext");
+}
+}  // namespace detail
+#endif
 }  // namespace strata::prefill::fused
+
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD) && !defined(STRATA_FUSED_DECODE_ONLY)
+#include "strata/prefill/moe_fused_q36.hpp"
+namespace strata::prefill::fused_q36 {
+namespace {
+static_assert(fused::kMoeEmbd == kQ36Embd && fused::kMoeFF == kQ36FF && fused::kMaxBatch == kQ36MaxBatch,
+              "fused_q36 forwarding requires q4_lite (2048, 512) geometry");
+static_assert(sizeof(Batch) == sizeof(fused::Batch) && offsetof(Batch, blob) == offsetof(fused::Batch, blob),
+              "fused_q36::Batch layout matches fused::Batch");
+static_assert(sizeof(NativeGeom) == sizeof(fused::NativeGeom) &&
+                  offsetof(NativeGeom, up_off) == offsetof(fused::NativeGeom, up_off),
+              "fused_q36::NativeGeom layout matches fused::NativeGeom");
+
+inline fused::Batch to_fused_batch(const Batch& b) {
+    fused::Batch out{};
+    out.e0 = b.e0;
+    out.e1 = b.e1;
+    std::memcpy(out.blob, b.blob, sizeof(out.blob));
+    return out;
+}
+
+inline fused::NativeGeom to_fused_geom(const NativeGeom& g) {
+    return fused::NativeGeom{g.gu_type, g.d_type, g.gu_row, g.d_row, g.up_off, g.down_off};
+}
+}  // namespace
+
+bool native_supported(int gu_type, int d_type) { return fused::native_supported(gu_type, d_type); }
+
+void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
+    fused::quantize_act_native(x, rows, cols, xa, stream);
+}
+
+void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
+                    const int32_t* src, void* ha, float* dm, void* stream) {
+    fused::experts_native(to_fused_batch(b), to_fused_geom(g), n_expert, n, scratch, xa, src, ha, dm, stream);
+}
+
+int staged_blob_fallbacks() { return fused::staged_blob_fallbacks(); }
+
+bool native_supported_ext(int gu_type, int d_type) {
+    return fused::detail::q36_native_supported_ext_impl(gu_type, d_type);
+}
+
+bool native_layer_ext(int gu_type, int d_type) { return fused::detail::q36_native_layer_ext_impl(gu_type, d_type); }
+
+void experts_native_ext(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch,
+                        const void* xa, const int32_t* src, void* ha, float* dm, void* stream) {
+    fused::detail::q36_experts_native_ext_impl(to_fused_batch(b), to_fused_geom(g), n_expert, n, scratch, xa, src, ha,
+                                               dm, stream);
+}
+}  // namespace strata::prefill::fused_q36
+#endif
