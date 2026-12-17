@@ -1,5 +1,6 @@
 #include "strata/core/native_head.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
 #endif
 #include "strata/core/boot_weight_crc.hpp"
@@ -28,6 +29,10 @@ namespace strata::core {
 
 namespace {
 struct ScopedDev {
+#ifdef STRATA_Q4_OPT
+    OnDevice on;
+    explicit ScopedDev(int dev) : on(dev) {}
+#else
     int prev = -1;
     bool switched = false;
     explicit ScopedDev(int dev) {
@@ -37,6 +42,7 @@ struct ScopedDev {
         }
     }
     ~ScopedDev() { if (switched) (void) cudaSetDevice(prev); }
+#endif
 };
 
 void ck_cuda(cudaError_t e, const char* what) {
@@ -882,9 +888,17 @@ NativeEmbed::~NativeEmbed() {
                 if (dev_weights_[d] == dev_) freed_primary = true;
                 int prev = 0;
                 cudaGetDevice(&prev);
+#ifdef STRATA_Q4_OPT
+                (void) tls_cuda_set_device(d);
+#else
                 cudaSetDevice(d);
+#endif
                 cudaFree(const_cast<void*>(dev_weights_[d]));
+#ifdef STRATA_Q4_OPT
+                (void) tls_cuda_set_device(prev);
+#else
                 cudaSetDevice(prev);
+#endif
                 dev_weights_[d] = nullptr;
             }
         }
@@ -1049,31 +1063,55 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
     }
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
+#ifdef STRATA_Q4_OPT
+    (void) tls_cuda_set_device(dev);
+#else
     cudaSetDevice(dev);
+#endif
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
         (uint64_t) free_b <= bytes_ + ((uint64_t) 512 << 20)) {
         cudaGetLastError();
+#ifdef STRATA_Q4_OPT
+        (void) tls_cuda_set_device(prev_dev);
+#else
         cudaSetDevice(prev_dev);
+#endif
         err = "native embedding: insufficient VRAM on CUDA" + std::to_string(dev) + " to replicate " +
               std::to_string(bytes_ >> 20) + " MiB";
         return false;
     }
     std::vector<uint8_t> staging((size_t) bytes_);
+#ifdef STRATA_Q4_OPT
+    (void) tls_cuda_set_device(primary_dev_);
+#else
     cudaSetDevice(primary_dev_);
+#endif
     if (cudaMemcpy(staging.data(), dev_weights_[primary_dev_], bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) {
         cudaGetLastError();
+#ifdef STRATA_Q4_OPT
+        (void) tls_cuda_set_device(prev_dev);
+#else
         cudaSetDevice(prev_dev);
+#endif
         err = "native embedding: D2H staging from CUDA" + std::to_string(primary_dev_) + " failed";
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    (void) tls_cuda_set_device(dev);
+#else
     cudaSetDevice(dev);
+#endif
     void* d_new = nullptr;
     if (cudaMalloc(&d_new, bytes_) != cudaSuccess ||
         cudaMemcpy(d_new, staging.data(), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
         if (d_new) cudaFree(d_new);
         cudaGetLastError();
+#ifdef STRATA_Q4_OPT
+        (void) tls_cuda_set_device(prev_dev);
+#else
         cudaSetDevice(prev_dev);
+#endif
         err = "native embedding: H2D replication to CUDA" + std::to_string(dev) + " failed";
         return false;
     }
@@ -1081,7 +1119,11 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
     dev_weights_[dev] = d_new;
     std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_VRAM=1 replicated %llu MiB to CUDA%d (%llu MiB free)\n",
                  (unsigned long long) (bytes_ >> 20), dev, (unsigned long long) ((free_b - bytes_) >> 20));
+#ifdef STRATA_Q4_OPT
+    (void) tls_cuda_set_device(prev_dev);
+#else
     cudaSetDevice(prev_dev);
+#endif
     return true;
 }
 

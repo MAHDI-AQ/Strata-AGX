@@ -55,8 +55,8 @@ inline bool tls_cuda_dev_verify_now(int* out_cached = nullptr, int* out_actual =
 }
 
 inline cudaError_t tls_cuda_set_device(int device) noexcept {
-    if (device < 0) return cudaSuccess;
     if (!thread_local_cuda_dev_enabled()) return cudaSetDevice(device);
+    if (device < 0) return cudaSetDevice(device);
     int& cached = tls_cuda_dev_slot();
     if (verify_tls_cuda_dev_enabled() && cached >= 0) {
         int actual = -1;
@@ -70,6 +70,7 @@ inline cudaError_t tls_cuda_set_device(int device) noexcept {
     if (cached == device) return cudaSuccess;
     const cudaError_t e = cudaSetDevice(device);
     if (e == cudaSuccess) cached = device;
+    else cached = -1;
     return e;
 }
 #endif

@@ -215,7 +215,11 @@ struct RouteResidentCfg {
                 for (const auto& kv : c.blocks) {
                     if (kv.second == nullptr) continue;
                     unsigned long long h[8] = {};   // (the counter block allocated above: 8 words)
+#ifdef STRATA_Q4_OPT
+                    if (strata::core::tls_cuda_set_device(kv.first) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+#else
                     if (cudaSetDevice(kv.first) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+#endif
                         cudaMemcpy(h, kv.second, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
                         (void) cudaGetLastError();
                         continue;
@@ -2988,15 +2992,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-#ifdef STRATA_Q4_OPT
-                        if (sx.gdn_conv_alt != nullptr && sx.gdn_state_alt != nullptr && sx.gdn_t2_parity != nullptr) {
-                            const int64_t ssm_e = (int64_t) g.ssm_state_size * (int64_t) HV * (int64_t) g.ssm_state_size;
-                            const size_t gl = (size_t) (gi - sx.gdn_ord0);
-                            gdn_state_t2_sync_to_primary(
-                                sx.gdn_state + gl * gdn_floats, sx.gdn_state_alt + gl * (size_t) ssm_e,
-                                sx.gdn_t2_parity + gl, ssm_e, cs);
-                        }
-#endif
                         const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
                                           (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
@@ -3167,8 +3162,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                             (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0, nullptr,
                                             sx.gdn_bf16_parity ? (sx.gdn_bf16_parity + (size_t) (gi - sx.gdn_ord0)) : nullptr,
                                             strata::core::q4_gdn_state_bf16_enabled(),
-                                            sx.gdn_state_alt ? (sx.gdn_state_alt + (size_t) (gi - sx.gdn_ord0) * (size_t) g.ssm_state_size * (size_t) HV * (size_t) g.ssm_state_size) : nullptr,
-                                            sx.gdn_t2_parity ? (sx.gdn_t2_parity + (size_t) (gi - sx.gdn_ord0)) : nullptr);
+                                            (!gdn_pingpong_active_ && sx.gdn_conv_alt == nullptr && sx.gdn_state_alt) ? (sx.gdn_state_alt + (size_t) (gi - sx.gdn_ord0) * (size_t) g.ssm_state_size * (size_t) HV * (size_t) g.ssm_state_size) : nullptr,
+                                            (!gdn_pingpong_active_ && sx.gdn_conv_alt == nullptr && sx.gdn_t2_parity) ? (sx.gdn_t2_parity + (size_t) (gi - sx.gdn_ord0)) : nullptr);
 #else
                                             (int) HK, (int) HV, t - first, keep_rows ? one_ : nullptr, cs, 0);
 #endif
@@ -3190,8 +3185,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, gdn_qfuse ? (void*) xq_ : nullptr,
                                         ss.gdn_bf16_parity ? (ss.gdn_bf16_parity + (size_t) (gi - ss.gdn_ord0)) : nullptr,
                                         strata::core::q4_gdn_state_bf16_enabled(),
-                                        ss.gdn_state_alt ? (ss.gdn_state_alt + (size_t) (gi - ss.gdn_ord0) * (size_t) g.ssm_state_size * (size_t) HV * (size_t) g.ssm_state_size) : nullptr,
-                                        ss.gdn_t2_parity ? (ss.gdn_t2_parity + (size_t) (gi - ss.gdn_ord0)) : nullptr);
+                                        (ss.gdn_conv_alt == nullptr && ss.gdn_state_alt) ? (ss.gdn_state_alt + (size_t) (gi - ss.gdn_ord0) * (size_t) g.ssm_state_size * (size_t) HV * (size_t) g.ssm_state_size) : nullptr,
+                                        (ss.gdn_conv_alt == nullptr && ss.gdn_t2_parity) ? (ss.gdn_t2_parity + (size_t) (gi - ss.gdn_ord0)) : nullptr);
 #else
                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, gdn_qfuse ? (void*) xq_ : nullptr);
 #endif
@@ -6173,8 +6168,39 @@ bool Verifier::upload_ingraph_zero_desc(const strata::kernels::InGraphZeroDesc& 
     return true;
 }
 
-void Verifier::collect_frontier_reject_zeros(SessionState& ss, int64_t l_acc, int64_t l_draft,
-                                             strata::kernels::InGraphZeroDesc& desc) {
+void Verifier::release_shared_kv_reject_pages(SessionState& ss, int64_t l_acc) {
+    if (ss.qsa_states == nullptr || l_acc < 0) return;
+    const strata::kernels::QsaShapes s = shapes_of(*g_);
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+        const QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
+        if (st.shared_kv && st.shared_kv_layer_idx == 0) {
+            const int64_t ps = st.shared_kv->arena ? st.shared_kv->arena->page_size : s.page_size;
+            const int64_t keep_pages = l_acc > 0 ? (l_acc + ps - 1) / ps : 0;
+            shared_kv_release_from(*st.shared_kv, keep_pages, cs_);
+            break;
+        }
+    }
+}
+
+void Verifier::run_cleanse_fallbacks(const std::vector<PendingCleanseFallback>& fallbacks) {
+    for (const auto& fb : fallbacks) {
+        if (fb.slot < 0 || (size_t) fb.slot >= slots_.size() || slots_[(size_t) fb.slot] == nullptr) continue;
+        SessionState& ss = *slots_[(size_t) fb.slot];
+        if (ss.qsa_states == nullptr) continue;
+        if (fb.layer_j >= 0 && fb.layer_j < ss.qsa_alloc) {
+            qsa_state_cleanse_reject(ss.qsa_states[ss.qsa_ord0 + fb.layer_j], *g_, fb.l_acc, fb.l_draft, cs_);
+        } else if (fb.layer_j < 0) {
+            frontier_cleanse_session_reject(ss, *g_, fb.l_acc, fb.l_draft, cs_);
+        }
+    }
+}
+
+void Verifier::collect_frontier_reject_zeros(SessionState& ss, int64_t l_acc, int64_t l_draft, int slot,
+                                             strata::kernels::InGraphZeroDesc& desc,
+                                             std::vector<PendingCleanseFallback>& fallbacks) {
+    // Pure range collection: NEVER calls shared_kv_release_from or qsa_state_cleanse_reject before commit launch!
+    // Callers release rejected paged-KV pages either BEFORE stage_batch (batch_launch_rows) or AFTER
+    // cudaGraphLaunch (commit paths), and run any recorded fallbacks strictly AFTER cudaGraphLaunch.
     if (!qwen4_frontier_zero_enabled() || ss.qsa_states == nullptr || l_draft <= l_acc || l_acc < 0) return;
     const ModelGeometry& g = *g_;
     const strata::kernels::QsaShapes s = shapes_of(g);
@@ -6225,11 +6251,6 @@ void Verifier::collect_frontier_reject_zeros(SessionState& ss, int64_t l_acc, in
         const uint32_t saved_n = desc.n_ranges;
         bool ok_layer = true;
         if (st.shared_kv) {
-            if (st.shared_kv_layer_idx == 0) {
-                const int64_t ps = st.shared_kv->arena ? st.shared_kv->arena->page_size : s.page_size;
-                const int64_t keep_pages = l_acc > 0 ? (l_acc + ps - 1) / ps : 0;
-                shared_kv_release_from(*st.shared_kv, keep_pages, cs_);
-            }
             if (l_acc > 0 && st.shared_kv->arena) {
                 SharedKvArena& a = *st.shared_kv->arena;
                 const int64_t ps = a.page_size;
@@ -6281,14 +6302,14 @@ void Verifier::collect_frontier_reject_zeros(SessionState& ss, int64_t l_acc, in
                 st.dirty_hwm = l_acc;
             } else {
                 desc.n_ranges = saved_n;
-                qsa_state_cleanse_reject(st, g, l_acc, l_draft, cs_);
+                fallbacks.push_back({slot, l_acc, l_draft, j});
             }
             continue;
         }
         if (st.kv_mode != 0) continue;
-        // Rare spare-row copy on block-boundary reject in non-paged mode: use exact layer.cpp helper.
+        // Rare spare-row copy on block-boundary reject in non-paged mode: defer exact layer.cpp helper until post-commit.
         if (l_acc > 0 && (l_draft / s.idx_block) > (l_acc / s.idx_block)) {
-            qsa_state_cleanse_reject(st, g, l_acc, l_draft, cs_);
+            fallbacks.push_back({slot, l_acc, l_draft, j});
             continue;
         }
         const int64_t live_cells = std::max<int64_t>(0, st.max_cells - s.page_size);
@@ -6334,7 +6355,7 @@ void Verifier::collect_frontier_reject_zeros(SessionState& ss, int64_t l_acc, in
             if (l_draft > st.dirty_hwm) st.dirty_hwm = std::min<int64_t>(l_draft, live_cells);
         } else {
             desc.n_ranges = saved_n;
-            qsa_state_cleanse_reject(st, g, l_acc, l_draft, cs_);
+            fallbacks.push_back({slot, l_acc, l_draft, j});
         }
     }
 }
@@ -6344,6 +6365,16 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
+#ifdef STRATA_Q4_OPT
+    if (ss_ != nullptr && ss_->gdn_conv_alt != nullptr && ss_->gdn_state_alt != nullptr &&
+        ss_->gdn_t2_parity != nullptr && ss_->gdn_host_cur_buf != 0u) {
+        const int64_t ssm_e = (int64_t) g.ssm_state_size * (int64_t) g.ssm_v_heads * (int64_t) g.ssm_state_size;
+        const int64_t gdn_f = ssm_e + (int64_t) g.ssm_conv_channels * (int64_t) (g.ssm_d_conv - 1);
+        gdn_state_t2_sync_to_primary_layers(
+            ss_->gdn_state, gdn_f, ss_->gdn_state_alt, ssm_e, ss_->gdn_t2_parity, ss_->gdn_alloc, cs_);
+        ss_->gdn_host_cur_buf = 0u;
+    }
+#endif
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     if (active_tree16_ != nullptr) {
@@ -8105,7 +8136,14 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         const uint64_t ssm_state_floats = (uint64_t) gm.ssm_state_size * gm.ssm_v_heads * gm.ssm_state_size;
 #ifdef STRATA_Q4_OPT
         const uint64_t conv_floats = (uint64_t) gm.ssm_conv_channels * (uint64_t) (gm.ssm_d_conv - 1);
-        if (strata::core::qwen4_gdn_pingpong_enabled() && n_gdn > 0 && S > 0) {
+        if (strata::core::qwen4_gdn_pingpong_enabled() && !strata::core::qwen4_batch_group_graphs_enabled()) {
+            std::fprintf(stderr,
+                         "strata verify: STRATA_QWEN4_GDN_PINGPONG=1 requires STRATA_QWEN4_BATCH_GROUP_GRAPHS=1; "
+                         "disabled on CUDA%d\n",
+                         device_);
+        }
+        if (strata::core::qwen4_gdn_pingpong_enabled() && strata::core::qwen4_batch_group_graphs_enabled() &&
+            n_gdn > 0 && S > 0) {
             bool slots_ok = true;
             for (int si = 0; si < S; ++si) {
                 const SessionState& sx = *slots_[(size_t) si];
@@ -8275,10 +8313,16 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             cudaMemcpy(d_slot_gdn_table_, h_gdn.data(), h_gdn.size() * sizeof(strata::kernels::SlotGdnPtrs), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(d_slot_qsa_table_, h_qsa.data(), h_qsa.size() * sizeof(strata::kernels::SlotQsaPtrs), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaMemcpy(d_slot_ple_hist_, h_ple.data(), h_ple.size() * sizeof(float*), cudaMemcpyHostToDevice) != cudaSuccess) {
+#ifdef STRATA_Q4_OPT
+            gdn_pingpong_active_ = false;
+#endif
             err = "verify: failed allocating collapsed batch metadata/slot tables";
             return false;
         }
         if (cudaMalloc(&d_qsa_gammas_, (size_t) strata::kernels::QsaIndexerLayers::kMax * sizeof(const float*)) != cudaSuccess) {
+#ifdef STRATA_Q4_OPT
+            gdn_pingpong_active_ = false;
+#endif
             err = "verify: failed allocating qsa gammas table";
             return false;
         }
@@ -8425,13 +8469,15 @@ bool Verifier::flush_pending_commit(std::string& err) {
         err = "verify: flush pending commit metadata copy failed";
         return false;
     }
-    if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+    const bool ingraph_zero_f = strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr;
+    std::vector<PendingCleanseFallback> fallbacks;
+    if (ingraph_zero_f) {
         strata::kernels::InGraphZeroDesc zd{};
         if (qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
             for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
                 const auto& r = pending_dcommit_rejects_[i];
                 if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr)
-                    collect_frontier_reject_zeros(*slots_[(size_t) r.slot], r.l_acc, r.l_draft, zd);
+                    collect_frontier_reject_zeros(*slots_[(size_t) r.slot], r.l_acc, r.l_draft, r.slot, zd, fallbacks);
             }
         }
         if (!upload_ingraph_zero_desc(zd, err)) {
@@ -8445,12 +8491,20 @@ bool Verifier::flush_pending_commit(std::string& err) {
         err = std::string("verify: flush pending deferred commit launch: ") + cudaGetErrorString(le);
         return false;
     }
-    if (!(strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) &&
-        qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
-        for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
-            const auto& r = pending_dcommit_rejects_[i];
-            if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr)
-                frontier_cleanse_session_reject(*slots_[(size_t) r.slot], *g_, r.l_acc, r.l_draft, cs_);
+    if (qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
+        if (ingraph_zero_f) {
+            for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
+                const auto& r = pending_dcommit_rejects_[i];
+                if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr)
+                    release_shared_kv_reject_pages(*slots_[(size_t) r.slot], r.l_acc);
+            }
+            run_cleanse_fallbacks(fallbacks);
+        } else {
+            for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
+                const auto& r = pending_dcommit_rejects_[i];
+                if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr)
+                    frontier_cleanse_session_reject(*slots_[(size_t) r.slot], *g_, r.l_acc, r.l_draft, cs_);
+            }
         }
     }
     pending_dcommit_nrejects_ = 0;
@@ -8720,7 +8774,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         return false;
     }
 #ifdef STRATA_Q4_OPT
-    const bool inline_t1_done = (strata::core::q4_gdn_inline_commit() || d_gdn_t2_alt_pool_ != nullptr) && use_collapsed_batch_key(rows, S);
+    const bool inline_t1_done =
+        (strata::core::q4_gdn_inline_commit() || (d_gdn_t2_alt_pool_ != nullptr && !gdn_pingpong_active_)) &&
+        use_collapsed_batch_key(rows, S);
 #endif
     bool ok = true;
     try {
@@ -8822,8 +8878,8 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                         t - first > 1 ? t - first : 0, nullptr,
                                         sx.gdn_bf16_parity ? (sx.gdn_bf16_parity + (size_t) (gdn_index - sx.gdn_ord0)) : nullptr,
                                         strata::core::q4_gdn_state_bf16_enabled(),
-                                        sx.gdn_state_alt ? (sx.gdn_state_alt + (size_t) (gdn_index - sx.gdn_ord0) * (size_t) g.ssm_state_size * (size_t) HV * (size_t) g.ssm_state_size) : nullptr,
-                                        sx.gdn_t2_parity ? (sx.gdn_t2_parity + (size_t) (gdn_index - sx.gdn_ord0)) : nullptr);   // a 1-row group keeps the 0.1.39 kernel
+                                        (!gdn_pingpong_active_ && sx.gdn_conv_alt == nullptr && sx.gdn_state_alt) ? (sx.gdn_state_alt + (size_t) (gdn_index - sx.gdn_ord0) * (size_t) g.ssm_state_size * (size_t) HV * (size_t) g.ssm_state_size) : nullptr,
+                                        (!gdn_pingpong_active_ && sx.gdn_conv_alt == nullptr && sx.gdn_t2_parity) ? (sx.gdn_t2_parity + (size_t) (gdn_index - sx.gdn_ord0)) : nullptr);   // a 1-row group keeps the 0.1.39 kernel
 #else
                                         t - first > 1 ? t - first : 0);   // a 1-row group keeps the 0.1.39 kernel
 #endif
@@ -9152,8 +9208,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                             (int) C, (int) g.ssm_k_heads, (int) HV, n_tok, n_gdn, keep, cs_,
                             sx.gdn_bf16_parity ? (sx.gdn_bf16_parity + (size_t) (gdn0 - sx.gdn_ord0)) : nullptr,
                             strata::core::q4_gdn_state_bf16_enabled(),
-                            sx.gdn_state_alt ? (sx.gdn_state_alt + (size_t) (gdn0 - sx.gdn_ord0) * (size_t) conv_off) : nullptr,
-                            sx.gdn_t2_parity ? (sx.gdn_t2_parity + (size_t) (gdn0 - sx.gdn_ord0)) : nullptr);
+                            (!gdn_pingpong_active_ && sx.gdn_conv_alt == nullptr && sx.gdn_state_alt) ? (sx.gdn_state_alt + (size_t) (gdn0 - sx.gdn_ord0) * (size_t) conv_off) : nullptr,
+                            (!gdn_pingpong_active_ && sx.gdn_conv_alt == nullptr && sx.gdn_t2_parity) ? (sx.gdn_t2_parity + (size_t) (gdn0 - sx.gdn_ord0)) : nullptr);
 #else
                             (int) C, (int) g.ssm_k_heads, (int) HV, n_tok, n_gdn, keep, cs_);
 #endif
@@ -9177,8 +9233,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                                                     n_tok, keep, cs_, n_tok > 1 ? n_tok : 0, nullptr,
                                                     sx.gdn_bf16_parity ? (sx.gdn_bf16_parity + (size_t) (gi - sx.gdn_ord0)) : nullptr,
                                                     strata::core::q4_gdn_state_bf16_enabled(),
-                                                    sx.gdn_state_alt ? (sx.gdn_state_alt + (size_t) (gi - sx.gdn_ord0) * (size_t) conv_off) : nullptr,
-                                                    sx.gdn_t2_parity ? (sx.gdn_t2_parity + (size_t) (gi - sx.gdn_ord0)) : nullptr);
+                                                    (!gdn_pingpong_active_ && sx.gdn_conv_alt == nullptr && sx.gdn_state_alt) ? (sx.gdn_state_alt + (size_t) (gi - sx.gdn_ord0) * (size_t) conv_off) : nullptr,
+                                                    (!gdn_pingpong_active_ && sx.gdn_conv_alt == nullptr && sx.gdn_t2_parity) ? (sx.gdn_t2_parity + (size_t) (gi - sx.gdn_ord0)) : nullptr);
 #else
                                                     n_tok, keep, cs_, n_tok > 1 ? n_tok : 0);
 #endif
@@ -9345,6 +9401,48 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
     if (S < 1 || hbase < 0 || hbase + S > dc_rows_) { err = "verify: a pipelined window outside the saved rows"; return false; }
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
+#ifdef STRATA_Q4_OPT
+    const bool will_collapse_piggyback =
+        q4_graph_collapse_enabled() && use_collapsed_batch_key(rows, S) &&
+        d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr;
+    const bool ingraph_zero_bl =
+        strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr;
+    strata::kernels::InGraphZeroDesc pre_zd{};
+    bool has_pre_zd = false;
+    if (pending_dcommit_) {
+        if (!will_collapse_piggyback) {
+            if (!flush_pending_commit(err)) return false;
+        } else if (qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
+            if (!ingraph_zero_bl) {
+                if (!flush_pending_commit(err)) return false;
+            } else {
+                std::vector<PendingCleanseFallback> pre_fallbacks;
+                for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
+                    const auto& r = pending_dcommit_rejects_[i];
+                    if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr) {
+                        collect_frontier_reject_zeros(*slots_[(size_t) r.slot], r.l_acc, r.l_draft, r.slot,
+                                                      pre_zd, pre_fallbacks);
+                    }
+                }
+                if (!pre_fallbacks.empty()) {
+                    // Fallback cleanse must run strictly after Step K commit and before Step K+1 window:
+                    // flush Step K's standalone commit + fallbacks BEFORE stage_batch maps Step K+1!
+                    if (!flush_pending_commit(err)) return false;
+                } else {
+                    // Release Step K's rejected paged-KV pages (>= keep_pages) strictly BEFORE stage_batch
+                    // maps Step K+1's logical pages so Step K+1's newly mapped pages are never unmapped!
+                    for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
+                        const auto& r = pending_dcommit_rejects_[i];
+                        if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr) {
+                            release_shared_kv_reject_pages(*slots_[(size_t) r.slot], r.l_acc);
+                        }
+                    }
+                    has_pre_zd = true;
+                }
+            }
+        }
+    }
+#endif
     staging_deferred_ = true;
     const bool staged = stage_batch(rows, S, hbase, tokens, pos, err);
     staging_deferred_ = false;
@@ -9367,7 +9465,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     publish_ar_ple_flag_if_ready();
     cudaError_t le = cudaSuccess;
     if (q4_graph_collapse_enabled()) {
-        if (use_collapsed_batch_key(rows, S) && d_commit_meta_ != nullptr && h_commit_meta_ring_ != nullptr) {
+        if (will_collapse_piggyback) {
             const int cslot = cmeta_ring_idx_;
             cmeta_ring_idx_ = (cmeta_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
             strata::kernels::BatchCommitMeta& cm = h_commit_meta_ring_[cslot];
@@ -9384,25 +9482,25 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
                 err = "verify: collapsed commit metadata copy failed";
                 return false;
             }
-            if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
-                strata::kernels::InGraphZeroDesc zd{};
-                if (had_pending_commit && qwen4_frontier_zero_enabled() && pending_dcommit_nrejects_ > 0) {
-                    for (int i = 0; i < pending_dcommit_nrejects_; ++i) {
-                        const auto& r = pending_dcommit_rejects_[i];
-                        if (r.slot >= 0 && (size_t) r.slot < slots_.size() && slots_[(size_t) r.slot] != nullptr)
-                            collect_frontier_reject_zeros(*slots_[(size_t) r.slot], r.l_acc, r.l_draft, zd);
-                    }
+            if (ingraph_zero_bl) {
+                if (had_pending_commit && has_pre_zd) {
                     pending_dcommit_nrejects_ = 0;
+                    if (!upload_ingraph_zero_desc(pre_zd, err)) return false;
+                } else {
+                    if (had_pending_commit) pending_dcommit_nrejects_ = 0;
+                    strata::kernels::InGraphZeroDesc zd{};
+                    if (!upload_ingraph_zero_desc(zd, err)) return false;
                 }
-                if (!upload_ingraph_zero_desc(zd, err)) return false;
+            } else if (had_pending_commit) {
+                pending_dcommit_nrejects_ = 0;
             }
         } else if (pending_dcommit_) {
             if (!flush_pending_commit(err)) return false;
-            if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+            if (ingraph_zero_bl) {
                 strata::kernels::InGraphZeroDesc zd{};
                 if (!upload_ingraph_zero_desc(zd, err)) return false;
             }
-        } else if (strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr) {
+        } else if (ingraph_zero_bl) {
             strata::kernels::InGraphZeroDesc zd{};
             if (!upload_ingraph_zero_desc(zd, err)) return false;
         }
@@ -9592,6 +9690,7 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     }
 #ifdef STRATA_Q4_OPT
     const bool ingraph_zero_c = strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr;
+    std::vector<PendingCleanseFallback> fallbacks_c;
     if (ingraph_zero_c) {
         strata::kernels::InGraphZeroDesc zd{};
         if (qwen4_frontier_zero_enabled()) {
@@ -9601,7 +9700,7 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
                 const int n = keep[rows[first]];
                 if (n < t - first) {
                     collect_frontier_reject_zeros(*slots_[(size_t) rows[first]], pos[first + n - 1] + 1,
-                                                  pos[t - 1] + 1, zd);
+                                                  pos[t - 1] + 1, rows[first], zd, fallbacks_c);
                 }
             }
         }
@@ -9612,14 +9711,26 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
 #ifdef STRATA_Q4_OPT
-    if (!ingraph_zero_c && qwen4_frontier_zero_enabled()) {
-        for (int t = 0; t < S;) {
-            const int first = t;
-            while (t < S && rows[t] == rows[first]) ++t;
-            const int n = keep[rows[first]];
-            if (n < t - first) {
-                frontier_cleanse_session_reject(*slots_[(size_t) rows[first]], *g_, pos[first + n - 1] + 1,
-                                                pos[t - 1] + 1, cs_);
+    if (qwen4_frontier_zero_enabled()) {
+        if (ingraph_zero_c) {
+            for (int t = 0; t < S;) {
+                const int first = t;
+                while (t < S && rows[t] == rows[first]) ++t;
+                const int n = keep[rows[first]];
+                if (n < t - first) {
+                    release_shared_kv_reject_pages(*slots_[(size_t) rows[first]], pos[first + n - 1] + 1);
+                }
+            }
+            run_cleanse_fallbacks(fallbacks_c);
+        } else {
+            for (int t = 0; t < S;) {
+                const int first = t;
+                while (t < S && rows[t] == rows[first]) ++t;
+                const int n = keep[rows[first]];
+                if (n < t - first) {
+                    frontier_cleanse_session_reject(*slots_[(size_t) rows[first]], *g_, pos[first + n - 1] + 1,
+                                                    pos[t - 1] + 1, cs_);
+                }
             }
         }
     }
@@ -10284,6 +10395,21 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         if (sx.shared_kv && !shared_kv_prepare_write(sx, pos[t], 1, (void*) cs_, err)) return false;
     }
 #ifdef STRATA_Q4_OPT
+    if (gdn_pingpong_active_ && !use_collapsed_batch_key(rows, S)) {
+        const int64_t ssm_e = (int64_t) g.ssm_state_size * (int64_t) g.ssm_v_heads * (int64_t) g.ssm_state_size;
+        const int64_t gdn_f = ssm_e + (int64_t) g.ssm_conv_channels * (int64_t) (g.ssm_d_conv - 1);
+        for (int t = 0; t < S;) {
+            const int first = t;
+            while (t < S && rows[t] == rows[first]) ++t;
+            SessionState& sx = *slots_[(size_t) rows[first]];
+            if (sx.gdn_conv_alt != nullptr && sx.gdn_state_alt != nullptr &&
+                sx.gdn_t2_parity != nullptr && sx.gdn_host_cur_buf != 0u) {
+                gdn_state_t2_sync_to_primary_layers(
+                    sx.gdn_state, gdn_f, sx.gdn_state_alt, ssm_e, sx.gdn_t2_parity, sx.gdn_alloc, cs_);
+                sx.gdn_host_cur_buf = 0u;
+            }
+        }
+    }
     if (qwen4_frontier_zero_enabled()) {
         for (int t = 0; t < S;) {
             const int first = t;
@@ -10750,6 +10876,7 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
             if (!upload_commit_meta_for_rows(last_rows_, S, 0, err)) return false;
         }
         const bool ingraph_zero_p = strata::core::qwen4_ingraph_zero_epoch_enabled() && d_zero_desc_ != nullptr;
+        std::vector<PendingCleanseFallback> fallbacks_p;
         if (ingraph_zero_p) {
             strata::kernels::InGraphZeroDesc zd{};
             if (qwen4_frontier_zero_enabled()) {
@@ -10759,7 +10886,8 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
                     const int n = keep[last_rows_[first]];
                     if (n < t - first) {
                         collect_frontier_reject_zeros(*slots_[(size_t) last_rows_[first]],
-                                                      last_pos_b_[first + n - 1] + 1, last_pos_b_[t - 1] + 1, zd);
+                                                      last_pos_b_[first + n - 1] + 1, last_pos_b_[t - 1] + 1,
+                                                      last_rows_[first], zd, fallbacks_p);
                     }
                 }
             }
@@ -10771,14 +10899,27 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
 #endif
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
 #ifdef STRATA_Q4_OPT
-        if (!ingraph_zero_p && qwen4_frontier_zero_enabled()) {
-            for (int t = 0; t < S;) {
-                const int first = t;
-                while (t < S && last_rows_[t] == last_rows_[first]) ++t;
-                const int n = keep[last_rows_[first]];
-                if (n < t - first) {
-                    frontier_cleanse_session_reject(*slots_[(size_t) last_rows_[first]], *g_,
-                                                    last_pos_b_[first + n - 1] + 1, last_pos_b_[t - 1] + 1, cs_);
+        if (qwen4_frontier_zero_enabled()) {
+            if (ingraph_zero_p) {
+                for (int t = 0; t < S;) {
+                    const int first = t;
+                    while (t < S && last_rows_[t] == last_rows_[first]) ++t;
+                    const int n = keep[last_rows_[first]];
+                    if (n < t - first) {
+                        release_shared_kv_reject_pages(*slots_[(size_t) last_rows_[first]],
+                                                       last_pos_b_[first + n - 1] + 1);
+                    }
+                }
+                run_cleanse_fallbacks(fallbacks_p);
+            } else {
+                for (int t = 0; t < S;) {
+                    const int first = t;
+                    while (t < S && last_rows_[t] == last_rows_[first]) ++t;
+                    const int n = keep[last_rows_[first]];
+                    if (n < t - first) {
+                        frontier_cleanse_session_reject(*slots_[(size_t) last_rows_[first]], *g_,
+                                                        last_pos_b_[first + n - 1] + 1, last_pos_b_[t - 1] + 1, cs_);
+                    }
                 }
             }
         }

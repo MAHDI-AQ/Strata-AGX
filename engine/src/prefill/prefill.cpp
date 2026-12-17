@@ -1596,7 +1596,11 @@ struct Stager {
         }
     }
     void work() {
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(device);
+#else
         cudaSetDevice(device);
+#endif
         uint32_t seen = 0;
         for (;;) {
             {
@@ -1818,7 +1822,11 @@ struct PeerPrefill {
         if (dev < 0) return;
         int prev = 0;
         cudaGetDevice(&prev);
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(dev);
+#else
         cudaSetDevice(dev);
+#endif
         if (s) cudaStreamSynchronize(s);
         ctx.reset();
         up_ring.release();
@@ -1833,7 +1841,11 @@ struct PeerPrefill {
         if (s_cp) cudaStreamDestroy(s_cp);
         if (s_out) cudaStreamDestroy(s_out);
         if (s) cudaStreamDestroy(s);
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(prev);
+#else
         cudaSetDevice(prev);
+#endif
         if (ev_in) cudaEventDestroy(ev_in);
         if (x_stream) { cudaStreamSynchronize(x_stream); cudaStreamDestroy(x_stream); }
         if (ev_x) cudaEventDestroy(ev_x);
@@ -3355,7 +3367,11 @@ void warm_gemm_libraries(int device) {
     done_mask |= 1u << device;
     int prev = 0;
     if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+#ifdef STRATA_Q4_OPT
+    if (prev != device && strata::core::tls_cuda_set_device(device) != cudaSuccess) { (void) cudaGetLastError(); return; }
+#else
     if (prev != device && cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return; }
+#endif
     const auto t0 = std::chrono::steady_clock::now();
     constexpr int64_t T = 64, Nn = 64, K = 320;
     uint16_t *x = nullptr, *w = nullptr;
@@ -3380,7 +3396,11 @@ void warm_gemm_libraries(int device) {
     if (w) cudaFree(w);
     if (y) cudaFree(y);
     if (st) cudaStreamDestroy(st);
+#ifdef STRATA_Q4_OPT
+    if (prev != device) strata::core::tls_cuda_set_device(prev);
+#else
     if (prev != device) cudaSetDevice(prev);
+#endif
     if (ok)
         std::fprintf(stderr, "strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
                      device, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -4615,7 +4635,11 @@ bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
     int prev = 0;
     cudaGetDevice(&prev);
     pp->dev = h.device;
+#ifdef STRATA_Q4_OPT
+    strata::core::tls_cuda_set_device(pp->dev);
+#else
     cudaSetDevice(pp->dev);
+#endif
     ok = ok && create_prefill_stream(&pp->s) == cudaSuccess &&
          create_prefill_stream(&pp->s_out) == cudaSuccess &&
          create_prefill_stream(&pp->s_cp) == cudaSuccess &&
@@ -4630,7 +4654,11 @@ bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
         ok = cudaEventCreateWithFlags(&pp->pcopied[(size_t) i], cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&pp->pused[(size_t) i], cudaEventDisableTiming) == cudaSuccess;
     if (ok) peer_had_signs(*pp);   // APR: on the helper's device
+#ifdef STRATA_Q4_OPT
+    strata::core::tls_cuda_set_device(prev);
+#else
     cudaSetDevice(prev);
+#endif
     if (!ok) { err = "prefill: the layer split's prompt help (streams and events)"; return false; }
     helper_ = helper;
     m.help_pp = std::move(pp);
@@ -4773,7 +4801,11 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     int prev = 0;
     cudaGetDevice(&prev);
     pp->dev = peer->device();
+#ifdef STRATA_Q4_OPT
+    strata::core::tls_cuda_set_device(pp->dev);
+#else
     cudaSetDevice(pp->dev);
+#endif
     bool ok = create_prefill_stream(&pp->s) == cudaSuccess &&
               cudaEventCreateWithFlags(&pp->ev_done, cudaEventDisableTiming) == cudaSuccess;
     {
@@ -4909,7 +4941,11 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         if (ok) host(pp->host_src, pp->host_src_cap, (size_t) pp->cap_rows);
         if (ok) host(pp->host_bounds, bounds_cap, PeerPrefill::kHostBounds);
         if (!ok) {
+#ifdef STRATA_Q4_OPT
+            strata::core::tls_cuda_set_device(prev);
+#else
             cudaSetDevice(prev);
+#endif
             err = "prefill peer: the host route's pinned buffers (" +
                   std::to_string(((size_t) pp->cap_rows * N * 4 + (size_t) m.T_max * N * 4) >> 20) + " MiB) do not fit in RAM";
             return false;
@@ -4917,7 +4953,11 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     }
     size_t fb = 0, tb = 0;
     cudaMemGetInfo(&fb, &tb);
+#ifdef STRATA_Q4_OPT
+    strata::core::tls_cuda_set_device(prev);
+#else
     cudaSetDevice(prev);
+#endif
     if (!ok) { err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib or lower --peer-prefill-rows)"; return false; }
     std::fprintf(stderr, "strata prefill: peer GPU %d computes its experts' rows of each prompt chunk (up to %lld rows per "
                          "layer%s%s); %zu MiB left free on it\n", pp->dev, (long long) pp->cap_rows,
@@ -5551,9 +5591,17 @@ struct PeTimer {
         if (dev < 0) return;
         int prev = 0;
         cudaGetDevice(&prev);
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(dev);
+#else
         cudaSetDevice(dev);
+#endif
         for (cudaEvent_t e : ev) cudaEventDestroy(e);
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(prev);
+#else
         cudaSetDevice(prev);
+#endif
     }
 };
 
@@ -7601,9 +7649,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (ps_on) {
             int pd = 0;
             cudaGetDevice(&pd);
+#ifdef STRATA_Q4_OPT
+            strata::core::tls_cuda_set_device(m.pp->dev);
+#else
             cudaSetDevice(m.pp->dev);
+#endif
             p_issue_until((size_t) m.pp->RP);
+#ifdef STRATA_Q4_OPT
+            strata::core::tls_cuda_set_device(pd);
+#else
             cudaSetDevice(pd);
+#endif
         }
         host_setup_ms += ms_since(tsetup);
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
@@ -8255,7 +8311,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y, gdn_y_bf16_ptr,
                                                               qkvz_cat_done ? (C + ZV) : 0, qkvz_cat_done ? (C + ZV) : 0, qkv_is_bf16, z_is_bf16);
 #endif
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+#ifdef STRATA_Q4_OPT
                     const bool bf16_st = core::q4_gdn_state_bf16_enabled() && ss.gdn_bf16_parity != nullptr;
                     const int64_t ssm_elems_bf16 = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
 #ifdef STRATA_WITH_LOOP
@@ -8263,6 +8319,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                     int32_t* bf16_par = bf16_st ? (ss.gdn_bf16_parity + (size_t) (gdn_index - ss.gdn_ord0)) : nullptr;
 #endif
+                    // Sync ping-pong / t2_skip (S + conv4) to primary strictly BEFORE gdn_conv / fused GDN reads conv4.
+                    if (ss.gdn_t2_parity != nullptr && ss.gdn_state_alt != nullptr) {
+#ifdef STRATA_WITH_LOOP
+                        const size_t gl_t2 = (size_t) (gi - ss.gdn_ord0);
+#else
+                        const size_t gl_t2 = (size_t) (gdn_index - ss.gdn_ord0);
+#endif
+                        kernels::gdn_state_t2_sync_to_primary(
+                            state, ss.gdn_state_alt + gl_t2 * (size_t) ssm_elems_bf16,
+                            ss.gdn_t2_parity + gl_t2, ssm_elems_bf16, m.cs);
+                    }
+#if !defined(STRATA_USE_HIP)
                     bool q4_state_synced = false;
                     if (!kva_state_only) {
                         if (bf16_st) {
@@ -8284,34 +8352,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             kernels::gdn_state_bf16_to_f32_inplace(state, bf16_par, m.gdn_bf16_scratch, ssm_elems_bf16, m.cs);
                         }
-                        if (ss.gdn_t2_parity != nullptr && ss.gdn_state_alt != nullptr) {
-#ifdef STRATA_WITH_LOOP
-                            const size_t gl_t2 = (size_t) (gi - ss.gdn_ord0);
-#else
-                            const size_t gl_t2 = (size_t) (gdn_index - ss.gdn_ord0);
-#endif
-                            kernels::gdn_state_t2_sync_to_primary(
-                                state, ss.gdn_state_alt + gl_t2 * (size_t) ssm_elems_bf16,
-                                ss.gdn_t2_parity + gl_t2, ssm_elems_bf16, m.cs);
-                        }
                         q4_state_synced = true;
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y);
                     }
+#else
+                    const bool q4_state_synced = false;
+#endif
 #endif
                     if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pt.mark(kPfGdnRec, cs);
 #ifdef STRATA_Q4_OPT
-#if defined(STRATA_USE_HIP)
-                    const bool bf16_st = core::q4_gdn_state_bf16_enabled() && ss.gdn_bf16_parity != nullptr;
-                    const int64_t ssm_elems_bf16 = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-#ifdef STRATA_WITH_LOOP
-                    int32_t* bf16_par = bf16_st ? (ss.gdn_bf16_parity + (size_t) (gi - ss.gdn_ord0)) : nullptr;
-#else
-                    int32_t* bf16_par = bf16_st ? (ss.gdn_bf16_parity + (size_t) (gdn_index - ss.gdn_ord0)) : nullptr;
-#endif
-                    const bool q4_state_synced = false;
-#endif
                     if (!q4_state_synced) {
                         if (bf16_st) {
                             if (m.gdn_bf16_scratch_elems < (size_t) ssm_elems_bf16) {
@@ -8331,16 +8382,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 m.gdn_bf16_scratch_elems = (size_t) ssm_elems_bf16;
                             }
                             kernels::gdn_state_bf16_to_f32_inplace(state, bf16_par, m.gdn_bf16_scratch, ssm_elems_bf16, m.cs);
-                        }
-                        if (ss.gdn_t2_parity != nullptr && ss.gdn_state_alt != nullptr) {
-#ifdef STRATA_WITH_LOOP
-                            const size_t gl_t2 = (size_t) (gi - ss.gdn_ord0);
-#else
-                            const size_t gl_t2 = (size_t) (gdn_index - ss.gdn_ord0);
-#endif
-                            kernels::gdn_state_t2_sync_to_primary(
-                                state, ss.gdn_state_alt + gl_t2 * (size_t) ssm_elems_bf16,
-                                ss.gdn_t2_parity + gl_t2, ssm_elems_bf16, m.cs);
                         }
                     }
 #endif
@@ -9491,7 +9532,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         pt.fold();
                         if (pe.on) {   // the peer's marks so far are done: the primary waited for its last rows
+#ifdef STRATA_Q4_OPT
+                            int pd = 0; cudaGetDevice(&pd); strata::core::tls_cuda_set_device(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); strata::core::tls_cuda_set_device(pd);
+#else
                             int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
+#endif
                         }
                         if (defer_shared) {
                             pt.mark(kPfRouter, cs);   // keep the existing router+shared timing attribution
@@ -9798,7 +9843,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             if (!need[(size_t) tok]) { need[(size_t) tok] = 1; need_toks.push_back(tok); }
                                         }
                                 if (cpu_x_async) {
+#ifdef STRATA_Q4_OPT
+                                    if (m.device >= 0) strata::core::tls_cuda_set_device(m.device);
+#else
                                     if (m.device >= 0) cudaSetDevice(m.device);
+#endif
                                     cudaEventSynchronize(m.cpu_x_done);
                                 }
                                 const int n_need = (int) need_toks.size();
@@ -10297,7 +10346,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             cudaEventRecord(P.ev_in, xs);
                             int prevd = 0;
                             cudaGetDevice(&prevd);
+#ifdef STRATA_Q4_OPT
+                            strata::core::tls_cuda_set_device(P.dev);
+#else
                             cudaSetDevice(P.dev);
+#endif
                             const cudaStream_t ps = P.s;
                             cudaStreamWaitEvent(ps, P.ev_in, 0);
                             if (P.out_pending) { cudaStreamWaitEvent(ps, P.ev_done, 0); P.out_pending = false; }
@@ -10322,7 +10375,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                   cudaMemcpyHostToDevice, ps)
                                                 : P.up_ring.h2d(P.src, src_h + peer_at, (size_t) rows_peer * 4, ps)) !=
                                     cudaSuccess) {
+#ifdef STRATA_Q4_OPT
+                                    strata::core::tls_cuda_set_device(prevd);
+#else
                                     cudaSetDevice(prevd);
+#endif
                                     err = "prefill: the peer's routing table upload failed";
                                     return false;
                                 }
@@ -10361,7 +10418,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (!peer_i8) {
                                     if (P.p2p || P.bounds_host.size() > PeerPrefill::kHostBounds) {
                                         if (P.up_ring.h2d(P.bounds, P.bounds_host.data(), P.bounds_host.size() * 4, ps) != cudaSuccess) {   // #1996
+#ifdef STRATA_Q4_OPT
+                                            strata::core::tls_cuda_set_device(prevd);
+#else
                                             cudaSetDevice(prevd);
+#endif
                                             err = "prefill: the peer's group bounds upload failed";
                                             return false;
                                         }
@@ -10400,7 +10461,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     }
                                     if (at > P.adds_cap) {
                                         err = "prefill: the peer's group tables overflow";
+#ifdef STRATA_Q4_OPT
+                                        strata::core::tls_cuda_set_device(prevd);
+#else
                                         cudaSetDevice(prevd);
+#endif
                                         return false;
                                     }
                                     copy_i32(P.adds, P.host_adds, (int64_t) at, ps);
@@ -10430,7 +10495,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             if (P.pk >= P.pseq_start[(size_t) l + 1] || P.pseq[P.pk].e != e) {
 #endif
                                                 err = "prefill: a peer-streamed expert is not next in the peer's ring";
+#ifdef STRATA_Q4_OPT
+                                                strata::core::tls_cuda_set_device(prevd);
+#else
                                                 cudaSetDevice(prevd);
+#endif
                                                 return false;
                                             }
                                             psl = (int) (P.pk % (size_t) P.RP);
@@ -10503,7 +10572,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         std::memcpy(rec_h + strata::prefill::i8grp::kRecN, &ngx, 4);
                                         if (!strata::kernels::native_expert_i8_put_record(P.i8_rec, rec_h, strata::prefill::i8grp::kRecBytes, ps)) {
                                             err = "prefill: the peer int8 expert record upload failed";
+#ifdef STRATA_Q4_OPT
+                                            strata::core::tls_cuda_set_device(prevd);
+#else
                                             cudaSetDevice(prevd);
+#endif
                                             return false;
                                         }
                                         if (i8_few) {
@@ -10533,7 +10606,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             (int) maxr, P.Dm_b[b], (int) N, ps);
                                         if (!ok1 || !ok2) {
                                             err = "prefill: the peer WMMA expert tiles could not launch";
+#ifdef STRATA_Q4_OPT
+                                            strata::core::tls_cuda_set_device(prevd);
+#else
                                             cudaSetDevice(prevd);
+#endif
                                             return false;
                                         }
                                     } else {
@@ -10589,7 +10666,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (!peer_i8) {
                                     if (P.p2p || P.bounds_host.size() > PeerPrefill::kHostBounds) {
                                         if (P.up_ring.h2d(P.bounds, P.bounds_host.data(), P.bounds_host.size() * 4, ps) != cudaSuccess) {   // #1996
+#ifdef STRATA_Q4_OPT
+                                            strata::core::tls_cuda_set_device(prevd);
+#else
                                             cudaSetDevice(prevd);
+#endif
                                             err = "prefill: the peer's group bounds upload failed";
                                             return false;
                                         }
@@ -10660,7 +10741,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cudaEventRecord(P.ev_done, ps);
                             }
                             pe.mark(kPeIdle, ps);
+#ifdef STRATA_Q4_OPT
+                            strata::core::tls_cuda_set_device(prevd);
+#else
                             cudaSetDevice(prevd);
+#endif
                             ++P.layers;
                             P.experts += (int64_t) n;
                             P.rows += rows_peer;
@@ -10668,13 +10753,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (ps_on) {   // multi-GPU: this layer's peer-ring entries the routing did not pick give their slots back
                             int pd = 0;
                             cudaGetDevice(&pd);
+#ifdef STRATA_Q4_OPT
+                            strata::core::tls_cuda_set_device(m.pp->dev);
+#else
                             cudaSetDevice(m.pp->dev);
+#endif
 #ifdef STRATA_WITH_LOOP
                             p_release_to(sidx, (int32_t) m.g->n_expert, m.pp->s);
 #else
                             p_release_to(l, (int32_t) m.g->n_expert, m.pp->s);
 #endif
+#ifdef STRATA_Q4_OPT
+                            strata::core::tls_cuda_set_device(pd);
+#else
                             cudaSetDevice(pd);
+#endif
                         }
                         // STRATA_PREFILL_GROUP_GATHER=0: one gather, one wait and one record per expert.
                         static const bool group_env = [] {
@@ -13081,13 +13174,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     cudaDeviceCanAccessPeer(&can10, next_->impl_->device, m.device) == cudaSuccess && can01 && can10) {
                     int prevd = 0;
                     cudaGetDevice(&prevd);
+#ifdef STRATA_Q4_OPT
+                    strata::core::tls_cuda_set_device(m.device);
+#else
                     cudaSetDevice(m.device);
+#endif
                     cudaError_t pe0 = cudaDeviceEnablePeerAccess(next_->impl_->device, 0);
                     if (pe0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+#ifdef STRATA_Q4_OPT
+                    strata::core::tls_cuda_set_device(next_->impl_->device);
+#else
                     cudaSetDevice(next_->impl_->device);
+#endif
                     cudaError_t pe1 = cudaDeviceEnablePeerAccess(m.device, 0);
                     if (pe1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+#ifdef STRATA_Q4_OPT
+                    strata::core::tls_cuda_set_device(prevd);
+#else
                     cudaSetDevice(prevd);
+#endif
                     p2p_stage = (pe0 == cudaSuccess || pe0 == cudaErrorPeerAccessAlreadyEnabled) &&
                                 (pe1 == cudaSuccess || pe1 == cudaErrorPeerAccessAlreadyEnabled);
                 }
@@ -13525,7 +13630,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);
         if (pe.on) {
+#ifdef STRATA_Q4_OPT
+            int pd = 0; cudaGetDevice(&pd); strata::core::tls_cuda_set_device(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); strata::core::tls_cuda_set_device(pd);
+#else
             int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
+#endif
             std::string pl;
             for (int i = 0; i < kPeCount; ++i) {
                 std::snprintf(b, sizeof b, " %s %.0f", kPeNames[i], pe.ms[i]);
@@ -16486,11 +16595,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 gd.t0[c] = (int32_t) sub.t0;
                                 gd.T[c] = (int32_t) sub.T;
                             }
+#ifdef STRATA_Q4_OPT
+                            const int64_t ssm_elems_lm = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                            for (int64_t c = 0; c < nc; ++c) {
+                                core::SessionState* ssg = ss_of((size_t) subs[(size_t) c].seg);
+                                if (ssg->gdn_t2_parity != nullptr && ssg->gdn_state_alt != nullptr) {
+                                    const size_t gl = (size_t) (gdn_index - ssg->gdn_ord0);
+                                    kernels::gdn_state_t2_sync_to_primary(
+                                        gd.state[c], ssg->gdn_state_alt + gl * (size_t) ssm_elems_lm,
+                                        ssg->gdn_t2_parity + gl, ssm_elems_lm, cs);
+                                }
+                            }
+#endif
                             gdn_conv_ragged(gd, m.qkv, (const float*) wc->data, m.hbuf, Sn, EPS, cs);
                             pt.mark(kPfGdnRec, cs);
 #ifdef STRATA_Q4_OPT
                             const bool bf16_lm = core::q4_gdn_state_bf16_enabled();
-                            const int64_t ssm_elems_lm = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                             if (bf16_lm && m.gdn_bf16_scratch_elems < (size_t) ssm_elems_lm) {
                                 if (m.gdn_bf16_scratch) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -16516,15 +16636,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                     }
                                 }
                             }
-                            for (int64_t c = 0; c < nc; ++c) {
-                                core::SessionState* ssg = ss_of((size_t) subs[(size_t) c].seg);
-                                if (ssg->gdn_t2_parity != nullptr && ssg->gdn_state_alt != nullptr) {
-                                    const size_t gl = (size_t) (gdn_index - ssg->gdn_ord0);
-                                    kernels::gdn_state_t2_sync_to_primary(
-                                        gd.state[c], ssg->gdn_state_alt + gl * (size_t) ssm_elems_lm,
-                                        ssg->gdn_t2_parity + gl, ssm_elems_lm, cs);
-                                }
-                            }
 #endif
                             gdn_rec_ragged(gd, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h,
                                            Sn, cs);
@@ -16546,10 +16657,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 core::SessionState* ssg = ss_of((size_t) sub.seg);
                                 float* state = ssg->gdn_state + (size_t) (gdn_index - ssg->gdn_ord0) * gdn_floats;
                                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+#ifdef STRATA_Q4_OPT
+                                const int64_t ssm_elems_lm = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                                if (ssg->gdn_t2_parity != nullptr && ssg->gdn_state_alt != nullptr) {
+                                    const size_t gl = (size_t) (gdn_index - ssg->gdn_ord0);
+                                    kernels::gdn_state_t2_sync_to_primary(
+                                        state, ssg->gdn_state_alt + gl * (size_t) ssm_elems_lm,
+                                        ssg->gdn_t2_parity + gl, ssm_elems_lm, cs);
+                                }
+#endif
                                 gdn_conv(conv, m.qkv + t0 * C, (const float*) wc->data, m.hbuf + t0 * C, T, EPS, cs);
 #ifdef STRATA_Q4_OPT
                                 const bool bf16_lm = core::q4_gdn_state_bf16_enabled() && ssg->gdn_bf16_parity != nullptr;
-                                const int64_t ssm_elems_lm = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                                 int32_t* par_lm = bf16_lm ? (ssg->gdn_bf16_parity + (size_t) (gdn_index - ssg->gdn_ord0)) : nullptr;
                                 if (bf16_lm) {
                                     if (m.gdn_bf16_scratch_elems < (size_t) ssm_elems_lm) {
@@ -16569,12 +16688,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                         m.gdn_bf16_scratch_elems = (size_t) ssm_elems_lm;
                                     }
                                     kernels::gdn_state_bf16_to_f32_inplace(state, par_lm, m.gdn_bf16_scratch, ssm_elems_lm, cs);
-                                }
-                                if (ssg->gdn_t2_parity != nullptr && ssg->gdn_state_alt != nullptr) {
-                                    const size_t gl = (size_t) (gdn_index - ssg->gdn_ord0);
-                                    kernels::gdn_state_t2_sync_to_primary(
-                                        state, ssg->gdn_state_alt + gl * (size_t) ssm_elems_lm,
-                                        ssg->gdn_t2_parity + gl, ssm_elems_lm, cs);
                                 }
 #endif
                                 gdn_recurrence(state, m.hbuf + t0 * C, m.gate + t0 * HV, m.beta + t0 * HV,
@@ -17613,12 +17726,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0);
 #endif
-                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
-                        pt.mark(kPfGdnRec, cs);
 #if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
                         const bool bf16_p = core::q4_gdn_state_bf16_enabled() && ssp->gdn_bf16_parity != nullptr;
                         const int64_t ssm_elems_p = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                         int32_t* par_p = bf16_p ? (ssp->gdn_bf16_parity + (size_t) (gdn_index - ssp->gdn_ord0)) : nullptr;
+                        if (ssp->gdn_t2_parity != nullptr && ssp->gdn_state_alt != nullptr) {
+                            const size_t gl = (size_t) (gdn_index - ssp->gdn_ord0);
+                            kernels::gdn_state_t2_sync_to_primary(
+                                state, ssp->gdn_state_alt + gl * (size_t) ssm_elems_p,
+                                ssp->gdn_t2_parity + gl, ssm_elems_p, cs);
+                        }
+#endif
+                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        pt.mark(kPfGdnRec, cs);
+#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
                         if (bf16_p) {
                             if (m.gdn_bf16_scratch_elems < (size_t) ssm_elems_p) {
                                 if (m.gdn_bf16_scratch) (void) cudaFree(m.gdn_bf16_scratch);
@@ -17628,12 +17749,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 m.gdn_bf16_scratch_elems = (size_t) ssm_elems_p;
                             }
                             kernels::gdn_state_bf16_to_f32_inplace(state, par_p, m.gdn_bf16_scratch, ssm_elems_p, cs);
-                        }
-                        if (ssp->gdn_t2_parity != nullptr && ssp->gdn_state_alt != nullptr) {
-                            const size_t gl = (size_t) (gdn_index - ssp->gdn_ord0);
-                            kernels::gdn_state_t2_sync_to_primary(
-                                state, ssp->gdn_state_alt + gl * (size_t) ssm_elems_p,
-                                ssp->gdn_t2_parity + gl, ssm_elems_p, cs);
                         }
 #endif
                         if (!fused_gdn)

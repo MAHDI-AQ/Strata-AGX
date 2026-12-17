@@ -6752,7 +6752,12 @@ void gdn_state_t2_sync_to_primary(float* state, const float* state_alt, int32_t*
         k_gdn_t2_copy_if_odd<<<cblocks, 256, 0, st>>>(state + ssm_elems, conv_alt, parity, (size_t) conv_elems);
     }
     k_gdn_clear_parity<<<1, 1, 0, st>>>(parity, 1);
-    if (host_cur_buf != nullptr) *host_cur_buf = 0u;
+    if (host_cur_buf != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (st == nullptr || cudaStreamIsCapturing(st, &cap_st) != cudaSuccess || cap_st == cudaStreamCaptureStatusNone) {
+            *host_cur_buf = 0u;
+        }
+    }
     check("gdn_state_t2_sync_to_primary");
 }
 
@@ -6772,7 +6777,12 @@ void gdn_state_t2_sync_to_primary_layers(float* state, int64_t state_stride, con
             state + ssm_elems, (size_t) state_stride, conv_alt, (size_t) conv_elems, parity);
     }
     k_gdn_clear_parity<<<(unsigned) ((n_layers + 255) / 256), 256, 0, st>>>(parity, n_layers);
-    if (host_cur_buf != nullptr) *host_cur_buf = 0u;
+    if (host_cur_buf != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (st == nullptr || cudaStreamIsCapturing(st, &cap_st) != cudaSuccess || cap_st == cudaStreamCaptureStatusNone) {
+            *host_cur_buf = 0u;
+        }
+    }
     check("gdn_state_t2_sync_to_primary_layers");
 }
 

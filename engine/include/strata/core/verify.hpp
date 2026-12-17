@@ -889,9 +889,18 @@ private:
         if (d_gdn_t2_alt_pool_ != nullptr && d_gdn_t2_parity_pool_ != nullptr) return 2;
         return (!keep_rows_fwd && strata::core::q4_gdn_inline_commit()) ? 1 : 0;
     }
+    struct PendingCleanseFallback {
+        int slot = -1;
+        int64_t l_acc = 0;
+        int64_t l_draft = 0;
+        int64_t layer_j = -1;
+    };
     bool upload_ingraph_zero_desc(const strata::kernels::InGraphZeroDesc& desc, std::string& err);
-    void collect_frontier_reject_zeros(SessionState& ss, int64_t l_acc, int64_t l_draft,
-                                       strata::kernels::InGraphZeroDesc& desc);
+    void collect_frontier_reject_zeros(SessionState& ss, int64_t l_acc, int64_t l_draft, int slot,
+                                       strata::kernels::InGraphZeroDesc& desc,
+                                       std::vector<PendingCleanseFallback>& fallbacks);
+    void release_shared_kv_reject_pages(SessionState& ss, int64_t l_acc);
+    void run_cleanse_fallbacks(const std::vector<PendingCleanseFallback>& fallbacks);
 #endif
     strata::kernels::SlotQsaPtrs* d_slot_qsa_table_ = nullptr;
     float** d_slot_ple_hist_ = nullptr;
