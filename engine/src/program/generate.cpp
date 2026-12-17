@@ -21948,7 +21948,7 @@ int main(int argc, char** argv) {
             for (size_t b = 0; b < bs.size(); ++b) {
                 ev_prefill_done[b].assign(n_ev_stages, nullptr);
                 for (size_t k = 0; k < n_ev_stages; ++k) {
-                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
                     if (cudaEventCreateWithFlags(&ev_prefill_done[b][k], cudaEventDisableTiming) != cudaSuccess) {
                         cudaGetLastError();
                         ev_prefill_done[b][k] = nullptr;
@@ -21956,7 +21956,7 @@ int main(int argc, char** argv) {
                 }
             }
             for (size_t k = 0; k < n_ev_stages; ++k) {
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
                 if (cudaEventCreateWithFlags(&ev_copy_pre_order[k], cudaEventDisableTiming) != cudaSuccess) {
                     cudaGetLastError();
                     ev_copy_pre_order[k] = nullptr;
@@ -21972,11 +21972,12 @@ int main(int argc, char** argv) {
             std::vector<cudaEvent_t>& pre_evs;
             std::vector<cudaEvent_t>& main_evs;
             decltype(stages)& stgs;
+            int primary_dev;
             ~EvPrefillDoneGuard() {
                 for (auto& row : evs) {
                     for (size_t k = 0; k < row.size(); ++k) {
                         if (row[k] != nullptr) {
-                            const strata::core::OnDevice on_k(k == 0 ? 0 : stgs[k - 1]->dev);
+                            const strata::core::OnDevice on_k(k == 0 ? primary_dev : stgs[k - 1]->dev);
                             (void) cudaEventDestroy(row[k]);
                             row[k] = nullptr;
                         }
@@ -21984,20 +21985,20 @@ int main(int argc, char** argv) {
                 }
                 for (size_t k = 0; k < pre_evs.size(); ++k) {
                     if (pre_evs[k] != nullptr) {
-                        const strata::core::OnDevice on_k(k == 0 ? 0 : stgs[k - 1]->dev);
+                        const strata::core::OnDevice on_k(k == 0 ? primary_dev : stgs[k - 1]->dev);
                         (void) cudaEventDestroy(pre_evs[k]);
                         pre_evs[k] = nullptr;
                     }
                 }
                 for (size_t k = 0; k < main_evs.size(); ++k) {
                     if (main_evs[k] != nullptr) {
-                        const strata::core::OnDevice on_k(k == 0 ? 0 : stgs[k - 1]->dev);
+                        const strata::core::OnDevice on_k(k == 0 ? primary_dev : stgs[k - 1]->dev);
                         (void) cudaEventDestroy(main_evs[k]);
                         main_evs[k] = nullptr;
                     }
                 }
             }
-        } ev_prefill_done_guard{ev_prefill_done, ev_copy_pre_order, ev_main_ss_copy_done, stages};
+        } ev_prefill_done_guard{ev_prefill_done, ev_copy_pre_order, ev_main_ss_copy_done, stages, primary_device};
         const bool badmit_async_ckpt_on = strata::core::qwen4_badmit_async_ckpt_enabled(
             short_ckpt_gate_on, strata::core::qwen4_pf_ckpt_async_d2h_enabled());
         const size_t badmit_async_pool_sz = badmit_async_ckpt_on
@@ -22172,7 +22173,7 @@ int main(int argc, char** argv) {
             for (size_t k = 0; k < ev_main_ss_copy_done.size(); ++k) {
                 cudaEvent_t ev = ev_main_ss_copy_done[k];
                 if (ev == nullptr) continue;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
                 cudaError_t q = cudaEventQuery(ev);
                 if (q == cudaErrorNotReady) q = cudaEventSynchronize(ev);
                 if (q != cudaSuccess) {
@@ -22189,7 +22190,7 @@ int main(int argc, char** argv) {
             for (size_t k = 0; k < ev_main_ss_copy_done.size(); ++k) {
                 cudaEvent_t ev = ev_main_ss_copy_done[k];
                 if (ev == nullptr) continue;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
                 const cudaError_t q = cudaEventQuery(ev);
                 if (q == cudaSuccess) continue;
                 if (q != cudaErrorNotReady) {
@@ -22287,9 +22288,13 @@ int main(int argc, char** argv) {
             std::vector<std::string> errs(n_dev);
             std::vector<uint8_t> oks(n_dev, 0);
             auto do_k = [&](size_t k) {
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
                 bool pre_ordered_async = false;
+#else
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                 if (use_async_ev && k < ev_copy_pre_order.size() && ev_copy_pre_order[k] != nullptr) {
                     cudaEvent_t ord_ev = ev_copy_pre_order[k];
                     auto order_after = [&](cudaStream_t src_s) -> bool {
@@ -23361,7 +23366,7 @@ int main(int argc, char** argv) {
                 }
         };
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-        auto maybe_auto_release_idle_main_ss = [&]() {
+        auto maybe_auto_release_idle_main_ss = [&](bool batch_busy) {
             if (!main_ss_auto_release_on || !ss.shared_kv || !ss.shared_kv->arena) return;
             if (main_ss_copy_inflight) {
                 bool all_done = true;
@@ -23370,10 +23375,13 @@ int main(int argc, char** argv) {
                     if (ev == nullptr) continue;
                     const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
                     const cudaError_t q = cudaEventQuery(ev);
-                    if (q != cudaSuccess) {
-                        if (q != cudaErrorNotReady) (void) cudaGetLastError();
+                    if (q == cudaErrorNotReady) {
                         all_done = false;
                         break;
+                    }
+                    if (q != cudaSuccess) {
+                        // Never swallow non-NotReady CUDA errors: leave sticky device error intact.
+                        return;
                     }
                 }
                 if (all_done) main_ss_copy_inflight = false;
@@ -23389,6 +23397,40 @@ int main(int argc, char** argv) {
                     live_handed_to_slot >= 0, live_ok)) {
                 return;
             }
+            // Non-blocking stream idle guard: defer release without stalling decode if any main_ss reader/writer
+            // stream reports cudaErrorNotReady, and bail out immediately without swallowing sticky CUDA errors.
+            auto stream_is_idle = [](cudaStream_t s) -> bool {
+                if (s == nullptr) return true;
+                return cudaStreamQuery(s) == cudaSuccess;
+            };
+            const bool check_ver_streams = !batch_busy || live_handed_to_slot < 0;
+            const size_t n_stg = stages.size() + 1;
+            for (size_t k = 0; k < n_stg; ++k) {
+                const int dev_k = (k == 0) ? primary_device : stages[k - 1]->dev;
+                const strata::core::OnDevice on_k(dev_k);
+                cudaStream_t stage_s = (k == 0) ? main_stream : stages[k - 1]->stream;
+                cudaStream_t sp_cs = reinterpret_cast<cudaStream_t>(
+                    k == 0 ? sp.compute_stream() : stages[k - 1]->sp.compute_stream());
+                cudaStream_t sp_cp = reinterpret_cast<cudaStream_t>(sp.stage_copy_stream((int) k));
+                cudaStream_t sp_kv = reinterpret_cast<cudaStream_t>(sp.stage_kv_copy_stream((int) k));
+                if (!stream_is_idle(stage_s) ||
+                    (sp_cs != stage_s && !stream_is_idle(sp_cs)) ||
+                    (sp_cp != stage_s && sp_cp != sp_cs && !stream_is_idle(sp_cp)) ||
+                    (sp_kv != stage_s && sp_kv != sp_cs && sp_kv != sp_cp && !stream_is_idle(sp_kv))) {
+                    return;
+                }
+                if (check_ver_streams) {
+                    cudaStream_t ver_s = stage_ver((int) k).stream();
+                    cudaStream_t ver_cp = stage_ver((int) k).copy_stream();
+                    if ((ver_s != stage_s && !stream_is_idle(ver_s)) ||
+                        (ver_cp != stage_s && ver_cp != ver_s && !stream_is_idle(ver_cp))) {
+                        return;
+                    }
+                }
+            }
+            // Land any background STRATA_PARK_ASYNC=1 D2H / STRATA_CKPT_ASYNC=1 copy before freeing pages.
+            strata::core::conversation_park_join();
+            strata::core::conversation_checkpoint_join(nullptr);
             live_ok = false;
             live.clear();
             live_imgs.clear();
@@ -23404,6 +23446,17 @@ int main(int argc, char** argv) {
                 if (stages[i]->ss.shared_kv) {
                     const strata::core::OnDevice on_i(stages[i]->dev);
                     strata::core::shared_kv_truncate(stages[i]->ss, 0, (void*) stages[i]->stream);
+                }
+            // Synchronize page-table H2D uploads immediately (matching Tier-0) to prevent cross-stream
+            // dev_page_table clobber or pinned host_page_table DMA races on the next request.
+            if (ss.shared_kv) {
+                const strata::core::OnDevice on0(primary_device);
+                (void) cudaStreamSynchronize(main_stream);
+            }
+            for (size_t i = 0; i < stages.size(); ++i)
+                if (stages[i]->ss.shared_kv) {
+                    const strata::core::OnDevice on_i(stages[i]->dev);
+                    (void) cudaStreamSynchronize(stages[i]->stream);
                 }
         };
 #endif
@@ -25468,6 +25521,7 @@ int main(int argc, char** argv) {
                     for (int k = 0; k < n_ev; ++k) {
                         cudaEvent_t ev = ev_prefill_done[b][(size_t) k];
                         if (ev == nullptr) continue;
+                        const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[(size_t) k - 1]->dev);
                         const cudaError_t q = cudaEventQuery(ev);
                         if (q == cudaErrorNotReady) { all_done = false; break; }
                         if (q != cudaSuccess) {
@@ -26905,7 +26959,7 @@ int main(int argc, char** argv) {
                 }
             }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            maybe_auto_release_idle_main_ss();
+            maybe_auto_release_idle_main_ss(batch_on() || (piped && pipe_inflight()));
 #endif
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
@@ -28808,7 +28862,7 @@ int main(int argc, char** argv) {
                                 badmit_setup_threads.run(n_dev, [&](size_t k) {
                                     cudaEvent_t ev = ev_prefill_done[(size_t) t.b][k];
                                     if (ev == nullptr) return;
-                                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                    const strata::core::OnDevice on_k(k == 0 ? primary_device : stages[k - 1]->dev);
                                     std::string re;
                                     if (strata::core::conversation_record_copy_event(ev, re)) r_ok[k] = 1;
                                 });
