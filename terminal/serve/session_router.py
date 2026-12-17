@@ -21,6 +21,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 try:
     import orjson as _orjson
 except ImportError:  # pragma: no cover
@@ -65,7 +66,10 @@ _GEN_SUFFIX_CACHE: collections.OrderedDict[tuple[int, int, str], tuple[str, list
 
 def _fast_json_bytes(obj: Any) -> bytes:
     if _orjson is not None:
-        return _orjson.dumps(obj, option=_orjson.OPT_SORT_KEYS)
+        try:
+            return _orjson.dumps(obj, option=_orjson.OPT_SORT_KEYS)
+        except TypeError:
+            pass
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
 
 
@@ -128,8 +132,14 @@ def _immutable_fast_key(obj: Any, memo: _RequestHashMemo, depth: int = 0) -> tup
     if t is str:
         memo._pinned.append(obj)
         return ("s", id(obj))
-    if obj is None or t is bool or t is int or t is float:
+    if obj is None or t is bool or t is int:
         return ("p", t, obj)
+    if t is float:
+        if math.isnan(obj):
+            return None
+        if obj == 0.0:
+            return ("p", float, 0.0, math.copysign(1.0, obj))
+        return ("p", float, obj)
     if t is dict:
         if len(obj) > 16:
             return None

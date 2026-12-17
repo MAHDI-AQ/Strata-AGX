@@ -51,7 +51,10 @@ import json
 try:
     import orjson as _orjson
     def _json_dumps_bytes(obj) -> bytes:
-        return _orjson.dumps(obj)
+        try:
+            return _orjson.dumps(obj)
+        except TypeError:
+            return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 except ImportError:
     _orjson = None
     def _json_dumps_bytes(obj) -> bytes:
@@ -663,14 +666,17 @@ class _SseKeepalivePump:
     or runs a long cold prefill so upstream proxies/tunnels never hit idle read timeouts.
     """
 
-    def __init__(self, interval_s: float, ensure_sse, wfile, cancel: threading.Event, on_disconnect):
+    def __init__(self, interval_s: float, ensure_sse, wfile, cancel: threading.Event, on_disconnect, connection=None):
         self.interval_s = float(interval_s)
         self.lock = threading.Lock()
         self._ensure_sse = ensure_sse
         self._wfile = wfile
         self._cancel = cancel
         self._on_disconnect = on_disconnect
+        self._connection = connection
         self._stop = threading.Event()
+        self._stopped = False
+        self._wedged = False
         self._last_tx = time.monotonic()
         self._thread: threading.Thread | None = None
 
@@ -684,11 +690,51 @@ class _SseKeepalivePump:
     def mark_tx(self) -> None:
         self._last_tx = time.monotonic()
 
-    def stop(self) -> None:
+    @property
+    def wedged(self) -> bool:
+        return self._wedged
+
+    def stop(self, join_timeout: float | None = None) -> bool:
+        """Stop the pump without racing `self._wfile`.
+
+        Marks `_stopped` under `self.lock` whenever the lock is available so the pump cannot
+        begin a new write after `stop()` starts. Returns True if the background thread exited
+        cleanly, or False if it remained blocked in a slow/wedged `wfile` write past timeout
+        (callers must skip concurrent `wfile` writes when False).
+        """
         self._stop.set()
+        if self.lock.acquire(blocking=False):
+            try:
+                self._stopped = True
+            finally:
+                self.lock.release()
         t = self._thread
         if t is not None and t.is_alive():
-            t.join(timeout=max(1.0, min(5.0, self.interval_s * 2.0)))
+            timeout = max(1.0, min(5.0, self.interval_s * 2.0)) if join_timeout is None else max(0.0, float(join_timeout))
+            t.join(timeout=timeout)
+            if t.is_alive() and self._connection is not None:
+                try:
+                    self._connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                t.join(timeout=0.5)
+            if t.is_alive():
+                self._wedged = True
+                return False
+        with self.lock:
+            self._stopped = True
+        self._wedged = False
+        return True
+
+    @contextlib.contextmanager
+    def post_loop_write_guard(self):
+        """Hold `self.lock` around post-loop SSE/error writes when safe; yield False if wedged."""
+        if self._wedged or (self._thread is not None and self._thread.is_alive()):
+            yield False
+            return
+        with self.lock:
+            self._stopped = True
+            yield True
 
     def _run(self) -> None:
         while not self._stop.is_set() and not self._cancel.is_set():
@@ -699,7 +745,7 @@ class _SseKeepalivePump:
                     return
                 continue
             with self.lock:
-                if self._stop.is_set() or self._cancel.is_set():
+                if self._stopped or self._stop.is_set() or self._cancel.is_set():
                     return
                 if time.monotonic() - self._last_tx < self.interval_s:
                     continue
@@ -708,9 +754,19 @@ class _SseKeepalivePump:
                     self._wfile.write(b": keepalive\n\n")
                     self._wfile.flush()
                     self._last_tx = time.monotonic()
-                except OSError:
+                except (OSError, ValueError):
                     self._on_disconnect()
                     return
+
+
+@contextlib.contextmanager
+def _sse_post_loop_guard(ka_pump: _SseKeepalivePump | None):
+    """Yield True under `ka_pump.lock` when post-loop `wfile` writes are safe, else False."""
+    if ka_pump is None:
+        yield True
+        return
+    with ka_pump.post_loop_write_guard() as can_write:
+        yield can_write
 
 def _parse_prep_window_ms_env() -> int:
     raw = (os.environ.get("STRATA_BATCH_ADMIT_PREP_WINDOW_MS") or "").strip().lower()
@@ -4017,6 +4073,10 @@ class StrataEngine:
                 return rescued
             return min(eligible, key=lambda e: self._hrrn_entry_key(e, now))
         if ADMIT_SHORT_FIRST > 0:
+            if _admit_interleave_aged_on() and ADMIT_MAX_WAIT_S > 0:
+                rescued = self._aged_starvation_pick(eligible, now, lambda e: int(e[0]))
+                if rescued is not None:
+                    return rescued
             oldest = eligible[0]
             if now - oldest[1] >= ADMIT_MAX_WAIT_S:
                 return oldest
@@ -4881,6 +4941,8 @@ class StrataEngine:
                             self._ctl_owner = entry
                             if entry in fifo_q:
                                 fifo_q.remove(entry)
+                            if new and _admit_interleave_aged_on():
+                                self._record_admitted_aged_heavy(entry)
                             got = True
                         else:
                             self.slot_cv.wait(timeout=min(0.5, max(0, left)))
@@ -4906,18 +4968,8 @@ class StrataEngine:
                                 self.ctl.release()
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             if new and order_active and _admit_interleave_aged_on():
-                                l_rem_entry = self._hrrn_lrem_and_hit(
-                                    entry[0],
-                                    entry[3] if len(entry) > 3 else None,
-                                    entry[4] if len(entry) > 4 else None,
-                                )[0]
-                                is_heavy_entry = self._entry_is_heavy(entry) or (ADMIT_SHORT_FIRST <= 0 and l_rem_entry >= 2048)
                                 with self.slot_cv:
-                                    self._last_admitted_aged_heavy = (
-                                        ADMIT_MAX_WAIT_S > 0
-                                        and (time.monotonic() - entry[1]) >= ADMIT_MAX_WAIT_S
-                                        and is_heavy_entry
-                                    )
+                                    self._record_admitted_aged_heavy(entry)
                             break
                         self.ctl.release()                  # it died (or is being restarted) while this one was getting
                         turn = False                        # the lines: not the engine this request was meant for
@@ -4945,7 +4997,7 @@ class StrataEngine:
                 fifo_q = self.__dict__.get("_ctl_fifo_q")
                 if fifo_q is not None and entry in fifo_q:
                     fifo_q.remove(entry)
-                if use_fifo or (previous_waiting > 1 and self.waiting <= 1) or (new and (ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on())):
+                if use_fifo or (previous_waiting > 1 and self.waiting <= 1) or (new and (ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on())):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
                 if ticket is not None:
@@ -5053,6 +5105,45 @@ class StrataEngine:
             return plen_e > 512 and len(prompt_e) >= 32768
         return plen_e > 512
 
+    @staticmethod
+    def _merkle_affinity_lrem(entry) -> int:
+        """Effective remaining uncached prompt tokens under STRATA_MERKLE_CACHE / STRATA_HRRN_AFFINITY."""
+        eff_e = max(1, int(entry[0]))
+        prompt_e = entry[3] if len(entry) > 3 else None
+        full_e = len(prompt_e) if prompt_e is not None else eff_e
+        rq = entry[4] if len(entry) > 4 else None
+        cached = 0
+        if rq is not None:
+            cached = max(
+                int(getattr(rq, "_strata_merkle_cached_tokens", 0) or 0),
+                int(getattr(rq, "_strata_nvme_hydrated_tokens", 0) or 0),
+            )
+        if cached > 0:
+            return min(eff_e, max(1, full_e - cached))
+        return eff_e
+
+    def _record_admitted_aged_heavy(self, entry) -> None:
+        """Update `_last_admitted_aged_heavy` after admitting a new waiter (caller holds `self.slot_cv`)."""
+        if not _admit_interleave_aged_on():
+            return
+        if _qwen4_sched_hrrn_lrem_on():
+            l_rem_entry = self._hrrn_lrem_and_hit(
+                entry[0],
+                entry[3] if len(entry) > 3 else None,
+                entry[4] if len(entry) > 4 else None,
+            )[0]
+            is_heavy_entry = self._entry_is_heavy(entry) or l_rem_entry >= 2048
+        elif _hrrn_affinity_on():
+            l_rem_entry = self._merkle_affinity_lrem(entry)
+            is_heavy_entry = self._entry_is_heavy(entry) or l_rem_entry >= 2048
+        else:
+            is_heavy_entry = self._entry_is_heavy(entry)
+        self._last_admitted_aged_heavy = (
+            ADMIT_MAX_WAIT_S > 0
+            and (time.monotonic() - float(entry[1])) >= ADMIT_MAX_WAIT_S
+            and is_heavy_entry
+        )
+
     def _admit_next(self):
         """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
         next - one whose prompt is at most that long (it reads little) before a longer one, in arrival order within
@@ -5084,20 +5175,7 @@ class StrataEngine:
                     if int(rlive.get("prompt_tokens", 0) or 0) - int(rlive.get("prompt_read", 0) or 0) >= 2048:
                         cold_active += 1
 
-            def _l_rem(entry) -> int:
-                eff_e = max(1, int(entry[0]))
-                prompt_e = entry[3] if len(entry) > 3 else None
-                full_e = len(prompt_e) if prompt_e is not None else eff_e
-                rq = entry[4] if len(entry) > 4 else None
-                cached = 0
-                if rq is not None:
-                    cached = max(
-                        int(getattr(rq, "_strata_merkle_cached_tokens", 0) or 0),
-                        int(getattr(rq, "_strata_nvme_hydrated_tokens", 0) or 0),
-                    )
-                if cached > 0:
-                    return min(eff_e, max(1, full_e - cached))
-                return eff_e
+            _l_rem = self._merkle_affinity_lrem
 
             candidates = ordered
             if cold_active >= max_cold:
@@ -14192,7 +14270,9 @@ def make_handler(svc: Service):
                     def _openai_ka_disc():
                         self._note(outcome="disconnected")
                         svc.note_client_disconnect(cancel)
-                    ka_pump = _SseKeepalivePump(ka_s, _ensure_openai_sse, self.wfile, cancel, _openai_ka_disc).start()
+                    ka_pump = _SseKeepalivePump(
+                        ka_s, _ensure_openai_sse, self.wfile, cancel, _openai_ka_disc, connection=self.connection
+                    ).start()
                 try:
                     try:
                         for c in chunks:
@@ -14223,33 +14303,69 @@ def make_handler(svc: Service):
                     finally:
                         if ka_pump is not None:
                             ka_pump.stop()
-                    _ensure_openai_sse()
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_openai_sse()
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except OSError:
                     self._note(outcome="disconnected")
                     svc.note_client_disconnect(cancel)           # client went away: stop the engine
                     chunks.close()
                 except EngineDied as e:                          # mid-stream: say so, then end the stream properly
-                    _ensure_openai_sse()
-                    self._chat_failed(died_note(e))
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_openai_sse()
+                            self._chat_failed(died_note(e))
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except QueueWaitExpired as e:
-                    _ensure_openai_sse()
-                    self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_openai_sse()
+                            self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except StructuredOutputError as e:
-                    _ensure_openai_sse()
-                    self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_openai_sse()
+                            self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except ValueError as e:                          # the engine's ERR after the stream started: the
-                    _ensure_openai_sse()
-                    self._chat_failed(str(e))   # headers are sent, so no 400 now
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_openai_sse()
+                            self._chat_failed(str(e))   # headers are sent, so no 400 now
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
-                    _ensure_openai_sse()
-                    self._chat_failed(str(e))   # _post's handler would write HTTP into the stream's body
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_openai_sse()
+                            self._chat_failed(str(e))   # _post's handler would write HTTP into the stream's body
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except ClientGone:
                     raise
                 except Exception:                                # no silent end: the client would take it for a whole answer
-                    _ensure_openai_sse()
-                    self._chat_failed(self._stream_crashed())
+                    msg = self._stream_crashed()
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_openai_sse()
+                            self._chat_failed(msg)
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 finally:
                     prep_guard.release()
                     try:
@@ -14505,7 +14621,9 @@ def make_handler(svc: Service):
                     def _resp_ka_disc():
                         self._note(outcome="disconnected")
                         svc.note_client_disconnect(cancel)
-                    ka_pump = _SseKeepalivePump(ka_s, _ensure_resp_sse, self.wfile, cancel, _resp_ka_disc).start()
+                    ka_pump = _SseKeepalivePump(
+                        ka_s, _ensure_resp_sse, self.wfile, cancel, _resp_ka_disc, connection=self.connection
+                    ).start()
                 try:
                     try:
                         for e in items:
@@ -14545,35 +14663,76 @@ def make_handler(svc: Service):
                     finally:
                         if ka_pump is not None:
                             ka_pump.stop()
-                    _ensure_resp_sse()
-                    self.wfile.flush()
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_resp_sse()
+                            self.wfile.flush()
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except OSError:
                     self._note(outcome="disconnected")
                     svc.note_client_disconnect(cancel)           # client went away: stop the engine
                     items.close()
                 except EngineDied as e:                          # mid-stream: response.failed, then the stream ends
-                    _ensure_resp_sse()
-                    self._responses_failed(asm, died_note(e), "server_error", send)
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_resp_sse()
+                            self._responses_failed(asm, died_note(e), "server_error", send)
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except ServerStopping as e:                      # server_error: ResponseErrorCode is a closed list
-                    _ensure_resp_sse()
-                    self._responses_failed(asm, str(e), "server_error", send)
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_resp_sse()
+                            self._responses_failed(asm, str(e), "server_error", send)
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except QueueWaitExpired as e:
-                    _ensure_resp_sse()
-                    self._responses_failed(asm, str(e), "queue_wait_timeout", send)
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_resp_sse()
+                            self._responses_failed(asm, str(e), "queue_wait_timeout", send)
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except StructuredOutputError as e:
-                    _ensure_resp_sse()
-                    self._responses_failed(asm, str(e), "structured_output_failed", send)
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_resp_sse()
+                            self._responses_failed(asm, str(e), "structured_output_failed", send)
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except ValueError as e:                          # the engine's ERR after the stream started
-                    _ensure_resp_sse()
-                    self._responses_failed(asm, str(e), "server_error", send)
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_resp_sse()
+                            self._responses_failed(asm, str(e), "server_error", send)
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
-                    _ensure_resp_sse()
-                    self._responses_failed(asm, str(e), "server_error", send)
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_resp_sse()
+                            self._responses_failed(asm, str(e), "server_error", send)
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except ClientGone:
                     raise
                 except Exception:                                # no silent end: the client would take it for a whole answer
-                    _ensure_resp_sse()
-                    self._responses_failed(asm, self._stream_crashed(), "server_error", send)
+                    msg = self._stream_crashed()
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_resp_sse()
+                            self._responses_failed(asm, msg, "server_error", send)
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 finally:
                     _release_prep_guard(cancel)
                     if final_resp_obj is not None:
@@ -15030,7 +15189,9 @@ def make_handler(svc: Service):
                     def _anth_ka_disc():
                         self._note(outcome="disconnected")
                         svc.note_client_disconnect(cancel)
-                    ka_pump = _SseKeepalivePump(ka_s, _ensure_anth_sse, self.wfile, cancel, _anth_ka_disc).start()
+                    ka_pump = _SseKeepalivePump(
+                        ka_s, _ensure_anth_sse, self.wfile, cancel, _anth_ka_disc, connection=self.connection
+                    ).start()
                 try:
                     try:
                         for item in events:
@@ -15062,36 +15223,67 @@ def make_handler(svc: Service):
                     finally:
                         if ka_pump is not None:
                             ka_pump.stop()
-                    _ensure_anth_sse()
-                    self.wfile.flush()
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_anth_sse()
+                            self.wfile.flush()
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except OSError:
                     self._note(outcome="disconnected")
                     svc.note_client_disconnect(cancel)
                     events.close()
                 except EngineDied as e:                          # mid-stream: Anthropic's error event
-                    _ensure_anth_sse()
                     err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
-                    self._note(error=err["error"])
-                    self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_anth_sse()
+                            self._note(error=err["error"])
+                            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except QueueWaitExpired as e:
-                    _ensure_anth_sse()
                     err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
                                                        "message": str(e)}}
-                    self._note(error=err["error"])
-                    self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_anth_sse()
+                            self._note(error=err["error"])
+                            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except ValueError as e:                          # the engine's ERR after the stream started
-                    _ensure_anth_sse()
                     err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-                    self._note(error=err["error"])
-                    self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_anth_sse()
+                            self._note(error=err["error"])
+                            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
-                    _ensure_anth_sse()
-                    self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_anth_sse()
+                            self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 except ClientGone:
                     raise
                 except Exception:                                # no silent end: the client would take it for a whole answer
-                    _ensure_anth_sse()
-                    self._anthropic_failed(self._stream_crashed(), "api_error")
+                    msg = self._stream_crashed()
+                    with _sse_post_loop_guard(ka_pump) as can_write:
+                        if can_write:
+                            _ensure_anth_sse()
+                            self._anthropic_failed(msg, "api_error")
+                        else:
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                 finally:
                     anth_guard.release()
                     eff_anth_sid = (sres.session_id if (sres is not None and sres.session_id) else "") or anth_sid
