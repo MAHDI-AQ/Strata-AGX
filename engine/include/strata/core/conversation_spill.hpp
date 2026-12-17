@@ -2176,6 +2176,69 @@ public:
         return ce->image;
     }
 
+#ifdef STRATA_Q4_OPT
+    struct PendingBaseCapture {
+        int64_t seq_len = 0;
+        uint64_t token_hash64 = 0;
+        uint64_t start_ms = 0;
+    };
+
+    void mark_base_capture_pending(const std::string& raw_bk, int64_t seq_len, uint64_t tok_hash64) {
+        const std::string bk = NvmePersistStore::normalize_key(raw_bk);
+        if (bk.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        pending_base_captures_[bk] = PendingBaseCapture{seq_len, tok_hash64, SavedConversation::steady_ms_now()};
+    }
+
+    void finish_base_capture_pending(const std::string& raw_bk) {
+        const std::string bk = NvmePersistStore::normalize_key(raw_bk);
+        if (bk.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending_base_captures_.erase(bk);
+        }
+        pending_base_cv_.notify_all();
+    }
+
+    bool is_base_capture_pending(const std::string& raw_bk) const {
+        const std::string bk = NvmePersistStore::normalize_key(raw_bk);
+        if (bk.empty()) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        return pending_base_captures_.find(bk) != pending_base_captures_.end();
+    }
+
+    std::shared_ptr<const SavedConversation> wait_pending_base_cache(
+        const std::string& raw_bk,
+        int timeout_ms = 250,
+        int64_t prompt_len = -1,
+        int64_t expect_seq = -1,
+        uint64_t expect_prefix_hash64 = 0,
+        uint64_t expect_hash64 = 0,
+        const std::string& expect_sha = {}) {
+        const std::string bk = NvmePersistStore::normalize_key(raw_bk);
+        if (bk.empty()) return nullptr;
+        std::unique_lock<std::mutex> lk(mu_);
+        if (stop_.load(std::memory_order_acquire)) return nullptr;
+        if (pending_base_captures_.find(bk) != pending_base_captures_.end()) {
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(std::max(0, timeout_ms));
+            pending_base_cv_.wait_until(lk, deadline, [&] {
+                return stop_.load(std::memory_order_acquire) ||
+                       pending_base_captures_.find(bk) == pending_base_captures_.end();
+            });
+        }
+        if (stop_.load(std::memory_order_acquire)) return nullptr;
+        if (!base_clone_cache_on_.load(std::memory_order_acquire)) return nullptr;
+        const BaseCacheEntry* ce = find_base_cache_locked(bk);
+        if (!ce || !ce->image) return nullptr;
+        if (!validate_base_meta(ce->seq_len, ce->token_hash64, ce->prefix64_hash64, ce->token_sha256_hex,
+                                prompt_len, expect_seq, expect_prefix_hash64, expect_hash64, expect_sha)) {
+            return nullptr;
+        }
+        return ce->image;
+    }
+#endif
+
     void take_pushed_ready(std::vector<PushedHydrate>& out) {
         out.clear();
         std::lock_guard<std::mutex> lk(mu_);
@@ -2690,11 +2753,17 @@ public:
             tasks_.clear();
             base_cache_.clear();
             base_cache_bytes_ = 0;
+#ifdef STRATA_Q4_OPT
+            pending_base_captures_.clear();
+#endif
             queued_write_bytes_.store(0, std::memory_order_release);
         }
         cv_write_.notify_all();
         cv_hydrate_.notify_all();
         cv_pause_.notify_all();
+#ifdef STRATA_Q4_OPT
+        pending_base_cv_.notify_all();
+#endif
         for (auto& th : hydrate_threads_) {
             if (th.joinable()) th.join();
         }
@@ -3366,6 +3435,8 @@ private:
     std::unordered_map<std::string, uint64_t> committed_seq_;
 #ifdef STRATA_Q4_OPT
     std::unordered_map<std::string, spill_v2_detail::DeltaSessionState> delta_sessions_;
+    std::unordered_map<std::string, PendingBaseCapture> pending_base_captures_;
+    std::condition_variable pending_base_cv_;
 #endif
     std::unordered_map<std::string, std::shared_ptr<SavedConversation>> in_flight_writes_;
     std::unordered_map<std::string, InflightBaseRead> inflight_base_reads_;

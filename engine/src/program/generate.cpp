@@ -1135,8 +1135,14 @@ static const char* pipe_dbg_env(const char* name) {
 // STRATA_BATCH_ADMIT: BGBD carries an int32 binary payload exactly like BGEND, so the async reader must
 // consume its bytes as well.  One predicate for all four framing sites keeps them in step.
 static bool batch_binary_line(const std::string& l) {
+#ifdef STRATA_Q4_OPT
+    return l.rfind("BGENB ", 0) == 0 || l.rfind("GENB ", 0) == 0 ||
+           l.rfind("BGEND ", 0) == 0 || l.rfind("BGBD ", 0) == 0 ||
+           ((l.rfind("BGENI ", 0) == 0 || l.rfind("GENI ", 0) == 0) && l.rfind(" bin=") != std::string::npos);
+#else
     return l.rfind("BGENB ", 0) == 0 || l.rfind("GENB ", 0) == 0 ||
            l.rfind("BGEND ", 0) == 0 || l.rfind("BGBD ", 0) == 0;
+#endif
 }
 
 // CRC32 of the first `n` int32 ids (little-endian bytes): the arithmetic BGEND has always used, lifted out
@@ -18463,12 +18469,267 @@ int main(int argc, char** argv) {
         std::map<int64_t, std::vector<ConvCheckpoint>> part_at;   // position -> one part per stage
         std::vector<int64_t> part_next(stages.size() + 1, INT64_MAX);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        const bool async_base_save_on = strata::core::async_base_save_enabled();
         std::map<int64_t, std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>>> async_part_at;
         std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>> stage_ckpt_async;
-        if ((multi_gpu || short_ckpt_gate_on) && strata::core::qwen4_pf_ckpt_async_d2h_enabled()) {
+        if (((multi_gpu || short_ckpt_gate_on) && strata::core::qwen4_pf_ckpt_async_d2h_enabled()) ||
+            async_base_save_on) {
             stage_ckpt_async.resize(stages.size() + 1);
             for (auto& sc : stage_ckpt_async) sc = std::make_unique<strata::core::AsyncStageCheckpointCapturer>();
         }
+        struct AsyncBaseCaptureJob {
+            std::string base_key;
+            int64_t base_len = 0;
+            std::vector<int32_t> base_ids;
+            std::vector<strata::core::SharedKvBasePin> pins;
+            std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>> ckpt_parts;
+            std::vector<const strata::core::SessionState*> stage_ss_meta;
+            size_t mtp_stage_idx = SIZE_MAX;
+            bool has_draft = false;
+            bool pending_marked = false;
+            bool cvec = true;
+#ifdef STRATA_WITH_LOOP
+            uint64_t loop_key = 0;
+#endif
+            strata::core::NvmeIoManager* nvme_mgr = nullptr;
+            std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>>* capturers = nullptr;
+            const strata::core::ModelGeometry* geom = nullptr;
+            bool trace = false;
+
+            AsyncBaseCaptureJob() = default;
+            AsyncBaseCaptureJob(AsyncBaseCaptureJob&&) noexcept = default;
+            AsyncBaseCaptureJob& operator=(AsyncBaseCaptureJob&&) noexcept = default;
+            AsyncBaseCaptureJob(const AsyncBaseCaptureJob&) = delete;
+            AsyncBaseCaptureJob& operator=(const AsyncBaseCaptureJob&) = delete;
+        };
+        class AsyncBaseCaptureCoordinator {
+        public:
+            AsyncBaseCaptureCoordinator() = default;
+            AsyncBaseCaptureCoordinator(const AsyncBaseCaptureCoordinator&) = delete;
+            AsyncBaseCaptureCoordinator& operator=(const AsyncBaseCaptureCoordinator&) = delete;
+            ~AsyncBaseCaptureCoordinator() { drain(); }
+
+            bool busy() const noexcept { return job_active_.load(std::memory_order_acquire); }
+
+            static bool can_pin_pages(int64_t n_pages, int64_t arena_total_pages) noexcept {
+                return n_pages > 0 && arena_total_pages > 0 && (n_pages * 100 <= arena_total_pages * 15);
+            }
+
+            void start_draft_d2h(strata::core::DraftKvAsyncCapture&& cap) {
+                wait_draft_done();
+                if (draft_thread_.joinable()) draft_thread_.join();
+                draft_kv_ = {};
+                draft_err_.clear();
+                draft_ok_ = false;
+                draft_active_.store(true, std::memory_order_release);
+                auto cap_ptr = std::make_shared<strata::core::DraftKvAsyncCapture>(std::move(cap));
+                draft_thread_ = std::thread([this, cap_ptr = std::move(cap_ptr)]() mutable {
+                    StageThreads::spread_current_thread();
+                    strata::core::ConversationKv kv;
+                    std::string derr;
+                    const bool ok = strata::core::conversation_draft_kv_capture_finish(kv, *cap_ptr, derr);
+                    cap_ptr->release();
+                    {
+                        std::lock_guard<std::mutex> lk(draft_mu_);
+                        if (ok) draft_kv_ = std::move(kv);
+                        draft_err_ = std::move(derr);
+                        draft_ok_ = ok;
+                        draft_active_.store(false, std::memory_order_release);
+                    }
+                    draft_cv_.notify_all();
+                });
+            }
+
+            void wait_draft_done() {
+                std::unique_lock<std::mutex> lk(draft_mu_);
+                draft_cv_.wait(lk, [&] { return !draft_active_.load(std::memory_order_acquire); });
+            }
+
+            bool take_draft_result(strata::core::ConversationKv& out, std::string& err) {
+                wait_draft_done();
+                std::lock_guard<std::mutex> lk(draft_mu_);
+                if (!draft_ok_) {
+                    err = draft_err_;
+                    return false;
+                }
+                out = std::move(draft_kv_);
+                draft_kv_ = {};
+                draft_ok_ = false;
+                return true;
+            }
+
+            void discard_draft() {
+                wait_draft_done();
+                std::lock_guard<std::mutex> lk(draft_mu_);
+                draft_kv_ = {};
+                draft_err_.clear();
+                draft_ok_ = false;
+            }
+
+            void wait_ckpt_and_draft_done() {
+                wait_draft_done();
+                std::unique_lock<std::mutex> lk(state_mu_);
+                state_cv_.wait(lk, [&] {
+                    return !job_active_.load(std::memory_order_acquire) ||
+                           ckpt_done_.load(std::memory_order_acquire);
+                });
+            }
+
+            void launch_after_ttft(AsyncBaseCaptureJob&& job) {
+                if (worker_.joinable()) worker_.join();
+                ckpt_done_.store(false, std::memory_order_release);
+                job_active_.store(true, std::memory_order_release);
+                auto jptr = std::make_shared<AsyncBaseCaptureJob>(std::move(job));
+                worker_ = std::thread([this, jptr = std::move(jptr)]() mutable {
+                    StageThreads::spread_current_thread();
+                    AsyncBaseCaptureJob& j = *jptr;
+                    bool draft_consumed = false;
+                    struct ScopeDone {
+                        AsyncBaseCaptureCoordinator* self;
+                        AsyncBaseCaptureJob* job;
+                        bool* draft_consumed;
+                        ~ScopeDone() {
+                            if (!*draft_consumed && job->has_draft) self->discard_draft();
+                            for (auto& pin : job->pins) pin.release();
+                            job->pins.clear();
+                            if (job->pending_marked && job->nvme_mgr != nullptr) {
+                                job->nvme_mgr->finish_base_capture_pending(job->base_key);
+                                job->pending_marked = false;
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(self->state_mu_);
+                                self->ckpt_done_.store(true, std::memory_order_release);
+                                self->job_active_.store(false, std::memory_order_release);
+                            }
+                            self->state_cv_.notify_all();
+                        }
+                    } done_guard{this, &j, &draft_consumed};
+
+                    const size_t n_st = j.pins.size();
+                    if (n_st == 0 || j.ckpt_parts.size() != n_st || j.stage_ss_meta.size() != n_st ||
+                        j.capturers == nullptr || j.capturers->size() != n_st || j.nvme_mgr == nullptr ||
+                        j.geom == nullptr) {
+                        return;
+                    }
+
+                    // Step A: Materialize stage GDN/PLE/tail checkpoints in parallel (D2H already landed during tail windows).
+                    std::vector<strata::core::ConversationCheckpoint> stage_live(n_st);
+                    std::vector<uint8_t> ck_ok(n_st, 0);
+                    std::vector<std::string> ck_err(n_st);
+                    stage_threads_.run(n_st, [&](size_t k) {
+                        if (!(*j.capturers)[k] || !j.ckpt_parts[k]) {
+                            ck_err[k] = "missing async stage checkpoint";
+                            return;
+                        }
+                        if (!(*j.capturers)[k]->materialize(j.ckpt_parts[k], ck_err[k])) return;
+                        // Copy (never move) so deferred_pin_ckpt_parts can safely share the same part.
+                        stage_live[k] = j.ckpt_parts[k]->ckpt;
+                        ck_ok[k] = 1;
+                    });
+                    {
+                        std::lock_guard<std::mutex> lk(state_mu_);
+                        ckpt_done_.store(true, std::memory_order_release);
+                    }
+                    state_cv_.notify_all();
+                    for (size_t k = 0; k < n_st; ++k) {
+                        if (!ck_ok[k]) {
+                            if (j.trace) {
+                                std::fprintf(stderr, "strata trace: async base save ckpt materialize stage %zu failed (%s)\n",
+                                             k, ck_err[k].c_str());
+                            }
+                            return;
+                        }
+                    }
+
+                    // Step B: Collect already-started draft KV D2H if MTP is active.
+                    strata::core::ConversationKv draft_kv;
+                    if (j.has_draft) {
+                        std::string derr;
+                        draft_consumed = true;
+                        if (!take_draft_result(draft_kv, derr)) {
+                            if (j.trace) {
+                                std::fprintf(stderr, "strata trace: async base save draft KV failed (%s)\n", derr.c_str());
+                            }
+                            return;
+                        }
+                    }
+
+                    // Step C: 4-GPU parallel double-buffered 2x4 MiB pinned-page QSA KV D2H (0 B VRAM).
+                    std::vector<std::vector<strata::core::ConversationKv>> stage_kv(n_st);
+                    std::vector<uint8_t> kv_ok(n_st, 0);
+                    std::vector<std::string> kv_err(n_st);
+                    stage_threads_.run(n_st, [&](size_t k) {
+                        kv_ok[k] = strata::core::conversation_kv_save_stage_from_pin(
+                            stage_kv[k], j.pins[k], *j.stage_ss_meta[k], *j.geom, j.base_len, true, kv_err[k]) ? 1 : 0;
+                        j.pins[k].release();
+                    });
+                    for (size_t k = 0; k < n_st; ++k) {
+                        if (!kv_ok[k]) {
+                            if (j.trace) {
+                                std::fprintf(stderr, "strata trace: async base save QSA KV stage %zu failed (%s)\n",
+                                             k, kv_err[k].c_str());
+                            }
+                            return;
+                        }
+                    }
+
+                    // Step D: Assemble SavedConversation + enqueue_write (enforces full Anti-OOM Triad caps).
+                    try {
+                        auto base_img = std::make_shared<strata::core::SavedConversation>();
+                        const auto gkey = strata::core::conversation_geometry_key(*j.geom);
+                        auto fill_stage = [&](strata::core::SavedConversation& dst, size_t k) {
+                            dst.geometry = gkey;
+                            dst.layer_lo = j.stage_ss_meta[k]->layer_lo;
+                            dst.layer_hi = j.stage_ss_meta[k]->layer_hi;
+                            dst.cvec = j.cvec;
+#ifdef STRATA_WITH_LOOP
+                            dst.loop_key = j.loop_key;
+#endif
+                            dst.live = std::move(stage_live[k]);
+                            dst.live.ids = j.base_ids;
+                            dst.kv = std::move(stage_kv[k]);
+                            if (j.has_draft && k == j.mtp_stage_idx) {
+                                dst.kv.push_back(std::move(draft_kv));
+                            }
+                        };
+                        fill_stage(*base_img, 0);
+                        base_img->stage_images.resize(n_st > 1 ? n_st - 1 : 0);
+                        for (size_t k = 1; k < n_st; ++k) {
+                            fill_stage(base_img->stage_images[k - 1], k);
+                        }
+                        base_img->is_immutable_base = true;
+                        base_img->nvme_key = j.base_key;
+                        (void) j.nvme_mgr->enqueue_write(base_img, j.base_key, true);
+                    } catch (const std::exception& ex) {
+                        if (j.trace) {
+                            std::fprintf(stderr, "strata trace: async base save assembly exception (%s)\n", ex.what());
+                        }
+                    }
+                });
+            }
+
+            void drain() {
+                wait_draft_done();
+                if (worker_.joinable()) worker_.join();
+                if (draft_thread_.joinable()) draft_thread_.join();
+            }
+
+        private:
+            std::mutex state_mu_;
+            std::condition_variable state_cv_;
+            std::atomic<bool> job_active_{false};
+            std::atomic<bool> ckpt_done_{true};
+            std::thread worker_;
+            StageThreads stage_threads_;
+
+            std::mutex draft_mu_;
+            std::condition_variable draft_cv_;
+            std::atomic<bool> draft_active_{false};
+            strata::core::ConversationKv draft_kv_;
+            std::string draft_err_;
+            bool draft_ok_ = false;
+            std::thread draft_thread_;
+        } async_base_saver;
 #endif
         // a checkpoint of the state after `cur[0, L)`; false only when the copy itself failed.  `parts`: the stages'
         // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
@@ -20306,11 +20567,35 @@ int main(int argc, char** argv) {
                 if (batch_binary_line(l)) {
                     const size_t bp = l.rfind(" bin=");
                     if (bp != std::string::npos) {
+#ifdef STRATA_Q4_OPT
+                        constexpr unsigned long long kMaxBinTokens = 16ull << 20;
+                        const char* p = l.c_str() + bp + 5;
+                        bool bin_ok = (*p >= '0' && *p <= '9');
+                        char* ep = nullptr;
+                        unsigned long long n_u64 = 0;
+                        if (bin_ok) {
+                            errno = 0;
+                            n_u64 = std::strtoull(p, &ep, 10);
+                            if (errno != 0 || ep == p || (*ep != '\0' && *ep != ' ') || n_u64 > kMaxBinTokens) {
+                                bin_ok = false;
+                            }
+                        }
+                        if (!bin_ok) {
+                            std::fprintf(stderr, "strata serve: invalid bin= token count; closing stdin\n");
+                            break;
+                        }
+                        const size_t n_tok = static_cast<size_t>(n_u64);
+                        bin.resize(n_tok);
+                        if (n_tok > 0 && !read_exact_fd(reinterpret_cast<char*>(bin.data()), n_tok * sizeof(int32_t))) {
+                            break;
+                        }
+#else
                         const size_t n_tok = (size_t) std::strtoull(l.c_str() + bp + 5, nullptr, 10);
                         bin.resize(n_tok);
                         if (n_tok > 0 && !read_exact_fd(reinterpret_cast<char*>(bin.data()), n_tok * sizeof(int32_t))) {
                             break;
                         }
+#endif
                     }
                 }
                 const bool is_bin_cmd = batch_binary_line(l);
@@ -22541,6 +22826,9 @@ int main(int argc, char** argv) {
             } else
             if (batch_mtp) {
                 // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (async_base_save_on) async_base_saver.wait_draft_done();
+#endif
                 const int dev_b = slot_mtp[(size_t) b]->device();
                 const strata::core::OnDevice on_mtp(mtp.device());
                 const bool can_direct_mtp = slot_copy_direct &&
@@ -26797,6 +27085,9 @@ int main(int argc, char** argv) {
                     } else if (pmtp && !pmtp_settle()) {
                         return 1;
                     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (async_base_save_on) async_base_saver.drain();
+#endif
                     nvme_mgr.set_shutdown_bypass(true);
                     const size_t queued = persist_all_dirty_nvme(true);
                     const bool drained = nvme_mgr.wait_writes_idle_for(15000);
@@ -26894,6 +27185,12 @@ int main(int argc, char** argv) {
                         serve_fflush_stdout();
                         continue;
                     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (async_base_save_on && !base_key.empty() && nvme_mgr.is_base_capture_pending(base_key)) {
+                        (void) nvme_mgr.wait_pending_base_cache(
+                            base_key, 2000, prompt_len, expect_seq, expect_prefix_hash64, expect_hash64, expect_sha);
+                    }
+#endif
                     const std::string res = nvme_mgr.start_hydrate(
                         req_id, key, base_key, expect_seq, expect_sha, limits, is_clone,
                         prompt_len, expect_prefix_hash64, expect_hash64);
@@ -27269,7 +27566,15 @@ int main(int argc, char** argv) {
                         }
                         if (!slot_match && nvme_persist_on && strata::core::base_clone_direct_enabled() &&
                             nvme_mgr.active() && !t.base_key.empty()) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                            auto base_conv = nvme_mgr.find_base_cache(t.base_key);
+                            if (!base_conv && async_base_save_on && nvme_mgr.is_base_capture_pending(t.base_key)) {
+                                base_conv = nvme_mgr.wait_pending_base_cache(t.base_key, 2000);
+                            }
+                            if (base_conv) {
+#else
                             if (auto base_conv = nvme_mgr.find_base_cache(t.base_key)) {
+#endif
                                 const auto& rids = base_conv->live.ids;
                                 bool has_cp = ((int64_t) rids.size() == t.pfx);
                                 if (!has_cp && (int64_t) rids.size() > t.pfx) {
@@ -28876,6 +29181,9 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (async_base_save_on) async_base_saver.wait_draft_done();
+#endif
                     if (strata::core::conversation_snapshot_restore(image, ss, g, session_draft, err) !=
                         strata::core::ConversationRestore::restored) {
                         // validated above: a failure here is a transfer failure, after device writes began - never
@@ -29150,7 +29458,11 @@ int main(int argc, char** argv) {
                 cur_bin.clear();
                 ids_ok = !ids.empty();
                 if (!ids_ok) pe = "empty delta binary prompt";
+#ifdef STRATA_Q4_OPT
+            } else if (genb || (geni && !cur_bin.empty())) {
+#else
             } else if (genb) {
+#endif
                 ids.assign(cur_bin.begin(), cur_bin.end());
                 cur_bin.clear();
                 ids_ok = !ids.empty();
@@ -30006,7 +30318,15 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!from_ssd && !borrow && !incoming && nvme_persist_on && nvme_mgr.active() && !req_base_key.empty()) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    auto base_hit = nvme_mgr.find_base_cache(req_base_key);
+                    if (!base_hit && async_base_save_on && nvme_mgr.is_base_capture_pending(req_base_key)) {
+                        base_hit = nvme_mgr.wait_pending_base_cache(req_base_key, 2000);
+                    }
+                    if (base_hit) {
+#else
                     if (auto base_hit = nvme_mgr.find_base_cache(req_base_key)) {
+#endif
                         const auto bm = strata::core::conversation_image_prefix(*base_hit, ids, req_imgs, want_cvec);
                         if (bm.first > std::max(resume, slot_tokens) && bm.first >= parked.tokens) {
                             try {
@@ -30634,6 +30954,7 @@ int main(int argc, char** argv) {
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
             // (STRATA_PARK_VRAM_MIB: the parked K/V copies in VRAM go first, then one more try)
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if ((incoming || borrow) && async_base_save_on) async_base_saver.wait_draft_done();
             if ((incoming || borrow) && pf_noblock_sync_on && !ensure_pipe_drained()) {
                 serve_printf("ERR pipelined batch drain failed before conversation restore\n");
                 return 1;
@@ -31165,6 +31486,9 @@ int main(int argc, char** argv) {
                     }
             // KV streaming: the drafter's ring may hold cells past `resume` from a longer turn; the main layers'
             // host copies and slots are always current (every writer writes both), so they need nothing
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (use_mtp && resume > 0 && reread_to <= 0 && async_base_save_on) async_base_saver.wait_draft_done();
+#endif
             if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
             req_times = ReqTimes{};
@@ -31261,6 +31585,7 @@ int main(int argc, char** argv) {
                 std::fill(part_next.begin(), part_next.end(), pp_next_check);
             }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (async_base_save_on) async_base_saver.wait_ckpt_and_draft_done();
             for (auto& sc : stage_ckpt_async) if (sc) sc->drain_and_discard();
 #endif
             serve_printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
@@ -33455,38 +33780,25 @@ int main(int argc, char** argv) {
             }
 #endif
 #ifdef STRATA_Q4_OPT
-            if (base_save_at_resume && nvme_mgr.find_base_cache(req_base_save_key) == nullptr) {
-                auto base_img = std::make_shared<strata::core::SavedConversation>();
-                std::vector<int32_t> base_ids(ids.begin(), ids.begin() + (size_t) req_base_save_len);
-                const auto b_imgs = imgs_below(req_imgs, req_base_save_len);
-                std::vector<ConvCheckpoint> no_bcks;
-                const strata::core::ConversationView bview{base_ids, b_imgs, no_bcks, cvec_cached};
-                const size_t n_st_b = stages.size();
-                const strata::core::QsaState* bd0 = (n_st_b > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state();
-                std::string berr;
-                bool bok = false;
-                {
-                    const strata::core::OnDevice on0(primary_device);
-                    bok = cudaDeviceSynchronize() == cudaSuccess &&
-                          strata::core::conversation_snapshot_save(*base_img, bview, ss, g, bd0, berr);
-                }
-                for (size_t k = 0; bok && k < n_st_b; ++k) {
-                    const strata::core::OnDevice onk(stages[k]->dev);
-                    strata::core::SavedConversation sp_part;
-                    const strata::core::QsaState* bdk = (!mtp_first && use_mtp && k + 1 == n_st_b) ? &mtp.kv_state() : nullptr;
-                    if (cudaDeviceSynchronize() != cudaSuccess ||
-                        !strata::core::conversation_snapshot_save(sp_part, bview, stages[k]->ss, g, bdk, berr)) {
-                        bok = false;
-                        break;
+            auto estimate_base_save_bytes = [&](int64_t upto) -> uint64_t {
+                uint64_t total = static_cast<uint64_t>(std::max<int64_t>(upto, 0)) * sizeof(int32_t);
+                const size_t total_stages = 1 + stages.size();
+                for (size_t sj = 0; sj < total_stages; ++sj) {
+                    const strata::core::SessionState& st_s = (sj == 0) ? ss : stages[sj - 1]->ss;
+                    const ConvStateSizes z = conv_state_sizes(g, st_s);
+                    const uint64_t layers = static_cast<uint64_t>(std::max<int64_t>(st_s.qsa_alloc, 0));
+                    total += static_cast<uint64_t>(z.gdn) +
+                             (st_s.ple_hist != nullptr ? static_cast<uint64_t>(z.ple) : 0) +
+                             layers * (static_cast<uint64_t>(z.tail) + z.dead + z.block_pos);
+                    for (int64_t qj = 0; qj < st_s.qsa_alloc; ++qj) {
+                        total += strata::core::conversation_kv_bytes(st_s.qsa_states[st_s.qsa_ord0 + qj], g, upto, true);
                     }
-                    base_img->stage_images.push_back(std::move(sp_part));
                 }
-                if (bok) {
-                    base_img->is_immutable_base = true;
-                    base_img->nvme_key = req_base_save_key;
-                    nvme_mgr.enqueue_write(base_img, req_base_save_key, true);
+                if (use_mtp) {
+                    total += strata::core::conversation_kv_bytes(mtp.kv_state(), g, upto, false);
                 }
-            }
+                return total;
+            };
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             int64_t deferred_prompt_ckpt_to = -1;
@@ -33495,14 +33807,225 @@ int main(int argc, char** argv) {
                 int64_t& to_ref;
                 std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>>& parts_ref;
                 std::vector<std::unique_ptr<strata::core::AsyncStageCheckpointCapturer>>& capturers;
+                bool* shared_flag = nullptr;
                 ~DeferredPromptCkptGuard() {
                     if (to_ref >= 0 || !parts_ref.empty()) {
-                        for (auto& sc : capturers) if (sc) sc->drain_and_discard();
+                        if (shared_flag == nullptr || !*shared_flag) {
+                            for (size_t k = 0; k < parts_ref.size() && k < capturers.size(); ++k) {
+                                if (capturers[k] && parts_ref[k]) capturers[k]->discard_if_pending(parts_ref[k]);
+                            }
+                        }
                         parts_ref.clear();
                         to_ref = -1;
+                        if (shared_flag != nullptr) *shared_flag = false;
                     }
                 }
-            } deferred_prompt_ckpt_guard{deferred_prompt_ckpt_to, deferred_prompt_ckpt_parts, stage_ckpt_async};
+            } deferred_prompt_ckpt_guard{deferred_prompt_ckpt_to, deferred_prompt_ckpt_parts, stage_ckpt_async, nullptr};
+
+            int64_t deferred_pin_ckpt_to = -1;
+            bool deferred_pin_shared_with_base = false;
+            std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>> deferred_pin_ckpt_parts;
+            DeferredPromptCkptGuard deferred_pin_ckpt_guard{
+                deferred_pin_ckpt_to, deferred_pin_ckpt_parts, stage_ckpt_async, &deferred_pin_shared_with_base};
+
+            std::optional<AsyncBaseCaptureJob> pending_async_base_job;
+            struct PendingAsyncBaseJobGuard {
+                std::optional<AsyncBaseCaptureJob>& job_opt;
+                AsyncBaseCaptureCoordinator& coord;
+                ~PendingAsyncBaseJobGuard() {
+                    if (job_opt.has_value()) {
+                        AsyncBaseCaptureJob& j = *job_opt;
+                        if (j.has_draft) coord.discard_draft();
+                        if (j.capturers != nullptr) {
+                            for (size_t k = 0; k < j.ckpt_parts.size() && k < j.capturers->size(); ++k) {
+                                if ((*j.capturers)[k] && j.ckpt_parts[k]) {
+                                    (*j.capturers)[k]->discard_if_pending(j.ckpt_parts[k]);
+                                }
+                            }
+                        }
+                        for (auto& pin : j.pins) pin.release();
+                        j.pins.clear();
+                        if (j.pending_marked && j.nvme_mgr != nullptr) {
+                            j.nvme_mgr->finish_base_capture_pending(j.base_key);
+                            j.pending_marked = false;
+                        }
+                        job_opt.reset();
+                    }
+                }
+            } pending_async_base_guard{pending_async_base_job, async_base_saver};
+
+            auto try_begin_async_base_capture = [&](int64_t b_len, bool sync_win) -> bool {
+                if (!async_base_save_on || pending_async_base_job.has_value() || async_base_saver.busy()) return false;
+                if (!ss.shared_kv || !ss.shared_kv->arena || !strata::core::prefix_cow_enabled()) return false;
+                if (!req_imgs.empty() || strata::kernels::cvec().loaded()) return false;
+                const size_t n_st_all = 1 + stages.size();
+                if (stage_ckpt_async.size() != n_st_all) return false;
+                for (size_t k = 0; k < n_st_all; ++k) {
+                    const strata::core::SessionState& st_s = (k == 0) ? ss : stages[k - 1]->ss;
+                    if (!st_s.shared_kv || !st_s.shared_kv->arena) return false;
+                    const int64_t ps = std::max<int64_t>(st_s.shared_kv->arena->page_size, 1);
+                    const int64_t n_pages = (b_len + ps - 1) / ps;
+                    if (!AsyncBaseCaptureCoordinator::can_pin_pages(n_pages, st_s.shared_kv->arena->total_pages)) {
+                        return false;
+                    }
+                }
+                std::string aerr;
+                if (sync_win && !ver.wait_commit(aerr)) return false;
+
+                AsyncBaseCaptureJob job;
+                job.base_key = req_base_save_key;
+                job.base_len = b_len;
+                job.base_ids.assign(ids.begin(), ids.begin() + (size_t) b_len);
+                job.pins.resize(n_st_all);
+                job.stage_ss_meta.resize(n_st_all);
+                job.cvec = cvec_cached;
+#ifdef STRATA_WITH_LOOP
+                job.loop_key = loop_key_cached;
+#endif
+                job.nvme_mgr = &nvme_mgr;
+                job.capturers = &stage_ckpt_async;
+                job.geom = &g;
+                job.trace = trace;
+
+                // 1. Zero-VRAM refcount pin on all stages + non-blocking compute_stream event.
+                for (size_t k = 0; k < n_st_all; ++k) {
+                    auto& st_sp = (k == 0) ? sp : stages[k - 1]->sp;
+                    const auto& st_ss = (k == 0) ? ss : stages[k - 1]->ss;
+                    job.stage_ss_meta[k] = &st_ss;
+                    if (!strata::core::shared_kv_pin_prefix(st_ss, b_len, st_sp.compute_stream(), job.pins[k], aerr)) {
+                        return false;
+                    }
+                }
+
+                // 2. Reuse deferred pin checkpoint if pin_at == base_save_at, else capture GDN/PLE/tail once.
+                const bool fresh_ckpt_parts = !(deferred_pin_ckpt_to == b_len && deferred_pin_ckpt_parts.size() == n_st_all);
+                auto discard_fresh_ckpt_parts = [&]() {
+                    if (!fresh_ckpt_parts) return;
+                    for (size_t k = 0; k < job.ckpt_parts.size() && k < stage_ckpt_async.size(); ++k) {
+                        if (stage_ckpt_async[k] && job.ckpt_parts[k]) {
+                            stage_ckpt_async[k]->discard_if_pending(job.ckpt_parts[k]);
+                        }
+                    }
+                };
+                if (!fresh_ckpt_parts) {
+                    job.ckpt_parts = deferred_pin_ckpt_parts;
+                } else {
+                    job.ckpt_parts.resize(n_st_all);
+                    bool ck_all = true;
+                    for (size_t k = 0; k < n_st_all; ++k) {
+                        auto& st_sp = (k == 0) ? sp : stages[k - 1]->sp;
+                        const auto& st_ss = (k == 0) ? ss : stages[k - 1]->ss;
+                        bool fb = false;
+                        if (!stage_ckpt_async[k] ||
+                            !stage_ckpt_async[k]->capture_async(
+                                st_sp.compute_device(), st_sp.compute_stream(),
+                                st_ss, g, job.base_ids, job.ckpt_parts[k], fb, aerr)) {
+                            ck_all = false;
+                            break;
+                        }
+                    }
+                    for (size_t k = 0; ck_all && k < n_st_all; ++k) {
+                        if (!stage_ckpt_async[k]->wait_snapshot_ready(aerr)) ck_all = false;
+                    }
+                    if (!ck_all) {
+                        discard_fresh_ckpt_parts();
+                        return false;
+                    }
+                }
+
+                // 3. Start contiguous MTP draft KV async D2H immediately (overlaps tail read_windows + Token 1).
+                if (use_mtp) {
+                    const size_t mtp_k = (stages.size() > 0 && !mtp_first) ? stages.size() : 0;
+                    auto& mtp_sp = (mtp_k == 0) ? sp : stages[mtp_k - 1]->sp;
+                    std::string derr;
+                    {
+                        const strata::core::OnDevice on_mtp(mtp.device());
+                        if (!mtp.idle(derr)) {
+                            discard_fresh_ckpt_parts();
+                            return false;
+                        }
+                    }
+                    strata::core::DraftKvAsyncCapture dcap;
+                    bool dfb = false;
+                    if (!strata::core::conversation_draft_kv_capture_begin(
+                            mtp.kv_state(), g, b_len, mtp.device(), mtp_sp.compute_stream(), dcap, dfb, derr)) {
+                        discard_fresh_ckpt_parts();
+                        return false;
+                    }
+                    {
+                        const strata::core::OnDevice on_mtp(mtp.device());
+                        const cudaError_t we = cudaStreamWaitEvent(
+                            mtp.stream(), static_cast<cudaEvent_t>(dcap.ready_event), 0);
+                        if (we != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            dcap.release();
+                            discard_fresh_ckpt_parts();
+                            return false;
+                        }
+                    }
+                    job.mtp_stage_idx = mtp_k;
+                    job.has_draft = true;
+                    async_base_saver.start_draft_d2h(std::move(dcap));
+                }
+
+                // 4. Register singleflight pending key so BaseClone followers wait cleanly for HIT_RAM.
+                const uint64_t tok_h64 = strata::core::session_hash64(
+                    job.base_ids.data(), job.base_ids.size() * sizeof(int32_t), 0);
+                if (!fresh_ckpt_parts) deferred_pin_shared_with_base = true;
+                nvme_mgr.mark_base_capture_pending(req_base_save_key, b_len, tok_h64);
+                job.pending_marked = true;
+                pending_async_base_job.emplace(std::move(job));
+                return true;
+            };
+#endif
+#ifdef STRATA_Q4_OPT
+            if (base_save_at_resume && nvme_mgr.find_base_cache(req_base_save_key) == nullptr) {
+                bool resume_base_skip = false;
+                bool resume_base_async = false;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (async_base_save_on) {
+                    const uint64_t est_b = estimate_base_save_bytes(req_base_save_len);
+                    if (!nvme_mgr.can_accept_write(est_b, /*is_base=*/true) ||
+                        nvme_mgr.is_base_capture_pending(req_base_save_key)) {
+                        resume_base_skip = true;
+                    } else if (try_begin_async_base_capture(req_base_save_len, false)) {
+                        resume_base_async = true;
+                    }
+                }
+#endif
+                if (!resume_base_skip && !resume_base_async) {
+                    auto base_img = std::make_shared<strata::core::SavedConversation>();
+                    std::vector<int32_t> base_ids(ids.begin(), ids.begin() + (size_t) req_base_save_len);
+                    const auto b_imgs = imgs_below(req_imgs, req_base_save_len);
+                    std::vector<ConvCheckpoint> no_bcks;
+                    const strata::core::ConversationView bview{base_ids, b_imgs, no_bcks, cvec_cached};
+                    const size_t n_st_b = stages.size();
+                    const strata::core::QsaState* bd0 = (n_st_b > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state();
+                    std::string berr;
+                    bool bok = false;
+                    {
+                        const strata::core::OnDevice on0(primary_device);
+                        bok = cudaDeviceSynchronize() == cudaSuccess &&
+                              strata::core::conversation_snapshot_save(*base_img, bview, ss, g, bd0, berr);
+                    }
+                    for (size_t k = 0; bok && k < n_st_b; ++k) {
+                        const strata::core::OnDevice onk(stages[k]->dev);
+                        strata::core::SavedConversation sp_part;
+                        const strata::core::QsaState* bdk = (!mtp_first && use_mtp && k + 1 == n_st_b) ? &mtp.kv_state() : nullptr;
+                        if (cudaDeviceSynchronize() != cudaSuccess ||
+                            !strata::core::conversation_snapshot_save(sp_part, bview, stages[k]->ss, g, bdk, berr)) {
+                            bok = false;
+                            break;
+                        }
+                        base_img->stage_images.push_back(std::move(sp_part));
+                    }
+                    if (bok) {
+                        base_img->is_immutable_base = true;
+                        base_img->nvme_key = req_base_save_key;
+                        nvme_mgr.enqueue_write(base_img, req_base_save_key, true);
+                    }
+                }
+            }
 #endif
             bool shared_kv_oom_abort = false;
             for (const int64_t to : cuts) {
@@ -33582,9 +34105,59 @@ int main(int argc, char** argv) {
                 }
                 at = to;
 #ifdef STRATA_Q4_OPT
+                bool pin_ckpt_enqueued_async = false;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (async_base_save_on && to == pin_at && o.prompt_cache > 0 && req_ckpt &&
+                    merge_at < 0 && stage_ckpt_async.size() == stages.size() + 1 &&
+                    deferred_pin_ckpt_to < 0) {
+                    bool already_in_checks = false;
+                    for (const ConvCheckpoint& ck : checks) {
+                        if ((int64_t) ck.ids.size() == to) {
+                            already_in_checks = true;
+                            break;
+                        }
+                    }
+                    if (!already_in_checks) {
+                        std::string aerr;
+                        bool pre_ready = true;
+                        if (win && !ver.wait_commit(aerr)) pre_ready = false;
+                        const size_t n_st = stages.size() + 1;
+                        std::vector<int32_t> part_ids(cur.begin(), cur.begin() + (size_t) to);
+                        std::vector<std::shared_ptr<strata::core::AsyncStageCheckpointPart>> aparts(n_st);
+                        bool all_captured = pre_ready;
+                        for (size_t k = 0; all_captured && k < n_st; ++k) {
+                            auto& st_sp = (k == 0) ? sp : stages[k - 1]->sp;
+                            const auto& st_ss = (k == 0) ? ss : stages[k - 1]->ss;
+                            bool fb = false;
+                            if (!stage_ckpt_async[k] ||
+                                !stage_ckpt_async[k]->capture_async(
+                                    st_sp.compute_device(), st_sp.compute_stream(),
+                                    st_ss, g, part_ids, aparts[k], fb, aerr)) {
+                                all_captured = false;
+                                break;
+                            }
+                        }
+                        for (size_t k = 0; all_captured && k < n_st; ++k) {
+                            if (!stage_ckpt_async[k]->wait_snapshot_ready(aerr)) {
+                                all_captured = false;
+                                break;
+                            }
+                        }
+                        if (all_captured) {
+                            deferred_pin_ckpt_to = to;
+                            deferred_pin_ckpt_parts = std::move(aparts);
+                            pin_ckpt_enqueued_async = true;
+                        } else {
+                            for (size_t k = 0; k < aparts.size() && k < stage_ckpt_async.size(); ++k) {
+                                if (stage_ckpt_async[k] && aparts[k]) stage_ckpt_async[k]->discard_if_pending(aparts[k]);
+                            }
+                        }
+                    }
+                }
+#endif
                 const bool q4_skip_short_turn_ckpt =
                     (q4_short_ckpt_min > 0 && to < q4_short_ckpt_min && to != root_at && to != pin_at);
-                if (!q4_skip_short_turn_ckpt &&
+                if (!pin_ckpt_enqueued_async && !q4_skip_short_turn_ckpt &&
                     (to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {
 #else
@@ -33598,8 +34171,13 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
                                          "above); the request goes on without it\n", (long long) to);
                 }
+#ifdef STRATA_Q4_OPT
+                if (to == pin_at && !pin_ckpt_enqueued_async && !pin_checkpoint(pin_at))
+                    std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+#else
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+#endif
 #ifdef STRATA_Q4_OPT
                 // #9153 STRATA_Q4_PROMPT_CKPT=1: retain prompt-end checkpoint for Turn-2+ <think>-strip & tool-JSON retries,
                 // wired strictly into SegPool V2 dynamic byte budget + MemAvailable >= 18 GiB guard (zero external heap).
@@ -33676,7 +34254,11 @@ int main(int argc, char** argv) {
                                 deferred_prompt_ckpt_parts = std::move(aparts);
                                 prompt_ckpt_enqueued_async = true;
                             } else {
-                                for (auto& sc : stage_ckpt_async) if (sc) sc->drain_and_discard();
+                                for (size_t k = 0; k < aparts.size() && k < stage_ckpt_async.size(); ++k) {
+                                    if (stage_ckpt_async[k] && aparts[k]) {
+                                        stage_ckpt_async[k]->discard_if_pending(aparts[k]);
+                                    }
+                                }
                                 if (!any_fallback && trace) {
                                     std::fprintf(stderr, "strata trace: STRATA_Q4_PROMPT_CKPT async capture at %lld fell back (%s)\n",
                                                  (long long) to, aerr.c_str());
@@ -33697,6 +34279,52 @@ int main(int argc, char** argv) {
                 }
 #endif
                 if (to == base_save_at && nvme_persist_on && nvme_mgr.active()) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    bool skip_base_save = false;
+                    bool async_base_started = false;
+                    if (async_base_save_on) {
+                        const uint64_t est_b = estimate_base_save_bytes(base_save_at);
+                        if (!nvme_mgr.can_accept_write(est_b, /*is_base=*/true) ||
+                            nvme_mgr.find_base_cache(req_base_save_key) != nullptr ||
+                            nvme_mgr.is_base_capture_pending(req_base_save_key)) {
+                            skip_base_save = true;
+                        } else if (try_begin_async_base_capture(base_save_at, win)) {
+                            async_base_started = true;
+                        }
+                    }
+                    if (!skip_base_save && !async_base_started) {
+                        auto base_img = std::make_shared<strata::core::SavedConversation>();
+                        std::vector<int32_t> base_ids(ids.begin(), ids.begin() + (size_t) base_save_at);
+                        const auto b_imgs = imgs_below(req_imgs, base_save_at);
+                        std::vector<ConvCheckpoint> no_bcks;
+                        const strata::core::ConversationView bview{base_ids, b_imgs, no_bcks, cvec_cached};
+                        const size_t n_st_b = stages.size();
+                        const strata::core::QsaState* bd0 = (n_st_b > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state();
+                        std::string berr;
+                        bool bok = false;
+                        {
+                            const strata::core::OnDevice on0(primary_device);
+                            bok = cudaDeviceSynchronize() == cudaSuccess &&
+                                  strata::core::conversation_snapshot_save(*base_img, bview, ss, g, bd0, berr);
+                        }
+                        for (size_t k = 0; bok && k < n_st_b; ++k) {
+                            const strata::core::OnDevice onk(stages[k]->dev);
+                            strata::core::SavedConversation sp_part;
+                            const strata::core::QsaState* bdk = (!mtp_first && use_mtp && k + 1 == n_st_b) ? &mtp.kv_state() : nullptr;
+                            if (cudaDeviceSynchronize() != cudaSuccess ||
+                                !strata::core::conversation_snapshot_save(sp_part, bview, stages[k]->ss, g, bdk, berr)) {
+                                bok = false;
+                                break;
+                            }
+                            base_img->stage_images.push_back(std::move(sp_part));
+                        }
+                        if (bok) {
+                            base_img->is_immutable_base = true;
+                            base_img->nvme_key = req_base_save_key;
+                            nvme_mgr.enqueue_write(base_img, req_base_save_key, true);
+                        }
+                    }
+#else
                     auto base_img = std::make_shared<strata::core::SavedConversation>();
                     std::vector<int32_t> base_ids(ids.begin(), ids.begin() + (size_t) base_save_at);
                     const auto b_imgs = imgs_below(req_imgs, base_save_at);
@@ -33723,6 +34351,7 @@ int main(int argc, char** argv) {
                         base_img->nvme_key = req_base_save_key;
                         nvme_mgr.enqueue_write(base_img, req_base_save_key, true);
                     }
+#endif
                 }
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
@@ -33750,11 +34379,32 @@ int main(int argc, char** argv) {
 #endif
             }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-            if (multi_gpu && deferred_prompt_ckpt_to < 0) {
+            if (multi_gpu && deferred_prompt_ckpt_to < 0 && deferred_pin_ckpt_to < 0 && !pending_async_base_job.has_value()) {
                 for (auto& sc : stage_ckpt_async) if (sc) sc->drain_and_discard();
             }
 #endif
             if (shared_kv_oom_abort) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (pending_async_base_job.has_value()) {
+                    AsyncBaseCaptureJob& j = *pending_async_base_job;
+                    if (j.has_draft) async_base_saver.discard_draft();
+                    if (j.capturers != nullptr) {
+                        for (size_t k = 0; k < j.ckpt_parts.size() && k < j.capturers->size(); ++k) {
+                            if ((*j.capturers)[k] && j.ckpt_parts[k]) {
+                                (*j.capturers)[k]->discard_if_pending(j.ckpt_parts[k]);
+                            }
+                        }
+                    }
+                    for (auto& pin : j.pins) pin.release();
+                    j.pins.clear();
+                    if (j.pending_marked) {
+                        nvme_mgr.finish_base_capture_pending(j.base_key);
+                        j.pending_marked = false;
+                    }
+                    pending_async_base_job.reset();
+                }
+                if (async_base_save_on) async_base_saver.drain();
+#endif
                 release_main_shared_kv();
                 std::fprintf(stderr, "strata serve: %s\n", err.c_str());
                 serve_printf("ERR %s\n", err.c_str());
@@ -33800,8 +34450,28 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
+#ifdef STRATA_Q4_OPT
+            const bool sfx_batch_on = strata::core::suffix_batch_append_enabled();
+            std::vector<int32_t> sfx_ids32;
+            if (sfx_batch_on && (sfx_on || o.lookup_chain > 0) && !ids.empty()) {
+                sfx_ids32.resize(ids.size());
+                for (size_t i = 0; i < ids.size(); ++i) sfx_ids32[i] = (int32_t) ids[i];
+            }
+#endif
             if (sfx_on) {
                 sfx.reset();
+#ifdef STRATA_Q4_OPT
+                if (sfx_batch_on && !sfx_ids32.empty()) {
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (sfx.sam_mode() && srv_gpu_sam_on && srv_gpu_sam.d_ring != nullptr && srv_gpu_sam_stream != nullptr) {
+                        srv_gpu_sam.reset(srv_gpu_sam_stream);
+                        srv_gpu_sam.ingest_host(sfx_ids32.data(), (int) sfx_ids32.size(), srv_gpu_sam_stream);
+                        (void) cudaStreamSynchronize(srv_gpu_sam_stream);
+                    }
+#endif
+                    sfx.append(sfx_ids32.data(), sfx_ids32.size());
+                } else
+#endif
                 if (sfx.sam_mode() && !ids.empty()) {
                     std::vector<int32_t> ids32(ids.size());
                     for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
@@ -33820,7 +34490,15 @@ int main(int argc, char** argv) {
             }
             if (o.lookup_chain > 0) {
                 extra_sources_reset();
+#ifdef STRATA_Q4_OPT
+                if (sfx_batch_on && !sfx_ids32.empty()) {
+                    extra_sources_append(sfx_ids32.data(), sfx_ids32.size());
+                } else {
+                    for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
+                }
+#else
                 for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
+#endif
             }
             // This request's source planner: the live policy at its start, then only committed outcomes (no round
             // times, no rows past the accepted ones: their Philox counters are drawn again by the next rounds).
@@ -36297,6 +36975,12 @@ int main(int argc, char** argv) {
                     srv_gpu_sam.ingest_host_dyn(emit_toks_gpu, emit_n_gpu, srv_gpu_sam_stream);
                 }
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                if (initial_round && pending_async_base_job.has_value()) {
+                    async_base_saver.launch_after_ttft(std::move(*pending_async_base_job));
+                    pending_async_base_job.reset();
+                }
+#endif
                 serve_fflush_stdout();
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
@@ -36671,6 +37355,53 @@ int main(int argc, char** argv) {
             }
             if (drive.d.fs) std::fprintf(stderr, "strata serve: %s\n", drive.d.fs->report().c_str());
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (!cancelled && !nf_hit && pending_async_base_job.has_value()) {
+                async_base_saver.launch_after_ttft(std::move(*pending_async_base_job));
+                pending_async_base_job.reset();
+            }
+            if (deferred_pin_ckpt_to >= 0 && !deferred_pin_ckpt_parts.empty()) {
+                const size_t n_st = stages.size() + 1;
+                bool mat_ok = (!nf_hit && deferred_pin_ckpt_parts.size() == n_st &&
+                               stage_ckpt_async.size() == n_st);
+                std::vector<ConvCheckpoint> mat_parts;
+                if (mat_ok) {
+                    mat_parts.resize(n_st);
+                    for (size_t k = 0; k < n_st; ++k) {
+                        std::string mat_err;
+                        if (!stage_ckpt_async[k] ||
+                            !stage_ckpt_async[k]->materialize(deferred_pin_ckpt_parts[k], mat_err)) {
+                            if (trace) {
+                                std::fprintf(stderr, "strata trace: async pin checkpoint materialize at %lld stage %zu failed (%s)\n",
+                                             (long long) deferred_pin_ckpt_to, k, mat_err.c_str());
+                            }
+                            mat_ok = false;
+                            break;
+                        }
+                        // Copy when shared with async_base_saver so both consumers stay race-free.
+                        if (deferred_pin_shared_with_base) {
+                            mat_parts[k] = deferred_pin_ckpt_parts[k]->ckpt;
+                        } else {
+                            mat_parts[k] = std::move(deferred_pin_ckpt_parts[k]->ckpt);
+                        }
+                    }
+                }
+                if (mat_ok) {
+                    if (!checkpoint_at(deferred_pin_ckpt_to, &mat_parts, /*as_tail=*/false) ||
+                        !pin_checkpoint(deferred_pin_ckpt_to)) {
+                        std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n",
+                                     (long long) deferred_pin_ckpt_to);
+                    }
+                } else if (!deferred_pin_shared_with_base) {
+                    for (size_t k = 0; k < deferred_pin_ckpt_parts.size() && k < stage_ckpt_async.size(); ++k) {
+                        if (stage_ckpt_async[k] && deferred_pin_ckpt_parts[k]) {
+                            stage_ckpt_async[k]->discard_if_pending(deferred_pin_ckpt_parts[k]);
+                        }
+                    }
+                }
+                deferred_pin_ckpt_parts.clear();
+                deferred_pin_ckpt_to = -1;
+                deferred_pin_shared_with_base = false;
+            }
             if (deferred_prompt_ckpt_to >= 0 && !deferred_prompt_ckpt_parts.empty()) {
                 const size_t n_st = stages.size() + 1;
                 bool mat_ok = (!cancelled && !nf_hit && deferred_prompt_ckpt_parts.size() == n_st &&
@@ -36698,7 +37429,11 @@ int main(int argc, char** argv) {
                                      (long long) deferred_prompt_ckpt_to);
                     }
                 } else {
-                    for (auto& sc : stage_ckpt_async) if (sc) sc->drain_and_discard();
+                    for (size_t k = 0; k < deferred_prompt_ckpt_parts.size() && k < stage_ckpt_async.size(); ++k) {
+                        if (stage_ckpt_async[k] && deferred_prompt_ckpt_parts[k]) {
+                            stage_ckpt_async[k]->discard_if_pending(deferred_prompt_ckpt_parts[k]);
+                        }
+                    }
                 }
                 deferred_prompt_ckpt_parts.clear();
                 deferred_prompt_ckpt_to = -1;
@@ -37416,6 +38151,9 @@ int main(int argc, char** argv) {
         if (nvme_persist_on && nvme_mgr.active()) {
             if (piped && pipe_inflight()) (void) pipe_drain();
             else if (pmtp) (void) pmtp_settle();
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            async_base_saver.drain();
+#endif
             nvme_mgr.set_shutdown_bypass(true);
             (void) persist_all_dirty_nvme(true);
             if (!nvme_mgr.wait_writes_idle_for(15000)) {
@@ -37425,6 +38163,9 @@ int main(int argc, char** argv) {
             nvme_mgr.flush_dirty_dirs();
             nvme_mgr.shutdown();
         } else if (nvme_persist_on) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            async_base_saver.drain();
+#endif
             nvme_mgr.shutdown();
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin

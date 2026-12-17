@@ -510,6 +510,27 @@ inline void qwen4_set_boot_ready_fb_eff_bytes(int dev, uint64_t bytes) {
         qwen4_boot_ready_fb_eff_slot(dev).store(bytes, std::memory_order_relaxed);
     }
 }
+
+/// Opt-in (STRATA_ASYNC_BASE_SAVE=1, default 0): move immutable base-prefix snapshot D2H and
+/// pin-checkpoint materialization off the pre-Token-1 TTFT critical path via zero-VRAM refcount
+/// pinning (`SharedKvBasePin`), double-buffered 2x4 MiB pinned D2H, pre-capture queue budget
+/// check, and singleflight pending-base coordination for concurrent BaseClone followers.
+inline bool async_base_save_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_ASYNC_BASE_SAVE");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_SUFFIX_BATCH_APPEND=1, default 0): pass prompt token arrays to SuffixDrafter::append
+/// and extra_sources_append in one batch call instead of a per-token scalar loop so epoch-table
+/// windowing runs on all CUDA/RTX cards before Token 1.
+inline bool suffix_batch_append_enabled() {
+    const char* v = std::getenv("STRATA_SUFFIX_BATCH_APPEND");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+}
 #endif
 
 }  // namespace strata::core

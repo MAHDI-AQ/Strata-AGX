@@ -7,6 +7,7 @@
 
 #include <string>
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include <array>
 #include <memory>
 #endif
 
@@ -348,6 +349,72 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+struct SharedKvBasePin;
+
+/// 18-element runtime geometry key matching SavedConversation::geometry.
+inline std::array<int64_t, 18> conversation_geometry_key(const ModelGeometry& g) noexcept {
+    return {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_k_heads,
+            g.ssm_v_heads, g.ssm_d_conv, g.ssm_conv_channels, g.ssm_value_dim,
+            g.n_head, g.n_head_kv, g.head_dim, g.idx_q_heads, g.idx_key_dim,
+            g.hc, g.hc_lr, g.n_expert, g.n_ff};
+}
+
+/// Bit-exact QSA KV save from a SharedKvBasePin using double-buffered 2x4 MiB pinned D2H (0 B extra VRAM).
+/// Waits on pin.ready_event via cudaStreamWaitEvent (non-blocking w.r.t. compute_stream).
+bool conversation_kv_save_from_pin(ConversationKv& image, const SharedKvBasePin& pin, int64_t local_layer,
+                                   const QsaState& st_meta, const ModelGeometry& g, int64_t upto, bool index,
+                                   std::string& error);
+
+/// Save all owned QSA layers of one stage from a single SharedKvBasePin over one continuous
+/// double-buffered 2x4 MiB pinned D2H pipeline (zero inter-layer stall, 0 B extra VRAM).
+bool conversation_kv_save_stage_from_pin(std::vector<ConversationKv>& out_kv, const SharedKvBasePin& pin,
+                                         const SessionState& ss_meta, const ModelGeometry& g, int64_t upto,
+                                         bool index, std::string& error);
+
+/// Zero-VRAM async capture descriptor for contiguous draft QsaState (`mtp.kv_state()`, index=false).
+/// At capture time, copies any single partial boundary page (<= 4 KiB) asynchronously into a pinned host
+/// tail buffer on `compute_stream` and records `ready_event` (zero host sync, 0 B extra VRAM). The
+/// background D2H streams immutable complete pages [0..whole_cells) via double-buffered 2x4 MiB slabs
+/// and splices the pre-captured boundary page for bit-exact parity with synchronous conversation_kv_save.
+struct DraftKvAsyncCapture {
+    int device = -1;
+    int64_t upto = 0;
+    int format = 0;
+    int64_t cells = 0;
+    int64_t heads = 0;
+    int64_t head_dim = 0;
+    int64_t page_size = 0;
+    int64_t idx_dim = 0;
+    std::array<const void*, 4> src_ptrs{};
+    std::array<size_t, 4> total_bytes{};
+    std::array<size_t, 4> prefix_bytes{};
+    std::array<size_t, 4> tail_bytes{};
+    std::array<size_t, 4> tail_offsets{};
+    void* ready_event = nullptr;     // cudaEvent_t recorded on compute_stream
+    uint8_t* pinned_tail = nullptr;  // 0..16 KiB pinned host buffer (owned by this capture)
+    size_t pinned_tail_bytes = 0;
+
+    DraftKvAsyncCapture() = default;
+    DraftKvAsyncCapture(DraftKvAsyncCapture&& o) noexcept;
+    DraftKvAsyncCapture& operator=(DraftKvAsyncCapture&& o) noexcept;
+    DraftKvAsyncCapture(const DraftKvAsyncCapture&) = delete;
+    DraftKvAsyncCapture& operator=(const DraftKvAsyncCapture&) = delete;
+    ~DraftKvAsyncCapture() { release(); }
+
+    void release() noexcept;
+};
+
+/// Enqueue non-blocking partial-page boundary D2H (<= 4 KiB) + record ready_event on compute_stream.
+/// Returns false with `fallback_to_sync = true` if `st` is not contiguous device KV (kv_mode != 0 or shared_kv).
+bool conversation_draft_kv_capture_begin(const QsaState& st, const ModelGeometry& g, int64_t upto,
+                                         int device, void* compute_stream, DraftKvAsyncCapture& out,
+                                         bool& fallback_to_sync, std::string& error);
+
+/// Stream complete prefix pages + splice pre-captured boundary page into `image` using double-buffered
+/// 2x4 MiB pinned D2H on a dedicated non-blocking stream (thread-safe, 0 B VRAM).
+bool conversation_draft_kv_capture_finish(ConversationKv& image, DraftKvAsyncCapture& cap,
+                                          std::string& error);
 #endif
 
 } // namespace strata::core
