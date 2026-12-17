@@ -1,6 +1,10 @@
 #include "strata/core/conversation_snapshot.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/conversation_spill.hpp"
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #endif
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
@@ -909,6 +913,292 @@ private:
     bool external_queued_ = false;
 };
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+namespace {
+
+struct StreamHydrateCudaPinRegistrar {
+    StreamHydrateCudaPinRegistrar() {
+        auto& hooks = stream_hydrate_host_pin_hooks();
+        hooks.register_portable = [](void* ptr, size_t bytes) -> bool {
+            if (!ptr || bytes == 0) return false;
+            const cudaError_t ce = cudaHostRegister(ptr, bytes, cudaHostRegisterPortable);
+            if (ce != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            return true;
+        };
+        hooks.unregister = [](void* ptr) {
+            if (!ptr) return;
+            (void) cudaHostUnregister(ptr);
+            (void) cudaGetLastError();
+        };
+    }
+};
+static StreamHydrateCudaPinRegistrar g_stream_hydrate_pin_registrar;
+
+// Pure Host-C++ PTX 7.0 page-scatter engine loaded once per GPU via libcuda.so.1 (0 .cu edits, 0 spills).
+// Eliminates the 26K per-page cudaMemcpyAsync driver cliff on fragmented SharedKvArena restores.
+struct SharedKvBulkScatterEngine {
+    using CuResult = int;
+    using CuModule = void*;
+    using CuFunction = void*;
+    using CuStream = void*;
+    using CuModuleLoadDataFn = CuResult (*)(CuModule*, const void*);
+    using CuModuleGetFunctionFn = CuResult (*)(CuFunction*, CuModule, const char*);
+    using CuLaunchKernelFn = CuResult (*)(CuFunction,
+                                          unsigned int, unsigned int, unsigned int,
+                                          unsigned int, unsigned int, unsigned int,
+                                          unsigned int, CuStream, void**, void**);
+
+    struct PerDev {
+        std::mutex mu;
+        bool attempted = false;
+        bool ready = false;
+        CuModule mod = nullptr;
+        CuFunction fn = nullptr;
+    };
+
+    static PerDev& per_dev(int dev) {
+        static PerDev* arr = new PerDev[16];
+        return arr[(dev >= 0 && dev < 16) ? dev : 0];
+    }
+
+    static bool resolve_driver_fns(CuModuleLoadDataFn& load_fn,
+                                   CuModuleGetFunctionFn& get_fn,
+                                   CuLaunchKernelFn& launch_fn) {
+#if defined(__linux__)
+        static std::once_flag once;
+        static CuModuleLoadDataFn s_load = nullptr;
+        static CuModuleGetFunctionFn s_get = nullptr;
+        static CuLaunchKernelFn s_launch = nullptr;
+        std::call_once(once, [] {
+            void* lib = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+            if (!lib) lib = ::dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+            if (!lib) return;
+            s_load = reinterpret_cast<CuModuleLoadDataFn>(::dlsym(lib, "cuModuleLoadData"));
+            s_get = reinterpret_cast<CuModuleGetFunctionFn>(::dlsym(lib, "cuModuleGetFunction"));
+            s_launch = reinterpret_cast<CuLaunchKernelFn>(::dlsym(lib, "cuLaunchKernel"));
+        });
+        load_fn = s_load;
+        get_fn = s_get;
+        launch_fn = s_launch;
+        return load_fn && get_fn && launch_fn;
+#else
+        (void) load_fn; (void) get_fn; (void) launch_fn;
+        return false;
+#endif
+    }
+
+    static bool ensure_kernel(int dev, CuFunction& out_fn, CuLaunchKernelFn& out_launch) {
+        CuModuleLoadDataFn load_fn = nullptr;
+        CuModuleGetFunctionFn get_fn = nullptr;
+        if (!resolve_driver_fns(load_fn, get_fn, out_launch)) return false;
+        PerDev& d = per_dev(dev);
+        std::lock_guard<std::mutex> lk(d.mu);
+        if (d.attempted) {
+            out_fn = d.fn;
+            return d.ready;
+        }
+        d.attempted = true;
+        ScopedCudaDevice on(dev, false);
+        // Ensure primary CUDA runtime context is initialized on `dev` before cuModuleLoadData.
+        if (cudaFree(nullptr) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        static const char kScatterPtx[] =
+            ".version 7.0\n"
+            ".target sm_70\n"
+            ".address_size 64\n"
+            ".visible .entry strata_scatter_kv_pages(\n"
+            "    .param .u64 p_src,\n"
+            "    .param .u64 p_dst_base,\n"
+            "    .param .u64 p_page_table,\n"
+            "    .param .u64 p_logical_start,\n"
+            "    .param .u32 p_n_pages,\n"
+            "    .param .u32 p_page_bytes\n"
+            ") {\n"
+            "    .reg .pred %p<7>;\n"
+            "    .reg .s32 %s<2>;\n"
+            "    .reg .u32 %r<12>;\n"
+            "    .reg .u64 %rd<16>;\n"
+            "    .reg .u32 %v<4>;\n"
+            "    mov.u32 %r0, %ctaid.x;\n"
+            "    ld.param.u32 %r1, [p_n_pages];\n"
+            "    setp.ge.u32 %p0, %r0, %r1;\n"
+            "    @%p0 bra DONE;\n"
+            "    ld.param.u64 %rd0, [p_page_table];\n"
+            "    ld.param.u64 %rd1, [p_logical_start];\n"
+            "    cvt.u64.u32 %rd2, %r0;\n"
+            "    add.u64 %rd3, %rd1, %rd2;\n"
+            "    mul.lo.u64 %rd4, %rd3, 4;\n"
+            "    add.u64 %rd5, %rd0, %rd4;\n"
+            "    ld.global.s32 %s0, [%rd5];\n"
+            "    setp.lt.s32 %p1, %s0, 0;\n"
+            "    @%p1 bra DONE;\n"
+            "    ld.param.u32 %r3, [p_page_bytes];\n"
+            "    ld.param.u64 %rd6, [p_src];\n"
+            "    ld.param.u64 %rd7, [p_dst_base];\n"
+            "    cvt.u64.u32 %rd8, %r3;\n"
+            "    mul.lo.u64 %rd9, %rd2, %rd8;\n"
+            "    cvt.u64.s32 %rd10, %s0;\n"
+            "    mul.lo.u64 %rd11, %rd10, %rd8;\n"
+            "    add.u64 %rd6, %rd6, %rd9;\n"
+            "    add.u64 %rd7, %rd7, %rd11;\n"
+            "    rem.u32 %r4, %r3, 16;\n"
+            "    setp.ne.u32 %p2, %r4, 0;\n"
+            "    @%p2 bra BYTE_LOOP_INIT;\n"
+            "    rem.u64 %rd12, %rd6, 16;\n"
+            "    setp.ne.u64 %p3, %rd12, 0;\n"
+            "    @%p3 bra BYTE_LOOP_INIT;\n"
+            "    rem.u64 %rd13, %rd7, 16;\n"
+            "    setp.ne.u64 %p4, %rd13, 0;\n"
+            "    @%p4 bra BYTE_LOOP_INIT;\n"
+            "    div.u32 %r5, %r3, 16;\n"
+            "    mov.u32 %r6, %tid.x;\n"
+            "    mov.u32 %r7, %ntid.x;\n"
+            "VEC16_LOOP:\n"
+            "    setp.ge.u32 %p5, %r6, %r5;\n"
+            "    @%p5 bra DONE;\n"
+            "    cvt.u64.u32 %rd12, %r6;\n"
+            "    mul.lo.u64 %rd13, %rd12, 16;\n"
+            "    add.u64 %rd14, %rd6, %rd13;\n"
+            "    add.u64 %rd15, %rd7, %rd13;\n"
+            "    ld.global.v4.u32 {%v0, %v1, %v2, %v3}, [%rd14];\n"
+            "    st.global.v4.u32 [%rd15], {%v0, %v1, %v2, %v3};\n"
+            "    add.u32 %r6, %r6, %r7;\n"
+            "    bra VEC16_LOOP;\n"
+            "BYTE_LOOP_INIT:\n"
+            "    mov.u32 %r6, %tid.x;\n"
+            "    mov.u32 %r7, %ntid.x;\n"
+            "BYTE_LOOP:\n"
+            "    setp.ge.u32 %p6, %r6, %r3;\n"
+            "    @%p6 bra DONE;\n"
+            "    cvt.u64.u32 %rd12, %r6;\n"
+            "    add.u64 %rd14, %rd6, %rd12;\n"
+            "    add.u64 %rd15, %rd7, %rd12;\n"
+            "    ld.global.u8 %r8, [%rd14];\n"
+            "    st.global.u8 [%rd15], %r8;\n"
+            "    add.u32 %r6, %r6, %r7;\n"
+            "    bra BYTE_LOOP;\n"
+            "DONE:\n"
+            "    ret;\n"
+            "}\n";
+        if (load_fn(&d.mod, kScatterPtx) != 0 || d.mod == nullptr) {
+            d.mod = nullptr;
+            return false;
+        }
+        if (get_fn(&d.fn, d.mod, "strata_scatter_kv_pages") != 0 || d.fn == nullptr) {
+            d.fn = nullptr;
+            return false;
+        }
+        d.ready = true;
+        out_fn = d.fn;
+        return true;
+    }
+
+    static bool launch_scatter(int dev, const void* dev_src, void* dev_dst_base, const int32_t* dev_page_table,
+                               int64_t logical_start, uint32_t n_pages, uint32_t page_bytes,
+                               cudaStream_t stream, std::string& err) {
+        if (n_pages == 0 || page_bytes == 0) return true;
+        CuFunction fn = nullptr;
+        CuLaunchKernelFn launch_fn = nullptr;
+        if (!ensure_kernel(dev, fn, launch_fn)) {
+            err = "shared_kv scatter: PTX kernel unavailable";
+            return false;
+        }
+        uint64_t src_addr = reinterpret_cast<uint64_t>(dev_src);
+        uint64_t dst_addr = reinterpret_cast<uint64_t>(dev_dst_base);
+        uint64_t pt_addr = reinterpret_cast<uint64_t>(dev_page_table);
+        uint64_t lstart = static_cast<uint64_t>(logical_start);
+        uint32_t np = n_pages;
+        uint32_t pb = page_bytes;
+        void* params[6] = {&src_addr, &dst_addr, &pt_addr, &lstart, &np, &pb};
+        const unsigned int block_x = (page_bytes >= 1024u) ? 128u : 64u;
+        const CuResult cr = launch_fn(fn, np, 1u, 1u, block_x, 1u, 1u, 0u,
+                                      reinterpret_cast<CuStream>(stream), params, nullptr);
+        if (cr != 0) {
+            err = "shared_kv scatter: cuLaunchKernel failed (" + std::to_string(cr) + ")";
+            return false;
+        }
+        return true;
+    }
+};
+
+/// Bulk-H2D + PTX GPU page-scatter helper for fragmented SharedKvArena (>64 runs) from a ConversationBuffer.
+bool restore_shared_kv_array_bulk_scatter(const SharedKvBinding& b, int64_t local_layer, int arr_idx,
+                                          int64_t arr_pages, const ConversationBuffer& src_buf,
+                                          int arena_dev, std::string& error) {
+    if (!b.arena || !b.dev_page_table || arr_pages <= 0) return true;
+    const size_t pb = b.arena->array_page_bytes[arr_idx];
+    void* dst_base = b.arena->layer_array_ptr(local_layer, arr_idx);
+    if (pb == 0 || !dst_base) return true;
+
+    SharedKvBulkScatterEngine::CuFunction fn = nullptr;
+    SharedKvBulkScatterEngine::CuLaunchKernelFn lfn = nullptr;
+    if (!SharedKvBulkScatterEngine::ensure_kernel(arena_dev, fn, lfn)) return false;
+
+    cudaStream_t ps = nullptr;
+    const cudaError_t se = conversation_detail::private_stream(ps);
+    if (se != cudaSuccess) {
+        error = std::string("conversation snapshot scatter stream: ") + cudaGetErrorString(se);
+        return false;
+    }
+
+    const size_t total_bytes = static_cast<size_t>(arr_pages) * pb;
+    const size_t max_scratch = std::min<size_t>(total_bytes, size_t(16) << 20);
+    const size_t batch_pages = std::max<size_t>(1, max_scratch / pb);
+    const size_t batch_bytes = batch_pages * pb;
+
+    void* dev_scratch = nullptr;
+    if (cudaMalloc(&dev_scratch, batch_bytes) != cudaSuccess || !dev_scratch) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    struct DevGuard { void* p; ~DevGuard() { if (p) (void) cudaFree(p); } } dguard{dev_scratch};
+
+    SharedKvPinnedPool& pool = shared_kv_pinned_pool(arena_dev);
+    std::lock_guard<std::mutex> plk(pool.mu);
+    uint8_t* hbuf = pool.ensure(arena_dev);
+    const size_t host_cap = hbuf ? SharedKvPinnedPool::kSlabBytes : 0;
+    const size_t step_pages = (host_cap >= pb) ? std::min(batch_pages, host_cap / pb) : batch_pages;
+    std::vector<uint8_t> fallback_host;
+    if (!hbuf) fallback_host.resize(step_pages * pb);
+
+    int64_t page_cur = 0;
+    while (page_cur < arr_pages) {
+        const size_t np = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(step_pages), arr_pages - page_cur));
+        const size_t nb = np * pb;
+        uint8_t* hdst = hbuf ? hbuf : fallback_host.data();
+        if (!src_buf.read(hdst, static_cast<size_t>(page_cur) * pb, nb)) {
+            error = "conversation snapshot scatter: host read failed";
+            return false;
+        }
+        const cudaError_t ce = cudaMemcpyAsync(dev_scratch, hdst, nb, cudaMemcpyHostToDevice, ps);
+        if (ce != cudaSuccess) {
+            error = std::string("conversation snapshot scatter H2D: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (!SharedKvBulkScatterEngine::launch_scatter(
+                arena_dev, dev_scratch, dst_base, b.dev_page_table, page_cur,
+                static_cast<uint32_t>(np), static_cast<uint32_t>(pb), ps, error)) {
+            return false;
+        }
+        const cudaError_t sy = cudaStreamSynchronize(ps);
+        if (sy != cudaSuccess) {
+            error = std::string("conversation snapshot scatter sync: ") + cudaGetErrorString(sy);
+            return false;
+        }
+        page_cur += static_cast<int64_t>(np);
+        core::progress_beat();
+    }
+    return true;
+}
+
+}  // namespace
+#endif
+
 bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -1195,6 +1485,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const size_t idx_saved_bytes = (size_t) n_idx_pages * row_bytes;
         SharedKvPinnedD2hBatch d2h_batch(arena_dev);
         for (size_t i = 0; i < 5; ++i) {
+#ifdef STRATA_Q4_OPT
+            if (unchanged_tokens == 0 && dst[i]->has_shared_prefix()) dst[i]->clear_shared_prefix();
+#endif
             dst[i]->resize_for_overwrite(sizes[i]);
             if (sizes[i] == 0) continue;
             const int arr_idx = (i == 4) ? kSharedKvIdxPooledArray : (int) i;
@@ -1722,6 +2015,32 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             }
             return true;
         }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        bool use_bulk_scatter = false;
+        if (nvme_stream_hydrate_enabled() && n_pages > 64 && st.shared_kv->host_page_table != nullptr) {
+            std::vector<SharedKvPageRun> runs;
+            std::string ignore_err;
+            if (shared_kv_coalesce_runs(st.shared_kv->host_page_table, n_pages, runs, ignore_err) && runs.size() > 64) {
+                use_bulk_scatter = true;
+            }
+        }
+        if (use_bulk_scatter) {
+            bool all_scattered = true;
+            for (size_t i = 0; i < 5; ++i) {
+                if (sizes[i] == 0) continue;
+                const int arr_idx = (i == 4) ? kSharedKvIdxPooledArray : (int) i;
+                const int64_t arr_pages = (i == 4) ? n_idx_pages : n_pages;
+                if (arr_pages <= 0) continue;
+                if (!restore_shared_kv_array_bulk_scatter(
+                        *st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages, *src[i], arena_dev, error)) {
+                    if (!error.empty()) return false;
+                    all_scattered = false;
+                    break;
+                }
+            }
+            if (all_scattered) return true;
+        }
+#endif
         SharedKvPinnedH2dBatch h2d_batch(arena_dev, prep_queued);
         for (size_t i = 0; i < 5; ++i) {
             if (sizes[i] == 0) continue;
@@ -1842,6 +2161,32 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             }
             return true;
         }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        bool use_bulk_scatter = false;
+        if (nvme_stream_hydrate_enabled() && n_pages > 64 && st.shared_kv->host_page_table != nullptr) {
+            std::vector<SharedKvPageRun> runs;
+            std::string ignore_err;
+            if (shared_kv_coalesce_runs(st.shared_kv->host_page_table, n_pages, runs, ignore_err) && runs.size() > 64) {
+                use_bulk_scatter = true;
+            }
+        }
+        if (use_bulk_scatter) {
+            bool all_scattered = true;
+            for (size_t i = 0; i < 5; ++i) {
+                if (sizes[i] == 0) continue;
+                const int arr_idx = (i == 4) ? kSharedKvIdxPooledArray : (int) i;
+                const int64_t arr_pages = (i == 4) ? n_idx_pages : n_pages;
+                if (arr_pages <= 0) continue;
+                if (!restore_shared_kv_array_bulk_scatter(
+                        *st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages, *src[i], arena_dev, error)) {
+                    if (!error.empty()) return false;
+                    all_scattered = false;
+                    break;
+                }
+            }
+            if (all_scattered) return true;
+        }
+#endif
         SharedKvPinnedH2dBatch h2d_batch(arena_dev, prep_queued);
         for (size_t i = 0; i < 5; ++i) {
             if (sizes[i] == 0) continue;
@@ -2000,6 +2345,13 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         const QsaState& st = index ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
         ConversationKv& image = incoming.kv[j];
         Layout a{}, b{};
+#ifdef STRATA_Q4_OPT
+        if (image.k.has_shared_prefix() || image.v.has_shared_prefix() || image.k_scale.has_shared_prefix() ||
+            image.v_scale.has_shared_prefix() || image.pooled.has_shared_prefix()) {
+            error = "conversation swap: shared prefix image";
+            return false;
+        }
+#endif
         if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
             image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
             !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
@@ -2756,6 +3108,425 @@ bool conversation_draft_kv_capture_finish(ConversationKv& image, DraftKvAsyncCap
                 return false;
             }
         }
+    }
+    return true;
+}
+#endif
+
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+bool conversation_stream_hydrate_v2_to_sessions(
+    const std::string& path,
+    const SessionFileIdentity& id,
+    const std::vector<StreamHydrateStageTarget>& targets,
+    std::vector<int32_t>& out_tokens,
+    std::vector<ConversationImageKey>& out_images,
+    bool& out_cvec,
+    std::string& error,
+    const SessionReadLimits& limits,
+    const SessionV2ReadOptions& v2_options,
+    size_t slab_bytes,
+    StreamHydrateGpuStats* stats) {
+    if (stats) *stats = StreamHydrateGpuStats{};
+    if (targets.empty()) { error = "stream hydrate gpu: empty stage targets"; return false; }
+    for (const auto& t : targets) {
+        if (!t.session || !t.geom) { error = "stream hydrate gpu: null target session/geometry"; return false; }
+    }
+
+    struct StageGpuCtx {
+        int dev = 0;
+        cudaStream_t restore_stream = nullptr;
+        cudaEvent_t slab_ev[2] = {nullptr, nullptr};
+        bool slab_pending[2] = {false, false};
+        bool slab_touched[2] = {false, false};
+        void* dev_scratch = nullptr;
+        size_t dev_scratch_bytes = 0;
+        bool use_scatter = false;
+        int64_t n_pages = 0;
+        std::vector<SharedKvPageRun> runs;
+        // Partial-page carry buffer per (layer, part) for pages straddling 64 MiB slab boundaries
+        struct CarryKey {
+            uint32_t layer = 0;
+            uint32_t part = 0;
+            bool is_draft = false;
+            std::vector<uint8_t> buf;
+            uint64_t page_idx = 0;
+            bool active = false;
+        };
+        std::vector<CarryKey> carries;
+        CarryKey& get_carry(uint32_t layer, uint32_t part, bool is_draft) {
+            for (auto& c : carries) {
+                if (c.layer == layer && c.part == part && c.is_draft == is_draft) return c;
+            }
+            carries.push_back(CarryKey{layer, part, is_draft, {}, 0, false});
+            return carries.back();
+        }
+    };
+
+    std::vector<StageGpuCtx> gctx(targets.size());
+    struct CtxCleaner {
+        std::vector<StageGpuCtx>& v;
+        ~CtxCleaner() {
+            for (auto& c : v) {
+                ScopedCudaDevice on(c.dev, false);
+                if (c.restore_stream) { (void) cudaStreamSynchronize(c.restore_stream); }
+                if (c.dev_scratch) { (void) cudaFree(c.dev_scratch); c.dev_scratch = nullptr; }
+                for (int s = 0; s < 2; ++s) {
+                    if (c.slab_ev[s]) { (void) cudaEventDestroy(c.slab_ev[s]); c.slab_ev[s] = nullptr; }
+                }
+                if (c.restore_stream) { (void) cudaStreamDestroy(c.restore_stream); c.restore_stream = nullptr; }
+            }
+        }
+    } cleaner{gctx};
+
+    for (size_t s = 0; s < targets.size(); ++s) {
+        gctx[s].dev = targets[s].device;
+        ScopedCudaDevice on(gctx[s].dev, false);
+        if (cudaStreamCreateWithFlags(&gctx[s].restore_stream, cudaStreamNonBlocking) != cudaSuccess) {
+            error = "stream hydrate gpu: cudaStreamCreateWithFlags failed";
+            return false;
+        }
+        for (int b = 0; b < 2; ++b) {
+            if (cudaEventCreateWithFlags(&gctx[s].slab_ev[b], cudaEventDisableTiming) != cudaSuccess) {
+                error = "stream hydrate gpu: cudaEventCreateWithFlags failed";
+                return false;
+            }
+        }
+    }
+
+    auto ensure_dev_scratch = [&](StageGpuCtx& ctx, size_t need_bytes) -> bool {
+        if (ctx.dev_scratch && ctx.dev_scratch_bytes >= need_bytes) return true;
+        ScopedCudaDevice on(ctx.dev, false);
+        if (ctx.dev_scratch) {
+            (void) cudaStreamSynchronize(ctx.restore_stream);
+            (void) cudaFree(ctx.dev_scratch);
+            ctx.dev_scratch = nullptr;
+            ctx.dev_scratch_bytes = 0;
+        }
+        size_t free_b = 0, tot_b = 0;
+        (void) cudaMemGetInfo(&free_b, &tot_b);
+        const size_t cap = (free_b >= (size_t(2560) << 20)) ? (size_t(64) << 20)
+                         : (free_b >= (size_t(1200) << 20)) ? (size_t(16) << 20)
+                                                            : (size_t(4) << 20);
+        const size_t alloc_b = std::max<size_t>(4096u, std::min(need_bytes, cap));
+        if (cudaMalloc(&ctx.dev_scratch, alloc_b) != cudaSuccess || !ctx.dev_scratch) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        ctx.dev_scratch_bytes = alloc_b;
+        return true;
+    };
+
+    uint64_t scatter_launches = 0;
+    uint64_t direct_h2d_calls = 0;
+    std::vector<stream_hydrate_detail::StageMetaDesc> stage_metas;
+    int64_t seq_upto = 0;
+
+    StreamDirectSlabRing ring(slab_bytes);
+    stream_hydrate_detail::StreamReadCallbacks cb;
+
+    // Synchronize ALL touched GPU restore_streams before reusing ring slab `slab_idx`.
+    cb.on_before_reuse_slab = [&](int slab_idx, std::string& err) -> bool {
+        for (auto& c : gctx) {
+            if (c.slab_pending[slab_idx]) {
+                ScopedCudaDevice on(c.dev, false);
+                const cudaError_t se = cudaEventSynchronize(c.slab_ev[slab_idx]);
+                c.slab_pending[slab_idx] = false;
+                if (se != cudaSuccess) {
+                    err = std::string("stream hydrate gpu: slab event sync failed: ") + cudaGetErrorString(se);
+                    return false;
+                }
+            }
+            c.slab_touched[slab_idx] = false;
+        }
+        return true;
+    };
+
+    cb.on_meta_ready = [&](const std::vector<int32_t>& top_ids,
+                           const std::vector<stream_hydrate_detail::StageMetaDesc>& descs,
+                           std::vector<SavedConversation>&,
+                           std::string& err) -> bool {
+        if (descs.size() != targets.size()) {
+            err = "stream hydrate gpu: stage count mismatch between file and targets";
+            return false;
+        }
+        stage_metas = descs;
+        out_tokens = top_ids;
+        out_images = descs[0].live.imgs;
+        out_cvec = descs[0].cvec;
+        seq_upto = static_cast<int64_t>(top_ids.size());
+
+        for (size_t s = 0; s < targets.size(); ++s) {
+            SessionState& ss = *targets[s].session;
+            if (ss.qsa_alloc > 0) {
+                const QsaState& q0 = ss.qsa_states[static_cast<size_t>(ss.qsa_ord0)];
+                if (q0.shared_kv) {
+                    ScopedCudaDevice on(gctx[s].dev, false);
+                    shared_kv_release_from(*q0.shared_kv, 0, static_cast<void*>(gctx[s].restore_stream));
+                    if (seq_upto > 0 &&
+                        !shared_kv_prepare_write(*q0.shared_kv, 0, seq_upto,
+                                                 static_cast<void*>(gctx[s].restore_stream), err)) {
+                        return false;
+                    }
+                    const int64_t ps = strata::kernels::qsa_real_shapes().page_size;
+                    gctx[s].n_pages = seq_upto > 0 ? (seq_upto + ps - 1) / ps : 0;
+                    if (gctx[s].n_pages > 0 && q0.shared_kv->host_page_table != nullptr) {
+                        if (!shared_kv_coalesce_runs(q0.shared_kv->host_page_table, gctx[s].n_pages,
+                                                     gctx[s].runs, err)) {
+                            return false;
+                        }
+                        if (gctx[s].runs.size() > 64) {
+                            SharedKvBulkScatterEngine::CuFunction fn = nullptr;
+                            SharedKvBulkScatterEngine::CuLaunchKernelFn lfn = nullptr;
+                            if (SharedKvBulkScatterEngine::ensure_kernel(gctx[s].dev, fn, lfn)) {
+                                gctx[s].use_scatter = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
+    cb.on_stage_state_ready = [&](size_t s, SavedConversation& stg, std::string& err) -> bool {
+        if (!spill_v2_detail::decompress_conv_gdn_inplace(stg, err)) return false;
+        ScopedCudaDevice on(gctx[s].dev, false);
+        if (!conversation_checkpoint_restore(stg.live, *targets[s].session, *targets[s].geom, err)) {
+            return false;
+        }
+        return true;
+    };
+
+    auto upload_shared_pages = [&](StageGpuCtx& ctx, int slab_idx, const QsaState& qst, int arr_idx,
+                                   uint64_t page_start, uint64_t n_pages, const uint8_t* src_ptr,
+                                   std::string& err) -> bool {
+        if (n_pages == 0) return true;
+        const SharedKvBinding& b = *qst.shared_kv;
+        const size_t pb = b.arena->array_page_bytes[arr_idx];
+        uint8_t* dst_base = static_cast<uint8_t*>(b.arena->layer_array_ptr(qst.shared_kv_layer_idx, arr_idx));
+        if (pb == 0 || !dst_base) return true;
+        const int64_t max_arr_pages = (arr_idx == kSharedKvIdxPooledArray) ? ctx.n_pages : ctx.n_pages;
+        if (static_cast<int64_t>(page_start) >= max_arr_pages) return true;
+        const uint64_t clamped_pages = std::min<uint64_t>(n_pages, static_cast<uint64_t>(max_arr_pages) - page_start);
+        if (clamped_pages == 0) return true;
+
+        ScopedCudaDevice on(ctx.dev, false);
+        // Count runs overlapping [page_start, page_start + clamped_pages)
+        if (ctx.use_scatter && b.dev_page_table != nullptr && clamped_pages > 1) {
+            const size_t total_b = static_cast<size_t>(clamped_pages) * pb;
+            if (ensure_dev_scratch(ctx, total_b)) {
+                const size_t max_pages = std::max<size_t>(1, ctx.dev_scratch_bytes / pb);
+                uint64_t done = 0;
+                while (done < clamped_pages) {
+                    const uint64_t batch_p = std::min<uint64_t>(max_pages, clamped_pages - done);
+                    const size_t batch_b = static_cast<size_t>(batch_p) * pb;
+                    const cudaError_t ce = cudaMemcpyAsync(ctx.dev_scratch, src_ptr + done * pb, batch_b,
+                                                           cudaMemcpyHostToDevice, ctx.restore_stream);
+                    if (ce != cudaSuccess) {
+                        err = std::string("stream hydrate gpu: bulk H2D failed: ") + cudaGetErrorString(ce);
+                        return false;
+                    }
+                    ++direct_h2d_calls;
+                    if (!SharedKvBulkScatterEngine::launch_scatter(
+                            ctx.dev, ctx.dev_scratch, dst_base, b.dev_page_table,
+                            static_cast<int64_t>(page_start + done),
+                            static_cast<uint32_t>(batch_p), static_cast<uint32_t>(pb),
+                            ctx.restore_stream, err)) {
+                        return false;
+                    }
+                    ++scatter_launches;
+                    done += batch_p;
+                }
+                ctx.slab_touched[slab_idx] = true;
+                return true;
+            }
+        }
+        // Coalesced direct H2D runs (<= 64 runs or single straddling page)
+        uint64_t p = 0;
+        while (p < clamped_pages) {
+            const int32_t phys0 = b.host_page_table[page_start + p];
+            if (phys0 < 0) { ++p; continue; }
+            uint64_t run = 1;
+            while (p + run < clamped_pages && b.host_page_table[page_start + p + run] == phys0 + static_cast<int32_t>(run)) {
+                ++run;
+            }
+            const cudaError_t ce = cudaMemcpyAsync(
+                dst_base + static_cast<size_t>(phys0) * pb,
+                src_ptr + p * pb,
+                static_cast<size_t>(run) * pb,
+                cudaMemcpyHostToDevice, ctx.restore_stream);
+            if (ce != cudaSuccess) {
+                err = std::string("stream hydrate gpu: coalesced H2D failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            ++direct_h2d_calls;
+            p += run;
+        }
+        ctx.slab_touched[slab_idx] = true;
+        return true;
+    };
+
+    cb.on_kv_slice = [&](int slab_idx, uint32_t s, uint32_t l, uint32_t part, bool is_draft,
+                         uint64_t logical_off, const uint8_t* slab_ptr, size_t len, std::string& err) -> bool {
+        if (len == 0) return true;
+        SessionState& ss = *targets[s].session;
+        const QsaState* qst = nullptr;
+        if (is_draft) {
+            qst = targets[s].draft;
+            if (!qst) return true; // optional draft layer skipped if target has no draft
+        } else {
+            if (static_cast<int64_t>(l) >= ss.qsa_alloc) {
+                err = "stream hydrate gpu: QSA layer index out of range";
+                return false;
+            }
+            qst = &ss.qsa_states[static_cast<size_t>(ss.qsa_ord0) + l];
+        }
+
+        if (qst->shared_kv && qst->shared_kv->arena) {
+            const int arr_idx = (part == 4u) ? kSharedKvIdxPooledArray : static_cast<int>(part);
+            const size_t pb = qst->shared_kv->arena->array_page_bytes[arr_idx];
+            if (pb == 0) return true;
+
+            auto& carry = gctx[s].get_carry(l, part, is_draft);
+            const uint8_t* cur_ptr = slab_ptr;
+            uint64_t cur_off = logical_off;
+            size_t rem = len;
+
+            // Complete any partial page carried over from the previous slab edge
+            if (carry.active) {
+                const size_t need = pb - carry.buf.size();
+                const size_t take = std::min(rem, need);
+                carry.buf.insert(carry.buf.end(), cur_ptr, cur_ptr + take);
+                cur_ptr += take;
+                cur_off += take;
+                rem -= take;
+                if (carry.buf.size() == pb) {
+                    if (!upload_shared_pages(gctx[s], slab_idx, *qst, arr_idx, carry.page_idx, 1,
+                                             carry.buf.data(), err)) {
+                        return false;
+                    }
+                    // carry.buf lives on host vector; sync stream before reusing carry.buf next slab
+                    ScopedCudaDevice on(gctx[s].dev, false);
+                    const cudaError_t sy = cudaStreamSynchronize(gctx[s].restore_stream);
+                    if (sy != cudaSuccess) {
+                        err = std::string("stream hydrate gpu: carry page sync failed: ") + cudaGetErrorString(sy);
+                        return false;
+                    }
+                    carry.buf.clear();
+                    carry.active = false;
+                }
+            }
+            // If cur_off is mid-page (unaligned section start), buffer into carry
+            const size_t mis = static_cast<size_t>(cur_off % pb);
+            if (rem > 0 && mis != 0) {
+                const size_t take = std::min(rem, pb - mis);
+                carry.page_idx = cur_off / pb;
+                carry.buf.assign(mis, 0);
+                carry.buf.insert(carry.buf.end(), cur_ptr, cur_ptr + take);
+                carry.active = true;
+                cur_ptr += take;
+                cur_off += take;
+                rem -= take;
+                if (carry.buf.size() == pb) {
+                    if (!upload_shared_pages(gctx[s], slab_idx, *qst, arr_idx, carry.page_idx, 1,
+                                             carry.buf.data(), err)) {
+                        return false;
+                    }
+                    ScopedCudaDevice on(gctx[s].dev, false);
+                    (void) cudaStreamSynchronize(gctx[s].restore_stream);
+                    carry.buf.clear();
+                    carry.active = false;
+                }
+            }
+            // Bulk upload all complete pages directly from the cudaHostRegisterPortable ring slab!
+            const uint64_t full_pages = rem / pb;
+            if (full_pages > 0) {
+                if (!upload_shared_pages(gctx[s], slab_idx, *qst, arr_idx, cur_off / pb, full_pages,
+                                         cur_ptr, err)) {
+                    return false;
+                }
+                const size_t consumed = static_cast<size_t>(full_pages * pb);
+                cur_ptr += consumed;
+                cur_off += consumed;
+                rem -= consumed;
+            }
+            // Stash trailing partial page (< pb) for next slab
+            if (rem > 0) {
+                carry.page_idx = cur_off / pb;
+                carry.buf.assign(cur_ptr, cur_ptr + rem);
+                carry.active = true;
+            }
+            return true;
+        }
+
+        // Non-SharedKvArena layer (contiguous VRAM or host-mapped MTP draft)
+        const auto dsts = pools(*qst);
+        if (part >= dsts.size() || !dsts[part]) return true;
+        const bool dst_is_host = (qst->kv_mode != 0 && qst->host.present() && part < 4u);
+        if (dst_is_host) {
+            std::memcpy(static_cast<uint8_t*>(dsts[part]) + logical_off, slab_ptr, len);
+            return true;
+        }
+        ScopedCudaDevice on(gctx[s].dev, false);
+        const cudaError_t ce = cudaMemcpyAsync(static_cast<uint8_t*>(dsts[part]) + logical_off,
+                                               slab_ptr, len, cudaMemcpyHostToDevice, gctx[s].restore_stream);
+        if (ce != cudaSuccess) {
+            err = std::string("stream hydrate gpu: contiguous H2D failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        ++direct_h2d_calls;
+        gctx[s].slab_touched[slab_idx] = true;
+        return true;
+    };
+
+    cb.on_slab_dispatched = [&](int slab_idx, std::string& err) -> bool {
+        for (auto& c : gctx) {
+            if (c.slab_touched[slab_idx]) {
+                ScopedCudaDevice on(c.dev, false);
+                const cudaError_t re = cudaEventRecord(c.slab_ev[slab_idx], c.restore_stream);
+                if (re != cudaSuccess) {
+                    err = std::string("stream hydrate gpu: cudaEventRecord failed: ") + cudaGetErrorString(re);
+                    return false;
+                }
+                c.slab_pending[slab_idx] = true;
+                c.slab_touched[slab_idx] = false;
+            }
+        }
+        return true;
+    };
+
+    cb.on_finish = [&](std::string& err) -> bool {
+        for (size_t s = 0; s < gctx.size(); ++s) {
+            ScopedCudaDevice on(gctx[s].dev, false);
+            const cudaError_t sy = cudaStreamSynchronize(gctx[s].restore_stream);
+            if (sy != cudaSuccess) {
+                err = std::string("stream hydrate gpu: final sync failed: ") + cudaGetErrorString(sy);
+                return false;
+            }
+            SessionState& ss = *targets[s].session;
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                const QsaState& q = ss.qsa_states[static_cast<size_t>(ss.qsa_ord0 + j)];
+                if (!q.shared_kv && !refresh_residency(q, *targets[s].geom, seq_upto, err)) return false;
+            }
+            if (targets[s].draft && !targets[s].draft->shared_kv) {
+                if (!refresh_residency(*targets[s].draft, *targets[s].geom, seq_upto, err)) return false;
+            }
+        }
+        return true;
+    };
+
+    stream_hydrate_detail::StreamReadSummary sum;
+    if (!stream_hydrate_detail::stream_read_v2_staged(path, id, ring, limits, v2_options, cb, sum, error)) {
+        return false;
+    }
+    if (stats) {
+        stats->bytes_read = sum.bytes_read;
+        stats->slabs_streamed = sum.slabs_streamed;
+        stats->scatter_launches = scatter_launches;
+        stats->direct_h2d_calls = direct_h2d_calls;
+        stats->peak_ring_bytes = sum.peak_ring_bytes;
+        stats->used_direct_io = sum.used_direct_io;
+        stats->ring_cuda_pinned = sum.ring_cuda_pinned;
     }
     return true;
 }
