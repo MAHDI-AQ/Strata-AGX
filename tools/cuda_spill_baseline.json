@@ -3146,42 +3146,6 @@
         "reason": "inherited upstream v0.2.33 (4f07a6b18), not yet fixed"
       },
       {
-        "name": "strata::kernels::{anonymous}::attn_chunk_q4_fast_kernel<false, false, false, 256>",
-        "stack": 8,
-        "local": 0,
-        "reason": "inherited upstream v0.2.33 (4f07a6b18), not yet fixed"
-      },
-      {
-        "name": "strata::kernels::{anonymous}::attn_chunk_q4_fast_kernel<false, false, false, 64>",
-        "stack": 8,
-        "local": 0,
-        "reason": "inherited upstream v0.2.33 (4f07a6b18), not yet fixed"
-      },
-      {
-        "name": "strata::kernels::{anonymous}::attn_chunk_q4_fast_kernel<false, false, true, 64>",
-        "stack": 8,
-        "local": 0,
-        "reason": "inherited upstream v0.2.33 (4f07a6b18), not yet fixed"
-      },
-      {
-        "name": "strata::kernels::{anonymous}::attn_chunk_q4_fast_kernel<false, true, false, 256>",
-        "stack": 8,
-        "local": 0,
-        "reason": "inherited upstream v0.2.33 (4f07a6b18), not yet fixed"
-      },
-      {
-        "name": "strata::kernels::{anonymous}::attn_chunk_rows_q4_fast_kernel<false, false, 64>",
-        "stack": 8,
-        "local": 0,
-        "reason": "inherited upstream v0.2.33 (4f07a6b18), not yet fixed"
-      },
-      {
-        "name": "strata::kernels::{anonymous}::attn_chunk_rows_q4_fast_kernel<false, true, 64>",
-        "stack": 8,
-        "local": 0,
-        "reason": "inherited upstream v0.2.33 (4f07a6b18), not yet fixed"
-      },
-      {
         "name": "strata::kernels::{anonymous}::attn_chunk_slots64_kernel<3, true>",
         "stack": 8,
         "local": 0,
@@ -3192,18 +3156,6 @@
         "stack": 8,
         "local": 0,
         "reason": "inherited, not yet fixed"
-      },
-      {
-        "name": "strata::kernels::{anonymous}::attn_chunk_slots_q4_fast_kernel<false, false>",
-        "stack": 8,
-        "local": 0,
-        "reason": "inherited upstream v0.2.33 (4f07a6b18), not yet fixed"
-      },
-      {
-        "name": "strata::kernels::{anonymous}::attn_chunk_slots_q4_fast_kernel<false, true>",
-        "stack": 8,
-        "local": 0,
-        "reason": "inherited upstream v0.2.33 (4f07a6b18), not yet fixed"
       },
       {
         "name": "strata::kernels::{anonymous}::block_scores_simt_kernel<32, 64, 32, 4, false>",
@@ -6378,12 +6330,6 @@
         "stack": 40,
         "local": 0,
         "reason": "inherited upstream v0.2.33 (4f07a6b18), not yet fixed"
-      },
-      {
-        "name": "strata::prefill::{anonymous}::gr_write_norm_rs_kernel",
-        "stack": 40,
-        "local": 0,
-        "reason": "inherited, not yet fixed"
       },
       {
         "name": "strata::prefill::{anonymous}::rms_rope_rows_kernel<false>",
