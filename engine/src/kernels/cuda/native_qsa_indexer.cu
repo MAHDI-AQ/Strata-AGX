@@ -48,18 +48,60 @@ __device__ float warp_sum(float x) {
 // TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).
+#ifdef STRATA_Q4_OPT
+__device__ __forceinline__ uint8_t f32_to_e4m3_satfinite(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t h;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(h) : "f"(v), "f"(0.0f));
+    return static_cast<uint8_t>(h & 0xffu);
+#else
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t sign = (bits >> 24) & 0x80u;
+    const uint32_t abs_bits = bits & 0x7fffffffu;
+    if (abs_bits > 0x7f800000u) return static_cast<uint8_t>(sign | 0x7fu);
+    if (abs_bits >= 0x43e00000u) return static_cast<uint8_t>(sign | 0x7eu);
+    if (abs_bits < 0x3c800000u) {
+        const uint32_t q = static_cast<uint32_t>(rintf(fabsf(v) * 512.0f));
+        return static_cast<uint8_t>(sign | (q > 8u ? 8u : q));
+    }
+    const uint32_t rounded = abs_bits + 0x7ffffu + ((abs_bits >> 20) & 1u);
+    const uint32_t e4 = (rounded >> 23) - 120u;
+    const uint32_t m3 = (rounded >> 20) & 0x7u;
+    uint32_t code = (e4 << 3) | m3;
+    if (code > 0x7eu) code = 0x7eu;
+    return static_cast<uint8_t>(sign | code);
+#endif
+}
+
+template <bool FP16, bool FP8 = false>
+__device__ __forceinline__ void store_pooled(float* p, std::size_t idx, float v) {
+    if constexpr (FP8) reinterpret_cast<uint8_t*>(p)[idx] = f32_to_e4m3_satfinite(v);
+    else if constexpr (FP16) reinterpret_cast<__half*>(p)[idx] = __float2half_rn(v);
+    else p[idx] = v;
+}
+
+__global__ void copy_f32_to_f8_kernel(const float* __restrict__ src, uint8_t* __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = f32_to_e4m3_satfinite(src[i]);
+}
+#else
 template <bool FP16>
 __device__ __forceinline__ void store_pooled(float* p, std::size_t idx, float v) {
     if constexpr (!FP16) p[idx] = v;
     else reinterpret_cast<__half*>(p)[idx] = __float2half_rn(v);
 }
+#endif
 
 __global__ void copy_f32_to_f16_kernel(const float* __restrict__ src, __half* __restrict__ dst, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(src[i]);
 }
 
+#ifdef STRATA_Q4_OPT
+template <bool TAB, bool FP16 = false, bool FP8 = false, bool DEFER_POOLED = false>
+#else
 template <bool TAB, bool FP16 = false>
+#endif
 __device__ __forceinline__ void append_body(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                         int pos_stride, int n_steps,
                         int pos_base, const float* __restrict__ gamma, float epsilon,
@@ -86,7 +128,11 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                 incoming = __half2float(__float2half_rn(raw_step[d]));
                 if (slot < R - 1) tail[slot * D + d] = incoming;
             }
+#ifdef STRATA_Q4_OPT
+            if (pos == 0 || (!DEFER_POOLED && slot == R - 1)) {
+#else
             if (pos == 0 || slot == R - 1) {
+#endif
                 float mean = 0.0f;
                 if (d < D) {
                     // The spare's four gather indices all name cell zero. Completed blocks
@@ -125,23 +171,39 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
                     }
 #ifdef STRATA_Q4_OPT
-                    const int32_t pb = (page_table != nullptr) ? page_table[b] : b;
-                    if (pb >= 0) store_pooled<FP16>(pooled, std::size_t(pb) * D + d, y);
-                    if (pos == 0) dead[d] = y;
-                    else if (page_table == nullptr) store_pooled<FP16>(pooled, std::size_t(b + 1) * D + d, dead[d]);
+                    if constexpr (DEFER_POOLED) {
+                        // Speculative verify causality: never mutate FP8 idx_pooled for uncommitted draft tokens;
+                        // only initialize dead[d] at pos == 0; commit writes FP8 idx_pooled post-accept.
+                        if (pos == 0) dead[d] = y;
+                    } else {
+                        const int32_t pb = (page_table != nullptr) ? page_table[b] : b;
+                        if (pb >= 0) store_pooled<FP16, FP8>(pooled, std::size_t(pb) * D + d, y);
+                        if (pos == 0) dead[d] = y;
+                        else if (page_table == nullptr) store_pooled<FP16, FP8>(pooled, std::size_t(b + 1) * D + d, dead[d]);
+                    }
 #else
                     store_pooled<FP16>(pooled, std::size_t(b) * D + d, y);
                     if (pos == 0) dead[d] = y;
                     else store_pooled<FP16>(pooled, std::size_t(b + 1) * D + d, dead[d]);
 #endif
+#ifdef STRATA_Q4_OPT
+                    if constexpr (!DEFER_POOLED) {
+                        if (d == 0 && pos != 0) *block_pos = rope_pos;
+                    }
+#else
                     if (d == 0 && pos != 0) *block_pos = rope_pos;
+#endif
                 }
             }
         }
         if (n_steps > 1) __syncthreads();
     }
 }
+#ifdef STRATA_Q4_OPT
+template <bool TAB, bool FP16 = false, bool FP8 = false, bool DEFER_POOLED = false>
+#else
 template <bool TAB, bool FP16 = false>
+#endif
 __global__ void append(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                         int pos_stride, int n_steps,
                         int pos_base, const float* __restrict__ gamma, float epsilon,
@@ -151,13 +213,11 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         float corr_high, float ext_factor, float mscale,
 #ifdef STRATA_Q4_OPT
                         const int32_t* __restrict__ mtab, RopeTab rt, const int32_t* __restrict__ page_table = nullptr) {
-#else
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
-#endif
-    append_body<TAB, FP16>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
-#ifdef STRATA_Q4_OPT
+    append_body<TAB, FP16, FP8, DEFER_POOLED>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
                      theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, page_table);
 #else
+                        const int32_t* __restrict__ mtab, RopeTab rt) {
+    append_body<TAB, FP16>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
                      theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 #endif
 }
@@ -173,7 +233,11 @@ __global__ void append_groups(const float* raw, const int32_t* pos, int pos_stri
 
 // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
 // first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
+#ifdef STRATA_Q4_OPT
+template <bool TAB, bool FP16 = false, bool FP8 = false>
+#else
 template <bool TAB, bool FP16 = false>
+#endif
 __global__ void append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
                               int pos_stride, int n_steps, int pos_base, float epsilon, QsaIndexerLayers L, int max_cells,
                               float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
@@ -184,15 +248,21 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
         for (int j = threadIdx.x; j < (R - 1) * D; j += blockDim.x) tail[j] = L.tail_src[i][j];
         __syncthreads();
     }
-    append_body<TAB, FP16>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
-                     L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
 #ifdef STRATA_Q4_OPT
+    append_body<TAB, FP16, FP8>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
+                     L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
                      ext_factor, mscale, mtab, rt, L.page_table);
 #else
+    append_body<TAB, FP16>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
+                     L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
                      ext_factor, mscale, mtab, rt);
 #endif
 }
+#ifdef STRATA_Q4_OPT
+template <bool TAB, bool FP16 = false, bool FP8 = false, bool DEFER_POOLED = false>
+#else
 template <bool TAB, bool FP16 = false>
+#endif
 __global__ void append_meta_kernel(const BatchStepMeta* __restrict__ meta,
                                      const SlotQsaPtrs* __restrict__ slot_qsa,
                                      const float* __restrict__ raw, const int32_t* __restrict__ step_base,
@@ -205,19 +275,28 @@ __global__ void append_meta_kernel(const BatchStepMeta* __restrict__ meta,
     const int first = meta->run_first[r];
     const int n_steps = meta->run_ntok[r];
     const SlotQsaPtrs& sq = slot_qsa[slot];
+#ifdef STRATA_Q4_OPT
+    append_body<TAB, FP16, FP8, DEFER_POOLED>(raw + (std::size_t) first * D,
+                           step_base + (std::size_t) first * step_stride + kStepPos,
+                           step_stride, n_steps, 0, gamma, epsilon,
+                           sq.idx_tail, const_cast<float*>(sq.idx_dead), const_cast<float*>(sq.idx_pooled),
+                           sq.idx_block_pos, (int) sq.max_cells, theta_scale, freq_scale, corr_low, corr_high,
+                           ext_factor, mscale, mtab, rt, sq.idx_pooled_paged ? sq.attn_pools.page_table : nullptr);
+#else
     append_body<TAB, FP16>(raw + (std::size_t) first * D,
                            step_base + (std::size_t) first * step_stride + kStepPos,
                            step_stride, n_steps, 0, gamma, epsilon,
                            sq.idx_tail, const_cast<float*>(sq.idx_dead), const_cast<float*>(sq.idx_pooled),
                            sq.idx_block_pos, (int) sq.max_cells, theta_scale, freq_scale, corr_low, corr_high,
-#ifdef STRATA_Q4_OPT
-                           ext_factor, mscale, mtab, rt, sq.idx_pooled_paged ? sq.attn_pools.page_table : nullptr);
-#else
                            ext_factor, mscale, mtab, rt);
 #endif
 }
 
+#ifdef STRATA_Q4_OPT
+template <bool TAB, bool FP16 = false, bool FP8 = false>
+#else
 template <bool TAB, bool FP16 = false>
+#endif
 __global__ void append_layers_meta_kernel(const BatchCommitMeta* __restrict__ cmeta,
                                             const SlotQsaPtrs* __restrict__ slot_qsa_table, int n_slots,
                                             const float* __restrict__ dc_idx, long long qsa0, long long dc_rows,
@@ -239,17 +318,24 @@ __global__ void append_layers_meta_kernel(const BatchCommitMeta* __restrict__ cm
     }
     const long long raw_row = (qsa0 + local_qi) * dc_rows + cmeta->hbase + first;
     const int32_t* pos_dev = commitd_base + (size_t) slot * CB + 2;
+#ifdef STRATA_Q4_OPT
+    append_body<TAB, FP16, FP8>(dc_idx + (size_t) raw_row * D, pos_dev, 1, n_steps, 0, gammas_dev[local_qi], epsilon,
+                           sq.idx_tail, const_cast<float*>(sq.idx_dead), const_cast<float*>(sq.idx_pooled),
+                           sq.idx_block_pos, (int) sq.max_cells, theta_scale, freq_scale, corr_low, corr_high,
+                           ext_factor, mscale, mtab, rt, sq.idx_pooled_paged ? sq.attn_pools.page_table : nullptr);
+#else
     append_body<TAB, FP16>(dc_idx + (size_t) raw_row * D, pos_dev, 1, n_steps, 0, gammas_dev[local_qi], epsilon,
                            sq.idx_tail, const_cast<float*>(sq.idx_dead), const_cast<float*>(sq.idx_pooled),
                            sq.idx_block_pos, (int) sq.max_cells, theta_scale, freq_scale, corr_low, corr_high,
-#ifdef STRATA_Q4_OPT
-                           ext_factor, mscale, mtab, rt, sq.idx_pooled_paged ? sq.attn_pools.page_table : nullptr);
-#else
                            ext_factor, mscale, mtab, rt);
 #endif
 }
 
+#ifdef STRATA_Q4_OPT
+template <bool TAB, bool FP16 = false, bool FP8 = false>
+#else
 template <bool TAB, bool FP16 = false>
+#endif
 __global__ void append_pair_ctrl_kernel(const PairChainCtrl* __restrict__ ctrl, int slot_mode,
                                           const float* __restrict__ raw, const int32_t* __restrict__ step_base,
                                           int step_stride, const float* __restrict__ gamma, float epsilon,
@@ -266,15 +352,18 @@ __global__ void append_pair_ctrl_kernel(const PairChainCtrl* __restrict__ ctrl, 
     float* pooled = const_cast<float*>(use_s1 ? ctrl->idx1_pooled : ctrl->idx0_pooled);
     int32_t* bpos = use_s1 ? ctrl->idx1_block_pos : ctrl->idx0_block_pos;
     const int max_cells = (int) (use_s1 ? ctrl->max_cells1 : ctrl->max_cells0);
-    append_body<TAB, FP16>(raw + (std::size_t) first * D,
+#ifdef STRATA_Q4_OPT
+    append_body<TAB, FP16, FP8>(raw + (std::size_t) first * D,
                            step_base + (std::size_t) first * step_stride + kStepPos,
                            step_stride, n_steps, 0, gamma, epsilon, tail, dead, pooled, bpos, max_cells,
-#ifdef STRATA_Q4_OPT
                            theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt,
                            (use_s1 ? ctrl->idx1_paged : ctrl->idx0_paged)
                                ? (use_s1 ? ctrl->st1_pools.page_table : ctrl->st0_pools.page_table)
                                : nullptr);
 #else
+    append_body<TAB, FP16>(raw + (std::size_t) first * D,
+                           step_base + (std::size_t) first * step_stride + kStepPos,
+                           step_stride, n_steps, 0, gamma, epsilon, tail, dead, pooled, bpos, max_cells,
                            theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
 #endif
 }
@@ -316,7 +405,11 @@ __device__ __forceinline__ float norm_scale(float mean, float* partials, int d) 
     return square_sum;
 }
 // cell 0 of a sequence: the spare (every gather index names cell 0), written to pooled[0] and dead
+#ifdef STRATA_Q4_OPT
+template <bool TAB, bool FP16 = false, bool FP8 = false>
+#else
 template <bool TAB, bool FP16 = false>
+#endif
 __global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
                              float* __restrict__ dead, float* __restrict__ pooled, float theta_scale,
                              float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
@@ -345,13 +438,17 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
                                  mtab, true, rt);
 #ifdef STRATA_Q4_OPT
     const int32_t pb = (page_table != nullptr) ? page_table[0] : 0;
-    if (pb >= 0) store_pooled<FP16>(pooled, std::size_t(pb) * D + d, y);
+    if (pb >= 0) store_pooled<FP16, FP8>(pooled, std::size_t(pb) * D + d, y);
 #else
     store_pooled<FP16>(pooled, d, y);
 #endif
     dead[d] = y;
 }
+#ifdef STRATA_Q4_OPT
+template <bool TAB, bool FP16 = false, bool FP8 = false>
+#else
 template <bool TAB, bool FP16 = false>
+#endif
 __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
                               const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
@@ -386,11 +483,11 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
 #ifdef STRATA_Q4_OPT
     const int32_t pb = (page_table != nullptr) ? page_table[b] : (int32_t) b;
     if (pb >= 0)
-        store_pooled<FP16>(pooled, std::size_t(pb) * D + d,
+        store_pooled<FP16, FP8>(pooled, std::size_t(pb) * D + d,
                            pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
                                              ext_factor, mscale, mtab, false, rt));
     if (b == last_block) {
-        if (page_table == nullptr) store_pooled<FP16>(pooled, std::size_t(b + 1) * D + d, dead[d]);
+        if (page_table == nullptr) store_pooled<FP16, FP8>(pooled, std::size_t(b + 1) * D + d, dead[d]);
         if (d == 0) *block_pos = rope_pos;
     }
 #else
@@ -522,12 +619,13 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
         rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer requires fixed geometry, aligned position base, positive capacity/epsilon, valid frequency/scaling and explicit stream");
     const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
-    const std::size_t p_eb = b.pooled_fp16 ? 2 : 4;
 #ifdef STRATA_Q4_OPT
+    const std::size_t p_eb = b.pooled_fp8 ? 1 : (b.pooled_fp16 ? 2 : 4);
     const std::size_t pooled_span = b.pooled_page_table != nullptr ? std::size_t(D) * p_eb : std::size_t(max_cells/R+1)*D*p_eb;
     const Span spans[] = {{raw,std::size_t(n_steps)*D*4},{relative_pos_device,pos_span},{gamma,D*4},{b.tail,(R-1)*D*4},
         {b.dead,D*4},{b.pooled,pooled_span},{b.block_pos,4}};
 #else
+    const std::size_t p_eb = b.pooled_fp16 ? 2 : 4;
     const Span spans[] = {{raw,std::size_t(n_steps)*D*4},{relative_pos_device,pos_span},{gamma,D*4},{b.tail,(R-1)*D*4},
         {b.dead,D*4},{b.pooled,std::size_t(max_cells/R+1)*D*p_eb},{b.block_pos,4}};
 #endif
@@ -537,15 +635,30 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const RopeTab rt = rope_table_for(scaling);
+#ifdef STRATA_Q4_OPT
+    auto launch_app = [&](auto tag_tab, auto tag_fp16, auto tag_fp8, auto tag_defer) {
+        append<decltype(tag_tab)::value, decltype(tag_fp16)::value, decltype(tag_fp8)::value, decltype(tag_defer)::value><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(
+            raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
+            b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,b.pooled_page_table);
+    };
+    if (rt.cos != nullptr) {
+        if (b.pooled_fp8 && b.defer_pooled) launch_app(std::true_type{}, std::false_type{}, std::true_type{}, std::true_type{});
+        else if (b.pooled_fp8) launch_app(std::true_type{}, std::false_type{}, std::true_type{}, std::false_type{});
+        else if (b.pooled_fp16) launch_app(std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{});
+        else launch_app(std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{});
+    } else {
+        if (b.pooled_fp8 && b.defer_pooled) launch_app(std::false_type{}, std::false_type{}, std::true_type{}, std::true_type{});
+        else if (b.pooled_fp8) launch_app(std::false_type{}, std::false_type{}, std::true_type{}, std::false_type{});
+        else if (b.pooled_fp16) launch_app(std::false_type{}, std::true_type{}, std::false_type{}, std::false_type{});
+        else launch_app(std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{});
+    }
+#else
     auto launch_app = [&](auto tag_tab, auto tag_fp16) {
         append<decltype(tag_tab)::value, decltype(tag_fp16)::value><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(
             raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-#ifdef STRATA_Q4_OPT
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,b.pooled_page_table);
-#else
             k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
-#endif
     };
     if (rt.cos != nullptr) {
         if (b.pooled_fp16) launch_app(std::true_type{}, std::true_type{});
@@ -554,14 +667,23 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
         if (b.pooled_fp16) launch_app(std::false_type{}, std::true_type{});
         else launch_app(std::false_type{}, std::false_type{});
     }
+#endif
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+#ifdef STRATA_Q4_OPT
+void native_qsa_indexer_append_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* raw,
+                                    const int32_t* step_base, int step_stride, const float* gamma, float epsilon,
+                                    const QsaShapes& s, bool pooled_fp16, int64_t max_cells_ref,
+                                    const RopeScaling& scaling, int cap_runs, void* stream, bool pooled_fp8,
+                                    bool defer_pooled) {
+#else
 void native_qsa_indexer_append_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* raw,
                                     const int32_t* step_base, int step_stride, const float* gamma, float epsilon,
                                     const QsaShapes& s, bool pooled_fp16, int64_t max_cells_ref,
                                     const RopeScaling& scaling, int cap_runs, void* stream) {
+#endif
     if (cap_runs <= 0 || !meta || !slot_qsa || !raw || !step_base || !gamma) return;
     if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT || max_cells_ref < 1 ||
         rope_scaling_invalid(scaling) != nullptr)
@@ -570,6 +692,24 @@ void native_qsa_indexer_append_meta(const BatchStepMeta* meta, const SlotQsaPtrs
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+#ifdef STRATA_Q4_OPT
+    auto launch = [&](auto tag_tab, auto tag_fp16, auto tag_fp8, auto tag_defer) {
+        append_meta_kernel<decltype(tag_tab)::value, decltype(tag_fp16)::value, decltype(tag_fp8)::value, decltype(tag_defer)::value><<<cap_runs, THREADS, 0, st>>>(
+            meta, slot_qsa, raw, step_base, step_stride, gamma, epsilon, theta_scale, k.freq_scale,
+            k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    };
+    if (rt.cos != nullptr) {
+        if (pooled_fp8 && defer_pooled) launch(std::true_type{}, std::false_type{}, std::true_type{}, std::true_type{});
+        else if (pooled_fp8) launch(std::true_type{}, std::false_type{}, std::true_type{}, std::false_type{});
+        else if (pooled_fp16) launch(std::true_type{}, std::true_type{}, std::false_type{}, std::false_type{});
+        else launch(std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{});
+    } else {
+        if (pooled_fp8 && defer_pooled) launch(std::false_type{}, std::false_type{}, std::true_type{}, std::true_type{});
+        else if (pooled_fp8) launch(std::false_type{}, std::false_type{}, std::true_type{}, std::false_type{});
+        else if (pooled_fp16) launch(std::false_type{}, std::true_type{}, std::false_type{}, std::false_type{});
+        else launch(std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{});
+    }
+#else
     auto launch = [&](auto tag_tab, auto tag_fp16) {
         append_meta_kernel<decltype(tag_tab)::value, decltype(tag_fp16)::value><<<cap_runs, THREADS, 0, st>>>(
             meta, slot_qsa, raw, step_base, step_stride, gamma, epsilon, theta_scale, k.freq_scale,
@@ -582,16 +722,27 @@ void native_qsa_indexer_append_meta(const BatchStepMeta* meta, const SlotQsaPtrs
         if (pooled_fp16) launch(std::false_type{}, std::true_type{});
         else launch(std::false_type{}, std::false_type{});
     }
+#endif
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+#ifdef STRATA_Q4_OPT
+void native_qsa_indexer_append_steps_layers_meta(const BatchCommitMeta* cmeta, const SlotQsaPtrs* slot_qsa_table,
+                                                 int n_slots, const float* dc_idx, int64_t qsa0, int64_t dc_rows,
+                                                 const int32_t* commitd_base, int64_t CB,
+                                                 const float* const* gammas_dev, int n_layers, float epsilon,
+                                                 const QsaShapes& s, bool pooled_fp16, int64_t max_cells_ref,
+                                                 const RopeScaling& scaling, int cap_runs, void* stream,
+                                                 bool pooled_fp8) {
+#else
 void native_qsa_indexer_append_steps_layers_meta(const BatchCommitMeta* cmeta, const SlotQsaPtrs* slot_qsa_table,
                                                  int n_slots, const float* dc_idx, int64_t qsa0, int64_t dc_rows,
                                                  const int32_t* commitd_base, int64_t CB,
                                                  const float* const* gammas_dev, int n_layers, float epsilon,
                                                  const QsaShapes& s, bool pooled_fp16, int64_t max_cells_ref,
                                                  const RopeScaling& scaling, int cap_runs, void* stream) {
+#endif
     if (n_layers <= 0 || cap_runs <= 0 || !cmeta || !slot_qsa_table || !gammas_dev) return;
     if (!stream || n_layers > QsaIndexerLayers::kMax || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         max_cells_ref < 1 || rope_scaling_invalid(scaling) != nullptr)
@@ -600,6 +751,23 @@ void native_qsa_indexer_append_steps_layers_meta(const BatchCommitMeta* cmeta, c
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+#ifdef STRATA_Q4_OPT
+    auto launch = [&](auto tag_tab, auto tag_fp16, auto tag_fp8) {
+        append_layers_meta_kernel<decltype(tag_tab)::value, decltype(tag_fp16)::value, decltype(tag_fp8)::value><<<dim3((unsigned) n_layers, (unsigned) cap_runs), THREADS, 0, st>>>(
+            cmeta, slot_qsa_table, n_slots, dc_idx, (long long) qsa0, (long long) dc_rows, commitd_base, (long long) CB,
+            gammas_dev, epsilon, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor,
+            mrope_table(), rt);
+    };
+    if (rt.cos != nullptr) {
+        if (pooled_fp8) launch(std::true_type{}, std::false_type{}, std::true_type{});
+        else if (pooled_fp16) launch(std::true_type{}, std::true_type{}, std::false_type{});
+        else launch(std::true_type{}, std::false_type{}, std::false_type{});
+    } else {
+        if (pooled_fp8) launch(std::false_type{}, std::false_type{}, std::true_type{});
+        else if (pooled_fp16) launch(std::false_type{}, std::true_type{}, std::false_type{});
+        else launch(std::false_type{}, std::false_type{}, std::false_type{});
+    }
+#else
     auto launch = [&](auto tag_tab, auto tag_fp16) {
         append_layers_meta_kernel<decltype(tag_tab)::value, decltype(tag_fp16)::value><<<dim3((unsigned) n_layers, (unsigned) cap_runs), THREADS, 0, st>>>(
             cmeta, slot_qsa_table, n_slots, dc_idx, (long long) qsa0, (long long) dc_rows, commitd_base, (long long) CB,
@@ -613,14 +781,22 @@ void native_qsa_indexer_append_steps_layers_meta(const BatchCommitMeta* cmeta, c
         if (pooled_fp16) launch(std::false_type{}, std::true_type{});
         else launch(std::false_type{}, std::false_type{});
     }
+#endif
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
+#ifdef STRATA_Q4_OPT
+void native_qsa_indexer_append_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const float* raw,
+                                         const int32_t* step_base, int step_stride, const float* gamma, float epsilon,
+                                         const QsaShapes& s, bool pooled_fp16, int64_t max_cells_ref,
+                                         const RopeScaling& scaling, void* stream, bool pooled_fp8) {
+#else
 void native_qsa_indexer_append_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const float* raw,
                                          const int32_t* step_base, int step_stride, const float* gamma, float epsilon,
                                          const QsaShapes& s, bool pooled_fp16, int64_t max_cells_ref,
                                          const RopeScaling& scaling, void* stream) {
+#endif
     if (!ctrl || !raw || !step_base || !gamma) return;
     if (!stream || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT || max_cells_ref < 1 ||
         rope_scaling_invalid(scaling) != nullptr)
@@ -630,6 +806,22 @@ void native_qsa_indexer_append_pair_ctrl(const PairChainCtrl* ctrl, int slot_mod
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const unsigned blocks = slot_mode == 0 ? 2u : 1u;
+#ifdef STRATA_Q4_OPT
+    auto launch = [&](auto tag_tab, auto tag_fp16, auto tag_fp8) {
+        append_pair_ctrl_kernel<decltype(tag_tab)::value, decltype(tag_fp16)::value, decltype(tag_fp8)::value><<<blocks, THREADS, 0, st>>>(
+            ctrl, slot_mode, raw, step_base, step_stride, gamma, epsilon, theta_scale, k.freq_scale,
+            k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+    };
+    if (rt.cos != nullptr) {
+        if (pooled_fp8) launch(std::true_type{}, std::false_type{}, std::true_type{});
+        else if (pooled_fp16) launch(std::true_type{}, std::true_type{}, std::false_type{});
+        else launch(std::true_type{}, std::false_type{}, std::false_type{});
+    } else {
+        if (pooled_fp8) launch(std::false_type{}, std::false_type{}, std::true_type{});
+        else if (pooled_fp16) launch(std::false_type{}, std::true_type{}, std::false_type{});
+        else launch(std::false_type{}, std::false_type{}, std::false_type{});
+    }
+#else
     auto launch = [&](auto tag_tab, auto tag_fp16) {
         append_pair_ctrl_kernel<decltype(tag_tab)::value, decltype(tag_fp16)::value><<<blocks, THREADS, 0, st>>>(
             ctrl, slot_mode, raw, step_base, step_stride, gamma, epsilon, theta_scale, k.freq_scale,
@@ -642,6 +834,7 @@ void native_qsa_indexer_append_pair_ctrl(const PairChainCtrl* ctrl, int slot_mod
         if (pooled_fp16) launch(std::false_type{}, std::true_type{});
         else launch(std::false_type{}, std::false_type{});
     }
+#endif
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -691,12 +884,15 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
         throw std::invalid_argument("native QSA indexer (layers): bad geometry, layer count or parameters");
     for (int i = 0; i < n_layers; ++i) {   // the per-layer append's span checks, layer by layer
         const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
+#ifdef STRATA_Q4_OPT
+        const std::size_t p_eb = layers.pooled_fp8 ? 1 : (layers.pooled_fp16 ? 2 : 4);
+        const Span spans[] = {{raw0 + (std::size_t) i * (std::size_t) raw_stride, std::size_t(n_steps)*D*4},
+            {relative_pos_device,pos_span},{layers.gamma[i],D*4},{layers.tail[i],(R-1)*D*4},{layers.dead[i],D*4},
+            {layers.pooled[i], layers.page_table != nullptr ? std::size_t(D)*p_eb : std::size_t(max_cells/R+1)*D*p_eb},{layers.block_pos[i],4}};
+#else
         const std::size_t p_eb = layers.pooled_fp16 ? 2 : 4;
         const Span spans[] = {{raw0 + (std::size_t) i * (std::size_t) raw_stride, std::size_t(n_steps)*D*4},
             {relative_pos_device,pos_span},{layers.gamma[i],D*4},{layers.tail[i],(R-1)*D*4},{layers.dead[i],D*4},
-#ifdef STRATA_Q4_OPT
-            {layers.pooled[i], layers.page_table != nullptr ? std::size_t(D)*p_eb : std::size_t(max_cells/R+1)*D*p_eb},{layers.block_pos[i],4}};
-#else
             {layers.pooled[i],std::size_t(max_cells/R+1)*D*p_eb},{layers.block_pos[i],4}};
 #endif
         for (const auto& span : spans) validate(span);
@@ -707,6 +903,23 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+#ifdef STRATA_Q4_OPT
+    auto launch_layers = [&](auto tag_tab, auto tag_fp16, auto tag_fp8) {
+        append_layers<decltype(tag_tab)::value, decltype(tag_fp16)::value, decltype(tag_fp8)::value><<<n_layers, THREADS, 0, st>>>(
+            raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
+            pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+            k.attn_factor, mrope_table(), rt);
+    };
+    if (rt.cos != nullptr) {
+        if (layers.pooled_fp8) launch_layers(std::true_type{}, std::false_type{}, std::true_type{});
+        else if (layers.pooled_fp16) launch_layers(std::true_type{}, std::true_type{}, std::false_type{});
+        else launch_layers(std::true_type{}, std::false_type{}, std::false_type{});
+    } else {
+        if (layers.pooled_fp8) launch_layers(std::false_type{}, std::false_type{}, std::true_type{});
+        else if (layers.pooled_fp16) launch_layers(std::false_type{}, std::true_type{}, std::false_type{});
+        else launch_layers(std::false_type{}, std::false_type{}, std::false_type{});
+    }
+#else
     auto launch_layers = [&](auto tag_tab, auto tag_fp16) {
         append_layers<decltype(tag_tab)::value, decltype(tag_fp16)::value><<<n_layers, THREADS, 0, st>>>(
             raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
@@ -720,6 +933,7 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
         if (layers.pooled_fp16) launch_layers(std::false_type{}, std::true_type{});
         else launch_layers(std::false_type{}, std::false_type{});
     }
+#endif
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -753,18 +967,24 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const int32_t* pt = b.pooled_page_table;
     if (p0 == 0) {
         if (rt.cos != nullptr) {
-            if (b.pooled_fp16)
-                append_first<true, true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+            if (b.pooled_fp8)
+                append_first<true, false, true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+                                                                fsf, cl, ch, ef, ms, mtab, rt, pt);
+            else if (b.pooled_fp16)
+                append_first<true, true, false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                                 fsf, cl, ch, ef, ms, mtab, rt, pt);
             else
-                append_first<true, false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+                append_first<true, false, false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                                  fsf, cl, ch, ef, ms, mtab, rt, pt);
         } else {
-            if (b.pooled_fp16)
-                append_first<false, true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+            if (b.pooled_fp8)
+                append_first<false, false, true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+                                                                 fsf, cl, ch, ef, ms, mtab, rt, pt);
+            else if (b.pooled_fp16)
+                append_first<false, true, false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                                  fsf, cl, ch, ef, ms, mtab, rt, pt);
             else
-                append_first<false, false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+                append_first<false, false, false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
                                                                   fsf, cl, ch, ef, ms, mtab, rt, pt);
         }
     }
@@ -772,18 +992,24 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;
     if (hi >= first) {
         if (rt.cos != nullptr) {
-            if (b.pooled_fp16)
-                append_blocks<true, true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+            if (b.pooled_fp8)
+                append_blocks<true, false, true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+                    b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, pt);
+            else if (b.pooled_fp16)
+                append_blocks<true, true, false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
                     b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, pt);
             else
-                append_blocks<true, false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+                append_blocks<true, false, false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
                     b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, pt);
         } else {
-            if (b.pooled_fp16)
-                append_blocks<false, true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+            if (b.pooled_fp8)
+                append_blocks<false, false, true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+                    b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, pt);
+            else if (b.pooled_fp16)
+                append_blocks<false, true, false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
                     b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, pt);
             else
-                append_blocks<false, false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
+                append_blocks<false, false, false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
                     b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, pt);
         }
     }
@@ -837,6 +1063,14 @@ void copy_f32_to_f16(const float* src, void* dst, int64_t n, void* stream) {
     copy_f32_to_f16_kernel<<<blocks, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         src, static_cast<__half*>(dst), n);
 }
+#ifdef STRATA_Q4_OPT
+void copy_f32_to_f8(const float* src, void* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const int blocks = (int) ((n + 127) / 128);
+    copy_f32_to_f8_kernel<<<blocks, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        src, static_cast<uint8_t*>(dst), n);
+}
+#endif
 
 void native_qsa_tree_intra_block_scores(const float* idx_tail, const float* idx_raw, const float* gamma,
                                         float epsilon, const float* q_idx, const int32_t* step_in,

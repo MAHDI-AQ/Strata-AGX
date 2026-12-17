@@ -33,6 +33,10 @@ struct QsaScoreRows {
     const float* dead[8] = {};
     int n = 0;
     bool pooled_fp16 = false;
+#ifdef STRATA_Q4_OPT
+    bool pooled_fp8 = false;
+    bool defer_uncomm = false;
+#endif
 };
 #ifdef STRATA_Q4_OPT
 inline constexpr int kScoreRowsPagedMax = 8;
@@ -42,6 +46,9 @@ struct QsaScoreRowsPaged {
     const int32_t* page_table[kScoreRowsPagedMax] = {};
     int n = 0;
     bool pooled_fp16 = false;
+    bool pooled_fp8 = false;
+    bool defer_uncomm = false;
+    uint8_t run_head[kScoreRowsPagedMax] = {};
 };
 void qsa_block_scores_rows_paged(const QsaScoreRowsPaged& rows, const float* q_idx, const int32_t* steps, int64_t nq,
                                  int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
@@ -78,7 +85,8 @@ inline void qsa_block_scores_window(int begin, int end, Keys keys, const float* 
 #ifdef STRATA_Q4_OPT
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
-                      int64_t active_blocks = -1, bool pooled_fp16 = false, const int32_t* page_table = nullptr);
+                      int64_t active_blocks = -1, bool pooled_fp16 = false, const int32_t* page_table = nullptr,
+                      bool pooled_fp8 = false, bool defer_uncomm = false);
 #else
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
@@ -89,9 +97,15 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
 /// qsa_block_scores for `nq` queries of different slots, query i scoring its own slot's keys (pooled[i], dead[i]; host
 /// arrays of device pointers): one launch whose blocks each compute exactly what the single-query call computes.
 /// False (nothing launched) where that call would run another kernel (nq > 8, STRATA_SCORES_MULTI=0): loop instead.
+#ifdef STRATA_Q4_OPT
+bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
+                            const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
+                            void* stream, bool pooled_fp16 = false, bool pooled_fp8 = false);
+#else
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                             void* stream, bool pooled_fp16 = false);
+#endif
 
 /// Slot-grouped block scores: contiguous queries of the same slot share one read of that slot's
 /// `pooled`/`dead` keys across all `ntok[g]` rows in a single launch (`grid = (256, ng)`), bitwise identical to
@@ -112,17 +126,29 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
 /// queries in registers and the four heads reduce-scattered (six shuffles instead of twenty a block and query).
 /// qsa_block_scores takes it with STRATA_QSA_ROWS=1; false (nothing launched) above 4 queries or on another geometry.
 /// For qsa_rows_bench's parity and timing it is callable on its own.
+#ifdef STRATA_Q4_OPT
+bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                           bool pooled_fp16 = false, bool pooled_fp8 = false);
+#else
 bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
                            bool pooled_fp16 = false);
+#endif
 
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
 /// On AMD it is the gfx12 (RDNA4) WMMA kernel (a three-way bf16 split, six products); false on any other AMD target.
 /// On CUDA below sm_80 (no TF32 tensor cores) it is an FP32 tiled kernel, also not bitwise, and only with STRATA_SELECT_SIMT=1 (otherwise false).
+#ifdef STRATA_Q4_OPT
+bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                         bool pooled_fp16 = false, bool pooled_fp8 = false);
+#else
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
                          bool pooled_fp16 = false);
+#endif
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -156,7 +182,8 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
 #ifdef STRATA_Q4_OPT
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
-                           bool pooled_fp16 = false, const int32_t* page_table = nullptr);
+                           bool pooled_fp16 = false, const int32_t* page_table = nullptr, bool pooled_fp8 = false,
+                           bool defer_uncomm = false);
 #else
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
@@ -180,12 +207,21 @@ bool qsa_two_pass_check_on();       ///< STRATA_SELECT_TWO_PASS_CHECK=1, read on
 int64_t qsa_two_pass_min_blocks();  ///< STRATA_SELECT_TWO_PASS_MIN (blocks), read once; default two_pass::kMinBlocksDefault
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks);
 /// Once per layer and chunk, after the indexer appends and before the calls: the norms of the pooled keys [0, n_blocks).
+#ifdef STRATA_Q4_OPT
+bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
+                       uint64_t scratch_bytes, void* stream, bool pooled_fp16 = false, bool pooled_fp8 = false);
+bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                               int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
+                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
+                               bool pooled_fp16 = false, bool pooled_fp8 = false);
+#else
 bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
                        uint64_t scratch_bytes, void* stream, bool pooled_fp16 = false);
 bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
                                void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
                                bool pooled_fp16 = false);
+#endif
 /// STRATA_SELECT_TWO_PASS_CHECK: right after a two-pass call and its qsa_block_topk, against today's row and ids for
 /// the same queries (ref_scores from qsa_block_scores_tc, ref_ids from qsa_block_topk on them): counts the queries
 /// whose ids differ, the scored-again blocks whose score is not today's bit for bit, and the kept blocks whose
@@ -201,19 +237,54 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream);
 bool qsa_paged_tc_on();
 /// Bytes needed (256-byte aligned) to materialize `n_blocks` paged pooled indexer keys plus one zero-padded
 /// tail row (`n_blocks + 1` rows) in existing contiguous prefill scratch (0 B persistent VRAM).
-uint64_t qsa_gather_paged_pooled_bytes(int64_t n_blocks, bool pooled_fp16);
+uint64_t qsa_gather_paged_pooled_bytes(int64_t n_blocks, bool pooled_fp16, bool pooled_fp8 = false);
 /// Gathers logical blocks `[0, n_blocks)` via `page_table` into contiguous `dst` (writing 0 where
 /// `page_table[b] < 0` and zero-filling row `n_blocks` so kernels loading `b < reach` never read OOB).
 /// False (nothing launched) on unsupported geometry, insufficient `dst_bytes`, or invalid alignment.
 bool qsa_gather_paged_pooled(const float* pooled, const int32_t* page_table, int64_t n_blocks,
                              const QsaShapes& s, void* dst, uint64_t dst_bytes, void* stream,
-                             bool pooled_fp16 = false);
+                             bool pooled_fp16 = false, bool pooled_fp8 = false);
 #endif
 
 #ifdef STRATA_Q4_OPT
 void qsa_block_scores_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,
                            const int32_t* steps, int64_t cap_S, int cap_runs, int64_t max_blocks, const QsaShapes& s,
-                           float* scores, void* stream, bool pooled_fp16, bool pooled_paged = false);
+                           float* scores, void* stream, bool pooled_fp16, bool pooled_paged = false,
+                           bool pooled_fp8 = false, bool defer_uncomm = false, bool shared_prefix_dedup = false);
+
+/// STRATA_QSA_TOPK_GVR=1: Temporal Exact Top-K ("Guess-Verify-Refine") with 64-bit deterministic
+/// composite keys `(order_key(score) << 32) | ~block_idx`, bit-identical `__fmaf_rn` contraction across
+/// guess/scan/fallback passes, automatic zero-sync exact fallback, and native composability with
+/// STRATA_QSA_IDX_FP8=1 (including defer_uncomm verify causality) and STRATA_QSA_SHARED_PREFIX_DEDUP=1.
+inline constexpr int kGvrGuessK = 520;
+inline constexpr int kGvrCandCap = 4096;
+inline constexpr int kGvrMaxQ = 64;
+
+struct alignas(16) GvrHeader {
+    uint64_t t_guess[kGvrMaxQ];
+    int32_t  cand_count[kGvrMaxQ];
+    int32_t  fallback[kGvrMaxQ + 1];
+};
+
+/// Standalone exact GVR selection for `nq <= kGvrMaxQ` queries of one sequence (linear or paged).
+/// `cand_k64` must hold `nq * kGvrCandCap` uint64_t entries (may alias `scores_fallback` when
+/// `max_blocks * sizeof(float) >= kGvrCandCap * sizeof(uint64_t)` since phases are stream-disjoint).
+/// `prev_blocks` holds `kGvrGuessK` int32_t block IDs per slot (stride `prev_stride`: 0 = shared across run,
+/// written by qi == 0; or `kGvrGuessK` = per-query).
+void qsa_gvr_select(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                    int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids, GvrHeader* hdr,
+                    uint64_t* cand_k64, float* scores_fallback, int32_t* prev_blocks, int prev_stride,
+                    void* stream, bool pooled_fp16 = false, const int32_t* page_table = nullptr,
+                    bool pooled_fp8 = false, bool defer_uncomm = false);
+
+/// CUDA-graph-capturable BatchStepMeta exact GVR selection (composes with shared-prefix dedup when
+/// `shared_prefix_dedup == true` and `meta->n_prefix_groups > 0`, and uncommitted-block causality when `defer_uncomm == true`).
+void qsa_gvr_select_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,
+                         const int32_t* steps, int64_t cap_S, int cap_runs, int64_t max_blocks, int64_t cap,
+                         const QsaShapes& s, int32_t* ids, GvrHeader* hdr, uint64_t* cand_k64,
+                         float* scores_fallback, int32_t* prev_blocks_table, void* stream,
+                         bool pooled_fp16 = false, bool pooled_paged = false, bool pooled_fp8 = false,
+                         bool defer_uncomm = false, bool shared_prefix_dedup = false);
 #else
 void qsa_block_scores_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* q_idx,
                            const int32_t* steps, int64_t cap_S, int cap_runs, int64_t max_blocks, const QsaShapes& s,

@@ -160,6 +160,9 @@ struct ConversationKvPrefixLayout {
     int format = 0, heads = 0, head_dim = 0, idx_dim = 0;
     bool index = false;
     bool idx_fp16 = false;   ///< pooled index rows are __half (STRATA_QSA_IDX_FP16): 2 B/elem, not 4
+#ifdef STRATA_Q4_OPT
+    bool idx_fp8 = false;    ///< pooled index rows are FP8 E4M3 (STRATA_QSA_IDX_FP8): 1 B/elem, not 2/4
+#endif
     int64_t unchanged_tokens = 0;
 };
 
@@ -183,7 +186,11 @@ inline bool conversation_kv_prefix_holds(const ConversationKv& image, const Conv
     for (size_t i = 0; i < dst.size(); ++i) {
         const size_t keep = i == 4
             ? (nl.index && nl.idx_block > 0
+#ifdef STRATA_Q4_OPT
+                   ? size_t(nl.unchanged_tokens / nl.idx_block) * size_t(nl.idx_dim) * (nl.idx_fp8 ? 1 : (nl.idx_fp16 ? 2 : 4))
+#else
                    ? size_t(nl.unchanged_tokens / nl.idx_block) * size_t(nl.idx_dim) * (nl.idx_fp16 ? 2 : 4)
+#endif
                    : 0)
             : (nl.cells ? (nl.sizes[i] / size_t(nl.cells)) * size_t(nl.whole_cells) : 0);
         if (keep > dst[i]->size()) {

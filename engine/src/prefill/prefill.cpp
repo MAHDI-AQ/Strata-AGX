@@ -8541,7 +8541,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // the indexer appends, token by token; then scores + selection for many queries at once:
                     // a query reads completed blocks (final once completed) and `dead` for its own tail block
 #ifdef STRATA_Q4_OPT
-                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_fp16, st.shared_kv ? st.page_table : nullptr};
+                    const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_fp16, st.shared_kv ? st.page_table : nullptr, st.idx_pooled_fp8};
 #else
                     const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_fp16};
 #endif
@@ -8599,10 +8599,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     void* tp_scratch = m.attn;
                     uint64_t tp_scratch_bytes = tp_bytes;
                     if (idx_pt != nullptr && !old_sel_layer && paged_tc_on && tp_nbid >= 0 && tp_nbid < m.max_blocks) {
-                        const uint64_t gbytes = strata::kernels::qsa_gather_paged_pooled_bytes(tp_nbid, st.idx_pooled_fp16);
+                        const uint64_t gbytes = strata::kernels::qsa_gather_paged_pooled_bytes(tp_nbid, st.idx_pooled_fp16, st.idx_pooled_fp8);
                         if (gbytes > 0 && gbytes <= tp_bytes &&
                             strata::kernels::qsa_gather_paged_pooled(st.idx_pooled, idx_pt, tp_nbid, s,
-                                                                     m.attn, gbytes, m.cs, st.idx_pooled_fp16)) {
+                                                                     m.attn, gbytes, m.cs, st.idx_pooled_fp16, st.idx_pooled_fp8)) {
                             pooled_use = reinterpret_cast<const float*>(m.attn);
                             idx_pt_use = nullptr;
                             tp_scratch = reinterpret_cast<uint8_t*>(m.attn) + gbytes;
@@ -8611,7 +8611,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     const bool tp_ok = !idx_pt_use && !old_sel_layer && tp_on && tp_nbid + 1 >= tp_min &&
                                        strata::kernels::qsa_two_pass_keys(pooled_use, tp_nbid, m.sel_batch, m.max_blocks,
-                                                                          tp_scratch, tp_scratch_bytes, m.cs, st.idx_pooled_fp16);
+                                                                          tp_scratch, tp_scratch_bytes, m.cs, st.idx_pooled_fp16, st.idx_pooled_fp8);
 #else
                     const bool tp_ok = tp_on && tp_nbid + 1 >= tp_min &&
                                        strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks,
@@ -8641,13 +8641,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                   strata::kernels::qsa_block_scores_two_pass(pooled_use, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.sel_batch, m.max_blocks, s,
                                                                              m.sel_scores, tp_scratch, tp_scratch_bytes, m.cs, active,
-                                                                             st.idx_pooled_fp16);
+                                                                             st.idx_pooled_fp16, st.idx_pooled_fp8);
 #endif
                         if (!tp_call && (idx_pt_use || old_sel || !strata::kernels::qsa_block_scores_tc(pooled_use, st.idx_dead, m.q_idx + t0 * kIdxQW,
                                                                              steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                             m.cs, active, st.idx_pooled_fp16)))
+                                                                             m.cs, active, st.idx_pooled_fp16, st.idx_pooled_fp8)))
                             strata::kernels::qsa_block_scores(pooled_use, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                              m.max_blocks, s, m.sel_scores, m.cs, active, st.idx_pooled_fp16, idx_pt_use);
+                                                              m.max_blocks, s, m.sel_scores, m.cs, active, st.idx_pooled_fp16, idx_pt_use, st.idx_pooled_fp8);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs, active);
 #else
@@ -8723,7 +8723,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
 #ifdef STRATA_Q4_OPT
                             if (!strata::kernels::qsa_block_scores_tc(pooled_use, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
-                                                                      m.max_blocks, s, ref_sc, m.cs, active, st.idx_pooled_fp16)) {
+                                                                      m.max_blocks, s, ref_sc, m.cs, active, st.idx_pooled_fp16,
+                                                                      st.idx_pooled_fp8)) {
 #else
                             if (!strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * kIdxQW, steps0, nb,
                                                                       m.max_blocks, s, ref_sc, m.cs, active, st.idx_pooled_fp16)) {
@@ -8773,7 +8774,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // design's last question). Every query is selected again from the pooled keys and `dead` rounded
                     // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
                     // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
+#ifdef STRATA_Q4_OPT
+                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk && !st.idx_pooled_fp16 && !st.idx_pooled_fp8) {
+#else
                     if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk && !st.idx_pooled_fp16) {
+#endif
                         static float *pooled16 = nullptr, *dead16 = nullptr;
                         static int32_t* ids16 = nullptr;
                         static double shared = 0, cells = 0;
@@ -16744,7 +16749,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #ifdef STRATA_Q4_OPT
                             const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled,
                                                                        st.idx_block_pos, st.idx_pooled_fp16,
-                                                                       st.shared_kv ? st.page_table : nullptr};
+                                                                       st.shared_kv ? st.page_table : nullptr,
+                                                                       st.idx_pooled_fp8};
 #else
                             const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled,
                                                                        st.idx_block_pos, st.idx_pooled_fp16};
@@ -16779,10 +16785,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                                                strata::kernels::kStepNBid)] : 0;
                             const uint64_t attn_rem_b = (m.T > t0) ? (uint64_t) (m.T - t0) * ZV * sizeof(float) : 0u;
                             if (idx_pt_m != nullptr && !old_sel_lm_m && paged_tc_on_m && lm_nbid_m >= 0 && lm_nbid_m < m.max_blocks) {
-                                const uint64_t gbytes = strata::kernels::qsa_gather_paged_pooled_bytes(lm_nbid_m, st.idx_pooled_fp16);
+                                const uint64_t gbytes = strata::kernels::qsa_gather_paged_pooled_bytes(lm_nbid_m, st.idx_pooled_fp16, st.idx_pooled_fp8);
                                 if (gbytes > 0 && gbytes <= attn_rem_b &&
                                     strata::kernels::qsa_gather_paged_pooled(st.idx_pooled, idx_pt_m, lm_nbid_m, s,
-                                                                             attn_c, gbytes, cs, st.idx_pooled_fp16)) {
+                                                                             attn_c, gbytes, cs, st.idx_pooled_fp16, st.idx_pooled_fp8)) {
                                     pooled_use_m = attn_c;
                                     idx_pt_use_m = nullptr;
                                 }
@@ -16800,10 +16806,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #ifdef STRATA_Q4_OPT
                                 if (idx_pt_use_m || old_sel || !strata::kernels::qsa_block_scores_tc(
                                                    pooled_use_m, st.idx_dead, q_idx_c + q0 * 512, steps0, nb,
-                                                   m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16))
+                                                   m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16, st.idx_pooled_fp8))
                                     strata::kernels::qsa_block_scores(pooled_use_m, st.idx_dead, q_idx_c + q0 * 512,
                                                                       steps0, nb, m.max_blocks, s, m.sel_scores, cs,
-                                                                      active, st.idx_pooled_fp16, idx_pt_use_m);
+                                                                      active, st.idx_pooled_fp16, idx_pt_use_m, st.idx_pooled_fp8);
 #else
                                 if (old_sel || !strata::kernels::qsa_block_scores_tc(
                                                    st.idx_pooled, st.idx_dead, q_idx_c + q0 * 512, steps0, nb,
@@ -17750,7 +17756,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), cs);
                         }
 #ifdef STRATA_Q4_OPT
-                        const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_fp16, st.shared_kv ? st.page_table : nullptr};
+                        const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_fp16, st.shared_kv ? st.page_table : nullptr, st.idx_pooled_fp8};
 #else
                         const strata::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_pooled_fp16};
 #endif
@@ -17781,10 +17787,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                                                            strata::kernels::kStepNBid)] : 0;
                         const uint64_t attn_bytes_s = (uint64_t) m.T * ZV * sizeof(float);
                         if (idx_pt_s != nullptr && !old_sel_lm_s && paged_tc_on_s && lm_nbid_s >= 0 && lm_nbid_s < m.max_blocks) {
-                            const uint64_t gbytes = strata::kernels::qsa_gather_paged_pooled_bytes(lm_nbid_s, st.idx_pooled_fp16);
+                            const uint64_t gbytes = strata::kernels::qsa_gather_paged_pooled_bytes(lm_nbid_s, st.idx_pooled_fp16, st.idx_pooled_fp8);
                             if (gbytes > 0 && gbytes <= attn_bytes_s &&
                                 strata::kernels::qsa_gather_paged_pooled(st.idx_pooled, idx_pt_s, lm_nbid_s, s,
-                                                                         m.attn, gbytes, cs, st.idx_pooled_fp16)) {
+                                                                         m.attn, gbytes, cs, st.idx_pooled_fp16, st.idx_pooled_fp8)) {
                                 pooled_use_s = m.attn;
                                 idx_pt_use_s = nullptr;
                             }
@@ -17800,9 +17806,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #ifdef STRATA_Q4_OPT
                             if (idx_pt_use_s || old_sel || !strata::kernels::qsa_block_scores_tc(pooled_use_s, st.idx_dead, m.q_idx + q0 * 512,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                                 cs, active, st.idx_pooled_fp16))
+                                                                                 cs, active, st.idx_pooled_fp16, st.idx_pooled_fp8))
                                 strata::kernels::qsa_block_scores(pooled_use_s, st.idx_dead, m.q_idx + q0 * 512, steps0, nb,
-                                                                  m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16, idx_pt_use_s);
+                                                                  m.max_blocks, s, m.sel_scores, cs, active, st.idx_pooled_fp16, idx_pt_use_s, st.idx_pooled_fp8);
 #else
                             if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + q0 * 512,
                                                                                  steps0, nb, m.max_blocks, s, m.sel_scores,

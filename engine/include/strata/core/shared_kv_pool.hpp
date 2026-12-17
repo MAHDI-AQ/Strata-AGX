@@ -25,6 +25,11 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#ifdef STRATA_Q4_OPT
+namespace strata::kernels {
+struct BatchStepMeta;
+}  // namespace strata::kernels
+#endif
 
 namespace strata::core {
 
@@ -81,6 +86,9 @@ struct SharedKvArena {
     int kv_format = strata::kernels::kKvInt8;
     bool kv_rot = false;
     bool idx_pooled_fp16 = false;
+#ifdef STRATA_Q4_OPT
+    bool idx_pooled_fp8 = false;
+#endif
     int64_t n_qsa_layers = 0;
     int64_t qsa_ord0 = 0;
     int64_t total_pages = 0;
@@ -99,6 +107,17 @@ struct SharedKvArena {
 
     std::mutex mu;
     SharedKvPageCore core;
+#ifdef STRATA_Q4_OPT
+    // STRATA_QSA_SHARED_PREFIX_DEDUP=1: tiny epoch-keyed cache of verified shared prefix lengths.
+    struct PrefixLenCacheEntry {
+        uint64_t sig = 0;
+        int64_t len = 0;
+    };
+    static constexpr size_t kPrefixLenCacheSize = 16;
+    PrefixLenCacheEntry prefix_len_cache[kPrefixLenCacheSize]{};
+    size_t prefix_len_cache_next = 0;
+    uint64_t prefix_cache_epoch = 1;
+#endif
 
     SharedKvArena() = default;
     SharedKvArena(const SharedKvArena&) = delete;
@@ -119,6 +138,13 @@ struct SharedKvBinding {
     int32_t* dev_page_table = nullptr;   // owned by SessionState arena (fixed address)
     int64_t max_pages = 0;
     int64_t active_pages = 0;
+#ifdef STRATA_Q4_OPT
+    // Complete immutable shared prefix pages [0, cow_safe_prefix_pages), strictly
+    // floored on share_prefix/tier0_attach and clamped on prepare_write/release_from so partial CoW
+    // split boundary pages are NEVER included in cross-slot shared-prefix indexer dedup.
+    int64_t cow_safe_prefix_pages = 0;
+    uint64_t pt_epoch = 1;
+#endif
 
     SharedKvBinding() = default;
     SharedKvBinding(const SharedKvBinding&) = delete;
@@ -319,9 +345,16 @@ private:
 
 /// Allocate a SharedKvArena on `device` for `n_qsa_layers` layers holding `total_cells` pooled cells
 /// and co-paged `idx_pooled` (FP16 256 B/page when `idx_pooled_fp16` is true, else FP32 512 B/page).
+#ifdef STRATA_Q4_OPT
+std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
+                                                      int64_t total_cells, int kv_format, bool kv_rot,
+                                                      bool idx_pooled_fp16, int device, std::string& err,
+                                                      bool idx_pooled_fp8 = false);
+#else
 std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
                                                       int64_t total_cells, int kv_format, bool kv_rot,
                                                       bool idx_pooled_fp16, int device, std::string& err);
+#endif
 /// Overload compatible with upstream 7-arg callers (defaults co-paged idx_pooled to FP32).
 std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
                                                       int64_t total_cells, int kv_format, bool kv_rot, int device,
@@ -360,6 +393,14 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
 /// Returns the physical page ID mapped at `logical_page` iff it is mapped and exclusively owned
 /// (refcount == 1), else -1. Never returns a CoW-shared page so callers cannot mutate sibling slots.
 int32_t shared_kv_exclusive_phys_page(const SharedKvBinding& b, int64_t logical_page);
+
+/// Populates BatchStepMeta::n_prefix_groups, pgrp_*, and row_shared_blocks for active runs sharing
+/// immutable complete physical pages in the same SharedKvArena (refcount >= group_size), strictly
+/// excluding partial CoW split boundary pages and uncommitted verify pages.
+void shared_kv_fill_prefix_dedup_meta(const std::vector<SessionState*>& slots,
+                                      const int64_t* row_pos,
+                                      strata::kernels::BatchStepMeta& m,
+                                      int64_t min_blocks = 64);
 #endif
 
 /// Zero unused sub-page KV tail cells [L % page_size .. page_size) on logical page `L / page_size`

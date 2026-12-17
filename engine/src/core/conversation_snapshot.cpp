@@ -76,7 +76,11 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
+#ifdef STRATA_Q4_OPT
+        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, st.idx_pooled_fp8 ? sizeof(uint8_t) : (st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float))})) {
+#else
         !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float)})) {
+#endif
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -363,7 +367,11 @@ size_t slot_part_capacity_bytes(const QsaState& st, const ModelGeometry& g, cons
     }
     if (part == 4) {
         if (st.idx_pooled_rows <= 0 || g.idx_key_dim <= 0) return 0;
+#ifdef STRATA_Q4_OPT
+        const uint64_t elem = st.idx_pooled_fp8 ? sizeof(uint8_t) : (st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float));
+#else
         const uint64_t elem = st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float);
+#endif
         return conversation_detail::product(out, {(uint64_t) st.idx_pooled_rows, (uint64_t) g.idx_key_dim, elem}) ? out : 0;
     }
     return 0;
@@ -1162,6 +1170,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         nl.format = l.format; nl.heads = g.n_head_kv; nl.head_dim = g.head_dim; nl.idx_dim = g.idx_key_dim;
         nl.index = index; nl.unchanged_tokens = unchanged_tokens;
         nl.idx_fp16 = st.idx_pooled_fp16;
+#ifdef STRATA_Q4_OPT
+        nl.idx_fp8 = st.idx_pooled_fp8;
+#endif
         std::string why;
         if (!conversation_kv_prefix_holds(image, nl, why)) {
             unchanged_tokens = 0; whole_cells = 0;
@@ -1191,7 +1202,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         image.dev_tag = (a.slot != nullptr && a.slot->dev == arena_dev) ? vram_kv().next_tag++ : 0;
         const int64_t n_pages = l.cells / l.page_size;
         const int64_t n_idx_pages = std::min<int64_t>(l.pooled_rows, n_pages);
+#ifdef STRATA_Q4_OPT
+        const size_t row_bytes = (size_t) g.idx_key_dim * (st.idx_pooled_fp8 ? sizeof(uint8_t) : (st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float)));
+#else
         const size_t row_bytes = (size_t) g.idx_key_dim * (st.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float));
+#endif
         const size_t idx_saved_bytes = (size_t) n_idx_pages * row_bytes;
         SharedKvPinnedD2hBatch d2h_batch(arena_dev);
         for (size_t i = 0; i < 5; ++i) {
@@ -1294,7 +1309,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
+#ifdef STRATA_Q4_OPT
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * (st.idx_pooled_fp8 ? 1 : (st.idx_pooled_fp16 ? 2 : 4)) : 0)
+#else
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * (st.idx_pooled_fp16 ? 2 : 4) : 0)
+#endif
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (fast_host && i < 4) {
@@ -1483,6 +1502,9 @@ bool conversation_kv_prefix_reusable(const ConversationKv& image, const QsaState
     nl.format = l.format; nl.heads = g.n_head_kv; nl.head_dim = g.head_dim; nl.idx_dim = g.idx_key_dim;
     nl.index = index; nl.unchanged_tokens = unchanged_tokens;
     nl.idx_fp16 = st.idx_pooled_fp16;
+#ifdef STRATA_Q4_OPT
+    nl.idx_fp8 = st.idx_pooled_fp8;
+#endif
     return conversation_kv_prefix_holds(image, nl, why);
 }
 
@@ -1601,7 +1623,11 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             if (!layout(from, g, f_tok_floor, index, l0, error)) return false;
             if (index && f_tok_floor > 0) {
                 const int64_t p_block = f_tok_floor / s.idx_block;
+#ifdef STRATA_Q4_OPT
+                l0.pooled = (uint64_t) p_block * (uint64_t) g.idx_key_dim * (from.idx_pooled_fp8 ? sizeof(uint8_t) : (from.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float)));
+#else
                 l0.pooled = (uint64_t) p_block * (uint64_t) g.idx_key_dim * (from.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float));
+#endif
             }
         }
     }
@@ -2440,7 +2466,11 @@ bool save_single_pinned_layer(ConversationKv& image, const SharedKvBasePin& pin,
     const std::array<ConversationBuffer*, 5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const int64_t n_pages = l.cells / l.page_size;
     const int64_t n_idx_pages = std::min<int64_t>(l.pooled_rows, n_pages);
+#ifdef STRATA_Q4_OPT
+    const size_t row_bytes = (size_t) g.idx_key_dim * (st_meta.idx_pooled_fp8 ? sizeof(uint8_t) : (st_meta.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float)));
+#else
     const size_t row_bytes = (size_t) g.idx_key_dim * (st_meta.idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float));
+#endif
     const size_t idx_saved_bytes = (size_t) n_idx_pages * row_bytes;
 
     for (size_t i = 0; i < 5; ++i) {

@@ -944,6 +944,15 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
 #else
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
 #endif
+#ifdef STRATA_Q4_OPT
+            if (st.idx_pooled_fp8) {
+                uint8_t* dst8 = reinterpret_cast<uint8_t*>(st.idx_pooled) + row * (size_t) g.idx_key_dim;
+                cudaStream_t pst = nullptr;
+                if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
+                strata::kernels::copy_f32_to_f8(st.idx_dead, dst8, g.idx_key_dim, pst);
+                if (!pool_opt && cudaStreamSynchronize(pst) != cudaSuccess) return fail(error, "idx_fp8 dead copy sync failed");
+            } else
+#endif
             if (st.idx_pooled_fp16) {
                 uint16_t* dst16 = reinterpret_cast<uint16_t*>(st.idx_pooled) + row * (size_t) g.idx_key_dim;
                 if (pool_opt && c.dead_fp16.size() == n_qsa * (size_t) g.idx_key_dim) {
@@ -1054,6 +1063,15 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             const size_t row = b.shared_kv ? (size_t) skv_phys : logical_row;
 #else
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+#endif
+#ifdef STRATA_Q4_OPT
+            if (b.idx_pooled_fp8) {
+                uint8_t* dst8 = reinterpret_cast<uint8_t*>(b.idx_pooled) + row * (size_t) g.idx_key_dim;
+                cudaStream_t pst = nullptr;
+                if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
+                strata::kernels::copy_f32_to_f8(a.idx_dead, dst8, g.idx_key_dim, pst);
+                if (!queued && !sync(error)) return false;
+            } else
 #endif
             if (b.idx_pooled_fp16) {
                 uint16_t* dst16 = reinterpret_cast<uint16_t*>(b.idx_pooled) + row * (size_t) g.idx_key_dim;

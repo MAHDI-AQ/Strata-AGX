@@ -121,6 +121,26 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS)
   )
   strata_register_cuda_tier0_pair(qsa_tier0_oracle_and_split_test)
 
+  strata_add_cuda_tier0_exe(qsa_idx_fp8_parity
+    qsa/qsa_idx_fp8_parity.cu
+    strata_engine strata_core strata_kernels strata_kernels_cpu strata_artifact
+  )
+  target_sources(qsa_idx_fp8_parity PRIVATE "${CMAKE_CURRENT_LIST_DIR}/qsa/qsa_idx_fp8_snapshot_helper.cpp")
+  add_test(NAME qsa_idx_fp8_parity COMMAND qsa_idx_fp8_parity)
+  set_tests_properties(qsa_idx_fp8_parity PROPERTIES
+    ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+    LABELS "tier0;sanitizer"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120
+  )
+  add_test(NAME qsa_idx_fp8_parity_q32_tp COMMAND qsa_idx_fp8_parity)
+  set_tests_properties(qsa_idx_fp8_parity_q32_tp PROPERTIES
+    ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID;STRATA_QSA_IDX_FP8=1;STRATA_QWEN4_QSA_IDX_Q32=1;STRATA_SELECT_TWO_PASS=1;STRATA_QWEN4_QSA_TPSCORE_FP16_TC=1"
+    LABELS "tier0;sanitizer"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120
+  )
+
   strata_add_cuda_tier0_exe(mtp_stochastic_tvd_and_rollback_test
     mtp/mtp_stochastic_tvd_and_rollback_test.cu
     strata_spec strata_engine strata_core strata_kernels strata_kernels_cpu strata_artifact

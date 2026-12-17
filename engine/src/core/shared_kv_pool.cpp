@@ -5,6 +5,7 @@
 #include "strata/core/layer.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
+#include "strata/kernels/batch_meta.hpp"
 #endif
 #include "strata/core/session.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -272,9 +273,16 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
                                   /*idx_pooled_fp16=*/false, device, err);
 }
 
+#ifdef STRATA_Q4_OPT
+std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
+                                                      int64_t total_cells, int kv_format, bool kv_rot,
+                                                      bool idx_pooled_fp16, int device, std::string& err,
+                                                      bool idx_pooled_fp8) {
+#else
 std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, int64_t n_qsa_layers, int64_t qsa_ord0,
                                                       int64_t total_cells, int kv_format, bool kv_rot,
                                                       bool idx_pooled_fp16, int device, std::string& err) {
+#endif
     if (n_qsa_layers <= 0 || total_cells <= 0) {
         err = "shared_kv_pool: invalid layer count or cell capacity";
         return nullptr;
@@ -285,7 +293,12 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
     arena->device = device;
     arena->kv_format = kv_format;
     arena->kv_rot = kv_rot;
+#ifdef STRATA_Q4_OPT
+    arena->idx_pooled_fp8 = idx_pooled_fp8;
+    arena->idx_pooled_fp16 = idx_pooled_fp8 ? false : idx_pooled_fp16;
+#else
     arena->idx_pooled_fp16 = idx_pooled_fp16;
+#endif
     arena->n_qsa_layers = n_qsa_layers;
     arena->qsa_ord0 = qsa_ord0;
     arena->total_pages = total_pages;
@@ -299,7 +312,12 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
     const size_t q8_scales = page_rows * (size_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2;
     const size_t q4_bytes = page_rows * (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     const size_t f16_bytes = page_rows * (size_t) s.head_dim * 2;
+#ifdef STRATA_Q4_OPT
+    const size_t idx_bytes = (size_t) s.idx_dim * (arena->idx_pooled_fp8 ? sizeof(uint8_t)
+                                                  : (arena->idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float)));
+#else
     const size_t idx_bytes = (size_t) s.idx_dim * (idx_pooled_fp16 ? sizeof(uint16_t) : sizeof(float));
+#endif
 
     if (kv_format == strata::kernels::kKvHybrid) {
         arena->n_kv_arrays = 3;
@@ -414,6 +432,12 @@ void shared_kv_release_from(SharedKvBinding& b, int64_t first_logical_page, void
         std::lock_guard<std::mutex> lk(a.mu);
         old_active = b.active_pages;
         a.core.release_from(b.host_page_table, b.active_pages, first_logical_page);
+#ifdef STRATA_Q4_OPT
+        const int64_t lo_safe = first_logical_page < 0 ? 0 : first_logical_page;
+        if (lo_safe < b.cow_safe_prefix_pages) b.cow_safe_prefix_pages = lo_safe;
+        ++b.pt_epoch;
+        ++a.prefix_cache_epoch;
+#endif
     }
     // Clear released dev_page_table entries to -1 so any out-of-range paged read observes unmapped safely.
     const int64_t lo = first_logical_page < 0 ? 0 : first_logical_page;
@@ -456,6 +480,17 @@ bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens,
     {
         std::lock_guard<std::mutex> lk(a.mu);
         res = a.core.prepare_write(b.host_page_table, b.max_pages, b.active_pages, pos0, n_tokens, err);
+#ifdef STRATA_Q4_OPT
+        if (res.ok) {
+            const int64_t p0 = pos0 / a.page_size;
+            const bool clamped = (p0 < b.cow_safe_prefix_pages);
+            if (clamped) b.cow_safe_prefix_pages = p0;
+            if (clamped || !res.cow_copies.empty() || res.dirty_hi >= res.dirty_lo || !res.fresh_pages.empty()) {
+                ++b.pt_epoch;
+                if (clamped || !res.cow_copies.empty()) ++a.prefix_cache_epoch;
+            }
+        }
+#endif
     }
     if (!res.ok) return false;
     if (res.dirty_hi < res.dirty_lo && res.cow_copies.empty() && res.fresh_pages.empty()) return true;
@@ -506,6 +541,16 @@ bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
         if (!a.core.share_prefix(from.host_page_table, from.max_pages, to.host_page_table, to.max_pages,
                                  to.active_pages, upto_cells, n_pages, err))
             return false;
+#ifdef STRATA_Q4_OPT
+        // Floor to complete pages only: any partial boundary page (upto_cells % page_size != 0)
+        // is strictly excluded from cross-slot shared-prefix dedup.
+        const int64_t full_pages = upto_cells > 0 ? (upto_cells / a.page_size) : 0;
+        to.cow_safe_prefix_pages = full_pages;
+        if (full_pages > from.cow_safe_prefix_pages) from.cow_safe_prefix_pages = full_pages;
+        ++from.pt_epoch;
+        ++to.pt_epoch;
+        ++a.prefix_cache_epoch;
+#endif
     }
     const int64_t upload_pages = std::max<int64_t>(n_pages, old_to_active);
     if (upload_pages > 0) {
@@ -537,6 +582,11 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
         if (!a.core.clone_prefix(from.host_page_table, from.max_pages, to.host_page_table, to.max_pages,
                                  to.active_pages, upto_cells, src_pages, dst_pages, err))
             return false;
+#ifdef STRATA_Q4_OPT
+        to.cow_safe_prefix_pages = 0;
+        ++to.pt_epoch;
+        ++a.prefix_cache_epoch;
+#endif
     }
     const int64_t n_pages = (int64_t) src_pages.size();
     std::vector<SharedKvCopyRun> runs;
@@ -584,6 +634,131 @@ int32_t shared_kv_exclusive_phys_page(const SharedKvBinding& b, int64_t logical_
         return cand;
     }
     return -1;
+}
+
+void shared_kv_fill_prefix_dedup_meta(const std::vector<SessionState*>& slots,
+                                      const int64_t* row_pos,
+                                      strata::kernels::BatchStepMeta& m,
+                                      int64_t min_blocks) {
+    m.n_prefix_groups = 0;
+    for (int t = 0; t < strata::kernels::kBatchMaxRows; ++t) m.row_shared_blocks[t] = 0;
+    if (m.n_runs < 2 || slots.empty() || row_pos == nullptr) return;
+    if (min_blocks < 1) min_blocks = 1;
+
+    struct RunCand {
+        int run_idx = -1;
+        int slot = -1;
+        SharedKvArena* arena = nullptr;
+        const SharedKvBinding* bind = nullptr;
+        int32_t p0_phys = -1;
+        int64_t b_comm = 0;
+    };
+    RunCand cands[strata::kernels::kBatchMaxRuns]{};
+    int n_cand = 0;
+    const int n_runs = std::min<int>(m.n_runs, strata::kernels::kBatchMaxRuns);
+    for (int r = 0; r < n_runs; ++r) {
+        const int si = m.run_slot[r];
+        const int first = m.run_first[r];
+        const int ntok = m.run_ntok[r];
+        if (si < 0 || si >= (int) slots.size() || slots[(size_t) si] == nullptr || ntok <= 0) continue;
+        const SessionState& sx = *slots[(size_t) si];
+        if (!sx.shared_kv || !sx.shared_kv->arena || sx.shared_kv->host_page_table == nullptr) continue;
+        const SharedKvBinding& b = *sx.shared_kv;
+        if (b.active_pages < min_blocks || b.cow_safe_prefix_pages < min_blocks) continue;
+        const int64_t b_comm = row_pos[first] / b.arena->page_size;
+        if (b_comm < min_blocks) continue;
+        const int32_t p0 = b.host_page_table[0];
+        if (p0 < 0) continue;
+        cands[n_cand++] = {r, si, b.arena.get(), &b, p0, b_comm};
+    }
+    if (n_cand < 2) return;
+
+    bool used[strata::kernels::kBatchMaxRuns]{};
+    int flat_off = 0;
+    for (int i = 0; i < n_cand && m.n_prefix_groups < strata::kernels::kBatchMaxRuns; ++i) {
+        if (used[i]) continue;
+        int grp[strata::kernels::kBatchMaxRuns];
+        int g_n = 0;
+        grp[g_n++] = i;
+        for (int j = i + 1; j < n_cand; ++j) {
+            if (!used[j] && cands[j].arena == cands[i].arena && cands[j].p0_phys == cands[i].p0_phys) {
+                grp[g_n++] = j;
+            }
+        }
+        if (g_n < 2) continue;
+        for (int k = 0; k < g_n; ++k) used[grp[k]] = true;
+
+        SharedKvArena& arena = *cands[i].arena;
+        int64_t shared_blocks = 0;
+        {
+            std::lock_guard<std::mutex> lk(arena.mu);
+            int64_t l_cap = INT64_MAX;
+            uint64_t sig = 14695981039346656037ull;
+            auto mix = [&](uint64_t v) {
+                sig ^= v;
+                sig *= 1099511628211ull;
+            };
+            mix(arena.prefix_cache_epoch);
+            mix((uint64_t) g_n);
+            for (int k = 0; k < g_n; ++k) {
+                const RunCand& rc = cands[grp[k]];
+                const int64_t lim = std::min<int64_t>({rc.bind->cow_safe_prefix_pages, rc.bind->active_pages, rc.b_comm});
+                if (lim < l_cap) l_cap = lim;
+                mix((uint64_t) rc.slot);
+                mix(rc.bind->pt_epoch);
+                mix((uint64_t) lim);
+            }
+            if (l_cap >= min_blocks) {
+                bool hit = false;
+                for (size_t ci = 0; ci < SharedKvArena::kPrefixLenCacheSize; ++ci) {
+                    if (arena.prefix_len_cache[ci].sig == sig) {
+                        shared_blocks = arena.prefix_len_cache[ci].len;
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) {
+                    const int32_t* leader_pt = cands[grp[0]].bind->host_page_table;
+                    const size_t rc_sz = arena.core.refcount.size();
+                    const uint32_t min_rc = (uint32_t) g_n;
+                    int64_t p = 0;
+                    for (; p < l_cap; ++p) {
+                        const int32_t phys = leader_pt[p];
+                        if (phys < 0 || (size_t) phys >= rc_sz || arena.core.refcount[(size_t) phys] < min_rc) break;
+                        bool all_match = true;
+                        for (int k = 1; k < g_n; ++k) {
+                            if (cands[grp[k]].bind->host_page_table[p] != phys) {
+                                all_match = false;
+                                break;
+                            }
+                        }
+                        if (!all_match) break;
+                    }
+                    shared_blocks = p;
+                    arena.prefix_len_cache[arena.prefix_len_cache_next] = {sig, shared_blocks};
+                    arena.prefix_len_cache_next = (arena.prefix_len_cache_next + 1) % SharedKvArena::kPrefixLenCacheSize;
+                }
+            }
+        }
+        if (shared_blocks < min_blocks) continue;
+
+        const int g_idx = m.n_prefix_groups++;
+        m.pgrp_leader_slot[g_idx] = cands[grp[0]].slot;
+        m.pgrp_shared_blocks[g_idx] = (int32_t) shared_blocks;
+        m.pgrp_row_off[g_idx] = flat_off;
+        int n_rows_g = 0;
+        for (int k = 0; k < g_n; ++k) {
+            const int r = cands[grp[k]].run_idx;
+            const int first = m.run_first[r];
+            const int ntok = m.run_ntok[r];
+            for (int t = first; t < first + ntok && flat_off < strata::kernels::kBatchMaxRows; ++t) {
+                m.pgrp_rows[flat_off++] = t;
+                m.row_shared_blocks[t] = (int32_t) shared_blocks;
+                ++n_rows_g;
+            }
+        }
+        m.pgrp_n_rows[g_idx] = n_rows_g;
+    }
 }
 #endif
 
@@ -885,6 +1060,11 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
                                           b.host_page_table, b.max_pages, b.active_pages, n_pages, err)) {
             return false;
         }
+#ifdef STRATA_Q4_OPT
+        b.cow_safe_prefix_pages = anchor.prefix_tokens > 0 ? (anchor.prefix_tokens / a.page_size) : 0;
+        ++b.pt_epoch;
+        ++a.prefix_cache_epoch;
+#endif
     }
     const ScopedDevice on(a.device);
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
