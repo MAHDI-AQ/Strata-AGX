@@ -241,7 +241,11 @@ private:
     // Dense FP8 Prefill Weight Cache (w8_):
     // Weights cached as CUDA_R_8F_E4M3 (N * K * 1 byte), saving 50% VRAM vs FP16 cache.
 #ifdef STRATA_Q4_OPT
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    struct W8Entry { const void* p; int type; int64_t n, k; uint8_t* d; float* scale_w; bool per_row = false; int64_t total_bytes = 0; bool no_small_t = false; int64_t phys_bytes = 0; int64_t scale_alloc_bytes = 0; };
+#else
     struct W8Entry { const void* p; int type; int64_t n, k; uint8_t* d; float* scale_w; bool per_row = false; int64_t total_bytes = 0; bool no_small_t = false; };
+#endif
 #else
     struct W8Entry { const void* p; int type; int64_t n, k; uint8_t* d; float* scale_w; bool per_row = false; int64_t total_bytes = 0; };
 #endif
@@ -361,6 +365,11 @@ private:
     };
     std::vector<W16SkipKey> w16_skipped_;
     int64_t w16_skipped_bytes_ = 0;
+    uint64_t fb_boot_eff_ = 0;
+    bool fb_boot_eff_set_ = false;
+    int64_t w8_phys_used_ = 0;
+    int64_t w8_scale_alloc_bytes_ = 0;
+    int64_t w16_phys_used_ = 0;
     bool w8i_logged_ = false;
     bool w8i_frozen_ = false;
     bool w8i_ignore_zone2_ = false;

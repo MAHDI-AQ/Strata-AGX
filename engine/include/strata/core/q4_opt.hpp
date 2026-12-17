@@ -484,6 +484,32 @@ inline void qwen4_add_boot_prewarm_vram_bytes(int dev, uint64_t delta) {
         qwen4_boot_prewarm_vram_slot(dev).fetch_add(delta, std::memory_order_relaxed);
     }
 }
+
+/// Opt-in (STRATA_QWEN4_GEMM_BOOT_INVARIANCE=1, default 0): snapshot post-boot effective free VRAM once
+/// before any prompt runs so dense FP8 prefill weight caching (w8_n) is invariant to T>=256 vs T<256 arrival order.
+inline bool qwen4_gemm_boot_invariance_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_GEMM_BOOT_INVARIANCE");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return q4_opt_enabled() && on;
+}
+
+inline std::atomic<uint64_t>& qwen4_boot_ready_fb_eff_slot(int dev) {
+    static std::atomic<uint64_t> slots[16]{};
+    return slots[(dev >= 0 && dev < 16) ? dev : 0];
+}
+
+inline uint64_t qwen4_boot_ready_fb_eff_bytes(int dev) {
+    if (dev < 0 || dev >= 16) return 0;
+    return qwen4_boot_ready_fb_eff_slot(dev).load(std::memory_order_relaxed);
+}
+
+inline void qwen4_set_boot_ready_fb_eff_bytes(int dev, uint64_t bytes) {
+    if (dev >= 0 && dev < 16) {
+        qwen4_boot_ready_fb_eff_slot(dev).store(bytes, std::memory_order_relaxed);
+    }
+}
 #endif
 
 }  // namespace strata::core

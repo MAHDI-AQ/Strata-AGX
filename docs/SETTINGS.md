@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (906)
+## Switches you can turn on (907)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -731,6 +731,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_GDN_INLINE_COMMIT` | number | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_GDN_STATE_BF16` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GDN_T2_SKIP` | number | NVIDIA and AMD | - |
+| `STRATA_QWEN4_GEMM_BOOT_INVARIANCE` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
 | `STRATA_QWEN4_GRAPH_COALESCE` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_GRAPH_COLLAPSE` | number | NVIDIA and AMD | - |
 | `STRATA_QWEN4_GRAPH_PARALLEL_LAUNCH` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
