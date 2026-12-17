@@ -1171,11 +1171,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--baselines", type=Path, default=None, help="JSON file of cited external baselines (v1 or v2)")
     parser.add_argument("--serving-summary", type=Path, default=None, help="JSON file of parameterized serving summary")
     parser.add_argument("--frontier-summary", type=Path, default=None, help="Optional JSON file of multi-domain frontier summary")
+    parser.add_argument("--wave3-summary", type=Path, default=None, help="Optional JSON file of matched serving and paired-parity summary")
     parser.add_argument("--out-dir", type=Path, default=Path("docs/assets"), help="Output directory for SVG/PNG charts")
     parser.add_argument("--manifest-out", type=Path, default=None, help="Optional combined JSON output path for manifests")
     parser.add_argument("--manifests-out-dir", type=Path, default=None, help="Optional directory to emit per-run <5 KB manifests")
     parser.add_argument("--emit-png", action="store_true", help="Deterministically rasterize generated SVGs to PNG (fails closed if unavailable)")
-    parser.add_argument("--showcase", action="store_true", help="Also generate 2026 Dark + Light Bento showcase @2x PNG charts")
+    parser.add_argument("--showcase", action="store_true", help="Also generate dual-theme editorial showcase @2x PNG charts")
+    parser.add_argument("--showcase-only", action="store_true", help="Skip legacy SVG generation and emit only the editorial showcase charts")
     parser.add_argument("--themes", default="dark,light", help="Comma-separated themes for --showcase (default: dark,light)")
     args = parser.parse_args(argv)
 
@@ -1208,19 +1210,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.manifest_out is not None:
         args.manifest_out.parent.mkdir(parents=True, exist_ok=True)
         args.manifest_out.write_text(json.dumps({"manifests": manifests}, indent=2) + "\n", encoding="utf-8", newline="\n")
+    wave3_summary: Any = None
+    if args.wave3_summary is not None:
+        wave3_summary = json.loads(args.wave3_summary.read_text(encoding="utf-8"))
+
     if args.manifests_out_dir is not None and manifests:
         write_provenance_manifests(manifests, args.manifests_out_dir)
 
-    written = generate_charts(
-        manifests,
-        baselines,
-        args.out_dir,
-        serving_metrics=serving_summary,
-        sources_v2=sources_v2,
-        frontier_summary=frontier_rows,
-        emit_png=args.emit_png,
-    )
-    if args.showcase:
+    written: list[Path] = []
+    if not args.showcase_only:
+        written.extend(
+            generate_charts(
+                manifests,
+                baselines,
+                args.out_dir,
+                serving_metrics=serving_summary,
+                sources_v2=sources_v2,
+                frontier_summary=frontier_rows,
+                emit_png=args.emit_png,
+            )
+        )
+    if args.showcase or args.showcase_only:
         theme_list = [th.strip() for th in args.themes.split(",") if th.strip()]
         written.extend(
             generate_showcase_charts(
@@ -1229,6 +1239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 serving_metrics=serving_summary if isinstance(serving_summary, Mapping) else None,
                 sources_v2=sources_v2,
                 frontier_summary=frontier_raw,
+                wave3_summary=wave3_summary if isinstance(wave3_summary, Mapping) else None,
                 themes=theme_list,
                 emit_png=True,
             )
