@@ -7279,7 +7279,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const bool kscalar_i8tc_pair = q4_kscalar_i8tc_pair_active(g.gu_type, g.d_type, d);
     const bool kscalar_fp8_pair = !kscalar_i8tc_pair && q4_kscalar_fp8_pair_active(g.gu_type, g.d_type, d);
-    const bool legacy_pair_ok = gu_ok && (d_covered_on(g.d_type, d) || kqd_pair) && !t75_missing;
+    const bool kq_gu_b = (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K);
+    const bool kqd_legacy_ok = kqd_pair && d.occ_nt <= 0 && !d.ws;
+    const bool kq_legacy_ok = !kq_gu_b ||
+                              (d.occ_nt <= 0 && !d.ws &&
+                               (kqd_legacy_ok || g.d_type == T_Q5_1 || (g.d_type == T_Q8_0 && d.kq8)));
+    const bool legacy_pair_ok = gu_ok && kq_legacy_ok && (d_covered_on(g.d_type, d) || kqd_legacy_ok) && !t75_missing;
     if (!d.ok || (!legacy_pair_ok && !kscalar_i8tc_pair && !kscalar_fp8_pair)) {
         std::fprintf(stderr, "prefill fused experts (native): types %d / %d are not covered here\n", g.gu_type, g.d_type);
         std::exit(1);
@@ -7642,7 +7647,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    const bool kscalar_t_active_b = (n >= q4_pf_moe_kscalar_min_t() * k_used_b) || !legacy_pair_ok;
+    const int64_t ks_tok_b = (g_q4_f16a_tokens > 0) ? g_q4_f16a_tokens : (n / std::max<int64_t>(1, k_used_b));
+    const bool kscalar_t_active_b = (ks_tok_b >= q4_pf_moe_kscalar_min_t()) || !legacy_pair_ok;
     const size_t kscalar_i8_need_h = act_bytes(n, D_ROWS_K);
     const bool kscalar_i8tc_b = kscalar_i8tc_pair && kscalar_t_active_b && !g_rot_on &&
                                 g_q4_f16a_x16 != nullptr && xa != nullptr && xa != g_q4_f16a_x16 && ha != nullptr &&
@@ -7674,7 +7680,16 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     constexpr bool kscalar_i8tc_b = false;
     constexpr bool kscalar_fp8_b = false;
 #endif
-    const bool use_wide = f16a_ok || kscalar_i8tc_b || kscalar_fp8_b || (d.occ_nt > 0 && (!iq_down_format(g.d_type) || (q4_iq_moe && q4_iq_down_nt256(g.d_type) && d.occ_nt_iq_down > 0))) || d.ws;
+    const bool wide_not_covered =
+        g.d_type == T_Q5_0 || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.d_type == T_Q5_1 || g.d_type == T_Q8_0 ||
+        g.d_type == T_IQ4_XS || is_tq(g.gu_type) || is_tq(g.d_type) || g.gu_type == T_NVFP4 ||
+        g.gu_type == T_Q2_K || g.gu_type == T_Q3_K || g.gu_type == T_Q6_K ||
+        g.d_type == T_Q2_K || g.d_type == T_Q3_K || g.d_type == T_Q4_K || g.d_type == T_Q5_K || g.d_type == T_Q6_K;
+    const bool wide_legacy_ok =
+        !wide_not_covered && gu_covered(g.gu_type) && d_covered_on(g.d_type, d) &&
+        ((d.occ_nt > 0 && (!iq_down_format(g.d_type) || (q4_iq_moe && q4_iq_down_nt256(g.d_type) && d.occ_nt_iq_down > 0))) ||
+         (d.ws && !iq_down_format(g.d_type)));
+    const bool use_wide = f16a_ok || kscalar_i8tc_b || kscalar_fp8_b || wide_legacy_ok;
     if (use_wide) {
 #else
     if (d.occ_nt > 0 || d.ws) {   // STRATA_PF_FUSED_NT=256 / _F16 / _WS: the kernels that take a WideBatch
@@ -7861,7 +7876,8 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
             (d.occ_nt > 0 || d.ws) && gu_covered(g.gu_type) && d_covered_on(g.d_type, d) &&
             !(g.gu_type == T_Q2_K || g.gu_type == T_Q3_K || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K ||
               g.d_type == T_Q2_K || g.d_type == T_Q3_K || g.d_type == T_Q4_K || g.d_type == T_Q5_K);
-        const bool ks_t_active = (n >= q4_pf_moe_kscalar_min_t() * k_used_ks) || !ks_legacy_wide_ok;
+        const int64_t ks_tok = (g_q4_f16a_tokens > 0) ? g_q4_f16a_tokens : (n / std::max<int64_t>(1, k_used_ks));
+        const bool ks_t_active = (ks_tok >= q4_pf_moe_kscalar_min_t()) || !ks_legacy_wide_ok;
         if (ks_t_active && q4_kscalar_i8tc_pair_active(g.gu_type, g.d_type, d)) {
             const size_t i8_need_h = act_bytes(n, D_ROWS_K);
             const bool i8_bufs_ok =
@@ -7929,8 +7945,7 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
         if (ks_t_active && q4_kscalar_fp8_pair_active(g.gu_type, g.d_type, d)) {
             const size_t kscalar_need_h = (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t);
             if (g_rot_on || g_q4_f16a_x16 == nullptr || g_q4_f16a_h_bytes < kscalar_need_h) {
-                if (g.gu_type == T_Q2_K || g.gu_type == T_Q3_K || g.d_type == T_Q2_K || g.d_type == T_Q3_K ||
-                    !gu_covered(g.gu_type) || !d_covered_on(g.d_type, d)) {
+                if (!ks_legacy_wide_ok) {
                     std::fprintf(stderr,
                                  "prefill fused experts (native, wide KSCALAR_FP8): types %d / %d require FP16 input/H scratch "
                                  "(rot=%d x16=%p h_bytes=%zu need=%zu)\n",
@@ -7940,13 +7955,12 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
             } else {
             const cudaStream_t sf = (cudaStream_t) stream;
             const Tables tbf = tables(const_cast<void*>(scratch), n_expert);
-            const int64_t k_used = strata::core::kCompiledGeometry.n_expert_used;
             const int64_t tilesf = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
             const char* async_v = std::getenv("STRATA_QWEN4_PF_MOE_ASYNC_PIPE");
             const bool async_allowed = (async_v == nullptr || async_v[0] == '\0' || async_v[0] == '1');
             const bool use_async =
                 async_allowed &&
-                (n >= (int64_t) 256 * k_used) &&
+                (ks_tok >= 256) &&
                 d.occ_kscalar_fp8_async > 0 &&
                 xa != nullptr && xa != g_q4_f16a_x16 && ha != nullptr &&
                 ((reinterpret_cast<uintptr_t>(g_q4_f16a_x16) | reinterpret_cast<uintptr_t>(xa) | reinterpret_cast<uintptr_t>(ha)) & 15u) == 0 &&
