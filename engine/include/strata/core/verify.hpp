@@ -876,7 +876,22 @@ private:
     strata::kernels::SlotGdnPtrs* d_slot_gdn_table_ = nullptr;
 #ifdef STRATA_Q4_OPT
     float* d_gdn_t2_alt_pool_ = nullptr;
+    float* d_gdn_pp_conv_alt_pool_ = nullptr;
     int32_t* d_gdn_t2_parity_pool_ = nullptr;
+    bool gdn_pingpong_active_ = false;
+    strata::kernels::InGraphZeroDesc* d_zero_desc_ = nullptr;
+    strata::kernels::InGraphZeroDesc* h_zero_desc_ring_ = nullptr;
+    uint32_t* d_zero_epoch_ = nullptr;
+    int zero_ring_idx_ = 0;
+    uint32_t zero_epoch_seq_ = 0;
+    int gdn_inline_commit_mode(bool keep_rows_fwd = false) const noexcept {
+        if (gdn_pingpong_active_) return 3;
+        if (d_gdn_t2_alt_pool_ != nullptr && d_gdn_t2_parity_pool_ != nullptr) return 2;
+        return (!keep_rows_fwd && strata::core::q4_gdn_inline_commit()) ? 1 : 0;
+    }
+    bool upload_ingraph_zero_desc(const strata::kernels::InGraphZeroDesc& desc, std::string& err);
+    void collect_frontier_reject_zeros(SessionState& ss, int64_t l_acc, int64_t l_draft,
+                                       strata::kernels::InGraphZeroDesc& desc);
 #endif
     strata::kernels::SlotQsaPtrs* d_slot_qsa_table_ = nullptr;
     float** d_slot_ple_hist_ = nullptr;

@@ -273,7 +273,7 @@ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::st
         return true;
     }
 #ifdef STRATA_Q4_OPT
-    if (q4_gdn_state_bf16_enabled() || qwen4_gdn_t2_skip_enabled()) return true;
+    if (q4_gdn_state_bf16_enabled() || qwen4_gdn_t2_skip_enabled() || qwen4_gdn_pingpong_enabled()) return true;
 #endif
     if (gdn_alloc == 0) return true;
     int current_device = -1;
@@ -393,8 +393,13 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         const uint64_t ssm_floats = (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
         cudaMemsetAsync(s.gdn_state_alt, 0, (size_t) s.gdn_alloc * ssm_floats * 4, cs);
     }
+    if (s.gdn_conv_alt != nullptr && s.gdn_alloc > 0) {
+        const uint64_t conv_floats = (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1);
+        cudaMemsetAsync(s.gdn_conv_alt, 0, (size_t) s.gdn_alloc * conv_floats * 4, cs);
+    }
     if (s.gdn_t2_parity != nullptr && s.gdn_alloc > 0)
         cudaMemsetAsync(s.gdn_t2_parity, 0, (size_t) s.gdn_alloc * sizeof(int32_t), cs);
+    s.gdn_host_cur_buf = 0;
 #endif
     if (!s.reset_gdn_deferred(stream)) { std::fprintf(stderr, "session_zero: deferred GDN reset failed\n"); std::abort(); }
     // and every owned QSA layer's cache and indexer
