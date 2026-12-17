@@ -246,7 +246,7 @@ class BaselineFile(unittest.TestCase):
         self.assertIn("sm_120", base)
         self.assertIn("sm_86", base)
         self.assertIn("sm_89", base)
-        self.assertEqual(len(base["sm_89"]), 563)
+        self.assertEqual(len(base["sm_89"]), 554)
         self.assertTrue(all(loc == 0 for _, loc, _ in base["sm_89"].values()))
         self.assertNotIn("sm_60", base)                       # about 400 violations, nothing measured per instance: no baseline
         for sm, per in base.items():

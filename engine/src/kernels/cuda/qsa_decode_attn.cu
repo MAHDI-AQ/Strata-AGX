@@ -1875,6 +1875,15 @@ __device__ __forceinline__ void attn_chunk_q4_fast_body(
                     part[hb + 0] = score_q_head(hb + 0, k8);
                     part[hb + 1] = score_q_head(hb + 1, k8);
                 }
+#ifdef STRATA_Q4_OPT
+            } else if constexpr (G_ACT == 8) {
+#pragma unroll
+                for (int hb = 0; hb < 8; hb += 2) {
+                    if (hb > 0) __syncwarp();
+                    part[hb + 0] = score_q_head(hb + 0, k8);
+                    part[hb + 1] = score_q_head(hb + 1, k8);
+                }
+#endif
             } else {
 #pragma unroll
                 for (int h = 0; h < G_ACT; ++h) part[h] = score_q_head(h, k8);
@@ -2147,7 +2156,7 @@ __device__ __forceinline__ void attn_chunk_q4_fast_body(
 }
 
 template <bool SPLIT_HEAD, bool ROT, bool WAVE_ALIGN = false, int CHUNK_SZ = CHUNK>
-__global__ void __launch_bounds__(THREADS, 4) attn_chunk_q4_fast_kernel(
+__global__ void __launch_bounds__(THREADS, (CHUNK_SZ > CHUNK ? 2 : 4)) attn_chunk_q4_fast_kernel(
     const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
     int n_kv_heads, int page_size, float scale, float* __restrict__ part_acc, float* __restrict__ part_m,
     float* __restrict__ part_l, int n_chunks, int cap = 0, long long scratch_stride = 0) {
