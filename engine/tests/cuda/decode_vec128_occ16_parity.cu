@@ -358,7 +358,7 @@ int test_sh9_vec128(cudaStream_t s, bool sanitizer_mode) {
             std::vector<float> out_arm[2], sh_out_arm[2];
             std::vector<uint8_t> sh_hq_arm[2];
             for (int arm = 0; arm < 2; ++arm) {
-                set_env_val("STRATA_SH9_VEC128", arm == 0 ? "0" : "1");
+                set_env_val("STRATA_SH9_VEC128", arm == 0 ? "0" : ((L.gu_type == 11 && L.d_type == 11 && (ntok & 1) == 0) ? "1" : "2"));
                 CUDA_CHECK(cudaMemsetAsync(d_out, 0xff, (std::size_t) n_ent * N_EMBD * 4, s));
                 CUDA_CHECK(cudaMemsetAsync(d_sh_out, 0xff, (std::size_t) ntok * N_EMBD * 4, s));
                 CUDA_CHECK(cudaMemsetAsync(d_sh_hq, 0xff, (std::size_t) ntok * (N_FF / 32) * 36u, s));
@@ -408,7 +408,7 @@ int test_sh9_vec128(cudaStream_t s, bool sanitizer_mode) {
 
             std::vector<float> out_arm[2];
             for (int arm = 0; arm < 2; ++arm) {
-                set_env_val("STRATA_SH9_VEC128", arm == 0 ? "0" : "1");
+                set_env_val("STRATA_SH9_VEC128", arm == 0 ? "0" : "2");
                 CUDA_CHECK(cudaMemsetAsync(d_out, 0xff, (std::size_t) n_ent * N_EMBD * 4, s));
                 native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
                                       2, n_ent, d_xq, d_scratch, d_out, s);
@@ -444,7 +444,7 @@ int test_sh9_vec128(cudaStream_t s, bool sanitizer_mode) {
     CUDA_CHECK(cudaFree(d_n_groups)); CUDA_CHECK(cudaFree(d_ent_dst)); CUDA_CHECK(cudaFree(d_ent_tok));
 
     if (failures == 0) {
-        std::printf("[PASS] STRATA_SH9_VEC128=1: %d/%d cases bit-exact 0-ULP (0 bit diffs across IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS/Q3_K/Q2_K + Q8_0 sh9 + misaligned + tight-edge)\n",
+        std::printf("[PASS] STRATA_SH9_VEC128={1(Q3_K),2(all6)}: %d/%d cases bit-exact 0-ULP (0 bit diffs across IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS/Q3_K/Q2_K + Q8_0 sh9 + misaligned + tight-edge)\n",
                     checks, checks);
     }
     return failures;
@@ -875,7 +875,7 @@ void run_cold_l2_abba_bench(cudaStream_t s) {
                                               d_sh_g, d_sh_u, d_sh_d, d_sh_hq, d_sh_out, N_TOK, s);
                 },
                 [&]() {
-                    set_env_val("STRATA_SH9_VEC128", "1");
+                    set_env_val("STRATA_SH9_VEC128", (bc.ty == 11) ? "1" : "2");
                     native_expert_grouped_sh9(L, d_grp_ptr, d_gs, d_ng, d_dst, d_tok, 32, cur, d_xq, d_scratch, d_out,
                                               d_sh_g, d_sh_u, d_sh_d, d_sh_hq, d_sh_out, N_TOK, s);
                 });

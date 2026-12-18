@@ -14159,13 +14159,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_date": "2026-12-18",
+   "last_date": "2026-12-18",
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): launches gdn_ab_multi and gdn_ab_split_t with __launch_bounds__(64, 16) and bounded inner unroll (<=64 regs, STACK:0 LOCAL:0 on sm_86 and sm_89; lifts sm_86 occupancy to 66.7% with 0-ULP parity).",
    "retire_after": "",
-   "retired_in": "",
-   "first_date": "2026-12-18",
-   "last_date": "2026-12-18"
+   "retired_in": ""
   },
   {
    "name": "STRATA_GDN_AB_SPLIT_T",
@@ -15510,13 +15510,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_date": "2026-12-18",
+   "last_date": "2026-12-18",
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): enables 16-byte-aligned LDG.128/STG.128 vectorized memory access in gdn_step_norm_multi / groups / meta / pingpong with safe scalar fallback on unaligned pointers or strides (0-ULP parity).",
    "retire_after": "",
-   "retired_in": "",
-   "first_date": "2026-12-18",
-   "last_date": "2026-12-18"
+   "retired_in": ""
   },
   {
    "name": "STRATA_GDN_TC",
@@ -90267,27 +90267,27 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/moe_sh9_q4.cuh",
-     "line": 1013,
+     "line": 1018,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_date": "2026-12-18",
+   "last_date": "2026-12-18",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): stages sh9 decode MoE weight slices through shared memory with aligned 128-bit LDG.128 loads and branchless __funnelshift_r unaligned extraction (0-ULP bit-exact vs native_gu_fused_sh9 / native_down_lds_sh9 across Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS, and Q8_0 shared expert).",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): 1 enables aligned 128-bit LDG.128 + branchless __funnelshift_r sh9 decode loads on Q3_K only (+12% Cold-L2); 2 enables all 6 supported formats (Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS + Q8_0 shared expert) with 0-ULP bit-exact parity.",
    "retire_after": "",
-   "retired_in": "",
-   "first_date": "2026-12-18",
-   "last_date": "2026-12-18"
+   "retired_in": ""
   },
   {
    "name": "STRATA_SHARED_KV_CELLS",
