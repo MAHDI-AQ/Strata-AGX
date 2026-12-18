@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (961)
+## Switches you can turn on (964)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -164,6 +164,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GDN_REC_HEADS` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_GDN_TC_ANY_SMS` | number | NVIDIA and AMD | - |
 | `STRATA_GDN_TC_TILES4` | on / off | NVIDIA and AMD | [README.md](../README.md) |
+| `STRATA_GDN_TC_VEC128` | on / off | NVIDIA and AMD | - |
 | `STRATA_GDN_W64_PIPE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_GFX1030_EXP8` | text | AMD | - |
 | `STRATA_GFX11_CHUNK` | on / off | AMD | - |
@@ -566,6 +567,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PF_FUSE_INJECT` | on / off | NVIDIA | - |
 | `STRATA_PF_GEMM_FUSED_SCALE_EPILOGUE` | on / off | NVIDIA and AMD | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_PF_GROUP_SCRATCH` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_PF_GR_FUSED_UPMIX` | on / off | NVIDIA and AMD | - |
 | `STRATA_PF_HCDOWN_CUDA` | on / off | NVIDIA | - |
 | `STRATA_PF_HC_REGION` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_I8` | on / off | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
@@ -748,6 +750,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_TOPK_GVR` | number | NVIDIA | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_QSA_TOPK_REG_NOSPILL` | on / off | NVIDIA and AMD | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_QSA_TOPK_SCAN` | text | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_QSA_TP_SCORE1_4CTA` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_VERIFY_SHARE` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_VERIFY_SHARE_EXACT` | text | NVIDIA and AMD | - |
 | `STRATA_QSA_WARD_LSA` | text | NVIDIA and AMD | - |
