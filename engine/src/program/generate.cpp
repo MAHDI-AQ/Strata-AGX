@@ -19164,7 +19164,12 @@ int main(int argc, char** argv) {
                 if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
                 if (multi_gpu) {   // once per process: what this env did
                     static bool said = false;
+#ifdef STRATA_Q4_OPT
+                    const bool skip_short_warmup = !batched && dkv.try_batched && T < 64;
+                    if (!said && !skip_short_warmup && (batched || (e.empty() && why != nullptr))) {
+#else
                     if (!said && (batched || (e.empty() && why != nullptr))) {
+#endif
                         said = true;
                         if (batched)
                             std::fprintf(stderr, "strata serve: draft layer prompt K/V batched on CUDA%d (E-9 on the layer "
@@ -26567,22 +26572,32 @@ int main(int argc, char** argv) {
                                         ready_pick = gi;
                                     }
                                 } else if (n_lag == 1 && !lag_rd && lag_b >= 0) {
-                                    if (!Gc.pmtp_stall_armed) {
-                                        Gc.pmtp_stall_armed = true;
-                                        Gc.pmtp_stall_since = now_bal;
-                                    }
-                                    if (pipe_inflight_count < 2) {
-                                        const double stall_ms =
-                                            std::chrono::duration<double, std::milli>(now_bal - Gc.pmtp_stall_since).count();
-                                        if (stall_ms > 0.5) {
-                                            if (grace_pick < 0 || n_act > grace_best_slots ||
-                                                (n_act == grace_best_slots && wait_ticks > grace_best_wait)) {
-                                                grace_pick = gi;
-                                                grace_slot = lag_b;
-                                                grace_best_slots = n_act;
-                                                grace_best_wait = wait_ticks;
+                                    const int grace_pm_drafts = q4_adaptive_active
+                                        ? q4_sched_for_group(n_act).pm_drafts
+                                        : pm_drafts;
+                                    const double grace_thresh_ms =
+                                        strata::program::piped_spec::piped_grace_stall_threshold_ms(
+                                            n_act, grace_pm_drafts, q4_adaptive_active);
+                                    if (grace_thresh_ms > 0.0) {
+                                        if (!Gc.pmtp_stall_armed) {
+                                            Gc.pmtp_stall_armed = true;
+                                            Gc.pmtp_stall_since = now_bal;
+                                        }
+                                        if (pipe_inflight_count < 2) {
+                                            const double stall_ms =
+                                                std::chrono::duration<double, std::milli>(now_bal - Gc.pmtp_stall_since).count();
+                                            if (stall_ms > grace_thresh_ms) {
+                                                if (grace_pick < 0 || n_act > grace_best_slots ||
+                                                    (n_act == grace_best_slots && wait_ticks > grace_best_wait)) {
+                                                    grace_pick = gi;
+                                                    grace_slot = lag_b;
+                                                    grace_best_slots = n_act;
+                                                    grace_best_wait = wait_ticks;
+                                                }
                                             }
                                         }
+                                    } else {
+                                        Gc.pmtp_stall_armed = false;
                                     }
                                 } else {
                                     Gc.pmtp_stall_armed = false;

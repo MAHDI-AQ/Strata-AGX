@@ -17,6 +17,16 @@ namespace strata::program::draft_kv {
 /// that is not a number leave it off.
 inline bool split_env_on(const char* value) { return value != nullptr && std::atoi(value) != 0; }
 
+/// Whether Prefill::run_impl on the last split stage may offload `on_chunk` to its background
+/// `chunk_cb_worker` while advancing to the next micro-chunk.
+/// When `STRATA_SPLIT_MTP_BATCH=1`, `on_chunk` re-enters `stages.back()->sp.draft_kv(...)`, which
+/// carves scratch from `m.region` and submits work on `m.cs` / `m.up_ring` / `m.gemm` / `m.amax_mixed`;
+/// overlapping that with the next micro-chunk's `run_impl` races those stage-owned resources and
+/// corrupts activations / GDN state (#879 / illegal memory access). Keep `on_chunk` synchronous.
+inline bool chunk_cb_offload_allowed(const char* split_mtp_batch_env) {
+    return !split_env_on(split_mtp_batch_env);
+}
+
 struct Plan {
     bool try_batched = false;      ///< call Prefill::draft_kv for this chunk
     const char* why = nullptr;     ///< when `try_batched` is false only because of a missing prerequisite: what is missing

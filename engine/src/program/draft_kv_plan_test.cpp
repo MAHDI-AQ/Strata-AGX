@@ -29,6 +29,13 @@ int main() {
     check(dkv::split_env_on("1"), "1 is on");
     check(dkv::split_env_on("2"), "any other whole number is on");
 
+    check(dkv::chunk_cb_offload_allowed(nullptr), "chunk_cb offload allowed when STRATA_SPLIT_MTP_BATCH unset");
+    check(dkv::chunk_cb_offload_allowed(""), "chunk_cb offload allowed when STRATA_SPLIT_MTP_BATCH empty");
+    check(dkv::chunk_cb_offload_allowed("0"), "chunk_cb offload allowed when STRATA_SPLIT_MTP_BATCH=0");
+    check(dkv::chunk_cb_offload_allowed("off"), "chunk_cb offload allowed when STRATA_SPLIT_MTP_BATCH=off");
+    check(!dkv::chunk_cb_offload_allowed("1"), "chunk_cb offload blocked when STRATA_SPLIT_MTP_BATCH=1");
+    check(!dkv::chunk_cb_offload_allowed("2"), "chunk_cb offload blocked when STRATA_SPLIT_MTP_BATCH=2");
+
     for (const bool env : {false, true})
         for (const bool native : {false, true}) {
             const dkv::Plan p = dkv::plan(true, false, env, native);

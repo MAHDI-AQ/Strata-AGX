@@ -235,6 +235,16 @@ void test_adaptive_schedule_all_concurrencies() {
     // Adaptive OFF keeps base_pm_drafts unchanged.
     const AdaptivePipedSchedule off = compute_adaptive_piped_schedule(2, 1, 1, 3, 5, 16, false, true);
     check(off.pm_drafts == 1 && off.sam_k_suf == 3, "adaptive_depth_on=false keeps base_pm_drafts=1, sam_k_suf=3");
+
+    // Grace-pick stall threshold: never cancel a solo active slot's MTP drafts (c=1..4),
+    // scale proportionally with adaptive multi-draft depth when n_act >= 2, and preserve 0.5 ms otherwise.
+    check(strata::program::piped_spec::piped_grace_stall_threshold_ms(0, 3, true) <= 0.0, "grace_thresh(n_act=0) disabled");
+    check(strata::program::piped_spec::piped_grace_stall_threshold_ms(1, 3, true) <= 0.0, "grace_thresh(n_act=1, adaptive=true, pm=3) disabled");
+    check(strata::program::piped_spec::piped_grace_stall_threshold_ms(1, 1, false) <= 0.0, "grace_thresh(n_act=1, adaptive=false, pm=1) disabled");
+    check(strata::program::piped_spec::piped_grace_stall_threshold_ms(2, 1, true) == 0.5, "grace_thresh(n_act=2, adaptive=true, pm=1) == 0.5 ms");
+    check(strata::program::piped_spec::piped_grace_stall_threshold_ms(2, 2, true) == 1.0, "grace_thresh(n_act=2, adaptive=true, pm=2) == 1.0 ms");
+    check(strata::program::piped_spec::piped_grace_stall_threshold_ms(2, 3, true) == 1.5, "grace_thresh(n_act=2, adaptive=true, pm=3) == 1.5 ms");
+    check(strata::program::piped_spec::piped_grace_stall_threshold_ms(4, 3, false) == 0.5, "grace_thresh(n_act=4, adaptive=false) == 0.5 ms");
 }
 
 void validate_batch_rows(const RaggedGroupPlan& plan, const RaggedSlotInput* in, int n_slots, int max_t, int hbase,

@@ -40,6 +40,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/program/draft_kv_plan.hpp"
 #endif
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -4452,10 +4453,21 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     const bool q8 = !f16_only && mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);   // #420
     const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 8 * g.hc : 0);   // (8 * hc: the row table twice, see its margin below)
+#ifdef STRATA_Q4_OPT
+    const int64_t cap_B = (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63;
+    int64_t B = std::min<int64_t>(n - r0, cap_B);
+    if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
+        B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
+    if (B < 64) {
+        if (n - r0 < 64 && cap_B >= 64) return decline("chunk shorter than 64 rows");
+        return decline("too little scratch for a 64-row batch");
+    }
+#else
     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
     if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
         B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
     if (B < 64) return decline("too little scratch for a 64-row batch");
+#endif
     uint8_t* q = m.region;
     auto carve = [&](size_t bytes) { void* p = q; q += (bytes + 255) & ~(size_t) 255; return p; };
     float* emb = (float*) carve((size_t) B * Nn * 4);
@@ -13458,8 +13470,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
             const auto toc = Clock::now();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            const bool allow_chunk_cb_offload =
+                strata::program::draft_kv::chunk_cb_offload_allowed(std::getenv("STRATA_SPLIT_MTP_BATCH"));
             const bool ring_skip_pre_sync =
-                async_ring && next_ == nullptr && !is_first && !is_final_chunk && T >= 512 && !merkle_sync_here;
+                allow_chunk_cb_offload && async_ring && next_ == nullptr && !is_first && !is_final_chunk && T >= 512 && !merkle_sync_here;
             bool cs_synced_cb = false;
             if (!ring_skip_pre_sync) {
                 if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -13471,7 +13485,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const auto toc2 = Clock::now();
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             bool chunk_cb_offloaded = false;
-            if ((pipe_overlap || (async_ring && T >= 512)) && !merkle_sync_here && on_chunk && next_ == nullptr && !is_first && !is_final_chunk && T > 0) {
+            if (allow_chunk_cb_offload && (pipe_overlap || (async_ring && T >= 512)) && !merkle_sync_here && on_chunk && next_ == nullptr && !is_first && !is_final_chunk && T > 0) {
                 const size_t need_b = (size_t) m.T * (size_t) D * sizeof(float);
                 if (!m.chunk_cb_tried && need_b > 0) {
                     m.chunk_cb_tried = true;
