@@ -131,6 +131,11 @@ struct SharedKvArena {
     uint64_t* dev_plane_bases = nullptr;
     uint32_t* dev_plane_pbytes = nullptr;
     uint32_t n_active_planes = 0;
+    // Persistent per-arena source page-table staging buffer for PTX bulk D2D clone_prefix.
+    std::mutex clone_src_mu;
+    int32_t* dev_clone_src_pages = nullptr;
+    int64_t dev_clone_src_cap = 0;
+    void* clone_src_done_ev = nullptr;  // cudaEvent_t
 #endif
 
     SharedKvArena() = default;
@@ -584,6 +589,9 @@ struct SharedKvTier0PinnedStats {
 };
 
 SharedKvTier0PinnedStats shared_kv_tier0_pinned_stats(int device);
+size_t shared_kv_tier0_pinned_free_slots(int device);
+bool shared_kv_tier0_pinned_slab_full(int device);
+bool shared_kv_tier0_is_slab_exhausted_error(const std::string& err);
 void shared_kv_tier0_pinned_reset_for_test(int device);
 bool shared_kv_copy_page_d2d_for_test(SharedKvArena& a, int32_t src_phys, int32_t dst_phys,
                                       void* stream, std::string& err);

@@ -17486,7 +17486,7 @@ int main(int argc, char** argv) {
         static const bool short_ckpt_gate_on = strata::core::qwen4_short_ckpt_gate_enabled();
         std::unique_ptr<strata::program::conv_cache::MerkleRingTable> merkle_ring;
         strata::program::conv_cache::InflightBaseRegistry merkle_inflight;
-        static const uint64_t shared_kv_tier0_max_bytes = [] {
+        const uint64_t shared_kv_tier0_max_bytes = [&] {
             const char* v = std::getenv("STRATA_SHARED_KV_TIER0_MAX_MIB");
             if (v != nullptr && v[0] != '\0') {
                 const long long mb = std::atoll(v);
@@ -17494,7 +17494,9 @@ int main(int argc, char** argv) {
                                : strata::core::SharedKvTier0Index::kDefaultMaxBytes;
             }
             if (strata::core::tier0_pinned_async_enabled()) {
-                return uint64_t(3584) << 20;  // Leave guaranteed capture headroom inside 4x1 GiB pinned slabs
+                // Scale per-stage default headroom (896 MiB/stage inside 1 GiB/GPU pinned slabs: 896 MiB 1-GPU .. 3584 MiB 4-GPU).
+                const uint64_t n_t0_stages = static_cast<uint64_t>(1 + stages.size());
+                return n_t0_stages * (uint64_t(896) << 20);
             }
             return strata::core::SharedKvTier0Index::kDefaultMaxBytes;
         }();
@@ -27530,7 +27532,12 @@ int main(int argc, char** argv) {
             s.prefill_help = env_on("STRATA_PREFILL_HELP");
             s.split_mtp_batch = env_on("STRATA_SPLIT_MTP_BATCH");
 #ifdef STRATA_Q4_OPT
-            s.disjoint_draft_scratch = env_on("STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH");
+            {
+                const void* draft_sp_ptr = stages.empty() ? static_cast<const void*>(&sp)
+                                                          : static_cast<const void*>(&stages.back()->sp);
+                s.disjoint_draft_scratch = env_on("STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH") &&
+                                           strata::program::prefill_disjoint_draft_scratch_ready(draft_sp_ptr);
+            }
 #endif
             s.fs_slots = env_on("STRATA_FS_SLOTS");
             s.pcie_dma = o.pcie_mode == "dma";
@@ -28691,7 +28698,13 @@ int main(int argc, char** argv) {
                             badmit_setup_threads.run(bslot_ss.size(), [&](size_t k) {
                                 const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                                if (!sync_stage_targeted(k, false, nv_errs[k])) { if (nv_errs[k].empty()) nv_errs[k] = "stream sync failed"; return; }
+                                const bool mtp_here = batch_mtp && !batch_df2 && ((k == 0 && (stages.empty() || mtp_first)) ||
+                                    (k > 0 && !mtp_first && k == stages.size()));
+                                if (!sync_stage_targeted(k, true, nv_errs[k]) ||
+                                    (mtp_here && !slot_mtp[(size_t) b]->idle(nv_errs[k]))) {
+                                    if (nv_errs[k].empty()) nv_errs[k] = "stream sync failed";
+                                    return;
+                                }
 #else
                                 if (cudaDeviceSynchronize() != cudaSuccess) { nv_errs[k] = "device sync failed"; return; }
 #endif
@@ -28704,7 +28717,8 @@ int main(int argc, char** argv) {
                                 if (exact_live) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                                     if (strata::core::conversation_snapshot_restore(simg, *bslot_ss[k][(size_t) b], g, dr, nv_errs[k]) ==
-                                        strata::core::ConversationRestore::restored && sync_stage_targeted(k, false, nv_errs[k])) {
+                                        strata::core::ConversationRestore::restored && sync_stage_targeted(k, true, nv_errs[k]) &&
+                                        (!mtp_here || slot_mtp[(size_t) b]->idle(nv_errs[k]))) {
 #else
                                     if (strata::core::conversation_snapshot_restore(simg, *bslot_ss[k][(size_t) b], g, dr, nv_errs[k]) ==
                                         strata::core::ConversationRestore::restored && cudaDeviceSynchronize() == cudaSuccess) {
@@ -28721,7 +28735,8 @@ int main(int argc, char** argv) {
                                             strata::core::ConversationRestore::restored &&
                                         checkpoint_restore(*cp_k, *bslot_ss[k][(size_t) b], g, conv_ckpt_pool_env()) &&
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                                        sync_stage_targeted(k, false, nv_errs[k])) {
+                                        sync_stage_targeted(k, true, nv_errs[k]) &&
+                                        (!mtp_here || slot_mtp[(size_t) b]->idle(nv_errs[k]))) {
 #else
                                         cudaDeviceSynchronize() == cudaSuccess) {
 #endif
@@ -29484,7 +29499,7 @@ int main(int argc, char** argv) {
                                     }
                                 } else {
                                     std::string cserr;
-                                    if (sync_stage_targeted(k, !pipe_inflight(), cserr) &&
+                                    if (sync_stage_targeted(k, true, cserr) &&
                                         checkpoint_save(k == 0 ? c : c.stage_parts[k - 1], *bslot_ss[k][(size_t) t.b], g)) {
                                         ck_ok[k] = 1;
                                     }
@@ -32019,7 +32034,9 @@ int main(int argc, char** argv) {
                         if (idx == 0) {
                             const strata::core::OnDevice on(primary_device);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                            if (!sync_stage_targeted(0, false, restore_errs[0])) {
+                            const bool mtp_here0 = use_mtp && mtp_first;
+                            if (!sync_stage_targeted(0, true, restore_errs[0]) ||
+                                (mtp_here0 && !mtp.idle(restore_errs[0]))) {
                                 if (restore_errs[0].empty()) restore_errs[0] = "stage 0 sync";
                                 return;
                             }
@@ -32033,7 +32050,8 @@ int main(int argc, char** argv) {
                                     use_mtp && mtp_first ? &mtp.kv_state() : nullptr, restore_errs[0]) ==
                                 strata::core::ConversationRestore::restored) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                                if (sync_stage_targeted(0, false, restore_errs[0])) restore_ok[0] = 1;
+                                if (sync_stage_targeted(0, true, restore_errs[0]) &&
+                                    (!mtp_here0 || mtp.idle(restore_errs[0]))) restore_ok[0] = 1;
                                 else if (restore_errs[0].empty()) restore_errs[0] = "stage 0 sync";
 #else
                                 if (cudaDeviceSynchronize() == cudaSuccess) restore_ok[0] = 1;
@@ -32043,11 +32061,20 @@ int main(int argc, char** argv) {
                         } else {
                             const size_t i = idx - 1;
                             const strata::core::OnDevice on(stages[i]->dev);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                            const bool mtp_here_i = use_mtp && !mtp_first && i + 1 == stages.size();
+                            if (!sync_stage_targeted(idx, true, restore_errs[idx]) ||
+                                (mtp_here_i && !mtp.idle(restore_errs[idx]))) {
+                                if (restore_errs[idx].empty()) restore_errs[idx] = "stage sync";
+                                return;
+                            }
+#endif
                             if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], stages[i]->ss, g,
                                     use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr,
                                     restore_errs[idx]) == strata::core::ConversationRestore::restored) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                                if (sync_stage_targeted(idx, false, restore_errs[idx])) restore_ok[idx] = 1;
+                                if (sync_stage_targeted(idx, true, restore_errs[idx]) &&
+                                    (!mtp_here_i || mtp.idle(restore_errs[idx]))) restore_ok[idx] = 1;
                                 else if (restore_errs[idx].empty()) restore_errs[idx] = "stage sync";
 #else
                                 if (cudaDeviceSynchronize() == cudaSuccess) restore_ok[idx] = 1;
@@ -32072,6 +32099,15 @@ int main(int argc, char** argv) {
                         }
                     }
                 } else if (!swapped_parked) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (no_hot_dev_sync_on) {
+                        const bool mtp_here0 = use_mtp && (stages.empty() || mtp_first);
+                        if (!sync_stage_targeted(0, true, err) || (mtp_here0 && !mtp.idle(err))) {
+                            serve_printf("ERR restoring parked conversation: %s\n", err.empty() ? "stage 0 sync" : err.c_str());
+                            return 1;
+                        }
+                    }
+#endif
                     if (strata::core::conversation_snapshot_restore(*incoming, ss, g,
                             use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
                         strata::core::ConversationRestore::restored) {
@@ -32086,6 +32122,15 @@ int main(int argc, char** argv) {
                     }
                     for (size_t i = 0; !incoming_skv_oom && i < stages.size(); ++i) {   // the later stages' parts
                         const strata::core::OnDevice on(stages[i]->dev);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        const bool mtp_here_i = use_mtp && !mtp_first && i + 1 == stages.size();
+                        if (no_hot_dev_sync_on) {
+                            if (!sync_stage_targeted(i + 1, true, err) || (mtp_here_i && !mtp.idle(err))) {
+                                serve_printf("ERR stage sync\n");
+                                return 1;
+                            }
+                        }
+#endif
                         if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], stages[i]->ss, g,
                                 use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err) !=
                             strata::core::ConversationRestore::restored) {
@@ -32098,7 +32143,7 @@ int main(int argc, char** argv) {
                             return 1;
                         }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                        if (!sync_stage_targeted(i + 1, false, err)) { serve_printf("ERR stage sync\n"); return 1; }
+                        if (!sync_stage_targeted(i + 1, true, err) || (mtp_here_i && !mtp.idle(err))) { serve_printf("ERR stage sync\n"); return 1; }
 #else
                         if (cudaDeviceSynchronize() != cudaSuccess) { serve_printf("ERR stage sync\n"); return 1; }
 #endif
@@ -32234,6 +32279,14 @@ int main(int argc, char** argv) {
                             if (!sync_stage_targeted(sk + 1, true, sh_err)) {
                                 std::printf("ERR synchronizing stage CUDA%d before K/V host shrink: %s\n", stages[sk]->dev,
                                             sh_err.c_str());
+                                std::fflush(stdout);
+                                return 1;
+                            }
+                        }
+                        if (use_mtp) {
+                            const strata::core::OnDevice on_m(mtp.device());
+                            if (!mtp.idle(sh_err)) {
+                                std::printf("ERR synchronizing MTP drafter before K/V host shrink: %s\n", sh_err.c_str());
                                 std::fflush(stdout);
                                 return 1;
                             }
@@ -33628,7 +33681,12 @@ int main(int argc, char** argv) {
                     s.prefill_help = env_on("STRATA_PREFILL_HELP");
                     s.split_mtp_batch = env_on("STRATA_SPLIT_MTP_BATCH");
 #ifdef STRATA_Q4_OPT
-                    s.disjoint_draft_scratch = env_on("STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH");
+                    {
+                        const void* draft_sp_ptr = stages.empty() ? static_cast<const void*>(&sp)
+                                                                  : static_cast<const void*>(&stages.back()->sp);
+                        s.disjoint_draft_scratch = env_on("STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH") &&
+                                                   strata::program::prefill_disjoint_draft_scratch_ready(draft_sp_ptr);
+                    }
 #endif
                     s.fs_slots = env_on("STRATA_FS_SLOTS");
                     s.pcie_dma = o.pcie_mode == "dma";
@@ -34616,13 +34674,31 @@ int main(int argc, char** argv) {
                             const strata::core::OnDevice on_t0(stage_dev);
                             const bool t0_pinned_async = strata::core::tier0_pinned_async_enabled();
                             if (!t0_pinned_async && !stage_sp.sync_compute_stream(merr)) return false;
-                            if (t0_pinned_async && si == 0 && shared_kv_tier0.max_bytes() > 0 &&
-                                shared_kv_tier0.total_bytes() >= shared_kv_tier0.max_bytes()) {
-                                (void) shared_kv_tier0.evict_oldest();
+                            if (t0_pinned_async) {
+                                // Evict LRU entries proactively whenever this stage's pinned slab has 0 free slots
+                                // (handles uneven GDN splits, 1-3 GPU runs, or large STRATA_SHARED_KV_TIER0_MAX_MIB).
+                                while (strata::core::shared_kv_tier0_pinned_slab_full(stage_dev) &&
+                                       shared_kv_tier0.evict_oldest() > 0) {
+                                }
                             }
                             strata::core::SharedKvTier0StageAnchor t0_anc;
                             std::string t0_err;
-                            if (strata::core::shared_kv_tier0_capture_stage(stage_ss, g, mdone, stage_dev, stage_sp.compute_stream(), t0_anc, t0_err)) {
+                            bool t0_cap_ok = strata::core::shared_kv_tier0_capture_stage(
+                                stage_ss, g, mdone, stage_dev, stage_sp.compute_stream(), t0_anc, t0_err);
+                            if (!t0_cap_ok && t0_pinned_async &&
+                                strata::core::shared_kv_tier0_is_slab_exhausted_error(t0_err)) {
+                                while (shared_kv_tier0.evict_oldest() > 0) {
+                                    t0_err.clear();
+                                    t0_anc = strata::core::SharedKvTier0StageAnchor{};
+                                    if (strata::core::shared_kv_tier0_capture_stage(
+                                            stage_ss, g, mdone, stage_dev, stage_sp.compute_stream(), t0_anc, t0_err)) {
+                                        t0_cap_ok = true;
+                                        break;
+                                    }
+                                    if (!strata::core::shared_kv_tier0_is_slab_exhausted_error(t0_err)) break;
+                                }
+                            }
+                            if (t0_cap_ok) {
                                 std::vector<std::optional<strata::core::SharedKvTier0StageAnchor>> done_t0;
                                 {
                                     std::lock_guard<std::mutex> lk(merkle_part_mu);

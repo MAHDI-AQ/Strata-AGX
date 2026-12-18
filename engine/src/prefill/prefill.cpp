@@ -43,6 +43,7 @@
 #include "strata/program/draft_kv_plan.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/program/batch_read.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #endif
 #endif
 #endif
@@ -2264,6 +2265,8 @@ struct Prefill::Impl {
     cudaEvent_t draft_in_ev = nullptr;
     uint8_t* draft_slab = nullptr;
     size_t draft_slab_bytes = 0;
+    uint16_t* draft_gs = nullptr;
+    int64_t draft_gs_elems = 0;
     uint8_t* draft_region = nullptr;
     uint64_t draft_region_bytes = 0;
     float* draft_amax_mixed = nullptr;
@@ -2295,6 +2298,8 @@ struct Prefill::Impl {
             if (draft_in_ev) { (void) cudaEventDestroy(draft_in_ev); draft_in_ev = nullptr; }
             if (draft_stream) { (void) cudaStreamDestroy(draft_stream); draft_stream = nullptr; }
             if (draft_slab) { (void) cudaFree(draft_slab); draft_slab = nullptr; }
+            draft_gs = nullptr;
+            draft_gs_elems = 0;
             draft_region = nullptr;
             draft_region_bytes = 0;
             draft_slab_bytes = 0;
@@ -2312,6 +2317,8 @@ struct Prefill::Impl {
         }
         uint8_t* p = draft_slab;
         uint16_t* gs = reinterpret_cast<uint16_t*>(p); p += gs_bytes;
+        draft_gs = gs;
+        draft_gs_elems = gs_elems;
         void* ws = static_cast<void*>(p); p += ws_bytes;
         draft_amax_mixed = reinterpret_cast<float*>(p); p += amax_bytes;
         draft_pf8_block_max = reinterpret_cast<float*>(p); p += bmax_bytes;
@@ -2773,6 +2780,7 @@ void Prefill::release() {
     impl_->tok_up.release();
     impl_->up_ring.release();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    strata::program::set_prefill_disjoint_draft_scratch_ready(this, false);
     if (impl_->draft_stream || impl_->draft_in_ev || impl_->draft_slab) {
         const core::OnDevice on_dr(impl_->device);
         if (impl_->draft_stream) (void) cudaStreamSynchronize(impl_->draft_stream);
@@ -2780,10 +2788,13 @@ void Prefill::release() {
         if (impl_->draft_in_ev) { (void) cudaEventDestroy(impl_->draft_in_ev); impl_->draft_in_ev = nullptr; }
         if (impl_->draft_stream) { (void) cudaStreamDestroy(impl_->draft_stream); impl_->draft_stream = nullptr; }
         if (impl_->draft_slab) { (void) cudaFree(impl_->draft_slab); impl_->draft_slab = nullptr; }
+        impl_->draft_gs = nullptr;
+        impl_->draft_gs_elems = 0;
         impl_->draft_region = nullptr;
         impl_->draft_region_bytes = 0;
         impl_->draft_slab_bytes = 0;
         impl_->draft_disjoint_ready = false;
+        impl_->draft_disjoint_tried = false;
     }
 #endif
     if (impl_->cpu_x_stream) { (void) cudaStreamSynchronize(impl_->cpu_x_stream); (void) cudaStreamDestroy(impl_->cpu_x_stream); }
@@ -4070,11 +4081,15 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     if (prefill_disjoint_draft_scratch_enabled() && ss.layer_hi == g.n_layers) {
         std::string derr;
-        if (!m.ensure_disjoint_draft_scratch(derr)) {
+        const bool ok_disjoint = m.ensure_disjoint_draft_scratch(derr);
+        strata::program::set_prefill_disjoint_draft_scratch_ready(this, ok_disjoint);
+        if (!ok_disjoint) {
             std::fprintf(stderr, "strata prefill: STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1 init warning on CUDA%d: %s\n",
                          m.device, derr.c_str());
         }
         pf_mark("init: STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH (24 MiB GPU1 slab + dedicated cuBLAS)", tr_last);
+    } else {
+        strata::program::set_prefill_disjoint_draft_scratch_ready(this, false);
     }
 #endif
 #endif
@@ -4545,6 +4560,10 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     if (prefill_disjoint_draft_scratch_enabled()) {
         std::string derr;
         use_disjoint = m.ensure_disjoint_draft_scratch(derr);
+        strata::program::set_prefill_disjoint_draft_scratch_ready(this, use_disjoint);
+        if (!use_disjoint) {
+            return decline("disjoint draft scratch unavailable (fail-closed to prevent GPU1 race)");
+        }
     }
     if (n <= 0 || m.g == nullptr || (!use_disjoint && m.region == nullptr)) return decline("no prompt scratch region on this path");
 #else
@@ -4665,7 +4684,26 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // y[rows, n_out] = x[rows, k] . w^T for a Q8_0 matrix: MMQ from the FP32 rows (bounds slot 0: rows, 1: rows*hc)
     auto proj = [&](const float* x, const uint16_t* x16, const void* w, float* y, int64_t rows, int64_t n_out,
                     int64_t k, int slot, const float* act_amax = nullptr, PrefillFp8Activation* act_ticket = nullptr) {
-        if (!q8) { dgemm.native(x16, kQ8_0, w, y, rows, n_out, k, 0, 0.0f, 0, act_amax, false, act_ticket); return; }
+        if (!q8) {
+            if (use_disjoint && m.draft_gs != nullptr && m.draft_gs_elems > 0) {
+                // Direct FP16 dequant into pre-allocated disjoint draft_gs + cuBLAS f16:
+                // zero lazy w8_/w8i_/x8_ cudaMalloc or cudaMemGetInfo stalls on GPU1 during concurrent decode.
+                if (n_out * k <= m.draft_gs_elems) {
+                    strata::kernels::dequant_f16(kQ8_0, w, 0, n_out, k, m.draft_gs, dcs);
+                    dgemm.f16(x16, m.draft_gs, y, rows, n_out, k, 0, 0.0f);
+                } else {
+                    const int64_t step = std::max<int64_t>(1, m.draft_gs_elems / std::max<int64_t>(1, k));
+                    for (int64_t r0_w = 0; r0_w < n_out; r0_w += step) {
+                        const int64_t nr = std::min<int64_t>(step, n_out - r0_w);
+                        strata::kernels::dequant_f16(kQ8_0, w, r0_w, nr, k, m.draft_gs, dcs);
+                        dgemm.f16(x16, m.draft_gs, y + r0_w, rows, nr, k, n_out, 0.0f);
+                    }
+                }
+                return;
+            }
+            dgemm.native(x16, kQ8_0, w, y, rows, n_out, k, 0, 0.0f, 0, act_amax, false, act_ticket);
+            return;
+        }
         mmq::quantize(x, nullptr, xq, kQ8_0, k, k, rows, dcs);
         mmq::Product p;
         p.w = w; p.type = kQ8_0; p.w_rows = n_out; p.w_cols = k; p.expert_bytes = mmq::matrix_bytes(kQ8_0, n_out, k);
@@ -4715,8 +4753,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         dgemm.bf16(xn16, w_dn, lo, nb, LR, HCN);
         gr_silu(lo, lo16, nb, dcs);
         dgemm.bf16(lo16, w_up, gated, nb, HCN, LR);
-        // PF-1a: mixed_h's amax for the FP8 K/V projections below (the block array must cover blocks_for(nb * Nn))
-        const bool amax_ok = pf8_fused_amax() && dpf8_bmax != nullptr &&
+        // PF-1a: mixed_h's amax for the FP8 K/V projections below (skipped on disjoint FP16 path: zero FP8/I8 cache).
+        const bool amax_ok = !use_disjoint && pf8_fused_amax() && dpf8_bmax != nullptr &&
                              (nb * (int64_t) Nn + 255) / 256 <= dpf8_bmax_n;
         if (amax_ok) cudaMemsetAsync(damax_mixed, 0, sizeof(float), dcs);
         gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, dcs, mixed_h, nullptr,

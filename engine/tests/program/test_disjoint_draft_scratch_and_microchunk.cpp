@@ -92,6 +92,30 @@ int main() {
         const uint64_t qwen38_region = qwen38_bytes - ((qwen38_gs + 255ull) & ~255ull) - (uint64_t(2) << 20) - 8192ull;
         CHECK((qwen38_region / qwen38_per_row) >= 64ull);
     }
+
+    // 5. Regression test for Blocker #5: disjoint draft scratch readiness gate blocks
+    // STRATA_PIPED_CONCURRENT + STRATA_SPLIT_MTP_BATCH whenever boot prealloc failed / is unready.
+    {
+        int fake_prefill_inst = 0;
+        const void* pf_ptr = static_cast<const void*>(&fake_prefill_inst);
+        strata::program::set_prefill_disjoint_draft_scratch_ready(pf_ptr, false);
+        CHECK(!strata::program::prefill_disjoint_draft_scratch_ready(pf_ptr));
+        CHECK(!strata::program::prefill_disjoint_draft_scratch_ready(nullptr));
+
+        ConcurrentReadSetup s;
+        s.split_mtp_batch = true;
+        s.disjoint_draft_scratch = strata::program::prefill_disjoint_draft_scratch_ready(pf_ptr);
+        const char* why_unready = concurrent_read_off(s);
+        CHECK(why_unready != nullptr && std::strcmp(why_unready, "STRATA_SPLIT_MTP_BATCH") == 0);
+
+        strata::program::set_prefill_disjoint_draft_scratch_ready(pf_ptr, true);
+        CHECK(strata::program::prefill_disjoint_draft_scratch_ready(pf_ptr));
+        s.disjoint_draft_scratch = strata::program::prefill_disjoint_draft_scratch_ready(pf_ptr);
+        CHECK(concurrent_read_off(s) == nullptr);
+
+        strata::program::set_prefill_disjoint_draft_scratch_ready(pf_ptr, false);
+        CHECK(!strata::program::prefill_disjoint_draft_scratch_ready(pf_ptr));
+    }
 #endif
 
     if (g_fails == 0) {
