@@ -181,6 +181,9 @@
 #include "strata/program/bdone_drafts.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/program/batch_groups.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/program/piped_spec_cascade.hpp"
+#endif
 #include "strata/program/par_counters.hpp"
 #if defined(__linux__)
 #include <execinfo.h>
@@ -9686,8 +9689,32 @@ int main(int argc, char** argv) {
         const char* v = std::getenv("STRATA_PIPED_SUFFIX");
         return v != nullptr && v[0] == '1';
     }();
+#ifdef STRATA_Q4_OPT
+    // STRATA_PIPED_MTP_ADAPTIVE_DEPTH=1 (opt-in, default 0): scale piped MTP & SAM depth by c_active.
+    const bool piped_adaptive_depth = [] {
+        if (!strata::core::q4_opt_enabled()) return false;
+        const char* v = std::getenv("STRATA_PIPED_MTP_ADAPTIVE_DEPTH");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const bool q4_piped_ragged_suffix = strata::core::q4_opt_enabled() && piped_mtp && (piped_suffix || pm_lookup);
+    const bool q4_piped_adaptive = strata::core::q4_opt_enabled() && piped_mtp && piped_adaptive_depth;
+    const int q4_piped_win_cap = std::min<int>(strata::program::piped_spec::kMaxRaggedGroupRows,
+                                               (int) strata::kernels::kVerifyMaxT);
+    const int pm_drafts_ceil = q4_piped_adaptive
+        ? std::clamp(std::max(pm_drafts, strata::program::piped_spec::kAdaptiveMaxMtpDrafts), 1,
+                     std::max(1, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1)))
+        : pm_drafts;
+    const int q4_sam_max_drafts = q4_piped_ragged_suffix
+        ? std::min<int>(q4_piped_adaptive ? strata::program::piped_spec::kAdaptiveMaxSamDrafts : 3,
+                        std::max(1, std::min((int) strata::kernels::kVerifyNarrowT - 1, q4_piped_win_cap - 1)))
+        : 0;
+#endif
     auto piped_saved_rows = [&]() -> int {
         const int saved = (1 + pm_drafts) * std::max(o.batch, 0);
+#ifdef STRATA_Q4_OPT
+        if ((q4_piped_ragged_suffix || q4_piped_adaptive) && piped_mtp && o.batch_groups > 1 && o.batch > 0)
+            return std::max(saved, o.batch_groups * q4_piped_win_cap);
+#endif
         if (!(piped_suffix && piped_mtp && o.batch_groups > 1 && o.batch > 0)) return saved;
         const int gs = o.batch / o.batch_groups;
         const int mtp_g = gs * (1 + pm_drafts);
@@ -9710,12 +9737,27 @@ int main(int argc, char** argv) {
     auto pm_group_rows = [&]() -> int {
         const int gs = o.batch_groups > 1 && o.batch > 0 ? std::max(1, o.batch / o.batch_groups) : std::max(1, o.batch);
         const int rows = gs * pm_slot_rows();
+#ifdef STRATA_Q4_OPT
+        if ((q4_piped_ragged_suffix || q4_piped_adaptive) && piped_mtp && o.batch_groups > 1 && o.batch > 0)
+            return std::max(rows, q4_piped_win_cap);
+#endif
         return pm_read_wide && o.batch_groups > 1 && rows < (int) strata::kernels::kVerifyNarrowT
                    ? (int) strata::kernels::kVerifyNarrowT : rows;
     };
     auto pm_drafter_rows = [&]() -> int {
+#ifdef STRATA_Q4_OPT
+        int base = piped_mtp && pm_read_wide && o.batch_groups > 1
+            ? std::max<int>(o.spec, strata::kernels::kVerifyNarrowT)
+            : o.spec;
+        if (piped_mtp && (q4_piped_ragged_suffix || q4_piped_adaptive)) {
+            const int need = std::max(1 + pm_drafts_ceil, 1 + q4_sam_max_drafts);
+            base = std::min<int>((int) strata::kernels::kVerifyNarrowT, std::max(base, need));
+        }
+        return base;
+#else
         return piped_mtp && pm_read_wide && o.batch_groups > 1 ? std::max<int>(o.spec, strata::kernels::kVerifyNarrowT)
                                                                : o.spec;
+#endif
     };
     // The verifiers' window: the solo path's drafts (--spec rows), the plain batch windows (the slots) and, with
     // STRATA_PIPED_MTP, a group's rows: its slots, each its token and its proposals ((slots) * (1 + proposals), one slot
@@ -9739,6 +9781,11 @@ int main(int argc, char** argv) {
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
         int rows = std::max(plain, group_rows);
+#ifdef STRATA_Q4_OPT
+        if ((q4_piped_ragged_suffix || q4_piped_adaptive) && piped_mtp && o.batch_groups > 1 && o.batch > 0) {
+            rows = std::max(rows, q4_piped_win_cap);
+        } else
+#endif
         if (piped_suffix && piped_mtp && o.batch_groups > 1 && o.batch > 0) {
             const int gs = o.batch / o.batch_groups;
             const int mtp_g = gs * (1 + pm_drafts);
@@ -10245,12 +10292,23 @@ int main(int argc, char** argv) {
             why = buf;
         } else if (sc != nullptr && sc[0] != '\0' && sc[0] != '0') {
             why = "it does not combine with STRATA_BATCH_SELF_COMMIT (the window would keep its rows itself)";
+#ifdef STRATA_Q4_OPT
+        } else if ((o.batch / o.batch_groups) * (1 + pm_drafts) >
+                   ((q4_piped_ragged_suffix || q4_piped_adaptive) ? q4_piped_win_cap : (int) strata::kernels::kVerifyNarrowT)) {
+            const int lim_rows = (q4_piped_ragged_suffix || q4_piped_adaptive) ? q4_piped_win_cap : (int) strata::kernels::kVerifyNarrowT;
+            std::snprintf(buf, sizeof buf, "a group's window would hold %d rows (%d slots x %d), more than %d",
+                          (o.batch / o.batch_groups) * (1 + pm_drafts), o.batch / o.batch_groups, 1 + pm_drafts,
+                          lim_rows);
+            why = buf;
+        }
+#else
         } else if ((o.batch / o.batch_groups) * (1 + pm_drafts) > (int) strata::kernels::kVerifyNarrowT) {
             std::snprintf(buf, sizeof buf, "a group's window would hold %d rows (%d slots x %d), more than %d",
                           (o.batch / o.batch_groups) * (1 + pm_drafts), o.batch / o.batch_groups, 1 + pm_drafts,
                           (int) strata::kernels::kVerifyNarrowT);
             why = buf;
         }
+#endif
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: WARNING: STRATA_PIPED_MTP is off: %s\n", why);
             piped_mtp = false;
@@ -10595,7 +10653,11 @@ int main(int argc, char** argv) {
                                  vram_free_note().c_str());
                     return 1;
                 }
+#ifdef STRATA_Q4_OPT
+                d->set_max_drafts(piped_mtp ? pm_drafts_ceil : 1);   // adaptive piped depth may draft up to pm_drafts_ceil
+#else
                 d->set_max_drafts(piped_mtp ? pm_drafts : 1);   // the serial windows verify one proposal per slot
+#endif
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
 
                 if (do_dist && stage_templates[(size_t) st_idx] == nullptr) {
@@ -24756,6 +24818,11 @@ int main(int argc, char** argv) {
         // their commit replays
         const int pmtp_rows_per_slot = pm_slot_rows();             // the slot's token + its drafts
         int pmtp_rows_per_group = GS * pmtp_rows_per_slot;          // the group's slots
+#ifdef STRATA_Q4_OPT
+        if ((q4_piped_ragged_suffix || q4_piped_adaptive) && piped && piped_mtp)
+            pmtp_rows_per_group = std::max(pmtp_rows_per_group, q4_piped_win_cap);
+        else
+#endif
         if (piped_suffix && piped && piped_mtp && pmtp_rows_per_group > 0 &&
             pmtp_rows_per_group < (int) strata::kernels::kVerifyNarrowT)
             pmtp_rows_per_group = (int) strata::kernels::kVerifyNarrowT;
@@ -24781,7 +24848,12 @@ int main(int argc, char** argv) {
             const char* e = std::getenv("STRATA_SLOT_READ_MAX");
             return e != nullptr && e[0] != '\0' ? std::max<int64_t>(1, (int64_t) std::atoll(e)) : (int64_t) 1024;
         }();
+#ifdef STRATA_Q4_OPT
+        const int slot_read_wide_cap = strata::program::piped_spec::wide_slot_read_cap(pmtp_group_cap, pm_drafter_rows());
+        const bool slot_read_wide = slot_read && pm_read_wide && slot_read_wide_cap > pmtp_rows_per_slot;
+#else
         const bool slot_read_wide = slot_read && pm_read_wide && pmtp_group_cap > pmtp_rows_per_slot;
+#endif
         // STRATA_SLOT_READ_AHEAD (opt-in, #5868, with STRATA_SLOT_READ and STRATA_SLOT_READ_WIDE; unset or =0: off; the PR
         // had it on with the wide read): a slot that reads its turn alone in its group
         // while another group stands idle sends its next whole window through that group's rows before its last one
@@ -24793,7 +24865,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: STRATA_SLOT_READ: an idle slot reads the next turn of the conversation it "
                                  "holds in its own windows, %d tokens a window%s, beside the other slots (turns of up to %lld "
                                  "new tokens, where the server asks: slot_read=1)\n", pmtp_rows_per_slot,
+#ifdef STRATA_Q4_OPT
+                         slot_read_wide ? (" and " + std::to_string(slot_read_wide_cap) + " while it is the only slot of its group "
+#else
                          slot_read_wide ? (" and " + std::to_string(pmtp_group_cap) + " while it is the only slot of its group "
+#endif
                                            "that runs (STRATA_SLOT_READ_WIDE)" +
                                            (slot_read_ahead ? ", a window ahead through a group that stands idle "
                                                               "(STRATA_SLOT_READ_AHEAD)" : "")).c_str() : "",
@@ -24903,6 +24979,25 @@ int main(int argc, char** argv) {
         // the chain of slot b has landed: its proposals are the slot's next drafts (1), still drafting (0), or an error (-1)
         auto pmtp_poll_draft = [&](int b, bool wait) -> int {
             if (!pm_drafting[(size_t) b]) return 1;
+#ifdef STRATA_Q4_OPT
+            if (pm_drafting[(size_t) b] == 2) {
+                for (;;) {
+                    const int r = slot_mtp[(size_t) b]->chain_poll(err);
+                    if (r < 0) { serve_printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
+                    if (r == 1) {
+                        pm_drafting[(size_t) b] = 0;
+                        bs[(size_t) b].draft_ready = false;
+                        bs[(size_t) b].n_drafts = 0;
+                        return 1;
+                    }
+                    if (!wait) {
+                        bs[(size_t) b].draft_ready = false;
+                        bs[(size_t) b].n_drafts = 0;
+                        return 1;
+                    }
+                }
+            }
+#endif
             for (;;) {
                 const int r = slot_mtp[(size_t) b]->chain_poll(err);
                 if (r < 0) { serve_printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
@@ -24916,7 +25011,11 @@ int main(int argc, char** argv) {
             const int32_t* tok = slot_mtp[(size_t) b]->chain_tok();
             const float* prob = slot_mtp[(size_t) b]->chain_prob();
             const float* maxp = slot_mtp[(size_t) b]->chain_max_prob();
+#ifdef STRATA_Q4_OPT
+            const int cn = std::max(1, std::min(pm_drafts_ceil, slot_mtp[(size_t) b]->chain_n()));
+#else
             const int cn = std::max(1, std::min(pm_drafts, slot_mtp[(size_t) b]->chain_n()));
+#endif
             const float* gatep = spec_cost_maxp_on ? maxp : prob;
             sl.n_drafts = 1;
             sl.draft[0] = tok[0];
@@ -24956,6 +25055,64 @@ int main(int argc, char** argv) {
                                  "rows, the prompt lookup's drafts where they promise more than the draft layer's\n",
                          pmtp_rows_per_slot);
         }
+#ifdef STRATA_Q4_OPT
+        const bool q4_ragged_active = q4_piped_ragged_suffix && pmtp && !slot_sfx.empty();
+        const bool q4_adaptive_active = q4_piped_adaptive && pmtp;
+        const int q4_sam_min_lcs = std::max(strata::program::piped_spec::kDefaultMinSamLcs, o.suffix_draft);
+        const int q4_sam_min_chain = o.lookup_chain_min > 0
+            ? o.lookup_chain_min
+            : strata::program::piped_spec::kDefaultMinSamChainDrafts;
+        int64_t bt_blk40_skips = 0;
+        if (q4_ragged_active || q4_adaptive_active) {
+            std::fprintf(stderr,
+                         "strata generate: piped speculation cascade active (ragged_suffix=%d, sam_528k=%d, "
+                         "adaptive_depth=%d, group_cap=%d, drafter_rows=%d, pm_drafts_ceil=%d, sam_k_max=%d)\n",
+                         (int) q4_ragged_active,
+                         (!slot_sfx.empty() && slot_sfx[0].sam_528k()) ? 1 : 0,
+                         (int) q4_adaptive_active, pmtp_group_cap, pm_drafter_rows(),
+                         pm_drafts_ceil, q4_sam_max_drafts);
+        }
+        auto q4_count_active_decode = [&]() -> int {
+            int c = 0;
+            for (const BSlot& ab : bs)
+                if (ab.active && !ab.rd_on) ++c;
+            return c;
+        };
+        auto q4_count_group_active = [&](int gi) -> int {
+            int ga = 0;
+            for (int t = 0; t < GS; ++t) {
+                const int sb = gi * GS + t;
+                if (sb >= 0 && (size_t) sb < bs.size() && bs[(size_t) sb].active && !bs[(size_t) sb].rd_on) ++ga;
+            }
+            return ga;
+        };
+        auto q4_sched_for_group = [&](int g_active) -> strata::program::piped_spec::AdaptivePipedSchedule {
+            const int c_active = q4_count_active_decode();
+            return strata::program::piped_spec::compute_adaptive_piped_schedule(
+                c_active, g_active, pm_drafts, pm_drafts_ceil, q4_sam_max_drafts,
+                pmtp_group_cap, q4_adaptive_active, q4_ragged_active);
+        };
+        auto q4_slot_room = [&](const BSlot& sl, int max_drafts) -> int {
+            if (sl.stop) return 0;
+            return (int) std::max<int64_t>(0, std::min<int64_t>(
+                (int64_t) max_drafts,
+                std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+                                  o.max_context - sl.p - 2)));
+        };
+        auto q4_probe_slot_sam = [&](int b, int max_k, int room) -> bool {
+            BSlot& sl = bs[(size_t) b];
+            if (!q4_ragged_active || (size_t) b >= slot_sfx.size() || room <= 0 || max_k <= 0) return false;
+            const int req_k = std::min<int>(std::min(max_k, room), (int) sl.lk_tok.size());
+            if (sl.lk_at != sl.p) {
+                sl.lk_at = sl.p;
+                const int probe_cap = std::min<int>(std::max(req_k, q4_sam_max_drafts), (int) sl.lk_tok.size());
+                sl.lk_n = probe_cap > 0 ? slot_sfx[(size_t) b].propose(probe_cap, sl.lk_tok.data()) : 0;
+                sl.lk_m = slot_sfx[(size_t) b].last_match();
+            }
+            return strata::program::piped_spec::is_confident_piped_sam_hit(
+                sl.lk_n, sl.lk_m, room, q4_sam_min_chain, q4_sam_min_lcs);
+        };
+#endif
         int64_t bt_lk_windows = 0, bt_lk_drafts = 0, bt_lk_ok = 0;
         // STRATA_SLOT_READ: prompt rows the slots read themselves, turns read, windows sent ahead through an idle group
         int64_t bt_rd_rows = 0, bt_rd_turns = 0, bt_rd_ahead = 0;
@@ -24985,13 +25142,35 @@ int main(int argc, char** argv) {
                 };
                 sl.w_rd = sl.stop ? 0 : rd_rows(pmtp_rows_per_slot);
                 // STRATA_SLOT_READ_WIDE: what it adds where the group's other slots leave rows (the launch gives them out)
+#ifdef STRATA_Q4_OPT
+                sl.w_rd_x = sl.stop || !slot_read_wide ? 0 : std::max(0, rd_rows(slot_read_wide_cap) - sl.w_rd);
+#else
                 sl.w_rd_x = sl.stop || !slot_read_wide ? 0 : rd_rows(pmtp_group_cap) - sl.w_rd;
+#endif
                 sl.w_lk = false;
                 sl.w_n = 0;
                 return 1;
             }
             const int dr = pmtp_poll_draft(b, false);
             if (dr < 0) return -1;
+#ifdef STRATA_Q4_OPT
+            if (q4_ragged_active || q4_adaptive_active) {
+                const int gi_b = GS > 0 ? (b / GS) : 0;
+                const auto sched = q4_sched_for_group(q4_count_group_active(gi_b));
+                const int slot_draft_cap = std::max(0, std::min(pm_drafter_rows() - 1, pmtp_group_cap - 1));
+                const int room = q4_slot_room(sl, slot_draft_cap);
+                if (q4_ragged_active && q4_probe_slot_sam(b, sched.sam_k_suf, room)) {
+                    sl.w_lk = true;
+                    sl.w_n = std::min({sl.lk_n, sched.sam_k_suf, room});
+                    return 1;
+                }
+                if (dr == 0) return 0;
+                const int nd = sl.draft_ready ? std::min({sl.n_drafts, sched.pm_drafts, room}) : 0;
+                sl.w_lk = false;
+                sl.w_n = nd;
+                return 1;
+            }
+#endif
             const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
                 pmtp_rows_per_slot - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
                                                           o.max_context - sl.p - 2)));
@@ -25308,12 +25487,23 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     sl.x = y;
+#ifdef STRATA_Q4_OPT
+                    if ((plk || (piped_suffix && pmtp)) && (size_t) blk.b < slot_sfx.size())
+                        slot_sfx[(size_t) blk.b].append(y);
+#else
                     if (plk) slot_sfx[(size_t) blk.b].append(y);
+#endif
                     continue;
                 }
+#ifdef STRATA_Q4_OPT
+                if ((plk || q4_ragged_active) && sl.w_lk && blk.n > 1 && (size_t) blk.b < slot_sfx.size()) {
+                    slot_sfx[(size_t) blk.b].observe(blk.n - 1, blk.keep - 1);
+                }
+#else
                 if (plk && sl.w_lk && blk.n > 1) {
                     slot_sfx[(size_t) blk.b].observe(blk.n - 1, blk.keep - 1);
                 }
+#endif
                 for (int j = 0; j < blk.keep; ++j) {
                     const int32_t y = outb[blk.f + j];
                     serve_printf("BT %d %d\n", blk.b, (int) y);
@@ -25360,10 +25550,77 @@ int main(int argc, char** argv) {
                         slot_mtp[(size_t) blk.b]->set_draft_history(cb.ids.data() + from, (int64_t) cb.ids.size() - from, cb.x);
                     }
                 }
+#ifdef STRATA_Q4_OPT
+            int eff_pm_nout = pm_drafts;
+            if (q4_ragged_active || q4_adaptive_active) {
+                int g_act_next = 0;
+                bool has_slot_read_ended = false;
+                for (const Blk& blk : blks) {
+                    const BSlot& sl = bs[(size_t) blk.b];
+                    if (sl.active && !sl.rd_on) ++g_act_next;
+                    if (!sl.active && slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= o.max_context)
+                        has_slot_read_ended = true;
+                }
+                const auto next_sched = q4_sched_for_group(std::max(1, g_act_next));
+                if (q4_adaptive_active) eff_pm_nout = std::max(1, next_sched.pm_drafts);
+                if (q4_ragged_active && !blks.empty()) {
+                    strata::program::piped_spec::RaggedSlotInput skip_in[strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots]{};
+                    const int n_chk = std::min<int>((int) blks.size(),
+                                                    strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots);
+                    const int slot_draft_cap = std::max(0, std::min(pm_drafter_rows() - 1, pmtp_group_cap - 1));
+                    for (int i = 0; i < n_chk; ++i) {
+                        const Blk& blk = blks[(size_t) i];
+                        const BSlot& sl = bs[(size_t) blk.b];
+                        skip_in[i].slot_id = blk.b;
+                        skip_in[i].active = sl.active;
+                        skip_in[i].rd_on = sl.rd_on;
+                        skip_in[i].stop = sl.stop;
+                        if (sl.active && !sl.rd_on) {
+                            const int rm = q4_slot_room(sl, slot_draft_cap);
+                            skip_in[i].room = rm;
+                            skip_in[i].sam_hit = q4_probe_slot_sam(blk.b, next_sched.sam_k_suf, rm);
+                            skip_in[i].sam_n = sl.lk_n;
+                            skip_in[i].sam_lcs = sl.lk_m;
+                        }
+                    }
+                    int kv_keeps[strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots]{};
+                    bool kv_active[strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots]{};
+                    int kv_max_t[strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots]{};
+                    for (int i = 0; i < n_chk; ++i) {
+                        const Blk& blk = blks[(size_t) i];
+                        kv_keeps[i] = blk.keep;
+                        kv_active[i] = bs[(size_t) blk.b].active;
+                        kv_max_t[i] = slot_mtp[(size_t) blk.b]->max_t();
+                    }
+                    if ((int) blks.size() <= strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots &&
+                        strata::program::piped_spec::can_kv_catchup_group(kv_keeps, kv_active, kv_max_t, n_chk) &&
+                        strata::program::piped_spec::should_skip_group_blk40(skip_in, n_chk, true, has_slot_read_ended)) {
+                        for (const Blk& blk : blks) {
+                            BSlot& sl = bs[(size_t) blk.b];
+                            if (!sl.active) continue;
+                            sl.draft_ready = false;
+                            sl.n_drafts = 0;
+                            const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
+                            int32_t nxt[strata::kernels::kVerifyMaxT] = {};
+                            const int32_t* toks = blk_toks(blk, nxt);
+                            if (!slot_mtp[(size_t) blk.b]->chain_kv_catchup_launch(blk.keep, toks, G.pos[blk.f],
+                                                                                   pm_copied[(size_t) blk.b], err)) {
+                                serve_printf("ERR batch MTP slot %d: %s\n", blk.b,
+                                             err.empty() ? "the KV catch-up did not start" : err.c_str());
+                                return false;
+                            }
+                            pm_drafting[(size_t) blk.b] = 2;
+                        }
+                        ++bt_blk40_skips;
+                        return true;
+                    }
+                }
+            }
+#endif
             std::vector<char> paired;
 #ifdef STRATA_Q4_OPT
             const bool q4_quad_fast = strata::core::qwen4_mtp_quad_fast_enabled();
-            if ((pair_t2 || q4_quad_fast) && pm_drafts >= 1 && pm_drafts <= 8) {
+            if ((pair_t2 || q4_quad_fast) && eff_pm_nout >= 1 && eff_pm_nout <= 8) {
 #else
             if (pair_t2 && pm_drafts >= 1 && pm_drafts <= 8) {
 #endif
@@ -25392,7 +25649,7 @@ int main(int argc, char** argv) {
                         const int sum_lT = catchup_all_env
                             ? (bq[0]->n + bq[1]->n + bq[2]->n + bq[3]->n)
                             : (bq[0]->keep + bq[1]->keep + bq[2]->keep + bq[3]->keep);
-                        if (pm_drafts > dq[0]->max_t() - 1 || sum_lT > 8 ||
+                        if (eff_pm_nout > dq[0]->max_t() - 1 || sum_lT > 8 ||
                             !dq[0]->can_quad_chain_with(*dq[1], *dq[2], *dq[3]))
                             continue;
                         const strata::core::OnDevice on_slot_mtp(dq[0]->device());
@@ -25408,8 +25665,8 @@ int main(int argc, char** argv) {
                             a_in[s] = bq[s]->keep - 1;
                             toks_q[s] = blk_toks(*bq[s], nxt_q[s]);
                         }
-                        int quad_n_out = pm_drafts;
-                        if (adaptive_nout_on && pm_drafts > 1) {
+                        int quad_n_out = eff_pm_nout;
+                        if (adaptive_nout_on && eff_pm_nout > 1) {
                             int active_slots = 0;
                             for (const BSlot& ab : bs)
                                 if (ab.active && !ab.rd_on) ++active_slots;
@@ -25422,10 +25679,10 @@ int main(int argc, char** argv) {
                             const float a_mean = 0.25f * a_sum;
                             if (active_slots >= 6) {
                                 if (a_max < 0.40f) quad_n_out = 1;
-                                else if (a_mean < 0.68f) quad_n_out = std::min(2, pm_drafts);
+                                else if (a_mean < 0.68f) quad_n_out = std::min(2, eff_pm_nout);
                             } else if (active_slots >= 3) {
                                 if (a_max < 0.30f) quad_n_out = 1;
-                                else if (a_max < 0.50f) quad_n_out = std::min(2, pm_drafts);
+                                else if (a_max < 0.50f) quad_n_out = std::min(2, eff_pm_nout);
                             }
                         }
                         bool wait_ok = true;
@@ -25457,7 +25714,14 @@ int main(int argc, char** argv) {
                     const Blk& blk1 = blks[i1];
                     strata::core::MtpDrafter& d0 = *slot_mtp[(size_t) blk0.b];
                     strata::core::MtpDrafter& d1 = *slot_mtp[(size_t) blk1.b];
+#ifdef STRATA_Q4_OPT
+                    const int pair_sum_lT = std::max(blk0.n + blk1.n, blk0.keep + blk1.keep);
+                    if (eff_pm_nout > d0.max_t() - 1 ||
+                        ((q4_ragged_active || q4_adaptive_active) && pair_sum_lT > (int) strata::kernels::kVerifyNarrowT) ||
+                        !d0.can_pair_chain_with(d1)) continue;
+#else
                     if (pm_drafts > d0.max_t() - 1 || !d0.can_pair_chain_with(d1)) continue;
+#endif
                     const strata::core::OnDevice on_slot_mtp(d0.device());
                     bs[(size_t) blk0.b].draft_ready = false;
                     bs[(size_t) blk1.b].draft_ready = false;
@@ -25465,6 +25729,23 @@ int main(int argc, char** argv) {
                     int32_t nxt1[strata::kernels::kVerifyMaxT] = {};
                     const int32_t* toks0 = blk_toks(blk0, nxt0);
                     const int32_t* toks1 = blk_toks(blk1, nxt1);
+#ifdef STRATA_Q4_OPT
+                    int pair_n_out = eff_pm_nout;
+                    if (adaptive_nout_on && eff_pm_nout > 1) {
+                        int active_slots = 0;
+                        for (const BSlot& ab : bs)
+                            if (ab.active && !ab.rd_on) ++active_slots;
+                        const float a_pair = std::max(bs[(size_t) blk0.b].ema_alpha, bs[(size_t) blk1.b].ema_alpha);
+                        const float a_mean = 0.5f * (bs[(size_t) blk0.b].ema_alpha + bs[(size_t) blk1.b].ema_alpha);
+                        if (active_slots >= 6) {
+                            if (a_pair < 0.40f) pair_n_out = 1;
+                            else if (a_mean < 0.68f) pair_n_out = std::min(2, eff_pm_nout);
+                        } else if (active_slots >= 3) {
+                            if (a_pair < 0.30f) pair_n_out = 1;
+                            else if (a_pair < 0.50f) pair_n_out = std::min(2, eff_pm_nout);
+                        }
+                    }
+#else
                     int pair_n_out = pm_drafts;
                     if (adaptive_nout_on && pm_drafts > 1) {
                         int active_slots = 0;
@@ -25480,6 +25761,7 @@ int main(int argc, char** argv) {
                             else if (a_pair < 0.50f) pair_n_out = std::min(2, pm_drafts);
                         }
                     }
+#endif
                     if (cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk0.b], 0) != cudaSuccess ||
                         cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk1.b], 0) != cudaSuccess ||
                         !d0.chain_pair_launch(d1, blk0.n, toks0, G.pos[blk0.f], blk0.keep - 1,
@@ -25507,7 +25789,13 @@ int main(int argc, char** argv) {
                 // row t pairs with the token at the next position: the window's picks, or - prompt rows - the prompt's
                 int32_t nxt[strata::kernels::kVerifyMaxT] = {};
                 const int32_t* toks = blk_toks(blk, nxt);
+#ifdef STRATA_Q4_OPT
+                const int n_out = sl.active && !sl.rd_on
+                    ? std::min(eff_pm_nout, std::max(1, slot_mtp[(size_t) blk.b]->max_t() - 1))
+                    : 1;   // (proposals only for a window that drafts)
+#else
                 const int n_out = sl.active && !sl.rd_on ? pm_drafts : 1;   // (proposals only for a window that drafts)
+#endif
                 if (cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(), pm_copied[(size_t) blk.b], 0) != cudaSuccess ||
                     !slot_mtp[(size_t) blk.b]->chain_launch(blk.n, toks, G.pos[blk.f], blk.keep - 1, nullptr, 0,
                                                             n_out, 0, err)) {
@@ -26315,7 +26603,11 @@ int main(int argc, char** argv) {
                             if (n_active != 1 || !bs[(size_t) b].rd_on) continue;
                             const int dr = pmtp_plan(b);
                             if (dr < 0) return false;
+#ifdef STRATA_Q4_OPT
+                            if (dr == 1 && 1 + bs[(size_t) b].w_rd + bs[(size_t) b].w_rd_x == slot_read_wide_cap) {
+#else
                             if (dr == 1 && 1 + bs[(size_t) b].w_rd + bs[(size_t) b].w_rd_x == pmtp_group_cap) {
+#endif
                                 ahead_b = b;
                                 pick = idle;
                             }
@@ -26362,9 +26654,70 @@ int main(int argc, char** argv) {
                                     last = pick * GS + t;
                                 }
                             if (n_active == 1 && bs[(size_t) last].rd_on &&
+#ifdef STRATA_Q4_OPT
+                                1 + bs[(size_t) last].w_rd + bs[(size_t) last].w_rd_x == slot_read_wide_cap)
+#else
                                 1 + bs[(size_t) last].w_rd + bs[(size_t) last].w_rd_x == pmtp_group_cap)
+#endif
                                 wide_b = last;
                         }
+#ifdef STRATA_Q4_OPT
+                        bool q4_grp_has_rd = false;
+                        if ((q4_ragged_active || q4_adaptive_active) && ahead_b < 0) {
+                            for (int t = 0; t < GS; ++t) {
+                                const BSlot& sl_r = bs[(size_t) (pick * GS + t)];
+                                if (sl_r.active && sl_r.rd_on) { q4_grp_has_rd = true; break; }
+                            }
+                        }
+                        if ((q4_ragged_active || q4_adaptive_active) && ahead_b < 0 && !q4_grp_has_rd &&
+                            GS <= strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots) {
+                            const int g_act = q4_count_group_active(pick);
+                            const auto sched = q4_sched_for_group(g_act);
+                            const int slot_draft_cap = std::max(0, std::min(pm_drafter_rows() - 1, pmtp_group_cap - 1));
+                            strata::program::piped_spec::RaggedSlotInput gin[strata::program::piped_spec::RaggedGroupPlan::kMaxGroupSlots]{};
+                            for (int t = 0; t < GS; ++t) {
+                                const int b = pick * GS + t;
+                                BSlot& sl = bs[(size_t) b];
+                                gin[t].slot_id = b;
+                                gin[t].active = sl.active;
+                                gin[t].rd_on = sl.rd_on;
+                                gin[t].stop = sl.stop;
+                                if (!sl.active) continue;
+                                const int rm = q4_slot_room(sl, slot_draft_cap);
+                                gin[t].room = rm;
+                                gin[t].mtp_ready = sl.draft_ready;
+                                gin[t].mtp_n = sl.n_drafts;
+                                if (q4_ragged_active) {
+                                    gin[t].sam_hit = q4_probe_slot_sam(b, sched.sam_k_suf, rm);
+                                    gin[t].sam_n = sl.lk_n;
+                                    gin[t].sam_lcs = sl.lk_m;
+                                }
+                            }
+                            const auto plan = strata::program::piped_spec::pack_ragged_piped_group(
+                                gin, GS, sched.pm_drafts, sched.sam_k_suf,
+                                std::min<int>(pmtp_group_cap, (int) strata::kernels::kVerifyMaxT),
+                                pm_drafter_rows(), q4_ragged_active);
+                            for (int t = 0; t < GS; ++t) {
+                                const int b = pick * GS + t;
+                                BSlot& sl = bs[(size_t) b];
+                                if (!sl.active) continue;
+                                ++G.active;
+                                const auto& dec = plan.slots[t];
+                                sl.w_lk = dec.use_sam;
+                                sl.w_n = dec.draft_count;
+                                G.rows[G.S] = b;
+                                G.tok[G.S] = sl.x;
+                                G.pos[G.S] = sl.p;
+                                ++G.S;
+                                for (int j = 0; j < dec.draft_count && G.S < (int) strata::kernels::kVerifyMaxT; ++j) {
+                                    G.rows[G.S] = b;
+                                    G.tok[G.S] = dec.use_sam ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
+                                    G.pos[G.S] = sl.p + 1 + j;
+                                    ++G.S;
+                                }
+                            }
+                        } else
+#endif
                         for (int t = 0; t < GS && ahead_b < 0; ++t) {
                             const int b = pick * GS + t;
                             const BSlot& sl = bs[(size_t) b];
@@ -28245,6 +28598,41 @@ int main(int argc, char** argv) {
                     if (!ver.set_slot_logit_bias(b, t.bias, err)) {
                         serve_printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str()); t.ok = false; continue;
                     }
+#ifdef STRATA_Q4_OPT
+                    if ((plk || (piped_suffix && pmtp)) && (size_t) b < slot_sfx.size()) {
+                        strata::spec::SuffixDrafter& sx = slot_sfx[(size_t) b];
+                        static const bool sfx_epoch = [] {
+                            const char* v = std::getenv("STRATA_SUFFIX_EPOCH_TABLE");
+                            return v != nullptr && v[0] == '1' && v[1] == '\0';
+                        }();
+                        static thread_local std::vector<int32_t> sfx_scratch;
+                        const size_t n_all = t.all.size();
+                        if ((batch_admit_wake || sx.sam_528k()) && t.pfx > 0 && !t.nvme_restored) {
+                            const std::vector<int32_t>& h = sx.history();
+                            const auto act = strata::program::piped_spec::plan_badmit_sam_reuse(
+                                sx.sam_528k(), sfx_epoch, h.data(), h.size(), t.all.data(), n_all, (size_t) t.pfx,
+                                sx.hash64(), bs[(size_t) b].ids_hash64, &strata::spec::SuffixDrafter::step_hash64);
+                            if (act == strata::program::piped_spec::BadmitSamReuseAction::kTruncateToPfx) {
+                                sx.truncate_to((size_t) t.pfx);
+                            } else if (act == strata::program::piped_spec::BadmitSamReuseAction::kResetAndRebuild) {
+                                sx.reset();
+                            }
+                            const size_t have =
+                                act == strata::program::piped_spec::BadmitSamReuseAction::kResetAndRebuild ? 0 : sx.size();
+                            if (have < n_all) {
+                                sfx_scratch.resize(n_all - have);
+                                for (size_t si = 0; si < n_all - have; ++si) sfx_scratch[si] = (int32_t) t.all[have + si];
+                                sx.append(sfx_scratch.data(), sfx_scratch.size());
+                            }
+                        } else {
+                            sx.reset();
+                            sfx_scratch.resize(n_all);
+                            for (size_t si = 0; si < n_all; ++si) sfx_scratch[si] = (int32_t) t.all[si];
+                            sx.append(sfx_scratch.data(), sfx_scratch.size());
+                        }
+                        sx.set_prompt_len(n_all);
+                    }
+#else
                     if (plk) {
                         strata::spec::SuffixDrafter& sx = slot_sfx[(size_t) b];
                         static const bool sfx_epoch = [] {
@@ -28284,6 +28672,7 @@ int main(int argc, char** argv) {
                             sx.append(sfx_scratch.data(), sfx_scratch.size());
                         }
                     }
+#endif
                 }
                 ba_setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - ba_setup_t0).count();
                 // Optional base_save_key + base_save_len prefix capture pass (exact GDN/QSA state at root_len).
@@ -30328,6 +30717,31 @@ int main(int argc, char** argv) {
 #endif
                         sl.rd_ck = turn_at;
                     }
+#ifdef STRATA_Q4_OPT
+                    if ((plk || (piped_suffix && pmtp)) && (size_t) b < slot_sfx.size()) {
+                        strata::spec::SuffixDrafter& sx = slot_sfx[(size_t) b];
+                        const std::vector<int32_t>& h = sx.history();
+                        bool on = h.size() >= (size_t) rd_from && h.size() <= (size_t) n;
+                        for (size_t i = (size_t) std::max<int64_t>(0, rd_from - 64); on && i < h.size(); ++i)
+                            on = h[i] == (int32_t) ids[i];
+                        if (!on && sx.sam_528k() && rd_from > 0 && h.size() > (size_t) rd_from && (size_t) rd_from <= (size_t) n) {
+                            bool pfx_ok = true;
+                            for (size_t i = (size_t) std::max<int64_t>(0, rd_from - 64); i < (size_t) rd_from; ++i)
+                                if (h[i] != (int32_t) ids[i]) { pfx_ok = false; break; }
+                            if (pfx_ok) {
+                                sx.truncate_to((size_t) rd_from);
+                                on = true;
+                            }
+                        }
+                        const size_t have = on ? sx.size() : 0;
+                        std::vector<int32_t> rest;
+                        rest.reserve((size_t) n - have);
+                        for (size_t i = have; i < (size_t) n; ++i) rest.push_back((int32_t) ids[i]);
+                        if (!on) sx.reset();
+                        sx.append(rest.data(), rest.size());
+                        sx.set_prompt_len((size_t) n);
+                    }
+#else
                     if (plk) {
                         // STRATA_PIPED_LOOKUP: the slot's lookup history - its tokens and the one its next window was to
                         // feed - goes on with this prompt where the prompt continues it, and is indexed again where the
@@ -30345,6 +30759,7 @@ int main(int argc, char** argv) {
                         sx.append(rest.data(), rest.size());
                         sx.set_prompt_len((size_t) n);
                     }
+#endif
                     const double set_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
                     std::fprintf(stderr, "strata batch: slot %d reads its conversation's next turn in its own windows: %lld "
                                          "tokens after the %lld it holds (%s), set up in %.1f ms\n", b, (long long) (n - rd_from),
@@ -38047,7 +38462,16 @@ int main(int argc, char** argv) {
                             strata::spec::SuffixDrafter& sfxs = slot_sfx[(size_t) admit_slot];
                             sfxs.reset();
                             if (!sl.ids.empty()) sfxs.append(sl.ids.data(), sl.ids.size());
+#ifdef STRATA_Q4_OPT
+                            sfxs.set_prompt_len(sl.ids.size());
                             if (sl.ids.empty() || sl.ids.back() != sl.x) sfxs.append(sl.x);
+                            sl.lk_at = -1;
+                            sl.lk_n = 0;
+                            sl.w_n = 0;
+                            sl.w_lk = false;
+#else
+                            if (sl.ids.empty() || sl.ids.back() != sl.x) sfxs.append(sl.x);
+#endif
                             admit_prob = sl.dprob.data();
                         }
                         if (strata::core::mtp_pair_t2_coupled_on() && slot_mtp[(size_t) admit_slot]->coupled() && sl.pen_n > 0) {

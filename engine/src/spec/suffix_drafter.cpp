@@ -1240,8 +1240,70 @@ float sam_calibrate_step_prob(int match_len, uint32_t c_step, uint32_t c_step_to
 // Compact O(1)-amortized 128K Incremental Suffix Automaton (<= 270,336 states, ~14-20 MiB total).
 // Stores 1 outgoing edge inline per state (avoiding hash-table probes on ~85% of states) and spills
 // multi-branch states into a flat open-addressed hash table with per-state adjacency links.
+#ifdef STRATA_Q4_OPT
+struct SuffixDrafter::Interior6Gram {
+    static constexpr int kWays = 4;
+    struct Bucket {
+        uint64_t key = 0;
+        uint32_t pos[kWays] = {};
+        uint8_t n = 0;
+    };
+    std::vector<Bucket> tab;
+    size_t mask = 0;
+    size_t lo = 0;
+    size_t hi = 0;
+
+    void clear() {
+        std::vector<Bucket>().swap(tab);
+        mask = 0;
+        lo = 0;
+        hi = 0;
+    }
+    bool empty() const { return tab.empty(); }
+    size_t memory_bytes() const { return tab.capacity() * sizeof(Bucket); }
+
+    static inline uint64_t key6_ptr(const int32_t* p) {
+        uint64_t h = 0x517cc1b727220a95ull;
+        for (int i = 0; i < 6; ++i) {
+            h = mix(h ^ ((uint64_t) (uint32_t) p[i] + 0x9E3779B97F4A7C15ull));
+        }
+        return h | 1ull;
+    }
+
+    void build(const std::vector<int32_t>& hist, size_t gap_lo, size_t gap_hi) {
+        clear();
+        if (gap_hi <= gap_lo || gap_hi > hist.size() || gap_hi < 6) return;
+        const size_t start_end = std::max<size_t>(5, gap_lo);
+        if (gap_hi <= start_end) return;
+        const size_t count = gap_hi - start_end;
+        size_t cap = 1024;
+        while (cap < count * 2 && cap < (size_t(1) << 19)) cap <<= 1;
+        tab.assign(cap, Bucket{});
+        mask = cap - 1;
+        lo = gap_lo;
+        hi = gap_hi;
+        for (size_t end = start_end; end < gap_hi; ++end) {
+            const uint64_t k = key6_ptr(hist.data() + end - 5);
+            for (size_t idx = (size_t) k & mask, probe = 0; probe < 16; idx = (idx + 1) & mask, ++probe) {
+                Bucket& b = tab[idx];
+                if (b.key == 0 || b.key == k) {
+                    b.key = k;
+                    for (int w = kWays - 1; w > 0; --w) b.pos[w] = b.pos[w - 1];
+                    b.pos[0] = (uint32_t) end;
+                    if (b.n < kWays) ++b.n;
+                    break;
+                }
+            }
+        }
+    }
+};
+#endif
+
 struct SuffixDrafter::SamEngine {
     static constexpr uint32_t kNoPos = std::numeric_limits<uint32_t>::max();
+#ifdef STRATA_Q4_OPT
+    static constexpr int32_t kGapSentinel = std::numeric_limits<int32_t>::min();
+#endif
     static constexpr int kMaxOnlinePropHops = 64;
     static constexpr int kMaxBranchScan = 64;
 
@@ -1274,11 +1336,31 @@ struct SuffixDrafter::SamEngine {
     size_t edge_count_ = 0;
     int32_t last_ = 0;
     bool stats_dirty_ = false;
+#ifdef STRATA_Q4_OPT
+    std::vector<uint32_t> pos_to_hist_pos_;
+    size_t max_tokens_ = SuffixDrafter::kSamMaxTokens;
+    size_t covered_end_ = 0;
+    size_t chunks_streamed_ = 0;
+    bool lazy_growth_ = false;
+    bool windowed_ = false;
+#endif
 
     SamEngine() {
         init_table(1u << 14);
         reset();
     }
+#ifdef STRATA_Q4_OPT
+    explicit SamEngine(bool lazy_528k)
+        : max_tokens_(lazy_528k ? SuffixDrafter::kSamMaxTokens528K : SuffixDrafter::kSamMaxTokens),
+          lazy_growth_(lazy_528k) {
+        init_table(lazy_528k ? (1u << 11) : (1u << 14));
+        reset();
+    }
+    void configure_528k(bool on) {
+        max_tokens_ = on ? SuffixDrafter::kSamMaxTokens528K : SuffixDrafter::kSamMaxTokens;
+        lazy_growth_ = on;
+    }
+#endif
 
     static inline uint64_t edge_key(int32_t st, int32_t tok) {
         return ((uint64_t) (uint32_t) st << 32) | (uint32_t) tok;
@@ -1306,6 +1388,22 @@ struct SuffixDrafter::SamEngine {
     }
 
     void reset() {
+#ifdef STRATA_Q4_OPT
+        if (lazy_growth_ && (states_.capacity() > 65536 || edges_.size() > (1u << 15))) {
+            std::vector<State>().swap(states_);
+            std::vector<int32_t>().swap(pos_to_state_);
+            std::vector<uint32_t>().swap(pos_to_hist_pos_);
+            std::vector<uint32_t>().swap(used_slots_);
+            std::vector<int32_t>().swap(cnt_);
+            std::vector<int32_t>().swap(order_);
+            std::vector<Edge>().swap(edges_);
+            init_table(1u << 11);
+        }
+        pos_to_hist_pos_.clear();
+        covered_end_ = 0;
+        chunks_streamed_ = 0;
+        windowed_ = false;
+#endif
         states_.clear();
         states_.push_back(State{});
         pos_to_state_.clear();
@@ -1323,9 +1421,17 @@ struct SuffixDrafter::SamEngine {
     }
 
     size_t memory_bytes() const {
+#ifdef STRATA_Q4_OPT
+        return states_.capacity() * sizeof(State) +
+               edges_.capacity() * sizeof(Edge) +
+               pos_to_state_.capacity() * sizeof(int32_t) +
+               pos_to_hist_pos_.capacity() * sizeof(uint32_t) +
+               used_slots_.capacity() * sizeof(uint32_t);
+#else
         return states_.capacity() * sizeof(State) +
                edges_.capacity() * sizeof(Edge) +
                pos_to_state_.capacity() * sizeof(int32_t);
+#endif
     }
 
     void rehash(size_t new_cap) {
@@ -1396,9 +1502,16 @@ struct SuffixDrafter::SamEngine {
         st.len = states_[(size_t) last_].len + 1;
         st.last_end = pos;
         st.prev_end = kNoPos;
+#ifdef STRATA_Q4_OPT
+        st.occ_count = (pos == kNoPos) ? 0u : 1u;
+#else
         st.occ_count = 1;
+#endif
         states_.push_back(st);
         pos_to_state_.push_back(cur);
+#ifdef STRATA_Q4_OPT
+        pos_to_hist_pos_.push_back(pos);
+#endif
 
         int32_t v = last_;
         while (v >= 0 && find_edge(v, tok) < 0) {
@@ -1444,7 +1557,11 @@ struct SuffixDrafter::SamEngine {
             }
         }
         last_ = cur;
+#ifdef STRATA_Q4_OPT
+        if (online_stats && !stats_dirty_ && pos != kNoPos) {
+#else
         if (online_stats && !stats_dirty_) {
+#endif
             int hops = 0;
             for (int32_t u = states_[(size_t) cur].link; u >= 0 && hops < kMaxOnlinePropHops; u = states_[(size_t) u].link, ++hops) {
                 states_[(size_t) u].occ_count += 1;
@@ -1454,6 +1571,38 @@ struct SuffixDrafter::SamEngine {
     }
 
     void append_batch(const int32_t* tokens, size_t n, size_t base_pos) {
+#ifdef STRATA_Q4_OPT
+        if (lazy_growth_) {
+            if (n == 0 || base_pos >= max_tokens_) return;
+            const size_t take = std::min(n, max_tokens_ - base_pos);
+            constexpr size_t kChunk = SuffixDrafter::kSamStreamChunkTokens;
+            const bool bulk = (take >= 64);
+            if (bulk) stats_dirty_ = true;
+            for (size_t off = 0; off < take; off += kChunk) {
+                const size_t cn = std::min(kChunk, take - off);
+                ++chunks_streamed_;
+                const size_t need_states = states_.size() + cn * 2 + 16;
+                if (states_.capacity() < need_states) {
+                    size_t next_cap = std::max<size_t>(256, states_.capacity() * 2);
+                    while (next_cap < need_states) next_cap *= 2;
+                    states_.reserve(std::min<size_t>(max_tokens_ * 2 + 16, next_cap));
+                }
+                const size_t need_pos = pos_to_state_.size() + cn;
+                if (pos_to_state_.capacity() < need_pos) {
+                    size_t next_cap = std::max<size_t>(256, pos_to_state_.capacity() * 2);
+                    while (next_cap < need_pos) next_cap *= 2;
+                    const size_t cap_lim = std::min<size_t>(max_tokens_ + 16, next_cap);
+                    pos_to_state_.reserve(cap_lim);
+                    pos_to_hist_pos_.reserve(cap_lim);
+                }
+                for (size_t i = 0; i < cn; ++i) {
+                    extend_one(tokens[off + i], (uint32_t) (base_pos + off + i), !bulk);
+                }
+            }
+            covered_end_ = std::max(covered_end_, base_pos + take);
+            return;
+        }
+#endif
         if (n == 0 || base_pos >= SuffixDrafter::kSamMaxTokens) return;
         const size_t take = std::min(n, SuffixDrafter::kSamMaxTokens - base_pos);
         const size_t final_n = base_pos + take;
@@ -1480,7 +1629,45 @@ struct SuffixDrafter::SamEngine {
                 extend_one(tokens[i], (uint32_t) (base_pos + i), true);
             }
         }
+#ifdef STRATA_Q4_OPT
+        covered_end_ = std::max(covered_end_, final_n);
+#endif
     }
+
+#ifdef STRATA_Q4_OPT
+    void rebuild_windowed(const std::vector<int32_t>& hist, size_t head_len, size_t tail_start) {
+        reset();
+        const size_t n = std::min(hist.size(), max_tokens_);
+        if (n == 0) return;
+        head_len = std::min(head_len, n);
+        tail_start = std::max(head_len, std::min(tail_start, n));
+        windowed_ = (tail_start > head_len);
+        const size_t span_n = head_len + (windowed_ ? 1 : 0) + (n - tail_start);
+        states_.reserve(span_n * 2 + 16);
+        pos_to_state_.reserve(span_n);
+        pos_to_hist_pos_.reserve(span_n);
+        stats_dirty_ = true;
+        constexpr size_t kChunk = SuffixDrafter::kSamStreamChunkTokens;
+        for (size_t off = 0; off < head_len; off += kChunk) {
+            const size_t cn = std::min(kChunk, head_len - off);
+            ++chunks_streamed_;
+            for (size_t i = 0; i < cn; ++i) {
+                extend_one(hist[off + i], (uint32_t) (off + i), false);
+            }
+        }
+        if (windowed_) {
+            extend_one(kGapSentinel, kNoPos, false);
+        }
+        for (size_t off = tail_start; off < n; off += kChunk) {
+            const size_t cn = std::min(kChunk, n - off);
+            ++chunks_streamed_;
+            for (size_t i = 0; i < cn; ++i) {
+                extend_one(hist[off + i], (uint32_t) (off + i), false);
+            }
+        }
+        covered_end_ = n;
+    }
+#endif
 
     void finalize_stats() {
         const size_t S = states_.size();
@@ -1495,13 +1682,31 @@ struct SuffixDrafter::SamEngine {
             states_[i].prev_end = kNoPos;
         }
         for (size_t p = 0; p < N; ++p) {
+#ifdef STRATA_Q4_OPT
+            const uint32_t hp = (p < pos_to_hist_pos_.size()) ? pos_to_hist_pos_[p] : (uint32_t) p;
+            if (hp == kNoPos) continue;
+            State& st = states_[(size_t) pos_to_state_[p]];
+            st.occ_count += 1;
+            merge_pos(st, hp);
+#else
             State& st = states_[(size_t) pos_to_state_[p]];
             st.occ_count += 1;
             merge_pos(st, (uint32_t) p);
+#endif
         }
+#ifdef STRATA_Q4_OPT
+        size_t max_len = N;
+        for (const State& st : states_) {
+            if ((size_t) st.len > max_len) max_len = (size_t) st.len;
+        }
+        cnt_.assign(max_len + 1, 0);
+        for (const State& st : states_) ++cnt_[(size_t) st.len];
+        for (size_t i = 1; i <= max_len; ++i) cnt_[i] += cnt_[i - 1];
+#else
         cnt_.assign(N + 1, 0);
         for (const State& st : states_) ++cnt_[(size_t) st.len];
         for (size_t i = 1; i <= N; ++i) cnt_[i] += cnt_[i - 1];
+#endif
         order_.resize(S);
         for (int32_t i = (int32_t) S - 1; i >= 0; --i) {
             order_[(size_t) (--cnt_[(size_t) states_[(size_t) i].len])] = i;
@@ -1537,11 +1742,18 @@ struct SuffixDrafter::SamEngine {
         out = {};
         if (stats_dirty_) finalize_stats();
         const size_t N = pos_to_state_.size();
+#ifdef STRATA_Q4_OPT
+        const size_t cov = covered_end_ > 0 ? covered_end_ : N;
+#endif
         if (N < (size_t) std::max(2, min_match) + 1 || max_k <= 0) return false;
 
         int32_t v = 0;
         int match_len = 0;
+#ifdef STRATA_Q4_OPT
+        if (n_extra == 0 && cov == hist.size()) {
+#else
         if (n_extra == 0 && N == hist.size()) {
+#endif
             // Exact O(1) root longest-suffix lookup: last_.link is provably the longest proper suffix
             // of hist[0..N-1] that occurs at least once strictly before N-1!
             v = states_[(size_t) last_].link;
@@ -1564,7 +1776,11 @@ struct SuffixDrafter::SamEngine {
                     ++cur_len;
                 }
             };
+#ifdef STRATA_Q4_OPT
+            for (size_t i = cov; i < hist.size(); ++i) step_tok(hist[i]);
+#else
             for (size_t i = N; i < hist.size(); ++i) step_tok(hist[i]);
+#endif
             for (int i = 0; i < n_extra; ++i) step_tok(extra[i]);
             if (v > 0 && states_[(size_t) v].edge0_next < 0) {
                 v = states_[(size_t) v].link;
@@ -1591,9 +1807,15 @@ struct SuffixDrafter::SamEngine {
         const uint32_t cur_hist_len = (uint32_t) (hist.size() + (size_t) n_extra);
 
         auto consider_edge = [&](int32_t tok, int32_t target) {
+#ifdef STRATA_Q4_OPT
+            if (tok == kGapSentinel || target <= 0) return;
+            const State& sw = states_[(size_t) target];
+            if (sw.last_end == kNoPos || sw.last_end >= cov) return;
+#else
             if (target <= 0) return;
             const State& sw = states_[(size_t) target];
             if (sw.last_end == kNoPos || sw.last_end >= N) return;
+#endif
             const uint32_t cnt = std::max<uint32_t>(1u, sw.occ_count);
             total_occ += cnt;
             const uint32_t end_before = (sw.last_end > 0) ? (sw.last_end - 1u) : 0u;
@@ -1610,9 +1832,15 @@ struct SuffixDrafter::SamEngine {
             total_eff += eff_cnt;
 
             uint32_t emit_pos = sw.last_end;
+#ifdef STRATA_Q4_OPT
+            if (emit_pos + 1u >= cov && sw.prev_end != kNoPos && sw.prev_end + 1u < cov) {
+                emit_pos = sw.prev_end;
+            }
+#else
             if (emit_pos + 1u >= N && sw.prev_end != kNoPos && sw.prev_end + 1u < N) {
                 emit_pos = sw.prev_end;
             }
+#endif
 
             RawBr cand{tok, target, cnt, eff_cnt, sw.last_end, emit_pos};
             // Sort by (eff_count DESC, last_end DESC) so recent local & high-frequency continuations win top-3.
@@ -1633,6 +1861,26 @@ struct SuffixDrafter::SamEngine {
             }
         };
 
+#ifdef STRATA_Q4_OPT
+        // Walk suffix links when the longest matching state only precedes kGapSentinel (or has no
+        // valid in-coverage continuation) so valid shorter suffixes are never dropped.
+        while (v > 0 && match_len >= min_match) {
+            n_top = 0;
+            total_occ = 0;
+            total_eff = 0;
+            max_end_pos = 0;
+            const State& sv = states_[(size_t) v];
+            if (sv.edge0_next >= 0) consider_edge(sv.edge0_tok, sv.edge0_next);
+            int scanned = 1;
+            for (int32_t e = sv.head_edge; e >= 0 && scanned < kMaxBranchScan; e = edges_[(size_t) e].next_from_state, ++scanned) {
+                consider_edge(edges_[(size_t) e].tok, edges_[(size_t) e].next);
+            }
+            if (n_top > 0 && total_occ > 0) break;
+            v = sv.link;
+            match_len = (v > 0) ? states_[(size_t) v].len : 0;
+        }
+        if (v <= 0 || match_len < min_match || n_top == 0 || total_occ == 0) return false;
+#else
         const State& sv = states_[(size_t) v];
         if (sv.edge0_next >= 0) consider_edge(sv.edge0_tok, sv.edge0_next);
         int scanned = 1;
@@ -1640,6 +1888,7 @@ struct SuffixDrafter::SamEngine {
             consider_edge(edges_[(size_t) e].tok, edges_[(size_t) e].next);
         }
         if (n_top == 0 || total_occ == 0) return false;
+#endif
 
         out.match_len = match_len;
         out.occ_count = total_occ;
@@ -1673,7 +1922,11 @@ struct SuffixDrafter::SamEngine {
                     continue;
                 }
                 const size_t qpos = (size_t) rb.src_pos + (size_t) k;
+#ifdef STRATA_Q4_OPT
+                if (qpos < cov && qpos < hist.size()) {
+#else
                 if (qpos < N) {
+#endif
                     tok = hist[qpos];
                 } else {
                     break;
@@ -1710,6 +1963,9 @@ namespace {
 int g_sfx_v2_default = 1;   // set_v2_default (the engines, at start)
 int g_sfx_v3_default = 0;   // opt-in Stage 3A default (STRATA_SUFFIX_V3=1 or nv8211 via set_v3_default)
 int g_sfx_sam_default = 0;  // set_sam_default (off by default; enabled under STRATA_R9700_Q4=1 on R9700)
+#ifdef STRATA_Q4_OPT
+int g_sfx_sam_528k_default = 0;  // opt-in lazy 528,384-token SAM (STRATA_SUFFIX_SAM_528K=1 or STRATA_PIPED_SUFFIX=1)
+#endif
 }
 
 void SuffixDrafter::set_v2_default(bool on) { g_sfx_v2_default = on ? 1 : 0; }
@@ -1736,6 +1992,15 @@ bool SuffixDrafter::sam_default() {
 void SuffixDrafter::set_sam_mode(bool on) {
     if (sam_mode_ == on) return;
     sam_mode_ = on;
+#ifdef STRATA_Q4_OPT
+    if (!sam_mode_) {
+        sam_528k_ = false;
+        sam_rebuild_pending_ = false;
+        sam_gap_lo_ = 0;
+        sam_gap_hi_ = 0;
+        if (interior6_) interior6_->clear();
+    }
+#endif
     if (sam_mode_) {
         if (!sam_) sam_ = std::make_unique<SamEngine>();
         sam_->reset();
@@ -1772,8 +2037,177 @@ size_t SuffixDrafter::sam_state_count() const {
 }
 
 size_t SuffixDrafter::sam_memory_bytes() const {
+#ifdef STRATA_Q4_OPT
+    size_t b = sam_ ? sam_->memory_bytes() : 0;
+    if (interior6_) b += interior6_->memory_bytes();
+    return b;
+#else
     return sam_ ? sam_->memory_bytes() : 0;
+#endif
 }
+
+#ifdef STRATA_Q4_OPT
+void SuffixDrafter::set_sam_528k_default(bool on) { g_sfx_sam_528k_default = on ? 1 : 0; }
+
+bool SuffixDrafter::sam_528k_default() {
+    if (const char* e = std::getenv("STRATA_SUFFIX_SAM_528K"); e != nullptr && e[0] != '\0') return e[0] != '0';
+    if (const char* ps = std::getenv("STRATA_PIPED_SUFFIX"); ps != nullptr && ps[0] == '1') return true;
+    return g_sfx_sam_528k_default != 0;
+}
+
+void SuffixDrafter::set_sam_528k(bool on) {
+    if (sam_528k_ == on && (!on || sam_mode_)) return;
+    sam_528k_ = on;
+    sam_rebuild_pending_ = false;
+    sam_gap_lo_ = 0;
+    sam_gap_hi_ = 0;
+    if (interior6_) interior6_->clear();
+    if (on) {
+        sam_mode_ = true;
+        // Release legacy dense hash tables when moving to lazy 528K SAM so short slots stay <2 MiB.
+        std::vector<Slot>().swap(table_);
+        std::vector<Slot>().swap(table6_);
+        mask_ = 0;
+        if (!sam_) {
+            sam_ = std::make_unique<SamEngine>(true);
+        } else {
+            sam_->configure_528k(true);
+            sam_->reset();
+        }
+        if (!hist_.empty()) sam_->append_batch(hist_.data(), hist_.size(), 0);
+    } else if (sam_) {
+        sam_->configure_528k(false);
+        sam_->reset();
+        if (sam_mode_ && !hist_.empty()) sam_->append_batch(hist_.data(), hist_.size(), 0);
+    }
+}
+
+bool SuffixDrafter::sam_has_interior_gap() const {
+    return sam_gap_hi_ > sam_gap_lo_;
+}
+
+size_t SuffixDrafter::sam_chunks_streamed() const {
+    return sam_ ? sam_->chunks_streamed_ : 0;
+}
+
+void SuffixDrafter::ensure_sam_ready() {
+    if (!sam_rebuild_pending_) return;
+    sam_rebuild_pending_ = false;
+    if (!sam_mode_) return;
+    if (!sam_) sam_ = std::make_unique<SamEngine>(sam_528k_);
+    const size_t n = hist_.size();
+    const size_t head_len = std::min<size_t>(kSamTruncateHeadTokens, n);
+    const size_t tail_start = std::max<size_t>(head_len, n > kSamTruncateTailTokens ? (n - kSamTruncateTailTokens) : 0);
+    sam_->rebuild_windowed(hist_, head_len, tail_start);
+    sam_gap_lo_ = head_len;
+    sam_gap_hi_ = tail_start;
+    if (tail_start > head_len) {
+        if (!interior6_) interior6_ = std::make_unique<Interior6Gram>();
+        interior6_->build(hist_, head_len, tail_start);
+    } else if (interior6_) {
+        interior6_->clear();
+    }
+}
+
+void SuffixDrafter::truncate_to(size_t new_len) {
+    if (new_len >= hist_.size()) return;
+    if (new_len == 0) {
+        reset();
+        return;
+    }
+    hist_.resize(new_len);
+    uint64_t h = 0;
+    for (int32_t tok : hist_) h = step_hash64(h, tok);
+    hash64_ = h;
+    last_match_ = 0;
+    last_source_ = 0;
+    last_hit_end_ = 0;
+    last_hit_cur_ = 0;
+    confirmed_end_ = 0;
+    confirmed_cur_ = 0;
+    has_cursor_ = false;
+    cursor_confirmed_ = false;
+    if (shadow_) {
+        const size_t old_plen = shadow_->prompt_len;
+        shadow_->reset_session();
+        shadow_->prompt_len = std::min(old_plen, new_len);
+        shadow_->cue_scanned = shadow_->prompt_len;
+    }
+    if (sam_mode_) {
+        // SAM cannot O(1)-delete backwards: defer lazy rebuild over [0..4K) U [max(4K, new_len-64K)..new_len).
+        sam_rebuild_pending_ = true;
+        sam_gap_lo_ = 0;
+        sam_gap_hi_ = 0;
+        if (interior6_) interior6_->clear();
+        return;
+    }
+    // Non-SAM fallback: rebuild clean 3-gram/6-gram tables over [0..new_len).
+    if (++epoch_ == 0 || !epoch_mode_) {
+        if (epoch_ == 0) epoch_ = 1;
+        if (!table_.empty()) std::fill(table_.begin(), table_.end(), Slot{});
+        if (!table6_.empty()) std::fill(table6_.begin(), table6_.end(), Slot{});
+    }
+    for (size_t end = 0; end < new_len; ++end) {
+        if (end >= 2 && !table_.empty()) {
+            if (Slot* s = find_slot(table_, key3_at(end), true)) {
+                for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+                s->pos[0] = (uint32_t) end;
+                if (s->n < ways_) ++s->n;
+            }
+        }
+        if (v2_ && end >= 5 && !table6_.empty()) {
+            if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
+                for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
+                s6->pos[0] = (uint32_t) end;
+                if (s6->n < WAYS) ++s6->n;
+            }
+        }
+    }
+}
+
+int SuffixDrafter::propose_interior6(const int32_t* extra, int n_extra, int max_k, int32_t* out,
+                                     int* match_out, uint32_t* end_pos_out) const {
+    if (!interior6_ || interior6_->empty() || max_k <= 0) return 0;
+    const size_t base_n = hist_.size();
+    const size_t tot_n = base_n + (size_t) std::max(0, n_extra);
+    if (tot_n < 6) return 0;
+    auto tok_at = [&](size_t idx) -> int32_t {
+        return idx < base_n ? hist_[idx] : extra[idx - base_n];
+    };
+    int32_t tail6[6];
+    for (int i = 0; i < 6; ++i) tail6[i] = tok_at(tot_n - 6 + (size_t) i);
+    const uint64_t k = Interior6Gram::key6_ptr(tail6);
+    const Interior6Gram::Bucket* found = nullptr;
+    for (size_t idx = (size_t) k & interior6_->mask, probe = 0; probe < 16;
+         idx = (idx + 1) & interior6_->mask, ++probe) {
+        const Interior6Gram::Bucket& b = interior6_->tab[idx];
+        if (b.key == 0) break;
+        if (b.key == k) { found = &b; break; }
+    }
+    if (found == nullptr) return 0;
+    const int min_need = std::max(6, min_match_);
+    size_t best_end = 0;
+    int best_len = 0;
+    for (int w = 0; w < (int) found->n; ++w) {
+        const size_t p = (size_t) found->pos[w];
+        if (p < 5 || p + 1 >= base_n) continue;
+        int m = 0;
+        const int lim = std::min<int>(max_match_, (int) std::min(p + 1, tot_n));
+        while (m < lim && hist_[p - (size_t) m] == tok_at(tot_n - 1 - (size_t) m)) ++m;
+        if (m >= min_need && (m > best_len || (m == best_len && p > best_end))) {
+            best_len = m;
+            best_end = p;
+        }
+    }
+    if (best_len < min_need) return 0;
+    const int k_emit = (int) std::min<size_t>((size_t) max_k, base_n - 1 - best_end);
+    if (k_emit <= 0) return 0;
+    for (int i = 0; i < k_emit; ++i) out[i] = hist_[best_end + 1 + (size_t) i];
+    if (match_out != nullptr) *match_out = best_len;
+    if (end_pos_out != nullptr) *end_pos_out = (uint32_t) best_end;
+    return k_emit;
+}
+#endif
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)),
@@ -1781,6 +2215,21 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
     v2_ = v2_default();
     v3_ = v3_default();
     ways_ = v2_ ? WAYS : 4;
+#ifdef STRATA_Q4_OPT
+    sam_528k_ = sam_528k_default();
+    sam_mode_ = sam_default() || sam_528k_;
+    if (sam_mode_) {
+        sam_ = std::make_unique<SamEngine>(sam_528k_);
+    } else {
+        size_t cap = 1;
+        while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
+        if (epoch_mode_) cap = std::min<size_t>(cap, size_t(1) << 16);   // 65,536 * 32B = 2.0 MiB (L3-resident)
+        table_.assign(cap, Slot{});
+        if (v2_) table6_.assign(cap, Slot{});                 // the released index has no 6-gram table
+        mask_ = cap - 1;
+    }
+    hist_.reserve(std::min<size_t>(capacity_tokens, sam_528k_ ? 4096 : (kSamMaxTokens + 4096)));
+#else
     sam_mode_ = sam_default();
     if (sam_mode_) {
         sam_ = std::make_unique<SamEngine>();
@@ -1793,6 +2242,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
         mask_ = cap - 1;
     }
     hist_.reserve(std::min<size_t>(capacity_tokens, kSamMaxTokens + 4096));
+#endif
 }
 
 void SuffixDrafter::configure_from_env() {
@@ -1842,6 +2292,16 @@ void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
 
 void SuffixDrafter::reset() {
     hist_.clear();
+#ifdef STRATA_Q4_OPT
+    if (sam_528k_ && hist_.capacity() > 65536) {
+        std::vector<int32_t>().swap(hist_);
+        hist_.reserve(std::min<size_t>(capacity_tokens_, 4096));
+    }
+    sam_rebuild_pending_ = false;
+    sam_gap_lo_ = 0;
+    sam_gap_hi_ = 0;
+    if (interior6_) interior6_->clear();
+#endif
     if (sam_) sam_->reset();
     last_match_ = 0;
     hash64_ = 0;
@@ -1905,11 +2365,21 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& tab, uint64_t k
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     if (n == 0 || tokens == nullptr) return;
     if (sam_mode_) {
+#ifdef STRATA_Q4_OPT
+        if (sam_rebuild_pending_) ensure_sam_ready();
+        const size_t base = hist_.size();
+        hist_.insert(hist_.end(), tokens, tokens + n);
+        for (size_t i = 0; i < n; ++i) hash64_ = step_hash64(hash64_, tokens[i]);
+        if (!sam_) sam_ = std::make_unique<SamEngine>(sam_528k_);
+        sam_->append_batch(tokens, n, base);
+        return;
+#else
         const size_t base = hist_.size();
         hist_.insert(hist_.end(), tokens, tokens + n);
         if (!sam_) sam_ = std::make_unique<SamEngine>();
         sam_->append_batch(tokens, n, base);
         return;
+#endif
     }
     constexpr size_t kColdHead = 2048, kColdTail = 16384;
     const bool window_index = epoch_mode_ && n > (kColdHead + kColdTail);
@@ -2278,8 +2748,41 @@ bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_
         return true;
     }
 
+#ifdef STRATA_Q4_OPT
+    if (sam_rebuild_pending_) ensure_sam_ready();
+#endif
     // 1) Query O(1)-amortized 128K Incremental Suffix Automaton (zero history mutation!).
     bool ok = sam_->query(hist_, extra, n_extra, min_match_, k_cap, out);
+#ifdef STRATA_Q4_OPT
+    if (interior6_ && !interior6_->empty()) {
+        int32_t i6_buf[SamBranch::kMaxCont];
+        int i6_match = 0;
+        uint32_t i6_end = 0;
+        const int i6_k = propose_interior6(extra, n_extra, k_cap, i6_buf, &i6_match, &i6_end);
+        if (i6_k > 0 && (!ok || i6_match > out.match_len)) {
+            out = {};
+            out.match_len = i6_match;
+            out.occ_count = 1;
+            out.most_recent_end_pos = i6_end;
+            out.hist_len = (uint32_t) (hist_.size() + (size_t) std::max(0, n_extra));
+            out.source = 1;
+            out.n_branches = 1;
+            SamBranch& b0 = out.branches[0];
+            b0.next_tok = i6_buf[0];
+            b0.source_pos = i6_end + 1u;
+            b0.count = 1;
+            b0.last_pos = i6_end;
+            b0.cont_len = i6_k;
+            b0.cont_toks[0] = i6_buf[0];
+            b0.step_prob[0] = sam_calibrate_first_prob(i6_match, 1, 1, out.hist_len, i6_end, true);
+            for (int i = 1; i < i6_k; ++i) {
+                b0.cont_toks[i] = i6_buf[i];
+                b0.step_prob[i] = sam_calibrate_step_prob(i6_match, 1, 1);
+            }
+            ok = true;
+        }
+    }
+#endif
     if (ok && cons_single_ > 0) {
         // Honor optional consensus mode when configured via STRATA_SUFFIX_CONS.
         if (out.n_branches == 1 && out.match_len < cons_single_) {
@@ -2446,6 +2949,25 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out,
                                  int* match_out, int* src_out) {
     if (sam_mode_) {   // opt-in 128K Incremental SAM (STRATA_R9700_Q4=1 on R9700); off: the code below, unchanged
+#ifdef STRATA_Q4_OPT
+        if (sam_528k_) {
+            const int prev_match = last_match_, prev_source = last_source_;
+            SamProposal prop;
+            const bool hit = (n_extra <= 0)
+                ? propose_sam(max_k, prop)
+                : propose_after_sam(extra, n_extra, max_k, prop);
+            const int m_out = hit ? prop.match_len : 0;
+            const int s_out = hit ? prop.source : 0;
+            if (match_out != nullptr) *match_out = m_out;
+            if (src_out != nullptr) *src_out = s_out;
+            last_match_ = prev_match;
+            last_source_ = prev_source;
+            if (!hit || prop.n_branches <= 0) return 0;
+            const int k = std::min(max_k, prop.branches[0].cont_len);
+            for (int i = 0; i < k; ++i) out[i] = prop.branches[0].cont_toks[i];
+            return k;
+        }
+#endif
         if (match_out != nullptr) *match_out = last_match_;
         if (src_out != nullptr) *src_out = last_source_;
         if (n_extra <= 0) return propose(max_k, out);
