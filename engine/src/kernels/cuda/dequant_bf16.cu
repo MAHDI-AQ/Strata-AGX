@@ -116,6 +116,20 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             const float dl = d_all * (float) (scales[is] - 32);
             put(out, t, dl * (float) ((int) ((q[t] >> shift) & 3) - ((hm[t] & m) ? 0 : 4)));
         }
+#ifdef STRATA_Q4_OPT
+    } else if constexpr (TYPE == 10) {                             // Q2_K: scales[16] qs[64] d dmin (84 B / 256)
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 84;
+        const int gi = gi_in_row % 8, n = gi / 4, j = gi % 4, shift = 2 * j;
+        const float d = h2f(b + 80), dmin = h2f(b + 82);
+        const uint8_t sc0 = b[2 * gi + 0], sc1 = b[2 * gi + 1];
+        const float dl0 = d * (float) (sc0 & 0xF), ml0 = dmin * (float) (sc0 >> 4);
+        const float dl1 = d * (float) (sc1 & 0xF), ml1 = dmin * (float) (sc1 >> 4);
+        const uint8_t* q = b + 16 + 32 * n;
+        for (int l = 0; l < 16; ++l) {
+            put(out, l, dl0 * (float) ((q[l] >> shift) & 3) - ml0);
+            put(out, l + 16, dl1 * (float) ((q[l + 16] >> shift) & 3) - ml1);
+        }
+#endif
     } else if constexpr (TYPE == 12) {                             // Q4_K: d dmin scales[12] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
@@ -212,6 +226,21 @@ __device__ __forceinline__ uint64_t ld8(const uint8_t* p) {   // 8 bytes at a 2-
 template <int TYPE, typename T>
 __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, int piece, T* v) {
     const int l0 = 8 * piece;
+#ifdef STRATA_Q4_OPT
+    if constexpr (TYPE == 10) {                                    // Q2_K: scales[16] qs[64] d dmin (84 B / 256)
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 84;
+        const int gi = gi_in_row % 8, n = gi / 4, j = gi % 4, shift = 2 * j;
+        const float d = h2f(b + 80), dmin = h2f(b + 82);
+        const uint8_t sc = b[2 * gi + (piece >> 1)];
+        const float dl = d * (float) (sc & 0xF), ml = dmin * (float) (sc >> 4);
+        const uint64_t q = ld8(b + 16 + 32 * n + l0);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int qb = (int) (q >> (8 * k)) & 0xFF;
+            put(v, k, dl * (float) ((qb >> shift) & 3) - ml);
+        }
+    } else
+#endif
     if constexpr (TYPE == 12) {                                    // Q4_K: d dmin scales[12] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
@@ -282,7 +311,11 @@ __global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t 
 #pragma unroll
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
+#ifdef STRATA_Q4_OPT
+bool wide_type(int type) { return type == 10 || type == 12 || type == 13 || type == 14 || type == 23; }
+#else
 bool wide_type(int type) { return type == 12 || type == 13 || type == 14 || type == 23; }
+#endif
 int g_dequant_wide = -1;   // dequant_set_wide (the parity test); -1 = STRATA_DEQUANT_WIDE, else the card's default
 bool dequant_wide_on() {
     static const int env = [] { const char* v = std::getenv("STRATA_DEQUANT_WIDE"); return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
@@ -368,6 +401,9 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 7: block_elems = 32; block_bytes = 24; return true;
     case 8: block_elems = 32; block_bytes = 34; return true;
     case 20: block_elems = 32; block_bytes = 18; return true;
+#ifdef STRATA_Q4_OPT
+    case 10: block_elems = 256; block_bytes = 84; return true;
+#endif
     case 11: block_elems = 256; block_bytes = 110; return true;
     case 12: block_elems = 256; block_bytes = 144; return true;
     case 13: block_elems = 256; block_bytes = 176; return true;
@@ -428,6 +464,9 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         const unsigned wgrid = (unsigned) ((4 * total + 255) / 256);
 #define STRATA_DQW(TY) dequant_wide_kernel<TY, T><<<wgrid, 256, 0, st>>>(p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, ld, out); break
         switch (type) {
+#ifdef STRATA_Q4_OPT
+        case 10: STRATA_DQW(10);
+#endif
         case 12: STRATA_DQW(12);
         case 13: STRATA_DQW(13);
         case 14: STRATA_DQW(14);
@@ -456,6 +495,9 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     case 6: STRATA_DQ(6);
     case 7: STRATA_DQ(7);
     case 8: STRATA_DQ(8);
+#ifdef STRATA_Q4_OPT
+    case 10: STRATA_DQ(10);
+#endif
     case 11: STRATA_DQ(11);
     case 12: STRATA_DQ(12);
     case 13: STRATA_DQ(13);

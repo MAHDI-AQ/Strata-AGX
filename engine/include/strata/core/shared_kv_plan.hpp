@@ -120,7 +120,13 @@ struct SharedKvPageCore {
         if (host_pt == nullptr) return;
         if (first_logical_page < 0) first_logical_page = 0;
         if (first_logical_page >= active_pages) return;
+#ifdef STRATA_Q4_OPT
+        // Push freed pages in descending logical order onto LIFO free_list so pop_back() hands
+        // recycled pages back in ascending physical order, preserving 1-run coalescing for D2H snapshots.
+        for (int64_t p = active_pages - 1; p >= first_logical_page; --p) {
+#else
         for (int64_t p = first_logical_page; p < active_pages; ++p) {
+#endif
             const int32_t phys = host_pt[p];
             if (phys >= 0) {
                 if (refcount[(size_t) phys] > 0) {
