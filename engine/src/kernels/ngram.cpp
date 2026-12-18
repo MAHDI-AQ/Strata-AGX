@@ -43,6 +43,7 @@
 #include "strata/core/q4_opt.hpp"
 #include <condition_variable>
 #include <memory>
+#include <type_traits>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
@@ -311,8 +312,13 @@ class PleGatherPool {
 public:
     explicit PleGatherPool(unsigned max_workers) {
         workers_.reserve(max_workers);
-        for (unsigned w = 0; w < max_workers; ++w) {
-            workers_.emplace_back([this, w] { worker_loop(w); });
+        try {
+            for (unsigned w = 0; w < max_workers; ++w) {
+                workers_.emplace_back([this, w] { worker_loop(w); });
+            }
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
     ~PleGatherPool() { shutdown(); }
@@ -339,7 +345,12 @@ public:
 
     template <class Fn>
     void run(unsigned use_thr, Fn&& fn) {
-        if (use_thr <= 1u || workers_.empty()) {
+        if (use_thr <= 1u) {
+            fn(0u, 1u);
+            return;
+        }
+        std::lock_guard<std::mutex> dlk(dispatch_mu_);
+        if (workers_.empty()) {
             fn(0u, 1u);
             return;
         }
@@ -347,9 +358,8 @@ public:
         if (use_thr > max_total) use_thr = max_total;
         const unsigned active_workers = use_thr - 1u;
 
-        std::lock_guard<std::mutex> dlk(dispatch_mu_);
         auto trampoline = [](void* ctx, unsigned tid, unsigned total) {
-            (*static_cast<Fn*>(ctx))(tid, total);
+            (*static_cast<std::remove_reference_t<Fn>*>(ctx))(tid, total);
         };
         {
             std::lock_guard<std::mutex> lk(mu_);

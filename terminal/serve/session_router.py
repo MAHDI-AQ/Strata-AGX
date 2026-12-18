@@ -722,6 +722,9 @@ class ResponseLineageStore:
             if hit.get("messages") is not None:
                 hit["messages"] = list(hit["messages"])
             return hit
+        w = self._worker
+        if not self._closed and w is not None and w.is_alive() and w is not threading.current_thread():
+            self.flush(timeout=1.0)
         with self._lock:
             if self._closed:
                 return None
@@ -731,6 +734,9 @@ class ResponseLineageStore:
                 (response_id,),
             ).fetchone()
         if not row:
+            return None
+        updated_at = float(row[5])
+        if self.ttl_sec > 0 and (time.time() - updated_at) > self.ttl_sec:
             return None
         msgs = None
         if row[4]:
@@ -745,7 +751,7 @@ class ResponseLineageStore:
             "seq_len": int(row[2]),
             "prompt_crc32": int(row[3]),
             "messages": msgs,
-            "updated_at": float(row[5]),
+            "updated_at": updated_at,
         }
         self._mem_put_response(response_id, res)
         out = dict(res)

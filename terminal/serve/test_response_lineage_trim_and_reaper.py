@@ -330,16 +330,60 @@ def test_mem_responses_64mib_default_and_strict_byte_cap_eviction() -> None:
             assert store.mem_response_bytes <= cap_bytes
             assert "resp_oversized" not in store._mem_responses
 
-            assert store.flush(timeout=2.0)
-
-            # Evicted & oversized entries still read back losslessly from SQLite!
-            r0 = store.get_response("resp_cap_0")
-            assert r0 is not None and r0["messages"][0]["content"].endswith("-0")
-            assert store.mem_response_bytes <= cap_bytes
-
+            # Read-your-writes regression: NO manual store.flush() before get_response()!
             rbig = store.get_response("resp_oversized")
             assert rbig is not None and len(rbig["messages"][0]["content"]) == cap_bytes + 50_000
             assert store.mem_response_bytes <= cap_bytes
+            assert "resp_oversized" not in store._mem_responses
+
+            # Evicted entries also read back losslessly from SQLite without manual flush.
+            r0 = store.get_response("resp_cap_0")
+            assert r0 is not None and r0["messages"][0]["content"].endswith("-0")
+            assert store.mem_response_bytes <= cap_bytes
+        finally:
+            store.close(timeout=2.0)
+
+
+def test_get_response_ram_miss_flushes_async_writes_and_respects_ttl() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. Oversized + MEM_MAX_MIB=0 immediate read-your-writes under a delayed async writer (no manual flush()).
+        store = ResponseLineageStore(root_dir=tmp, max_mem_response_bytes=0, ttl_sec=3600.0)
+        try:
+            orig_apply = store._apply_sql_batch
+
+            def _slow_apply(batch: list[tuple]) -> None:
+                time.sleep(0.05)
+                orig_apply(batch)
+
+            store._apply_sql_batch = _slow_apply  # type: ignore[method-assign]
+            msgs = [{"role": "user", "content": "immediate turn-2 lineage"}]
+            store.put_response(
+                "resp_zero_ram",
+                normalize_nvme_key("zero-ram-sess"),
+                "sid-zero",
+                321,
+                messages=msgs,
+                endpoint="responses",
+            )
+            assert "resp_zero_ram" not in store._mem_responses
+            got = store.get_response("resp_zero_ram")
+            assert got is not None
+            assert got["session_id"] == "sid-zero"
+            assert got["messages"] == msgs
+
+            # 2. Expired SQLite row must NOT be returned or re-hydrated into _mem_responses.
+            expired_ts = time.time() - 7200.0
+            with store._lock:
+                conn = store._ensure_conn()
+                conn.execute(
+                    "INSERT INTO response_lineage(response_id, session_key, session_id, seq_len, prompt_crc32, messages_json, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    ("resp_expired_db", normalize_nvme_key("exp-sess"), "sid-exp", 10, 0, None, expired_ts),
+                )
+                conn.commit()
+            store.max_mem_response_bytes = 1024 * 1024
+            assert store.get_response("resp_expired_db") is None
+            assert "resp_expired_db" not in store._mem_responses
         finally:
             store.close(timeout=2.0)
 
