@@ -117,6 +117,12 @@ struct LoopAdapter {
         return has_lora(pass, layer, LoopTarget::kShGate) || has_lora(pass, layer, LoopTarget::kShUp) ||
                has_lora(pass, layer, LoopTarget::kShDown);
     }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    /// True if any QSA K/V LoRA is active on `(pass, layer)`.
+    bool has_kv_lora(int pass, int64_t layer) const {
+        return has_lora(pass, layer, LoopTarget::kQsaK) || has_lora(pass, layer, LoopTarget::kQsaV);
+    }
+#endif
 };
 
 /// Global loaded loop adapter (unloaded by default).
@@ -341,5 +347,52 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 /// Reads `omega_per_tok[t]` from device memory; tokens with `omega == 0.0f` leave `R_out` bit-identical to `m_cur`.
 void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
                             int n_tok, void* stream);
+
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+/// Opt-in Zero-Tax LoRA switches (default 0 = byte-identical legacy path):
+///   STRATA_LORA_STATIC_MERGE_Q8=1 : in-place post-load GPU merge into Q8_0 weights (0% tax on merged hooks)
+///   STRATA_LORA_FAST_BF16=1       : stage-sharded BF16 online LoRA (untransposed B[out,r], coalesced/MMA)
+bool loop_lora_static_merge_q8_enabled();
+bool loop_lora_fast_bf16_enabled();
+
+/// Per-hook weight descriptor for post-load in-place GPU Q8_0 static merge.
+struct LoraWeightTargetDesc {
+    int64_t layer = -1;
+    LoopTarget target = LoopTarget::kCount;
+    void* native_q8_data = nullptr;   ///< mutable device pointer to GGUF Q8_0 blocks (native_type == 8)
+    uint64_t native_bytes = 0;        ///< payload size in bytes
+    const void* bf16_data = nullptr;  ///< optional exact BF16 source in VRAM (zero double-quant for attn_k/v)
+    void* bf16_mut_data = nullptr;    ///< optional mutable BF16 copy to update alongside Q8_0 if non-null
+    int in_dim = 0;
+    int out_dim = 0;
+};
+
+/// Prepare single-pass LoRA store for the current CUDA device's stage [layer_lo, layer_hi):
+///  - Static-merges eligible Q8_0 weights in-place on GPU when STRATA_LORA_STATIC_MERGE_Q8=1 (idempotent).
+///  - Stage-shards remaining unmerged hooks strictly to [layer_lo, layer_hi) (BF16 when STRATA_LORA_FAST_BF16=1).
+///  - No-op returning true when both switches are off.
+bool loop_lora_prepare_stage(int64_t layer_lo, int64_t layer_hi,
+                             const LoraWeightTargetDesc* targets, size_t n_targets,
+                             std::string& err);
+
+/// True if the current CUDA device has any remaining unmerged online LoRA hook in [layer_lo, layer_hi).
+bool loop_lora_stage_has_online_hooks(int64_t layer_lo, int64_t layer_hi);
+
+/// Fused 2-target online LoRA sharing input X (`y0 += (X @ A0^T) @ B0^T`, `y1 += (X @ A1^T) @ B1^T`).
+/// Runs 2 graph-captured kernels total (fused A -> L2 Tmp, fused B add) reading X once.
+void loop_lora_add_pair(const float* x, int x_ld,
+                        float* y0, int y0_ld, float* y1, int y1_ld,
+                        int pass, int64_t layer, LoopTarget t0, LoopTarget t1,
+                        int n_tok, void* stream);
+
+/// Split-deferred fused A for 2 targets sharing X (e.g. GDN qkv + z with side_proj overlap):
+/// Computes Tmp[0] = X @ A0^T and Tmp[1] = X @ A1^T in ONE kernel when n_tok <= 256 and both hooks exist.
+bool loop_lora_a_pair_precompute(const float* x, int x_ld, int pass, int64_t layer,
+                                 LoopTarget t0, LoopTarget t1, int n_tok, void* stream);
+
+/// Apply B_eff^T from precomputed scratch slot (0 or 1) into y: y += Tmp[slot] @ B_eff^T.
+void loop_lora_b_from_tmp(float* y, int y_ld, int pass, int64_t layer,
+                          LoopTarget target, int slot, int n_tok, void* stream);
+#endif
 
 }  // namespace strata::kernels
