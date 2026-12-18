@@ -65,6 +65,12 @@ if(STRATA_PORTABLE AND MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
 
+# Adapted from alesha-pro/Strata (d5ab53cf4, MIT): Windows default 1 MiB main-thread stack overflows during
+# wide verify-window / speculative graph capture; raise to 32 MiB to match/exceed Linux 8 MiB headroom.
+if(MSVC)
+  string(APPEND CMAKE_EXE_LINKER_FLAGS " /STACK:33554432")
+endif()
+
 # #3202: Windows hands a program its command line in the system's ANSI code page (cp1251 / cp866 on a Russian Windows, cp1252 on an
 # English one), but the engine reads every path as UTF-8 (the run configs and the server write UTF-8). A model folder with
 # Cyrillic letters arrived as other bytes, or as "?" where the page has no such letter, and the model did not open. This manifest

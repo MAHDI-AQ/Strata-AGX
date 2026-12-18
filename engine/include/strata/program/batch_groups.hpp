@@ -88,6 +88,21 @@ inline bool df2_collect_taps(bool backoff, bool& skipped, Drafter& drafter) {
 inline bool df2_canonical_slot_order(bool batch_df2, bool wide_df2, bool df2_backoff, int active_slots, int win_cap) {
     return batch_df2 && (wide_df2 || df2_backoff) && active_slots > 0 && active_slots <= win_cap;
 }
+#ifdef STRATA_Q4_OPT
+/// Canonical fixed-graph prefix bucket P in {2, 4, 6, 8, 12, 16, ...} covering slots [0, max_active_slot].
+/// Adapted from Niko1221/Strata PR #10036 (MIT License) to cut burst CUDA graph captures on c=1..8 workloads.
+/// Returns 0 when fixed-graph bucketing should not pad (e.g. active_count < min_active, or padding exceeds max_pad_slack).
+inline int batch_prefix_bucket(int max_active_slot, int total_slots, int active_count, int min_active,
+                               int max_pad_slack = 1) {
+    if (min_active <= 0 || active_count < min_active || max_active_slot < 0 || total_slots <= 0) return 0;
+    const int need = max_active_slot + 1;
+    if (need > total_slots) return 0;
+    int p = need <= 2 ? 2 : need <= 4 ? 4 : need <= 6 ? 6 : need <= 8 ? 8 : ((need + 3) / 4) * 4;
+    if (p > total_slots) p = total_slots;
+    if (max_pad_slack >= 0 && (p - active_count) > max_pad_slack) return 0;
+    return p;
+}
+#endif
 
 
 /// STRATA_PIPE_ADAPT_EVERY=auto: the interval follows what the rounds find (pipe_adapt_next), from kPipeAdaptStart.
