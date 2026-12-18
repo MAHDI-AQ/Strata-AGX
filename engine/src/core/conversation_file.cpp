@@ -692,10 +692,17 @@ void put_kv_header(Out& o, int format, int64_t cells, int64_t heads, int64_t hea
 }
 
 void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
+#ifdef STRATA_Q4_OPT
+    o.vec(c.ids_view());
+    o.u64(c.imgs_view().size());
+    for (const auto& k : c.imgs_view()) { o.i64(k.start); o.u64(k.hash); }
+    o.vec(c.gdn_view()); o.vec(c.ple_view()); o.vec(c.tails_view()); o.vec(c.dead_view()); o.vec(c.block_pos_view());
+#else
     o.vec(c.ids);
     o.u64(c.imgs.size());
     for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
     o.vec(c.gdn); o.vec(c.ple); o.vec(c.tails); o.vec(c.dead); o.vec(c.block_pos);
+#endif
     o.u64(c.used);
 }
 
@@ -2046,6 +2053,17 @@ uint16_t session_float_to_fp16(float v) {
 
 void session_materialize_dead_fp16(const ConversationCheckpoint& c, std::vector<uint16_t>& out) {
     out.clear();
+#ifdef STRATA_Q4_OPT
+    const auto& cd = c.dead_view();
+    if (cd.empty() || (cd.size() % sizeof(float)) != 0) return;
+    const size_t n = cd.size() / sizeof(float);
+    out.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        float f = 0.0f;
+        std::memcpy(&f, cd.data() + i * sizeof(float), sizeof(float));
+        out[i] = session_float_to_fp16(f);
+    }
+#else
     if (c.dead.empty() || (c.dead.size() % sizeof(float)) != 0) return;
     const size_t n = c.dead.size() / sizeof(float);
     out.resize(n);
@@ -2054,6 +2072,7 @@ void session_materialize_dead_fp16(const ConversationCheckpoint& c, std::vector<
         std::memcpy(&f, c.dead.data() + i * sizeof(float), sizeof(float));
         out[i] = session_float_to_fp16(f);
     }
+#endif
 }
 
 std::array<uint8_t, 32> session_sha256_bytes(const void* data, size_t n) {
@@ -2266,8 +2285,13 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
     };
     std::vector<StageMatDead> mat_dead(n_stages);
     auto want_dead_fp16 = [&](const ConversationCheckpoint& c) -> bool {
+#ifdef STRATA_Q4_OPT
+        if (c.dead_view().empty() || (c.dead_view().size() % sizeof(float)) != 0) return false;
+        return options.materialize_idx_fp16 && (has_idx_fp16 || !c.dead_fp16_view().empty());
+#else
         if (c.dead.empty() || (c.dead.size() % sizeof(float)) != 0) return false;
         return options.materialize_idx_fp16 && (has_idx_fp16 || !c.dead_fp16.empty());
+#endif
     };
     for (uint32_t s = 0; s < n_stages; ++s) {
         const auto& stg = stage_at(s);
@@ -2295,6 +2319,17 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
     BufWriter meta_w;
     meta_w.u32(n_stages);
     auto write_cp_meta = [&](const ConversationCheckpoint& c, size_t dead_fp16_elems, size_t gdn_bytes) {
+#ifdef STRATA_Q4_OPT
+        meta_w.i32s(c.ids_view());
+        meta_w.imgs(c.imgs_view());
+        meta_w.u64(c.used);
+        meta_w.u8(c.pinned ? 1 : 0);
+        meta_w.u64(gdn_bytes);
+        meta_w.u64(c.ple_view().size());
+        meta_w.u64(c.tails_view().size());
+        meta_w.u64(c.dead_view().size());
+        meta_w.u64(c.block_pos_view().size());
+#else
         meta_w.i32s(c.ids);
         meta_w.imgs(c.imgs);
         meta_w.u64(c.used);
@@ -2304,6 +2339,7 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
         meta_w.u64(c.tails.size());
         meta_w.u64(c.dead.size());
         meta_w.u64(c.block_pos.size());
+#endif
         meta_w.u64(dead_fp16_elems);
     };
     for (uint32_t s = 0; s < n_stages; ++s) {
@@ -2315,7 +2351,11 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
         write_cp_meta(stg.live, mat_dead[s].live.size(), live_gdn_for(s).size());
         meta_w.u64(stg.checkpoints.size());
         for (size_t ci = 0; ci < stg.checkpoints.size(); ++ci)
+#ifdef STRATA_Q4_OPT
+            write_cp_meta(stg.checkpoints[ci], mat_dead[s].cps[ci].size(), stg.checkpoints[ci].gdn_view().size());
+#else
             write_cp_meta(stg.checkpoints[ci], mat_dead[s].cps[ci].size(), stg.checkpoints[ci].gdn.size());
+#endif
         meta_w.u64(stg.kv.size());
         for (const auto& k : stg.kv) {
             meta_w.i64(k.format); meta_w.i64(k.cells); meta_w.i64(k.heads);
@@ -2349,10 +2389,17 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
         // TailState: ple, tails, dead, block_pos (live + checkpoints)
         const uint64_t tail_s = pay_off;
         auto add_tail = [&](const ConversationCheckpoint& c) {
+#ifdef STRATA_Q4_OPT
+            add_const_span(spans, pay_off, c.ple_view().data(), c.ple_view().size());
+            add_const_span(spans, pay_off, c.tails_view().data(), c.tails_view().size());
+            add_const_span(spans, pay_off, c.dead_view().data(), c.dead_view().size());
+            add_const_span(spans, pay_off, c.block_pos_view().data(), c.block_pos_view().size());
+#else
             add_const_span(spans, pay_off, c.ple.data(), c.ple.size());
             add_const_span(spans, pay_off, c.tails.data(), c.tails.size());
             add_const_span(spans, pay_off, c.dead.data(), c.dead.size());
             add_const_span(spans, pay_off, c.block_pos.data(), c.block_pos.size());
+#endif
         };
         add_tail(stg.live);
         for (const auto& c : stg.checkpoints) add_tail(c);
@@ -2362,7 +2409,11 @@ bool session_file_write_v2(const std::string& path, const SavedConversation& ima
         const uint64_t gdn_s = pay_off;
         const auto& lgdn = live_gdn_for(s);
         add_const_span(spans, pay_off, lgdn.data(), lgdn.size());
+#ifdef STRATA_Q4_OPT
+        for (const auto& c : stg.checkpoints) add_const_span(spans, pay_off, c.gdn_view().data(), c.gdn_view().size());
+#else
         for (const auto& c : stg.checkpoints) add_const_span(spans, pay_off, c.gdn.data(), c.gdn.size());
+#endif
         push_sec(SessV2SectionKind::GdnState, s, gdn_s, pay_off, 0);
 
         // IdxFp16: materialized dead_fp16 + main kv pooled

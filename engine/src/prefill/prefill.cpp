@@ -39,6 +39,9 @@
 #include "strata/core/q4_opt.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/program/draft_kv_plan.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/merkle_cursor.hpp"
+#endif
 namespace strata::core {
 bool mtp_ring_get_fields(const QsaState& st, int64_t* ring_tokens, int64_t* sink_tokens, int64_t* valid_floor,
                          int64_t* high_water, bool* vram_only, bool* sink_populated);
@@ -6395,12 +6398,22 @@ int64_t Prefill::resolve_run_chunk_len(int64_t pos0, int64_t off, int64_t n,
                                        int64_t tail_room_tok) {
     const int64_t rem = n - off;
     if (rem <= 0) return 0;
+#ifdef STRATA_Q4_OPT
+    if (is_first && (merkle_active || (core::qwen4_pf_tail_fuse_enabled() && !semantic_roots.empty()))) {
+        const int64_t eff_step = merkle_active ? merkle_step : std::max<int64_t>(base_C, rem + 1);
+        const int64_t merkle_T = merkle_next_run_chunk(pos0 + off, rem, C, eff_step, semantic_roots,
+                                                       fused_bufs, stream_all_min_tok, tail_room_tok);
+        if (!adaptive_micro) return merkle_T;
+        const int64_t merkle_cap = merkle_next_run_chunk(pos0 + off, rem, base_C, eff_step, semantic_roots,
+                                                         fused_bufs, stream_all_min_tok, tail_room_tok);
+#else
     if (is_first && merkle_active) {
         const int64_t merkle_T = merkle_next_run_chunk(pos0 + off, rem, C, merkle_step, semantic_roots,
                                                        fused_bufs, stream_all_min_tok, tail_room_tok);
         if (!adaptive_micro) return merkle_T;
         const int64_t merkle_cap = merkle_next_run_chunk(pos0 + off, rem, base_C, merkle_step, semantic_roots,
                                                          fused_bufs, stream_all_min_tok, tail_room_tok);
+#endif
         const int64_t tail = rem - merkle_T;
         const bool bad_tail = (tail > tail_room_tok && tail < stream_all_min_tok);
         const int64_t cap = (fused_bufs && (merkle_cap < merkle_T || bad_tail)) ? std::min(base_C, rem) : merkle_cap;
@@ -6645,9 +6658,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool any_adaptive_byield = adaptive_byield || depth_byield;
     const int active_dec_n = ((any_adaptive_byield || disjoint_draft_on) && active_decode_count_fn) ? active_decode_count_fn() : 0;
     const bool want_yield_now = (any_adaptive_byield && stop_at_chunk) ? stop_at_chunk() : false;
+#ifdef STRATA_Q4_OPT
+    const int64_t active_1k_kv_min = core::qwen4_pf_active_1k_kv_min(stage_count(), g_sp_cc_major, g_sp_cc_minor);
+    const int64_t eff_active_micro = (active_1k_kv_min > 0 && pos0 < active_1k_kv_min && !want_yield_now)
+        ? 0 : active_micro_cfg;
+    const int eff_active_dec_n = (active_1k_kv_min > 0 && pos0 < active_1k_kv_min && !want_yield_now)
+        ? 0 : active_dec_n;
+    int64_t C = adaptive_byield
+        ? resolve_adaptive_pf_micro_chunk(n, base_C, micro_cfg, eff_active_micro, eff_active_dec_n, want_yield_now,
+                                          is_first, next_ != nullptr, m.fused_bufs, stream_all_min(), tail_room())
+#else
     int64_t C = adaptive_byield
         ? resolve_adaptive_pf_micro_chunk(n, base_C, micro_cfg, active_micro_cfg, active_dec_n, want_yield_now,
                                           is_first, next_ != nullptr, m.fused_bufs, stream_all_min(), tail_room())
+#endif
         : resolve_pf_micro_chunk(n, base_C, micro_cfg, is_first, next_ != nullptr,
                                  m.fused_bufs, stream_all_min(), tail_room());
     if (depth_byield && is_first && (next_ != nullptr || static_cast<bool>(stop_at_chunk))) {
@@ -6685,11 +6709,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     }
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
+#ifdef STRATA_Q4_OPT
+    const bool tail_fuse_roots_on = is_first && !merkle_active &&
+        core::qwen4_pf_tail_fuse_enabled() && !merkle_semantic_roots.empty();
+    const int64_t merkle_first_T = (is_first && (merkle_active || tail_fuse_roots_on))
+        ? merkle_next_run_chunk(pos0, n, C, merkle_active ? merkle_chunk_tokens : std::max<int64_t>(base_C, n + 1),
+                                merkle_semantic_roots, m.fused_bufs, stream_all_min(), tail_room())
+        : std::min(C, n);
+    const bool merkle_multi_chunk = is_first && (merkle_active || tail_fuse_roots_on) && (merkle_first_T < n);
+#else
     const int64_t merkle_first_T = (is_first && merkle_active)
         ? merkle_next_run_chunk(pos0, n, C, merkle_chunk_tokens, merkle_semantic_roots,
                                 m.fused_bufs, stream_all_min(), tail_room())
         : std::min(C, n);
     const bool merkle_multi_chunk = is_first && merkle_active && (merkle_first_T < n);
+#endif
     const bool single_chunk = is_first ? (!merkle_multi_chunk && ((forced > 0 && !micro_chunked) ? forced_single : n <= C)) : single_chunk_;
     // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
     // pool would decide which experts the CPU computed (other bits) - timing, where the chunks are a function of n
@@ -6761,12 +6795,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     auto run_chunk_len = [&](int64_t off) -> int64_t {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         int64_t step_C = C;
+#ifdef STRATA_Q4_OPT
+        if (active_1k_kv_min > 0 && adaptive_byield && is_first && next_ != nullptr) {
+            const int live_dec = active_decode_count_fn ? active_decode_count_fn() : active_dec_n;
+            const bool live_yield = stop_at_chunk ? stop_at_chunk() : want_yield_now;
+            const int64_t dg = core::resolve_depth_gated_active_micro_chunk(
+                pos0 + off, n - off, base_C, micro_cfg, active_micro_cfg, live_dec, live_yield, active_1k_kv_min);
+            if (dg >= 512 && dg <= base_C) {
+                if (!m.fused_bufs || dg >= stream_all_min() || dg <= tail_room()) step_C = dg;
+            }
+        }
+        if (depth_byield && is_first && (next_ != nullptr || static_cast<bool>(stop_at_chunk))) {
+            const int live_dec = active_decode_count_fn ? active_decode_count_fn() : active_dec_n;
+            const bool live_yield = stop_at_chunk ? stop_at_chunk() : want_yield_now;
+            step_C = resolve_depth_adaptive_chunk(pos0 + off, n - off, step_C, live_dec, live_yield,
+                                                  m.fused_bufs, stream_all_min(), tail_room());
+        }
+#else
         if (depth_byield && is_first && (next_ != nullptr || static_cast<bool>(stop_at_chunk))) {
             const int live_dec = active_decode_count_fn ? active_decode_count_fn() : active_dec_n;
             const bool live_yield = stop_at_chunk ? stop_at_chunk() : want_yield_now;
             step_C = resolve_depth_adaptive_chunk(pos0 + off, n - off, C, live_dec, live_yield,
                                                   m.fused_bufs, stream_all_min(), tail_room());
         }
+#endif
         return resolve_run_chunk_len(pos0, off, n, step_C, base_C,
                                      is_first, (adaptive_byield || depth_byield) && (step_C < base_C),
                                      merkle_active, merkle_chunk_tokens, merkle_semantic_roots,
@@ -8201,6 +8253,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         float* inj_alt = m.inj_next;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
         bool xn_fp8_ready = false;   // Fused xn_fp8 + xn_sf already written into aliased m.xn16 for next hc_down
+#ifdef STRATA_Q4_OPT
+        bool upmixed_ready = false;  // STRATA_PF_GR_FUSED_UPMIX: previous half already fused norm + down_silu + upmix
+#endif
         const size_t xn_fp8_sf_off = ((size_t) ((T + 15) & ~15ll) * (size_t) D + 255u) & ~(size_t) 255u;
         const bool xn_fp8_fits =
             pf_mxfp8_hcdown() && T >= 4096 && (LR >= 128) && ((LR & 15) == 0) && ((D & 31) == 0) &&
@@ -8376,6 +8431,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 inj_ready = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 xn_fp8_ready = false;
+#ifdef STRATA_Q4_OPT
+                upmixed_ready = false;
+#endif
 #endif
             }
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
@@ -8388,6 +8446,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 normed = false;
                 inj_ready = false;
                 xn_fp8_ready = false;
+#ifdef STRATA_Q4_OPT
+                upmixed_ready = false;
+#endif
                 if (static bool said_r16 = false; !said_r16) {
                     said_r16 = true;
                     std::fprintf(stderr, "strata prefill: STRATA_PF_R16=1 active (zero-VRAM scaled FP16 residual from layer %lld)\n", (long long) l);
@@ -8402,11 +8463,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 strata::kernels::loop_workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
                 normed = false;
                 inj_ready = false;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                upmixed_ready = false;
+#endif
             }
             if (stp.run_cross_pass_mixer) {
                 strata::kernels::loop_cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
                 normed = false;
                 inj_ready = false;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                upmixed_ready = false;
+#endif
             }
 #endif
             for (int half = 0; half < 2; ++half) {
@@ -8422,6 +8489,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     inj_ready = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     xn_fp8_ready = false;
+#ifdef STRATA_Q4_OPT
+                    upmixed_ready = false;
+#endif
 #endif
 #ifdef STRATA_WITH_LOOP
                     consumed = std::max(consumed, seq_start[sidx + 1]);
@@ -8483,6 +8553,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
                 bool hdown = false;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                const bool fused_upmix_done = upmixed_ready;
+                upmixed_ready = false;
+                if (fused_upmix_done) hdown = true;
+#endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (xn_fp8_ready) {
                     xn_fp8_ready = false;
@@ -8548,6 +8623,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR) {
                     hdown_silu = gr_down_silu(m.xn16, ldx, (const uint16_t*) wd->data, m.lo16, T, m.cs);
                 }
+#elif defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                if (fused_upmix_done) {
+                    hdown_silu = true;
+                } else if (!hcd && !hdown && !m.xn16_lo && !m.lo16_lo && !xf16 && wd->q8_scale == nullptr &&
+                           wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
+                           strata::core::pf_gr_fused_upmix_enabled()) {
+                    hdown_silu = gr_down_silu(m.xn16, ldx, (const uint16_t*) wd->data, m.lo16, T, m.cs);
+                }
 #endif
                 if (!hdown_silu) {
                     if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
@@ -8610,9 +8693,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                 uint16_t* const mixed_h_out = need_mixed_h ? m.mixed_h : nullptr;
                 bool upmixed = false;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                if (fused_upmix_done) upmixed = true;
+                if (!upmixed && wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+                    wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
+#else
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
                 if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
+#endif
                     static int checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
                     if (checks > 0) {   // the default pair first, kept for the comparison
                         --checks;
@@ -12309,6 +12398,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 const core::WeightRef* win = nullptr;
                 const core::WeightRef* wdn = nullptr;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                const core::WeightRef* wun = nullptr;
+#endif
 #endif
                 if (fuse) {
                     const core::LayerView vn(*m.wt, nl);
@@ -12334,6 +12426,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             wdn = vn.get(half == 0 ? "hc_ffn_down.weight" : "hc_attn_down.weight");
                         }
                     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                    if (strata::core::pf_gr_fused_upmix_enabled()) {
+                        if (!wdn) wdn = vn.get(half == 0 ? "hc_ffn_down.weight" : "hc_attn_down.weight");
+                        wun = vn.get(half == 0 ? "hc_ffn_up.weight" : "hc_attn_up.weight");
+                    }
+#endif
 #endif
                 }
                 if (wnn && cv_fused) {
@@ -12462,6 +12560,96 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     } else
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    {
+                    if (!wrote && !r16_ok && !r16_live && !use_r16 && !cv_fused && !steered && !kva_moe_only &&
+                        !gr_unfused() && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) &&
+                        !pf8_fused_amax() && !pf_hcdown() && !pf_hcdown_cuda() &&
+                        !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !xf16 &&
+                        pf_fuse_inject_mode() != 2 && hc_upmix_check_env <= 0 &&
+                        strata::core::pf_gr_fused_upmix_enabled() &&
+                        wdn != nullptr && wdn->kind == core::WeightKind::Bf16InF32 && wdn->data &&
+                        wdn->q8_scale == nullptr && wdn->ne0 == D && wdn->ne1 == LR &&
+                        wun != nullptr && wun->kind == core::WeightKind::Bf16InF32 && wun->data &&
+                        wun->q8_scale == nullptr && wun->ne0 == LR && wun->ne1 == D) {
+                        const int next_half = 1 - half;
+                        bool next_need_mixed_f32 = (next_half == 1);
+#ifdef STRATA_WITH_LOOP
+                        if (lora_on) next_need_mixed_f32 = true;
+#endif
+#if defined(STRATA_HAVE_DFLASH2)
+#ifdef STRATA_WITH_LOOP
+                        if (next_half == 0 && tap_block_ && (tap_rows > 0 || (land_rows > 0 && tap_land_dev_ != nullptr)) &&
+                            nl >= 0 && (size_t) nl < tap_slot.size() && tap_slot[(size_t) nl] >= 0 &&
+                            strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_))
+                            next_need_mixed_f32 = true;
+#else
+                        if (next_half == 0 && tap_block_ && (tap_rows > 0 || (land_rows > 0 && tap_land_dev_ != nullptr)) &&
+                            nl >= 0 && (size_t) nl < tap_slot.size() && tap_slot[(size_t) nl] >= 0)
+                            next_need_mixed_f32 = true;
+#endif
+#endif
+                        float* const next_mixed_out = next_need_mixed_f32 ? m.mixed : nullptr;
+                        auto ovl = [](const void* a, size_t asz, const void* b, size_t bsz) noexcept -> bool {
+                            if (!a || !b || asz == 0 || bsz == 0) return false;
+                            const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), a1 = a0 + asz;
+                            const uintptr_t b0 = reinterpret_cast<uintptr_t>(b), b1 = b0 + bsz;
+                            return a0 < b1 && b0 < a1;
+                        };
+                        const bool fc = (half == 1 && moe_combine_deferred);
+                        const size_t xn_sz = (size_t) T * (size_t) ldx * sizeof(uint16_t);
+                        const size_t lo_sz = (size_t) T * (size_t) LR * sizeof(uint16_t);
+                        const size_t mx_sz = (size_t) T * (size_t) N * sizeof(float);
+                        const size_t m16_sz = (size_t) T * (size_t) N * sizeof(uint16_t);
+                        auto out_safe_vs = [&](const void* in_p, size_t in_sz) noexcept -> bool {
+                            return !ovl(m.xn16, xn_sz, in_p, in_sz) &&
+                                   !ovl(m.lo16, lo_sz, in_p, in_sz) &&
+                                   !ovl(next_mixed_out, mx_sz, in_p, in_sz) &&
+                                   !ovl(m.mixed_bf, m16_sz, in_p, in_sz) &&
+                                   !ovl(m.mixed_h, m16_sz, in_p, in_sz);
+                        };
+                        const bool scratch_disjoint =
+                            !ovl(m.xn16, xn_sz, m.lo16, lo_sz) &&
+                            !ovl(m.xn16, xn_sz, next_mixed_out, mx_sz) &&
+                            !ovl(m.xn16, xn_sz, m.mixed_bf, m16_sz) &&
+                            !ovl(m.xn16, xn_sz, m.mixed_h, m16_sz) &&
+                            !ovl(m.lo16, lo_sz, next_mixed_out, mx_sz) &&
+                            !ovl(m.lo16, lo_sz, m.mixed_bf, m16_sz) &&
+                            !ovl(m.lo16, lo_sz, m.mixed_h, m16_sz);
+                        const bool no_alias = scratch_disjoint && (fc
+                            ? (out_safe_vs(m.Dm, (size_t) T * K * N * (moe_combine_dm16 ? sizeof(uint16_t) : sizeof(float))) &&
+                               out_safe_vs(m.slot_dev, (size_t) T * K * sizeof(int32_t)) &&
+                               out_safe_vs(m.w, (size_t) T * K * sizeof(float)) &&
+                               out_safe_vs(m.shared, (size_t) T * N * sizeof(float)) &&
+                               out_safe_vs(m.sg, (size_t) T * sizeof(float)))
+                            : out_safe_vs(m.bo, (size_t) T * N * sizeof(float)));
+                        if (no_alias) {
+                            const bool fuse_ok = gr_write_norm_rs_fused_upmix(
+                                m.R, m.bo,
+                                fc ? (const void*) m.Dm : nullptr,
+                                fc ? m.slot_dev : nullptr,
+                                fc ? m.w : nullptr,
+                                fc ? m.shared : nullptr,
+                                fc ? m.sg : nullptr,
+                                fc, moe_combine_dm16,
+                                inj_cur, HC,
+                                (const float*) wnn->data,
+                                win ? (const uint16_t*) win->data : nullptr,
+                                (const uint16_t*) wdn->data,
+                                (const uint16_t*) wun->data,
+                                EPS, m.grs, m.xn16, ldx,
+                                m.lo16, win ? inj_alt : nullptr,
+                                next_mixed_out, m.mixed_bf, m.mixed_h,
+                                T, m.cs, /*write_full_xn16=*/win == nullptr);
+                            if (fuse_ok) {
+                                wrote = true;
+                                upmixed_ready = true;
+                                if (win) { std::swap(inj_cur, inj_alt); inj_ready = true; }
+                            }
+                        }
+                    }
+                    if (!wrote) {
+#endif
                     if (half == 1 && moe_combine_deferred) {
 #if defined(STRATA_USE_HIP)
                         if (win) {
@@ -12527,6 +12715,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                         T, m.cs, m.xn16_lo, ldx, xf16, use_r16);
                         if (wrote) { std::swap(inj_cur, inj_alt); inj_ready = true; }
                     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    }
+                    }
+#endif
 #endif
                     if (!wrote) {
                         gr_write_norm_rs(use_r16 ? reinterpret_cast<float*>(m.Rb16) : m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,

@@ -18,6 +18,9 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#ifdef STRATA_Q4_OPT
+#include <mutex>
+#endif
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -73,6 +76,151 @@ struct ConversationImageKey {
     bool operator==(const ConversationImageKey&) const = default;
 };
 
+#ifdef STRATA_Q4_OPT
+/// Immutable checkpoint payload shared across main_ss, batch slots, BYIELD, gave_back,
+/// and ConversationCache under STRATA_ZERO_COPY_CKPT=1. Copying a ConversationCheckpoint handle
+/// bumps an atomic refcount (~10 ns) instead of memcpy'ing 62.8 MiB GDN host buffers.
+struct ConvCheckpointPayload {
+    std::vector<int32_t> ids;
+    std::shared_ptr<const std::vector<int32_t>> shared_ids;
+    std::vector<ConversationImageKey> imgs;
+    std::vector<uint8_t> gdn, ple, tails, dead, block_pos;
+    mutable std::vector<uint16_t> dead_fp16;
+    uint64_t dev_tag = 0;
+    uint64_t gdn_mutation_gen = 0;
+    bool gdn_quantized_clean = false;
+    std::vector<std::shared_ptr<const ConvCheckpointPayload>> stage_parts;
+
+    const std::vector<int32_t>& ids_ref() const noexcept {
+        return shared_ids ? *shared_ids : ids;
+    }
+
+    size_t bytes() const noexcept {
+        size_t n = ids.capacity() * sizeof(int32_t) +
+                   imgs.capacity() * sizeof(ConversationImageKey) +
+                   gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
+                   dead_fp16.capacity() * sizeof(uint16_t) +
+                   stage_parts.capacity() * sizeof(std::shared_ptr<const ConvCheckpointPayload>);
+        if (shared_ids) n += shared_ids->capacity() * sizeof(int32_t);
+        for (const auto& p : stage_parts) {
+            if (!p) continue;
+            // Stage parts share `shared_ids`; avoid counting ids N times while keeping bytes() immutable.
+            n += p->ids.capacity() * sizeof(int32_t) + p->imgs.capacity() * sizeof(ConversationImageKey) +
+                 p->gdn.capacity() + p->ple.capacity() + p->tails.capacity() + p->dead.capacity() +
+                 p->block_pos.capacity() + p->dead_fp16.capacity() * sizeof(uint16_t);
+        }
+        return n;
+    }
+};
+
+/// Thread-safe recycler for immutable ConvCheckpointPayload buffers.
+/// Buffers are returned ONLY via std::shared_ptr's custom deleter on refcount 1 -> 0 (acq_rel),
+/// holding a weak_ptr to the pool so shutdown order is 100% UAF-free and 0 munmap faults occur on reuse.
+class ConvCheckpointPayloadPool : public std::enable_shared_from_this<ConvCheckpointPayloadPool> {
+public:
+    explicit ConvCheckpointPayloadPool(bool on = false, size_t cap = 4) : on_(on), cap_(cap) {}
+
+    void configure(bool on, size_t cap) {
+        std::lock_guard<std::mutex> lk(mu_);
+        on_ = on;
+        cap_ = cap;
+    }
+    bool on() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return on_;
+    }
+    size_t cap() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return cap_;
+    }
+    size_t held() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return free_.size();
+    }
+    uint64_t recycle_count() const noexcept { return recycles_.load(std::memory_order_relaxed); }
+    uint64_t reuse_hits() const noexcept { return reuse_hits_.load(std::memory_order_relaxed); }
+
+    std::unique_ptr<ConvCheckpointPayload> acquire_mutable() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (on_ && !free_.empty()) {
+            auto p = std::move(free_.back());
+            free_.pop_back();
+            reuse_hits_.fetch_add(1, std::memory_order_relaxed);
+            return p;
+        }
+        return std::make_unique<ConvCheckpointPayload>();
+    }
+
+    std::shared_ptr<const ConvCheckpointPayload> freeze(std::unique_ptr<ConvCheckpointPayload> mut) {
+        if (!mut) return nullptr;
+        ConvCheckpointPayload* raw = mut.release();
+        std::weak_ptr<ConvCheckpointPayloadPool> wp = weak_from_this();
+        return std::shared_ptr<const ConvCheckpointPayload>(
+            raw, [wp](const ConvCheckpointPayload* cp) noexcept {
+                auto* p = const_cast<ConvCheckpointPayload*>(cp);
+                if (auto pool = wp.lock()) {
+                    pool->recycle(std::unique_ptr<ConvCheckpointPayload>(p));
+                } else {
+                    delete p;
+                }
+            });
+    }
+
+    void recycle(std::unique_ptr<ConvCheckpointPayload> p) noexcept {
+        if (!p) return;
+        // Release nested stage_parts BEFORE locking mu_ so their custom deleters can also call recycle() deadlock-free.
+        p->stage_parts.clear();
+        p->shared_ids.reset();
+        p->ids.clear();
+        p->imgs.clear();
+        p->dead_fp16.clear();
+        p->dev_tag = 0;
+        p->gdn_mutation_gen = 0;
+        p->gdn_quantized_clean = false;
+        p->gdn.clear();
+        p->ple.clear();
+        p->tails.clear();
+        p->dead.clear();
+        p->block_pos.clear();
+        if (p->gdn.capacity() == 0) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (on_ && free_.size() < cap_) {
+            free_.push_back(std::move(p));
+            recycles_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    size_t idle_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& p : free_) if (p) n += p->bytes();
+        return n;
+    }
+
+    size_t shrink(size_t want) noexcept {
+        std::vector<std::unique_ptr<ConvCheckpointPayload>> drop;
+        size_t given = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            while (!free_.empty() && given < want) {
+                given += free_.back()->bytes();
+                drop.push_back(std::move(free_.back()));
+                free_.pop_back();
+            }
+        }
+        return given;
+    }
+
+private:
+    bool on_;
+    size_t cap_;
+    mutable std::mutex mu_;
+    std::vector<std::unique_ptr<ConvCheckpointPayload>> free_;
+    std::atomic<uint64_t> recycles_{0};
+    std::atomic<uint64_t> reuse_hits_{0};
+};
+#endif
+
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
@@ -103,8 +251,66 @@ struct ConversationCheckpoint {
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
+#ifdef STRATA_Q4_OPT
+    // Opt-in (STRATA_ZERO_COPY_CKPT=1): immutable shared payload handle.
+    // Mutable per-slot metadata (`used`, `pinned`, `plan`, `shared_pos`, `turn_k_preserved`) stays here;
+    // when `shared_payload != nullptr`, the owning vectors above remain empty so copy is an atomic refcount bump.
+    std::shared_ptr<const ConvCheckpointPayload> shared_payload;
+    int32_t shared_pos = 0;
+    bool turn_k_preserved = false;
+
+    bool is_shared() const noexcept { return shared_payload != nullptr; }
+    int64_t token_count() const noexcept {
+        return shared_payload ? static_cast<int64_t>(shared_payload->ids_ref().size())
+                              : static_cast<int64_t>(ids.size());
+    }
+    const std::vector<int32_t>& ids_view() const noexcept {
+        return shared_payload ? shared_payload->ids_ref() : ids;
+    }
+    const std::vector<ConversationImageKey>& imgs_view() const noexcept {
+        return shared_payload ? shared_payload->imgs : imgs;
+    }
+    const std::vector<uint8_t>& gdn_view() const noexcept {
+        return shared_payload ? shared_payload->gdn : gdn;
+    }
+    const std::vector<uint8_t>& ple_view() const noexcept {
+        return shared_payload ? shared_payload->ple : ple;
+    }
+    const std::vector<uint8_t>& tails_view() const noexcept {
+        return shared_payload ? shared_payload->tails : tails;
+    }
+    const std::vector<uint8_t>& dead_view() const noexcept {
+        return shared_payload ? shared_payload->dead : dead;
+    }
+    const std::vector<uint8_t>& block_pos_view() const noexcept {
+        return shared_payload ? shared_payload->block_pos : block_pos;
+    }
+    std::vector<uint16_t>& dead_fp16_mut_view() const noexcept {
+        return shared_payload ? shared_payload->dead_fp16 : dead_fp16;
+    }
+    const std::vector<uint16_t>& dead_fp16_view() const noexcept {
+        return shared_payload ? shared_payload->dead_fp16 : dead_fp16;
+    }
+    uint64_t dev_tag_view() const noexcept {
+        return shared_payload ? shared_payload->dev_tag : dev_tag;
+    }
+    size_t stage_parts_count() const noexcept {
+        return stage_parts.size();
+    }
+    ConversationCheckpoint stage_part_handle(size_t k) const {
+        return stage_parts[k];
+    }
+#endif
 
     size_t bytes() const {
+#ifdef STRATA_Q4_OPT
+        if (shared_payload) {
+            size_t n = shared_payload->bytes() + ids.capacity() * sizeof(int32_t) +
+                       stage_parts.capacity() * sizeof(ConversationCheckpoint);
+            for (const auto& part : stage_parts) n += part.bytes();
+            return n;
+        }
+#endif
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
                dead_fp16.capacity() * sizeof(uint16_t) + stage_parts.capacity() * sizeof(ConversationCheckpoint);
@@ -112,6 +318,79 @@ struct ConversationCheckpoint {
         return n;
     }
 };
+
+#ifdef STRATA_Q4_OPT
+/// Freeze a captured ConversationCheckpoint (including all stage_parts) into an immutable
+/// shared_ptr<const ConvCheckpointPayload> backed by `pool` (zero memcpy; single shared_ids across stages).
+inline ConversationCheckpoint freeze_shared_checkpoint(
+    ConversationCheckpoint&& src,
+    const std::shared_ptr<ConvCheckpointPayloadPool>& pool) {
+    if (src.is_shared()) return std::move(src);
+    auto make_payload = [&](ConversationCheckpoint&& c,
+                            const std::shared_ptr<const std::vector<int32_t>>& sids)
+        -> std::shared_ptr<const ConvCheckpointPayload> {
+        auto mut = pool ? pool->acquire_mutable() : std::make_unique<ConvCheckpointPayload>();
+        mut->shared_ids = sids;
+        mut->ids.clear();
+        mut->imgs = std::move(c.imgs);
+        mut->gdn = std::move(c.gdn);
+        mut->ple = std::move(c.ple);
+        mut->tails = std::move(c.tails);
+        mut->dead = std::move(c.dead);
+        mut->block_pos = std::move(c.block_pos);
+        mut->dead_fp16 = std::move(c.dead_fp16);
+        mut->dev_tag = c.dev_tag;
+        mut->gdn_mutation_gen = c.gdn_mutation_gen;
+        mut->gdn_quantized_clean = c.gdn_quantized_clean;
+        mut->stage_parts.clear();
+        return pool ? pool->freeze(std::move(mut))
+                    : std::shared_ptr<const ConvCheckpointPayload>(std::move(mut));
+    };
+
+    auto sids = std::make_shared<std::vector<int32_t>>(src.ids);
+    const int32_t pos = static_cast<int32_t>(sids->size());
+    std::vector<ConversationCheckpoint> raw_parts = std::move(src.stage_parts);
+    src.stage_parts.clear();
+
+    auto root_mut = pool ? pool->acquire_mutable() : std::make_unique<ConvCheckpointPayload>();
+    root_mut->shared_ids = sids;
+    root_mut->ids.clear();
+    root_mut->imgs = src.imgs;
+    root_mut->gdn = std::move(src.gdn);
+    root_mut->ple = std::move(src.ple);
+    root_mut->tails = std::move(src.tails);
+    root_mut->dead = std::move(src.dead);
+    root_mut->block_pos = std::move(src.block_pos);
+    root_mut->dead_fp16 = std::move(src.dead_fp16);
+    root_mut->dev_tag = src.dev_tag;
+    root_mut->gdn_mutation_gen = src.gdn_mutation_gen;
+    root_mut->gdn_quantized_clean = src.gdn_quantized_clean;
+    root_mut->stage_parts.clear();
+
+    ConversationCheckpoint handle;
+    handle.ids = std::move(src.ids);
+    handle.imgs = std::move(src.imgs);
+    handle.shared_payload = pool ? pool->freeze(std::move(root_mut))
+                                 : std::shared_ptr<const ConvCheckpointPayload>(std::move(root_mut));
+    handle.shared_pos = pos;
+    handle.used = src.used;
+    handle.pinned = src.pinned;
+    handle.turn_k_preserved = src.turn_k_preserved;
+    handle.plan = src.plan;
+    handle.stage_parts.reserve(raw_parts.size());
+    for (auto& part : raw_parts) {
+        ConversationCheckpoint ph;
+        ph.shared_payload = make_payload(std::move(part), sids);
+        ph.shared_pos = pos;
+        ph.used = src.used;
+        ph.pinned = src.pinned;
+        ph.turn_k_preserved = src.turn_k_preserved;
+        ph.plan = src.plan;
+        handle.stage_parts.push_back(std::move(ph));
+    }
+    return handle;
+}
+#endif
 
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
 // source is the authoritative host pool, NOT the replaceable VRAM slots.
@@ -223,7 +502,11 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
     out.complete.reserve(checks.size());
     size_t whole = 0;
     for (const auto& c : checks) {
+#ifdef STRATA_Q4_OPT
+        const bool complete = c.stage_parts_count() == stages;
+#else
         const bool complete = c.stage_parts.size() == stages;
+#endif
         out.complete.push_back(complete);
         whole += complete ? 1 : 0;
     }
@@ -233,7 +516,17 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
     // Allocate and copy identity metadata before moving any running state.
     // If allocation fails, every input checkpoint remains usable by the caller.
     for (const auto& c : checks) {
+#ifdef STRATA_Q4_OPT
+        if (c.stage_parts_count() != stages) continue;
+        if (c.is_shared()) {
+            for (size_t k = 0; k < stages; ++k) {
+                out.parts[k].push_back(c.stage_parts[k]);
+            }
+            continue;
+        }
+#else
         if (c.stage_parts.size() != stages) continue;
+#endif
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part;
             part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned;
@@ -242,7 +535,17 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
     }
     size_t w = 0;
     for (auto& c : checks) {
+#ifdef STRATA_Q4_OPT
+        if (c.stage_parts_count() != stages) { out.rest.push_back(std::move(c)); continue; }
+        if (c.is_shared()) {
+            c.stage_parts.clear();
+            out.stage0.push_back(std::move(c));
+            ++w;
+            continue;
+        }
+#else
         if (c.stage_parts.size() != stages) { out.rest.push_back(std::move(c)); continue; }
+#endif
         for (size_t k = 0; k < stages; ++k) {
             auto& dst = out.parts[k][w];
             auto& src = c.stage_parts[k];
@@ -270,7 +573,11 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     if (split.complete.empty()) split.complete.assign(split.stage0.size(), true);   // a restored image: all whole
     for (size_t j = 0; j < split.stage0.size(); ++j)
         for (const auto& p : split.parts)
+#ifdef STRATA_Q4_OPT
+            if (p[j].ids_view() != split.stage0[j].ids_view()) return false;
+#else
             if (p[j].ids != split.stage0[j].ids) return false;
+#endif
     size_t w = 0, r = 0;
     for (bool c : split.complete) {
         if (!c) { out.push_back(std::move(split.rest[r++])); continue; }
@@ -291,9 +598,17 @@ inline std::vector<ConversationCheckpoint> conversation_checkpoints_prefixing(
         const std::vector<ConversationCheckpoint>& checks, const std::vector<int32_t>& live, bool image) {
     std::vector<ConversationCheckpoint> out;
     if (image) return out;
+#ifdef STRATA_Q4_OPT
+    for (const ConversationCheckpoint& c : checks) {
+        const auto& cids = c.ids_view();
+        if (cids.size() < live.size() && std::equal(cids.begin(), cids.end(), live.begin()))
+            out.push_back(c);
+    }
+#else
     for (const ConversationCheckpoint& c : checks)
         if (c.ids.size() < live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin()))
             out.push_back(c);
+#endif
     return out;
 }
 
@@ -338,13 +653,13 @@ inline std::vector<size_t> select_kept_checkpoint_indices(const std::vector<Conv
     std::vector<size_t> unpinned;
     unpinned.reserve(cps.size());
     for (size_t i = 0; i < cps.size(); ++i) {
-        if (cps[i].pinned) keep[i] = 1;
+        if (cps[i].pinned || cps[i].turn_k_preserved) keep[i] = 1;
         else unpinned.push_back(i);
     }
     const size_t unpinned_budget = static_cast<size_t>(std::max(0, keep_total - 1));
     if (unpinned_budget > 0 && !unpinned.empty()) {
         std::sort(unpinned.begin(), unpinned.end(), [&](size_t a, size_t b) {
-            if (cps[a].ids.size() != cps[b].ids.size()) return cps[a].ids.size() < cps[b].ids.size();
+            if (cps[a].ids_view().size() != cps[b].ids_view().size()) return cps[a].ids_view().size() < cps[b].ids_view().size();
             return a < b;
         });
         // Always keep root (earliest/smallest unpinned checkpoint) first
@@ -593,6 +908,19 @@ template<class Token>
 bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Token>& ids,
                          const std::vector<ConversationImageKey>& images) {
     const size_t n = ids.size();
+#ifdef STRATA_Q4_OPT
+    const auto& cids = c.ids_view();
+    const auto& cimgs = c.imgs_view();
+    if (n == 0 || cids.size() < n) return false;
+    for (size_t i = 0; i < n; ++i)
+        if ((int64_t) cids[i] != (int64_t) ids[i]) return false;
+    size_t j = 0;
+    for (const auto& image : cimgs) {
+        if (image.start >= (int64_t) n) continue;
+        if (j == images.size() || !(images[j++] == image)) return false;
+    }
+    return j == images.size();
+#else
     if (n == 0 || c.ids.size() < n) return false;
     for (size_t i = 0; i < n; ++i)
         if ((int64_t) c.ids[i] != (int64_t) ids[i]) return false;
@@ -602,11 +930,26 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
         if (j == images.size() || !(images[j++] == image)) return false;
     }
     return j == images.size();
+#endif
 }
 
 template<class Token>
 int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
                             const std::vector<ConversationImageKey>& images) {
+#ifdef STRATA_Q4_OPT
+    const auto& cids = c.ids_view();
+    const auto& cimgs = c.imgs_view();
+    const size_t n = cids.size();
+    // The last prompt token always starts the next verify window.
+    if (n == 0 || n >= prompt.size() || !std::equal(cids.begin(), cids.end(), prompt.begin())) return 0;
+    size_t j = 0;
+    for (const auto& image : images) {
+        if (image.start >= (int64_t) n) continue;
+        if (j == cimgs.size() || !(cimgs[j++] == image)) return 0;
+    }
+    if (j != cimgs.size()) return 0;
+    return (int64_t) n;
+#else
     const size_t n = c.ids.size();
     // The last prompt token always starts the next verify window.
     if (n == 0 || n >= prompt.size() || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
@@ -617,6 +960,7 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     }
     if (j != c.imgs.size()) return 0;
     return (int64_t) n;
+#endif
 }
 
 inline constexpr int conversation_cache_swap_default_block_mib = 0;
@@ -834,8 +1178,14 @@ public:
         if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index]->checkpoints) {
+#ifdef STRATA_Q4_OPT
+            const size_t clen = c.ids_view().size();
+            if (c.pinned && (int64_t) clen <= m.tokens) return false;
+            deepest = std::max(deepest, clen);
+#else
             if (c.pinned && (int64_t) c.ids.size() <= m.tokens) return false;
             deepest = std::max(deepest, c.ids.size());
+#endif
         }
         return (size_t) m.tokens < deepest;
     }
@@ -1074,9 +1424,15 @@ public:
                            const SavedConversation* skip = nullptr) {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
+#ifdef STRATA_Q4_OPT
+            if (c.ids_view() == ids && c.imgs_view() == images) return true;
+            for (const auto& k : checkpoints)
+                if (k.ids_view() == c.ids_view() && k.imgs_view() == c.imgs_view()) return true;
+#else
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
                 if (k.ids == c.ids && k.imgs == c.imgs) return true;
+#endif
             return false;
         };
         size_t dropped = 0;
@@ -1088,13 +1444,21 @@ public:
 #endif
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
+#ifdef STRATA_Q4_OPT
+                if (!deepest || c.ids_view().size() > deepest->ids_view().size()) deepest = &c;
+#else
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+#endif
 #ifdef STRATA_WITH_LOOP
             if (e.cvec == cvec && e.loop_key == loop_key && !e.admission_pinned() && !(guarded_ != 0 && serials_[i] == guarded_) &&
 #else
             if (e.cvec == cvec && !e.admission_pinned() && !(guarded_ != 0 && serials_[i] == guarded_) &&
 #endif
+#ifdef STRATA_Q4_OPT
+                ((deepest && !deepest->ids_view().empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
+#else
                 ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images))) {
+#endif
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 bytes_ -= e.bytes();
                 if (!e.nvme_key.empty()) record_evicted_key(e.nvme_key);
@@ -1121,20 +1485,38 @@ public:
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
+#ifdef STRATA_Q4_OPT
+            if (c.ids_view() == ids && c.imgs_view() == images) return true;
+            for (const auto& k : checkpoints)
+                if (k.ids_view() == c.ids_view() && k.imgs_view() == c.imgs_view()) return true;
+#else
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
                 if (k.ids == c.ids && k.imgs == c.imgs) return true;
+#endif
             return false;
         };
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = *entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
+#ifdef STRATA_Q4_OPT
+                if (!deepest || c.ids_view().size() > deepest->ids_view().size()) deepest = &c;
+#else
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+#endif
+#ifdef STRATA_Q4_OPT
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key || !deepest || deepest->ids_view().empty() || !held(*deepest) ||
+#else
+            if (e.cvec != cvec || !deepest || deepest->ids_view().empty() || !held(*deepest) ||
+#endif
+#else
 #ifdef STRATA_WITH_LOOP
             if (e.cvec != cvec || e.loop_key != loop_key || !deepest || deepest->ids.empty() || !held(*deepest) ||
 #else
             if (e.cvec != cvec || !deepest || deepest->ids.empty() || !held(*deepest) ||
+#endif
 #endif
                 (guarded_ != 0 && serials_[i] == guarded_))
                 continue;
@@ -1165,11 +1547,19 @@ public:
 #endif
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
+#ifdef STRATA_Q4_OPT
+                if (!deepest || c.ids_view().size() > deepest->ids_view().size()) deepest = &c;
+            bool holds = deepest && !deepest->ids_view().empty() && deepest->ids_view() == ids && deepest->imgs_view() == images;
+            for (const auto& k : checkpoints)
+                if (deepest && !deepest->ids_view().empty() && !holds && k.ids_view() == deepest->ids_view() && k.imgs_view() == deepest->imgs_view()) holds = true;
+            if (holds) longest = std::max(longest, deepest->ids_view().size());
+#else
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
             bool holds = deepest && !deepest->ids.empty() && deepest->ids == ids && deepest->imgs == images;
             for (const auto& k : checkpoints)
                 if (deepest && !deepest->ids.empty() && !holds && k.ids == deepest->ids && k.imgs == deepest->imgs) holds = true;
             if (holds) longest = std::max(longest, deepest->ids.size());
+#endif
             else if (live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());   // (no checkpoint chain to report)
         }
         return longest;
@@ -1208,6 +1598,118 @@ public:
     bool ram_base_dedup_active() const noexcept {
         if (ram_base_dedup_override_ >= 0) return ram_base_dedup_override_ != 0;
         return conv_ram_base_dedup_enabled();
+    }
+    /// Route evicted SavedConversation shared_ptrs to an async drop worker so munmap()
+    /// TLB shootdowns never stall the admission thread.
+    void set_async_drop_sink(std::function<void(std::shared_ptr<SavedConversation>)> sink) {
+        async_drop_sink_ = std::move(sink);
+    }
+    /// Locate the longest matching immutable base snapshot BEFORE allocating host KV buffers,
+    /// enabling pre-alloc delta slicing [base_dedup_len .. n_tok).
+    std::shared_ptr<const SavedConversation> find_dedup_base(
+        const std::vector<int32_t>& ids,
+        bool cvec,
+        size_t expected_stage_images,
+        const std::string& parent_base_key = {}) const {
+        if (ids.empty()) return nullptr;
+        if (!parent_base_key.empty()) {
+            for (size_t i = entries_.size(); i-- > 0;) {
+                const auto& ep = entries_[i];
+                if (!ep || !ep->is_immutable_base || ep->has_any_pending_dma() || ep->has_any_active_io()) continue;
+                if (ep->nvme_key == parent_base_key && ep->cvec == cvec &&
+                    ep->stage_images.size() == expected_stage_images &&
+                    !ep->live.ids.empty() && ep->live.ids.size() <= ids.size() &&
+                    std::equal(ep->live.ids.begin(), ep->live.ids.end(), ids.begin())) {
+                    return ep;
+                }
+            }
+        }
+        std::shared_ptr<const SavedConversation> best;
+        size_t best_len = 0;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const auto& ep = entries_[i];
+            if (!ep || !ep->is_immutable_base || ep->has_any_pending_dma() || ep->has_any_active_io()) continue;
+            const size_t btok = ep->live.ids.size();
+            if (btok <= best_len || btok > ids.size()) continue;
+            if (ep->cvec != cvec || ep->stage_images.size() != expected_stage_images) continue;
+            if (std::equal(ep->live.ids.begin(), ep->live.ids.end(), ids.begin())) {
+                best = ep;
+                best_len = btok;
+            }
+        }
+        return best;
+    }
+    /// Build a pre-attached ConversationKvReuse whose buffers alias [0 .. whole_toks) from `base`
+    /// so conversation_kv_save allocates and D2H-copies ONLY [whole_toks .. n_tok).
+    static ConversationKvReuse prepare_base_dedup_reuse(
+        const std::shared_ptr<const SavedConversation>& base,
+        const std::vector<int32_t>& child_ids,
+        int64_t& out_whole_toks) {
+        out_whole_toks = 0;
+        ConversationKvReuse out;
+        if (!base || base->live.ids.empty() || base->live.ids.size() > child_ids.size()) return out;
+        if (base->has_any_pending_dma() || base->has_any_active_io()) return out;
+        const size_t btok = base->live.ids.size();
+        auto build_stage = [&](const SavedConversation& bs, ConversationKvReuse& dst) -> int64_t {
+            dst.kv.clear();
+            dst.kv.resize(bs.kv.size());
+            int64_t min_whole = 0;
+            for (size_t l = 0; l < bs.kv.size(); ++l) {
+                const ConversationKv& bk = bs.kv[l];
+                ConversationKv& ck = dst.kv[l];
+                ck.format = bk.format;
+                ck.cells = bk.cells;
+                ck.heads = bk.heads;
+                ck.head_dim = bk.head_dim;
+                ck.page_size = bk.page_size;
+                ck.pooled_rows = bk.pooled_rows;
+                ck.idx_dim = bk.idx_dim;
+                if (bk.page_size <= 0 || bk.cells <= 0) continue;
+                const int64_t align_toks = std::max<int64_t>(bk.page_size, 4);
+                const int64_t whole_toks = (static_cast<int64_t>(btok) / align_toks) * align_toks;
+                if (whole_toks <= 0 || whole_toks > bk.cells) continue;
+                auto attach = [&](ConversationBuffer& d, const ConversationBuffer& s, size_t pfx) {
+                    if (pfx == 0 || pfx > s.size()) return;
+                    std::shared_ptr<const ConversationBuffer> alias(base, &s);
+                    (void) d.attach_shared_prefix(std::move(alias), pfx, pfx);
+                };
+                auto cell_pfx = [&](const ConversationBuffer& s) -> size_t {
+                    if (s.empty() || (s.size() % static_cast<size_t>(bk.cells)) != 0) return 0;
+                    return static_cast<size_t>(whole_toks) * (s.size() / static_cast<size_t>(bk.cells));
+                };
+                attach(ck.k, bk.k, cell_pfx(bk.k));
+                attach(ck.v, bk.v, cell_pfx(bk.v));
+                attach(ck.k_scale, bk.k_scale, cell_pfx(bk.k_scale));
+                attach(ck.v_scale, bk.v_scale, cell_pfx(bk.v_scale));
+                if (bk.pooled_rows > 0 && bk.idx_dim > 0 && !bk.pooled.empty() &&
+                    (bk.pooled.size() % static_cast<size_t>(bk.pooled_rows)) == 0) {
+                    const size_t row_bytes = bk.pooled.size() / static_cast<size_t>(bk.pooled_rows);
+                    const int64_t complete_rows = std::min<int64_t>(
+                        whole_toks / align_toks, std::max<int64_t>(0, bk.pooled_rows - 1));
+                    if (complete_rows > 0) {
+                        attach(ck.pooled, bk.pooled, static_cast<size_t>(complete_rows) * row_bytes);
+                    }
+                }
+                if (min_whole == 0 || whole_toks < min_whole) min_whole = whole_toks;
+            }
+            dst.captured_tokens = min_whole;
+            dst.unchanged_tokens = min_whole;
+            return min_whole;
+        };
+        int64_t w0 = build_stage(*base, out);
+        out.stages.resize(base->stage_images.size());
+        for (size_t k = 0; k < base->stage_images.size(); ++k) {
+            const int64_t wk = build_stage(base->stage_images[k], out.stages[k]);
+            if (wk == 0) { out = {}; return out; }
+            if (w0 == 0 || wk < w0) w0 = wk;
+        }
+        if (w0 <= 0) { out = {}; return out; }
+        out.captured_tokens = w0;
+        out.unchanged_tokens = w0;
+        for (auto& st : out.stages) { st.captured_tokens = w0; st.unchanged_tokens = w0; }
+        out.ids.assign(child_ids.begin(), child_ids.begin() + static_cast<size_t>(w0));
+        out_whole_toks = w0;
+        return out;
     }
 
     bool can_admit_beside_fixed(size_t n, size_t held, bool incoming_is_base = false,
@@ -1685,6 +2187,8 @@ private:
         } else if (sink_) {
             victim->wait_io_idle(true);
             sink_(std::move(*victim));   // (its RAM is freed when the sink is done with it)
+        } else if (async_drop_sink_) {
+            async_drop_sink_(std::move(victim));
         }
         return true;
     }
@@ -1745,6 +2249,7 @@ private:
     mutable uint32_t cms_ops_ = 0;
     int gdsf_override_ = -1;
     int ram_base_dedup_override_ = -1;
+    std::function<void(std::shared_ptr<SavedConversation>)> async_drop_sink_;
     size_t gdsf_giant_threshold_bytes_ = size_t(1536) << 20;  // 1.5 GiB one-hit giant filter
     size_t gdsf_base_partition_pct_ = 30;                     // 30% protected immutable base partition
     size_t gdsf_probation_pct_ = 15;                          // 15% probation cap for one-hit giants

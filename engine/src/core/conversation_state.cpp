@@ -119,6 +119,21 @@ bool view_validate(const ConversationView& view, const SessionState& ss,
         std::any_of(view.ids.begin(), view.ids.end(), [](int32_t id) { return id < 0; }))
         return fail(error, "invalid live token/image metadata");
     for (const auto& c : view.checkpoints) {
+#ifdef STRATA_Q4_OPT
+        const auto& c_ids = c.ids_view();
+        const auto& c_imgs = c.imgs_view();
+        if ((!c.is_shared() && !c.stage_parts.empty()) || c_ids.empty() || c_ids.size() > view.ids.size() ||
+            !std::equal(c_ids.begin(), c_ids.end(), view.ids.begin()))
+            return fail(error, "checkpoint is not a live token prefix");
+        if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
+        size_t image = 0;
+        for (const auto& key : view.images) {
+            if ((uint64_t) key.start >= c_ids.size()) break;
+            if (image >= c_imgs.size() || !(c_imgs[image++] == key))
+                return fail(error, "checkpoint image identity differs");
+        }
+        if (image != c_imgs.size()) return fail(error, "checkpoint image prefix differs");
+#else
         if (!c.stage_parts.empty() || c.ids.empty() || c.ids.size() > view.ids.size() ||
             !std::equal(c.ids.begin(), c.ids.end(), view.ids.begin()))
             return fail(error, "checkpoint is not a live token prefix");
@@ -130,16 +145,25 @@ bool view_validate(const ConversationView& view, const SessionState& ss,
                 return fail(error, "checkpoint image identity differs");
         }
         if (image != c.imgs.size()) return fail(error, "checkpoint image prefix differs");
+#endif
     }
     return true;
 }
 
 bool metadata_bytes(const ConversationCheckpoint& c, size_t& total) {
     size_t ids = 0, images = 0;
+#ifdef STRATA_Q4_OPT
+    if (!product(ids, {c.ids_view().size(), sizeof(int32_t)}) ||
+        !product(images, {c.imgs_view().size(), sizeof(ConversationImageKey)})) return false;
+    for (size_t n : {ids, images, c.gdn_view().size(), c.ple_view().size(), c.tails_view().size(),
+                     c.dead_view().size(), c.block_pos_view().size()})
+        if (!add(total, n)) return false;
+#else
     if (!product(ids, {c.ids.size(), sizeof(int32_t)}) ||
         !product(images, {c.imgs.size(), sizeof(ConversationImageKey)})) return false;
     for (size_t n : {ids, images, c.gdn.size(), c.ple.size(), c.tails.size(), c.dead.size(), c.block_pos.size()})
         if (!add(total, n)) return false;
+#endif
     return true;
 }
 } // namespace
@@ -191,12 +215,28 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
 bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const SessionState& ss,
                                       const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
+#ifdef STRATA_Q4_OPT
+    const auto& c_ids = c.ids_view();
+    const auto& c_imgs = c.imgs_view();
+    const auto& c_gdn = c.gdn_view();
+    const auto& c_ple = c.ple_view();
+    const auto& c_tails = c.tails_view();
+    const auto& c_dead = c.dead_view();
+    const auto& c_bpos = c.block_pos_view();
+    if (!checkpoint_targets(ss, g, c_ids.size(), z, error)) return false;
+    const size_t layers = owned_qsa(ss);
+    if (c_gdn.size() != z.gdn || c_ple.size() != (ss.ple_hist ? z.ple : 0) ||
+        c_tails.size() != layers * z.tail || c_dead.size() != layers * z.dead ||
+        c_bpos.size() != layers * z.block_pos || !image_keys(c_imgs, c_ids.size()))
+        return fail(error, "invalid checkpoint running-state payload");
+#else
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
     if (c.gdn.size() != z.gdn || c.ple.size() != (ss.ple_hist ? z.ple : 0) ||
         c.tails.size() != layers * z.tail || c.dead.size() != layers * z.dead ||
         c.block_pos.size() != layers * z.block_pos || !image_keys(c.imgs, c.ids.size()))
         return fail(error, "invalid checkpoint running-state payload");
+#endif
     return true;
 }
 
@@ -879,6 +919,118 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     const bool pool_opt = conv_ckpt_pool_on();
     if (!(pool_opt && caller_synced) && !sync(error)) return false;
     if (!prepare_deferred(nullptr, &ss, error)) return false;
+#ifdef STRATA_Q4_OPT
+    const auto& c_ids = c.ids_view();
+    const auto& c_gdn = c.gdn_view();
+    const auto& c_ple = c.ple_view();
+    const auto& c_tails = c.tails_view();
+    const auto& c_dead = c.dead_view();
+    const auto& c_bpos = c.block_pos_view();
+    auto& c_dead_fp16 = c.dead_fp16_mut_view();
+    const uint64_t c_dev_tag = c.dev_tag_view();
+    const bool c_shared = c.is_shared();
+    bool from_slot = false;
+    if (c_dev_tag != 0) {
+        CkptAsync& a = ckpt_async();
+        std::lock_guard<std::mutex> lk(a.mu);
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        for (VramSlot& x : vram_slots().s)
+            if (x.tag == c_dev_tag && x.dev == dev && x.n == c_gdn.size()) {
+                x.used = ++vram_slots().clock;
+                if (ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0) {
+                    if (!gdn_bf16_restore_from_dev_f32(x.p, ss, g, error)) return false;
+                } else {
+                    if (!copy(ss.gdn_state, x.p, c_gdn.size(), error)) return false;
+                    if (!gdn_t2_zero_parity(ss, error)) return false;
+                }
+                from_slot = true;
+                break;
+            }
+    }
+    if (!from_slot) {
+        conversation_checkpoint_join(c_gdn.data());
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        if (ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0) {
+            std::vector<uint8_t> packed;
+            gdn_bf16_pack_host_copy(c_gdn, packed, ss.gdn_alloc, g);
+            const bool via_ring = pool_opt && packed.size() >= (size_t(1) << 20) &&
+                                  dma_ring_h2d(dev, ss.bounce_slot, ss.gdn_state, packed.data(), packed.size(), error);
+            if (!via_ring && !copy(ss.gdn_state, packed.data(), packed.size(), error)) return false;
+            cudaStream_t pst = nullptr;
+            if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
+            if (cudaMemsetAsync(ss.gdn_bf16_parity, 0, (size_t) ss.gdn_alloc * sizeof(int32_t), pst) != cudaSuccess ||
+                cudaStreamSynchronize(pst) != cudaSuccess)
+                return fail(error, "bf16 parity zero failed");
+        } else {
+            const bool via_ring = pool_opt && c_gdn.size() >= (size_t(1) << 20) &&
+                                  dma_ring_h2d(dev, ss.bounce_slot, ss.gdn_state, c_gdn.data(), c_gdn.size(), error);
+            if (!via_ring && !copy(ss.gdn_state, c_gdn.data(), c_gdn.size(), error)) return false;
+            if (!gdn_t2_zero_parity(ss, error)) return false;
+        }
+    }
+    if (!copy(ss.ple_hist, c_ple.data(), c_ple.size(), error, pool_opt)) return false;
+    const size_t n_qsa = owned_qsa(ss);
+    // Keep immutable shared_payload thread-safe: never mutate shared_payload->dead_fp16 lazily across threads.
+    if (!c_shared && pool_opt && !c_ids.empty() && n_qsa > 0 && owned(ss, 0).idx_pooled_fp16 &&
+        c_dead_fp16.size() != n_qsa * (size_t) g.idx_key_dim) {
+        c_dead_fp16.resize(n_qsa * (size_t) g.idx_key_dim);
+        for (size_t j = 0; j < n_qsa; ++j) {
+            const float* src_f = reinterpret_cast<const float*>(c_dead.data() + j * z.dead);
+            uint16_t* dst_u = c_dead_fp16.data() + j * (size_t) g.idx_key_dim;
+            for (int64_t k = 0; k < g.idx_key_dim; ++k) {
+                const __half h = __float2half(src_f[k]);
+                std::memcpy(&dst_u[k], &h, sizeof(uint16_t));
+            }
+        }
+    }
+    for (size_t j = 0; j < n_qsa; ++j) {
+        const auto& st = owned(ss, j);
+        if (!copy(st.idx_tail, c_tails.data() + j * z.tail, z.tail, error, pool_opt) ||
+            !copy(st.idx_dead, c_dead.data() + j * z.dead, z.dead, error, pool_opt) ||
+            !copy(st.idx_block_pos, c_bpos.data() + j * z.block_pos, z.block_pos, error, pool_opt)) return false;
+        if (!c_ids.empty()) {
+            const size_t logical_row = c_ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+            const int32_t skv_phys = st.shared_kv
+                ? shared_kv_exclusive_phys_page(*st.shared_kv, (int64_t) logical_row)
+                : 0;
+            if (!st.shared_kv || skv_phys >= 0) {
+            const size_t row = st.shared_kv ? (size_t) skv_phys : logical_row;
+            if (st.idx_pooled_fp8) {
+                uint8_t* dst8 = reinterpret_cast<uint8_t*>(st.idx_pooled) + row * (size_t) g.idx_key_dim;
+                cudaStream_t pst = nullptr;
+                if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
+                strata::kernels::copy_f32_to_f8(st.idx_dead, dst8, g.idx_key_dim, pst);
+                if (!pool_opt && cudaStreamSynchronize(pst) != cudaSuccess) return fail(error, "idx_fp8 dead copy sync failed");
+            } else if (st.idx_pooled_fp16) {
+                uint16_t* dst16 = reinterpret_cast<uint16_t*>(st.idx_pooled) + row * (size_t) g.idx_key_dim;
+                if (pool_opt && c_dead_fp16.size() == n_qsa * (size_t) g.idx_key_dim) {
+                    if (!copy(dst16, c_dead_fp16.data() + j * (size_t) g.idx_key_dim,
+                              (size_t) g.idx_key_dim * sizeof(uint16_t), error, true)) return false;
+                } else {
+                    const float* src_f = reinterpret_cast<const float*>(c_dead.data() + j * z.dead);
+                    std::vector<__half> h16((size_t) g.idx_key_dim);
+                    for (int64_t k = 0; k < g.idx_key_dim; ++k) h16[(size_t) k] = __float2half(src_f[k]);
+                    if (!copy(dst16, h16.data(), (size_t) g.idx_key_dim * sizeof(__half), error)) return false;
+                }
+            } else {
+                if (!copy(st.idx_pooled + row * g.idx_key_dim, c_dead.data() + j * z.dead, z.dead, error, pool_opt)) return false;
+            }
+            }
+        }
+        if (qwen4_frontier_zero_enabled() && st.kv_mode == 0) {
+            cudaStream_t pst = nullptr;
+            if (pool_opt && conversation_detail::private_stream(pst) != cudaSuccess)
+                return fail(error, "private stream failed");
+            qsa_state_zero_frontier(st, g, (int64_t) c_ids.size(), pool_opt ? (void*) pst : nullptr,
+                                    /*preserve_idx_tail=*/true, /*force_guard=*/true);
+        }
+    }
+    const size_t tokens = c_ids.size();
+    ss.ple_prev[0] = tokens >= 2 ? c_ids[tokens - 2] : -1;
+    ss.ple_prev[1] = tokens >= 1 ? c_ids[tokens - 1] : -1;
+#else
     bool from_slot = false;
     if (c.dev_tag != 0) {
         // STRATA_CKPT_VRAM_SLOTS (#6075): looked up and read under the lock a save holds while it takes or refills a slot
@@ -889,16 +1041,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         for (VramSlot& x : vram_slots().s)
             if (x.tag == c.dev_tag && x.dev == dev && x.n == c.gdn.size()) {
                 x.used = ++vram_slots().clock;
-#ifdef STRATA_Q4_OPT
-                if (ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0) {
-                    if (!gdn_bf16_restore_from_dev_f32(x.p, ss, g, error)) return false;
-                } else {
-                    if (!copy(ss.gdn_state, x.p, c.gdn.size(), error)) return false;
-                    if (!gdn_t2_zero_parity(ss, error)) return false;
-                }
-#else
                 if (!copy(ss.gdn_state, x.p, c.gdn.size(), error)) return false;
-#endif
                 from_slot = true;
                 break;
             }
@@ -907,29 +1050,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         conversation_checkpoint_join(c.gdn.data());
         int dev = 0;
         (void) cudaGetDevice(&dev);
-#ifdef STRATA_Q4_OPT
-        if (ss.gdn_bf16_parity != nullptr && ss.gdn_alloc > 0) {
-            std::vector<uint8_t> packed;
-            gdn_bf16_pack_host_copy(c.gdn, packed, ss.gdn_alloc, g);
-            const bool via_ring = pool_opt && packed.size() >= (size_t(1) << 20) &&
-                                  dma_ring_h2d(dev, ss.bounce_slot, ss.gdn_state, packed.data(), packed.size(), error);
-            if (!via_ring && !copy(ss.gdn_state, packed.data(), packed.size(), error)) return false;
-            cudaStream_t pst = nullptr;
-            if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
-            if (cudaMemsetAsync(ss.gdn_bf16_parity, 0, (size_t) ss.gdn_alloc * sizeof(int32_t), pst) != cudaSuccess ||
-                cudaStreamSynchronize(pst) != cudaSuccess)
-                return fail(error, "bf16 parity zero failed");
-        } else {
-            const bool via_ring = pool_opt && c.gdn.size() >= (size_t(1) << 20) &&
-                                  dma_ring_h2d(dev, ss.bounce_slot, ss.gdn_state, c.gdn.data(), c.gdn.size(), error);
-            if (!via_ring && !copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
-            if (!gdn_t2_zero_parity(ss, error)) return false;
-        }
-#else
         const bool via_ring = pool_opt && c.gdn.size() >= (size_t(1) << 20) &&
                               dma_ring_h2d(dev, 0, ss.gdn_state, c.gdn.data(), c.gdn.size(), error);
         if (!via_ring && !copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error)) return false;
-#endif
     }
     if (!copy(ss.ple_hist, c.ple.data(), c.ple.size(), error, pool_opt)) return false;
     const size_t n_qsa = owned_qsa(ss);
@@ -951,25 +1074,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_dead, c.dead.data() + j * z.dead, z.dead, error, pool_opt) ||
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error, pool_opt)) return false;
         if (!c.ids.empty()) {
-#ifdef STRATA_Q4_OPT
-            const size_t logical_row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            const int32_t skv_phys = st.shared_kv
-                ? shared_kv_exclusive_phys_page(*st.shared_kv, (int64_t) logical_row)
-                : 0;
-            if (!st.shared_kv || skv_phys >= 0) {
-            const size_t row = st.shared_kv ? (size_t) skv_phys : logical_row;
-#else
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-#endif
-#ifdef STRATA_Q4_OPT
-            if (st.idx_pooled_fp8) {
-                uint8_t* dst8 = reinterpret_cast<uint8_t*>(st.idx_pooled) + row * (size_t) g.idx_key_dim;
-                cudaStream_t pst = nullptr;
-                if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
-                strata::kernels::copy_f32_to_f8(st.idx_dead, dst8, g.idx_key_dim, pst);
-                if (!pool_opt && cudaStreamSynchronize(pst) != cudaSuccess) return fail(error, "idx_fp8 dead copy sync failed");
-            } else
-#endif
             if (st.idx_pooled_fp16) {
                 uint16_t* dst16 = reinterpret_cast<uint16_t*>(st.idx_pooled) + row * (size_t) g.idx_key_dim;
                 if (pool_opt && c.dead_fp16.size() == n_qsa * (size_t) g.idx_key_dim) {
@@ -984,23 +1089,12 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             } else {
                 if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error, pool_opt)) return false;
             }
-#ifdef STRATA_Q4_OPT
-            }
-#endif
         }
-#ifdef STRATA_Q4_OPT
-        if (qwen4_frontier_zero_enabled() && st.kv_mode == 0) {
-            cudaStream_t pst = nullptr;
-            if (pool_opt && conversation_detail::private_stream(pst) != cudaSuccess)
-                return fail(error, "private stream failed");
-            qsa_state_zero_frontier(st, g, (int64_t) c.ids.size(), pool_opt ? (void*) pst : nullptr,
-                                    /*preserve_idx_tail=*/true, /*force_guard=*/true);
-        }
-#endif
     }
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
+#endif
     return pool_opt ? conversation_sync_copy_stream(error) : sync(error);
 }
 
@@ -1258,6 +1352,10 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         captured.checkpoints.reserve(kept_idx.size());
         for (size_t idx : kept_idx) {
             const auto& c = view.checkpoints[idx];
+            if (c.is_shared()) {
+                captured.checkpoints.push_back(c);
+                continue;
+            }
             conversation_checkpoint_join(c.gdn.data());
             if (storage != nullptr && !storage->empty()) {
                 captured.checkpoints.push_back(std::move(storage->back()));
@@ -1268,23 +1366,42 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
             }
         }
     } else {
-        captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
+        bool any_shared = false;
+        for (const auto& c : view.checkpoints) if (c.is_shared()) { any_shared = true; break; }
+        if (any_shared) {
+            captured.checkpoints.reserve(view.checkpoints.size());
+            for (const auto& c : view.checkpoints) {
+                if (c.is_shared()) {
+                    captured.checkpoints.push_back(c);
+                } else if (storage != nullptr && !storage->empty()) {
+                    conversation_checkpoint_join(c.gdn.data());
+                    captured.checkpoints.push_back(std::move(storage->back()));
+                    storage->pop_back();
+                    conversation_detail::copy_checkpoint_into(captured.checkpoints.back(), c);
+                } else {
+                    conversation_checkpoint_join(c.gdn.data());
+                    captured.checkpoints.push_back(conversation_detail::copy_checkpoint_beating(c));
+                }
+            }
+        } else {
+            captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints, storage);
+        }
     }
     const long ck_faults = ptr ? conversation_trace::thread_minflt() - cf0 : 0;
     if (ptr)
         for (const auto& c : captured.checkpoints)
-            std::fprintf(stderr, "strata parktrace: ckpt copy gdn %zu MB at %p (%s)\n", c.gdn.size() >> 20,
-                         (const void*) c.gdn.data(), conversation_trace::where(c.gdn.data()));
+            std::fprintf(stderr, "strata parktrace: ckpt copy gdn %zu MB at %p (%s)\n", c.gdn_view().size() >> 20,
+                         (const void*) c.gdn_view().data(), conversation_trace::where(c.gdn_view().data()));
     if (moved != nullptr) {
         for (auto& c : *moved) {
-            conversation_checkpoint_join(c.gdn.data());
+            if (!c.is_shared()) conversation_checkpoint_join(c.gdn.data());
             captured.checkpoints.push_back(std::move(c));
         }
         if (keep_ckpts > 0) {
             prune_checkpoints_for_park(captured.checkpoints, keep_ckpts);
             std::stable_sort(captured.checkpoints.begin(), captured.checkpoints.end(),
                              [](const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
-                                 return a.ids.size() < b.ids.size();
+                                 return a.ids_view().size() < b.ids_view().size();
                              });
         }
     }

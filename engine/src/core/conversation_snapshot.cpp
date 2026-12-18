@@ -1801,6 +1801,28 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 async_queued = true;
             }
             if (!async_queued) {
+#ifdef STRATA_Q4_OPT
+                const size_t pfx_skip = (unchanged_tokens > 0 && dst[i]->has_shared_prefix())
+                    ? std::min(dst[i]->shared_prefix_bytes(), copy_bytes)
+                    : 0;
+                if (pfx_skip > 0 && reused_bytes != nullptr) *reused_bytes += pfx_skip;
+                if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages,
+                        [&](size_t logical_off, const void* dev_src, size_t bytes) {
+                            if (pfx_skip > 0) {
+                                if (logical_off + bytes <= pfx_skip) return true;
+                                if (logical_off < pfx_skip) {
+                                    const size_t adv = pfx_skip - logical_off;
+                                    logical_off += adv;
+                                    dev_src = static_cast<const uint8_t*>(dev_src) + adv;
+                                    bytes -= adv;
+                                }
+                            }
+                            return dst[i]->visit(logical_off, bytes, [&](uint8_t* p, size_t n, size_t at) {
+                                return d2h_batch.enqueue_d2h(
+                                    p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
+                            });
+                        }, error)) return false;
+#else
                 if (!shared_kv_save_layer_array(*st.shared_kv, st.shared_kv_layer_idx, arr_idx, arr_pages,
                         [&](size_t logical_off, const void* dev_src, size_t bytes) {
                             return dst[i]->visit(logical_off, bytes, [&](uint8_t* p, size_t n, size_t at) {
@@ -1808,6 +1830,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                                     p, static_cast<const uint8_t*>(dev_src) + (at - logical_off), n, error);
                             });
                         }, error)) return false;
+#endif
                 if (i == 4 && sizes[4] > idx_saved_bytes) {
                     if (!dst[4]->visit(idx_saved_bytes, sizes[4] - idx_saved_bytes, [&](uint8_t* p, size_t n, size_t) {
                             std::memset(p, 0, n);
