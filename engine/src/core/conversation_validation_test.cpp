@@ -467,6 +467,17 @@ void swap_transfer_failure() {
     check(incoming.kv[0].k.read(&parked,0,1) && mapped[0]==13 && parked==0x55,
           "exchange used the real CPU mapping before the injected post-write failure");
     fail_copy=0;
+    // Regression check: conversation_kv_restore & conversation_kv_restore_prefix must also translate
+    // st.host_device_base -> st.host_cpu_base and never dereference the unmapped alias directly.
+    std::fill(mapped.begin(), mapped.end(), 0x77);
+    check(conversation_kv_restore(original.kv[0], st, g, 9, true, error),
+          "distinct-alias conversation_kv_restore succeeds without dereferencing device alias");
+    check(mapped[0] == 13, "distinct-alias restore used real CPU mapping");
+    std::fill(mapped.begin(), mapped.end(), 0x88);
+    check(conversation_kv_restore_prefix(original.kv[0], st, g, 9, 4, true, error),
+          "distinct-alias conversation_kv_restore_prefix succeeds without dereferencing device alias");
+    check(mapped[0] == 13 && mapped[pool.data[0].size() - 1] == 0x88,
+          "distinct-alias restore_prefix wrote only prefix into CPU mapping");
 }
 #endif
 }
