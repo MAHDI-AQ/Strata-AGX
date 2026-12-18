@@ -104,8 +104,9 @@ inline RingSinkPlan plan_ring_sink_ranges(int64_t cell0, int64_t n, int64_t firs
 /// Maximum rows per ring batch so no two cells in one `kv_append` launch share a physical rolling slot.
 inline int64_t ring_batch_cap_rows(int64_t n_slots, int64_t page_size, bool rs_on, int64_t rs_sink_tok) {
     if (page_size <= 0 || n_slots <= 1) return 0;
-    const int64_t sink_pages = (rs_on && rs_sink_tok > 0) ? (rs_sink_tok / page_size) : 0;
-    const int64_t eff_slots = (n_slots - sink_pages > 2) ? (n_slots - sink_pages) : 2;
+    const int64_t sink_pages = (rs_on && rs_sink_tok > 0) ? ((rs_sink_tok - 1) / page_size + 1) : 0;
+    const int64_t eff_slots = n_slots - sink_pages;
+    if (eff_slots <= 1) return 0;
     return ((eff_slots - 1) * page_size) & ~(int64_t) 63;
 }
 #endif

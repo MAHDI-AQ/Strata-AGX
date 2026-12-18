@@ -178,6 +178,19 @@ int main() {
         CHECK(ring_batch_cap_rows(4096, 4, false, 128) == 16320);
         //     Small test ring (128 slots, page_size=4) + 128-tok sink (32 pages): eff_slots=96 -> ((95*4)&~63)=320.
         CHECK(ring_batch_cap_rows(128, 4, true, 128) == 320);
+        //     Fail-closed underflow / zero or one rolling slot (must NEVER clamp up to 2!).
+        CHECK(ring_batch_cap_rows(32, 4, true, 128) == 0);      // n_slots == sink_pages
+        CHECK(ring_batch_cap_rows(16, 4, true, 128) == 0);      // n_slots < sink_pages
+        CHECK(ring_batch_cap_rows(33, 4, true, 128) == 0);      // n_slots - sink_pages == 1
+        CHECK(ring_batch_cap_rows(16, 64, true, 1024) == 0);    // page_size=64, n_slots == sink_pages
+        CHECK(ring_batch_cap_rows(8, 64, true, 1024) == 0);     // page_size=64, n_slots < sink_pages
+        CHECK(ring_batch_cap_rows(17, 64, true, 1024) == 0);    // page_size=64, n_slots - sink_pages == 1
+        CHECK(ring_batch_cap_rows(18, 64, true, 1024) == 64);   // page_size=64, eff_slots == 2 -> 64
+        //     Non-page-aligned rs_sink_tok uses ceiling division (65 tok @ page_size=64 -> 2 sink pages).
+        CHECK(ring_batch_cap_rows(10, 64, true, 65) == 448);    // eff_slots=8 -> 7*64=448 (not 512!)
+        CHECK(ring_batch_cap_rows(3, 64, true, 65) == 0);       // eff_slots=1 -> 0
+        CHECK(ring_batch_cap_rows(4, 64, true, 65) == 64);      // eff_slots=2 -> 64
+        CHECK(ring_batch_cap_rows(128, 4, true, 129) == 320);   // ceil(129/4)=33 -> eff=95 -> (94*4)&~63=320
     }
 #endif
 
