@@ -25,6 +25,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 #include <mma.h>
 #else
@@ -1754,7 +1757,11 @@ bool q4s_init(int device) {
         return true;
     }
 
+#ifdef STRATA_Q4_OPT
+    if (dev != cur && strata::core::tls_cuda_set_device(dev) != cudaSuccess) {
+#else
     if (dev != cur && cudaSetDevice(dev) != cudaSuccess) {
+#endif
         (void) cudaGetLastError();
         return false;
     }
@@ -1807,7 +1814,11 @@ bool q4s_init(int device) {
         (void) cudaGetLastError();
     }
 
+#ifdef STRATA_Q4_OPT
+    if (dev != cur) (void) strata::core::tls_cuda_set_device(cur);
+#else
     if (dev != cur) cudaSetDevice(cur);
+#endif
     return ok;
 }
 

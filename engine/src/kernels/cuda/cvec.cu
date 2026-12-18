@@ -2,6 +2,9 @@
 #include "strata/kernels/cvec.hpp"
 
 #include <cuda_runtime.h>
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 
 #include <stdexcept>
 
@@ -106,14 +109,22 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     cudaGetDevice(&prev);
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].dir == nullptr) continue;
+#ifdef STRATA_Q4_OPT
+        (void) strata::core::tls_cuda_set_device(d);
+#else
         cudaSetDevice(d);
+#endif
         cudaDeviceSynchronize();
         cudaFree(g_dev[d].dir);
         cudaFree(g_dev[d].s);
         cudaFree(g_dev[d].on);
         g_dev[d] = DevTables{};
     }
+#ifdef STRATA_Q4_OPT
+    (void) strata::core::tls_cuda_set_device(prev);
+#else
     cudaSetDevice(prev);
+#endif
     g_dir_host = dir;
     g_s_host = s;
     g_on_host = true;
@@ -141,11 +152,19 @@ void cvec_set_enabled(bool on) {
     const int v = on ? 1 : 0;
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].on == nullptr) continue;
+#ifdef STRATA_Q4_OPT
+        (void) strata::core::tls_cuda_set_device(d);
+#else
         cudaSetDevice(d);
+#endif
         cudaDeviceSynchronize();   // nothing in flight may still read the flag
         cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
     }
+#ifdef STRATA_Q4_OPT
+    (void) strata::core::tls_cuda_set_device(prev);
+#else
     cudaSetDevice(prev);
+#endif
     g_on_host = on;
 }
 

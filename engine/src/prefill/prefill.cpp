@@ -15359,10 +15359,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             pv[1] = tok;
         }
 #ifdef STRATA_Q4_OPT
-        if ((ple_compact_on() || ple_compact_q8_on()) && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr &&
-            m.ss->ple.table->gather_raw_q8_0(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
-            m.ple_compact[buf] = 2;
-            return true;
+        if (m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr) {
+            if (ple_compact_on() &&
+                m.ss->ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
+                m.ple_compact[buf] = 1;
+                return true;
+            }
+            if ((ple_compact_on() || ple_compact_q8_on()) &&
+                m.ss->ple.table->gather_raw_q8_0(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
+                m.ple_compact[buf] = 2;
+                return true;
+            }
+            if (ple_compact_on() && m.ple_raw_row_cap >= (size_t) strata::kernels::PLE_ROW_BYTES_BF16 &&
+                m.ss->ple.table->gather_raw_bf16(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
+                m.ple_compact[buf] = 3;
+                return true;
+            }
         }
         m.ple_compact[buf] = 0;
 #endif
@@ -15371,13 +15383,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::string ple_next_err;
     std::future<bool> ple_next;
     int ple_buf = 0;
+#ifdef STRATA_Q4_OPT
+    struct PleCopyDrain {
+        cudaStream_t stream = nullptr;
+        ~PleCopyDrain() { if (stream) (void) cudaStreamSynchronize(stream); }
+    } ple_copy_drain{ple_on ? m.ple_copy : nullptr};
+#endif
     auto ple_land = [&](int64_t gi, int64_t T) -> bool {
         const auto tp = Clock::now();
         if (!ple_next.get()) { err = ple_next_err; return false; }
         // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
 #ifdef STRATA_Q4_OPT
-        if (m.ple_compact[ple_buf] == 2) {
-            const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES_Q8_0;
+        const int compact_fmt = m.ple_compact[ple_buf];
+        if (compact_fmt != 0) {
+            const size_t raw_row_b = compact_fmt == 3   ? (size_t) strata::kernels::PLE_ROW_BYTES_BF16
+                                     : compact_fmt == 2 ? (size_t) strata::kernels::PLE_ROW_BYTES_Q8_0
+                                                        : (size_t) strata::kernels::PLE_ROW_BYTES;
+            const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * raw_row_b;
             const bool ple_side = m.ple_copy != nullptr;
             const cudaStream_t ple_up = ple_side ? m.ple_copy : cs;
             if ((ple_side && cudaStreamWaitEvent(m.ple_copy, m.ple_raw_free, 0) != cudaSuccess) ||
@@ -15387,7 +15409,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
+            if (compact_fmt == 3) {
+                strata::kernels::ple_bf16_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
+            } else if (compact_fmt == 2) {
+                strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
+            } else {
+                strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
+            }
             if (ple_side && cudaEventRecord(m.ple_raw_free, cs) != cudaSuccess) {
                 err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
