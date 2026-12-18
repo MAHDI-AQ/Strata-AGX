@@ -561,12 +561,14 @@ inline bool deduplicate_conversation_against_base(SavedConversation& child,
             try_part(ck.v, bk.v, cell_pfx(bk.v));
             try_part(ck.k_scale, bk.k_scale, cell_pfx(bk.k_scale));
             try_part(ck.v_scale, bk.v_scale, cell_pfx(bk.v_scale));
-            if (bk.pooled_rows > 0 && bk.idx_dim > 0 && !bk.pooled.empty() &&
-                (bk.pooled.size() % static_cast<size_t>(bk.pooled_rows)) == 0) {
+            if (bk.pooled_rows > 0 && ck.pooled_rows > 0 && bk.idx_dim > 0 && !bk.pooled.empty() &&
+                (bk.pooled.size() % static_cast<size_t>(bk.pooled_rows)) == 0 &&
+                (ck.pooled.size() % static_cast<size_t>(ck.pooled_rows)) == 0) {
                 const size_t row_bytes = bk.pooled.size() / static_cast<size_t>(bk.pooled_rows);
+                const size_t ck_row_bytes = ck.pooled.size() / static_cast<size_t>(ck.pooled_rows);
                 const int64_t complete_rows = std::min<int64_t>(whole_toks / align_toks,
                                                                 std::max<int64_t>(0, bk.pooled_rows - 1));
-                if (complete_rows > 0) {
+                if (ck_row_bytes == row_bytes && complete_rows > 0) {
                     try_part(ck.pooled, bk.pooled, static_cast<size_t>(complete_rows) * row_bytes);
                 }
             }
