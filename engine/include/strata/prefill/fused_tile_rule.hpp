@@ -161,6 +161,14 @@ constexpr int kTypeIq2Xxs = 16, kTypeIq2Xs = 17, kTypeIq3Xxs = 18, kTypeIq3S = 2
 constexpr bool default_gate_format(int t) {
     return t == kTypeIq2Xxs || t == kTypeIq2Xs || t == kTypeIq2S || t == kTypeIq3Xxs || t == kTypeIq3S || t == kTypeIq4Xs;
 }
+#ifdef STRATA_Q4_OPT
+// Opt-in (STRATA_QWEN4_PF_MOE_IQ1M_FUSED=1, default 0): IQ1_M gate/up fused prefill (e.g. blk.1 on IQ3_XXS).
+// Keeps default_gate_format(29) == false for upstream/flash_next and unit-test parity.
+constexpr int kTypeIq1M = 29;
+constexpr bool default_gate_format_opt(int t, bool iq1m_fused) {
+    return default_gate_format(t) || (iq1m_fused && t == kTypeIq1M);
+}
+#endif
 
 // native_supported's CUDA default decision for a gate/up format on a card: `env` is STRATA_PF_FUSED as native_supported reads it (-1 unset, 0 = "0", 1 = other: the opt-in, decided
 // elsewhere, never "by default"), so only an unset variable can take a layer here, and STRATA_PF_FUSED=0 turns the default off again.

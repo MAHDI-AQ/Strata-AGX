@@ -726,5 +726,17 @@ int main() {
             CHECK(t75_pick(n, E, false) == (avg > 112.0 ? 2 : pick(none, n, E).ww));
         }
     }
+    // IQ1_M gate/up opt-in rule: default_gate_format(29) stays false; default_gate_format_opt(29, true) opts in under STRATA_Q4_OPT.
+    {
+        using namespace strata::prefill::fused_tile;
+        CHECK(kTypeIq1M == 29);
+        CHECK(!default_gate_format(kTypeIq1M));
+#ifdef STRATA_Q4_OPT
+        CHECK(!default_gate_format_opt(kTypeIq1M, false));
+        CHECK(default_gate_format_opt(kTypeIq1M, true));
+        CHECK(default_gate_format_opt(kTypeIq2Xxs, false));
+        CHECK(!default_gate_format_opt(10, true));  // Q2_K is never an IQ default gate format
+#endif
+    }
     return failed == 0 ? 0 : 1;
 }
