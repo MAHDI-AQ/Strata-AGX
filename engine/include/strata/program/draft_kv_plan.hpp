@@ -10,6 +10,9 @@
 #pragma once
 
 #include <cstdlib>
+#ifdef STRATA_Q4_OPT
+#include <cstdint>
+#endif
 
 namespace strata::program::draft_kv {
 
@@ -50,5 +53,61 @@ inline Plan plan(bool use_mtp, bool multi_gpu, bool split_env, bool has_native_e
     p.try_batched = true;
     return p;
 }
+
+#ifdef STRATA_Q4_OPT
+struct RingSinkRowRange {
+    int64_t begin = 0;   ///< inclusive local row offset in [0, n]
+    int64_t end = 0;     ///< exclusive local row offset in [0, n]
+};
+
+struct RingSinkPlan {
+    RingSinkRowRange ranges[2];
+    int n_ranges = 0;
+    int64_t skipped_end_cell = -1;   ///< if > 0, logical cells below this (outside sink) were skipped
+};
+
+/// Compute the local row sub-ranges of `[cell0, cell0 + n)` that `Prefill::draft_kv` MUST compute.
+/// When `rs_on && rs_sink_tok > 0` (`STRATA_MTP_KV_SINK_TOKENS`), tokens in `[0, rs_sink_tok)` are
+/// always preserved even when `first_needed >= cell0 + n` (e.g., cold >16K prompts under
+/// `STRATA_SPLIT_MTP_BATCH=1` + `STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1`).
+inline RingSinkPlan plan_ring_sink_ranges(int64_t cell0, int64_t n, int64_t first_needed,
+                                          bool rs_on, int64_t rs_sink_tok) {
+    RingSinkPlan out;
+    if (n <= 0) return out;
+    const int64_t r0 = (first_needed > cell0) ? (first_needed - cell0) : 0;
+    const int64_t tail_begin = (r0 < n) ? r0 : n;
+    if (!rs_on || rs_sink_tok <= 0) {
+        if (tail_begin > 0) out.skipped_end_cell = cell0 + tail_begin;
+        if (tail_begin < n) out.ranges[out.n_ranges++] = {tail_begin, n};
+        return out;
+    }
+    const int64_t sink_end = (cell0 < rs_sink_tok)
+                                 ? ((rs_sink_tok - cell0 < n) ? (rs_sink_tok - cell0) : n)
+                                 : 0;
+    if (sink_end > 0) {
+        if (tail_begin <= sink_end) {
+            // Sink prefix touches or overlaps the rolling tail: process as one contiguous range.
+            out.ranges[out.n_ranges++] = {0, n};
+            return out;
+        }
+        // Disjoint sink prefix [0, sink_end) + skipped gap [sink_end, tail_begin) + optional tail [tail_begin, n).
+        out.ranges[out.n_ranges++] = {0, sink_end};
+        out.skipped_end_cell = cell0 + tail_begin;
+        if (tail_begin < n) out.ranges[out.n_ranges++] = {tail_begin, n};
+        return out;
+    }
+    if (tail_begin > 0) out.skipped_end_cell = cell0 + tail_begin;
+    if (tail_begin < n) out.ranges[out.n_ranges++] = {tail_begin, n};
+    return out;
+}
+
+/// Maximum rows per ring batch so no two cells in one `kv_append` launch share a physical rolling slot.
+inline int64_t ring_batch_cap_rows(int64_t n_slots, int64_t page_size, bool rs_on, int64_t rs_sink_tok) {
+    if (page_size <= 0 || n_slots <= 1) return 0;
+    const int64_t sink_pages = (rs_on && rs_sink_tok > 0) ? (rs_sink_tok / page_size) : 0;
+    const int64_t eff_slots = (n_slots - sink_pages > 2) ? (n_slots - sink_pages) : 2;
+    return ((eff_slots - 1) * page_size) & ~(int64_t) 63;
+}
+#endif
 
 }  // namespace strata::program::draft_kv

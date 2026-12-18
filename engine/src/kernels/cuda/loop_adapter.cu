@@ -586,7 +586,7 @@ __global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const floa
 }
 
 #ifdef STRATA_LORA_FAST_CUDA
-// ======================== WAVE 8 ZERO-TAX LORA KERNELS ========================
+// ======================== ZERO-TAX LORA KERNELS ========================
 // Opt-in switches (default 0 = byte-identical legacy path):
 //   STRATA_LORA_STATIC_MERGE_Q8=1 : in-place post-load GPU merge into Q8_0 weights
 //   STRATA_LORA_FAST_BF16=1       : stage-sharded BF16 online LoRA (untransposed B[out,r], coalesced/MMA)

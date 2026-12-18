@@ -1027,21 +1027,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                          (long long) rs_sink_tok, (long long) (rs_sink_tok / s.page_size),
                          (long long) (rs_ring_tok - rs_sink_tok),
                          rs_vram_only ? "0 MiB" : "host-backed");
-            const char* split_env = std::getenv("STRATA_SPLIT_MTP_BATCH");
-            const bool split_mtp_batch_on =
-                split_env != nullptr && split_env[0] != '\0' && std::atoi(split_env) != 0;
-            const char* batch_ring_env = std::getenv("STRATA_MTP_BATCH_RING");
-            const bool batch_ring_on = batch_ring_env == nullptr || batch_ring_env[0] != '0';
-            if ((split_mtp_batch_on && rs_sink_tok > 0) || batch_ring_on) {
-                std::fprintf(stderr,
-                             "strata mtp: WARNING: Prefill::draft_kv batch prefill (STRATA_MTP_BATCH_RING=%s, "
-                             "STRATA_SPLIT_MTP_BATCH=%s) is not yet ring/sink-aware; sink pages [0..%lld) and "
-                             "valid_floor may be skipped on long prompts until prefill.cpp integration lands "
-                             "(set STRATA_MTP_BATCH_RING=0 to force the drafter's own ring/sink-aware pass)\n",
-                             batch_ring_env ? batch_ring_env : "<default:1>",
-                             split_env ? split_env : "<unset>",
-                             (long long) rs_sink_tok);
-            }
         }
     }
 #else

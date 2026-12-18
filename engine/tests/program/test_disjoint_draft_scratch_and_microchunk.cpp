@@ -1,6 +1,7 @@
 // engine/tests/program/test_disjoint_draft_scratch_and_microchunk.cpp
 // Unit tests for disjoint GPU1 draft_kv setup and concurrent prefill micro-chunking (batch_read.hpp).
 #include "strata/program/batch_read.hpp"
+#include "strata/program/draft_kv_plan.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -115,6 +116,68 @@ int main() {
 
         strata::program::set_prefill_disjoint_draft_scratch_ready(pf_ptr, false);
         CHECK(!strata::program::prefill_disjoint_draft_scratch_ready(pf_ptr));
+    }
+
+    // 6. Cross-feature seam: Prefill::draft_kv ring+sink range planning preserves [0..sink_tokens)
+    //    even when STRATA_SPLIT_MTP_BATCH=1 + STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1 runs on >16K prompts.
+    {
+        using strata::program::draft_kv::plan_ring_sink_ranges;
+        using strata::program::draft_kv::ring_batch_cap_rows;
+
+        // 6a. 64K cold prompt chunk 0 (cell0=0, n=4096, first_needed=49152, sink=128):
+        //     MUST preserve [0..128) and record skipped [128..4096).
+        auto p = plan_ring_sink_ranges(0, 4096, 49152, true, 128);
+        CHECK(p.n_ranges == 1);
+        CHECK(p.ranges[0].begin == 0 && p.ranges[0].end == 128);
+        CHECK(p.skipped_end_cell == 4096);
+
+        // 6b. 64K cold prompt middle chunk (cell0=4096, n=4096, first_needed=49152, sink=128):
+        //     No sink overlap, no tail overlap -> 0 ranges, skipped_end_cell=8192.
+        p = plan_ring_sink_ranges(4096, 4096, 49152, true, 128);
+        CHECK(p.n_ranges == 0);
+        CHECK(p.skipped_end_cell == 8192);
+
+        // 6c. 64K prompt boundary chunk (cell0=48128, n=4096, first_needed=49152, sink=128):
+        //     Tail starts at local 1024 -> 1 range [1024, 4096), skipped_end_cell=49152.
+        p = plan_ring_sink_ranges(48128, 4096, 49152, true, 128);
+        CHECK(p.n_ranges == 1);
+        CHECK(p.ranges[0].begin == 1024 && p.ranges[0].end == 4096);
+        CHECK(p.skipped_end_cell == 49152);
+
+        // 6d. Single 20K chunk (cell0=0, n=20000, first_needed=3616, sink=128):
+        //     Disjoint sink [0, 128) + skipped_end_cell=3616 + tail [3616, 20000).
+        p = plan_ring_sink_ranges(0, 20000, 3616, true, 128);
+        CHECK(p.n_ranges == 2);
+        CHECK(p.ranges[0].begin == 0 && p.ranges[0].end == 128);
+        CHECK(p.ranges[1].begin == 3616 && p.ranges[1].end == 20000);
+        CHECK(p.skipped_end_cell == 3616);
+
+        // 6e. Short prompt where tail touches/overlaps sink (cell0=0, n=4096, first_needed=64, sink=128):
+        //     Merged into one contiguous range [0, 4096), zero skipped gap.
+        p = plan_ring_sink_ranges(0, 4096, 64, true, 128);
+        CHECK(p.n_ranges == 1);
+        CHECK(p.ranges[0].begin == 0 && p.ranges[0].end == 4096);
+        CHECK(p.skipped_end_cell == -1);
+
+        // 6f. Partial sink chunk (cell0=96, n=64, first_needed=49152, sink=128):
+        //     Preserves [0, 32) (cells 96..128) and records skipped_end_cell=160.
+        p = plan_ring_sink_ranges(96, 64, 49152, true, 128);
+        CHECK(p.n_ranges == 1);
+        CHECK(p.ranges[0].begin == 0 && p.ranges[0].end == 32);
+        CHECK(p.skipped_end_cell == 160);
+
+        // 6g. Ring/sink disabled (rs_on=false or sink=0): byte-identical baseline skip behavior.
+        p = plan_ring_sink_ranges(0, 4096, 49152, false, 128);
+        CHECK(p.n_ranges == 0 && p.skipped_end_cell == 4096);
+        p = plan_ring_sink_ranges(0, 4096, 49152, true, 0);
+        CHECK(p.n_ranges == 0 && p.skipped_end_cell == 4096);
+
+        // 6h. Ring batch cap subtracts sink pages so one batch never collides on a rolling slot.
+        //     16K ring (4096 slots, page_size=4) + 128-tok sink (32 pages): eff_slots=4064 -> ((4063*4)&~63)=16192.
+        CHECK(ring_batch_cap_rows(4096, 4, true, 128) == 16192);
+        CHECK(ring_batch_cap_rows(4096, 4, false, 128) == 16320);
+        //     Small test ring (128 slots, page_size=4) + 128-tok sink (32 pages): eff_slots=96 -> ((95*4)&~63)=320.
+        CHECK(ring_batch_cap_rows(128, 4, true, 128) == 320);
     }
 #endif
 

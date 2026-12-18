@@ -1608,6 +1608,46 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(boot_weight_crc_cuda_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
 
+  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/program/test_disjoint_draft_scratch_and_microchunk.cpp")
+    add_executable(test_disjoint_draft_scratch_and_microchunk tests/program/test_disjoint_draft_scratch_and_microchunk.cpp)
+    target_include_directories(test_disjoint_draft_scratch_and_microchunk PRIVATE include)
+    target_link_libraries(test_disjoint_draft_scratch_and_microchunk PRIVATE Threads::Threads)
+    add_test(NAME test_disjoint_draft_scratch_and_microchunk COMMAND test_disjoint_draft_scratch_and_microchunk)
+    set_tests_properties(test_disjoint_draft_scratch_and_microchunk PROPERTIES TIMEOUT 60)
+  endif()
+
+  if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_HIP_GFX906 AND STRATA_GEOMETRY STREQUAL "q4_lite" AND NOT WIN32)
+    add_executable(mtp_ring_sink_test src/core/mtp_ring_sink_test.cpp)
+    target_include_directories(mtp_ring_sink_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(mtp_ring_sink_test PRIVATE strata_engine ${_strata_gpu_runtime_target} Threads::Threads)
+    add_test(NAME mtp_ring_sink_test COMMAND mtp_ring_sink_test)
+    set_tests_properties(mtp_ring_sink_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 LABELS "cuda;sanitizer")
+
+    add_executable(lora_zero_tax_parity tests/cuda/lora_zero_tax_parity.cu)
+    target_include_directories(lora_zero_tax_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(lora_zero_tax_parity PRIVATE strata_kernels strata_core ${_strata_gpu_runtime_target})
+    add_test(NAME lora_zero_tax_parity COMMAND lora_zero_tax_parity)
+    set_tests_properties(lora_zero_tax_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 LABELS "cuda;sanitizer")
+
+    add_executable(test_tier0_pinned_async_and_bulk_d2d tests/core/test_tier0_pinned_async_and_bulk_d2d.cpp)
+    target_include_directories(test_tier0_pinned_async_and_bulk_d2d PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(test_tier0_pinned_async_and_bulk_d2d PRIVATE strata_engine ${_strata_gpu_runtime_target} Threads::Threads)
+    add_test(NAME test_tier0_pinned_async_and_bulk_d2d COMMAND test_tier0_pinned_async_and_bulk_d2d)
+    set_tests_properties(test_tier0_pinned_async_and_bulk_d2d PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 LABELS "cuda;sanitizer")
+
+    add_executable(attn_gr_head_handoff_parity tests/cuda/attn_gr_head_handoff_parity.cu)
+    target_include_directories(attn_gr_head_handoff_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(attn_gr_head_handoff_parity PRIVATE strata_engine ${_strata_gpu_runtime_target})
+    add_test(NAME attn_gr_head_handoff_parity COMMAND attn_gr_head_handoff_parity)
+    set_tests_properties(attn_gr_head_handoff_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240 LABELS "cuda;sanitizer")
+
+    add_executable(prefill_fuse_vec128_parity tests/cuda/prefill_fuse_vec128_parity.cu)
+    target_include_directories(prefill_fuse_vec128_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(prefill_fuse_vec128_parity PRIVATE strata_prefill ${_strata_gpu_runtime_target})
+    add_test(NAME prefill_fuse_vec128_parity COMMAND prefill_fuse_vec128_parity)
+    set_tests_properties(prefill_fuse_vec128_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240 LABELS "cuda;sanitizer")
+  endif()
+
   # Tells tests/CMakeLists.txt to add the CUDA-dependent Catch2 target.  It cannot be declared there
   # unconditionally: tests/ is added at the end of this file, but the flag has to be known before it runs.
   if(STRATA_ENABLE_CUDA)
