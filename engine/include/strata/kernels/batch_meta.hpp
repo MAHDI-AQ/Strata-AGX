@@ -35,6 +35,17 @@ struct alignas(16) BatchStepMeta {
     uint8_t gdn_pingpong_mode = 0;              ///< 1 when STRATA_QWEN4_GDN_PINGPONG=1 active on this stage
     uint8_t gdn_all_pingpong = 0;               ///< 1 when all runs in step have ntok <= 2 under GDN ping-pong
     uint8_t _pad_pp[14] = {};
+    // Index of the first row of this row's run (used by GVR / defer_uncomm to derive committed block floor pos0/4).
+    int32_t row_run_head[kBatchMaxRows] = {};
+    // STRATA_QSA_SHARED_PREFIX_DEDUP=1: cross-slot shared-prefix groups over immutable SharedKvArena pages
+    // [0, pgrp_shared_blocks[g]), strictly excluding any partial CoW split boundary pages.
+    int32_t n_prefix_groups = 0;
+    int32_t pgrp_leader_slot[kBatchMaxRuns] = {};
+    int32_t pgrp_shared_blocks[kBatchMaxRuns] = {};
+    int32_t pgrp_n_rows[kBatchMaxRuns] = {};
+    int32_t pgrp_row_off[kBatchMaxRuns] = {};
+    int32_t pgrp_rows[kBatchMaxRows] = {};
+    int32_t row_shared_blocks[kBatchMaxRows] = {};
 #endif
 };
 
@@ -94,6 +105,7 @@ struct alignas(16) SlotQsaPtrs {
     int32_t kv_mode = 0;
 #ifdef STRATA_Q4_OPT
     int32_t idx_pooled_paged = 0;
+    int32_t idx_pooled_fp8 = 0;
 #else
     int32_t _pad_qsa = 0;
 #endif
@@ -112,6 +124,7 @@ struct alignas(16) PairChainCtrl {
     int32_t idx0_fp16 = 0;
 #ifdef STRATA_Q4_OPT
     int32_t idx0_paged = 0;
+    int32_t idx0_fp8 = 0;
 #else
     int32_t _pad0 = 0;
 #endif
@@ -123,6 +136,7 @@ struct alignas(16) PairChainCtrl {
     int32_t idx1_fp16 = 0;
 #ifdef STRATA_Q4_OPT
     int32_t idx1_paged = 0;
+    int32_t idx1_fp8 = 0;
 #else
     int32_t _pad1 = 0;
 #endif

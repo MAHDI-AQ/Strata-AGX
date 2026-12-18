@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (909)
+## Switches you can turn on (912)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -699,6 +699,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_CLUSTER` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_QSA_HALVE_SM89` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_IDX_FP16` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [AGENTS.md](../AGENTS.md) |
+| `STRATA_QSA_IDX_FP8` | number | NVIDIA | - |
 | `STRATA_QSA_K8V4_TC` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_LSA_SCAN` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_LSA_SCAN_EXACT` | text | NVIDIA and AMD | - |
@@ -708,10 +709,12 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_ROWS_RUNS` | on / off | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
 | `STRATA_QSA_SCORES_META_RUN_SHARE` | number | NVIDIA and AMD | - |
 | `STRATA_QSA_SCORES_TRANSPOSED` | text | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_QSA_SHARED_PREFIX_DEDUP` | number | NVIDIA | - |
 | `STRATA_QSA_SLOT_RESOLVE` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_SPLIT_ATTN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_QSA_SPLIT_MAX_SP` | number | NVIDIA and AMD | - |
 | `STRATA_QSA_TAU_PRUNE` | on / off | NVIDIA and AMD | - |
+| `STRATA_QSA_TOPK_GVR` | number | NVIDIA | - |
 | `STRATA_QSA_TOPK_SCAN` | text | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_QSA_VERIFY_SHARE` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_VERIFY_SHARE_EXACT` | text | NVIDIA and AMD | - |

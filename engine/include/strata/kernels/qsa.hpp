@@ -224,6 +224,8 @@ struct QsaIndexerBuffers {
     bool pooled_fp16 = false;
 #ifdef STRATA_Q4_OPT
     const int32_t* pooled_page_table = nullptr;
+    bool pooled_fp8 = false;
+    bool defer_pooled = false;  ///< During speculative verify, do not write FP8 idx_pooled before accept
 #endif
 };
 

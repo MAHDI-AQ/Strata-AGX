@@ -9399,14 +9399,24 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_QSA_IDX_FP16");
                 return v != nullptr && std::atoi(v) != 0;
             }();
+#ifdef STRATA_Q4_OPT
+            const bool idx_fp8 = strata::core::qsa_idx_fp8_enabled();
+#endif
             const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
             const int64_t hi0_eff = hi0 < 0 ? g.n_layers : hi0;
             const int64_t q0_n = std::max<int64_t>(hi0_eff / I, 1);
             std::string skv_err;
+#ifdef STRATA_Q4_OPT
+            auto a0 = strata::core::shared_kv_create_arena(g, q0_n, 0, shared_kv_cells,
+                                                           strata::core::qsa_kv_format_configured(),
+                                                           strata::core::qsa_kv_rot_configured(),
+                                                           idx_fp16, primary_device, skv_err, idx_fp8);
+#else
             auto a0 = strata::core::shared_kv_create_arena(g, q0_n, 0, shared_kv_cells,
                                                            strata::core::qsa_kv_format_configured(),
                                                            strata::core::qsa_kv_rot_configured(),
                                                            idx_fp16, primary_device, skv_err);
+#endif
             if (!a0) {
                 std::fprintf(stderr, "strata generate: WARNING: STRATA_SHARED_KV_POOL=1 disabled (%s)\n", skv_err.c_str());
             } else {
@@ -9414,10 +9424,17 @@ int main(int argc, char** argv) {
                 for (size_t si = 0; si < stages.size(); ++si) {
                     const int64_t q_lo = stages[si]->lb / I, q_hi = stages[si]->le / I;
                     const int64_t q_n = std::max<int64_t>(q_hi - q_lo, 1);
+#ifdef STRATA_Q4_OPT
+                    auto as = strata::core::shared_kv_create_arena(g, q_n, q_lo, shared_kv_cells,
+                                                                   strata::core::qsa_kv_format_configured(),
+                                                                   strata::core::qsa_kv_rot_configured(),
+                                                                   idx_fp16, stages[si]->dev, skv_err, idx_fp8);
+#else
                     auto as = strata::core::shared_kv_create_arena(g, q_n, q_lo, shared_kv_cells,
                                                                    strata::core::qsa_kv_format_configured(),
                                                                    strata::core::qsa_kv_rot_configured(),
                                                                    idx_fp16, stages[si]->dev, skv_err);
+#endif
                     if (!as) {
                         std::fprintf(stderr, "strata generate: WARNING: STRATA_SHARED_KV_POOL=1 stage %zu disabled (%s)\n", si, skv_err.c_str());
                         shared_kv_arenas.clear();
@@ -9427,11 +9444,19 @@ int main(int argc, char** argv) {
                 }
             }
             if (!shared_kv_arenas.empty()) {
+#ifdef STRATA_Q4_OPT
+                std::fprintf(stderr, "strata generate: STRATA_SHARED_KV_POOL=1: %zu stage arena(s), %lld cells (%lld pages, %zu B/page/layer, idx_fp16=%d, idx_fp8=%d, cow=%d)\n",
+                             shared_kv_arenas.size(), (long long) shared_kv_cells,
+                             (long long) shared_kv_arenas[0]->total_pages,
+                             shared_kv_arenas[0]->page_bytes_per_layer(),
+                             shared_kv_arenas[0]->idx_pooled_fp16 ? 1 : 0, idx_fp8 ? 1 : 0, strata::core::prefix_cow_enabled() ? 1 : 0);
+#else
                 std::fprintf(stderr, "strata generate: STRATA_SHARED_KV_POOL=1: %zu stage arena(s), %lld cells (%lld pages, %zu B/page/layer, idx_fp16=%d, cow=%d)\n",
                              shared_kv_arenas.size(), (long long) shared_kv_cells,
                              (long long) shared_kv_arenas[0]->total_pages,
                              shared_kv_arenas[0]->page_bytes_per_layer(),
                              idx_fp16 ? 1 : 0, strata::core::prefix_cow_enabled() ? 1 : 0);
+#endif
             }
         }
         const std::shared_ptr<strata::core::SharedKvArena> main_arena =
@@ -17684,6 +17709,11 @@ int main(int argc, char** argv) {
                     c.switches.push_back({"lora_hooks", (int64_t) lad.total_lora_hooks});
                 }
 #endif
+#ifdef STRATA_Q4_OPT
+                if (strata::core::qsa_idx_fp8_enabled()) {
+                    c.switches.push_back({"qsa_idx_fp8", 1});
+                }
+#endif
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
@@ -21287,7 +21317,9 @@ int main(int argc, char** argv) {
             }
             const std::string kv_abi = !o.kv.empty() ? o.kv : std::string("fp8");
             const char* idx16_env = std::getenv("STRATA_QSA_IDX_FP16");
-            const std::string idx_abi = (idx16_env != nullptr && idx16_env[0] == '1') ? "fp16" : "fp32";
+            const std::string idx_abi = strata::core::qsa_idx_fp8_enabled()
+                ? "fp8"
+                : ((idx16_env != nullptr && idx16_env[0] == '1') ? "fp16" : "fp32");
             const std::string split_abi = "pp" + std::to_string(stages.size() + 1);
             merkle_h0_seed = strata::program::conv_cache::merkle_h0(h0_model_id, kv_abi, idx_abi, split_abi);
             const std::string h0_hex = strata::program::conv_cache::sha256_hex(merkle_h0_seed);
@@ -37642,7 +37674,11 @@ int main(int argc, char** argv) {
                     const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
+#ifdef STRATA_Q4_OPT
+                    const size_t idx_eb = st.idx_pooled_fp8 ? 1 : (st.idx_pooled_fp16 ? 2 : 4);
+#else
                     const size_t idx_eb = st.idx_pooled_fp16 ? 2 : 4;
+#endif
                     h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * idx_eb, h_pool);
                     h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * idx_eb,
                                            h_pool_full);
