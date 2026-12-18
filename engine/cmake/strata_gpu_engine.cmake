@@ -1050,6 +1050,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME prefill_combine_w8i8_hcdown_parity COMMAND prefill_combine_w8i8_hcdown_parity)
     set_tests_properties(prefill_combine_w8i8_hcdown_parity PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(prefill_gemm_topk_parity tests/cuda/prefill_gemm_topk_parity.cu)
+    target_link_libraries(prefill_gemm_topk_parity PRIVATE strata_prefill strata_kernels CUDA::cublasLt)
+    add_test(NAME prefill_gemm_topk_parity COMMAND prefill_gemm_topk_parity)
+    set_tests_properties(prefill_gemm_topk_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_test(NAME prefill_gemm_topk_parity_tau_prune COMMAND prefill_gemm_topk_parity --tau-prune)
+    set_tests_properties(prefill_gemm_topk_parity_tau_prune PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+
     add_executable(qwen4_ckpt_async_pa_fast_parity tests/cuda/qwen4_ckpt_async_pa_fast_parity.cu)
     target_link_libraries(qwen4_ckpt_async_pa_fast_parity PRIVATE strata_engine)
     add_test(NAME qwen4_ckpt_async_pa_fast_parity COMMAND qwen4_ckpt_async_pa_fast_parity)

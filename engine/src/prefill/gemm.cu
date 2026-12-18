@@ -2790,6 +2790,393 @@ __global__ void __launch_bounds__(256) y_i32_to_f32_scale_copy_accum_kernel(
         }
     }
 }
+
+// Opt-in (STRATA_PF_GEMM_FUSED_SCALE_EPILOGUE=1, default 0):
+// Ampere/Ada (sm_80+) cp.async + XOR-swizzled ldmatrix + mma.m16n8k32 INT8 Tensor Core GEMM
+// with fused per-row/per-col FP32 scale epilogue:
+//   Y[t, n] = (beta == 0 ? 0 : beta * Y[t, n]) + float(acc_i32[t, n]) * (d_sx[t] * d_sw[n]).
+// Eliminates the standalone INT32->FP32 scale DRAM read/write pass and temp staging buffer.
+__device__ __forceinline__ uint32_t i8_smem_swizzle_off(int row, int chunk16) {
+    const int sw_chunk = chunk16 ^ ((row >> 1) & 3);
+    return static_cast<uint32_t>((row << 6) | (sw_chunk << 4));
+}
+
+template <int BM, int BN, int WM, int WN, int STAGES, int MIN_CTA, bool HAS_BETA>
+__global__ void __launch_bounds__(WM * WN * 32, MIN_CTA)
+i8_gemm_fused_scale_epilogue_kernel(
+    const int8_t* __restrict__ X,
+    const int8_t* __restrict__ W,
+    const float* __restrict__ d_sx,
+    const float* __restrict__ d_sw,
+    float* __restrict__ Y,
+    int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BK = 64;
+    constexpr int NT = WM * WN * 32;
+    constexpr int WARP_M = BM / WM;
+    constexpr int WARP_N = BN / WN;
+    constexpr int WM_TILES = WARP_M / 16;
+    constexpr int WN_TILES = WARP_N / 8;
+    constexpr int WN_PAIRS = WN_TILES / 2;
+    constexpr int A_ITERS = (BM * 4) / NT;
+    constexpr int B_ITERS = (BN * 4) / NT;
+    constexpr int ROW_STRIDE = NT >> 2;
+    constexpr uint32_t STAGE_A_BYTES = static_cast<uint32_t>(BM * BK);
+    constexpr uint32_t STAGE_B_BYTES = static_cast<uint32_t>(BN * BK);
+    constexpr uint32_t STAGE_BYTES = STAGE_A_BYTES + STAGE_B_BYTES;
+
+    static_assert(WARP_M % 16 == 0 && WARP_N % 16 == 0, "warp tile dims must align to m16n16");
+    static_assert((BM * 4) % NT == 0 && (BN * 4) % NT == 0, "cp.async load chunks must divide NT");
+    static_assert(STAGES >= 3, "pipeline assumes at least 3 stages");
+
+    const int64_t grid_m = (T + BM - 1) / BM;
+    const int64_t grid_n = (N + BN - 1) / BN;
+    const int64_t linear_id = static_cast<int64_t>(blockIdx.x);
+    if (linear_id >= grid_m * grid_n) return;
+
+    // Group-M=8 L2 CTA swizzle so adjacent M-tiles share weight tiles in L2.
+    constexpr int64_t kGroupM = 8;
+    const int64_t group_tiles = kGroupM * grid_n;
+    const int64_t group_id = linear_id / group_tiles;
+    const int64_t first_m = group_id * kGroupM;
+    const int64_t rem_m = grid_m - first_m;
+    const int64_t group_m_size = rem_m < kGroupM ? rem_m : kGroupM;
+    const int64_t rem = linear_id - group_id * group_tiles;
+    const int64_t tile_n = rem / group_m_size;
+    const int64_t tile_m = first_m + (rem - tile_n * group_m_size);
+    const int64_t m0 = tile_m * BM;
+    const int64_t n0 = tile_n * BN;
+
+    extern __shared__ uint8_t smem_raw[];
+    const uint32_t smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem_raw));
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int warp_m = warp_id / WN;
+    const int warp_n = warp_id % WN;
+    const int warp_m0 = warp_m * WARP_M;
+    const int warp_n0 = warp_n * WARP_N;
+
+    const int ld_row0 = tid >> 2;
+    const int ld_chunk = tid & 3;
+    const int a_lane_row = lane & 15;
+    const int a_lane_c = (lane >> 4) & 1;
+    const int b_lane_row = ((lane >> 4) << 3) | (lane & 7);
+    const int b_lane_c = (lane >> 3) & 1;
+
+    int32_t acc[WM_TILES][WN_TILES][4];
+#pragma unroll
+    for (int mi = 0; mi < WM_TILES; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < WN_TILES; ++ni) {
+            acc[mi][ni][0] = 0;
+            acc[mi][ni][1] = 0;
+            acc[mi][ni][2] = 0;
+            acc[mi][ni][3] = 0;
+        }
+    }
+
+    const int64_t kbt = (K + BK - 1) / BK;
+
+    auto issue_stage = [&](int64_t kb, int stage) {
+        const uint32_t stage_a = smem_base + static_cast<uint32_t>(stage) * STAGE_BYTES;
+        const uint32_t stage_b = stage_a + STAGE_A_BYTES;
+        const int64_t gk = kb * BK + (static_cast<int64_t>(ld_chunk) << 4);
+        const bool k_ok = gk < K;
+#pragma unroll
+        for (int it = 0; it < A_ITERS; ++it) {
+            const int r = ld_row0 + it * ROW_STRIDE;
+            const int64_t gr = m0 + r;
+            const bool ok = k_ok && (gr < T);
+            const int8_t* src = ok ? (X + static_cast<size_t>(gr) * static_cast<size_t>(K) + static_cast<size_t>(gk)) : X;
+            const unsigned sz = ok ? 16u : 0u;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(stage_a + i8_smem_swizzle_off(r, ld_chunk)), "l"(src), "r"(sz) : "memory");
+        }
+#pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) {
+            const int r = ld_row0 + it * ROW_STRIDE;
+            const int64_t gr = n0 + r;
+            const bool ok = k_ok && (gr < N);
+            const int8_t* src = ok ? (W + static_cast<size_t>(gr) * static_cast<size_t>(K) + static_cast<size_t>(gk)) : W;
+            const unsigned sz = ok ? 16u : 0u;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(stage_b + i8_smem_swizzle_off(r, ld_chunk)), "l"(src), "r"(sz) : "memory");
+        }
+    };
+
+    // Prologue: fill STAGES - 1 slots (always STAGES - 1 committed groups).
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        if (static_cast<int64_t>(s) < kbt) {
+            issue_stage(static_cast<int64_t>(s), s);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+
+#pragma unroll 1
+    for (int64_t kb = 0; kb < kbt; ++kb) {
+        asm volatile("cp.async.wait_group %0;\n" :: "n"(STAGES - 2) : "memory");
+        __syncthreads();
+
+        const int cur_stage = static_cast<int>(kb % STAGES);
+        const int64_t next_kb = kb + (STAGES - 1);
+        if (next_kb < kbt) {
+            issue_stage(next_kb, static_cast<int>(next_kb % STAGES));
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+        const uint32_t stage_a = smem_base + static_cast<uint32_t>(cur_stage) * STAGE_BYTES;
+        const uint32_t stage_b = stage_a + STAGE_A_BYTES;
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            uint32_t a_frag[WM_TILES][4];
+#pragma unroll
+            for (int mi = 0; mi < WM_TILES; ++mi) {
+                const int r = warp_m0 + mi * 16 + a_lane_row;
+                const uint32_t addr = stage_a + i8_smem_swizzle_off(r, (ks << 1) | a_lane_c);
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                    : "=r"(a_frag[mi][0]), "=r"(a_frag[mi][1]), "=r"(a_frag[mi][2]), "=r"(a_frag[mi][3])
+                    : "r"(addr));
+            }
+
+            // Double-buffer B pairs across np to overlap ldmatrix.x4 latency with IMMA issue.
+            uint32_t b_buf[2][4];
+            {
+                const int r0 = warp_n0 + b_lane_row;
+                const uint32_t addr0 = stage_b + i8_smem_swizzle_off(r0, (ks << 1) | b_lane_c);
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                    : "=r"(b_buf[0][0]), "=r"(b_buf[0][1]), "=r"(b_buf[0][2]), "=r"(b_buf[0][3])
+                    : "r"(addr0));
+            }
+
+#pragma unroll
+            for (int np = 0; np < WN_PAIRS; ++np) {
+                const int cur_b = np & 1;
+                if (np + 1 < WN_PAIRS) {
+                    const int r_next = warp_n0 + (np + 1) * 16 + b_lane_row;
+                    const uint32_t addr_next = stage_b + i8_smem_swizzle_off(r_next, (ks << 1) | b_lane_c);
+                    asm volatile(
+                        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                        : "=r"(b_buf[cur_b ^ 1][0]), "=r"(b_buf[cur_b ^ 1][1]),
+                          "=r"(b_buf[cur_b ^ 1][2]), "=r"(b_buf[cur_b ^ 1][3])
+                        : "r"(addr_next));
+                }
+                const int ni0 = np * 2;
+                const int ni1 = ni0 + 1;
+#pragma unroll
+                for (int mi = 0; mi < WM_TILES; ++mi) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+r"(acc[mi][ni0][0]), "+r"(acc[mi][ni0][1]),
+                          "+r"(acc[mi][ni0][2]), "+r"(acc[mi][ni0][3])
+                        : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]), "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                          "r"(b_buf[cur_b][0]), "r"(b_buf[cur_b][1]));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+r"(acc[mi][ni1][0]), "+r"(acc[mi][ni1][1]),
+                          "+r"(acc[mi][ni1][2]), "+r"(acc[mi][ni1][3])
+                        : "r"(a_frag[mi][0]), "r"(a_frag[mi][1]), "r"(a_frag[mi][2]), "r"(a_frag[mi][3]),
+                          "r"(b_buf[cur_b][2]), "r"(b_buf[cur_b][3]));
+                }
+            }
+        }
+    }
+
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+
+    // Direct register fused scale epilogue (zero extra sync/SMEM round-trip, 0-ULP bit-exact to y_i32_to_f32_scale_*).
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const bool vec2_ok = ((ldy & 1) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 7u) == 0);
+
+    float sw0[WN_TILES], sw1[WN_TILES];
+#pragma unroll
+    for (int ni = 0; ni < WN_TILES; ++ni) {
+        const int64_t c0 = n0 + warp_n0 + ni * 8 + t * 2;
+        sw0[ni] = (c0 < N) ? d_sw[c0] : 0.0f;
+        sw1[ni] = (c0 + 1 < N) ? d_sw[c0 + 1] : 0.0f;
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < WM_TILES; ++mi) {
+        const int64_t r0 = m0 + warp_m0 + mi * 16 + g;
+        const int64_t r1 = r0 + 8;
+        const float sx0 = (r0 < T) ? d_sx[r0] : 0.0f;
+        const float sx1 = (r1 < T) ? d_sx[r1] : 0.0f;
+
+        if (r0 < T) {
+            float* row_y0 = Y + r0 * ldy;
+#pragma unroll
+            for (int ni = 0; ni < WN_TILES; ++ni) {
+                const int64_t c0 = n0 + warp_n0 + ni * 8 + t * 2;
+                if (c0 + 1 < N && vec2_ok) {
+                    float v0, v1;
+                    if constexpr (HAS_BETA) {
+                        const float2 old = *reinterpret_cast<const float2*>(row_y0 + c0);
+                        v0 = beta * old.x + static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
+                        v1 = beta * old.y + static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                    } else {
+                        v0 = static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
+                        v1 = static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                    }
+                    *reinterpret_cast<float2*>(row_y0 + c0) = make_float2(v0, v1);
+                } else {
+                    if (c0 < N) {
+                        if constexpr (HAS_BETA) row_y0[c0] = beta * row_y0[c0] + static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
+                        else row_y0[c0] = static_cast<float>(acc[mi][ni][0]) * (sx0 * sw0[ni]);
+                    }
+                    if (c0 + 1 < N) {
+                        if constexpr (HAS_BETA) row_y0[c0 + 1] = beta * row_y0[c0 + 1] + static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                        else row_y0[c0 + 1] = static_cast<float>(acc[mi][ni][1]) * (sx0 * sw1[ni]);
+                    }
+                }
+            }
+        }
+        if (r1 < T) {
+            float* row_y1 = Y + r1 * ldy;
+#pragma unroll
+            for (int ni = 0; ni < WN_TILES; ++ni) {
+                const int64_t c0 = n0 + warp_n0 + ni * 8 + t * 2;
+                if (c0 + 1 < N && vec2_ok) {
+                    float v0, v1;
+                    if constexpr (HAS_BETA) {
+                        const float2 old = *reinterpret_cast<const float2*>(row_y1 + c0);
+                        v0 = beta * old.x + static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
+                        v1 = beta * old.y + static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                    } else {
+                        v0 = static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
+                        v1 = static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                    }
+                    *reinterpret_cast<float2*>(row_y1 + c0) = make_float2(v0, v1);
+                } else {
+                    if (c0 < N) {
+                        if constexpr (HAS_BETA) row_y1[c0] = beta * row_y1[c0] + static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
+                        else row_y1[c0] = static_cast<float>(acc[mi][ni][2]) * (sx1 * sw0[ni]);
+                    }
+                    if (c0 + 1 < N) {
+                        if constexpr (HAS_BETA) row_y1[c0 + 1] = beta * row_y1[c0 + 1] + static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                        else row_y1[c0 + 1] = static_cast<float>(acc[mi][ni][3]) * (sx1 * sw1[ni]);
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void) X; (void) W; (void) d_sx; (void) d_sw; (void) Y;
+    (void) T; (void) N; (void) K; (void) ldy; (void) beta;
+#endif
+}
+
+template <int BM, int BN, int WM, int WN, int STAGES, int MIN_CTA, bool HAS_BETA>
+static bool launch_i8_fused_tile(
+    const int8_t* X, const int8_t* W, const float* d_sx, const float* d_sw,
+    float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+    int dev, cudaStream_t stream) {
+    constexpr size_t kSmem = static_cast<size_t>(STAGES) * static_cast<size_t>(BM + BN) * 64u;
+    constexpr int kThreads = WM * WN * 32;
+    static std::atomic<uint64_t> attr_set_mask{0};
+    const uint64_t bit = (dev >= 0 && dev < 64) ? (uint64_t{1} << dev) : uint64_t{0};
+    if (bit != 0u && (attr_set_mask.load(std::memory_order_acquire) & bit) == 0u) {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        const cudaError_t e1 = cudaFuncSetAttribute(
+            i8_gemm_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
+        const cudaError_t e2 = cudaFuncSetAttribute(
+            i8_gemm_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        if (e1 != cudaSuccess || e2 != cudaSuccess) (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        if (kSmem > 49152u && e1 != cudaSuccess) return false;
+        attr_set_mask.fetch_or(bit, std::memory_order_release);
+    }
+    const int64_t grid_m = (T + BM - 1) / BM;
+    const int64_t grid_n = (N + BN - 1) / BN;
+    const int64_t total_tiles = grid_m * grid_n;
+    if (total_tiles <= 0 || total_tiles > 2147483647ll) return false;
+    i8_gemm_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA>
+        <<<static_cast<unsigned>(total_tiles), kThreads, kSmem, stream>>>(
+            X, W, d_sx, d_sw, Y, T, N, K, ldy, beta);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+static bool device_supports_sm80_i8_fused(int dev) {
+    static std::atomic<int> cached_cc[64]{};
+    if (dev < 0 || dev >= 64) return false;
+    int cc = cached_cc[dev].load(std::memory_order_acquire);
+    if (cc == 0) {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        int maj = 0, min = 0;
+        const cudaError_t e1 = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        const cudaError_t e2 = (e1 == cudaSuccess)
+            ? cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev)
+            : e1;
+        if (e1 != cudaSuccess || e2 != cudaSuccess) (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        if (e1 != cudaSuccess || e2 != cudaSuccess) return false;
+        cc = maj * 10 + min;
+        cached_cc[dev].store(cc, std::memory_order_release);
+    }
+    return cc >= 80;
+}
+
+static bool launch_i8_gemm_fused_scale_epilogue(
+    const int8_t* X, const int8_t* W, const float* d_sx, const float* d_sw,
+    float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+    int dev, cudaStream_t stream) {
+    if (T <= 0 || N <= 0 || K <= 0 || ldy < N) return false;
+    if (X == nullptr || W == nullptr || d_sx == nullptr || d_sw == nullptr || Y == nullptr) return false;
+    if ((K & 15) != 0 || (N & 3) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(X) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(W) & 15u) != 0u) return false;
+    if (dev < 0 || dev >= 64) {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        int cur = -1;
+        const cudaError_t e = cudaGetDevice(&cur);
+        if (e != cudaSuccess) (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        if (e != cudaSuccess || cur < 0 || cur >= 64) return false;
+        dev = cur;
+    }
+    if (!device_supports_sm80_i8_fused(dev)) return false;
+
+    const cudaError_t pre_err = cudaPeekAtLastError();
+    if (is_sticky_fatal_cuda_error(pre_err)) {
+        std::fprintf(stderr,
+            "strata int8 prefill: sticky fatal CUDA error before fused scale GEMM: %d (%s) "
+            "(dev=%d T=%lld N=%lld K=%lld ldy=%lld)\n",
+            (int) pre_err, cudaGetErrorString(pre_err), dev,
+            (long long) T, (long long) N, (long long) K, (long long) ldy);
+        std::fflush(stderr);
+        std::exit(1);
+    }
+
+    const bool has_beta = (beta != 0.0f);
+    const int64_t ctas_128x128 = ((T + 127) / 128) * ((N + 127) / 128);
+    const int64_t ctas_64x128 = ((T + 63) / 64) * ((N + 127) / 128);
+    if (T >= 256 && N >= 256 && ctas_128x128 >= 128) {
+        return has_beta
+            ? launch_i8_fused_tile<128, 128, 2, 4, 3, 2, true>(X, W, d_sx, d_sw, Y, T, N, K, ldy, beta, dev, stream)
+            : launch_i8_fused_tile<128, 128, 2, 4, 3, 2, false>(X, W, d_sx, d_sw, Y, T, N, K, ldy, beta, dev, stream);
+    }
+    if (T >= 64 && N >= 128 && ctas_64x128 >= 64) {
+        return has_beta
+            ? launch_i8_fused_tile<64, 128, 2, 4, 3, 2, true>(X, W, d_sx, d_sw, Y, T, N, K, ldy, beta, dev, stream)
+            : launch_i8_fused_tile<64, 128, 2, 4, 3, 2, false>(X, W, d_sx, d_sw, Y, T, N, K, ldy, beta, dev, stream);
+    }
+    return has_beta
+        ? launch_i8_fused_tile<32, 64, 2, 2, 3, 4, true>(X, W, d_sx, d_sw, Y, T, N, K, ldy, beta, dev, stream)
+        : launch_i8_fused_tile<32, 64, 2, 2, 3, 4, false>(X, W, d_sx, d_sw, Y, T, N, K, ldy, beta, dev, stream);
+}
 #endif
 } // namespace
 
@@ -3423,6 +3810,11 @@ bool Gemm::int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_sca
             act_ticket->x_i8_gen = x_i8_gen_;
             act_ticket->i8_valid = true;
         }
+    }
+    if (env_is_1("STRATA_PF_GEMM_FUSED_SCALE_EPILOGUE") &&
+        launch_i8_gemm_fused_scale_epilogue(
+            d_x_i8_, W8I, d_sx_i8_, d_scale_w, Y, T, N, K, ldy, beta, dev_, (cudaStream_t) stream_)) {
+        return true;
     }
     if (pad_t && (!ticket_reuse || !x_i8_padded_)) {
         (void) cudaMemsetAsync(d_x_i8_ + T * K, 0, (size_t) (T_pad - T) * (size_t) K, (cudaStream_t) stream_);
