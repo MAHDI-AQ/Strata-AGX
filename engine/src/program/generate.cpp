@@ -1737,6 +1737,7 @@ struct Options {
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+    std::string lora_spec;                 ///< --lora FILE[:SCALE] single-pass PEFT Safetensors LoRA (opt-in)
 #endif
 };
 
@@ -4987,6 +4988,7 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
 #ifdef STRATA_WITH_LOOP
+        else if (a == "--lora") o.lora_spec = next("--lora");
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
         else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
         else if (a == "--loop-coda") o.loop_coda = next("--loop-coda");
@@ -7011,6 +7013,10 @@ int main(int argc, char** argv) {
     // Dynamic drafter VRAM reserve: Q2_0 S2 stays at kDrafterMib (1000 MiB); larger native packs (e.g. Q4_0 / IQ4_NL:
     // ~1675 MiB) scale up by their extra expert bytes so layer-split sizing keeps accurate VRAM headroom.
 #ifdef STRATA_WITH_LOOP
+    if (!o.loop_adapter.empty() && !o.lora_spec.empty()) {
+        std::fprintf(stderr, "strata generate: --lora and --loop-adapter cannot be combined\n");
+        return 2;
+    }
     if (!o.loop_adapter.empty()) {
         if (o.batch > 0) {
             std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
@@ -7027,6 +7033,43 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
                      o.loop_adapter.c_str());
+    } else if (!o.lora_spec.empty()) {
+        strata::kernels::LoraGeometrySpec lgeo;
+        lgeo.n_layers = g.n_layers;
+        lgeo.n_embd = g.n_embd;
+        lgeo.hc = g.hc;
+        lgeo.qsa_interval = g.qsa_interval;
+        lgeo.validate_geometry = true;
+        lgeo.is_qsa.resize((size_t) g.n_layers, 0);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            lgeo.is_qsa[(size_t) l] = strata::core::is_qsa_layer(g, l) ? 1 : 0;
+        }
+        const int64_t sh_ff = g.n_ff_shexp > 0 ? g.n_ff_shexp : g.n_ff;
+        auto set_dim = [&](strata::kernels::LoopTarget t, int64_t in_d, int64_t out_d) {
+            lgeo.expected_in[(int) t] = in_d;
+            lgeo.expected_out[(int) t] = out_d;
+        };
+        set_dim(strata::kernels::LoopTarget::kGdnQkv, g.n_embd, g.ssm_conv_channels);
+        set_dim(strata::kernels::LoopTarget::kGdnZ,   g.n_embd, g.ssm_value_dim);
+        set_dim(strata::kernels::LoopTarget::kGdnA,   g.n_embd, g.ssm_v_heads);
+        set_dim(strata::kernels::LoopTarget::kGdnB,   g.n_embd, g.ssm_v_heads);
+        set_dim(strata::kernels::LoopTarget::kGdnOut, g.ssm_value_dim, g.n_embd);
+        set_dim(strata::kernels::LoopTarget::kQsaQ,   g.n_embd, 2 * g.n_head * g.head_dim);
+        set_dim(strata::kernels::LoopTarget::kQsaK,   g.n_embd, g.n_head_kv * g.head_dim);
+        set_dim(strata::kernels::LoopTarget::kQsaV,   g.n_embd, g.n_head_kv * g.head_dim);
+        set_dim(strata::kernels::LoopTarget::kQsaO,   g.n_head * g.head_dim, g.n_embd);
+        set_dim(strata::kernels::LoopTarget::kMoeGate, g.n_embd, g.n_expert);
+        set_dim(strata::kernels::LoopTarget::kShGate, g.n_embd, sh_ff);
+        set_dim(strata::kernels::LoopTarget::kShUp,   g.n_embd, sh_ff);
+        set_dim(strata::kernels::LoopTarget::kShDown, sh_ff, g.n_embd);
+
+        std::string lora_sum, lora_err;
+        if (!strata::kernels::loop_lora_load(o.lora_spec, lgeo, lora_sum, lora_err)) {
+            std::fprintf(stderr, "strata generate: %s\n", lora_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: LoRA adapter loaded (%s) from %s\n", lora_sum.c_str(),
+                     o.lora_spec.c_str());
     }
 #endif
     const int64_t mtp_drafter_mib =
@@ -8178,7 +8221,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 #ifdef STRATA_WITH_LOOP
-        if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_adapter_replicate(err)) {
+        if (strata::kernels::loop_adapter().has_any_adapter() && !strata::kernels::loop_adapter_replicate(err)) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
         }
@@ -17599,6 +17642,14 @@ int main(int argc, char** argv) {
                     c.switches.push_back({"loop_passes", lad.num_passes});
                     c.switches.push_back({"loop_core_start", lad.core_start});
                     c.switches.push_back({"loop_core_end", lad.core_end});
+                } else if (strata::kernels::loop_adapter().has_single_pass_lora()) {
+                    const auto& lad = strata::kernels::loop_adapter();
+                    uint32_t sbits = 0;
+                    if (lad.lora_scale != 0.0f) std::memcpy(&sbits, &lad.lora_scale, sizeof sbits);
+                    c.switches.push_back({"lora_single_pass", 1});
+                    c.switches.push_back({"lora_content_hash", (int64_t) lad.lora_content_hash});
+                    c.switches.push_back({"lora_scale_bits", (int64_t) sbits});
+                    c.switches.push_back({"lora_hooks", (int64_t) lad.total_lora_hooks});
                 }
 #endif
                 config_fp = strata::core::session_config_fingerprint(c);

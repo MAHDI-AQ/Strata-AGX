@@ -19,6 +19,11 @@ bool loop_adapter_load(const std::string&, int, float, int64_t, int64_t, int64_t
     return false;
 }
 
+bool loop_lora_load(const std::string&, const LoraGeometrySpec&, std::string&, std::string& err) {
+    err = "lora: --lora is only supported on CUDA/HIP builds";
+    return false;
+}
+
 bool loop_adapter_replicate(std::string&) { return true; }
 
 void loop_adapter_free() {}
