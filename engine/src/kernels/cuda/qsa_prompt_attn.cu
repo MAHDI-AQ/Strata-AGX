@@ -4125,14 +4125,46 @@ struct SmemQ4F16TcFast {
     SmemQ4F16TcFastWarp w[V3_WARPS];   // 4 * 8,192 = 32,768 B/CTA
 };
 
-template <bool OZAKI>
+// Compact Ozaki SMEM for POW2_PAGE=true (STRATA_QSA_PROMPT_ATTN_POW2=1): holds b=0 (chunks 0..1) of ql
+// in 4 regs/thread and stores chunks 2..15 (14 * 8 * 16 halves = 3,584 B/warp) beside raw (4,608 B/warp)
+// for exactly 8,192 B/warp = 32,768 B/CTA (<= 33,024 B -> 3 CTAs/SM on both sm_89 and sm_86),
+// aliased cleanly with float ep[G][HD] (8,192 B/warp) for the ROT_OUT epilogue.
+struct SmemQ4F16TcPow2Warp {
+    union {
+        struct {
+            __align__(16) uint4 raw[2][V3_BLOCK][Q4TC_ROW_U4];   // 2 * 16 * 144 = 4,608 B/warp
+            __align__(16) __half ql[14][8][16];                  // 14 * 8 * 16 * 2 = 3,584 B/warp
+        } main;
+        __align__(16) float ep[G][HD];                           // 8 * 256 * 4 = 8,192 B/warp
+    };
+};
+
+struct SmemQ4F16TcPow2 {
+    SmemQ4F16TcPow2Warp w[V3_WARPS];   // 4 * 8,192 = 32,768 B/CTA
+};
+static_assert(sizeof(SmemQ4F16TcPow2) <= 33024, "SmemQ4F16TcPow2 must stay <= 33,024 B for 3 CTAs/SM");
+
+template <bool OZAKI, bool POW2_PAGE = false>
 struct SmemQ4F16TcSelect {
     using Type = SmemQ4F16Tc;
 };
 template <>
-struct SmemQ4F16TcSelect<false> {
+struct SmemQ4F16TcSelect<true, true> {
+    using Type = SmemQ4F16TcPow2;
+};
+template <bool POW2_PAGE>
+struct SmemQ4F16TcSelect<false, POW2_PAGE> {
     using Type = SmemQ4F16TcFast;
 };
+
+// Opt-in (STRATA_QSA_PROMPT_ATTN_POW2=1, default 0): compile-time power-of-two page_size specialization
+// (shift/mask instead of runtime u32 div/mod) + <=32 KiB Ozaki SMEM for 3 CTAs/SM on sm_89 and sm_86.
+[[maybe_unused]] inline bool qsa_prompt_attn_pow2_enabled() {
+    const char* q4 = std::getenv("STRATA_Q4_OPT");
+    if (q4 != nullptr && q4[0] == '0') return false;
+    const char* v = std::getenv("STRATA_QSA_PROMPT_ATTN_POW2");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
 
 [[maybe_unused]] inline bool q4_pa_fp16_tc_enabled() {
     static const bool on = [] {
@@ -4212,8 +4244,8 @@ struct SmemQ4F16TcSelect<false> {
 #endif
 }
 
-template <bool GATE, bool ROT_OUT, bool OZAKI = true>
-__global__ void __launch_bounds__(V3_THREADS, OZAKI ? 2 : 3)
+template <bool GATE, bool ROT_OUT, bool OZAKI = true, bool POW2_PAGE = false>
+__global__ void __launch_bounds__(V3_THREADS, (POW2_PAGE || !OZAKI) ? 3 : 2)
 prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
                             const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale_log2,
                             float* __restrict__ attn, int cap, int n_q_chunk, const float* __restrict__ qf,
@@ -4225,7 +4257,7 @@ prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const i
         (void) attn; (void) cap; (void) n_q_chunk; (void) qf; (void) o16; (void) ld16;
         return;
     } else {
-        using SmemT = typename SmemQ4F16TcSelect<OZAKI>::Type;
+        using SmemT = typename SmemQ4F16TcSelect<OZAKI, POW2_PAGE>::Type;
         extern __shared__ __align__(16) unsigned char smem_raw[];
         SmemT& S = *reinterpret_cast<SmemT*>(smem_raw);
         const int warp = threadIdx.x >> 5;
@@ -4258,6 +4290,7 @@ prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const i
         const float qdown = qm > 0.0f ? ldexpf(scale_log2, qe - 14) : 0.0f;
 
         uint32_t qh_reg[HD / 8];
+        uint32_t ql_b0[4];
 #pragma unroll
         for (int i = 0; i < HD / 8; ++i) {
             const int col = 8 * i + 2 * tig;
@@ -4269,9 +4302,20 @@ prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const i
             if constexpr (OZAKI) {
                 const float2 hf = __half22float2(hi);
                 const __half2 lo = __floats2half2_rn(v.x - hf.x, v.y - hf.y);
-                const int swz_c16 = i ^ gid;
-                *reinterpret_cast<uint32_t*>(&S.ql[warp][gid][swz_c16 * 8 + 2 * tig]) =
-                    *reinterpret_cast<const uint32_t*>(&lo);
+                if constexpr (POW2_PAGE) {
+                    if (i < 4) {
+                        ql_b0[i] = *reinterpret_cast<const uint32_t*>(&lo);
+                    } else {
+                        const int c_idx = (i >> 1) - 2;
+                        const int sub_swz = (i & 1) ^ ((gid >> 2) & 1);
+                        *reinterpret_cast<uint32_t*>(&S.w[warp].main.ql[c_idx][gid][sub_swz * 8 + 2 * tig]) =
+                            *reinterpret_cast<const uint32_t*>(&lo);
+                    }
+                } else {
+                    const int swz_c16 = i ^ gid;
+                    *reinterpret_cast<uint32_t*>(&S.ql[warp][gid][swz_c16 * 8 + 2 * tig]) =
+                        *reinterpret_cast<const uint32_t*>(&lo);
+                }
             }
         }
         if constexpr (OZAKI) __syncwarp();
@@ -4283,17 +4327,27 @@ prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const i
         float l_sum0 = 0.0f, l_sum1 = 0.0f;
 
         if (n > 0) {
-            const bool pow2_pg = (page_size & (page_size - 1)) == 0;
+            const bool pow2_pg = POW2_PAGE ? true : ((page_size & (page_size - 1)) == 0);
             const int pg_shift = __ffs(page_size) - 1;
             const int pg_mask = page_size - 1;
             auto lookup_row = [&](int c) -> int32_t {
                 if (c >= n) return -1;
                 const int cell = __ldg(id_row + c);
                 if (cell < 0) return -1;
-                const int pg_idx = pow2_pg ? (cell >> pg_shift) : (int) ((unsigned) cell / (unsigned) page_size);
-                const int pg_off = pow2_pg ? (cell & pg_mask) : (int) ((unsigned) cell % (unsigned) page_size);
+                int pg_idx, pg_off;
+                if constexpr (POW2_PAGE) {
+                    pg_idx = cell >> pg_shift;
+                    pg_off = cell & pg_mask;
+                } else {
+                    pg_idx = pow2_pg ? (cell >> pg_shift) : (int) ((unsigned) cell / (unsigned) page_size);
+                    pg_off = pow2_pg ? (cell & pg_mask) : (int) ((unsigned) cell % (unsigned) page_size);
+                }
                 const int page = __ldg(p.page_table + pg_idx);
-                return page >= 0 ? (page * n_kv_heads + kvh) * page_size + pg_off : -1;
+                if constexpr (POW2_PAGE) {
+                    return page >= 0 ? (((page * n_kv_heads + kvh) << pg_shift) + pg_off) : -1;
+                } else {
+                    return page >= 0 ? (page * n_kv_heads + kvh) * page_size + pg_off : -1;
+                }
             };
 
             auto issue_kv = [&](const uint8_t* pool, uint32_t slot, int32_t row_id_self) {
@@ -4318,11 +4372,21 @@ prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const i
             };
 
             if constexpr (OZAKI) {
-                const uint32_t k_slot = (uint32_t) __cvta_generic_to_shared(&S.raw[warp][0][0][0]);
-                const uint32_t v_slot = (uint32_t) __cvta_generic_to_shared(&S.raw[warp][1][0][0]);
-                const uint32_t ql_base = (uint32_t) __cvta_generic_to_shared(&S.ql[warp][0][0]);
-                const uint8_t* const k_base = reinterpret_cast<const uint8_t*>(&S.raw[warp][0][0][0]);
-                const uint8_t* const v_base = reinterpret_cast<const uint8_t*>(&S.raw[warp][1][0][0]);
+                constexpr uint32_t kOzakiSlotBytes = (uint32_t) (V3_BLOCK * Q4TC_ROW_BYTES);
+                const uint32_t k_slot = [&]() -> uint32_t {
+                    if constexpr (POW2_PAGE) return (uint32_t) __cvta_generic_to_shared(&S.w[warp].main.raw[0][0][0]);
+                    else return (uint32_t) __cvta_generic_to_shared(&S.raw[warp][0][0][0]);
+                }();
+                const uint32_t v_slot = k_slot + kOzakiSlotBytes;
+                const uint32_t ql_base = [&]() -> uint32_t {
+                    if constexpr (POW2_PAGE) return (uint32_t) __cvta_generic_to_shared(&S.w[warp].main.ql[0][0][0]);
+                    else return (uint32_t) __cvta_generic_to_shared(&S.ql[warp][0][0]);
+                }();
+                const uint8_t* const k_base = [&]() -> const uint8_t* {
+                    if constexpr (POW2_PAGE) return reinterpret_cast<const uint8_t*>(&S.w[warp].main.raw[0][0][0]);
+                    else return reinterpret_cast<const uint8_t*>(&S.raw[warp][0][0][0]);
+                }();
+                const uint8_t* const v_base = k_base + kOzakiSlotBytes;
 
                 int32_t row_id_cur = lane < V3_BLOCK ? lookup_row(lane) : -1;
                 issue_kv(p.k_q4, k_slot, row_id_cur);
@@ -4353,8 +4417,19 @@ prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const i
                             const int chunk = 2 * b;
                             const uint32_t qb_hi[2] = {qh_reg[2 * chunk], qh_reg[2 * chunk + 1]};
                             uint32_t qb_lo[2];
-                            const int swz_c16 = (2 * chunk + (matrix & 1)) ^ matrix_row;
-                            ldmatrix_x2_v3(qb_lo, ql_base + (uint32_t) (matrix_row * HD * 2) + (uint32_t) (swz_c16 << 4));
+                            if constexpr (POW2_PAGE) {
+                                if (b == 0) {
+                                    qb_lo[0] = ql_b0[0];
+                                    qb_lo[1] = ql_b0[1];
+                                } else {
+                                    const int c_idx = chunk - 2;
+                                    const int sub_swz = (matrix & 1) ^ ((matrix_row >> 2) & 1);
+                                    ldmatrix_x2_v3(qb_lo, ql_base + (uint32_t) (((c_idx * 8 + matrix_row) * 16 + sub_swz * 8) * 2));
+                                }
+                            } else {
+                                const int swz_c16 = (2 * chunk + (matrix & 1)) ^ matrix_row;
+                                ldmatrix_x2_v3(qb_lo, ql_base + (uint32_t) (matrix_row * HD * 2) + (uint32_t) (swz_c16 << 4));
+                            }
                             mma16816(sh, ka, qb_hi);
                             mma16816(slo, ka, qb_lo);
                         }
@@ -4363,8 +4438,19 @@ prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const i
                             const int chunk = 2 * b + 1;
                             const uint32_t qb_hi[2] = {qh_reg[2 * chunk], qh_reg[2 * chunk + 1]};
                             uint32_t qb_lo[2];
-                            const int swz_c16 = (2 * chunk + (matrix & 1)) ^ matrix_row;
-                            ldmatrix_x2_v3(qb_lo, ql_base + (uint32_t) (matrix_row * HD * 2) + (uint32_t) (swz_c16 << 4));
+                            if constexpr (POW2_PAGE) {
+                                if (b == 0) {
+                                    qb_lo[0] = ql_b0[2];
+                                    qb_lo[1] = ql_b0[3];
+                                } else {
+                                    const int c_idx = chunk - 2;
+                                    const int sub_swz = (matrix & 1) ^ ((matrix_row >> 2) & 1);
+                                    ldmatrix_x2_v3(qb_lo, ql_base + (uint32_t) (((c_idx * 8 + matrix_row) * 16 + sub_swz * 8) * 2));
+                                }
+                            } else {
+                                const int swz_c16 = (2 * chunk + (matrix & 1)) ^ matrix_row;
+                                ldmatrix_x2_v3(qb_lo, ql_base + (uint32_t) (matrix_row * HD * 2) + (uint32_t) (swz_c16 << 4));
+                            }
                             mma16816(sh, ka, qb_hi);
                             mma16816(slo, ka, qb_lo);
                         }
@@ -4701,7 +4787,7 @@ prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const i
             // (zero bank conflicts on write and read, releasing all 64 acc regs before fwht256).
             float (*ep_even)[HD];
             float (*ep_odd)[HD];
-            if constexpr (OZAKI) {
+            if constexpr (OZAKI && !POW2_PAGE) {
                 static_assert(sizeof(S.raw[0]) >= (size_t) (G / 2) * HD * sizeof(float), "S.raw[warp] fits even heads");
                 static_assert(sizeof(S.ql[0]) >= (size_t) (G / 2) * HD * sizeof(float), "S.ql[warp] fits odd heads");
                 ep_even = reinterpret_cast<float (*)[HD]>(&S.raw[warp][0][0][0]);
@@ -4764,7 +4850,7 @@ prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const i
         } else {
             // Coalesced epilogue staged through warp-private SMEM (8 x 68 floats = 2,176 B <= 4,608 B).
             float (*ep)[68];
-            if constexpr (OZAKI) {
+            if constexpr (OZAKI && !POW2_PAGE) {
                 ep = reinterpret_cast<float (*)[68]>(&S.raw[warp][0][0][0]);
             } else {
                 ep = reinterpret_cast<float (*)[68]>(&S.w[warp].ep[0][0]);
@@ -4809,17 +4895,18 @@ prompt_attn_q4_f16tc_kernel(const float* __restrict__ q, QsaAttnPools p, const i
 #endif
 }
 
-template <bool GATE, bool ROT_OUT, bool OZAKI = true>
-bool launch_q4_f16tc(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                     const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* qf = nullptr,
-                     uint16_t* o16 = nullptr, int64_t ld16 = 0) {
+template <bool GATE, bool ROT_OUT, bool OZAKI = true, bool POW2_PAGE = false>
+bool launch_q4_f16tc_impl(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                          const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* qf = nullptr,
+                          uint16_t* o16 = nullptr, int64_t ld16 = 0) {
     static_assert(!ROT_OUT || GATE, "ROT_OUT requires GATE");
     if constexpr (G != 8) {
         (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) attn; (void) n_q; (void) st;
         (void) qf; (void) o16; (void) ld16;
         return false;
     } else {
-        using SmemT = typename SmemQ4F16TcSelect<OZAKI>::Type;
+        using SmemT = typename SmemQ4F16TcSelect<OZAKI, POW2_PAGE>::Type;
+        static_assert(!POW2_PAGE || sizeof(SmemT) <= 33024, "POW2_PAGE dyn_smem must fit 3 CTAs/SM");
         if (n_q < q4_pa_fp16_tc_min_nq()) return false;
         if ((((uintptr_t) q | (uintptr_t) pools.k_q4 | (uintptr_t) pools.v_q4) & 15u) != 0)
             return false;
@@ -4841,12 +4928,12 @@ bool launch_q4_f16tc(const float* q, const QsaAttnPools& pools, const int32_t* i
         if (st_dev == 0) {
             cudaFuncAttributes fa{};
             const int bytes = (int) sizeof(SmemT);
-            bool ok = cudaFuncGetAttributes(&fa, prompt_attn_q4_f16tc_kernel<GATE, ROT_OUT, OZAKI>) == cudaSuccess &&
+            bool ok = cudaFuncGetAttributes(&fa, prompt_attn_q4_f16tc_kernel<GATE, ROT_OUT, OZAKI, POW2_PAGE>) == cudaSuccess &&
                       fa.binaryVersion >= 80 &&
-                      cudaFuncSetAttribute(prompt_attn_q4_f16tc_kernel<GATE, ROT_OUT, OZAKI>,
+                      cudaFuncSetAttribute(prompt_attn_q4_f16tc_kernel<GATE, ROT_OUT, OZAKI, POW2_PAGE>,
                                            cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
             if (ok) {
-                cudaFuncSetAttribute(prompt_attn_q4_f16tc_kernel<GATE, ROT_OUT, OZAKI>,
+                cudaFuncSetAttribute(prompt_attn_q4_f16tc_kernel<GATE, ROT_OUT, OZAKI, POW2_PAGE>,
                                      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             }
             cudaGetLastError();
@@ -4860,7 +4947,7 @@ bool launch_q4_f16tc(const float* q, const QsaAttnPools& pools, const int32_t* i
         for (int64_t q0 = 0; q0 < n_q; q0 += MAX_Q) {
             const int64_t nb = n_q - q0 < MAX_Q ? n_q - q0 : MAX_Q;
             const unsigned gx = (unsigned) ((nb + V3_WARPS - 1) / V3_WARPS);
-            prompt_attn_q4_f16tc_kernel<GATE, ROT_OUT, OZAKI><<<dim3(gx, (unsigned) s.n_head_kv), V3_THREADS, bytes, st>>>(
+            prompt_attn_q4_f16tc_kernel<GATE, ROT_OUT, OZAKI, POW2_PAGE><<<dim3(gx, (unsigned) s.n_head_kv), V3_THREADS, bytes, st>>>(
                 q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
                 (int) s.page_size, scale_log2, GATE ? nullptr : (attn + q0 * s.n_head * HD), (int) cap, (int) nb,
                 GATE ? (qf + q0 * s.n_head * 2 * HD) : nullptr, GATE ? (o16 + q0 * ld16) : nullptr, ld16);
@@ -4872,6 +4959,16 @@ bool launch_q4_f16tc(const float* q, const QsaAttnPools& pools, const int32_t* i
         }
         return true;
     }
+}
+
+template <bool GATE, bool ROT_OUT, bool OZAKI = true>
+bool launch_q4_f16tc(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                     const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* qf = nullptr,
+                     uint16_t* o16 = nullptr, int64_t ld16 = 0) {
+    if (qsa_prompt_attn_pow2_enabled() && s.page_size > 0 && (s.page_size & (s.page_size - 1)) == 0) {
+        return launch_q4_f16tc_impl<GATE, ROT_OUT, OZAKI, true>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
+    }
+    return launch_q4_f16tc_impl<GATE, ROT_OUT, OZAKI, false>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
 }
 #endif  // STRATA_Q4_OPT
 #endif  // !__HIPCC__

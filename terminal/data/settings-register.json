@@ -11493,6 +11493,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EMBED_IN_VRAM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/native_head.cpp",
+     "line": 879,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): place native token_embd.weight in VRAM when free VRAM >= table_bytes + 1536 MiB, with graceful mapped-host fallback on primary and peer GPUs (bit-exact).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EMBED_VRAM",
    "backends": [
     "cuda-hip"
@@ -17006,6 +17034,12 @@
      "line": 681,
      "backend": "cuda",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 6222,
+     "backend": "cuda",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -17974,6 +18008,34 @@
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[auto] on by default for some GPU architectures only (sm_86 src/core/nv_defaults.cpp:36=1; sm_60 src/core/nv_defaults.cpp:51=1); opt-in elsewhere; the variable overrides it",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GR_UP_3CTA",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 6215,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): 20,672 B SMEM 0-ULP Q8_0 hyper-connection up kernel (4 CTAs/SM on sm_86 and sm_89 vs 2 CTAs/SM, STACK:0 LOCAL:0, bitwise parity with gr_up_q8_zero_ulp_kernel).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64783,6 +64845,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PP4_FUSED_HANDOFF",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/elementwise.cu",
+     "line": 368,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): fuse 3-segment PP4 decode handoff (R/bo/inj2) and trailing captured egress doorbell into one kernel node (21 -> 6 graph nodes across 3 PP4 hops, bit-exact FP32).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PREFILL_ALWAYS_BORROW",
    "backends": [
     "cuda-hip"
@@ -75777,6 +75867,34 @@
    "status": "opt-in",
    "owner": "qsa-prefill",
    "note": "CUDA sm_80+ G=8 FP16-KV QSA prompt attention v3 with the fused gate epilogue: 1 = Ozaki, 2 = fast single FP16; unset / 0 = the released prompt_attn_kernel. Not bit-exact with fp16 KV, so opt-in on every card (it defaulted to 1). REVIEW-NV 2026-12-07 B2.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_PROMPT_ATTN_POW2",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 4165,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): compile-time power-of-two page_size specialization (shift/mask instead of runtime u32 div/mod) and 32,768 B compact Ozaki SMEM for prompt_attn_q4_f16tc (REG<=168, 3 CTAs/SM on sm_86 and sm_89, STACK:0, bit-exact).",
    "retire_after": "",
    "retired_in": ""
   },
