@@ -1835,15 +1835,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         strata::kernels::kv_stream_reset(st.map, nullptr);
     } else {
 #ifdef STRATA_Q4_OPT
-        const int64_t ring_tokens = p.slots * s.page_size;
-        const int64_t sink_tokens = mtp_kv_sink_sanitize_tokens(mtp_kv_sink_tokens_env(), ring_tokens, s.page_size);
-        if (sink_tokens > 0) {
-            strata::kernels::kv_ring_sink_table_cuda(st.page_table, pages, p.slots, sink_tokens / s.page_size, nullptr);
-        } else {
-            strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
-        }
-        if (vram_only_ring || sink_tokens > 0) {
-            mtp_ring_register(st, ring_tokens, sink_tokens, vram_only_ring);
+        if (p.mode == 2) {
+            const int64_t ring_tokens = p.slots * s.page_size;
+            const int64_t sink_tokens = mtp_kv_sink_sanitize_tokens(mtp_kv_sink_tokens_env(), ring_tokens, s.page_size);
+            if (sink_tokens > 0) {
+                strata::kernels::kv_ring_sink_table_cuda(st.page_table, pages, p.slots, sink_tokens / s.page_size, nullptr);
+            } else {
+                strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
+            }
+            if (vram_only_ring || sink_tokens > 0) {
+                mtp_ring_register(st, ring_tokens, sink_tokens, vram_only_ring);
+            }
         }
 #else
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);

@@ -1,9 +1,12 @@
 // src/core/mtp_ring_sink_test.cpp - Exhaustive unit, CUDA parity, non-pow2 wrap, truncate_to,
 // and snapshot round-trip tests for STRATA_MTP_KV_RING_TOKENS & STRATA_MTP_KV_SINK_TOKENS (opt-in VRAM-only rolling MTP KV ring and sink pin).
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/conversation_spill.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/shared_kv_pool.hpp"
 #include "strata/kernels/batch_meta.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -13,7 +16,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cmath>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -301,7 +309,7 @@ void test_non_pow2_page_table_and_vram_only(const ModelGeometry& g) {
         CHECK(mtp_ring_get_fields(ms.st, &ri_C, &ri_S, &ri_vf, nullptr, &ri_vram, nullptr));
         CHECK(ri_C == C && ri_S == S && ri_vf == 0 && ri_vram);
 
-        // Download ALL 131,072 page_table entries and exhaustively check Carbon Invariant #1!
+        // Download ALL 131,072 page_table entries and exhaustively check the non-power-of-two modulo mapping!
         std::vector<int32_t> pt((size_t) ms.st.n_pages);
         ck_cuda(cudaMemcpy(pt.data(), ms.st.page_table, pt.size() * 4, cudaMemcpyDeviceToHost), "copy pt");
         const int64_t R_p = (C / P) - S_p;   // 4064 or 8160 (non-power-of-two!)
@@ -498,7 +506,7 @@ void test_kv_append_gather_and_sink_immutability(const ModelGeometry& g) {
 }
 
 void test_truncate_to_valid_floor_and_attn_parity(const ModelGeometry& g) {
-    std::printf("[Test 4] Carbon Invariant #2 (truncate_to below valid_floor_), all 4 window_ids kernels, & bit-exact attn parity...\n");
+    std::printf("[Test 4] truncate_to floor invariant (rewind below valid_floor_), all 4 window_ids kernels, & bit-exact attn parity...\n");
     const int64_t C = 16384, S = 128, R = C - S, max_cells = 524288;
     set_env_str("STRATA_MTP_KV_RING_TOKENS", "16384");
     set_env_str("STRATA_MTP_KV_SINK_TOKENS", "128");
@@ -774,7 +782,7 @@ void test_snapshot_roundtrip_and_v1_compat(const ModelGeometry& g) {
         CHECK(k_got == k_pat);
         CHECK(v_got == v_pat);
 
-        // 5b. Deep prefix restore (500000 -> 5000): Carbon Invariant #2 clamps valid_floor_ = max(128, 5000) = 5000!
+        // 5b. Deep prefix restore (500000 -> 5000): truncate_to floor invariant clamps valid_floor_ = max(128, 5000) = 5000!
         CHECK(conversation_kv_restore_prefix(snap, st3.st, g, 500000, 5000, false, err));
         int64_t vf3 = -1;
         CHECK(mtp_ring_get_fields(st3.st, nullptr, nullptr, &vf3, nullptr, nullptr, nullptr));
@@ -860,6 +868,422 @@ void test_snapshot_roundtrip_and_v1_compat(const ModelGeometry& g) {
                     (long long) vf_v1);
     }
 }
+
+// ============================================================================
+// Test 6: Production main QSA SharedKvArena (p.mode == 0 && use_shared == true)
+//         NEVER enters the MTP ring/sink path, NEVER overwrites dev_page_table,
+//         and NEVER leaks into mtp_ring_map()!
+// ============================================================================
+void test_shared_kv_arena_mode0_untouched(const ModelGeometry& g) {
+    std::printf("[Test 6] SharedKvArena main QSA layers (p.mode==0 && use_shared): dev_page_table untouched & mtp_ring_map empty...\n");
+    set_env_str("STRATA_MTP_KV_RING_TOKENS", "16384");
+    set_env_str("STRATA_MTP_KV_SINK_TOKENS", "128");
+    qsa_set_kv_q4(true);
+    qsa_set_kv_int8(false);
+    qsa_set_kv_hybrid(false);
+    qsa_set_kv_resident(0);
+
+    const int64_t max_cells = 1024;
+    const QsaShapes s = make_shapes(g);
+    const int64_t pages = max_cells / s.page_size;
+
+    std::string err;
+    auto arena = shared_kv_create_arena(g, /*n_qsa_layers=*/2, /*qsa_ord0=*/0, /*total_cells=*/128,
+                                        qsa_kv_format_configured(), qsa_kv_rot_configured(),
+                                        /*idx_pooled_fp16=*/false, /*device=*/0, err, /*idx_pooled_fp8=*/false);
+    CHECK(arena != nullptr);
+    if (!arena) {
+        std::fprintf(stderr, "  shared_kv_create_arena failed: %s\n", err.c_str());
+        return;
+    }
+
+    const uint64_t bytes0 = qsa_state_bytes(g, max_cells, /*with_rope=*/false, /*ring_cells=*/0,
+                                            /*external_kv_pool=*/true, /*with_page_table=*/true);
+    const uint64_t bytes1 = qsa_state_bytes(g, max_cells, /*with_rope=*/false, /*ring_cells=*/0,
+                                            /*external_kv_pool=*/true, /*with_page_table=*/false);
+    void *mem0 = nullptr, *mem1 = nullptr;
+    ck_cuda(cudaMalloc(&mem0, (size_t) bytes0), "malloc shared qsa0");
+    ck_cuda(cudaMalloc(&mem1, (size_t) bytes1), "malloc shared qsa1");
+
+    QsaState st0{}, st1{}, dummy_rope{};
+    std::shared_ptr<SharedKvBinding> binding;
+
+    const uint64_t used0 = qsa_state_init(g, max_cells, mem0, st0, &dummy_rope, /*ring_cells=*/0,
+                                          arena, &binding, /*shared_layer_idx=*/0);
+    CHECK(used0 > 0);
+    CHECK(st0.kv_mode == 0);
+    CHECK(binding != nullptr && st0.shared_kv == binding);
+    CHECK(st0.page_table == binding->dev_page_table);
+
+    // Every entry in binding->dev_page_table MUST remain -1 (unmapped), NOT 0..pages-1!
+    std::vector<int32_t> h_pt((size_t) pages, 0);
+    ck_cuda(cudaMemcpy(h_pt.data(), binding->dev_page_table, (size_t) pages * sizeof(int32_t), cudaMemcpyDeviceToHost),
+            "d2h shared pt0");
+    int bad0 = 0;
+    for (int64_t i = 0; i < pages; ++i) {
+        if (h_pt[(size_t) i] != -1) { ++bad0; break; }
+    }
+    CHECK(bad0 == 0);
+    // mtp_ring_map() MUST NOT contain st0!
+    CHECK(!mtp_ring_get_fields(st0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr));
+
+    // Write a sentinel entry at page 0, then init layer 1 sharing &binding and confirm untouched!
+    const int32_t sentinel = 42;
+    ck_cuda(cudaMemcpy(binding->dev_page_table, &sentinel, sizeof(int32_t), cudaMemcpyHostToDevice), "h2d sentinel");
+    const uint64_t used1 = qsa_state_init(g, max_cells, mem1, st1, &dummy_rope, /*ring_cells=*/0,
+                                          arena, &binding, /*shared_layer_idx=*/1);
+    CHECK(used1 > 0);
+    CHECK(st1.kv_mode == 0 && st1.shared_kv == binding && st1.page_table == binding->dev_page_table);
+    ck_cuda(cudaMemcpy(h_pt.data(), binding->dev_page_table, (size_t) pages * sizeof(int32_t), cudaMemcpyDeviceToHost),
+            "d2h shared pt1");
+    int bad1 = (h_pt[0] != sentinel) ? 1 : 0;
+    for (int64_t i = 1; i < pages; ++i) {
+        if (h_pt[(size_t) i] != -1) { ++bad1; break; }
+    }
+    CHECK(bad1 == 0);
+    CHECK(!mtp_ring_get_fields(st1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr));
+
+    qsa_kv_host_release(st1);
+    qsa_kv_host_release(st0);
+    binding.reset();
+    arena.reset();
+    ck_cuda(cudaFree(mem1), "free shared qsa1");
+    ck_cuda(cudaFree(mem0), "free shared qsa0");
+    std::printf("  SharedKvArena mode=0 dev_page_table (-1 + sentinel) & empty mtp_ring_map PASS\n");
+}
+
+// ============================================================================
+// Test 7: P0 linear-path rejections (conversation_kv_source, conversation_kv_swap_prepare,
+//         conversation_stream_hydrate_v2_to_sessions) + Medium #4 corrupt metadata overflow guards
+// ============================================================================
+void test_snapshot_rejection_and_corrupt_meta(const ModelGeometry& g) {
+    std::printf("[Test 7] Snapshot linear-path rejections (source/swap/stream_hydrate) & corrupt meta overflow guards...\n");
+    qsa_set_kv_q4(true);
+    qsa_set_kv_int8(false);
+    qsa_set_kv_hybrid(false);
+    qsa_set_kv_resident(0);
+
+    const int64_t max_cells = 4096;
+    const int64_t ring_cells = 1024;   // 256 slots (32 sink + 224 rolling)
+    const int64_t upto = 2048;         // > ring_cells: would overflow VRAM if treated linearly!
+    std::string err;
+
+    // Create a VRAM-only 1024 + 128-sink MTP ring
+    set_env_str("STRATA_MTP_KV_RING_TOKENS", "1024");
+    set_env_str("STRATA_MTP_KV_SINK_TOKENS", "128");
+    ManagedQsaState vram_ring;
+    CHECK(vram_ring.init(g, max_cells, ring_cells));
+    CHECK(vram_ring.st.kv_mode == 2 && !vram_ring.st.host.present());
+    mtp_ring_note_write(vram_ring.st, 0, upto, true);
+
+    // 7a. conversation_kv_source MUST reject VRAM-only MTP ring cleanly!
+    {
+        SessionKvSource src{};
+        err.clear();
+        const bool ok = conversation_kv_source(src, vram_ring.st, g, upto, /*index=*/false, err);
+        CHECK(!ok && !err.empty());
+    }
+
+    // Save a compact MTP ring snapshot at upto = 2048
+    ConversationKv compact_snap;
+    err.clear();
+    CHECK(conversation_kv_save(compact_snap, vram_ring.st, g, upto, /*index=*/false, err));
+    CHECK((compact_snap.format & 64) != 0);
+
+    // Create a legacy host-backed mode-2 draft QsaState (max_cells=4096, ring=1024)
+    set_env_str("STRATA_MTP_KV_RING_TOKENS", nullptr);
+    set_env_str("STRATA_MTP_KV_SINK_TOKENS", nullptr);
+    qsa_set_kv_resident(max_cells);
+    ManagedQsaState host_draft;
+    CHECK(host_draft.init(g, max_cells, ring_cells));
+    CHECK(host_draft.st.kv_mode == 2 && host_draft.st.host.present());
+
+    // Save a legacy linear snapshot at upto = 2048
+    ConversationKv linear_snap;
+    err.clear();
+    CHECK(conversation_kv_save(linear_snap, host_draft.st, g, upto, /*index=*/false, err));
+    CHECK((linear_snap.format & 64) == 0 && linear_snap.cells == upto);
+
+    // 7b. conversation_kv_swap_prepare MUST reject compact MTP ring image against host-backed state
+    //     AND reject VRAM-only ring state!
+    {
+        SessionState ss{};
+        ss.max_cells = max_cells;
+        ss.qsa_alloc = 0;
+        ss.qsa_ord0 = 0;
+        ss.qsa_states = nullptr;
+
+        SavedConversation incoming_compact;
+        incoming_compact.live.ids.assign((size_t) upto, 7);
+        incoming_compact.kv.push_back(compact_snap);
+        ConversationSwapPlan plan;
+        err.clear();
+        const bool ok_compact = conversation_kv_swap_prepare(plan, incoming_compact, ss, g, &host_draft.st, 512, err);
+        CHECK(!ok_compact && !err.empty() && plan.layers.empty());
+
+        SavedConversation incoming_linear;
+        incoming_linear.live.ids.assign((size_t) upto, 7);
+        incoming_linear.kv.push_back(linear_snap);
+        ConversationSwapPlan plan2;
+        err.clear();
+        const bool ok_vram = conversation_kv_swap_prepare(plan2, incoming_linear, ss, g, &vram_ring.st, 512, err);
+        CHECK(!ok_vram && !err.empty() && plan2.layers.empty());
+    }
+
+    // 7c. conversation_stream_hydrate_v2_to_sessions MUST cleanly reject:
+    //     (i) legacy v2 linear file (2048 cells) -> VRAM-only 1024-cell ring (prevents GPU VRAM overflow!)
+    //     (ii) compact v2 file (kFormatCompactMtpRing) -> host-backed mode-2 state AND VRAM-only ring!
+#if !defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    {
+        qsa_set_kv_resident(0);
+        ManagedQsaState main_qsa;
+        CHECK(main_qsa.init(g, max_cells, 0));
+        CHECK(main_qsa.st.kv_mode == 0);
+
+        ConversationKv main_snap;
+        err.clear();
+        CHECK(conversation_kv_save(main_snap, main_qsa.st, g, upto, /*index=*/true, err));
+        CHECK(main_snap.idx_dim == g.idx_key_dim && main_snap.idx_dim > 0);
+
+        auto write_v2 = [&](const std::string& path, const ConversationKv& draft_kv) -> bool {
+            SavedConversation sc;
+            sc.layer_lo = 0;
+            sc.layer_hi = 4;
+            sc.live.ids.assign((size_t) upto, 11);
+            sc.kv.push_back(main_snap);
+            ConversationKv dkv = draft_kv;
+            dkv.idx_dim = 0;   // marks last KV layer as draft in STRSESS v2
+            sc.kv.push_back(std::move(dkv));
+            SessionFileIdentity id{0x123456789abcdef0ull, 0x0fedcba987654321ull};
+            SessionV2WriteOptions wo;
+            wo.io_threads = 2;
+            size_t written = 0;
+            std::string werr;
+            const bool wok = session_file_write_v2(path, sc, id, written, werr, wo);
+            if (!wok) std::fprintf(stderr, "  write_v2 failed: %s\n", werr.c_str());
+            return wok;
+        };
+
+        const std::string base_tmp = "/tmp/mtp_ring_sink_test_" + std::to_string((long long) getpid());
+        const std::string legacy_path = base_tmp + "_legacy.strsess";
+        const std::string compact_path = base_tmp + "_compact.strsess";
+        CHECK(write_v2(legacy_path, linear_snap));
+        CHECK(write_v2(compact_path, compact_snap));
+
+        SessionState ss{};
+        ss.max_cells = max_cells;
+        ss.qsa_alloc = 1;
+        ss.qsa_ord0 = 0;
+        ss.qsa_states = &main_qsa.st;
+        SessionFileIdentity id{0x123456789abcdef0ull, 0x0fedcba987654321ull};
+
+        std::vector<int32_t> out_toks;
+        std::vector<ConversationImageKey> out_imgs;
+        bool out_cvec = false;
+
+        // (i) Legacy linear v2 file (2048 cells) -> VRAM-only 1024-cell ring target MUST reject in validate_kv_layer!
+        {
+            std::vector<StreamHydrateStageTarget> targets = {{&ss, &g, &vram_ring.st, 0}};
+            err.clear();
+            const bool ok = conversation_stream_hydrate_v2_to_sessions(
+                legacy_path, id, targets, out_toks, out_imgs, out_cvec, err);
+            CHECK(!ok);
+            CHECK(err.find("VRAM-only/compact MTP ring") != std::string::npos);
+        }
+
+        // (ii) Compact v2 file -> host-backed mode-2 target MUST reject in validate_kv_layer!
+        {
+            std::vector<StreamHydrateStageTarget> targets = {{&ss, &g, &host_draft.st, 0}};
+            err.clear();
+            const bool ok = conversation_stream_hydrate_v2_to_sessions(
+                compact_path, id, targets, out_toks, out_imgs, out_cvec, err);
+            CHECK(!ok);
+            CHECK(err.find("VRAM-only/compact MTP ring") != std::string::npos);
+        }
+
+        // (iii) Compact v2 file -> VRAM-only ring target MUST also reject cleanly in validate_kv_layer!
+        {
+            std::vector<StreamHydrateStageTarget> targets = {{&ss, &g, &vram_ring.st, 0}};
+            err.clear();
+            const bool ok = conversation_stream_hydrate_v2_to_sessions(
+                compact_path, id, targets, out_toks, out_imgs, out_cvec, err);
+            CHECK(!ok);
+            CHECK(err.find("VRAM-only/compact MTP ring") != std::string::npos);
+        }
+
+        (void) std::remove(legacy_path.c_str());
+        (void) std::remove(compact_path.c_str());
+    }
+#endif
+
+    // 7d. Medium #4: Corrupt CompactMtpRingMetaV1 alignment & signed int64_t overflow guards
+    {
+        struct RawCompactMeta {
+            uint64_t magic;
+            uint32_t version;
+            uint32_t flags;
+            int64_t upto_cells;
+            int64_t valid_floor;
+            int64_t sink_tokens;
+            int64_t ring_tokens;
+            int64_t roll_begin_page;
+            int64_t roll_pages;
+        };
+        static_assert(sizeof(RawCompactMeta) == 64, "meta size must be 64");
+
+        auto read_meta = [](const ConversationBuffer& buf, RawCompactMeta& out) {
+            uint8_t raw[64]{};
+            buf.visit(0, 64, [&](const uint8_t* p, size_t n, size_t at) {
+                std::memcpy(raw + at, p, n);
+                return true;
+            });
+            std::memcpy(&out, raw, 64);
+        };
+        auto write_meta = [](ConversationBuffer& buf, const RawCompactMeta& in) {
+            uint8_t raw[64]{};
+            std::memcpy(raw, &in, 64);
+            buf.resize_for_overwrite(64);
+            buf.visit(0, 64, [&](uint8_t* p, size_t n, size_t at) {
+                std::memcpy(p, raw + at, n);
+                return true;
+            });
+        };
+
+        RawCompactMeta base_meta{};
+        read_meta(compact_snap.pooled, base_meta);
+
+        // Unaligned sink_tokens (not multiple of page_size=4)
+        {
+            ConversationKv bad = compact_snap;
+            RawCompactMeta m = base_meta;
+            m.sink_tokens = 3;
+            write_meta(bad.pooled, m);
+            err.clear();
+            CHECK(!conversation_kv_validate(bad, vram_ring.st, g, upto, /*index=*/false, err));
+        }
+        // roll_pages == INT64_MAX (would signed-overflow saved_sink_pages + meta.roll_pages)
+        {
+            ConversationKv bad = compact_snap;
+            RawCompactMeta m = base_meta;
+            m.roll_pages = INT64_MAX;
+            write_meta(bad.pooled, m);
+            err.clear();
+            CHECK(!conversation_kv_validate(bad, vram_ring.st, g, upto, /*index=*/false, err));
+        }
+        // roll_begin_page == INT64_MAX with roll_pages == 1 (would signed-overflow roll_begin_page + roll_pages)
+        {
+            ConversationKv bad = compact_snap;
+            RawCompactMeta m = base_meta;
+            m.roll_begin_page = INT64_MAX;
+            m.roll_pages = 1;
+            write_meta(bad.pooled, m);
+            err.clear();
+            CHECK(!conversation_kv_validate(bad, vram_ring.st, g, upto, /*index=*/false, err));
+        }
+        // roll_begin_page > total_pages
+        {
+            ConversationKv bad = compact_snap;
+            RawCompactMeta m = base_meta;
+            m.roll_begin_page = 600;
+            m.roll_pages = 10;
+            write_meta(bad.pooled, m);
+            err.clear();
+            CHECK(!conversation_kv_validate(bad, vram_ring.st, g, upto, /*index=*/false, err));
+        }
+    }
+    std::printf("  source / swap / stream_hydrate rejections & corrupt meta overflow guards PASS\n");
+}
+
+// ============================================================================
+// Test 8: P1 M=16 and M=32 per-slot batch floor buffer (256 B = 64 x int32_t,
+//         m_floor + 4) — zero stale floors at i >= 8 and zero OOB!
+// ============================================================================
+void test_batch_floor_m16_m32(const ModelGeometry& g) {
+    std::printf("[Test 8] Batch per-row floor regression at M=16 and M=32 (256 B h_floor_/m_floor_, m_floor+4)...\n");
+    (void) g;
+    constexpr int C = 256;
+    constexpr int S = 32;
+    constexpr int R = C - S;   // 224
+    constexpr size_t kFloorBytes = 256;   // 64 x int32_t (matches mtp.cpp)
+
+    int32_t *h_floor = nullptr, *m_floor = nullptr;
+    ck_cuda(cudaHostAlloc((void**) &h_floor, kFloorBytes, cudaHostAllocMapped), "alloc 256B h_floor");
+    std::memset(h_floor, 0, kFloorBytes);
+    ck_cuda(cudaHostGetDevicePointer((void**) &m_floor, h_floor, 0), "get 256B m_floor");
+
+    for (const int M : {16, 32}) {
+        int32_t *d_steps = nullptr, *d_ids = nullptr;
+        ck_cuda(cudaMalloc(&d_steps, (size_t) M * 4 * sizeof(int32_t)), "d_steps M");
+        ck_cuda(cudaMalloc(&d_ids, (size_t) M * (size_t) C * sizeof(int32_t)), "d_ids M");
+
+        std::vector<int32_t> h_steps((size_t) M * 4);
+        std::vector<int> exp_w((size_t) M), exp_n_sink((size_t) M), exp_roll_start((size_t) M), exp_roll_n((size_t) M);
+
+        // Poison h_floor[0..3] with sentinel non-zero values to ensure kernel reads strictly from m_floor + 4 + q!
+        h_floor[0] = 999999;
+        h_floor[1] = 888888;
+        h_floor[2] = 777777;
+        h_floor[3] = 666666;
+        for (int i = 0; i < M; ++i) {
+            // Mix pre-wrap, post-wrap, rewound valid_floor_, and deep-rewind rows across ALL indices 0..31 (esp. 8..31!)
+            int n_kv = 0;
+            int fl = 0;
+            if (i % 4 == 0) {
+                n_kv = 20 + i * 5;        // pre-wrap / small
+                fl = (i >= 8) ? (S + 10 + i) : 0;
+            } else if (i % 4 == 1) {
+                n_kv = 1000 + i * 37;     // post-wrap with normal rolling floo
+                fl = n_kv - R;
+            } else if (i % 4 == 2) {
+                n_kv = 600 + i * 19;      // partial rewind: floor > n_kv - R and floor < n_kv
+                fl = n_kv - 40 - (i % 7);
+            } else {
+                n_kv = 500 + i * 13;      // deep rewind: valid_floor_ == n_kv (only sink attended!)
+                fl = n_kv;
+            }
+            ((volatile int32_t*) h_floor)[4 + i] = fl;
+            h_steps[(size_t) i * 4 + 0] = std::max(0, n_kv - 1);
+            h_steps[(size_t) i * 4 + 1] = n_kv;
+            h_steps[(size_t) i * 4 + 2] = n_kv / 4;
+            h_steps[(size_t) i * 4 + 3] = n_kv;
+
+            const int n_sink = std::min(n_kv, S);
+            const int start_raw = std::max(n_sink, n_kv - R);
+            const int start = std::min(n_kv, std::max(start_raw, fl));
+            const int roll_n = std::max(0, n_kv - start);
+            exp_n_sink[(size_t) i] = n_sink;
+            exp_roll_start[(size_t) i] = start;
+            exp_roll_n[(size_t) i] = roll_n;
+            exp_w[(size_t) i] = n_sink + roll_n;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+
+        ck_cuda(cudaMemcpy(d_steps, h_steps.data(), h_steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d steps M");
+        window_ids_ring_sink_batch(d_steps, M, C, S, d_ids, C, m_floor + 4, nullptr);
+        ck_cuda(cudaDeviceSynchronize(), "sync batch M");
+
+        std::vector<int32_t> out_steps((size_t) M * 4);
+        std::vector<int32_t> out_ids((size_t) M * (size_t) C);
+        ck_cuda(cudaMemcpy(out_steps.data(), d_steps, out_steps.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h steps M");
+        ck_cuda(cudaMemcpy(out_ids.data(), d_ids, out_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "d2h ids M");
+
+        for (int i = 0; i < M; ++i) {
+            CHECK(out_steps[(size_t) i * 4 + 3] == exp_w[(size_t) i]);
+            const int32_t* row = out_ids.data() + (size_t) i * (size_t) C;
+            for (int j = 0; j < exp_n_sink[(size_t) i]; ++j) {
+                if (row[j] != j) { CHECK(false); break; }
+            }
+            for (int j = 0; j < exp_roll_n[(size_t) i]; ++j) {
+                if (row[exp_n_sink[(size_t) i] + j] != exp_roll_start[(size_t) i] + j) { CHECK(false); break; }
+            }
+        }
+        ck_cuda(cudaFree(d_ids), "free d_ids M");
+        ck_cuda(cudaFree(d_steps), "free d_steps M");
+    }
+
+    ck_cuda(cudaFreeHost(h_floor), "free 256B h_floor");
+    std::printf("  M=16 and M=32 per-slot batch floor (m_floor+4, 256 B) PASS\n");
+}
 #endif
 
 }  // namespace
@@ -880,6 +1304,9 @@ int main() {
     test_kv_append_gather_and_sink_immutability(g);
     test_truncate_to_valid_floor_and_attn_parity(g);
     test_snapshot_roundtrip_and_v1_compat(g);
+    test_shared_kv_arena_mode0_untouched(g);
+    test_snapshot_rejection_and_corrupt_meta(g);
+    test_batch_floor_m16_m32(g);
 
     if (g_fail == 0) {
         std::printf("mtp_ring_sink_test: ALL PASS\n");
