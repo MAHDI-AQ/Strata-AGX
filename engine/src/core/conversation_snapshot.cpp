@@ -3,6 +3,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/conversation_spill.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
 #if defined(__linux__)
 #include <dlfcn.h>
 #endif
@@ -3690,12 +3691,42 @@ bool conversation_stream_hydrate_v2_to_sessions(
                 }
             }
             ScopedCudaDevice on(gctx[s].dev, false);
+            SessionState& ss = *targets[s].session;
+            const ModelGeometry& g = *targets[s].geom;
+            if (seq_upto > 0 && ss.qsa_alloc > 0) {
+                const size_t logical_row = static_cast<size_t>(seq_upto) / strata::kernels::qsa_real_shapes().idx_block;
+                for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                    const QsaState& q = ss.qsa_states[static_cast<size_t>(ss.qsa_ord0 + j)];
+                    if (q.idx_pooled == nullptr || q.idx_dead == nullptr) continue;
+                    const int32_t skv_phys = q.shared_kv
+                        ? shared_kv_exclusive_phys_page(*q.shared_kv, static_cast<int64_t>(logical_row))
+                        : 0;
+                    if (q.shared_kv && skv_phys < 0) continue;
+                    const size_t row = q.shared_kv ? static_cast<size_t>(skv_phys) : logical_row;
+                    if (row >= static_cast<size_t>(q.idx_pooled_rows)) continue;
+                    if (q.idx_pooled_fp8) {
+                        uint8_t* dst8 = reinterpret_cast<uint8_t*>(q.idx_pooled) + row * static_cast<size_t>(g.idx_key_dim);
+                        strata::kernels::copy_f32_to_f8(q.idx_dead, dst8, g.idx_key_dim, gctx[s].restore_stream);
+                    } else if (q.idx_pooled_fp16) {
+                        uint16_t* dst16 = reinterpret_cast<uint16_t*>(q.idx_pooled) + row * static_cast<size_t>(g.idx_key_dim);
+                        strata::kernels::copy_f32_to_f16(q.idx_dead, dst16, g.idx_key_dim, gctx[s].restore_stream);
+                    } else {
+                        const cudaError_t ce = cudaMemcpyAsync(
+                            q.idx_pooled + row * static_cast<size_t>(g.idx_key_dim), q.idx_dead,
+                            static_cast<size_t>(g.idx_key_dim) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, gctx[s].restore_stream);
+                        if (ce != cudaSuccess) {
+                            err = std::string("stream hydrate gpu: idx_dead stamp failed: ") + cudaGetErrorString(ce);
+                            return false;
+                        }
+                    }
+                }
+            }
             const cudaError_t sy = cudaStreamSynchronize(gctx[s].restore_stream);
             if (sy != cudaSuccess) {
                 err = std::string("stream hydrate gpu: final sync failed: ") + cudaGetErrorString(sy);
                 return false;
             }
-            SessionState& ss = *targets[s].session;
             for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
                 const QsaState& q = ss.qsa_states[static_cast<size_t>(ss.qsa_ord0 + j)];
                 if (!q.shared_kv && !refresh_residency(q, *targets[s].geom, seq_upto, err)) return false;

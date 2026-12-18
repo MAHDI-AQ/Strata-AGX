@@ -1352,8 +1352,15 @@ int main() {
     return 77;
 #else
     // Ensure TLS device env flags are enabled before first OnDevice call if not already set by ctest.
-    setenv("STRATA_THREAD_LOCAL_CUDA_DEV", "1", 0);
-    setenv("STRATA_VERIFY_TLS_DEV", "1", 0);
+    auto set_env_default = [](const char* k, const char* v) {
+#ifdef _WIN32
+        if (!std::getenv(k)) _putenv_s(k, v);
+#else
+        setenv(k, v, 0);
+#endif
+    };
+    set_env_default("STRATA_THREAD_LOCAL_CUDA_DEV", "1");
+    set_env_default("STRATA_VERIFY_TLS_DEV", "1");
 
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) {

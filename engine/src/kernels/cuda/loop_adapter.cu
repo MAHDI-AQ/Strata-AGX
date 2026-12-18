@@ -7,6 +7,9 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -297,6 +300,12 @@ struct LoopAdapterStore {
 
     void reset() {
         if (device >= 0) {
+#ifdef STRATA_Q4_OPT
+            const strata::core::OnDevice on_dev(device);
+            if (blas != nullptr) { cublasDestroy(blas); blas = nullptr; }
+            if (sh_blas != nullptr) { cublasDestroy(sh_blas); sh_blas = nullptr; }
+            for (void* p : dev_allocs) cudaFree(p);
+#else
             int prev = -1;
             cudaGetDevice(&prev);
             cudaSetDevice(device);
@@ -304,6 +313,7 @@ struct LoopAdapterStore {
             if (sh_blas != nullptr) { cublasDestroy(sh_blas); sh_blas = nullptr; }
             for (void* p : dev_allocs) cudaFree(p);
             if (prev >= 0 && prev != device) cudaSetDevice(prev);
+#endif
         } else {
             if (blas != nullptr) { cublasDestroy(blas); blas = nullptr; }
             if (sh_blas != nullptr) { cublasDestroy(sh_blas); sh_blas = nullptr; }
