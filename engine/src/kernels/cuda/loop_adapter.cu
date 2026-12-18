@@ -10,6 +10,11 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/on_device.hpp"
 #endif
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#include "strata/kernels/native_mmvq.hpp"
+#include <cuda_bf16.h>
+#define STRATA_LORA_W8_CUDA 1
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -262,6 +267,25 @@ struct LoopAdapterStore {
     std::vector<LoopLoraPair> coda_loras;
     // Single-pass PEFT LoRAs (--lora): [n_layers][kCount]
     std::vector<LoopLoraPair> single_pass_loras;
+#ifdef STRATA_LORA_W8_CUDA
+    struct LoopLoraPairBf16 {
+        const __nv_bfloat16* a = nullptr;      ///< device [rank, in_dim] BF16 row-major
+        const __nv_bfloat16* b_eff = nullptr;  ///< device [out_dim, rank] BF16 row-major (UNTRANSPOSED)
+        int in_dim = 0;
+        int out_dim = 0;
+        int rank = 0;
+        bool valid() const { return a != nullptr && b_eff != nullptr && rank > 0; }
+    };
+    std::vector<LoopLoraPairBf16> single_pass_bf16;
+    std::vector<uint8_t> merged_mask;
+    std::vector<const void*> merged_ptrs;
+    bool stage_prepared = false;
+    int64_t prepared_lb = -1;
+    int64_t prepared_le = -1;
+    bool fast_bf16 = false;
+    int online_hooks = 0;
+    size_t vram_bytes = 0;
+#endif
 
     // Fixed scratch buffers (zero token-path allocs, CUDA-Graph safe)
     float* d_lora_tmp = nullptr;     // [kChunkTok, kMaxRank]
@@ -325,6 +349,17 @@ struct LoopAdapterStore {
         core_loras.clear();
         coda_loras.clear();
         single_pass_loras.clear();
+#ifdef STRATA_LORA_W8_CUDA
+        single_pass_bf16.clear();
+        merged_mask.clear();
+        merged_ptrs.clear();
+        stage_prepared = false;
+        prepared_lb = -1;
+        prepared_le = -1;
+        fast_bf16 = false;
+        online_hooks = 0;
+        vram_bytes = 0;
+#endif
         d_lora_tmp = nullptr;
         d_sh_lora_tmp = nullptr;
         d_f16_tmp = nullptr;
@@ -552,6 +587,860 @@ __global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const floa
     for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
     y[(size_t) t * (size_t) y_ld + (size_t) o] += acc;
 }
+
+#ifdef STRATA_LORA_W8_CUDA
+// ======================== WAVE 8 ZERO-TAX LORA KERNELS ========================
+// Opt-in switches (default 0 = byte-identical legacy path):
+//   STRATA_LORA_STATIC_MERGE_Q8=1 : in-place post-load GPU merge into Q8_0 weights
+//   STRATA_LORA_FAST_BF16=1       : stage-sharded BF16 online LoRA (untransposed B[out,r], coalesced/MMA)
+
+static peft_lora::PeftLoraBundle g_host_lora_bundle;
+static bool g_host_bundle_loaded = false;
+static int g_dev_cc_cache[kMaxDevices] = {0};
+
+static int device_cc_for(int dev) {
+    if (dev < 0 || dev >= kMaxDevices) return 0;
+    int cc = g_dev_cc_cache[dev];
+    if (cc != 0) return cc;
+    int maj = 0, min = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+        cc = maj * 10 + min;
+        g_dev_cc_cache[dev] = cc;
+    }
+    return cc;
+}
+
+__device__ __forceinline__ uint32_t f32x2_to_bf16x2_u32(float lo, float hi) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    uint32_t u = 0;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+__device__ __forceinline__ float2 bf16x2_u32_to_f32x2(uint32_t u) {
+    __nv_bfloat162 v;
+    memcpy(&v, &u, sizeof(v));
+    return __bfloat1622float2(v);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void mma_m16n8k16_bf16_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
+// Option A2/A3 Static In-Place Post-Load GPU Q8_0 Merge Kernel:
+//   W_new[o, k] = W_old[o, k] + sum_r B_eff[o, r] * A[r, k]  (in FP32)
+//   Recomputes fresh block scale d' = amax(|W_new|) / 127.0f per 32-element Q8_0 block (Carbon #580 Q1 rule).
+//   When bf16_src != nullptr (attn_k / attn_v served as Q8_0 from BF16, #4741), reads exact BF16 directly before
+//   quantizing once to Q8_0 (zero double-quant) and updates bf16_mut if provided.
+// Launch: grid(out_dim), block(256)  (8 warps/CTA, 1 warp per 32-elem Q8_0 block)
+__global__ void lora_static_merge_q8_kernel(uint8_t* __restrict__ q8_data,
+                                            uint16_t* __restrict__ bf16_mut,
+                                            const uint16_t* __restrict__ bf16_src,
+                                            const float* __restrict__ a,
+                                            const float* __restrict__ b_eff,
+                                            int in_dim, int out_dim, int rank) {
+    const int o = blockIdx.x;
+    if (o >= out_dim) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float s_b[kMaxRank];
+    for (int r = tid; r < rank; r += 256) {
+        s_b[r] = b_eff[(size_t) o * (size_t) rank + (size_t) r];
+    }
+    __syncthreads();
+
+    const int n_blocks = in_dim >> 5;
+    uint8_t* row_q8 = q8_data + (size_t) o * (size_t) n_blocks * 34u;
+    for (int b = warp; b < n_blocks; b += 8) {
+        const int k = (b << 5) + lane;
+        float delta = 0.0f;
+        for (int r = 0; r < rank; ++r) {
+            delta = fmaf(s_b[r], a[(size_t) r * (size_t) in_dim + (size_t) k], delta);
+        }
+        uint8_t* blk = row_q8 + (size_t) b * 34u;
+        float w0 = 0.0f;
+        if (bf16_src != nullptr) {
+            const uint32_t u = (uint32_t) bf16_src[(size_t) o * (size_t) in_dim + (size_t) k] << 16;
+            w0 = __uint_as_float(u);
+        } else {
+            float d0 = 0.0f;
+            if (lane == 0) {
+                __half dh;
+                memcpy(&dh, blk, 2);
+                d0 = __half2float(dh);
+            }
+            d0 = __shfl_sync(0xFFFFFFFFu, d0, 0);
+            const int8_t q0 = static_cast<int8_t>(blk[2 + lane]);
+            w0 = d0 * static_cast<float>(q0);
+        }
+        float w_new = w0 + delta;
+        if (!isfinite(w_new)) w_new = 0.0f;
+
+        float amax = fabsf(w_new);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        }
+        const float d_new = fminf(amax * (1.0f / 127.0f), 65504.0f);
+        const __half d_h = __float2half_rn(d_new);
+        const float d_stored = __half2float(d_h);
+        const float id = (d_stored > 0.0f) ? (1.0f / d_stored) : 0.0f;
+        int qi = __float2int_rn(w_new * id);
+        if (qi > 127) qi = 127;
+        else if (qi < -127) qi = -127;
+        blk[2 + lane] = static_cast<uint8_t>(static_cast<int8_t>(qi));
+        if (lane == 0) memcpy(blk, &d_h, 2);
+
+        if (bf16_mut != nullptr) {
+            const __nv_bfloat16 bv = __float2bfloat16_rn(w_new);
+            uint16_t bits = 0;
+            memcpy(&bits, &bv, 2);
+            bf16_mut[(size_t) o * (size_t) in_dim + (size_t) k] = bits;
+        }
+    }
+}
+
+struct LoraGroupA {
+    const __nv_bfloat16 *a0, *a1, *a2;
+    float *tmp0, *tmp1, *tmp2;
+    int rank0, rank1, rank2;
+    int r_off1, r_off2, r_total;
+    int tile_off1, tile_off2, tile_total;
+    int n_hooks;
+};
+
+struct LoraGroupB {
+    const __nv_bfloat16 *b0, *b1, *b2;
+    const float *tmp0, *tmp1, *tmp2;
+    float *y0, *y1, *y2;
+    int y_ld0, y_ld1, y_ld2;
+    int out0, out1, out2;
+    int rank0, rank1, rank2;
+    int block_off1, block_off2, block_total;
+    int n_hooks;
+};
+
+// Fused-Group A projection for M <= 8 (decode c=1..8):
+//   Computes Tmp_h[t, r] = sum_k X[t, k] * A_h[r, k] across 1..3 hooks sharing X, reading A via 128-bit LDG.128
+//   once across all M_UNROLL tokens in registers (0 local spills).
+// Launch: grid(grp.r_off[n_hooks]), block(256)
+template <bool XIsF16, int M_UNROLL>
+__global__ void lora_a_bf16_small_m_kernel(const void* __restrict__ x_void, int x_ld,
+                                           LoraGroupA grp, int in_dim, int n_tok) {
+    const int g_r = blockIdx.x;
+    const __nv_bfloat16* a_mat = grp.a0;
+    float* tmp_out = grp.tmp0;
+    int rank_h = grp.rank0;
+    int r = g_r;
+    if (grp.n_hooks > 1 && g_r >= grp.r_off1) {
+        if (grp.n_hooks > 2 && g_r >= grp.r_off2) {
+            a_mat = grp.a2; tmp_out = grp.tmp2; rank_h = grp.rank2; r = g_r - grp.r_off2;
+        } else {
+            a_mat = grp.a1; tmp_out = grp.tmp1; rank_h = grp.rank1; r = g_r - grp.r_off1;
+        }
+    }
+    if (r >= rank_h) return;
+
+    const int m0 = blockIdx.y * M_UNROLL;
+    const int m_rem = n_tok - m0;
+    if (m_rem <= 0) return;
+
+    const __nv_bfloat16* ar = a_mat + (size_t) r * (size_t) in_dim;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    float acc[M_UNROLL];
+    #pragma unroll
+    for (int t = 0; t < M_UNROLL; ++t) acc[t] = 0.0f;
+
+    const bool a_vec_ok = (((uintptr_t) ar & 15u) == 0u) && ((in_dim & 7) == 0);
+    if (a_vec_ok) {
+        const bool x_vec_ok = XIsF16
+            ? ((((uintptr_t) x_void & 15u) == 0u) && ((x_ld & 7) == 0))
+            : ((((uintptr_t) x_void & 15u) == 0u) && ((x_ld & 3) == 0));
+        for (int k = tid * 8; k < in_dim; k += 256 * 8) {
+            const uint4 av = *reinterpret_cast<const uint4*>(ar + k);
+            const float2 a01 = bf16x2_u32_to_f32x2(av.x);
+            const float2 a23 = bf16x2_u32_to_f32x2(av.y);
+            const float2 a45 = bf16x2_u32_to_f32x2(av.z);
+            const float2 a67 = bf16x2_u32_to_f32x2(av.w);
+
+            #pragma unroll
+            for (int t = 0; t < M_UNROLL; ++t) {
+                if (t < m_rem) {
+                    const int tm = m0 + t;
+                    if constexpr (XIsF16) {
+                        const uint16_t* xr = static_cast<const uint16_t*>(x_void) + (size_t) tm * (size_t) x_ld + k;
+                        if (x_vec_ok) {
+                            const uint4 xv = *reinterpret_cast<const uint4*>(xr);
+                            __half2 h0, h1, h2, h3;
+                            memcpy(&h0, &xv.x, 4); memcpy(&h1, &xv.y, 4);
+                            memcpy(&h2, &xv.z, 4); memcpy(&h3, &xv.w, 4);
+                            const float2 x01 = __half22float2(h0);
+                            const float2 x23 = __half22float2(h1);
+                            const float2 x45 = __half22float2(h2);
+                            const float2 x67 = __half22float2(h3);
+                            acc[t] = fmaf(x01.x, a01.x, fmaf(x01.y, a01.y,
+                                     fmaf(x23.x, a23.x, fmaf(x23.y, a23.y,
+                                     fmaf(x45.x, a45.x, fmaf(x45.y, a45.y,
+                                     fmaf(x67.x, a67.x, fmaf(x67.y, a67.y, acc[t]))))))));
+                        } else {
+                            acc[t] = fmaf(__half2float(*reinterpret_cast<const __half*>(xr + 0)), a01.x,
+                                     fmaf(__half2float(*reinterpret_cast<const __half*>(xr + 1)), a01.y,
+                                     fmaf(__half2float(*reinterpret_cast<const __half*>(xr + 2)), a23.x,
+                                     fmaf(__half2float(*reinterpret_cast<const __half*>(xr + 3)), a23.y,
+                                     fmaf(__half2float(*reinterpret_cast<const __half*>(xr + 4)), a45.x,
+                                     fmaf(__half2float(*reinterpret_cast<const __half*>(xr + 5)), a45.y,
+                                     fmaf(__half2float(*reinterpret_cast<const __half*>(xr + 6)), a67.x,
+                                     fmaf(__half2float(*reinterpret_cast<const __half*>(xr + 7)), a67.y, acc[t]))))))));
+                        }
+                    } else {
+                        const float* xr = static_cast<const float*>(x_void) + (size_t) tm * (size_t) x_ld + k;
+                        if (x_vec_ok) {
+                            const float4 x0 = *reinterpret_cast<const float4*>(xr);
+                            const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
+                            acc[t] = fmaf(x0.x, a01.x, fmaf(x0.y, a01.y,
+                                     fmaf(x0.z, a23.x, fmaf(x0.w, a23.y,
+                                     fmaf(x1.x, a45.x, fmaf(x1.y, a45.y,
+                                     fmaf(x1.z, a67.x, fmaf(x1.w, a67.y, acc[t]))))))));
+                        } else {
+                            acc[t] = fmaf(xr[0], a01.x, fmaf(xr[1], a01.y,
+                                     fmaf(xr[2], a23.x, fmaf(xr[3], a23.y,
+                                     fmaf(xr[4], a45.x, fmaf(xr[5], a45.y,
+                                     fmaf(xr[6], a67.x, fmaf(xr[7], a67.y, acc[t]))))))));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for (int k = tid; k < in_dim; k += 256) {
+            const float av = __bfloat162float(ar[k]);
+            #pragma unroll
+            for (int t = 0; t < M_UNROLL; ++t) {
+                if (t < m_rem) {
+                    const int tm = m0 + t;
+                    if constexpr (XIsF16) {
+                        const uint16_t* xr = static_cast<const uint16_t*>(x_void) + (size_t) tm * (size_t) x_ld;
+                        acc[t] = fmaf(__half2float(*reinterpret_cast<const __half*>(xr + k)), av, acc[t]);
+                    } else {
+                        const float* xr = static_cast<const float*>(x_void) + (size_t) tm * (size_t) x_ld;
+                        acc[t] = fmaf(xr[k], av, acc[t]);
+                    }
+                }
+            }
+        }
+    }
+
+    __shared__ float smem[8][M_UNROLL];
+    #pragma unroll
+    for (int t = 0; t < M_UNROLL; ++t) {
+        const float ws = warp_sum_f(acc[t]);
+        if (lane == 0) smem[warp][t] = ws;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        #pragma unroll
+        for (int t = 0; t < M_UNROLL; ++t) {
+            if (t < m_rem) {
+                const float v = (lane < 8) ? smem[lane][t] : 0.0f;
+                const float tot = warp_sum_f(v);
+                if (lane == 0) tmp_out[(size_t) (m0 + t) * (size_t) rank_h + (size_t) r] = tot;
+            }
+        }
+    }
+}
+
+// Fused-Group A projection for M >= 9 using native sm_80+ Tensor Core mma.m16n8k16.f32.bf16.bf16.f32:
+//   Tile: BM=16 tokens, BN=16 ranks, BK=64 (4 warps = 128 threads: 2 along N x 2 splitting K -> 0 atomics).
+//   Stride-36 uint32 SMEM -> 0 bank conflicts on mma fragment reads.
+// Launch: grid(grp.tile_off[n_hooks], (n_tok + 15) / 16), block(128)
+template <bool XIsF16>
+__global__ void lora_a_bf16_mma_kernel(const void* __restrict__ x_void, int x_ld,
+                                       LoraGroupA grp, int in_dim, int n_tok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int bx = blockIdx.x;
+    const __nv_bfloat16* a_mat = grp.a0;
+    float* tmp_out = grp.tmp0;
+    int rank_h = grp.rank0;
+    int r_base = bx * 16;
+    if (grp.n_hooks > 1 && bx >= grp.tile_off1) {
+        if (grp.n_hooks > 2 && bx >= grp.tile_off2) {
+            a_mat = grp.a2; tmp_out = grp.tmp2; rank_h = grp.rank2; r_base = (bx - grp.tile_off2) * 16;
+        } else {
+            a_mat = grp.a1; tmp_out = grp.tmp1; rank_h = grp.rank1; r_base = (bx - grp.tile_off1) * 16;
+        }
+    }
+    const int m_base = blockIdx.y * 16;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int warp_n = warp & 1;
+    const int warp_k = warp >> 1;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    // 16 rows x 64 bf16 (32 uint32), stride 36 uint32 -> 4*g + t mod 32 = 32 distinct banks (0 conflicts)
+    __shared__ uint32_t s_x[16][36];
+    __shared__ uint32_t s_a[16][36];
+    __shared__ float s_red[16][16];
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    const int ld_row = tid >> 3;     // 0..15
+    const int ld_col8 = tid & 7;     // 0..7 (8 elems = 4 uint32 per thread)
+    const int gm = m_base + ld_row;
+    const int gr = r_base + ld_row;
+    const bool m_ok = (gm < n_tok);
+    const bool r_ok = (gr < rank_h);
+    const bool a_vec_ok = (((uintptr_t) a_mat & 15u) == 0u) && ((in_dim & 7) == 0);
+    const bool x_vec_ok = XIsF16
+        ? ((((uintptr_t) x_void & 15u) == 0u) && ((x_ld & 7) == 0))
+        : ((((uintptr_t) x_void & 15u) == 0u) && ((x_ld & 3) == 0));
+
+    for (int k0 = 0; k0 < in_dim; k0 += 64) {
+        const int gk = k0 + ld_col8 * 8;
+        // Load s_x[ld_row][ld_col8*4 + 0..3]
+        uint32_t xv0 = 0u, xv1 = 0u, xv2 = 0u, xv3 = 0u;
+        if (m_ok && gk < in_dim) {
+            if constexpr (XIsF16) {
+                const uint16_t* xr = static_cast<const uint16_t*>(x_void) + (size_t) gm * (size_t) x_ld + gk;
+                if (x_vec_ok && gk + 7 < in_dim) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(xr);
+                    __half2 h0, h1, h2, h3;
+                    memcpy(&h0, &raw.x, 4); memcpy(&h1, &raw.y, 4);
+                    memcpy(&h2, &raw.z, 4); memcpy(&h3, &raw.w, 4);
+                    const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+                    const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
+                    xv0 = f32x2_to_bf16x2_u32(f0.x, f0.y);
+                    xv1 = f32x2_to_bf16x2_u32(f1.x, f1.y);
+                    xv2 = f32x2_to_bf16x2_u32(f2.x, f2.y);
+                    xv3 = f32x2_to_bf16x2_u32(f3.x, f3.y);
+                } else {
+                    auto rd = [&](int off) -> float {
+                        return (gk + off < in_dim) ? __half2float(*reinterpret_cast<const __half*>(xr + off)) : 0.0f;
+                    };
+                    xv0 = f32x2_to_bf16x2_u32(rd(0), rd(1));
+                    xv1 = f32x2_to_bf16x2_u32(rd(2), rd(3));
+                    xv2 = f32x2_to_bf16x2_u32(rd(4), rd(5));
+                    xv3 = f32x2_to_bf16x2_u32(rd(6), rd(7));
+                }
+            } else {
+                const float* xr = static_cast<const float*>(x_void) + (size_t) gm * (size_t) x_ld + gk;
+                if (x_vec_ok && gk + 7 < in_dim) {
+                    const float4 f0 = *reinterpret_cast<const float4*>(xr);
+                    const float4 f1 = *reinterpret_cast<const float4*>(xr + 4);
+                    xv0 = f32x2_to_bf16x2_u32(f0.x, f0.y);
+                    xv1 = f32x2_to_bf16x2_u32(f0.z, f0.w);
+                    xv2 = f32x2_to_bf16x2_u32(f1.x, f1.y);
+                    xv3 = f32x2_to_bf16x2_u32(f1.z, f1.w);
+                } else {
+                    auto rd = [&](int off) -> float { return (gk + off < in_dim) ? xr[off] : 0.0f; };
+                    xv0 = f32x2_to_bf16x2_u32(rd(0), rd(1));
+                    xv1 = f32x2_to_bf16x2_u32(rd(2), rd(3));
+                    xv2 = f32x2_to_bf16x2_u32(rd(4), rd(5));
+                    xv3 = f32x2_to_bf16x2_u32(rd(6), rd(7));
+                }
+            }
+        }
+        s_x[ld_row][ld_col8 * 4 + 0] = xv0;
+        s_x[ld_row][ld_col8 * 4 + 1] = xv1;
+        s_x[ld_row][ld_col8 * 4 + 2] = xv2;
+        s_x[ld_row][ld_col8 * 4 + 3] = xv3;
+
+        // Load s_a[ld_row][ld_col8*4 + 0..3]
+        uint32_t av0 = 0u, av1 = 0u, av2 = 0u, av3 = 0u;
+        if (r_ok && gk < in_dim) {
+            const __nv_bfloat16* ar = a_mat + (size_t) gr * (size_t) in_dim + gk;
+            if (a_vec_ok && gk + 7 < in_dim) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(ar);
+                av0 = raw.x; av1 = raw.y; av2 = raw.z; av3 = raw.w;
+            } else {
+                auto rd_a = [&](int off) -> float {
+                    return (gk + off < in_dim) ? __bfloat162float(ar[off]) : 0.0f;
+                };
+                av0 = f32x2_to_bf16x2_u32(rd_a(0), rd_a(1));
+                av1 = f32x2_to_bf16x2_u32(rd_a(2), rd_a(3));
+                av2 = f32x2_to_bf16x2_u32(rd_a(4), rd_a(5));
+                av3 = f32x2_to_bf16x2_u32(rd_a(6), rd_a(7));
+            }
+        }
+        s_a[ld_row][ld_col8 * 4 + 0] = av0;
+        s_a[ld_row][ld_col8 * 4 + 1] = av1;
+        s_a[ld_row][ld_col8 * 4 + 2] = av2;
+        s_a[ld_row][ld_col8 * 4 + 3] = av3;
+
+        __syncthreads();
+
+        const int k_half = warp_k * 16;  // 0 or 16 uint32 (= 0 or 32 bf16)
+        const int n_row = warp_n * 8 + g;
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int ko = k_half + ks * 8;
+            const uint32_t a0 = s_x[g][ko + t];
+            const uint32_t a1 = s_x[g + 8][ko + t];
+            const uint32_t a2 = s_x[g][ko + t + 4];
+            const uint32_t a3 = s_x[g + 8][ko + t + 4];
+            const uint32_t b0 = s_a[n_row][ko + t];
+            const uint32_t b1 = s_a[n_row][ko + t + 4];
+            mma_m16n8k16_bf16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+        }
+
+        __syncthreads();
+    }
+
+    const int nc0 = warp_n * 8 + t * 2;
+    if (warp_k == 1) {
+        s_red[g][nc0]         = d0;
+        s_red[g][nc0 + 1]     = d1;
+        s_red[g + 8][nc0]     = d2;
+        s_red[g + 8][nc0 + 1] = d3;
+    }
+    __syncthreads();
+    if (warp_k == 0) {
+        d0 += s_red[g][nc0];
+        d1 += s_red[g][nc0 + 1];
+        d2 += s_red[g + 8][nc0];
+        d3 += s_red[g + 8][nc0 + 1];
+        const int c0 = r_base + nc0;
+        const int r0 = m_base + g;
+        const int r1 = m_base + g + 8;
+        if (r0 < n_tok) {
+            if (c0 < rank_h)     tmp_out[(size_t) r0 * (size_t) rank_h + (size_t) c0]     = d0;
+            if (c0 + 1 < rank_h) tmp_out[(size_t) r0 * (size_t) rank_h + (size_t) c0 + 1] = d1;
+        }
+        if (r1 < n_tok) {
+            if (c0 < rank_h)     tmp_out[(size_t) r1 * (size_t) rank_h + (size_t) c0]     = d2;
+            if (c0 + 1 < rank_h) tmp_out[(size_t) r1 * (size_t) rank_h + (size_t) c0 + 1] = d3;
+        }
+    }
+#else
+    (void) x_void; (void) x_ld; (void) grp; (void) in_dim; (void) n_tok;
+#endif
+}
+
+// Carbon #580 Fix #2 (M <= 8, rank == 32):
+//   UNTRANSPOSED bf16 B[out_dim][32] (64 B/row): 4 lanes/row (row = lane >> 2, k = lane & 3),
+//   issuing 1x LDG.128 at lane*16 bytes = 512 B 100% coalesced per warp + 2x __shfl_xor_sync.
+//   Supports 1..3 fused output hooks in ONE launch; all M_UNROLL accumulators in pure registers (0 spills).
+// Launch: grid(grp.block_off[n_hooks]), block(256)
+template <int M_UNROLL>
+__global__ void lora_b_bf16_r32_small_m_kernel(LoraGroupB grp, int n_tok) {
+    const int bx = blockIdx.x;
+    const __nv_bfloat16* b_mat = grp.b0;
+    const float* tmp_h = grp.tmp0;
+    float* y_h = grp.y0;
+    int y_ld = grp.y_ld0;
+    int out_dim = grp.out0;
+    int o_base = bx * 64;
+    if (grp.n_hooks > 1 && bx >= grp.block_off1) {
+        if (grp.n_hooks > 2 && bx >= grp.block_off2) {
+            b_mat = grp.b2; tmp_h = grp.tmp2; y_h = grp.y2; y_ld = grp.y_ld2; out_dim = grp.out2;
+            o_base = (bx - grp.block_off2) * 64;
+        } else {
+            b_mat = grp.b1; tmp_h = grp.tmp1; y_h = grp.y1; y_ld = grp.y_ld1; out_dim = grp.out1;
+            o_base = (bx - grp.block_off1) * 64;
+        }
+    }
+
+    const int tid = threadIdx.x;
+    __shared__ float s_tmp[M_UNROLL][32];
+    for (int i = tid; i < n_tok * 32; i += 256) {
+        s_tmp[i >> 5][i & 31] = tmp_h[i];
+    }
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row_in_warp = lane >> 2;   // 0..7
+    const int k_quarter = lane & 3;      // 0..3 -> 8 bf16 = 16 B
+    const int k_base = k_quarter << 3;   // 0, 8, 16, 24
+    const int o = o_base + (warp << 3) + row_in_warp;
+
+    uint4 b_raw = {0u, 0u, 0u, 0u};
+    if (o < out_dim) {
+        b_raw = *reinterpret_cast<const uint4*>(b_mat + (size_t) o * 32u + (size_t) k_base);
+    }
+    const float2 b01 = bf16x2_u32_to_f32x2(b_raw.x);
+    const float2 b23 = bf16x2_u32_to_f32x2(b_raw.y);
+    const float2 b45 = bf16x2_u32_to_f32x2(b_raw.z);
+    const float2 b67 = bf16x2_u32_to_f32x2(b_raw.w);
+
+    float acc[M_UNROLL];
+    #pragma unroll
+    for (int t = 0; t < M_UNROLL; ++t) {
+        if (t < n_tok) {
+            const float4 t0 = *reinterpret_cast<const float4*>(&s_tmp[t][k_base]);
+            const float4 t1 = *reinterpret_cast<const float4*>(&s_tmp[t][k_base + 4]);
+            acc[t] = fmaf(t0.x, b01.x, fmaf(t0.y, b01.y,
+                     fmaf(t0.z, b23.x, fmaf(t0.w, b23.y,
+                     fmaf(t1.x, b45.x, fmaf(t1.y, b45.y,
+                     fmaf(t1.z, b67.x, t1.w * b67.y)))))));
+        } else {
+            acc[t] = 0.0f;
+        }
+    }
+    // Uniform warp-wide quarter-warp reduction (all 32 lanes participate -> 0 divergence!)
+    #pragma unroll
+    for (int t = 0; t < M_UNROLL; ++t) {
+        acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], 1);
+        acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], 2);
+    }
+    if (k_quarter == 0 && o < out_dim) {
+        #pragma unroll
+        for (int t = 0; t < M_UNROLL; ++t) {
+            if (t < n_tok) {
+                y_h[(size_t) t * (size_t) y_ld + (size_t) o] += acc[t];
+            }
+        }
+    }
+}
+
+// Carbon #580 Fix #2 (M >= 9, rank % 16 == 0, sm_80+):
+//   Native mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 directly on UNTRANSPOSED bf16 B[out_dim][rank]!
+//   Tile: BM=32 tokens (2 MMA M-tiles/warp for 2x weight reuse), BN=64 out_dim (8 warps x 8 cols), BK=16.
+//   Stride-9 uint32 SMEM -> 0 bank conflicts.
+// Launch: grid(grp.block_off[n_hooks], (n_tok + 31) / 32), block(256)
+__global__ void lora_b_bf16_mma_add_kernel(LoraGroupB grp, int n_tok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int bx = blockIdx.x;
+    const __nv_bfloat16* b_mat = grp.b0;
+    const float* tmp_h = grp.tmp0;
+    float* y_h = grp.y0;
+    int y_ld = grp.y_ld0;
+    int out_dim = grp.out0;
+    int rank = grp.rank0;
+    int o_base = bx * 64;
+    if (grp.n_hooks > 1 && bx >= grp.block_off1) {
+        if (grp.n_hooks > 2 && bx >= grp.block_off2) {
+            b_mat = grp.b2; tmp_h = grp.tmp2; y_h = grp.y2; y_ld = grp.y_ld2; out_dim = grp.out2; rank = grp.rank2;
+            o_base = (bx - grp.block_off2) * 64;
+        } else {
+            b_mat = grp.b1; tmp_h = grp.tmp1; y_h = grp.y1; y_ld = grp.y_ld1; out_dim = grp.out1; rank = grp.rank1;
+            o_base = (bx - grp.block_off1) * 64;
+        }
+    }
+    const int m_base = blockIdx.y * 32;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+
+    __shared__ uint32_t s_tmp[32][9];
+    __shared__ uint32_t s_b[64][9];
+
+    float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+    float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
+
+    const int tm = tid >> 3;           // 0..31 (32 rows of s_tmp)
+    const int tk = tid & 7;            // 0..7  (8 uint32 = 16 bf16)
+    const int br = tid >> 2;           // 0..63 (64 rows of s_b)
+    const int bk = (tid & 3) * 2;      // 0, 2, 4, 6 (2 uint32 = 4 bf16 = 8 B)
+
+    for (int k0 = 0; k0 < rank; k0 += 16) {
+        if (m_base + tm < n_tok) {
+            const float2 v = *reinterpret_cast<const float2*>(tmp_h + (size_t) (m_base + tm) * (size_t) rank + k0 + tk * 2);
+            s_tmp[tm][tk] = f32x2_to_bf16x2_u32(v.x, v.y);
+        } else {
+            s_tmp[tm][tk] = 0u;
+        }
+        if (o_base + br < out_dim) {
+            const uint2 v = *reinterpret_cast<const uint2*>(b_mat + (size_t) (o_base + br) * (size_t) rank + k0 + bk * 2);
+            s_b[br][bk]     = v.x;
+            s_b[br][bk + 1] = v.y;
+        } else {
+            s_b[br][bk]     = 0u;
+            s_b[br][bk + 1] = 0u;
+        }
+        __syncthreads();
+
+        const uint32_t b0 = s_b[warp * 8 + g][t];
+        const uint32_t b1 = s_b[warp * 8 + g][t + 4];
+        // Tile 0: m_base + [0..15]
+        {
+            const uint32_t a0 = s_tmp[g][t];
+            const uint32_t a1 = s_tmp[g + 8][t];
+            const uint32_t a2 = s_tmp[g][t + 4];
+            const uint32_t a3 = s_tmp[g + 8][t + 4];
+            mma_m16n8k16_bf16_f32(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0, b1);
+        }
+        // Tile 1: m_base + [16..31]
+        {
+            const uint32_t a0 = s_tmp[16 + g][t];
+            const uint32_t a1 = s_tmp[24 + g][t];
+            const uint32_t a2 = s_tmp[16 + g][t + 4];
+            const uint32_t a3 = s_tmp[24 + g][t + 4];
+            mma_m16n8k16_bf16_f32(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b0, b1);
+        }
+        __syncthreads();
+    }
+
+    const int o0 = o_base + warp * 8 + t * 2;
+    const bool o0_ok = (o0 < out_dim);
+    const bool o1_ok = (o0 + 1 < out_dim);
+    const int r0 = m_base + g;
+    const int r1 = m_base + g + 8;
+    const int r2 = m_base + 16 + g;
+    const int r3 = m_base + 24 + g;
+    if (r0 < n_tok) {
+        if (o0_ok) y_h[(size_t) r0 * (size_t) y_ld + (size_t) o0]     += d0_0;
+        if (o1_ok) y_h[(size_t) r0 * (size_t) y_ld + (size_t) o0 + 1] += d0_1;
+    }
+    if (r1 < n_tok) {
+        if (o0_ok) y_h[(size_t) r1 * (size_t) y_ld + (size_t) o0]     += d0_2;
+        if (o1_ok) y_h[(size_t) r1 * (size_t) y_ld + (size_t) o0 + 1] += d0_3;
+    }
+    if (r2 < n_tok) {
+        if (o0_ok) y_h[(size_t) r2 * (size_t) y_ld + (size_t) o0]     += d1_0;
+        if (o1_ok) y_h[(size_t) r2 * (size_t) y_ld + (size_t) o0 + 1] += d1_1;
+    }
+    if (r3 < n_tok) {
+        if (o0_ok) y_h[(size_t) r3 * (size_t) y_ld + (size_t) o0]     += d1_2;
+        if (o1_ok) y_h[(size_t) r3 * (size_t) y_ld + (size_t) o0 + 1] += d1_3;
+    }
+#else
+    (void) grp; (void) n_tok;
+#endif
+}
+
+// Generic BF16 B fallback (arbitrary rank != 32 at M <= 8, rank % 16 != 0, or < sm_80)
+// Launch: grid(grp.block_off[n_hooks], n_tok), block(256)
+__global__ void lora_b_bf16_generic_add_kernel(LoraGroupB grp, int n_tok) {
+    const int bx = blockIdx.x;
+    const int tok = blockIdx.y;
+    if (tok >= n_tok) return;
+    const __nv_bfloat16* b_mat = grp.b0;
+    const float* tmp_h = grp.tmp0;
+    float* y_h = grp.y0;
+    int y_ld = grp.y_ld0;
+    int out_dim = grp.out0;
+    int rank = grp.rank0;
+    int o_base = bx * 64;
+    if (grp.n_hooks > 1 && bx >= grp.block_off1) {
+        if (grp.n_hooks > 2 && bx >= grp.block_off2) {
+            b_mat = grp.b2; tmp_h = grp.tmp2; y_h = grp.y2; y_ld = grp.y_ld2; out_dim = grp.out2; rank = grp.rank2;
+            o_base = (bx - grp.block_off2) * 64;
+        } else {
+            b_mat = grp.b1; tmp_h = grp.tmp1; y_h = grp.y1; y_ld = grp.y_ld1; out_dim = grp.out1; rank = grp.rank1;
+            o_base = (bx - grp.block_off1) * 64;
+        }
+    }
+    const float* tr = tmp_h + (size_t) tok * (size_t) rank;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row_in_warp = lane >> 2;
+    const int k_quarter = lane & 3;
+    const int o = o_base + (warp << 3) + row_in_warp;
+
+    float acc = 0.0f;
+    if (o < out_dim) {
+        const __nv_bfloat16* br = b_mat + (size_t) o * (size_t) rank;
+        for (int r = k_quarter; r < rank; r += 4) {
+            acc = fmaf(tr[r], __bfloat162float(br[r]), acc);
+        }
+    }
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    if (k_quarter == 0 && o < out_dim) {
+        y_h[(size_t) tok * (size_t) y_ld + (size_t) o] += acc;
+    }
+}
+
+template <bool XIsF16>
+static void launch_lora_a_bf16_group(const void* x, int x_ld, const LoraGroupA& grp, int in_dim,
+                                     int n_tok, int dev, cudaStream_t cs) {
+    if (grp.n_hooks <= 0 || n_tok <= 0) return;
+    if (n_tok <= 1) {
+        lora_a_bf16_small_m_kernel<XIsF16, 1><<<dim3((unsigned) grp.r_total, 1u), 256, 0, cs>>>(
+            x, x_ld, grp, in_dim, n_tok);
+    } else if (n_tok <= 4) {
+        lora_a_bf16_small_m_kernel<XIsF16, 4><<<dim3((unsigned) grp.r_total, 1u), 256, 0, cs>>>(
+            x, x_ld, grp, in_dim, n_tok);
+    } else if (n_tok <= 64 || device_cc_for(dev) < 80 || in_dim < 16) {
+        const dim3 grid((unsigned) grp.r_total, (unsigned) ((n_tok + 7) / 8));
+        lora_a_bf16_small_m_kernel<XIsF16, 8><<<grid, 256, 0, cs>>>(x, x_ld, grp, in_dim, n_tok);
+    } else {
+        const dim3 grid((unsigned) grp.tile_total, (unsigned) ((n_tok + 15) / 16));
+        lora_a_bf16_mma_kernel<XIsF16><<<grid, 128, 0, cs>>>(x, x_ld, grp, in_dim, n_tok);
+    }
+}
+
+static void launch_lora_b_bf16_group(const LoraGroupB& grp, int n_tok, int dev, cudaStream_t cs) {
+    if (grp.n_hooks <= 0 || n_tok <= 0) return;
+    bool all_r32 = (grp.rank0 == 32);
+    bool all_r_mult16 = ((grp.rank0 & 15) == 0);
+    if (grp.n_hooks > 1) {
+        if (grp.rank1 != 32) all_r32 = false;
+        if ((grp.rank1 & 15) != 0) all_r_mult16 = false;
+    }
+    if (grp.n_hooks > 2) {
+        if (grp.rank2 != 32) all_r32 = false;
+        if ((grp.rank2 & 15) != 0) all_r_mult16 = false;
+    }
+    if (n_tok <= 8 && all_r32) {
+        if (n_tok <= 1) {
+            lora_b_bf16_r32_small_m_kernel<1><<<dim3((unsigned) grp.block_total), 256, 0, cs>>>(grp, n_tok);
+        } else if (n_tok <= 4) {
+            lora_b_bf16_r32_small_m_kernel<4><<<dim3((unsigned) grp.block_total), 256, 0, cs>>>(grp, n_tok);
+        } else {
+            lora_b_bf16_r32_small_m_kernel<8><<<dim3((unsigned) grp.block_total), 256, 0, cs>>>(grp, n_tok);
+        }
+    } else if (n_tok >= 9 && all_r_mult16 && device_cc_for(dev) >= 80) {
+        const dim3 grid((unsigned) grp.block_total, (unsigned) ((n_tok + 31) / 32));
+        lora_b_bf16_mma_add_kernel<<<grid, 256, 0, cs>>>(grp, n_tok);
+    } else {
+        const dim3 grid((unsigned) grp.block_total, (unsigned) n_tok);
+        lora_b_bf16_generic_add_kernel<<<grid, 256, 0, cs>>>(grp, n_tok);
+    }
+}
+
+static __nv_bfloat16* upload_f32_as_bf16(LoopAdapterStore& st, const std::vector<float>& v, std::string& err) {
+    std::vector<uint16_t> h_bf16(v.size());
+    for (size_t i = 0; i < v.size(); ++i) h_bf16[i] = bf16_from_f32(v[i]);
+    const size_t bytes = h_bf16.size() * sizeof(uint16_t);
+    void* p = st.alloc_dev(bytes, err);
+    if (!p) return nullptr;
+    const cudaError_t e = cudaMemcpy(p, h_bf16.data(), bytes, cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) {
+        err = std::string("loop_adapter: bf16 cudaMemcpy failed: ") + cudaGetErrorString(e);
+        return nullptr;
+    }
+    st.vram_bytes += bytes;
+    return static_cast<__nv_bfloat16*>(p);
+}
+
+static bool upload_single_pass_stage(LoopAdapterStore& st, int dev, const peft_lora::PeftLoraBundle& bundle,
+                                     int64_t layer_lo, int64_t layer_hi, bool use_bf16,
+                                     const std::vector<uint8_t>* skip_merged, std::string& err) {
+    const std::vector<uint8_t> saved_merged = st.merged_mask;
+    const std::vector<const void*> saved_ptrs = st.merged_ptrs;
+    st.reset();
+    st.device = dev;
+    st.fast_bf16 = use_bf16;
+    st.merged_mask = saved_merged;
+    st.merged_ptrs = saved_ptrs;
+
+    const size_t n_tgt = (size_t) LoopTarget::kCount;
+    const size_t total_slots = (size_t) g_pub.n_layers * n_tgt;
+    st.single_pass_loras.resize(total_slots);
+    if (use_bf16) st.single_pass_bf16.resize(total_slots);
+
+    int online_hooks = 0;
+    bool any_non_sh = false;
+    bool any_sh = false;
+    int max_in_dim = 1;
+    int max_sh_in_dim = 1;
+
+    for (const auto& m : bundle.matrices) {
+        if (m.layer < layer_lo || m.layer >= layer_hi) continue;
+        const size_t idx = (size_t) m.layer * n_tgt + (size_t) m.target;
+        if (skip_merged != nullptr && idx < skip_merged->size() && (*skip_merged)[idx] != 0) continue;
+
+        const bool is_sh =
+            (m.target == LoopTarget::kShGate || m.target == LoopTarget::kShUp || m.target == LoopTarget::kShDown);
+        if (is_sh) any_sh = true;
+        else any_non_sh = true;
+
+        if (use_bf16) {
+            LoopAdapterStore::LoopLoraPairBf16& bf = st.single_pass_bf16[idx];
+            bf.a = upload_f32_as_bf16(st, m.a, err);
+            if (!bf.a) { st.reset(); return false; }
+            bf.b_eff = upload_f32_as_bf16(st, m.b_eff, err);
+            if (!bf.b_eff) { st.reset(); return false; }
+            bf.in_dim = m.in_dim;
+            bf.out_dim = m.out_dim;
+            bf.rank = m.rank;
+            // Mirror non-null sentinel pointers into single_pass_loras so LoopAdapter::lora()/has_lora() stay exact
+            LoopLoraPair& dst = st.single_pass_loras[idx];
+            dst.a = reinterpret_cast<const float*>(bf.a);
+            dst.b_eff = reinterpret_cast<const float*>(bf.b_eff);
+            dst.in_dim = m.in_dim;
+            dst.out_dim = m.out_dim;
+            dst.rank = m.rank;
+        } else {
+            LoopLoraPair& dst = st.single_pass_loras[idx];
+            dst.a = st.upload_f32(m.a, err);
+            if (!dst.a) { st.reset(); return false; }
+            st.vram_bytes += m.a.size() * sizeof(float);
+            dst.b_eff = st.upload_f32(m.b_eff, err);
+            if (!dst.b_eff) { st.reset(); return false; }
+            st.vram_bytes += m.b_eff.size() * sizeof(float);
+            dst.in_dim = m.in_dim;
+            dst.out_dim = m.out_dim;
+            dst.rank = m.rank;
+        }
+        ++online_hooks;
+        if (m.in_dim > max_in_dim) max_in_dim = m.in_dim;
+        if (is_sh && m.in_dim > max_sh_in_dim) max_sh_in_dim = m.in_dim;
+    }
+
+    st.online_hooks = online_hooks;
+    if (online_hooks > 0) {
+        if (use_bf16) {
+            // Contiguous per-slot L2 slabs (3 slots main = 384 KiB, 2 slots sh = 256 KiB; ZERO d_f16_tmp, ZERO cuBLAS!)
+            if (any_non_sh) {
+                const size_t bytes = 3u * (size_t) kChunkTok * (size_t) kMaxRank * sizeof(float);
+                st.d_lora_tmp = static_cast<float*>(st.alloc_dev(bytes, err));
+                if (!st.d_lora_tmp) { st.reset(); return false; }
+                st.vram_bytes += bytes;
+            }
+            if (any_sh) {
+                const size_t bytes = 2u * (size_t) kChunkTok * (size_t) kMaxRank * sizeof(float);
+                st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev(bytes, err));
+                if (!st.d_sh_lora_tmp) { st.reset(); return false; }
+                st.vram_bytes += bytes;
+            }
+        } else {
+            st.max_f16_in_dim = max_in_dim;
+            st.max_sh_f16_in_dim = max_sh_in_dim;
+            const size_t t_bytes = (size_t) kChunkTok * (size_t) kMaxRank * sizeof(float);
+            const size_t f_bytes = (size_t) kChunkTok * (size_t) max_in_dim * sizeof(float);
+            const size_t sf_bytes = (size_t) kChunkTok * (size_t) max_sh_in_dim * sizeof(float);
+            st.d_lora_tmp = static_cast<float*>(st.alloc_dev(t_bytes, err));
+            st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev(t_bytes, err));
+            st.d_f16_tmp = static_cast<float*>(st.alloc_dev(f_bytes, err));
+            st.d_sh_f16_tmp = static_cast<float*>(st.alloc_dev(sf_bytes, err));
+            if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_sh_f16_tmp) {
+                st.reset();
+                return false;
+            }
+            st.vram_bytes += 2u * t_bytes + f_bytes + sf_bytes;
+            if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) st.blas = nullptr;
+            if (cublasCreate(&st.sh_blas) != CUBLAS_STATUS_SUCCESS) st.sh_blas = nullptr;
+        }
+    }
+    st.stage_prepared = true;
+    st.prepared_lb = layer_lo;
+    st.prepared_le = layer_hi;
+    st.ready = true;
+    return true;
+}
+
+static void ensure_single_pass_ready_lazy(LoopAdapterStore& st, int dev) {
+    if (st.ready || !g_host_bundle_loaded || !g_pub.has_single_pass_lora()) return;
+    std::string ignore_err;
+    const bool use_bf16 = loop_lora_fast_bf16_enabled();
+    (void) upload_single_pass_stage(st, dev, g_host_lora_bundle, 0, g_pub.n_layers, use_bf16,
+                                    st.merged_mask.empty() ? nullptr : &st.merged_mask, ignore_err);
+}
+#endif
 
 // WorkspaceEntry combine:
 //   s_hat[t, j] = ns[t, j] * rms_a[t, j / n_embd]
@@ -1216,7 +2105,13 @@ bool upload_single_pass_to_store(LoopAdapterStore& st, int dev, const peft_lora:
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
     if (has_single_pass_lora()) {
         if (pass != 0 || layer < 0 || layer >= n_layers) return nullptr;
+#ifdef STRATA_LORA_W8_CUDA
+        const int dev = current_dev();
+        LoopAdapterStore& st = g_stores[dev];
+        if (!st.ready) ensure_single_pass_ready_lazy(st, dev);
+#else
         const LoopAdapterStore& st = current_store();
+#endif
         if (!st.ready) return nullptr;
         const int ti = (int) target;
         if (ti < 0 || ti >= (int) LoopTarget::kCount) return nullptr;
@@ -1251,6 +2146,10 @@ void loop_adapter_free() {
     for (int d = 0; d < kMaxDevices; ++d) g_stores[d].reset();
     g_pub = LoopAdapter{};
     g_lora_geo = LoraGeometrySpec{};
+#ifdef STRATA_LORA_W8_CUDA
+    g_host_lora_bundle = peft_lora::PeftLoraBundle{};
+    g_host_bundle_loaded = false;
+#endif
 }
 
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
@@ -1422,22 +2321,40 @@ bool loop_lora_load(const std::string& spec, const LoraGeometrySpec& geo,
     cfg.mode = "peft_lora";
     cfg.ckpt_path = bundle.safetensors_path;
 
-    const int dev = current_dev();
-    if (!upload_single_pass_to_store(g_stores[dev], dev, bundle, cfg, err)) return false;
-
-    cfg.is_loaded = true;
-    g_pub = cfg;
-    g_lora_geo = geo;
+#ifdef STRATA_LORA_W8_CUDA
+    if (loop_lora_static_merge_q8_enabled() || loop_lora_fast_bf16_enabled()) {
+        // Defer GPU upload until per-stage loop_lora_prepare_stage() so each GPU only merges/uploads its own [lb, le)
+        // layers (eliminates 4x whole-adapter replication and frees ~600-648 MiB VRAM before split/session sizing!).
+        cfg.total_lora_hooks = (int) bundle.matrices.size();
+        cfg.is_loaded = true;
+        g_pub = cfg;
+        g_lora_geo = geo;
+        g_host_lora_bundle = std::move(bundle);
+        g_host_bundle_loaded = true;
+    } else
+#endif
+    {
+        const int dev = current_dev();
+        if (!upload_single_pass_to_store(g_stores[dev], dev, bundle, cfg, err)) return false;
+        cfg.is_loaded = true;
+        g_pub = cfg;
+        g_lora_geo = geo;
+    }
 
     char buf[384];
-    if (bundle.skipped_tensors > 0) {
+#ifdef STRATA_LORA_W8_CUDA
+    const peft_lora::PeftLoraBundle& b_ref = g_host_bundle_loaded ? g_host_lora_bundle : bundle;
+#else
+    const peft_lora::PeftLoraBundle& b_ref = bundle;
+#endif
+    if (b_ref.skipped_tensors > 0) {
         std::snprintf(buf, sizeof buf,
                       "passes=1 hooks=%d r=%d alpha=%g scale=%g mode=peft_lora skipped=%d (%s)",
-                      cfg.total_lora_hooks, bundle.config_r, bundle.config_alpha, user_scale,
-                      bundle.skipped_tensors, bundle.first_skipped.c_str());
+                      cfg.total_lora_hooks, b_ref.config_r, b_ref.config_alpha, user_scale,
+                      b_ref.skipped_tensors, b_ref.first_skipped.c_str());
     } else {
         std::snprintf(buf, sizeof buf, "passes=1 hooks=%d r=%d alpha=%g scale=%g mode=peft_lora",
-                      cfg.total_lora_hooks, bundle.config_r, bundle.config_alpha, user_scale);
+                      cfg.total_lora_hooks, b_ref.config_r, b_ref.config_alpha, user_scale);
     }
     summary = buf;
     return true;
@@ -1448,6 +2365,12 @@ bool loop_adapter_replicate(std::string& err) {
     const int dev = current_dev();
     if (g_stores[dev].ready) return true;
     if (g_pub.has_single_pass_lora()) {
+#ifdef STRATA_LORA_W8_CUDA
+        if (g_host_bundle_loaded && (loop_lora_static_merge_q8_enabled() || loop_lora_fast_bf16_enabled())) {
+            // Stage-sharded mode: each stage uploads/merges only its own [lb, le) layers in loop_lora_prepare_stage().
+            return true;
+        }
+#endif
         peft_lora::PeftLoraBundle bundle;
         if (!peft_lora::load_peft_lora_host(g_pub.ckpt_path, g_pub.lora_scale, g_pub.n_layers, kMaxRank,
                                             bundle, err, &g_lora_geo))
@@ -1820,6 +2743,33 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+#ifdef STRATA_LORA_W8_CUDA
+    if (st.fast_bf16 && pass == 0 && g_pub.has_single_pass_lora()) {
+        const size_t idx = (size_t) layer * (size_t) LoopTarget::kCount + (size_t) target;
+        if (idx >= st.single_pass_bf16.size() || !st.single_pass_bf16[idx].valid() || tmp == nullptr) return;
+        const auto& bf = st.single_pass_bf16[idx];
+        const int dev = st.device >= 0 ? st.device : current_dev();
+        for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+            const int nt = std::min(kChunkTok, n_tok - t0);
+            const float* xp = x + (size_t) t0 * (size_t) x_ld;
+            float* yp = y + (size_t) t0 * (size_t) y_ld;
+            LoraGroupA ga{};
+            ga.a0 = bf.a; ga.tmp0 = tmp; ga.rank0 = bf.rank;
+            ga.r_total = bf.rank;
+            ga.tile_total = (bf.rank + 15) / 16;
+            ga.n_hooks = 1;
+            launch_lora_a_bf16_group<false>(xp, x_ld, ga, bf.in_dim, nt, dev, cs);
+
+            LoraGroupB gb{};
+            gb.b0 = bf.b_eff; gb.tmp0 = tmp; gb.y0 = yp;
+            gb.y_ld0 = y_ld; gb.out0 = bf.out_dim; gb.rank0 = bf.rank;
+            gb.block_total = (bf.out_dim + 63) / 64;
+            gb.n_hooks = 1;
+            launch_lora_b_bf16_group(gb, nt, dev, cs);
+        }
+        return;
+    }
+#endif
     cublasHandle_t blas = is_sh ? st.sh_blas : st.blas;
     // Never invoke cuBLAS while recording a CUDA graph (e.g., --batch 16 verify capture): use our deterministic custom
     // kernels so cuBLAS lazy workspace init never races, and keep cs/sh_cs_ on dedicated cuBLAS handles when eager.
@@ -1857,6 +2807,33 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+#ifdef STRATA_LORA_W8_CUDA
+    if (st.fast_bf16 && pass == 0 && g_pub.has_single_pass_lora()) {
+        const size_t idx = (size_t) layer * (size_t) LoopTarget::kCount + (size_t) target;
+        if (idx >= st.single_pass_bf16.size() || !st.single_pass_bf16[idx].valid() || tmp == nullptr) return;
+        const auto& bf = st.single_pass_bf16[idx];
+        const int dev = st.device >= 0 ? st.device : current_dev();
+        for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
+            const int nt = std::min(kChunkTok, n_tok - t0);
+            const uint16_t* xp = x_f16 + (size_t) t0 * (size_t) x_ld;
+            float* yp = y + (size_t) t0 * (size_t) y_ld;
+            LoraGroupA ga{};
+            ga.a0 = bf.a; ga.tmp0 = tmp; ga.rank0 = bf.rank;
+            ga.r_total = bf.rank;
+            ga.tile_total = (bf.rank + 15) / 16;
+            ga.n_hooks = 1;
+            launch_lora_a_bf16_group<true>(xp, x_ld, ga, bf.in_dim, nt, dev, cs);
+
+            LoraGroupB gb{};
+            gb.b0 = bf.b_eff; gb.tmp0 = tmp; gb.y0 = yp;
+            gb.y_ld0 = y_ld; gb.out0 = bf.out_dim; gb.rank0 = bf.rank;
+            gb.block_total = (bf.out_dim + 63) / 64;
+            gb.n_hooks = 1;
+            launch_lora_b_bf16_group(gb, nt, dev, cs);
+        }
+        return;
+    }
+#endif
     cublasHandle_t blas = is_sh ? st.sh_blas : st.blas;
     float* f16_tmp = is_sh ? st.d_sh_f16_tmp : st.d_f16_tmp;
     const int f16_cap = is_sh ? st.max_sh_f16_in_dim : st.max_f16_in_dim;
@@ -1953,5 +2930,300 @@ void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out
                                     static_cast<cudaStream_t>(stream)>>>(m_cur, m_ref, R_out, omega_per_tok,
                                                                          (int) la.n_embd, (int) la.hc);
 }
+
+#ifdef STRATA_LORA_W8_CUDA
+bool loop_lora_static_merge_q8_enabled() {
+    const char* v = std::getenv("STRATA_LORA_STATIC_MERGE_Q8");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+bool loop_lora_fast_bf16_enabled() {
+    const char* v = std::getenv("STRATA_LORA_FAST_BF16");
+    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+bool loop_lora_prepare_stage(int64_t layer_lo, int64_t layer_hi,
+                             const LoraWeightTargetDesc* targets, size_t n_targets,
+                             std::string& err) {
+    if (!g_pub.has_single_pass_lora()) return true;
+    const bool do_merge = loop_lora_static_merge_q8_enabled();
+    const bool do_bf16 = loop_lora_fast_bf16_enabled();
+    if (!do_merge && !do_bf16) return true;
+    if (!g_host_bundle_loaded) return true;
+
+    const int dev = current_dev();
+    LoopAdapterStore& st = g_stores[dev];
+    if (st.stage_prepared && st.prepared_lb == layer_lo && st.prepared_le == layer_hi) {
+        return true;  // idempotent across multiple Verifier::init() on the same stage
+    }
+
+    const size_t n_tgt = (size_t) LoopTarget::kCount;
+    const size_t total_slots = (size_t) g_pub.n_layers * n_tgt;
+    if (st.merged_mask.size() < total_slots) st.merged_mask.assign(total_slots, 0u);
+
+    int newly_merged = 0;
+    int skipped_packed = 0;
+    if (do_merge && targets != nullptr && n_targets > 0) {
+        std::vector<const peft_lora::PeftLoraMatrix*> bmap(total_slots, nullptr);
+        for (const auto& m : g_host_lora_bundle.matrices) {
+            if (m.layer >= layer_lo && m.layer < layer_hi) {
+                const size_t idx = (size_t) m.layer * n_tgt + (size_t) m.target;
+                if (idx < bmap.size()) bmap[idx] = &m;
+            }
+        }
+
+        float* d_a_tmp = nullptr;
+        float* d_b_tmp = nullptr;
+        size_t a_cap = 0, b_cap = 0;
+        auto cleanup_tmps = [&]() {
+            if (d_a_tmp) { cudaFree(d_a_tmp); d_a_tmp = nullptr; }
+            if (d_b_tmp) { cudaFree(d_b_tmp); d_b_tmp = nullptr; }
+        };
+
+        for (size_t i = 0; i < n_targets; ++i) {
+            const LoraWeightTargetDesc& td = targets[i];
+            if (td.layer < layer_lo || td.layer >= layer_hi) continue;
+            if (td.native_q8_data == nullptr || td.in_dim <= 0 || td.out_dim <= 0 || (td.in_dim & 31) != 0) continue;
+            const size_t idx = (size_t) td.layer * n_tgt + (size_t) td.target;
+            if (idx >= total_slots || bmap[idx] == nullptr) continue;
+            if (st.merged_mask[idx] != 0) continue;
+
+            bool ptr_seen = false;
+            for (const void* p : st.merged_ptrs) {
+                if (p == td.native_q8_data) { ptr_seen = true; break; }
+            }
+            if (ptr_seen) continue;
+
+            const int8_t* pk_qs = nullptr;
+            const void* pk_d = nullptr;
+            int pk_in = 0, pk_out = 0;
+            if (native_q8_0_packed_lookup(td.native_q8_data, &pk_qs, &pk_d, &pk_in, &pk_out)) {
+                ++skipped_packed;
+                continue;
+            }
+
+            const peft_lora::PeftLoraMatrix& m = *bmap[idx];
+            if (m.in_dim != td.in_dim || m.out_dim != td.out_dim || m.rank <= 0 || m.rank > kMaxRank) continue;
+            const uint64_t expected_q8_bytes = (uint64_t) m.out_dim * ((uint64_t) m.in_dim / 32u) * 34u;
+            if (td.native_bytes != expected_q8_bytes) continue;
+
+            const size_t a_bytes = m.a.size() * sizeof(float);
+            const size_t b_bytes = m.b_eff.size() * sizeof(float);
+            if (a_bytes > a_cap) {
+                if (d_a_tmp) cudaFree(d_a_tmp);
+                d_a_tmp = nullptr;
+                if (cudaMalloc(&d_a_tmp, a_bytes) != cudaSuccess) {
+                    cleanup_tmps();
+                    err = "loop_lora_prepare_stage: cudaMalloc failed for merge A scratch";
+                    return false;
+                }
+                a_cap = a_bytes;
+            }
+            if (b_bytes > b_cap) {
+                if (d_b_tmp) cudaFree(d_b_tmp);
+                d_b_tmp = nullptr;
+                if (cudaMalloc(&d_b_tmp, b_bytes) != cudaSuccess) {
+                    cleanup_tmps();
+                    err = "loop_lora_prepare_stage: cudaMalloc failed for merge B scratch";
+                    return false;
+                }
+                b_cap = b_bytes;
+            }
+            if (cudaMemcpy(d_a_tmp, m.a.data(), a_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d_b_tmp, m.b_eff.data(), b_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cleanup_tmps();
+                err = "loop_lora_prepare_stage: cudaMemcpy failed for static Q8_0 merge";
+                return false;
+            }
+
+            lora_static_merge_q8_kernel<<<(unsigned) m.out_dim, 256, 0, nullptr>>>(
+                static_cast<uint8_t*>(td.native_q8_data),
+                static_cast<uint16_t*>(td.bf16_mut_data),
+                static_cast<const uint16_t*>(td.bf16_data),
+                d_a_tmp, d_b_tmp, m.in_dim, m.out_dim, m.rank);
+            const cudaError_t ke = cudaGetLastError();
+            if (ke != cudaSuccess) {
+                cleanup_tmps();
+                err = std::string("loop_lora_prepare_stage: merge kernel launch failed: ") + cudaGetErrorString(ke);
+                return false;
+            }
+            st.merged_mask[idx] = 1u;
+            st.merged_ptrs.push_back(td.native_q8_data);
+            ++newly_merged;
+        }
+        if (newly_merged > 0) {
+            const cudaError_t se = cudaStreamSynchronize(nullptr);
+            if (se != cudaSuccess) {
+                cleanup_tmps();
+                err = std::string("loop_lora_prepare_stage: merge sync failed: ") + cudaGetErrorString(se);
+                return false;
+            }
+        }
+        cleanup_tmps();
+    }
+
+    if (!upload_single_pass_stage(st, dev, g_host_lora_bundle, layer_lo, layer_hi, do_bf16, &st.merged_mask, err)) {
+        return false;
+    }
+
+    std::fprintf(stderr,
+                 "strata lora: CUDA%d stage [%lld, %lld): static_merged_q8=%d (skipped_packed=%d) online_hooks=%d "
+                 "(%s, %.2f MiB VRAM)\n",
+                 dev, (long long) layer_lo, (long long) layer_hi, newly_merged, skipped_packed, st.online_hooks,
+                 do_bf16 ? "bf16-fast" : "f32", (double) st.vram_bytes / (1024.0 * 1024.0));
+    return true;
+}
+
+bool loop_lora_stage_has_online_hooks(int64_t layer_lo, int64_t layer_hi) {
+    if (!g_pub.has_single_pass_lora()) return false;
+    const int dev = current_dev();
+    LoopAdapterStore& st = g_stores[dev];
+    if (!st.ready) ensure_single_pass_ready_lazy(st, dev);
+    if (!st.ready) return false;
+    if (st.stage_prepared && st.prepared_lb == layer_lo && st.prepared_le == layer_hi) {
+        return st.online_hooks > 0;
+    }
+    const size_t n_tgt = (size_t) LoopTarget::kCount;
+    const int64_t lo = std::max<int64_t>(0, layer_lo);
+    const int64_t hi = std::min<int64_t>(g_pub.n_layers, layer_hi);
+    for (int64_t l = lo; l < hi; ++l) {
+        for (size_t t = 0; t < n_tgt; ++t) {
+            const size_t idx = (size_t) l * n_tgt + t;
+            if (idx < st.single_pass_loras.size() && st.single_pass_loras[idx].valid()) return true;
+        }
+    }
+    return false;
+}
+
+void loop_lora_add_pair(const float* x, int x_ld,
+                        float* y0, int y0_ld, float* y1, int y1_ld,
+                        int pass, int64_t layer, LoopTarget t0, LoopTarget t1,
+                        int n_tok, void* stream) {
+    if (n_tok <= 0) return;
+    const LoopLoraPair* p0 = g_pub.lora(pass, layer, t0);
+    const LoopLoraPair* p1 = g_pub.lora(pass, layer, t1);
+    if (!p0 && !p1) return;
+    if (!p0) { loop_lora_add(x, x_ld, y1, y1_ld, pass, layer, t1, n_tok, stream); return; }
+    if (!p1) { loop_lora_add(x, x_ld, y0, y0_ld, pass, layer, t0, n_tok, stream); return; }
+
+    LoopAdapterStore& st = current_store();
+    const bool is_sh0 = (t0 == LoopTarget::kShGate || t0 == LoopTarget::kShUp || t0 == LoopTarget::kShDown);
+    const bool is_sh1 = (t1 == LoopTarget::kShGate || t1 == LoopTarget::kShUp || t1 == LoopTarget::kShDown);
+    if (!st.fast_bf16 || pass != 0 || !g_pub.has_single_pass_lora() || is_sh0 != is_sh1 ||
+        p0->in_dim != p1->in_dim || p0->in_dim > x_ld || p0->out_dim > y0_ld || p1->out_dim > y1_ld) {
+        loop_lora_add(x, x_ld, y0, y0_ld, pass, layer, t0, n_tok, stream);
+        loop_lora_add(x, x_ld, y1, y1_ld, pass, layer, t1, n_tok, stream);
+        return;
+    }
+
+    const size_t idx0 = (size_t) layer * (size_t) LoopTarget::kCount + (size_t) t0;
+    const size_t idx1 = (size_t) layer * (size_t) LoopTarget::kCount + (size_t) t1;
+    if (idx0 >= st.single_pass_bf16.size() || idx1 >= st.single_pass_bf16.size()) return;
+    const auto& bf0 = st.single_pass_bf16[idx0];
+    const auto& bf1 = st.single_pass_bf16[idx1];
+    float* tmp_base = is_sh0 ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    if (!bf0.valid() || !bf1.valid() || tmp_base == nullptr) return;
+
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const int dev = st.device >= 0 ? st.device : current_dev();
+    const size_t slot_floats = (size_t) kChunkTok * (size_t) kMaxRank;
+    float* tmp0 = tmp_base;
+    float* tmp1 = tmp_base + slot_floats;
+
+    for (int tok0 = 0; tok0 < n_tok; tok0 += kChunkTok) {
+        const int nt = std::min(kChunkTok, n_tok - tok0);
+        const float* xp = x + (size_t) tok0 * (size_t) x_ld;
+        float* yp0 = y0 + (size_t) tok0 * (size_t) y0_ld;
+        float* yp1 = y1 + (size_t) tok0 * (size_t) y1_ld;
+
+        LoraGroupA ga{};
+        ga.a0 = bf0.a; ga.a1 = bf1.a;
+        ga.tmp0 = tmp0; ga.tmp1 = tmp1;
+        ga.rank0 = bf0.rank; ga.rank1 = bf1.rank;
+        ga.r_off1 = bf0.rank; ga.r_total = bf0.rank + bf1.rank;
+        ga.tile_off1 = (bf0.rank + 15) / 16;
+        ga.tile_total = ga.tile_off1 + (bf1.rank + 15) / 16;
+        ga.n_hooks = 2;
+        launch_lora_a_bf16_group<false>(xp, x_ld, ga, bf0.in_dim, nt, dev, cs);
+
+        LoraGroupB gb{};
+        gb.b0 = bf0.b_eff; gb.b1 = bf1.b_eff;
+        gb.tmp0 = tmp0; gb.tmp1 = tmp1;
+        gb.y0 = yp0; gb.y1 = yp1;
+        gb.y_ld0 = y0_ld; gb.y_ld1 = y1_ld;
+        gb.out0 = bf0.out_dim; gb.out1 = bf1.out_dim;
+        gb.rank0 = bf0.rank; gb.rank1 = bf1.rank;
+        gb.block_off1 = (bf0.out_dim + 63) / 64;
+        gb.block_total = gb.block_off1 + (bf1.out_dim + 63) / 64;
+        gb.n_hooks = 2;
+        launch_lora_b_bf16_group(gb, nt, dev, cs);
+    }
+}
+
+bool loop_lora_a_pair_precompute(const float* x, int x_ld, int pass, int64_t layer,
+                                 LoopTarget t0, LoopTarget t1, int n_tok, void* stream) {
+    if (n_tok <= 0 || n_tok > kChunkTok || pass != 0 || !g_pub.has_single_pass_lora()) return false;
+    const LoopLoraPair* p0 = g_pub.lora(pass, layer, t0);
+    const LoopLoraPair* p1 = g_pub.lora(pass, layer, t1);
+    if (!p0 || !p1 || p0->in_dim != p1->in_dim || p0->in_dim > x_ld) return false;
+    LoopAdapterStore& st = current_store();
+    const bool is_sh0 = (t0 == LoopTarget::kShGate || t0 == LoopTarget::kShUp || t0 == LoopTarget::kShDown);
+    const bool is_sh1 = (t1 == LoopTarget::kShGate || t1 == LoopTarget::kShUp || t1 == LoopTarget::kShDown);
+    if (!st.fast_bf16 || is_sh0 != is_sh1) return false;
+
+    const size_t idx0 = (size_t) layer * (size_t) LoopTarget::kCount + (size_t) t0;
+    const size_t idx1 = (size_t) layer * (size_t) LoopTarget::kCount + (size_t) t1;
+    if (idx0 >= st.single_pass_bf16.size() || idx1 >= st.single_pass_bf16.size()) return false;
+    const auto& bf0 = st.single_pass_bf16[idx0];
+    const auto& bf1 = st.single_pass_bf16[idx1];
+    float* tmp_base = is_sh0 ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    if (!bf0.valid() || !bf1.valid() || tmp_base == nullptr) return false;
+
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const int dev = st.device >= 0 ? st.device : current_dev();
+    const size_t slot_floats = (size_t) kChunkTok * (size_t) kMaxRank;
+
+    LoraGroupA ga{};
+    ga.a0 = bf0.a; ga.a1 = bf1.a;
+    ga.tmp0 = tmp_base;
+    ga.tmp1 = tmp_base + slot_floats;
+    ga.rank0 = bf0.rank; ga.rank1 = bf1.rank;
+    ga.r_off1 = bf0.rank; ga.r_total = bf0.rank + bf1.rank;
+    ga.tile_off1 = (bf0.rank + 15) / 16;
+    ga.tile_total = ga.tile_off1 + (bf1.rank + 15) / 16;
+    ga.n_hooks = 2;
+    launch_lora_a_bf16_group<false>(x, x_ld, ga, bf0.in_dim, n_tok, dev, cs);
+    return true;
+}
+
+void loop_lora_b_from_tmp(float* y, int y_ld, int pass, int64_t layer,
+                          LoopTarget target, int slot, int n_tok, void* stream) {
+    if (n_tok <= 0 || n_tok > kChunkTok || slot < 0 || slot > 1 || pass != 0 || !g_pub.has_single_pass_lora()) return;
+    LoopAdapterStore& st = current_store();
+    if (!st.fast_bf16) return;
+    const size_t idx = (size_t) layer * (size_t) LoopTarget::kCount + (size_t) target;
+    if (idx >= st.single_pass_bf16.size() || !st.single_pass_bf16[idx].valid()) return;
+    const auto& bf = st.single_pass_bf16[idx];
+    if (bf.out_dim > y_ld) return;
+    const bool is_sh = (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
+    float* tmp_base = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    if (tmp_base == nullptr) return;
+
+    const size_t slot_floats = (size_t) kChunkTok * (size_t) kMaxRank;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const int dev = st.device >= 0 ? st.device : current_dev();
+
+    LoraGroupB gb{};
+    gb.b0 = bf.b_eff;
+    gb.tmp0 = tmp_base + (size_t) slot * slot_floats;
+    gb.y0 = y;
+    gb.y_ld0 = y_ld;
+    gb.out0 = bf.out_dim;
+    gb.rank0 = bf.rank;
+    gb.block_total = (bf.out_dim + 63) / 64;
+    gb.n_hooks = 1;
+    launch_lora_b_bf16_group(gb, n_tok, dev, cs);
+}
+#endif
 
 }  // namespace strata::kernels
