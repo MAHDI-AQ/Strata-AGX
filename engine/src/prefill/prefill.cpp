@@ -6299,6 +6299,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
     const auto& la_pf = strata::kernels::loop_adapter();
     const bool loop_on = la_pf.loaded() && !loop_bypass_;
+    const bool lora_on = loop_on || la_pf.has_single_pass_lora();
     const float eff_cd_omega = loop_on ? (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega) : 0.0f;
     const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking;
     std::vector<float> cd_omega_host;
@@ -7980,7 +7981,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (half == 1 && strata::core::r9700_pf_fast() && r97_skip_dead_mix && !m.f16_io &&
 #ifdef STRATA_WITH_LOOP
-                    !loop_on &&
+                    !lora_on &&
 #endif
                     stream_all && !m.pp && lay0.native && !lay0.fmt[(size_t) l].had_gu && !lay0.fmt[(size_t) l].had_d &&
                     (mmq_plan().any && (mmq_plan().layer[(size_t) l] || mmq_plan().fo[(size_t) l])) &&
@@ -8006,7 +8007,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
 #endif
 #ifdef STRATA_WITH_LOOP
-                if (loop_on) need_mixed_f32 = true;
+                if (lora_on) need_mixed_f32 = true;
 #endif
 #if defined(STRATA_HAVE_DFLASH2)
 #ifdef STRATA_WITH_LOOP
@@ -8178,7 +8179,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (r97_gdn_bf16out && strata::core::r9700_pf_fast() && !m.f16_io && m.mixed_bf && !kva_state_only &&
                         T >= 256 && (C % 512) == 0 &&
 #ifdef STRATA_WITH_LOOP
-                        !loop_on &&
+                        !lora_on &&
 #endif
                         wqkv->native_data && wg->native_data && wqkv->ne1 == C && wg->ne1 == ZV && wqkv->ne0 == N && wg->ne0 == N) {
                         qkv_is_bf16 = m.gemm.native_bf16_out(m.mixed_bf, wqkv->native_type, wqkv->native_data,
@@ -8193,7 +8194,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         std::getenv("STRATA_GDN_CHUNKED") == nullptr && std::getenv("STRATA_GDN_FUSE") == nullptr;
                     if (!qkv_is_bf16 && r97_fuse_qkvz && strata::core::r9700_pf_fast() && !m.f16_io && m.mixed_bf && !kva_state_only && T >= 64 &&
 #ifdef STRATA_WITH_LOOP
-                        !loop_on &&
+                        !lora_on &&
 #endif
                         m.z == m.qkv + (size_t) m.T * C && wqkv->native_data && wg->native_data &&
                         wqkv->ne1 == C && wg->ne1 == ZV && wqkv->ne0 == N && wg->ne0 == N) {
@@ -8205,20 +8206,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         PrefillFp8Activation fp8_act;
                         if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, false, &fp8_act, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
-                        if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
+                        if (lora_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
 #endif
                         if (!z_is_bf16 && (!kva_state_only || kva_gdn_norm) &&
                             !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, gdn_qkvz_on() && m.gemm.fp8_image_ready(), &fp8_act, m.mixed_bf)) return false;
                     }
 #ifdef STRATA_WITH_LOOP
-                    if (loop_on && (!kva_state_only || kva_gdn_norm))
+                    if (lora_on && (!kva_state_only || kva_gdn_norm))
                         strata::kernels::loop_lora_add(m.mixed, (int) N, m.z, (int) ZV, pass, l, strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
 #endif
                     bool ab_cat_done = false;
 #if defined(STRATA_USE_HIP)
                     if (!m.mixed_bf_lo && !m.f16_io &&
 #ifdef STRATA_WITH_LOOP
-                        !loop_on &&
+                        !lora_on &&
 #endif
                         wa->kind == core::WeightKind::Bf16InF32 && wb->kind == core::WeightKind::Bf16InF32 &&
                         wa->data && wb->data && wa->q8_scale == nullptr && wb->q8_scale == nullptr &&
@@ -8230,12 +8231,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!ab_cat_done) {
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
-                        if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnA, (int) T, m.cs);
+                        if (lora_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnA, (int) T, m.cs);
 #endif
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                     }
 #ifdef STRATA_WITH_LOOP
-                    if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab + HV, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnB, (int) T, m.cs);
+                    if (lora_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab + HV, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnB, (int) T, m.cs);
 #endif
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
@@ -8245,7 +8246,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_USE_HIP)
                     // gfx12, STRATA_GDN_CHUNKED=1: conv and recurrence together, the conv output as FP16 (their time then shows in "gdn conv+gates")
 #ifdef STRATA_WITH_LOOP
-                    bool* const gdn_y_bf16_ptr = (!loop_on && ld_y == 0) ? &gdn_y_bf16 : nullptr;
+                    bool* const gdn_y_bf16_ptr = (!lora_on && ld_y == 0) ? &gdn_y_bf16 : nullptr;
 #else
                     bool* const gdn_y_bf16_ptr = (ld_y == 0) ? &gdn_y_bf16 : nullptr;
 #endif
@@ -8363,7 +8364,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, nullptr, false, nullptr, gdn_y_bf16 ? m.y_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
-                        if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
+                        if (lora_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
                     }
 #endif
                     ++gdn_index;
@@ -8401,7 +8402,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!m.f16_io && m.mixed_bf && qsa_fuse_nr() && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
                         m.Vc == m.Kc + (size_t) m.T * kKvW &&
 #ifdef STRATA_WITH_LOOP
-                        !loop_on &&
+                        !lora_on &&
 #endif
                         wk->native_data && wv->native_data && wk->ne1 == kKvW && wv->ne1 == kKvW && wk->ne0 == N && wv->ne0 == N) {
                         kv_cat_done = m.gemm.native_bf16_cat2(m.mixed_bf, wk->native_type, wk->native_data,
@@ -8411,17 +8412,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!kv_cat_done) {
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, false, &fp8_act, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
-                        if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
+                        if (lora_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
 #endif
                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, false, &fp8_act, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
-                        if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
+                        if (lora_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
 #endif
                     }
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
                     if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, false, &fp8_act, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
-                    if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
+                    if (lora_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
@@ -8858,7 +8859,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool qsa_o_bf16 = false;
 #ifdef STRATA_WITH_LOOP
-                    bool* const qsa_o_bf16_ptr = (!loop_on && ld_a == 0 && !rot_out) ? &qsa_o_bf16 : nullptr;
+                    bool* const qsa_o_bf16_ptr = (!lora_on && ld_a == 0 && !rot_out) ? &qsa_o_bf16 : nullptr;
 #else
                     bool* const qsa_o_bf16_ptr = (ld_a == 0 && !rot_out) ? &qsa_o_bf16 : nullptr;
 #endif
@@ -8911,7 +8912,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a, nullptr, false, nullptr, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
-                    if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
+                    if (lora_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
 #endif
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
@@ -8930,7 +8931,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_USE_HIP)
                     if (!defer_shared_early && !m.f16_io && !m.mixed_bf_lo && m.mixed_bf && m.Dm &&
 #ifdef STRATA_WITH_LOOP
-                        !loop_on &&
+                        !lora_on &&
 #endif
                         wr->kind == core::WeightKind::Bf16InF32 && wgi->kind == core::WeightKind::Bf16InF32 &&
                         wr->data && wgi->data && wr->q8_scale == nullptr && wgi->q8_scale == nullptr &&
@@ -8957,7 +8958,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
-                        if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
+                        if (lora_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.logits, (int) m.g->n_expert, pass, l, strata::kernels::LoopTarget::kMoeGate, (int) T, m.cs);
 #endif
                         route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
                     }
@@ -9048,7 +9049,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_USE_HIP)
                         if (!sh_cat_done && !m.f16_io && m.mixed_bf && m.sup == m.sgate + (size_t) m.T * kFF &&
 #ifdef STRATA_WITH_LOOP
-                            !loop_on &&
+                            !lora_on &&
 #endif
                             wsg->native_data && wsu->native_data && wsg->ne1 == kFF && wsu->ne1 == kFF && wsg->ne0 == N && wsu->ne0 == N) {
                             sh_cat_done = m.gemm.native_bf16_cat2(m.mixed_bf, wsg->native_type, wsg->native_data,
@@ -9061,21 +9062,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             PrefillFp8Activation fp8_act;
                             if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, false, &fp8_act, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
-                            if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sgate, kFF, pass, l, strata::kernels::LoopTarget::kShGate, (int) T, m.cs);
+                            if (lora_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sgate, kFF, pass, l, strata::kernels::LoopTarget::kShGate, (int) T, m.cs);
 #endif
                             if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, pfa ? m.amax_mixed : nullptr, false, &fp8_act, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
-                            if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sup, kFF, pass, l, strata::kernels::LoopTarget::kShUp, (int) T, m.cs);
+                            if (lora_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.sup, kFF, pass, l, strata::kernels::LoopTarget::kShUp, (int) T, m.cs);
 #endif
 #ifdef STRATA_WITH_LOOP
-                            swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, loop_on ? nullptr : &sh_bf16);
+                            swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, lora_on ? nullptr : &sh_bf16);
 #else
                             swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, &sh_bf16);
 #endif
                         }
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err, 0, 0, nullptr, false, nullptr, sh_bf16 ? m.sh_h : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
-                        if (loop_on) strata::kernels::loop_lora_add_f16(m.sh_h, kFF, m.shared, (int) N, pass, l, strata::kernels::LoopTarget::kShDown, (int) T, m.cs);
+                        if (lora_on) strata::kernels::loop_lora_add_f16(m.sh_h, kFF, m.shared, (int) N, pass, l, strata::kernels::LoopTarget::kShDown, (int) T, m.cs);
 #endif
                         return true;
                     };
@@ -18582,7 +18583,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
 #ifdef STRATA_WITH_LOOP
-    if (!has_hand_in() && impl_ && !strata::kernels::loop_adapter().loaded() &&
+    if (!has_hand_in() && impl_ && !strata::kernels::loop_adapter().has_any_adapter() &&
 #else
     if (!has_hand_in() && impl_ &&
 #endif
