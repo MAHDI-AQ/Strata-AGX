@@ -1,5 +1,34 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
+#ifdef STRATA_Q4_OPT
+namespace strata::kernels {
+void window_ids_ring_sink(int32_t* steps, int n, int window, int sink_tokens, int32_t* ids, int64_t ids_stride,
+                          const int32_t* floor_cell, void* stream);
+void window_ids_ring_sink_batch(int32_t* steps, int n, int window, int sink_tokens, int32_t* ids, int64_t ids_stride,
+                                const int32_t* floors_per_row, void* stream);
+void window_ids_ring_sink_pair_ctrl(int32_t* steps, int window, int sink_tokens, int32_t* ids, int64_t ids_stride,
+                                    const int32_t* floor0, const PairChainCtrl* ctrl, void* stream);
+void window_ids_ring_sink_quad_ctrl(int32_t* steps, int n_slots, int window, int sink_tokens, int32_t* ids,
+                                    int64_t ids_stride, const QuadChainCtrl* ctrl, void* stream);
+}  // namespace strata::kernels
+namespace strata::core {
+int64_t mtp_kv_ring_tokens_env();
+int64_t mtp_kv_sink_tokens_env();
+int64_t mtp_kv_ring_align_tokens(int64_t raw_tokens, int64_t page_size);
+int64_t mtp_kv_sink_sanitize_tokens(int64_t raw_sink, int64_t ring_tokens, int64_t page_size);
+int64_t mtp_ring_phys_page(int64_t logical_page, int64_t n_slots, int64_t sink_pages);
+void mtp_ring_bind_floor_ptr(const QsaState& st, int32_t* h_floor, int64_t cell_floor);
+bool mtp_ring_get_fields(const QsaState& st, int64_t* ring_tokens, int64_t* sink_tokens, int64_t* valid_floor,
+                         int64_t* high_water, bool* vram_only, bool* sink_populated);
+void mtp_ring_reset(const QsaState& st);
+void mtp_ring_note_write(const QsaState& st, int64_t pos_begin, int64_t pos_end, bool sync_h_floor);
+void mtp_ring_note_skipped(const QsaState& st, int64_t skipped_end, bool sync_h_floor);
+int64_t mtp_ring_pre_launch_floor(const QsaState& st, int64_t round_write_end, int64_t cell_floor);
+void mtp_ring_truncate_to(const QsaState& st, int64_t new_len, int64_t cell_floor);
+void mtp_ring_set_restored(const QsaState& st, int64_t upto, int64_t valid_floor, bool sink_populated,
+                           int64_t cell_floor);
+}  // namespace strata::core
+#endif
 #include "strata/core/boot_weight_crc.hpp"
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -931,7 +960,23 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
     // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
     if (strata::core::halo_q4_fast() && window <= 0 && max_cells > 4096) window = 4096;
+#ifdef STRATA_Q4_OPT
+    const int64_t env_ring_tok = strata::core::mtp_kv_ring_tokens_env();
+    int64_t ring = 0;
+    if (env_ring_tok > 0) {
+        const int64_t aligned_ring = strata::core::mtp_kv_ring_align_tokens(env_ring_tok, s.page_size);
+        if (aligned_ring > 0 && aligned_ring < max_cells) {
+            window = aligned_ring;
+            ring = aligned_ring;
+        } else {
+            ring = -1;   // fits completely in VRAM without wrapping (still 0 B host copy)
+        }
+    } else {
+        ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
+    }
+#else
     int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
+#endif
     // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
     // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
     const bool kv_hybrid_was = qsa_kv_hybrid();
@@ -959,7 +1004,33 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 
     // ---- buffers
     window_ = (window > 0 && window < max_cells) ? window : 0;
+#ifdef STRATA_Q4_OPT
+    int64_t rs_ring_tok = 0, rs_sink_tok = 0;
+    bool rs_vram_only = false;
+    const bool ring_sink_active =
+        strata::core::mtp_ring_get_fields(st_, &rs_ring_tok, &rs_sink_tok, nullptr, nullptr, &rs_vram_only, nullptr);
+    if ((floor_on_ || ring_sink_active) && h_floor_ == nullptr) {
+        if (!mapped(64, (void**) &h_floor_, (void**) &m_floor_)) {
+            err = "mtp: the window floor does not fit";
+            return false;
+        }
+        std::memset(h_floor_, 0, 64);
+    }
+    if (ring_sink_active) {
+        strata::core::mtp_ring_bind_floor_ptr(st_, h_floor_, cell_floor_);
+        if (owns_weights_) {
+            std::fprintf(stderr,
+                         "strata mtp: ring/sink active (mode=%d, vram_only=%d, ring=%lld tok / %lld pages, "
+                         "sink=%lld tok / %lld pages, roll=%lld tok, host_ram=%s)\n",
+                         st_.kv_mode, rs_vram_only ? 1 : 0, (long long) rs_ring_tok, (long long) st_.n_slots,
+                         (long long) rs_sink_tok, (long long) (rs_sink_tok / s.page_size),
+                         (long long) (rs_ring_tok - rs_sink_tok),
+                         rs_vram_only ? "0 MiB" : "host-backed");
+        }
+    }
+#else
     if (floor_on_ && !mapped(64, (void**) &h_floor_, (void**) &m_floor_)) { err = "mtp: the window floor does not fit"; return false; }
+#endif
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     const int64_t row_scratch = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     attn_scratch_floats_ = mtp_pair_t2_on() ? 2 * row_scratch : row_scratch;
@@ -2070,16 +2141,31 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
             if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
             return strata::core::r9700_q4_draft_active();
         }();
+#ifdef STRATA_Q4_OPT
+        int64_t rs_sink_tok = 0;
+        const bool rs_on = strata::core::mtp_ring_get_fields(st_, nullptr, &rs_sink_tok, nullptr, nullptr, nullptr, nullptr);
+        const int eff_rs_sink = floor_on_ ? 0 : (int) rs_sink_tok;
+#endif
         if (T == 1 || st1 == nullptr) {
             const QsaAttnPools pools = qsa_attn_pools(st_);
             if (mtp_sparse_kv_on_ && d_qsa_sel_ != nullptr && m_qsa_floor_ != nullptr)
                 df2_mtp_qsa_sparse_ids(const_cast<int32_t*>(step), T, d_qsa_sel_, 2064, mtp_sparse_k_, mtp_local_win_, ident_, cap_, m_qsa_floor_, cs);
+#ifdef STRATA_Q4_OPT
+            else if (rs_on && m_floor_ != nullptr && window_ > 0)
+                window_ids_ring_sink(const_cast<int32_t*>(step), T, (int) window_, eff_rs_sink, ident_, cap_, m_floor_, cs);
+#endif
             else if (floor_on_ && m_floor_ != nullptr)
                 window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
             else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
             if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
                 qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs, nullptr, nullptr, false, false, mtp_attn_chunk256_on(cap_));
         } else if (pair_ctrl_rec_ && pair_ctrl_dev_ != nullptr && T == 2) {
+#ifdef STRATA_Q4_OPT
+            if (rs_on && m_floor_ != nullptr && window_ > 0) {
+                window_ids_ring_sink_pair_ctrl(const_cast<int32_t*>(step), (int) window_, eff_rs_sink,
+                                               ident_, cap_, m_floor_, pair_ctrl_dev_, cs);
+            } else
+#endif
             if (floor_on_) {
                 if (m_floor_ != nullptr)
                     window_ids_floor_pair_ctrl(const_cast<int32_t*>(step), window_ > 0 ? (int) window_ : 0x7fffffff,
@@ -2104,6 +2190,16 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
                                   attn_scratch_floats_ >= (int64_t) T * row_scratch && same_fmt &&
                                   !(split_attn && st_.kv_int8 && !st_.kv_q4 && !st_.kv_hybrid);
             if (use_rows) {
+#ifdef STRATA_Q4_OPT
+                if (rs_on && window_ > 0) {
+                    for (int t = 0; t < T; ++t) {
+                        const int32_t* fl_t = (t == 0) ? m_floor_ : m_floor1;
+                        int32_t* stp_t = const_cast<int32_t*>(step + t * 4);
+                        int32_t* id_t = ident_ + (size_t) t * (size_t) cap_;
+                        window_ids_ring_sink(stp_t, 1, (int) window_, eff_rs_sink, id_t, cap_, fl_t, cs);
+                    }
+                } else
+#endif
                 if (floor_on_) {
                     for (int t = 0; t < T; ++t) {
                         const int32_t* fl_t = (t == 0) ? m_floor_ : m_floor1;
@@ -2127,6 +2223,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err, in
                     const QsaAttnPools pools = qsa_attn_pools(st_t);
                     const int32_t* stp_t = step + t * 4;
                     const int32_t* fl_t = (t == 0) ? m_floor_ : m_floor1;
+#ifdef STRATA_Q4_OPT
+                    if (rs_on && window_ > 0)
+                        window_ids_ring_sink(const_cast<int32_t*>(stp_t), 1, (int) window_, eff_rs_sink, ident_, cap_, fl_t, cs);
+                    else
+#endif
                     if (floor_on_ && fl_t != nullptr)
                         window_ids_floor(const_cast<int32_t*>(stp_t), 1, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, fl_t, cs);
                     else if (window_ > 0) window_ids(const_cast<int32_t*>(stp_t), 1, (int) window_, ident_, cap_, cs);
@@ -3220,7 +3321,76 @@ bool MtpDrafter::capture_cond_chain(int T, int max_steps, bool coupled, int tier
 void MtpDrafter::kv_restore(int64_t upto) {
     const OnDevice on_device(device_);
     drain_pending_const();
+#ifdef STRATA_Q4_OPT
+    if (st_.kv_mode != 2) return;
+    int64_t rs_ring_tok = 0, rs_sink_tok = 0;
+    bool rs_vram_only = false;
+    const bool rs_on =
+        strata::core::mtp_ring_get_fields(st_, &rs_ring_tok, &rs_sink_tok, nullptr, nullptr, &rs_vram_only, nullptr);
+    if (rs_on && (rs_vram_only || !st_.host.present())) {
+        // VRAM-only ring (Carbon Invariant #2): never touch null st_.host; clamp valid_floor_ so deep rewinds
+        // below valid_floor_ attend cleanly ONLY to [0..min(n_kv, S)) U [valid_floor_..n_kv).
+        strata::core::mtp_ring_truncate_to(st_, upto, cell_floor_);
+        return;
+    }
+    if (upto <= 0) {
+        if (rs_on) strata::core::mtp_ring_truncate_to(st_, 0, cell_floor_);
+        return;
+    }
+    if (rs_on && rs_sink_tok > 0 && st_.host.present()) {
+        // Sink-pinned host-backed ring: restore sink pages [0..S_p) + rolling tail with exact non-pow2 modulo.
+        const strata::kernels::QsaShapes s = shapes_of(*g_);
+        const int64_t sink_pages = rs_sink_tok / s.page_size;
+        const int64_t roll_pages = st_.n_slots - sink_pages;
+        const int64_t b1 = (upto + s.page_size - 1) / s.page_size;
+        const auto copy_page_range = [&](int64_t lp_begin, int64_t lp_end) {
+            if (lp_begin >= lp_end || roll_pages <= 0) return;
+            const size_t q4_pg = (size_t) s.n_head_kv * (size_t) s.page_size *
+                                 (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+            const size_t q8_pg = (size_t) s.n_head_kv * (size_t) s.page_size * (size_t) s.head_dim;
+            const size_t q8s_pg = (size_t) s.n_head_kv * (size_t) s.page_size *
+                                  (size_t) (s.head_dim / strata::kernels::KV_Q8_GROUP) * 2u;
+            const size_t f16_pg = (size_t) s.n_head_kv * (size_t) s.page_size * (size_t) s.head_dim * 2u;
+            auto copy_span = [&](void* dst_base, const void* src_base, size_t pg_bytes) {
+                if (!dst_base || !src_base || pg_bytes == 0) return;
+                for (int64_t b = lp_begin; b < lp_end;) {
+                    const int64_t phys = strata::core::mtp_ring_phys_page(b, st_.n_slots, sink_pages);
+                    const int64_t seg_end = (b < sink_pages) ? std::min(lp_end, sink_pages) : lp_end;
+                    const int64_t contig = (b < sink_pages) ? (seg_end - b)
+                                                            : std::min<int64_t>(seg_end - b, st_.n_slots - phys);
+                    cudaMemcpyAsync(static_cast<uint8_t*>(dst_base) + (size_t) phys * pg_bytes,
+                                    static_cast<const uint8_t*>(src_base) + (size_t) b * pg_bytes,
+                                    (size_t) contig * pg_bytes, cudaMemcpyDefault, cs_);
+                    b += contig;
+                }
+            };
+            if (st_.kv_q4) {
+                copy_span(st_.k_q4, st_.host.k_q4, q4_pg);
+                copy_span(st_.v_q4, st_.host.v_q4, q4_pg);
+            } else if (st_.kv_int8) {
+                copy_span(st_.k_q, st_.host.k_q, q8_pg);
+                copy_span(st_.v_q, st_.host.v_q, q8_pg);
+                copy_span(st_.k_scale, st_.host.k_scale, q8s_pg);
+                copy_span(st_.v_scale, st_.host.v_scale, q8s_pg);
+            } else {
+                copy_span(st_.k_pool, st_.host.k_pool, f16_pg);
+                copy_span(st_.v_pool, st_.host.v_pool, f16_pg);
+            }
+        };
+        const int64_t sink_end = std::min<int64_t>(b1, sink_pages);
+        copy_page_range(0, sink_end);
+        if (b1 > sink_pages && roll_pages > 0) {
+            const int64_t roll_start = std::max<int64_t>(sink_pages, b1 - roll_pages);
+            copy_page_range(roll_start, b1);
+        }
+        cudaStreamSynchronize(cs_);
+        const int64_t vf = (upto > rs_ring_tok) ? (upto - (rs_ring_tok - rs_sink_tok)) : 0;
+        strata::core::mtp_ring_set_restored(st_, upto, vf, upto > 0, cell_floor_);
+        return;
+    }
+#else
     if (st_.kv_mode != 2 || upto <= 0) return;
+#endif
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
@@ -3304,6 +3474,11 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
     const int64_t first_needed = this->first_needed();
+#ifdef STRATA_Q4_OPT
+    int64_t rs_sink_tok = 0;
+    const bool rs_on = strata::core::mtp_ring_get_fields(st_, nullptr, &rs_sink_tok, nullptr, nullptr, nullptr, nullptr);
+    if (rs_on && cell0 == 0) strata::core::mtp_ring_reset(st_);
+#endif
     // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
     // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
     // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
@@ -3355,8 +3530,24 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         const int32_t* d_stp = d_tk + n;
         const int32_t* d_ps = d_stp + 4 * n;
         for (int64_t c = 0; c < n; c += max_t_) {
+#ifdef STRATA_Q4_OPT
+            int T = (int) std::min<int64_t>(max_t_, n - c);
+            const int64_t b_start = cell0 + c;
+            const int64_t b_end = b_start + T;
+            if (b_end <= first_needed) {
+                if (rs_on && rs_sink_tok > 0 && b_start < rs_sink_tok) {
+                    const int T_sink = (int) std::min<int64_t>(T, rs_sink_tok - b_start);
+                    if (b_start + T_sink < b_end) strata::core::mtp_ring_note_skipped(st_, b_end, false);
+                    T = T_sink;
+                } else {
+                    if (rs_on) strata::core::mtp_ring_note_skipped(st_, b_end, false);
+                    continue;
+                }
+            }
+#else
             const int T = (int) std::min<int64_t>(max_t_, n - c);
             if (cell0 + c + T <= first_needed) continue;
+#endif
             if (!capture_prefill_dev(T, err)) return false;
             if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
@@ -3367,7 +3558,13 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+#ifdef STRATA_Q4_OPT
+            if (rs_on) strata::core::mtp_ring_note_write(st_, cell0 + c, cell0 + c + T, false);
+#endif
         }
+#ifdef STRATA_Q4_OPT
+        if (rs_on) (void) strata::core::mtp_ring_pre_launch_floor(st_, 0, cell_floor_);
+#endif
         if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
             #ifdef _WIN32
             (void) cudaStreamQuery(cs_);
@@ -3383,8 +3580,24 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         return true;
     }
     for (int64_t c = 0; c < n; c += max_t_) {
+#ifdef STRATA_Q4_OPT
+        int T = (int) std::min<int64_t>(max_t_, n - c);
+        const int64_t b_start = cell0 + c;
+        const int64_t b_end = b_start + T;
+        if (b_end <= first_needed) {
+            if (rs_on && rs_sink_tok > 0 && b_start < rs_sink_tok) {
+                const int T_sink = (int) std::min<int64_t>(T, rs_sink_tok - b_start);
+                if (b_start + T_sink < b_end) strata::core::mtp_ring_note_skipped(st_, b_end, false);
+                T = T_sink;
+            } else {
+                if (rs_on) strata::core::mtp_ring_note_skipped(st_, b_end, false);
+                continue;
+            }
+        }
+#else
         const int T = (int) std::min<int64_t>(max_t_, n - c);
         if (cell0 + c + T <= first_needed) continue;
+#endif
         if (!capture_prefill(T, err)) return false;
         for (int t = 0; t < T; ++t) {
             if (n_vocab_ > 0 && (next_tokens[c + t] < 0 || next_tokens[c + t] >= n_vocab_)) {
@@ -3406,7 +3619,13 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+#ifdef STRATA_Q4_OPT
+        if (rs_on) strata::core::mtp_ring_note_write(st_, cell0 + c, cell0 + c + T, false);
+#endif
     }
+#ifdef STRATA_Q4_OPT
+    if (rs_on) (void) strata::core::mtp_ring_pre_launch_floor(st_, 0, cell_floor_);
+#endif
     ms_prefill += ms_since(t0);
     return true;
 }
@@ -3563,6 +3782,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             cudaMemsetAsync(d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_);
         }
     }
+#ifdef STRATA_Q4_OPT
+    (void) strata::core::mtp_ring_pre_launch_floor(st_, p + T, cell_floor_);
+#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
 
@@ -3776,6 +3998,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (g_mp.n[0] % 300 == 0) g_mp.report();
         }
     }
+#ifdef STRATA_Q4_OPT
+    const int64_t draft_end = std::max<int64_t>(p + T, p + a + std::max(1, n));
+    strata::core::mtp_ring_note_write(st_, p, draft_end, true);
+#endif
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
     if (result) *result = {n, max_steps};
@@ -3825,6 +4051,10 @@ bool MtpDrafter::draft_pair(MtpDrafter& d1, int T0, const int32_t* tok0, int64_t
     ((volatile int32_t*) h_out_)[1] = -1;
     h_row_[0] = a0;
     h_row_[1] = T0 + a1;
+#ifdef STRATA_Q4_OPT
+    (void) strata::core::mtp_ring_pre_launch_floor(st_, p0 + T0, cell_floor_);
+    (void) strata::core::mtp_ring_pre_launch_floor(d1.st_, p1 + T1, d1.cell_floor_);
+#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (cudaMemcpyAsync(Rin_, src_R0, (size_t) T0 * (size_t) HCN * sizeof(float),
                         cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
@@ -3856,6 +4086,10 @@ bool MtpDrafter::draft_pair(MtpDrafter& d1, int T0, const int32_t* tok0, int64_t
         err = std::string("mtp draft_pair: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    strata::core::mtp_ring_note_write(st_, p0, p0 + T0, true);
+    strata::core::mtp_ring_note_write(d1.st_, p1, p1 + T1, true);
+#endif
     draft0[0] = ((volatile int32_t*) h_out_)[0];
     draft1[0] = ((volatile int32_t*) h_out_)[1];
     for (int j = 1; j < max_t_ - 1; ++j) { draft0[j] = 0; draft1[j] = 0; }
@@ -3978,6 +4212,9 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
     h_row_[0] = a;
     h_row_[1] = 0;
+#ifdef STRATA_Q4_OPT
+    (void) strata::core::mtp_ring_pre_launch_floor(st_, p + launch_T, cell_floor_);
+#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(launch_T, err)) return false;
     chain_tier_ = tier;
@@ -4001,6 +4238,10 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     #ifdef _WIN32
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     #endif
+#ifdef STRATA_Q4_OPT
+    const int64_t chain_end = std::max<int64_t>(p + launch_T, p + a + std::max(1, n_out));
+    strata::core::mtp_ring_note_write(st_, p, chain_end, false);
+#endif
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
@@ -4078,6 +4319,7 @@ bool MtpDrafter::chain_kv_catchup_launch(int T, const int32_t* tokens, int64_t p
 #ifdef _WIN32
     (void) cudaStreamQuery(cs_);
 #endif
+    strata::core::mtp_ring_note_write(st_, p, p + T, false);
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = 0;
@@ -4232,6 +4474,10 @@ bool MtpDrafter::chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, 
         ((volatile int32_t*) h_out_)[j] = -1;
         ((volatile int32_t*) d1.h_out_)[j] = -1;
     }
+#ifdef STRATA_Q4_OPT
+    (void) strata::core::mtp_ring_pre_launch_floor(st_, p0 + lT0, cell_floor_);
+    (void) strata::core::mtp_ring_pre_launch_floor(d1.st_, p1 + lT1, d1.cell_floor_);
+#endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (p8_fused) {
         const size_t HCN = (size_t) g_->hc * (size_t) g_->n_embd;
@@ -4299,6 +4545,10 @@ bool MtpDrafter::chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, 
     (void) cudaStreamQuery(cs_);
     (void) cudaStreamQuery(d1.cs_);
 #endif
+#ifdef STRATA_Q4_OPT
+    strata::core::mtp_ring_note_write(st_, p0, std::max<int64_t>(p0 + lT0, p0 + a0 + std::max(1, n_out)), false);
+    strata::core::mtp_ring_note_write(d1.st_, p1, std::max<int64_t>(p1 + lT1, p1 + a1 + std::max(1, n_out)), false);
+#endif
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
@@ -4330,6 +4580,13 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    if (n_out >= 2 && h_step_ != nullptr) {
+        const int64_t ext_begin = h_step_[(max_t_ + chain_n_ - 1) * 4 + 0];
+        const int64_t ext_end = h_step_[(max_t_ + n_out - 2) * 4 + 1];
+        if (ext_end > ext_begin) strata::core::mtp_ring_note_write(st_, ext_begin, ext_end, false);
+    }
+#endif
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     chain_early_ = n_out;
     chain_live_ = true;
@@ -5037,7 +5294,18 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
 
         // ---- per-slot dense attention (indirect meta path under STRATA_QWEN4_BATCH_GROUP_GRAPHS=1, else legacy)
+#ifdef STRATA_Q4_OPT
+        int64_t rs_sink_tok = 0;
+        const bool rs_on = strata::core::mtp_ring_get_fields(st_, nullptr, &rs_sink_tok, nullptr, nullptr, nullptr, nullptr);
+        if (rs_on && m_floor_ != nullptr && window_ > 0) {
+            window_ids_ring_sink_batch(step_d, T, (int) window_, floor_on_ ? 0 : (int) rs_sink_tok, ident_, cap_,
+                                       m_floor_ + 4, cs);
+        } else if (window_ > 0) {
+            window_ids(step_d, T, (int) window_, ident_, cap_, cs);
+        }
+#else
         if (window_ > 0) window_ids(step_d, T, (int) window_, ident_, cap_, cs);
+#endif
 #ifdef STRATA_Q4_OPT
         if (step_meta != nullptr && qsa_table != nullptr) {
             qsa_decode_attn_batch_meta(qcur_, step_meta, qsa_table, ident_, step_d, cap_, st_.kv_mode, s,
@@ -5514,9 +5782,15 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                     const int a = it.keep - 1;
                     h_bm_tok_[M + i] = it.tokens[a];
                     put_step(M + i, it.pos0 + a);
+                    if (h_floor_ != nullptr && i < 8) {
+                        const int64_t fl = strata::core::mtp_ring_pre_launch_floor(
+                            it.slot->st_, it.pos0 + it.keep, it.slot->cell_floor_);
+                        ((volatile int32_t*) h_floor_)[4 + i] = (int32_t) std::min<int64_t>(fl, 0x7fffffff);
+                    }
                 } else {
                     h_bm_tok_[M + i] = 0;
                     put_step(M + i, 0);
+                    if (h_floor_ != nullptr && i < 8) ((volatile int32_t*) h_floor_)[4 + i] = 0;
                 }
             }
 
@@ -5593,6 +5867,13 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             const int a = it.keep - 1;
             h_bm_tok_[M + i] = it.tokens[a];
             put_step(M + i, it.pos0 + a);
+#ifdef STRATA_Q4_OPT
+            if (h_floor_ != nullptr && i < 8) {
+                const int64_t fl = strata::core::mtp_ring_pre_launch_floor(
+                    it.slot->st_, it.pos0 + it.keep, it.slot->cell_floor_);
+                ((volatile int32_t*) h_floor_)[4 + i] = (int32_t) std::min<int64_t>(fl, 0x7fffffff);
+            }
+#endif
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -5679,6 +5960,9 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         const double chunk_ms = ms_since(t0);
         for (int i = 0; i < chunk; ++i) {
             const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
+#ifdef STRATA_Q4_OPT
+            strata::core::mtp_ring_note_write(it.slot->st_, it.pos0, it.pos0 + it.keep, true);
+#endif
             const int32_t d0 = ((volatile int32_t*) h_bm_out_)[i];
             const float p0 = ((volatile float*) h_bm_prob_)[i];
             it.out_drafts[0] = d0;
@@ -5943,7 +6227,14 @@ bool MtpDrafter::record_rest_quad(int n_slots, int32_t* step_d, const int32_t* p
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) n_slots * NH, cs);
 
-        if (window_ > 0) window_ids(step_d, n_slots, (int) window_, ident_, cap_, cs);
+        int64_t rs_sink_tok = 0;
+        const bool rs_on = strata::core::mtp_ring_get_fields(st_, nullptr, &rs_sink_tok, nullptr, nullptr, nullptr, nullptr);
+        if (rs_on && window_ > 0) {
+            window_ids_ring_sink_quad_ctrl(step_d, n_slots, (int) window_, floor_on_ ? 0 : (int) rs_sink_tok,
+                                           ident_, cap_, quad_ctrl_dev_, cs);
+        } else if (window_ > 0) {
+            window_ids(step_d, n_slots, (int) window_, ident_, cap_, cs);
+        }
         const int kv_mode = st_.kv_q4 ? 2 : (st_.kv_int8 ? 1 : 0);
         qsa_decode_attn_quad_ctrl(qcur_, quad_ctrl_dev_, ident_, step_d, cap_, active_cap, kv_mode, s,
                                   q4_attn_scratch_, attn_, n_slots, cs, mtp_attn_chunk256_on(cap_));
@@ -6299,6 +6590,9 @@ bool MtpDrafter::chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d
             ((volatile int32_t*) ds[s]->h_out_)[j] = -1;
         }
     }
+    for (int s = 0; s < 4; ++s) {
+        (void) strata::core::mtp_ring_pre_launch_floor(ds[s]->st_, p_in[s] + lT[s], ds[s]->cell_floor_);
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     for (int s = 0; s < 4; ++s) {
@@ -6351,6 +6645,8 @@ bool MtpDrafter::chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d
     for (int s = 0; s < 4; ++s) (void) cudaStreamQuery(ds[s]->cs_);
 #endif
     for (int s = 0; s < 4; ++s) {
+        const int64_t q_end = std::max<int64_t>(p_in[s] + lT[s], p_in[s] + a_in[s] + std::max(1, n_out));
+        strata::core::mtp_ring_note_write(ds[s]->st_, p_in[s], q_end, false);
         ds[s]->steps_seen_ = 0;
         ds[s]->chain_live_ = true;
         ds[s]->chain_n_ = n_out;

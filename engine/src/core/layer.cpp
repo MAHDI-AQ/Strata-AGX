@@ -3,6 +3,12 @@
 #include "strata/core/layer.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/on_device.hpp"
+#include <mutex>
+#include <unordered_map>
+namespace strata::kernels {
+void kv_ring_sink_table_cuda(int32_t* page_table, int64_t n_blocks, int64_t n_slots, int64_t sink_pages,
+                             void* stream);
+}  // namespace strata::kernels
 #endif
 #include "strata/core/host_ranges.hpp"
 #include "strata/core/kv_lazy.hpp"
@@ -977,6 +983,227 @@ uint64_t qsa_kv_elastic_full_bytes() {
     for (const auto& p : g_pools) if (p && !p->slot_mode) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
     return n;
 }
+#ifdef STRATA_Q4_OPT
+// ---- Opt-in VRAM-Only MTP KV Ring (STRATA_MTP_KV_RING_TOKENS) & Attention Sink Pin (STRATA_MTP_KV_SINK_TOKENS) ----
+// All default=0 (byte-identical to upstream). Uses exact non-power-of-two modulo mapping:
+//   p < S ? p : S + (p - S) % (C - S)
+// and tracks per-state valid_floor_ so deep truncate_to rewinds below valid_floor_ attend cleanly
+// ONLY to [0..min(n_kv, S)) U [valid_floor_..n_kv) without reading overwritten ring slots.
+
+int64_t mtp_kv_ring_tokens_env() {
+    const char* e = std::getenv("STRATA_MTP_KV_RING_TOKENS");
+    if (e == nullptr || e[0] == '\0') return 0;
+    const long long v = std::atoll(e);
+    return v > 0 ? (int64_t) v : 0;
+}
+
+int64_t mtp_kv_sink_tokens_env() {
+    const char* e = std::getenv("STRATA_MTP_KV_SINK_TOKENS");
+    if (e == nullptr || e[0] == '\0') return 0;
+    const long long v = std::atoll(e);
+    return v > 0 ? (int64_t) v : 0;
+}
+
+int64_t mtp_kv_ring_align_tokens(int64_t raw_tokens, int64_t page_size) {
+    if (raw_tokens <= 0 || page_size <= 0) return 0;
+    const int64_t min_tok = 2 * page_size;
+    const int64_t clamped = raw_tokens < min_tok ? min_tok : raw_tokens;
+    return ((clamped + page_size - 1) / page_size) * page_size;
+}
+
+int64_t mtp_kv_sink_sanitize_tokens(int64_t raw_sink, int64_t ring_tokens, int64_t page_size) {
+    if (raw_sink <= 0 || page_size <= 0 || ring_tokens <= page_size) return 0;
+    int64_t aligned = ((raw_sink + page_size - 1) / page_size) * page_size;
+    if (aligned >= ring_tokens) return 0;
+    return aligned;
+}
+
+int64_t mtp_ring_phys_page(int64_t logical_page, int64_t n_slots, int64_t sink_pages) {
+    if (n_slots <= 0 || logical_page < 0) return logical_page;
+    if (sink_pages <= 0 || sink_pages >= n_slots) return logical_page % n_slots;
+    if (logical_page < sink_pages) return logical_page;
+    const int64_t roll_pages = n_slots - sink_pages;
+    return sink_pages + ((logical_page - sink_pages) % roll_pages);
+}
+
+int64_t mtp_ring_phys_token(int64_t pos, int64_t cap_tokens, int64_t sink_tokens) {
+    if (cap_tokens <= 0 || pos < 0) return pos;
+    if (sink_tokens <= 0 || sink_tokens >= cap_tokens) return pos % cap_tokens;
+    if (pos < sink_tokens) return pos;
+    const int64_t roll_tokens = cap_tokens - sink_tokens;
+    return sink_tokens + ((pos - sink_tokens) % roll_tokens);
+}
+
+namespace {
+struct MtpRingEntry {
+    int64_t ring_tokens = 0;
+    int64_t sink_tokens = 0;
+    int64_t valid_floor = 0;
+    int64_t high_water = 0;
+    int64_t cell_floor = 0;
+    bool vram_only = false;
+    bool sink_populated = false;
+    int32_t* h_floor = nullptr;
+};
+
+std::mutex& mtp_ring_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<const int32_t*, MtpRingEntry>& mtp_ring_map() {
+    static std::unordered_map<const int32_t*, MtpRingEntry> m;
+    return m;
+}
+
+inline void mtp_ring_write_h_floor_locked(const MtpRingEntry& e, int64_t eff_floor) {
+    if (e.h_floor == nullptr) return;
+    const int64_t clamped = std::max<int64_t>(0, std::min<int64_t>(eff_floor, 0x7fffffff));
+    *(volatile int32_t*) e.h_floor = (int32_t) clamped;
+}
+}  // namespace
+
+void mtp_ring_register(const QsaState& st, int64_t ring_tokens, int64_t sink_tokens, bool vram_only) {
+    if (st.page_table == nullptr || ring_tokens <= 0) return;
+    std::lock_guard<std::mutex> lk(mtp_ring_mu());
+    MtpRingEntry& e = mtp_ring_map()[st.page_table];
+    e.ring_tokens = ring_tokens;
+    e.sink_tokens = sink_tokens;
+    e.valid_floor = 0;
+    e.high_water = 0;
+    e.cell_floor = 0;
+    e.vram_only = vram_only;
+    e.sink_populated = false;
+    e.h_floor = nullptr;
+}
+
+void mtp_ring_unregister(const QsaState& st) {
+    if (st.page_table == nullptr) return;
+    std::lock_guard<std::mutex> lk(mtp_ring_mu());
+    mtp_ring_map().erase(st.page_table);
+}
+
+void mtp_ring_bind_floor_ptr(const QsaState& st, int32_t* h_floor, int64_t cell_floor) {
+    if (st.page_table == nullptr) return;
+    std::lock_guard<std::mutex> lk(mtp_ring_mu());
+    auto it = mtp_ring_map().find(st.page_table);
+    if (it == mtp_ring_map().end()) return;
+    it->second.h_floor = h_floor;
+    it->second.cell_floor = std::max<int64_t>(0, cell_floor);
+    mtp_ring_write_h_floor_locked(it->second, std::max(it->second.valid_floor, it->second.cell_floor));
+}
+
+bool mtp_ring_get_fields(const QsaState& st, int64_t* ring_tokens, int64_t* sink_tokens, int64_t* valid_floor,
+                         int64_t* high_water, bool* vram_only, bool* sink_populated) {
+    if (st.page_table == nullptr) return false;
+    std::lock_guard<std::mutex> lk(mtp_ring_mu());
+    auto it = mtp_ring_map().find(st.page_table);
+    if (it == mtp_ring_map().end()) return false;
+    if (ring_tokens) *ring_tokens = it->second.ring_tokens;
+    if (sink_tokens) *sink_tokens = it->second.sink_tokens;
+    if (valid_floor) *valid_floor = it->second.valid_floor;
+    if (high_water) *high_water = it->second.high_water;
+    if (vram_only) *vram_only = it->second.vram_only;
+    if (sink_populated) *sink_populated = it->second.sink_populated;
+    return true;
+}
+
+void mtp_ring_reset(const QsaState& st) {
+    if (st.page_table == nullptr) return;
+    std::lock_guard<std::mutex> lk(mtp_ring_mu());
+    auto it = mtp_ring_map().find(st.page_table);
+    if (it == mtp_ring_map().end()) return;
+    it->second.valid_floor = 0;
+    it->second.high_water = 0;
+    it->second.sink_populated = false;
+    mtp_ring_write_h_floor_locked(it->second, it->second.cell_floor);
+}
+
+void mtp_ring_note_write(const QsaState& st, int64_t pos_begin, int64_t pos_end, bool sync_h_floor) {
+    if (st.page_table == nullptr || pos_end <= pos_begin) return;
+    std::lock_guard<std::mutex> lk(mtp_ring_mu());
+    auto it = mtp_ring_map().find(st.page_table);
+    if (it == mtp_ring_map().end()) return;
+    MtpRingEntry& e = it->second;
+    if (e.sink_tokens > 0 && pos_begin < e.sink_tokens && pos_end > pos_begin) {
+        e.sink_populated = true;
+    }
+    if (pos_end > e.high_water) e.high_water = pos_end;
+    const int64_t roll_tokens = e.ring_tokens - e.sink_tokens;
+    if (roll_tokens > 0 && pos_end > e.ring_tokens) {
+        const int64_t wrapped_floor = pos_end - roll_tokens;
+        if (wrapped_floor > e.valid_floor) e.valid_floor = wrapped_floor;
+    }
+    if (sync_h_floor) {
+        mtp_ring_write_h_floor_locked(e, std::max(e.valid_floor, e.cell_floor));
+    }
+}
+
+void mtp_ring_note_skipped(const QsaState& st, int64_t skipped_end, bool sync_h_floor) {
+    if (st.page_table == nullptr || skipped_end <= 0) return;
+    std::lock_guard<std::mutex> lk(mtp_ring_mu());
+    auto it = mtp_ring_map().find(st.page_table);
+    if (it == mtp_ring_map().end()) return;
+    MtpRingEntry& e = it->second;
+    const int64_t floor_cand = std::max<int64_t>(e.sink_tokens, skipped_end);
+    if (floor_cand > e.valid_floor) e.valid_floor = floor_cand;
+    if (sync_h_floor) {
+        mtp_ring_write_h_floor_locked(e, std::max(e.valid_floor, e.cell_floor));
+    }
+}
+
+int64_t mtp_ring_pre_launch_floor(const QsaState& st, int64_t round_write_end, int64_t cell_floor) {
+    if (st.page_table == nullptr) return std::max<int64_t>(0, cell_floor);
+    std::lock_guard<std::mutex> lk(mtp_ring_mu());
+    auto it = mtp_ring_map().find(st.page_table);
+    if (it == mtp_ring_map().end()) return std::max<int64_t>(0, cell_floor);
+    MtpRingEntry& e = it->second;
+    e.cell_floor = std::max<int64_t>(0, cell_floor);
+    int64_t eff = e.valid_floor;
+    const int64_t roll_tokens = e.ring_tokens - e.sink_tokens;
+    if (roll_tokens > 0 && round_write_end > e.ring_tokens) {
+        const int64_t wrapped_floor = round_write_end - roll_tokens;
+        if (wrapped_floor > eff) eff = wrapped_floor;
+    }
+    const int64_t final_floor = std::max(eff, e.cell_floor);
+    mtp_ring_write_h_floor_locked(e, final_floor);
+    return final_floor;
+}
+
+void mtp_ring_truncate_to(const QsaState& st, int64_t new_len, int64_t cell_floor) {
+    if (st.page_table == nullptr) return;
+    std::lock_guard<std::mutex> lk(mtp_ring_mu());
+    auto it = mtp_ring_map().find(st.page_table);
+    if (it == mtp_ring_map().end()) return;
+    MtpRingEntry& e = it->second;
+    e.cell_floor = std::max<int64_t>(0, cell_floor);
+    if (new_len <= 0) {
+        e.valid_floor = 0;
+        e.high_water = 0;
+        e.sink_populated = false;
+    } else {
+        if (new_len < e.valid_floor) {
+            e.valid_floor = std::max<int64_t>(e.sink_tokens, new_len);
+        }
+        if (new_len < e.high_water) e.high_water = new_len;
+    }
+    mtp_ring_write_h_floor_locked(e, std::max(e.valid_floor, e.cell_floor));
+}
+
+void mtp_ring_set_restored(const QsaState& st, int64_t upto, int64_t valid_floor, bool sink_populated,
+                           int64_t cell_floor) {
+    if (st.page_table == nullptr) return;
+    std::lock_guard<std::mutex> lk(mtp_ring_mu());
+    auto it = mtp_ring_map().find(st.page_table);
+    if (it == mtp_ring_map().end()) return;
+    MtpRingEntry& e = it->second;
+    e.cell_floor = std::max<int64_t>(0, cell_floor);
+    e.high_water = std::max<int64_t>(0, upto);
+    e.valid_floor = std::max<int64_t>(0, valid_floor);
+    e.sink_populated = sink_populated;
+    mtp_ring_write_h_floor_locked(e, std::max(e.valid_floor, e.cell_floor));
+}
+#endif
 namespace {
 
 /// How one state holds its K/V: `mode` as in QsaState::kv_mode, `slots` VRAM pages of `pages` logical ones.
@@ -990,7 +1217,12 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells, bool s
     p.slots = p.pages;
     p.pooled_rows = max_cells / s.idx_block + 2;
     if (shared_kv_ext && ring_cells <= 0) return p;   // shared paged VRAM arena replaces mode=1 streaming on main layers
+#ifdef STRATA_Q4_OPT
+    const bool vram_ring = ring_cells > 0 && mtp_kv_ring_tokens_env() > 0;
+    if (ring_cells < 0 || (!vram_ring && g_kv_resident <= 0)) return p;   // ring_cells < 0: always fully resident
+#else
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
+#endif
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
     static const bool main_off = std::getenv("STRATA_KV_MAIN_OFF") != nullptr;
@@ -1069,6 +1301,9 @@ bool qsa_kv_host_lazy() { return !g_kv_lazy.empty(); }
 int64_t qsa_kv_host_pinned_cells() { return g_kv_lazy_min_cells; }
 
 void qsa_kv_host_release(QsaState& st) {
+#ifdef STRATA_Q4_OPT
+    mtp_ring_unregister(st);
+#endif
     if (st.host_cpu_base == nullptr || g_kv_lazy.empty()) return;
     for (size_t i = 0; i < g_kv_lazy.size(); ++i) {
         if (g_kv_lazy[i].base != st.host_cpu_base) continue;
@@ -1493,7 +1728,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_cpu_base = nullptr;
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
+#ifdef STRATA_Q4_OPT
+    const bool vram_only_ring = (p.mode == 2 && mtp_kv_ring_tokens_env() > 0);
+    if (p.mode != 0 && !(p.mode == 1 && kv_lazy) && !vram_only_ring) {
+#else
     if (p.mode != 0 && !(p.mode == 1 && kv_lazy)) {
+#endif
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const bool lazy = p.mode == 1 && kv_host_lazy_env();
         const uint64_t pg = strata::core::kv_lazy_page_size();
@@ -1594,7 +1834,20 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else if (p.mode == 1) {
         strata::kernels::kv_stream_reset(st.map, nullptr);
     } else {
+#ifdef STRATA_Q4_OPT
+        const int64_t ring_tokens = p.slots * s.page_size;
+        const int64_t sink_tokens = mtp_kv_sink_sanitize_tokens(mtp_kv_sink_tokens_env(), ring_tokens, s.page_size);
+        if (sink_tokens > 0) {
+            strata::kernels::kv_ring_sink_table_cuda(st.page_table, pages, p.slots, sink_tokens / s.page_size, nullptr);
+        } else {
+            strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
+        }
+        if (vram_only_ring || sink_tokens > 0) {
+            mtp_ring_register(st, ring_tokens, sink_tokens, vram_only_ring);
+        }
+#else
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
+#endif
     }
 #ifdef STRATA_Q4_OPT
     st.frontier_boot_zeroed = false;
@@ -1938,6 +2191,7 @@ void qsa_state_cleanse_reject(const QsaState& st, const ModelGeometry& g, int64_
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
 #ifdef STRATA_Q4_OPT
+    if (st.kv_mode == 2) mtp_ring_reset(st);
     if (qwen4_frontier_zero_enabled() && st.kv_mode == 0) {
         if (!st.frontier_boot_zeroed) {
             qsa_state_boot_zero(st, g, stream);
