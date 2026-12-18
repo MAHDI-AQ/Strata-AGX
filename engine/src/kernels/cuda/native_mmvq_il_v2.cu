@@ -2,6 +2,9 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/core/dispatch_stats.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#endif
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
 #endif
@@ -34,6 +37,15 @@ struct Q5KBlock {
     uint8_t qh[32];
     uint8_t qs[128];
 };
+#ifdef STRATA_Q4_OPT
+struct Q4KBlock {
+    half2 dm;
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+static_assert(sizeof(Q4KBlock) == 144 && alignof(Q4KBlock) == 4 &&
+              offsetof(Q4KBlock, scales) == 4 && offsetof(Q4KBlock, qs) == 16);
+#endif
 struct Q81Block {
     half2 ds;
     int8_t qs[32];
@@ -117,6 +129,26 @@ __device__ __forceinline__ float q5_q8_dot_impl(
     const float2 dm5f = __half22float2(dm5);
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
 }
+#ifdef STRATA_Q4_OPT
+__device__ __forceinline__ float q4_q8_dot_impl(
+    const int* __restrict__ v, const int* __restrict__ u,
+    const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m, const half2& dm4,
+    const float* __restrict__ d8) {
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int v0i = (v[0] >> (4 * i)) & 0x0f0f0f0f;
+        const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
+        const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1], STRATA_DP4A(v0i, u[2 * i], 0));
+        const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1], STRATA_DP4A(0x01010101, u[2 * i], 0));
+        sumf_d += d8[i] * (dot1 * sc[i]);
+        sumf_m += d8[i] * (dot2 * m[i]);
+    }
+    const float2 dm4f = __half22float2(dm4);
+    return dm4f.x * sumf_d - dm4f.y * sumf_m;
+}
+#endif
 
 __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restrict__ u, int sc0, int sc1, float d,
                                             const float* __restrict__ d8) {
@@ -312,6 +344,120 @@ struct IlIQ4XS {
     }
 };
 
+#ifdef STRATA_Q4_OPT
+struct Q4KTraits {
+    using Block = Q4KBlock;
+    static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K;
+    __device__ static int kqs(int tid) { return VDR * (tid % (QI / VDR)); }
+    struct W { int v[2]; uint16_t aux[2]; half2 dm; int bq8_offset; };
+    __device__ static W load(const Block* __restrict__ bq4, int iqs) {
+        W r;
+        r.bq8_offset = 2 * ((iqs / 2) / 4);
+        const int* ql = reinterpret_cast<const int*>(bq4->qs + 16 * r.bq8_offset + 4 * ((iqs / 2) % 4));
+        r.v[0] = ql[0];
+        r.v[1] = ql[4];
+        const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq4->scales);
+        const int j = r.bq8_offset / 2;
+        const int jm = j & 1;
+        const uint32_t s0 = scales[jm];
+        const uint32_t s2 = scales[jm + 2];
+        const uint32_t s4 = scales[jm + 4];
+        const uint32_t hi = uint32_t(-int32_t(j >= 2));
+        r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        r.dm = bq4->dm;
+        return r;
+    }
+};
+
+struct IlQ4K {
+    using F = Q4KTraits;
+    static constexpr bool PM = false;
+    struct RP { const uint8_t *qs, *sc, *blk; int iqs; };
+    __device__ static RP rowptrs(const F::Block* __restrict__ row, int iqs) {
+        const auto* b = reinterpret_cast<const uint8_t*>(row);
+        const int bq8_offset = 2 * ((iqs / 2) / 4), jm = (bq8_offset / 2) & 1;
+        return {b + 16 + 16 * bq8_offset + 4 * ((iqs / 2) % 4), b + 4 + 2 * jm, b, iqs};
+    }
+    using WR = F::W;
+    __device__ static RP at(const RP& rp, int kbx) {
+        constexpr int S = int(sizeof(F::Block));
+        return {static_cast<const uint8_t*>(madw(rp.qs, kbx, S)), static_cast<const uint8_t*>(madw(rp.sc, kbx, S)),
+                static_cast<const uint8_t*>(madw(rp.blk, kbx, S)), rp.iqs};
+    }
+    __device__ static WR loadr(const RP& rp, int dv) {
+        constexpr int S = int(sizeof(F::Block));
+        const auto* ql = reinterpret_cast<const int*>(rp.qs + dv * S);
+        const auto* sc = rp.sc + dv * S;
+        WR r;
+        r.bq8_offset = 2 * ((rp.iqs / 2) / 4);
+        r.v[0] = ldg_nc_s32(ql);
+        r.v[1] = ldg_nc_s32(ql + 4);
+        const uint32_t s0 = ldg_nc_u16(sc), s2 = ldg_nc_u16(sc + 4), s4 = ldg_nc_u16(sc + 8);
+        const int dm = ldg_nc_s32(rp.blk + dv * S);
+        const int j = r.bq8_offset / 2;
+        const uint32_t hi = uint32_t(-int32_t(j >= 2));
+        r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        { half2 h; std::memcpy(&h, &dm, 4); r.dm = h; }
+        return r;
+    }
+    __device__ static int xb(int iqs) { return 2 * ((iqs / 2) / 4); }
+    __device__ static int xp(int iqs) { return (iqs / 2) % 4; }
+    template <int NC, bool FAST, class X>
+    __device__ static void applyr(const WR& r, const X& x, const int* qb, const float* db, int kby, int iqs, float (&out)[NC]) {
+        if constexpr (!FAST) {
+            apply<NC>(r, x, kby, iqs, out);
+        } else {
+            int u[4][NC];
+            float d8[2][NC];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                x.qat(qb + i * X::QB, u[2 * i]);
+                x.qat(qb + i * X::QB + x.qp(4), u[2 * i + 1]);
+                x.dat(db + i * X::DB, d8[i]);
+            }
+            const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
+            const uint8_t* m = sc + 2;
+            const float2 dm4f = __half22float2(r.dm);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                float sumf_d = 0.0f;
+                float sumf_m = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int v0i = (r.v[0] >> (4 * i)) & 0x0f0f0f0f;
+                    const int v1i = (r.v[1] >> (4 * i)) & 0x0f0f0f0f;
+                    const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1][c], STRATA_DP4A(v0i, u[2 * i][c], 0));
+                    const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1][c], STRATA_DP4A(0x01010101, u[2 * i][c], 0));
+                    sumf_d += d8[i][c] * i2f_small(dot1 * sc[i] + kI2fMagic);
+                    sumf_m += d8[i][c] * i2f_small(dot2 * m[i] + kI2fMagic);
+                }
+                out[c] = dm4f.x * sumf_d - dm4f.y * sumf_m;
+            }
+        }
+    }
+    template <int NC, class X>
+    __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+        int u[4][NC];
+        float d8[2][NC];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int b = kby + r.bq8_offset + i;
+            x.u(b, (iqs / 2) % 4, u[2 * i]);
+            x.u(b, (iqs / 2) % 4 + 4, u[2 * i + 1]);
+            x.scales(b, d8[i]);
+        }
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int uc[4] = {u[0][c], u[1][c], u[2][c], u[3][c]};
+            const float dc[2] = {d8[0][c], d8[1][c]};
+            out[c] = q4_q8_dot_impl(r.v, uc, sc, sc + 2, r.dm, dc);
+        }
+    }
+};
+#endif
 struct IlQ5K {
     using F = Q5KTraits;
     static constexpr bool PM = false;
@@ -621,6 +767,12 @@ constexpr int v2_minb() {
         if constexpr (R == 1 && NC <= 4) return 5;
         if constexpr (R == 2 && NC <= 2) return 5;
         return 4;
+#ifdef STRATA_Q4_OPT
+    } else if constexpr (std::is_same_v<I, IlQ4K>) {
+        if constexpr (R == 1 && NC <= 4) return 5;
+        if constexpr (R == 2 && NC <= 2) return 5;
+        return 4;
+#endif
     } else {
         if constexpr (R == 1 && NC <= 3) return 5;
         if constexpr (R == 2 && NC == 7) return 3;
@@ -633,6 +785,9 @@ constexpr bool v2_has_pf() {
     if constexpr (NOUT != NC) return false;
     if constexpr (std::is_same_v<I, IlQ6K>) return R == 1 || (R == 2 && NC <= 6);
     if constexpr (std::is_same_v<I, IlQ5K>) return (R == 1 && NC != 7) || (R == 2 && NC <= 4);
+#ifdef STRATA_Q4_OPT
+    if constexpr (std::is_same_v<I, IlQ4K>) return (R == 1 && NC != 7) || (R == 2 && NC <= 4);
+#endif
     return (R == 1 && NC != 7) || (R == 2 && NC <= 6);
 }
 
@@ -696,11 +851,17 @@ constexpr IlPfV2 kIlPfV2_89[] = {
     {23, {{0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x01, 0x01, 0x01, 0x01}, {0x00, 0x01, 0x01, 0x01, 0x01}}},
     {13, {{0x00, 0x00, 0x01, 0x01, 0x00}, {0x00, 0x01, 0x01, 0x01, 0x00}, {0x00, 0x01, 0x01, 0x01, 0x02}}},
     {14, {{0x41, 0x31, 0x00, 0x00, 0x41}, {0x00, 0x41, 0x31, 0x31, 0x41}, {0x00, 0x41, 0x31, 0x31, 0x31}}},
+#ifdef STRATA_Q4_OPT
+    {12, {{0x00, 0x01, 0x00, 0x02, 0x02}, {0x00, 0x01, 0x01, 0x01, 0x01}, {0x00, 0x01, 0x01, 0x01, 0x01}}},
+#endif
 };
 constexpr IlPf58V2 kIlPf58V2_89[] = {
     {23, {{0x00, 0x02, 0x02, 0x01, 0x32}, {0x00, 0x02, 0x02, 0x01, 0x02}, {0x00, 0x01, 0x02, 0x01, 0x02}, {0x00, 0x41, 0x01, 0x01, 0x01}}},
     {13, {{0x00, 0x01, 0x01, 0x01, 0x02}, {0x00, 0x02, 0x02, 0x02, 0x02}, {0x00, 0x02, 0x02, 0x02, 0x02}, {0x00, 0x02, 0x02, 0x01, 0x02}}},
     {14, {{0x00, 0x00, 0x41, 0x31, 0x42}, {0x00, 0x01, 0x41, 0x42, 0x32}, {0x00, 0x00, 0x31, 0x42, 0x01}, {0x00, 0x41, 0x02, 0x01, 0x31}}},
+#ifdef STRATA_Q4_OPT
+    {12, {{0x00, 0x41, 0x01, 0x01, 0x01}, {0x00, 0x41, 0x02, 0x02, 0x02}, {0x00, 0x02, 0x02, 0x02, 0x02}, {0x00, 0x41, 0x02, 0x02, 0x02}}},
+#endif
 };
 
 int il_v2_cc() {
@@ -731,6 +892,12 @@ bool il_v2_env_on() {
     }();
     return on;
 }
+#ifdef STRATA_Q4_OPT
+bool il_v2_env_not_zero() {
+    const char* v = std::getenv("STRATA_MMVQ_IL_V2");
+    return v == nullptr || !(v[0] == '0' && v[1] == '\0');
+}
+#endif
 
 int il_v2_pf_env() {
     static const int env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_PF"); return v ? std::atoi(v) : -1; }();
@@ -790,11 +957,25 @@ bool native_mmvq_il_v2_enabled() {
 
 void native_mmvq_il_v2_dispatch(int type, const void* weights, const void* x_q8_1, const void* x_il,
                                 float* y, int n_in, int n_out, int ncols, void* stream) {
+#ifdef STRATA_Q4_OPT
+    const bool ext = strata::core::mmvq_il_v2_ext_enabled();
+    const bool v2_on = ext
+        ? (g_il_v2_mode >= 0 ? (g_il_v2_mode != 0) : il_v2_env_not_zero())
+        : native_mmvq_il_v2_enabled();
+    const int max_n_in = ext ? 4096 : 2048;
+    const bool type_ok = (type == 23 || type == 13 || type == 14 || (ext && type == 12));
+    if (!v2_on || n_in <= 0 || n_in > max_n_in || (n_in % QK) != 0 ||
+        !type_ok || !native_mmvq_il_supported(type, ncols, n_out)) {
+        native_mmvq_il(type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
+        return;
+    }
+#else
     if (!native_mmvq_il_v2_enabled() || n_in <= 0 || n_in > 2048 || (n_in % QK) != 0 ||
         (type != 23 && type != 13 && type != 14) || !native_mmvq_il_supported(type, ncols, n_out)) {
         native_mmvq_il(type, weights, x_q8_1, x_il, y, n_in, n_out, ncols, stream);
         return;
     }
+#endif
     const int cc = il_v2_cc();
     const int r = g_il_v2_tune_rows ? g_il_v2_tune_rows : native_mmvq_il_rows_for(cc, type, ncols, n_out);
     if (r == 0) {
@@ -814,6 +995,9 @@ void native_mmvq_il_v2_dispatch(int type, const void* weights, const void* x_q8_
     case 23: launch_il_v2_rows<IlIQ4XS>(r, weights, x_il, y, n_in, n_out, ncols, s, pf, pf_rows, g_il_v2_tune_rows != 0, pad); break;
     case 13: launch_il_v2_rows<IlQ5K>(r, weights, x_il, y, n_in, n_out, ncols, s, pf, pf_rows, g_il_v2_tune_rows != 0, pad); break;
     case 14: launch_il_v2_rows<IlQ6K>(r, weights, x_il, y, n_in, n_out, ncols, s, pf, pf_rows, g_il_v2_tune_rows != 0, pad); break;
+#ifdef STRATA_Q4_OPT
+    case 12: launch_il_v2_rows<IlQ4K>(r, weights, x_il, y, n_in, n_out, ncols, s, pf, pf_rows, g_il_v2_tune_rows != 0, pad); break;
+#endif
     }
     const auto err = cudaGetLastError();
     if (err != cudaSuccess) {

@@ -531,6 +531,40 @@ inline bool suffix_batch_append_enabled() {
     const char* v = std::getenv("STRATA_SUFFIX_BATCH_APPEND");
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 }
+
+/// Opt-in (STRATA_GR_DOWN_LOWREG=1, default 0): low-register Q8_0 hyper-connection down kernel
+/// that stages R/bo/w_norm in 2-token waves before loading Q8_0 weights so register usage stays
+/// <= 128 (2 CTAs/SM on sm_86 and sm_89) with STACK:0 LOCAL:0 and 0-ULP parity vs gr_down_q8_fast_kernel.
+inline bool gr_down_lowreg_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_GR_DOWN_LOWREG");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_GDN_AB_SPLIT_T=1, default 0): split independent tokens across grid.y in
+/// gdn_ab_multi (up to 4 token tiles -> up to 128 CTAs at h_v=32, T>=4) with 0-ULP parity.
+inline bool gdn_ab_split_t_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_GDN_AB_SPLIT_T");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_MMVQ_IL_V2_EXT=1, default 0): extend native_mmvq_il_v2 to n_in <= 4096
+/// (multiples of 256) and Q4_K (type 12) with STACK:0 LOCAL:0 on sm_86 and sm_89.
+inline bool mmvq_il_v2_ext_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_MMVQ_IL_V2_EXT");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
 #endif
 
 }  // namespace strata::core
