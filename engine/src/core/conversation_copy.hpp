@@ -306,6 +306,9 @@ inline std::vector<T> copy_beating(const std::vector<T>& src) {
 }
 
 inline ConversationCheckpoint copy_checkpoint_beating(const ConversationCheckpoint& c) {
+#ifdef STRATA_Q4_OPT
+    if (c.is_shared()) return c;
+#endif
     ConversationCheckpoint o;
     o.ids = copy_beating(c.ids);
     o.imgs = copy_beating(c.imgs);
@@ -357,10 +360,20 @@ inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCh
 /// `storage` (optional): dropped checkpoints whose vectors the copies go into, taken from its back while it lasts
 inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::vector<ConversationCheckpoint>& cs,
                                                                     std::vector<ConversationCheckpoint>* storage = nullptr) {
+#ifdef STRATA_Q4_OPT
+    for (const auto& c : cs) if (!c.is_shared()) core::conversation_checkpoint_join(c.gdn.data());
+#else
     for (const auto& c : cs) core::conversation_checkpoint_join(c.gdn.data());
+#endif
     std::vector<ConversationCheckpoint> out;
     out.reserve(cs.size());
     for (const auto& c : cs) {
+#ifdef STRATA_Q4_OPT
+        if (c.is_shared()) {
+            out.push_back(c);
+            continue;
+        }
+#endif
         if (storage != nullptr && !storage->empty()) {
             out.push_back(std::move(storage->back()));
             storage->pop_back();
