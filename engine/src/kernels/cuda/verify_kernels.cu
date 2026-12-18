@@ -250,6 +250,28 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
                                                           float* __restrict__ beta, int n, int h_v, int T, int fast) {
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
 }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Opt-in token-split GDN alpha/beta kernel (STRATA_GDN_AB_SPLIT_T=1):
+// Splits independent T tokens across blockIdx.y (up to 4 tiles -> up to 128 CTAs at h_v=32, T>=4,
+// keeping w_alpha/w_beta (256 KiB) L2-resident on both sm_89 and sm_86 with zero atomics).
+// Calls the exact gdn_ab_body<TILE_MAX_T, EXACT_T> per slice for bit-exact 0-ULP parity vs baseline.
+template <int TILE_MAX_T, bool EXACT_T>
+__global__ void __launch_bounds__(64) gdn_ab_split_t_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+    const float* __restrict__ dt, const float* __restrict__ ssm_a, float* __restrict__ gate,
+    float* __restrict__ beta, int n, int h_v, int T, int fast) {
+    const int by = (int) blockIdx.y;
+    const int tiles = (int) gridDim.y;
+    const int q = T / tiles;
+    const int rem = T % tiles;
+    const int t0 = by * q + (by < rem ? by : rem);
+    const int nt = q + (by < rem ? 1 : 0);
+    if (nt <= 0) return;
+    gdn_ab_body<TILE_MAX_T, EXACT_T>((int) blockIdx.x, x + (size_t) t0 * (size_t) n, wa, wb, dt, ssm_a,
+                                     gate + (size_t) t0 * (size_t) h_v, beta + (size_t) t0 * (size_t) h_v,
+                                     n, h_v, nt, fast);
+}
+#endif
 
 // Wide tiled-8 GDN alpha/beta fallback (n_embd % 256 != 0): blockIdx.y covers 8-token tiles -> ZERO register spill.
 __global__ void __launch_bounds__(64) gdn_ab_tiled8_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
@@ -3202,6 +3224,28 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             }
         }
         check("gdn_ab_wmma_r97");
+        return;
+    }
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (n_tok >= 2 && strata::core::gdn_ab_split_t_enabled()) {
+        const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
+        const int t_tiles = (n_tok <= 16) ? (n_tok < 4 ? n_tok : 4) : ((n_tok + 3) / 4);
+        const dim3 grid(blocks, (unsigned) t_tiles);
+        cudaStream_t st = (cudaStream_t) stream;
+        const int fast = gdn_ab_fast();
+        if (n_tok <= 4) {
+            gdn_ab_split_t_kernel<1, true><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+        } else if (n_tok == 8) {
+            gdn_ab_split_t_kernel<2, true><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+        } else if (n_tok < 8) {
+            gdn_ab_split_t_kernel<2, false><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+        } else if ((n_tok % t_tiles) == 0 && (n_tok / t_tiles) == 4) {
+            gdn_ab_split_t_kernel<4, true><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+        } else {
+            gdn_ab_split_t_kernel<4, false><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+        }
+        check("gdn_ab_split_t");
         return;
     }
 #endif
