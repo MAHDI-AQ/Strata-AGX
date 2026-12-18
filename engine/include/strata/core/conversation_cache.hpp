@@ -341,7 +341,15 @@ struct ConversationCheckpoint {
 inline ConversationCheckpoint freeze_shared_checkpoint(
     ConversationCheckpoint&& src,
     const std::shared_ptr<ConvCheckpointPayloadPool>& pool) {
-    if (src.is_shared()) return std::move(src);
+    if (src.is_shared()) {
+        for (auto& part : src.stage_parts) {
+            part.used = src.used;
+            part.pinned = src.pinned;
+            part.turn_k_preserved = src.turn_k_preserved;
+            part.plan = src.plan;
+        }
+        return std::move(src);
+    }
     auto make_payload = [&](ConversationCheckpoint&& c,
                             const std::shared_ptr<const std::vector<int32_t>>& sids)
         -> std::shared_ptr<const ConvCheckpointPayload> {
@@ -536,7 +544,12 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         if (c.stage_parts_count() != stages) continue;
         if (c.is_shared()) {
             for (size_t k = 0; k < stages; ++k) {
-                out.parts[k].push_back(c.stage_parts[k]);
+                ConversationCheckpoint part = c.stage_parts[k];
+                part.used = c.used;
+                part.pinned = c.pinned;
+                part.turn_k_preserved = c.turn_k_preserved;
+                part.plan = c.plan;
+                out.parts[k].push_back(std::move(part));
             }
             continue;
         }
@@ -546,6 +559,10 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part;
             part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned;
+#ifdef STRATA_Q4_OPT
+            part.turn_k_preserved = c.turn_k_preserved;
+            part.plan = c.plan;
+#endif
             out.parts[k].push_back(std::move(part));
         }
     }
@@ -700,6 +717,26 @@ inline void prune_checkpoints_for_park(std::vector<ConversationCheckpoint>& cps,
     pruned.reserve(kept.size());
     for (size_t idx : kept) pruned.push_back(std::move(cps[idx]));
     cps = std::move(pruned);
+}
+
+/// Find the deepest valid checkpoint length `0 < ck_len <= req_pfx` in a slot's checkpoint list
+/// with `stage_parts.size() == n_stages` and total prefill delta `(req_pfx - ck_len) + bin_len <= max_delta`.
+/// Exact match `ck_len == req_pfx` is always preferred (even if `max_delta == 0` disables budget check).
+inline int64_t badmit_find_slot_rewind_ckpt(const std::vector<ConversationCheckpoint>& checks,
+                                            size_t n_stages, int64_t req_pfx,
+                                            int64_t bin_len, int64_t max_delta) noexcept {
+    if (req_pfx <= 0 || bin_len < 0) return 0;
+    int64_t best = 0;
+    for (const auto& c : checks) {
+        if (c.stage_parts.size() != n_stages) continue;
+        const int64_t cl = static_cast<int64_t>(c.ids_view().size());
+        if (cl == req_pfx) return req_pfx;
+        if (cl > 0 && cl < req_pfx && cl > best) {
+            const int64_t rewound_delta = (req_pfx - cl) + bin_len;
+            if (max_delta <= 0 || rewound_delta <= max_delta) best = cl;
+        }
+    }
+    return best;
 }
 #endif
 
@@ -994,6 +1031,39 @@ inline bool parse_conversation_cache_swap_block_mib(std::string_view text, int& 
 inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
     return (size_t) mib << 20;
 }
+
+#ifdef STRATA_Q4_OPT
+/// Find the deepest valid checkpoint length `0 < ck_len <= req_pfx` present across stage 0 AND all
+/// `n_stages` stage_images of a parked SavedConversation whose rewound delta fits `max_delta`.
+inline int64_t badmit_find_saved_rewind_ckpt(const SavedConversation& conv, size_t n_stages,
+                                             int64_t req_pfx, int64_t bin_len,
+                                             int64_t max_delta) noexcept {
+    if (req_pfx <= 0 || bin_len < 0 || conv.stage_images.size() != n_stages) return 0;
+    auto all_stages_have = [&](int64_t cl) noexcept -> bool {
+        for (size_t k = 0; k < n_stages; ++k) {
+            bool found = false;
+            for (const auto& sc : conv.stage_images[k].checkpoints) {
+                if (static_cast<int64_t>(sc.ids_view().size()) == cl) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    };
+    int64_t best = 0;
+    for (const auto& c : conv.checkpoints) {
+        const int64_t cl = static_cast<int64_t>(c.ids_view().size());
+        if (cl == req_pfx && all_stages_have(cl)) return req_pfx;
+        if (cl > 0 && cl < req_pfx && cl > best) {
+            const int64_t rewound_delta = (req_pfx - cl) + bin_len;
+            if ((max_delta <= 0 || rewound_delta <= max_delta) && all_stages_have(cl)) best = cl;
+        }
+    }
+    return best;
+}
+#endif
 
 class ConversationCache {
 public:

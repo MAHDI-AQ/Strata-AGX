@@ -1100,24 +1100,31 @@ def _to_i32_array(seq) -> array.array | None:
 
 def _lcp_len_zero_copy(a, b, *, mv_a: memoryview | None = None, mv_b: memoryview | None = None) -> int:
     """O(log N) binary-search LCP via zero-copy memoryview(array('i'))[lo:mid].
-    Compares [lo:mid] (not [0:mid]) after fast full-prefix and index-0 checks:
-    zero list-slice allocations and <= N total element comparisons in C memcmp."""
+    O(1) short-circuit on empty or index-0 mismatch BEFORE any array('i') conversion,
+    and slices [:lim] when converting uncached lists so cold 131K/256K prompts never
+    materialize full int32 copies against short held slots."""
+    la = len(mv_a) if mv_a is not None else len(a)
+    lb = len(mv_b) if mv_b is not None else len(b)
+    lim = min(la, lb)
+    if lim <= 0:
+        return 0
+    v0_a = mv_a[0] if mv_a is not None else a[0]
+    v0_b = mv_b[0] if mv_b is not None else b[0]
+    if v0_a != v0_b:
+        return 0
     if mv_a is None:
-        arr_a = _to_i32_array(a)
+        src_a = a if (isinstance(a, array.array) and a.typecode == "i") else (a[:lim] if la > lim else a)
+        arr_a = _to_i32_array(src_a)
         if arr_a is not None:
             mv_a = memoryview(arr_a)
     if mv_b is None:
-        arr_b = _to_i32_array(b)
+        src_b = b if (isinstance(b, array.array) and b.typecode == "i") else (b[:lim] if lb > lim else b)
+        arr_b = _to_i32_array(src_b)
         if arr_b is not None:
             mv_b = memoryview(arr_b)
     if mv_a is not None and mv_b is not None:
-        lim = min(len(mv_a), len(mv_b))
-        if lim <= 0:
-            return 0
         if mv_a[:lim] == mv_b[:lim]:
             return lim
-        if mv_a[0] != mv_b[0]:
-            return 0
         lo, hi = 1, lim - 1
         while lo < hi:
             mid = (lo + hi + 1) >> 1
@@ -1127,8 +1134,7 @@ def _lcp_len_zero_copy(a, b, *, mv_a: memoryview | None = None, mv_b: memoryview
                 hi = mid - 1
         return lo
     # Fallback for non-int32 sequences
-    lim = min(len(a), len(b))
-    pfx = 0
+    pfx = 1
     while pfx < lim and a[pfx] == b[pfx]:
         pfx += 1
     return pfx
@@ -1138,14 +1144,22 @@ def _prefix_eq_zero_copy(a, b, length: int, *, mv_a: memoryview | None = None, m
     """Zero-copy exact prefix equality on the first `length` tokens."""
     if length <= 0:
         return True
-    if len(a) < length or len(b) < length:
+    la = len(mv_a) if mv_a is not None else len(a)
+    lb = len(mv_b) if mv_b is not None else len(b)
+    if la < length or lb < length:
+        return False
+    if (mv_a[0] if mv_a is not None else a[0]) != (mv_b[0] if mv_b is not None else b[0]):
+        return False
+    if (mv_a[length - 1] if mv_a is not None else a[length - 1]) != (mv_b[length - 1] if mv_b is not None else b[length - 1]):
         return False
     if mv_a is None:
-        arr_a = _to_i32_array(a)
+        src_a = a if (isinstance(a, array.array) and a.typecode == "i") else (a[:length] if la > length else a)
+        arr_a = _to_i32_array(src_a)
         if arr_a is not None:
             mv_a = memoryview(arr_a)
     if mv_b is None:
-        arr_b = _to_i32_array(b)
+        src_b = b if (isinstance(b, array.array) and b.typecode == "i") else (b[:length] if lb > length else b)
+        arr_b = _to_i32_array(src_b)
         if arr_b is not None:
             mv_b = memoryview(arr_b)
     if mv_a is not None and mv_b is not None:
@@ -1158,7 +1172,8 @@ def _prefix_crc32_zero_copy(seq, length: int, *, mv: memoryview | None = None) -
     if length <= 0:
         return 0
     if mv is None:
-        arr = _to_i32_array(seq)
+        src = seq if (isinstance(seq, array.array) and seq.typecode == "i") else (seq[:length] if len(seq) > length else seq)
+        arr = _to_i32_array(src)
         if arr is not None:
             mv = memoryview(arr)
     if mv is not None:
@@ -5017,7 +5032,8 @@ class StrataEngine:
                             pfx = hyd
                             pfx_crc = base_crc_t
                         elif exp_seq > 0 and hyd == exp_seq and exp_crc:
-                            actual_crc = _prefix_crc32_zero_copy(t.prompt, hyd) if fast_bin_pfx_on else (zlib.crc32(array.array("i", t.prompt[:hyd]).tobytes()) & 0xFFFFFFFF)
+                            _mv_t = memoryview(t.prompt_arr) if (fast_bin_pfx_on and t.prompt_arr is not None) else None
+                            actual_crc = _prefix_crc32_zero_copy(t.prompt, hyd, mv=_mv_t) if fast_bin_pfx_on else (zlib.crc32(array.array("i", t.prompt[:hyd]).tobytes()) & 0xFFFFFFFF)
                             if actual_crc == exp_crc:
                                 pfx = hyd
                                 pfx_crc = actual_crc
@@ -5026,7 +5042,8 @@ class StrataEngine:
                         exp_tk = int(getattr(t.cancel, "_strata_expected_turn_k", 0) or 0)
                         exp_tk_crc = int(getattr(t.cancel, "_strata_expected_turn_crc32", 0) or 0)
                         if 0 < exp_tk < len(t.prompt) and exp_tk <= hyd and exp_tk_crc:
-                            tk_crc = _prefix_crc32_zero_copy(t.prompt, exp_tk) if fast_bin_pfx_on else (zlib.crc32(array.array("i", t.prompt[:exp_tk]).tobytes()) & 0xFFFFFFFF)
+                            _mv_t = memoryview(t.prompt_arr) if (fast_bin_pfx_on and t.prompt_arr is not None) else None
+                            tk_crc = _prefix_crc32_zero_copy(t.prompt, exp_tk, mv=_mv_t) if fast_bin_pfx_on else (zlib.crc32(array.array("i", t.prompt[:exp_tk]).tobytes()) & 0xFFFFFFFF)
                             if tk_crc == exp_tk_crc:
                                 pfx = exp_tk
                                 pfx_crc = tk_crc

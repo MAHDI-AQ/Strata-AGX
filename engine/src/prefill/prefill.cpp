@@ -8626,10 +8626,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #elif defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (fused_upmix_done) {
                     hdown_silu = true;
-                } else if (!hcd && !hdown && !m.xn16_lo && !m.lo16_lo && !xf16 && wd->q8_scale == nullptr &&
-                           wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
-                           strata::core::pf_gr_fused_upmix_enabled()) {
-                    hdown_silu = gr_down_silu(m.xn16, ldx, (const uint16_t*) wd->data, m.lo16, T, m.cs);
                 }
 #endif
                 if (!hdown_silu) {
@@ -12603,7 +12599,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         };
                         const bool fc = (half == 1 && moe_combine_deferred);
                         const size_t r_sz = (size_t) T * (size_t) D * sizeof(float);
-                        const size_t grs_sz = (size_t) T * sizeof(float);
+                        const size_t grs_sz = (size_t) T * (size_t) HC * sizeof(float);
                         const size_t inj_sz = (size_t) T * (size_t) HC * sizeof(float);
                         const size_t xn_sz = (size_t) T * (size_t) ldx * sizeof(uint16_t);
                         const size_t lo_sz = (size_t) T * (size_t) LR * sizeof(uint16_t);

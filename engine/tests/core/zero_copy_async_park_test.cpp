@@ -355,6 +355,80 @@ int main() {
         const size_t frozen_b = frozen.bytes();
         check(frozen_b <= raw_b + 512, "frozen multi-stage checkpoint bytes() does not double-count ids");
     }
+
+    // Regression 4: 4-stage frozen checkpoint with post-freeze turn_k_preserved=true + STRATA_CONV_PARK_KEEP_CKPTS=2
+    // split -> select_kept_checkpoint_indices on all 4 stages -> merge MUST stay aligned (prevents L3004 restore crash).
+    {
+        auto pool = std::make_shared<ConvCheckpointPayloadPool>(true, 16);
+        auto make_4stage = [&](size_t len, uint8_t tag) {
+            ConversationCheckpoint raw;
+            raw.ids.resize(len);
+            for (size_t i = 0; i < len; ++i) raw.ids[i] = static_cast<int32_t>(i + 10);
+            raw.gdn.assign(2048, tag);
+            raw.ple.assign(64, tag);
+            for (int k = 0; k < 3; ++k) {
+                ConversationCheckpoint p;
+                p.gdn.assign(2048, static_cast<uint8_t>(tag + k + 1));
+                p.ple.assign(64, static_cast<uint8_t>(tag + k + 1));
+                raw.stage_parts.push_back(std::move(p));
+            }
+            return freeze_shared_checkpoint(std::move(raw), pool);
+        };
+        std::vector<ConversationCheckpoint> checks;
+        checks.push_back(make_4stage(2775, 11));  // root checkpoint (unpinned, turn_k_preserved=false)
+        checks.push_back(make_4stage(9491, 22));  // turn_k checkpoint (initially frozen with turn_k_preserved=false)
+
+        // Simulate async-park marking deepest checkpoint turn_k_preserved=true AFTER freeze!
+        checks[1].turn_k_preserved = true;
+        checks[1] = freeze_shared_checkpoint(std::move(checks[1]), pool);
+        check(checks[1].stage_parts.size() == 3, "4-stage frozen checkpoint retains 3 stage_parts");
+        for (size_t k = 0; k < 3; ++k) {
+            check(checks[1].stage_parts[k].turn_k_preserved, "freeze_shared_checkpoint propagates turn_k_preserved to stage_parts");
+        }
+
+        // Also simulate root pinned mutation directly before split (without re-calling freeze)
+        checks[0].pinned = true;
+        auto split = conversation_checkpoints_split(std::move(checks), 3);
+        check(split.stage0.size() == 2, "split stage0 has 2 checkpoints");
+
+        // Prune stage0 and each stage_part independently under STRATA_CONV_PARK_KEEP_CKPTS=2
+        SavedConversation saved;
+        auto keep0 = select_kept_checkpoint_indices(split.stage0, 2);
+        for (size_t idx : keep0) saved.checkpoints.push_back(split.stage0[idx]);
+        saved.stage_images.resize(3);
+        for (size_t k = 0; k < 3; ++k) {
+            auto keepk = select_kept_checkpoint_indices(split.parts[k], 2);
+            check(keepk.size() == keep0.size(), "every stage keeps identical checkpoint count under keep_ckpts=2");
+            for (size_t idx : keepk) saved.stage_images[k].checkpoints.push_back(split.parts[k][idx]);
+        }
+
+        // Restore merge MUST succeed and expose checkpoint 9491 with all 3 stage_parts intact!
+        ConversationCheckpointSplit mcs;
+        mcs.stage0 = saved.checkpoints;
+        for (const auto& si : saved.stage_images) mcs.parts.push_back(si.checkpoints);
+        std::vector<ConversationCheckpoint> merged;
+        check(conversation_checkpoints_merge(std::move(mcs), merged), "4-stage frozen checkpoint merge succeeds after keep_ckpts=2");
+        check(merged.size() == 2, "merged checkpoint vector retains both root and turn_k checkpoints");
+        check(merged[1].ids_view().size() == 9491 && merged[1].stage_parts.size() == 3,
+              "merged turn_k=9491 checkpoint has all 3 stage_parts");
+        for (size_t k = 0; k < 3; ++k) {
+            check(merged[1].stage_parts[k].ids_view().size() == 9491 &&
+                  merged[1].stage_parts[k].gdn_view().size() == 2048,
+                  "merged stage_part exposes valid ids_view and gdn_view");
+        }
+
+        // Regression 5: BADMIT warm rewind when STRATA_WARM_DELTA_CKPT_MIN skips intermediate turn_k (9563 -> 9491)
+        check(badmit_find_slot_rewind_ckpt(merged, 3, 9491, 64, 2048) == 9491,
+              "BADMIT slot rewind exact match returns 9491");
+        check(badmit_find_slot_rewind_ckpt(merged, 3, 9563, 65, 2048) == 9491,
+              "BADMIT slot rewind rewinds skipped 9563 back to deepest valid checkpoint 9491");
+        check(badmit_find_slot_rewind_ckpt(merged, 3, 9563, 2000, 2048) == 0,
+              "BADMIT slot rewind rejects when rewound delta (72 + 2000) exceeds max_delta (2048)");
+        check(badmit_find_saved_rewind_ckpt(saved, 3, 9563, 65, 2048) == 9491,
+              "BADMIT parked SavedConversation rewind rewinds skipped 9563 back to 9491 across all 4 stages");
+        check(badmit_find_saved_rewind_ckpt(saved, 3, 9563, 2000, 2048) == 0,
+              "BADMIT parked SavedConversation rewind respects max_delta");
+    }
 #else
     check(true, "non-q4_lite CPU build smoke pass");
 #endif
