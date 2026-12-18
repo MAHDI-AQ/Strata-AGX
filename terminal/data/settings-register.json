@@ -1757,7 +1757,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2926,
+     "line": 3530,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -1790,7 +1790,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2946,
+     "line": 3550,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7424,19 +7424,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3333,
+     "line": 3975,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3589,
+     "line": 4231,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 4104,
+     "line": 4801,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10414,13 +10414,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 6681,
+     "line": 7396,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 6726,
+     "line": 7441,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -14143,6 +14143,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_AB_OCC16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 362,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_date": "2026-12-18",
+   "last_date": "2026-12-18",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): launches gdn_ab_multi and gdn_ab_split_t with __launch_bounds__(64, 16) and bounded inner unroll (<=64 regs, STACK:0 LOCAL:0 on sm_86 and sm_89; lifts sm_86 occupancy to 66.7% with 0-ULP parity).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_AB_SPLIT_T",
    "backends": [
     "cuda"
@@ -14185,7 +14215,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3995,
+     "line": 4692,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14437,19 +14467,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3332,
+     "line": 3974,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3588,
+     "line": 4230,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 4100,
+     "line": 4797,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -15117,7 +15147,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3900,
+     "line": 4597,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -15384,19 +15414,19 @@
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3331,
+     "line": 3973,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3587,
+     "line": 4229,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3836,
+     "line": 4533,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -15460,6 +15490,36 @@
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[reviewed] On by default for gfx1151, gfx12 (=1), and sm_120 wide builds (kVerifyMaxT >= 16, split_min_t = 16 in verify_kernels.cu); opt-in elsewhere; env var overrides.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GDN_STEP_VEC128",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 367,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_date": "2026-12-18",
+   "last_date": "2026-12-18",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): enables 16-byte-aligned LDG.128/STG.128 vectorized memory access in gdn_step_norm_multi / groups / meta / pingpong with safe scalar fallback on unaligned pointers or strides (0-ULP parity).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -15829,7 +15889,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3903,
+     "line": 4600,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41841,7 +41901,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 6547,
+     "line": 7262,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -52927,7 +52987,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2902,
+     "line": 3506,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -81682,7 +81742,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 7415,
+     "line": 8130,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -81715,7 +81775,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 7416,
+     "line": 8131,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -81814,7 +81874,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3864,
+     "line": 4561,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -82801,7 +82861,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 6409,
+     "line": 7124,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_int"
     }
@@ -84460,7 +84520,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 6392,
+     "line": 7107,
      "backend": "cuda-hip",
      "fn": "r9700_q4_env_sub"
     }
@@ -86895,7 +86955,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 4434,
+     "line": 5149,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -87296,7 +87356,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 6338,
+     "line": 7053,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -88295,7 +88355,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 4028,
+     "line": 4725,
      "backend": "cuda-hip",
      "fn": "rtx30_q4_env_sub"
     }
@@ -88328,7 +88388,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3937,
+     "line": 4634,
      "backend": "cuda-hip",
      "fn": "rtx30_q4_env_sub"
     }
@@ -90394,6 +90454,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SH9_VEC128",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/moe_sh9_q4.cuh",
+     "line": 1018,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_date": "2026-12-18",
+   "last_date": "2026-12-18",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): 1 enables aligned 128-bit LDG.128 + branchless __funnelshift_r sh9 decode loads on Q3_K only (+12% Cold-L2); 2 enables all 6 supported formats (Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS + Q8_0 shared expert) with 0-ULP bit-exact parity.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SHARED_KV_CELLS",
    "backends": [
     "cuda-hip"
@@ -92213,7 +92303,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3619,
+     "line": 4261,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
