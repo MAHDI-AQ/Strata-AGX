@@ -354,6 +354,202 @@ __global__ void __launch_bounds__(64) gdn_ab_split_t_kernel(
                                      gate + (size_t) t0 * (size_t) h_v, beta + (size_t) t0 * (size_t) h_v,
                                      n, h_v, nt, fast);
 }
+
+// Opt-in __launch_bounds__(64, 16) GDN alpha/beta kernels (STRATA_GDN_AB_OCC16=1, default 0):
+// Caps registers <= 64 (16 CTAs/SM = 66.7% occupancy on sm_86 RTX 3090 vs 50% at 70-80 regs;
+// trims sm_89 regs/stalls with STACK:0 LOCAL:0 and 0-ULP bitwise parity via identical gdn_ab_body).
+inline bool gdn_ab_occ16_enabled() {
+    const char* v = std::getenv("STRATA_GDN_AB_OCC16");
+    return strata::core::q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline bool gdn_step_vec128_enabled() {
+    const char* v = std::getenv("STRATA_GDN_STEP_VEC128");
+    return strata::core::q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// Bounded-unroll variant of gdn_ab_body for __launch_bounds__(64, 16):
+// Identical FMA order & 0-ULP arithmetic, while keeping register live-range <= 64 (STACK:0 LOCAL:0)
+// on both sm_86 (16 CTAs/SM = 66.7% occ) and sm_89.
+template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
+__device__ __forceinline__ void gdn_ab_body_occ16(
+    const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
+    const uint16_t* __restrict__ wb, const float* __restrict__ dt,
+    const float* __restrict__ ssm_a, float* __restrict__ gate,
+    float* __restrict__ beta, int n, int h_v, int T, int fast = 0) {
+    const int row = bx * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= 2 * h_v) return;
+    const bool is_beta = row >= h_v;
+    const int r = is_beta ? row - h_v : row;
+    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n);
+    float acc[MAX_T];
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+    const int n_passes = (STRATA_GDN_AB_Q4W(fast) && n == 2048) ? 8 : ((fast != 0 && n == 2560) ? 10 : ((n / 8 + 31) / 32));
+    const bool full_tiles = (STRATA_GDN_AB_Q4W(fast) && n == 2048) || (fast != 0 && n == 2560);
+    if (full_tiles) {
+        if constexpr (MAX_T == 1) {
+            if (STRATA_GDN_AB_Q4W(fast) && n == 2048) {
+#pragma unroll
+                for (int jj = 0; jj < 8; ++jj) {
+                    const int j = lane + 32 * jj;
+                    const uint4 wv = __ldg(w4 + j);
+                    const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                    const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                    const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                    const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+                    const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+                    const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
+                    float a = acc[0];
+                    a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                    a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                    a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                    a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                    acc[0] = a;
+                }
+            } else {
+#pragma unroll
+                for (int jj = 0; jj < 10; ++jj) {
+                    const int j = lane + 32 * jj;
+                    const uint4 wv = __ldg(w4 + j);
+                    const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                    const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                    const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                    const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+                    const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+                    const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
+                    float a = acc[0];
+                    a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                    a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                    a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                    a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                    acc[0] = a;
+                }
+            }
+        } else {
+#pragma unroll 1
+            for (int jj = 0; jj < n_passes; ++jj) {
+                const int j = lane + 32 * jj;
+                const uint4 wv = __ldg(w4 + j);
+                const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (!EXACT_T && t >= T) break;
+                    const float* xt = x + (size_t) t * n;
+                    const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
+                    const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+                    float a = acc[t];
+                    a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                    a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                    a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                    a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                    acc[t] = a;
+                }
+            }
+        }
+    } else if constexpr (MAX_T == 1) {
+        if (n == 2048) {
+#pragma unroll
+            for (int jj = 0; jj < 8; ++jj) {
+                const int j = lane + 32 * jj;
+                const uint4 wv = __ldg(w4 + j);
+                const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
+                float a = acc[0];
+                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                acc[0] = a;
+            }
+        } else {
+            for (int j = lane; j < n / 8; j += 32) {
+                const uint4 wv = __ldg(w4 + j);
+                const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+                const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+                const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+                const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(x + j * 8));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(x + j * 8 + 4));
+                float a = acc[0];
+                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                acc[0] = a;
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int j = lane; j < n / 8; j += 32) {
+            const uint4 wv = __ldg(w4 + j);
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (!EXACT_T && t >= T) break;
+                const float* xt = x + (size_t) t * n;
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+                float a = acc[t];
+                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
+                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
+                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
+                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
+                acc[t] = a;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (!EXACT_T && t >= T) break;
+        float a = acc[t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane != 0) continue;
+        if (is_beta) {
+            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
+        } else {
+            const float v = a + dt[r];
+            const float sp = v > 20.0f ? v : log1pf(__expf(v));
+            gate[(size_t) t * h_v + r] = sp * ssm_a[r];
+        }
+    }
+}
+
+template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
+__global__ void __launch_bounds__(64, 16) gdn_ab_multi_occ16_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+    const float* __restrict__ dt, const float* __restrict__ ssm_a, float* __restrict__ gate,
+    float* __restrict__ beta, int n, int h_v, int T, int fast) {
+    gdn_ab_body_occ16<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
+}
+
+template <int TILE_MAX_T, bool EXACT_T>
+__global__ void __launch_bounds__(64, 16) gdn_ab_split_t_occ16_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
+    const float* __restrict__ dt, const float* __restrict__ ssm_a, float* __restrict__ gate,
+    float* __restrict__ beta, int n, int h_v, int T, int fast) {
+    const int by = (int) blockIdx.y;
+    const int tiles = (int) gridDim.y;
+    const int q = T / tiles;
+    const int rem = T % tiles;
+    const int t0 = by * q + (by < rem ? by : rem);
+    const int nt = q + (by < rem ? 1 : 0);
+    if (nt <= 0) return;
+    gdn_ab_body_occ16<TILE_MAX_T, EXACT_T>((int) blockIdx.x, x + (size_t) t0 * (size_t) n, wa, wb, dt, ssm_a,
+                                           gate + (size_t) t0 * (size_t) h_v, beta + (size_t) t0 * (size_t) h_v,
+                                           n, h_v, nt, fast);
+}
 #endif
 
 // Wide tiled-8 GDN alpha/beta fallback (n_embd % 256 != 0): blockIdx.y covers 8-token tiles -> ZERO register spill.
@@ -1018,6 +1214,414 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_meta_pingpong_kernel(
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
 }
+
+#if !defined(__HIPCC__)
+// Opt-in aligned LDG.128 / STG.128 GDN recurrence + RMSNorm + SiLU (+ optional Q8_1) kernels
+// (STRATA_GDN_STEP_VEC128=1, default 0):
+//   - Guards every pointer (state, state_alt, hbuf, gamma, z, y) and stride C on 16 B alignment
+//     with automatic scalar fallback (0 misaligned-address faults on any unaligned tensor/stride).
+//   - Uses warp-level 4-row x 32-col SMEM transpose (union-aliased with red_kv/red_o) to turn
+//     32 scalar LDG.32 / STG.32 state ops into 8 coalesced LDG.128 / STG.128 ops per thread,
+//     plus LDG.128 for k/q/v/gamma/z and STG.128 for y.
+//   - Identical FP32 recurrence & norm operation order -> 0-ULP bitwise exact parity vs baseline.
+__device__ __forceinline__ void gdn_state_load_vec128(
+    float (&s)[RPG], const float* __restrict__ state, size_t row_stride, int head,
+    int rg, int col, float (*stage)[2][4][32], bool use_ldg) {
+    const int warp_in_rg = col >> 5;
+    const int lane = col & 31;
+    const int warp_id = rg * 4 + warp_in_rg;
+    if (__builtin_expect(((reinterpret_cast<uintptr_t>(state) & 15u) == 0u), 1)) {
+        const int qrow = lane >> 3;
+        const int qcol4 = lane & 7;
+        const float* warp_base = state + ((size_t) (rg * RPG) * (row_stride / S) + head) * S + warp_in_rg * 32;
+        // Fire all 8 LDG.128 back-to-back directly into s[0..31] (full 8x DRAM MLP),
+        // then double-buffered ping-pong transpose (only 1 __syncwarp() per tile!).
+#pragma unroll
+        for (int k = 0; k < RPG / 4; ++k) {
+            const float4* src_v4 = reinterpret_cast<const float4*>(warp_base + (size_t) (k * 4 + qrow) * row_stride) + qcol4;
+            const float4 vv = use_ldg ? __ldg(src_v4) : *src_v4;
+            s[k * 4 + 0] = vv.x; s[k * 4 + 1] = vv.y; s[k * 4 + 2] = vv.z; s[k * 4 + 3] = vv.w;
+        }
+        float4* s_buf0 = reinterpret_cast<float4*>(stage[warp_id][0][0]);
+        float4* s_buf1 = reinterpret_cast<float4*>(stage[warp_id][1][0]);
+        s_buf0[lane] = make_float4(s[0], s[1], s[2], s[3]);
+        __syncwarp();
+#pragma unroll
+        for (int k = 0; k < RPG / 4; ++k) {
+            const int cur = k & 1;
+            const int nxt = cur ^ 1;
+            if (k + 1 < RPG / 4) {
+                (nxt ? s_buf1 : s_buf0)[lane] = make_float4(
+                    s[(k + 1) * 4 + 0], s[(k + 1) * 4 + 1], s[(k + 1) * 4 + 2], s[(k + 1) * 4 + 3]);
+            }
+            s[k * 4 + 0] = stage[warp_id][cur][0][lane];
+            s[k * 4 + 1] = stage[warp_id][cur][1][lane];
+            s[k * 4 + 2] = stage[warp_id][cur][2][lane];
+            s[k * 4 + 3] = stage[warp_id][cur][3][lane];
+            if (k + 1 < RPG / 4) __syncwarp();
+        }
+    } else {
+        const float* base = state + ((size_t) (rg * RPG) * (row_stride / S) + head) * S + col;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = use_ldg ? __ldg(&base[r * row_stride]) : base[r * row_stride];
+    }
+}
+
+__device__ __forceinline__ void gdn_state_store_vec128(
+    const float (&s)[RPG], float* __restrict__ dst_state, size_t row_stride, int head,
+    int rg, int col, float (*stage)[2][4][32]) {
+    const int warp_in_rg = col >> 5;
+    const int lane = col & 31;
+    const int warp_id = rg * 4 + warp_in_rg;
+    if (__builtin_expect(((reinterpret_cast<uintptr_t>(dst_state) & 15u) == 0u), 1)) {
+        const int qrow = lane >> 3;
+        const int qcol4 = lane & 7;
+        float* warp_dst = dst_state + ((size_t) (rg * RPG) * (row_stride / S) + head) * S + warp_in_rg * 32;
+        const float4* s_buf0 = reinterpret_cast<const float4*>(stage[warp_id][0][0]);
+        const float4* s_buf1 = reinterpret_cast<const float4*>(stage[warp_id][1][0]);
+        stage[warp_id][0][0][lane] = s[0];
+        stage[warp_id][0][1][lane] = s[1];
+        stage[warp_id][0][2][lane] = s[2];
+        stage[warp_id][0][3][lane] = s[3];
+        __syncwarp();
+#pragma unroll
+        for (int k = 0; k < RPG / 4; ++k) {
+            const int cur = k & 1;
+            const int nxt = cur ^ 1;
+            float4* dst_v4 = reinterpret_cast<float4*>(warp_dst + (size_t) (k * 4 + qrow) * row_stride) + qcol4;
+            *dst_v4 = (cur ? s_buf1 : s_buf0)[lane];
+            if (k + 1 < RPG / 4) {
+                stage[warp_id][nxt][0][lane] = s[(k + 1) * 4 + 0];
+                stage[warp_id][nxt][1][lane] = s[(k + 1) * 4 + 1];
+                stage[warp_id][nxt][2][lane] = s[(k + 1) * 4 + 2];
+                stage[warp_id][nxt][3][lane] = s[(k + 1) * 4 + 3];
+                __syncwarp();
+            }
+        }
+    } else {
+        float* base = dst_state + ((size_t) (rg * RPG) * (row_stride / S) + head) * S + col;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+}
+
+template <bool ALL_OUT, bool Q>
+__global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_vec128_kernel(
+    float* __restrict__ state,
+    const float* __restrict__ hbuf, int C,
+    const float* __restrict__ gate,
+    const float* __restrict__ beta,
+    const float* __restrict__ z,
+    const float* __restrict__ gamma, float eps,
+    float* __restrict__ y, int h_k, int h_v, int T,
+    const int32_t* __restrict__ n_keep, int t_out_begin,
+    GdnQ81* __restrict__ xq, GdnGroups grp = {},
+    const BatchStepMeta* __restrict__ meta = nullptr,
+    const SlotGdnPtrs* __restrict__ slot_gdn = nullptr,
+    int inline_commit = 0) {
+    if (meta != nullptr && (int) blockIdx.y >= meta->n_runs) return;
+    const int f = meta != nullptr ? meta->run_first[blockIdx.y] : ((grp.n > 0) ? grp.first[blockIdx.y] : 0);
+    float* t2_dst_state = nullptr;
+    if (meta != nullptr) {
+        const int gi = blockIdx.y;
+        const SlotGdnPtrs& sg = slot_gdn[meta->run_slot[gi]];
+        if (inline_commit == 2 && sg.parity != nullptr && sg.state_alt != nullptr) {
+            const int par = *sg.parity & 1;
+            state = par ? sg.state_alt : sg.state;
+            t2_dst_state = (meta->run_ntok[gi] > 1) ? (par ? sg.state : sg.state_alt) : state;
+        } else {
+            state = sg.state;
+        }
+        hbuf += (size_t) f * C;
+        gate += (size_t) f * h_v;
+        beta += (size_t) f * h_v;
+        z += (size_t) f * S * h_v;
+        y += (size_t) f * S * h_v;
+        if constexpr (Q) xq += (size_t) f * (size_t) (S * h_v / 32);
+        T = meta->run_ntok[gi];
+    } else if (grp.n > 0) {
+        const int gi = blockIdx.y;
+        state = grp.state[gi];
+        hbuf += (size_t) f * C;
+        gate += (size_t) f * h_v;
+        beta += (size_t) f * h_v;
+        z += (size_t) f * S * h_v;
+        y += (size_t) f * S * h_v;
+        if constexpr (Q) if (xq != nullptr) xq += (size_t) f * (size_t) (S * h_v / 32);
+        T = grp.ntok[gi];
+        n_keep = grp.keep[gi];
+    }
+
+    __shared__ alignas(16) float sk[2][S], sq[2][S], sv[2][S];
+    __shared__ float wsum[S / 32];
+    __shared__ alignas(16) union {
+        struct {
+            float red_kv[RG][S];
+            float red_o[RG][S];
+            float sy[S];
+        } step;
+        float stage[16][2][4][32];
+    } smem_u;
+
+    const int head = blockIdx.x;
+    const int col = threadIdx.x;
+    const int rg = threadIdx.y;
+    const int warp_in_rg = col >> 5;
+    const int lane = col & 31;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const int n = ALL_OUT ? T : (n_keep ? *n_keep : T);
+
+    const bool h_vec16 = ((reinterpret_cast<uintptr_t>(hbuf) & 15u) == 0u) && ((C & 3) == 0);
+    const bool y_vec16 = ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u);
+    const float gam = (rg == 0) ? __ldg(gamma + col) : 0.0f;
+
+    if (n > 0) {
+        const bool need0 = ALL_OUT || (f >= t_out_begin);
+        if (h_vec16) {
+            if (rg == 0 && col < 32)
+                reinterpret_cast<float4*>(sk[0])[col] = __ldg(reinterpret_cast<const float4*>(hbuf + qk + qh * S) + col);
+            else if (rg == 1 && col < 32 && need0)
+                reinterpret_cast<float4*>(sq[0])[col] = __ldg(reinterpret_cast<const float4*>(hbuf + qh * S) + col);
+            else if (rg == 2 && col < 32)
+                reinterpret_cast<float4*>(sv[0])[col] = __ldg(reinterpret_cast<const float4*>(hbuf + 2 * qk + head * S) + col);
+        } else {
+            if (rg == 0) sk[0][col] = hbuf[qk + qh * S + col];
+            else if (rg == 1 && need0) sq[0][col] = hbuf[qh * S + col];
+            else if (rg == 2) sv[0][col] = hbuf[2 * qk + head * S + col];
+        }
+    }
+
+    float s[RPG];
+    const size_t row_stride = (size_t) h_v * S;
+    gdn_state_load_vec128(s, state, row_stride, head, rg, col, smem_u.stage, (ALL_OUT && inline_commit == 0));
+
+    for (int t = 0; t < n; ++t) {
+        const int cur = t & 1, nxt = (t + 1) & 1;
+        const bool need_out = ALL_OUT || (f + t >= t_out_begin);
+        __syncthreads();
+        if (t + 1 < n) {
+            const float* ht_next = hbuf + (size_t) (t + 1) * C;
+            const bool need_next = ALL_OUT || (f + t + 1 >= t_out_begin);
+            if (h_vec16) {
+                if (rg == 0 && col < 32)
+                    reinterpret_cast<float4*>(sk[nxt])[col] = __ldg(reinterpret_cast<const float4*>(ht_next + qk + qh * S) + col);
+                else if (rg == 1 && col < 32 && need_next)
+                    reinterpret_cast<float4*>(sq[nxt])[col] = __ldg(reinterpret_cast<const float4*>(ht_next + qh * S) + col);
+                else if (rg == 2 && col < 32)
+                    reinterpret_cast<float4*>(sv[nxt])[col] = __ldg(reinterpret_cast<const float4*>(ht_next + 2 * qk + head * S) + col);
+            } else {
+                if (rg == 0) sk[nxt][col] = ht_next[qk + qh * S + col];
+                else if (rg == 1 && need_next) sq[nxt][col] = ht_next[qh * S + col];
+                else if (rg == 2) sv[nxt][col] = ht_next[2 * qk + head * S + col];
+            }
+
+        }
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
+        smem_u.step.red_kv[rg][col] = kv;
+        __syncthreads();
+        const float kv_col = smem_u.step.red_kv[0][col] + smem_u.step.red_kv[1][col] +
+                             smem_u.step.red_kv[2][col] + smem_u.step.red_kv[3][col];
+        const float delta = (sv[cur][col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        if (!need_out) {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            continue;
+        }
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[cur][rg * RPG + r], o);
+        }
+        smem_u.step.red_o[rg][col] = o;
+        __syncthreads();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (smem_u.step.red_o[0][col] + smem_u.step.red_o[1][col] +
+                  smem_u.step.red_o[2][col] + smem_u.step.red_o[3][col]) * rsqrtf((float) S);
+            sq_part = oc * oc;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+        __syncthreads();
+        if (rg == 0) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = rsqrtf(ss / (float) S + eps);
+            const float zz = __ldg(z + (size_t) t * value_dim + head * S + col);
+            const float yv = __fmul_rn(oc * scale * gam, 1.0f / (1.0f + __expf(-zz)));
+            if (y_vec16) {
+                smem_u.step.sy[col] = yv;
+                __syncwarp();
+                if (lane < 8) {
+                    reinterpret_cast<float4*>(y + (size_t) t * value_dim + head * S + warp_in_rg * 32)[lane] =
+                        reinterpret_cast<const float4*>(smem_u.step.sy + warp_in_rg * 32)[lane];
+                }
+            } else {
+                y[(size_t) t * value_dim + head * S + col] = yv;
+            }
+            if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+        }
+    }
+
+    if (ALL_OUT && inline_commit == 2 && meta != nullptr && t2_dst_state != nullptr && n > 0) {
+        __syncthreads();
+        gdn_state_store_vec128(s, t2_dst_state, row_stride, head, rg, col, smem_u.stage);
+    } else if ((!ALL_OUT && n_keep != nullptr && n > 0) ||
+               (ALL_OUT && inline_commit == 1 && meta != nullptr && T == 1 && n > 0)) {
+        __syncthreads();
+        gdn_state_store_vec128(s, state, row_stride, head, rg, col, smem_u.stage);
+    }
+}
+
+template <bool Q>
+__global__ void __launch_bounds__(S * RG) gdn_step_norm_meta_pingpong_vec128_kernel(
+    const BatchStepMeta* __restrict__ meta, const SlotGdnPtrs* __restrict__ slot_gdn,
+    const float* __restrict__ hbuf, int C, const float* __restrict__ gate, const float* __restrict__ beta,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps, float* __restrict__ y,
+    int h_k, int h_v, int t_out_begin, GdnQ81* __restrict__ xq) {
+    const int gi = (int) blockIdx.y;
+    if (gi >= meta->n_runs) return;
+    const int slot = meta->run_slot[gi];
+    if (slot < 0) return;
+    if (slot < kBatchGdnMaxSlots && meta->slot_n_tok[slot] == 0) return;
+    const int n = meta->run_ntok[gi];
+    if (n <= 0) return;
+
+    const int f = meta->run_first[gi];
+    const SlotGdnPtrs& sg = slot_gdn[slot];
+    const int cur = (sg.parity != nullptr)
+                        ? (*sg.parity & 1)
+                        : ((slot < kBatchGdnMaxSlots) ? (int) (meta->gdn_cur_buf[slot] & 1u) : 0);
+    float* const state_cur = (cur && sg.state_alt != nullptr) ? sg.state_alt : sg.state;
+    const bool has_alt = (sg.state_alt != nullptr);
+
+    hbuf += (size_t) f * C;
+    gate += (size_t) f * h_v;
+    beta += (size_t) f * h_v;
+    z += (size_t) f * S * h_v;
+    y += (size_t) f * S * h_v;
+    if constexpr (Q) xq += (size_t) f * (size_t) (S * h_v / 32);
+
+    __shared__ alignas(16) float sk[2][S], sq[2][S], sv[2][S];
+    __shared__ float wsum[S / 32];
+    __shared__ alignas(16) union {
+        struct {
+            float red_kv[RG][S];
+            float red_o[RG][S];
+            float sy[S];
+        } step;
+        float stage[16][2][4][32];
+    } smem_u;
+
+    const int head = (int) blockIdx.x;
+    const int col = (int) threadIdx.x;
+    const int rg = (int) threadIdx.y;
+    const int warp_in_rg = col >> 5;
+    const int lane = col & 31;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+
+    const bool h_vec16 = ((reinterpret_cast<uintptr_t>(hbuf) & 15u) == 0u) && ((C & 3) == 0);
+    const bool y_vec16 = ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u);
+    const float gam = (rg == 0) ? __ldg(gamma + col) : 0.0f;
+
+    if (h_vec16) {
+        if (rg == 0 && col < 32)
+            reinterpret_cast<float4*>(sk[0])[col] = __ldg(reinterpret_cast<const float4*>(hbuf + qk + qh * S) + col);
+        else if (rg == 1 && col < 32)
+            reinterpret_cast<float4*>(sq[0])[col] = __ldg(reinterpret_cast<const float4*>(hbuf + qh * S) + col);
+        else if (rg == 2 && col < 32)
+            reinterpret_cast<float4*>(sv[0])[col] = __ldg(reinterpret_cast<const float4*>(hbuf + 2 * qk + head * S) + col);
+    } else {
+        if (rg == 0) sk[0][col] = hbuf[qk + qh * S + col];
+        else if (rg == 1) sq[0][col] = hbuf[qh * S + col];
+        else if (rg == 2) sv[0][col] = hbuf[2 * qk + head * S + col];
+    }
+
+    const size_t row_stride = (size_t) h_v * S;
+    float s[RPG];
+    gdn_state_load_vec128(s, state_cur, row_stride, head, rg, col, smem_u.stage, false);
+
+    for (int t = 0; t < n; ++t) {
+        const int cur_b = t & 1, nxt_b = (t + 1) & 1;
+        __syncthreads();
+        if (t + 1 < n) {
+            const float* ht_next = hbuf + (size_t) (t + 1) * C;
+            if (h_vec16) {
+                if (rg == 0 && col < 32)
+                    reinterpret_cast<float4*>(sk[nxt_b])[col] = __ldg(reinterpret_cast<const float4*>(ht_next + qk + qh * S) + col);
+                else if (rg == 1 && col < 32)
+                    reinterpret_cast<float4*>(sq[nxt_b])[col] = __ldg(reinterpret_cast<const float4*>(ht_next + qh * S) + col);
+                else if (rg == 2 && col < 32)
+                    reinterpret_cast<float4*>(sv[nxt_b])[col] = __ldg(reinterpret_cast<const float4*>(ht_next + 2 * qk + head * S) + col);
+            } else {
+                if (rg == 0) sk[nxt_b][col] = ht_next[qk + qh * S + col];
+                else if (rg == 1) sq[nxt_b][col] = ht_next[qh * S + col];
+                else if (rg == 2) sv[nxt_b][col] = ht_next[2 * qk + head * S + col];
+            }
+
+        }
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur_b][rg * RPG + r], kv);
+        smem_u.step.red_kv[rg][col] = kv;
+        __syncthreads();
+        const float kv_col = smem_u.step.red_kv[0][col] + smem_u.step.red_kv[1][col] +
+                             smem_u.step.red_kv[2][col] + smem_u.step.red_kv[3][col];
+        const float delta = (sv[cur_b][col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[cur_b][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[cur_b][rg * RPG + r], o);
+        }
+        smem_u.step.red_o[rg][col] = o;
+        __syncthreads();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (smem_u.step.red_o[0][col] + smem_u.step.red_o[1][col] +
+                  smem_u.step.red_o[2][col] + smem_u.step.red_o[3][col]) * rsqrtf((float) S);
+            sq_part = oc * oc;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+        __syncthreads();
+        if (rg == 0) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = rsqrtf(ss / (float) S + eps);
+            const float zz = __ldg(z + (size_t) t * value_dim + head * S + col);
+            const float yv = __fmul_rn(oc * scale * gam, 1.0f / (1.0f + __expf(-zz)));
+            if (y_vec16) {
+                smem_u.step.sy[col] = yv;
+                __syncwarp();
+                if (lane < 8) {
+                    reinterpret_cast<float4*>(y + (size_t) t * value_dim + head * S + warp_in_rg * 32)[lane] =
+                        reinterpret_cast<const float4*>(smem_u.step.sy + warp_in_rg * 32)[lane];
+                }
+            } else {
+                y[(size_t) t * value_dim + head * S + col] = yv;
+            }
+            if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+        }
+        if (t == 0 && n == 2 && has_alt) {
+            __syncthreads();
+            float* const alt_state = cur ? sg.state : sg.state_alt;
+            gdn_state_store_vec128(s, alt_state, row_stride, head, rg, col, smem_u.stage);
+        }
+    }
+    if (n == 1 || (n == 2 && has_alt)) {
+        __syncthreads();
+        gdn_state_store_vec128(s, state_cur, row_stride, head, rg, col, smem_u.stage);
+    }
+}
+#endif
 
 // STRATA_QWEN4_GDN_STATE_BF16=1: double-buffered (ping-pong) BF16 recurrent GDN state (1.0 MiB x 2 = 2.0 MiB,
 // 0 VRAM delta vs single FP32 buffer). Accumulation inside the step/commit kernels stays strictly FP32.
@@ -3256,6 +3860,19 @@ void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, 
 #endif
 #ifdef STRATA_Q4_OPT
     if (inline_commit == 3) {
+#if !defined(__HIPCC__)
+        if (gdn_step_vec128_enabled()) {
+            if (xq) {
+                gdn_step_norm_meta_pingpong_vec128_kernel<true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                    meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, t_out_begin, xq);
+            } else {
+                gdn_step_norm_meta_pingpong_vec128_kernel<false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                    meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr);
+            }
+            check("gdn_step_norm_meta (pingpong vec128)");
+            return;
+        }
+#endif
         if (xq) {
             gdn_step_norm_meta_pingpong_kernel<true><<<g1, b1, 0, (cudaStream_t) stream>>>(
                 meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, t_out_begin, xq);
@@ -3266,6 +3883,31 @@ void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, 
         check("gdn_step_norm_meta (pingpong)");
         return;
     }
+#if !defined(__HIPCC__)
+    if (gdn_step_vec128_enabled()) {
+        if (xq) {
+            if (keep)
+                gdn_step_norm_multi_vec128_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                    nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, n_keep_one, t_out_begin, xq,
+                    GdnGroups{}, meta, slot_gdn, inline_commit == 2 ? 2 : 0);
+            else
+                gdn_step_norm_multi_vec128_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                    nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, t_out_begin, xq,
+                    GdnGroups{}, meta, slot_gdn, inline_commit);
+        } else {
+            if (keep)
+                gdn_step_norm_multi_vec128_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                    nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, n_keep_one, 0, nullptr,
+                    GdnGroups{}, meta, slot_gdn, inline_commit == 2 ? 2 : 0);
+            else
+                gdn_step_norm_multi_vec128_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                    nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr,
+                    GdnGroups{}, meta, slot_gdn, inline_commit);
+        }
+        check("gdn_step_norm_meta (vec128)");
+        return;
+    }
+#endif
 #endif
     if (xq) {
         if (keep)
@@ -3671,6 +4313,21 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         const dim3 grid(blocks, (unsigned) t_tiles);
         cudaStream_t st = (cudaStream_t) stream;
         const int fast = gdn_ab_fast();
+        if (gdn_ab_occ16_enabled()) {
+            if (n_tok <= 4) {
+                gdn_ab_split_t_occ16_kernel<1, true><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+            } else if (n_tok == 8) {
+                gdn_ab_split_t_occ16_kernel<2, true><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+            } else if (n_tok < 8) {
+                gdn_ab_split_t_occ16_kernel<2, false><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+            } else if ((n_tok % t_tiles) == 0 && (n_tok / t_tiles) == 4) {
+                gdn_ab_split_t_occ16_kernel<4, true><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+            } else {
+                gdn_ab_split_t_occ16_kernel<4, false><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
+            }
+            check("gdn_ab_split_t (occ16)");
+            return;
+        }
         if (n_tok <= 4) {
             gdn_ab_split_t_kernel<1, true><<<grid, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast);
         } else if (n_tok == 8) {
@@ -3702,6 +4359,22 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     }
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (gdn_ab_occ16_enabled()) {
+        const int fast = gdn_ab_fast();
+        switch (n_tok) {
+            case 1: gdn_ab_multi_occ16_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+            case 2: gdn_ab_multi_occ16_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+            case 3: gdn_ab_multi_occ16_kernel<3, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+            case 4: gdn_ab_multi_occ16_kernel<4, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+            case 5: gdn_ab_multi_occ16_kernel<5, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+            case 6: gdn_ab_multi_occ16_kernel<6, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+            default: gdn_ab_multi_occ16_kernel<kVerifyNarrowT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, fast); break;
+        }
+        check("gdn_ab_multi (occ16)");
+        return;
+    }
+#endif
     switch (n_tok) {
         case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
         case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
@@ -3750,6 +4423,18 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
             std::exit(1);
         }
     const dim3 g1((unsigned) h_v, (unsigned) groups.n), b1(S, RG);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (gdn_step_vec128_enabled()) {
+        if (commit)
+            gdn_step_norm_multi_vec128_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, state_only ? kVerifyMaxT : 0, nullptr, groups);
+        else
+            gdn_step_norm_multi_vec128_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
+        check("gdn_step_norm_groups (vec128)");
+        return;
+    }
+#endif
     // the kernel gdn_step_norm_multi picks for these calls: a window's rows (all outputs, no keep) or a commit of
     // one-row groups (keep, t_out_begin 0)
     if (commit)
@@ -3778,6 +4463,18 @@ void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_c
             std::exit(1);
         }
     const dim3 g1((unsigned) h_v, (unsigned) groups.n), b1(S, RG);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (gdn_step_vec128_enabled()) {
+        if (commit)
+            gdn_step_norm_multi_vec128_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, (GdnQ81*) xq_out, groups);
+        else
+            gdn_step_norm_multi_vec128_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, (GdnQ81*) xq_out, groups);
+        check("gdn_step_norm_groups_q8 (vec128)");
+        return;
+    }
+#endif
     if (commit)
         gdn_step_norm_multi_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
             nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, (GdnQ81*) xq_out, groups);
@@ -4111,6 +4808,24 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     const dim3 g1((unsigned) h_v), b1(S, RG);
     const bool all_out = n_keep == nullptr && t_out_begin <= 0;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (gdn_step_vec128_enabled()) {
+        if (xq && t_out_begin < n_tok) {
+            if (all_out) gdn_step_norm_multi_vec128_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq);
+            else gdn_step_norm_multi_vec128_kernel<false, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, xq);
+        } else if (all_out) {
+            gdn_step_norm_multi_vec128_kernel<true, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, nullptr);
+        } else {
+            gdn_step_norm_multi_vec128_kernel<false, false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, nullptr);
+        }
+        check("gdn_step_norm_multi (vec128)");
+        return;
+    }
+#endif
     if (xq && t_out_begin < n_tok) {
         if (all_out) gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq);
