@@ -42,6 +42,16 @@ bool shared_kv_pool_enabled();
 bool prefix_cow_enabled();
 /// Optional pool size override in cells: STRATA_SHARED_KV_CELLS=N (0 = auto).
 int64_t shared_kv_pool_cells_env();
+#ifdef STRATA_Q4_OPT
+/// Opt-in gate: STRATA_TIER0_PINNED_ASYNC=1 (default: 0).
+/// Pre-allocates per-GPU 1 GiB pinned-async Tier-0 GDN/metadata staging slabs + double-buffered
+/// persistent device staging buffers + dedicated low-priority async D2H streams (0 runtime cudaMalloc/cudaFree).
+bool tier0_pinned_async_enabled();
+/// Opt-in gate: STRATA_NO_HOT_DEV_SYNC=1 (default: 0).
+/// Replaces hot-path cudaDeviceSynchronize() with targeted stream/event syncs and enables
+/// batched inline-PTX bulk D2D page copies in SharedKvArena.
+bool no_hot_dev_sync_enabled();
+#endif
 
 /// Default per-stage VRAM headroom floor enforced by eager boot dry-run (768 MiB).
 constexpr uint64_t kSharedKvMinHeadroomBytes = 768ull * 1024ull * 1024ull;
@@ -117,6 +127,10 @@ struct SharedKvArena {
     PrefixLenCacheEntry prefix_len_cache[kPrefixLenCacheSize]{};
     size_t prefix_len_cache_next = 0;
     uint64_t prefix_cache_epoch = 1;
+    // Batched inline-PTX bulk D2D plane descriptors (allocated once when STRATA_NO_HOT_DEV_SYNC=1).
+    uint64_t* dev_plane_bases = nullptr;
+    uint32_t* dev_plane_pbytes = nullptr;
+    uint32_t n_active_planes = 0;
 #endif
 
     SharedKvArena() = default;
@@ -162,6 +176,58 @@ struct SharedKvSessionConfig {
     const SessionState* scratch_owner = nullptr;
 };
 
+#ifdef STRATA_Q4_OPT
+/// Ref-counted lease into a per-GPU pre-allocated 1 GiB pinned-async Tier-0 staging slab.
+/// Async staging safety invariants:
+///   - `ready_ev` (cudaEvent_t) is recorded on the stage's dedicated low-priority D2H stream;
+///     restoring siblings issue cudaStreamWaitEvent(restore_s, ready_ev, 0) and NEVER read half-DMA'd pinned RAM.
+///   - `dma_inflight_refs()` tracks all in-flight capture D2H + sibling H2D DMA operations referencing this slot;
+///     a released slot is NEVER overwritten until `ready_ev` and all recorded H2D events complete.
+struct SharedKvTier0PinnedLease {
+    int device = 0;
+    uint8_t* host_ptr = nullptr;
+    size_t payload_bytes = 0;
+    size_t gdn_bytes = 0;
+    size_t ple_bytes = 0;
+    size_t tail_bytes = 0;
+    size_t dead_bytes = 0;
+    size_t gdn_off = 0;
+    size_t tail_off = 0;
+    size_t dead_off = 0;
+    size_t bpos_off = 0;
+    size_t ple_off = 0;
+    int64_t qsa_alloc = 0;
+    uint64_t qsa_tail_mask = 0;
+    uint64_t qsa_dead_mask = 0;
+    uint64_t qsa_bpos_mask = 0;
+    void* ready_ev = nullptr;  // cudaEvent_t (non-owning; owned by pool slot)
+
+    void* pool_owner = nullptr;
+    int32_t slot_idx = -1;
+    void (*release_fn)(void*, int32_t) = nullptr;
+    int32_t (*refs_fn)(void*, int32_t) = nullptr;
+    bool (*ready_fn)(void*, int32_t) = nullptr;
+    bool (*wait_host_fn)(void*, int32_t, std::string&) = nullptr;
+
+    SharedKvTier0PinnedLease() = default;
+    SharedKvTier0PinnedLease(const SharedKvTier0PinnedLease&) = delete;
+    SharedKvTier0PinnedLease& operator=(const SharedKvTier0PinnedLease&) = delete;
+    ~SharedKvTier0PinnedLease() {
+        if (release_fn != nullptr) release_fn(pool_owner, slot_idx);
+    }
+
+    int32_t dma_inflight_refs() const noexcept {
+        return refs_fn != nullptr ? refs_fn(pool_owner, slot_idx) : 0;
+    }
+    bool d2h_ready_query() const noexcept {
+        return ready_fn != nullptr ? ready_fn(pool_owner, slot_idx) : true;
+    }
+    bool wait_d2h_host(std::string& err) const {
+        return wait_host_fn != nullptr ? wait_host_fn(pool_owner, slot_idx, err) : true;
+    }
+};
+#endif
+
 /// Per-stage Tier-0 Merkle H_k anchor: active SharedKvArena page IDs + generation epochs + private GDN state.
 struct SharedKvTier0StageAnchor {
     int device = 0;
@@ -177,12 +243,18 @@ struct SharedKvTier0StageAnchor {
     // Stage-private PLE history if present.
     std::vector<uint8_t> ple_hist;
 #ifdef STRATA_Q4_OPT
+    // Opt-in STRATA_TIER0_PINNED_ASYNC=1 ref-counted lease into per-GPU 1 GiB pinned staging slab.
+    std::shared_ptr<SharedKvTier0PinnedLease> pinned_lease;
+    void* ready_ev() const noexcept { return pinned_lease ? pinned_lease->ready_ev : nullptr; }
+    int32_t dma_inflight_refs() const noexcept { return pinned_lease ? pinned_lease->dma_inflight_refs() : 0; }
+
     uint64_t bytes() const noexcept {
         uint64_t total = static_cast<uint64_t>(phys_pages.size()) * sizeof(int32_t) +
                          static_cast<uint64_t>(page_gens.size()) * sizeof(uint64_t) +
                          static_cast<uint64_t>(gdn_state.size()) +
                          static_cast<uint64_t>(qsa_idx_block_pos.size()) * sizeof(int32_t) +
-                         static_cast<uint64_t>(ple_hist.size());
+                         static_cast<uint64_t>(ple_hist.size()) +
+                         (pinned_lease ? static_cast<uint64_t>(pinned_lease->payload_bytes) : 0ull);
         for (const auto& t : qsa_idx_tail) total += static_cast<uint64_t>(t.size());
         for (const auto& d : qsa_idx_dead) total += static_cast<uint64_t>(d.size());
         return total;
@@ -197,6 +269,19 @@ struct SharedKvTier0Entry {
     uint64_t last_tick = 0;
     std::vector<SharedKvTier0StageAnchor> stages;
 #ifdef STRATA_Q4_OPT
+    static constexpr size_t kMaxTier0Stages = 4;
+    void* ready_ev[kMaxTier0Stages] = {nullptr, nullptr, nullptr, nullptr};
+
+    void sync_ready_evs() noexcept {
+        for (size_t i = 0; i < kMaxTier0Stages; ++i) {
+            ready_ev[i] = (i < stages.size()) ? stages[i].ready_ev() : nullptr;
+        }
+    }
+    int32_t total_dma_inflight_refs() const noexcept {
+        int32_t sum = 0;
+        for (const auto& st : stages) sum += st.dma_inflight_refs();
+        return sum;
+    }
     uint64_t bytes() const noexcept {
         uint64_t total = 0;
         for (const auto& st : stages) total += st.bytes();
@@ -215,6 +300,7 @@ public:
 
     void put(SharedKvTier0Entry entry) {
         if (entry.merkle_key64 == 0 || entry.prefix_tokens <= 0 || entry.stages.empty()) return;
+        entry.sync_ready_evs();
         const uint64_t eb = entry.bytes();
         std::lock_guard<std::mutex> lk(mu_);
         const uint64_t k = entry.merkle_key64;
@@ -306,13 +392,19 @@ public:
 private:
     uint64_t evict_oldest_locked() {
         if (map_.empty()) return 0;
-        auto victim = map_.begin();
-        for (auto cur = map_.begin(); cur != map_.end(); ++cur) {
-            if (cur->second.last_tick < victim->second.last_tick ||
-                (cur->second.last_tick == victim->second.last_tick && cur->first < victim->first)) {
-                victim = cur;
+        // Prefer evicting idle entries (dma_inflight_refs == 0) over slots with active async DMA.
+        auto victim = map_.end();
+        for (int pass = 0; pass < 2 && victim == map_.end(); ++pass) {
+            for (auto cur = map_.begin(); cur != map_.end(); ++cur) {
+                if (pass == 0 && cur->second.total_dma_inflight_refs() > 0) continue;
+                if (victim == map_.end() ||
+                    cur->second.last_tick < victim->second.last_tick ||
+                    (cur->second.last_tick == victim->second.last_tick && cur->first < victim->first)) {
+                    victim = cur;
+                }
             }
         }
+        if (victim == map_.end()) return 0;
         const uint64_t b = victim->second.bytes();
         total_bytes_ = total_bytes_ >= b ? (total_bytes_ - b) : 0;
         map_.erase(victim);
@@ -471,5 +563,30 @@ bool shared_kv_restore_layer_array(const SharedKvBinding& b, int64_t local_layer
 /// Verify min_g(free_bytes[g]) >= min_free_bytes across all stage GPU devices (e.g. >= 768 MiB post-boot dry-run).
 bool shared_kv_check_vram_headroom(const std::vector<int>& devices, uint64_t min_free_bytes,
                                    int& worst_dev, uint64_t& worst_free_bytes, std::string& err);
+
+#ifdef STRATA_Q4_OPT
+/// Pre-allocate per-GPU pinned-async Tier-0 staging slab (default 1 GiB/GPU) + double-buffered tmp_dev
+/// + dedicated low-priority async D2H stream (STRATA_TIER0_PINNED_ASYNC=1).
+bool shared_kv_tier0_pinned_prealloc(int device, size_t min_tmp_dev_bytes, std::string& err,
+                                     size_t slab_bytes = (size_t(1024) << 20));
+
+struct SharedKvTier0PinnedStats {
+    uint64_t runtime_dev_allocs = 0;
+    uint64_t runtime_dev_frees = 0;
+    uint64_t capture_count = 0;
+    uint64_t attach_count = 0;
+    uint64_t slot_reuses = 0;
+    uint64_t slot_wait_evictions = 0;
+    size_t slab_bytes = 0;
+    size_t slot_stride = 0;
+    size_t total_slots = 0;
+    size_t active_slots = 0;
+};
+
+SharedKvTier0PinnedStats shared_kv_tier0_pinned_stats(int device);
+void shared_kv_tier0_pinned_reset_for_test(int device);
+bool shared_kv_copy_page_d2d_for_test(SharedKvArena& a, int32_t src_phys, int32_t dst_phys,
+                                      void* stream, std::string& err);
+#endif
 
 }  // namespace strata::core
