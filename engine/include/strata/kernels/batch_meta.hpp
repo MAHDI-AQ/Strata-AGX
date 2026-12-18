@@ -14,6 +14,10 @@ static constexpr int kBatchMaxRows = 32;
 #endif
 static constexpr int kBatchMaxRuns = 16;
 static constexpr int kMetaRingSlots = 16;
+#ifdef STRATA_Q4_OPT
+static constexpr int kBatchGdnMaxSlots = 32;
+static constexpr int kInGraphZeroMaxRanges = 512;
+#endif
 
 struct alignas(16) BatchStepMeta {
     int32_t hbase = 0;
@@ -25,6 +29,13 @@ struct alignas(16) BatchStepMeta {
     int32_t run_first[kBatchMaxRuns] = {};
     int32_t run_ntok[kBatchMaxRuns] = {};
     int32_t row_is_run_head[kBatchMaxRows] = {};
+#ifdef STRATA_Q4_OPT
+    int32_t slot_n_tok[kBatchGdnMaxSlots] = {};    ///< per-slot active token count (0 = inactive/paused)
+    uint8_t gdn_cur_buf[kBatchGdnMaxSlots] = {};   ///< CPU-authoritative active GDN ping-pong buffer (0 or 1)
+    uint8_t gdn_pingpong_mode = 0;              ///< 1 when STRATA_QWEN4_GDN_PINGPONG=1 active on this stage
+    uint8_t gdn_all_pingpong = 0;               ///< 1 when all runs in step have ntok <= 2 under GDN ping-pong
+    uint8_t _pad_pp[14] = {};
+#endif
 };
 
 struct alignas(16) BatchCommitMeta {
@@ -35,6 +46,11 @@ struct alignas(16) BatchCommitMeta {
     int32_t run_slot[kBatchMaxRuns] = {};
     int32_t run_first[kBatchMaxRuns] = {};
     int32_t run_ntok[kBatchMaxRuns] = {};
+#ifdef STRATA_Q4_OPT
+    uint8_t gdn_cur_buf[kBatchGdnMaxSlots] = {};   ///< CPU-authoritative post-commit GDN buffer index (0 or 1)
+    uint8_t gdn_skip_commit = 0;                ///< 1 when every run in commit has ntok <= 2 under GDN ping-pong
+    uint8_t _pad_pp[15] = {};
+#endif
 };
 
 struct alignas(16) SlotGdnPtrs {
@@ -43,8 +59,25 @@ struct alignas(16) SlotGdnPtrs {
 #ifdef STRATA_Q4_OPT
     int32_t* parity = nullptr;
     float* state_alt = nullptr;
+    float* conv_alt = nullptr;
+    void* _pad_gdn = nullptr;
 #endif
 };
+
+#ifdef STRATA_Q4_OPT
+struct alignas(16) InGraphZeroRange {
+    uint64_t ptr = 0;
+    uint32_t bytes = 0;
+    uint32_t _pad = 0;
+};
+
+struct alignas(16) InGraphZeroDesc {
+    uint32_t n_ranges = 0;
+    uint32_t epoch = 0;
+    uint32_t _pad[2] = {};
+    InGraphZeroRange ranges[kInGraphZeroMaxRanges] = {};
+};
+#endif
 
 struct alignas(16) SlotQsaPtrs {
     QsaAttnPools attn_pools{};

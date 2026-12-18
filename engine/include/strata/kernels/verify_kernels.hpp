@@ -22,6 +22,9 @@ namespace strata::kernels {
 struct BatchStepMeta;
 struct BatchCommitMeta;
 struct SlotGdnPtrs;
+#ifdef STRATA_Q4_OPT
+struct InGraphZeroDesc;
+#endif
 struct SlotQsaPtrs;
 struct PairChainCtrl;
 #ifdef STRATA_Q4_OPT
@@ -372,7 +375,11 @@ void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t i
 
 void gdn_conv_l2_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, const float* qkv, const float* conv_w,
                       float* h, int channels, int qk_heads, float eps, bool commit, int cap_S, int cap_runs,
+#ifdef STRATA_Q4_OPT
+                      void* stream, int pingpong_mode = 0);
+#else
                       void* stream);
+#endif
 void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, const float* h, int conv_channels,
                         const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y,
                         int h_k, int h_v, const int32_t* n_keep_one, int cap_runs, void* stream,
@@ -439,6 +446,13 @@ void gdn_state_t2_sync_to_primary_layers(float* state, int64_t state_stride, con
 void gdn_state_t2_active_copy(const float* src_gdn_state, const float* src_gdn_state_alt, const int32_t* parity,
                               float* dst_f32_gdn_state, int64_t n_layers, int64_t ssm_elems,
                               int64_t layer_stride_floats, void* stream);
+/// STRATA_QWEN4_GDN_PINGPONG=1: register/unregister (state_alt -> conv_alt, host_cur_buf) mapping so
+/// prefill sync and checkpoint active-copy handle both S and conv4 without changing external signatures.
+void gdn_pingpong_register_slot(const float* state_alt_base, float* conv_alt_base, int64_t n_layers,
+                                int64_t ssm_elems, int64_t conv_elems, uint8_t* host_cur_buf);
+void gdn_pingpong_unregister_slot(const float* state_alt_base);
+/// STRATA_QWEN4_INGRAPH_ZERO_EPOCH=1: 1 single-CTA uint4 zeroing kernel node inside captured CUDA graphs.
+void ingraph_zero_ranges(const InGraphZeroDesc* d_desc, uint32_t* d_epoch_done, void* stream);
 #endif
 
 }  // namespace strata::kernels

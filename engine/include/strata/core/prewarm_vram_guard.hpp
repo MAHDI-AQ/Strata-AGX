@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
@@ -137,7 +138,7 @@ struct PrewarmVramGuard {
 
         for (int i = 0; i < dev_count; ++i) {
             const int d = devs[i];
-            if (cudaSetDevice(d) != cudaSuccess) {
+            if (tls_cuda_set_device(d) != cudaSuccess) {
                 (void) cudaGetLastError();
                 continue;
             }
@@ -150,7 +151,7 @@ struct PrewarmVramGuard {
         }
 
         if (have_saved && saved_dev >= 0) {
-            if (cudaSetDevice(saved_dev) != cudaSuccess) (void) cudaGetLastError();
+            if (tls_cuda_set_device(saved_dev) != cudaSuccess) (void) cudaGetLastError();
         }
 
         if (active) {
@@ -177,7 +178,7 @@ struct PrewarmVramGuard {
         for (int i = 0; i < dev_count; ++i) {
             if (!have_cuda0[i] && !have_nvml0[i]) continue;
             const int d = devs[i];
-            if (cudaSetDevice(d) != cudaSuccess) {
+            if (tls_cuda_set_device(d) != cudaSuccess) {
                 (void) cudaGetLastError();
                 continue;
             }
@@ -236,7 +237,7 @@ struct PrewarmVramGuard {
         }
 
         if (have_saved && saved_dev >= 0) {
-            if (cudaSetDevice(saved_dev) != cudaSuccess) (void) cudaGetLastError();
+            if (tls_cuda_set_device(saved_dev) != cudaSuccess) (void) cudaGetLastError();
         }
 
         if (owns_accounting) {
