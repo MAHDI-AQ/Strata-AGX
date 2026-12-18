@@ -1291,7 +1291,7 @@ class InflightBaseHandle:
                         st_race = wstate[0] if wstate else ""
                         if st_race == "promoted":
                             was_promoted = True
-                        elif st_race == "completed" or (self.completed and not self.aborted):
+                        elif st_race != "cancelled" and leave_reason != "cancelled" and (st_race == "completed" or (self.completed and not self.aborted)):
                             was_completed = True
                             completed_toks = int(self.cached_tokens)
                 if was_promoted:
