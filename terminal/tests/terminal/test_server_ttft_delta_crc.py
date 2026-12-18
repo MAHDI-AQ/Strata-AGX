@@ -78,11 +78,11 @@ def test_tok_worker_array_i_roundtrip() -> None:
     try:
         srv._TOK_WORKER_INST = _FakeTok()
         arr = srv._tok_worker_encode("hello", (), {})
-        assert isinstance(arr, array.array) and arr.typecode == "I"
+        assert isinstance(arr, array.array) and arr.typecode == "i"
         assert arr.tolist() == [10, 20, 300, 151645]
 
         arr_m, marks = srv._tok_worker_encode_marked("hello", (), {})
-        assert isinstance(arr_m, array.array) and arr_m.typecode == "I"
+        assert isinstance(arr_m, array.array) and arr_m.typecode == "i"
         assert arr_m.tolist() == [1, 2, 3, 4, 151643]
         assert marks == [(5, 5)]
 
@@ -104,6 +104,15 @@ def test_tok_worker_array_i_roundtrip() -> None:
         out_ids, out_marks = proxy.encode_marked("hello")
         assert isinstance(out_ids, list) and out_ids == [1, 2, 3, 4, 151643]
         assert out_marks == [(5, 5)]
+
+        class _Qwen4RangeTok:
+            def encode(self, text, *args, **kwargs):
+                return [0, 151645, 262143]
+
+        srv._TOK_WORKER_INST = _Qwen4RangeTok()
+        arr_q4 = srv._tok_worker_encode("q4", (), {})
+        assert isinstance(arr_q4, array.array) and arr_q4.typecode == "i"
+        assert arr_q4.tolist() == [0, 151645, 262143]
     finally:
         srv._TOK_WORKER_INST = old_inst
 
