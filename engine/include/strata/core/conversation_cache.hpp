@@ -95,13 +95,13 @@ struct ConvCheckpointPayload {
         return shared_ids ? *shared_ids : ids;
     }
 
-    size_t bytes() const noexcept {
+    size_t bytes(bool count_shared_ids = true) const noexcept {
         size_t n = ids.capacity() * sizeof(int32_t) +
                    imgs.capacity() * sizeof(ConversationImageKey) +
                    gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
                    dead_fp16.capacity() * sizeof(uint16_t) +
                    stage_parts.capacity() * sizeof(std::shared_ptr<const ConvCheckpointPayload>);
-        if (shared_ids) n += shared_ids->capacity() * sizeof(int32_t);
+        if (count_shared_ids && shared_ids) n += shared_ids->capacity() * sizeof(int32_t);
         for (const auto& p : stage_parts) {
             if (!p) continue;
             // Stage parts share `shared_ids`; avoid counting ids N times while keeping bytes() immutable.
@@ -305,9 +305,25 @@ struct ConversationCheckpoint {
     size_t bytes() const {
 #ifdef STRATA_Q4_OPT
         if (shared_payload) {
-            size_t n = shared_payload->bytes() + ids.capacity() * sizeof(int32_t) +
+            // Stage 0 owns the single shared_ids vector (count once); stage_parts alias it and must not double-count.
+            const bool count_sids = !shared_payload->shared_ids || ids.empty();
+            size_t n = shared_payload->bytes(count_sids) +
+                       (shared_payload->shared_ids ? size_t(0) : ids.capacity() * sizeof(int32_t)) +
                        stage_parts.capacity() * sizeof(ConversationCheckpoint);
-            for (const auto& part : stage_parts) n += part.bytes();
+            if (!ids.empty() && shared_payload->shared_ids) {
+                n += shared_payload->shared_ids->capacity() * sizeof(int32_t);
+            }
+            for (const auto& part : stage_parts) {
+                if (part.shared_payload) {
+                    const bool same_sids = shared_payload->shared_ids &&
+                                           part.shared_payload->shared_ids == shared_payload->shared_ids;
+                    n += part.shared_payload->bytes(!same_sids) +
+                         part.ids.capacity() * sizeof(int32_t) +
+                         part.stage_parts.capacity() * sizeof(ConversationCheckpoint);
+                } else {
+                    n += part.bytes();
+                }
+            }
             return n;
         }
 #endif
@@ -1644,7 +1660,8 @@ public:
     static ConversationKvReuse prepare_base_dedup_reuse(
         const std::shared_ptr<const SavedConversation>& base,
         const std::vector<int32_t>& child_ids,
-        int64_t& out_whole_toks) {
+        int64_t& out_whole_toks,
+        int64_t idx_block = 0) {
         out_whole_toks = 0;
         ConversationKvReuse out;
         if (!base || base->live.ids.empty() || base->live.ids.size() > child_ids.size()) return out;
@@ -1665,7 +1682,13 @@ public:
                 ck.pooled_rows = bk.pooled_rows;
                 ck.idx_dim = bk.idx_dim;
                 if (bk.page_size <= 0 || bk.cells <= 0) continue;
-                const int64_t align_toks = std::max<int64_t>(bk.page_size, 4);
+                auto gcd64 = [](int64_t a, int64_t b) noexcept -> int64_t {
+                    while (b != 0) { const int64_t t = a % b; a = b; b = t; }
+                    return a > 0 ? a : 1;
+                };
+                const int64_t align_toks = (idx_block > 0)
+                    ? (bk.page_size / gcd64(bk.page_size, idx_block)) * idx_block
+                    : std::max<int64_t>(bk.page_size, 4);
                 const int64_t whole_toks = (static_cast<int64_t>(btok) / align_toks) * align_toks;
                 if (whole_toks <= 0 || whole_toks > bk.cells) continue;
                 auto attach = [&](ConversationBuffer& d, const ConversationBuffer& s, size_t pfx) {
@@ -1681,11 +1704,12 @@ public:
                 attach(ck.v, bk.v, cell_pfx(bk.v));
                 attach(ck.k_scale, bk.k_scale, cell_pfx(bk.k_scale));
                 attach(ck.v_scale, bk.v_scale, cell_pfx(bk.v_scale));
-                if (bk.pooled_rows > 0 && bk.idx_dim > 0 && !bk.pooled.empty() &&
-                    (bk.pooled.size() % static_cast<size_t>(bk.pooled_rows)) == 0) {
+                // Only attach pooled indexer prefix when idx_block is explicitly provided and verified against pooled_rows.
+                if (idx_block > 0 && bk.pooled_rows > 0 && bk.idx_dim > 0 && !bk.pooled.empty() &&
+                    (bk.pooled.size() % static_cast<size_t>(bk.pooled_rows)) == 0 &&
+                    ((bk.cells + idx_block - 1) / idx_block) == bk.pooled_rows) {
                     const size_t row_bytes = bk.pooled.size() / static_cast<size_t>(bk.pooled_rows);
-                    const int64_t complete_rows = std::min<int64_t>(
-                        whole_toks / align_toks, std::max<int64_t>(0, bk.pooled_rows - 1));
+                    const int64_t complete_rows = std::min<int64_t>(whole_toks / idx_block, bk.pooled_rows);
                     if (complete_rows > 0) {
                         attach(ck.pooled, bk.pooled, static_cast<size_t>(complete_rows) * row_bytes);
                     }

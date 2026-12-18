@@ -171,6 +171,11 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/async_park_worker.hpp"
 #include "strata/core/merkle_cursor.hpp"
+namespace strata::core {
+bool mtp_ring_get_fields(const QsaState& st, int64_t* ring_tokens, int64_t* sink_tokens, int64_t* valid_floor,
+                         int64_t* high_water, bool* vram_only, bool* sink_populated);
+void mtp_ring_reset(const QsaState& st);
+}
 #endif
 #include "strata/program/message_boundary.hpp"
 #include "strata/program/reply_branch.hpp"
@@ -17471,7 +17476,6 @@ int main(int argc, char** argv) {
                 if (!sp_part.gdn.empty()) strata::core::conversation_checkpoint_join(sp_part.gdn.data());
             c = strata::core::freeze_shared_checkpoint(std::move(c), ckpt_payload_pool);
         };
-        strata::core::AsyncParkWorker park_worker;
         int64_t fused_tail_turn_at = -1;
 #endif
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
@@ -17761,6 +17765,37 @@ int main(int argc, char** argv) {
             ckpt_payload_pool->configure(true, std::max<size_t>(ckpt_pool.cap() * (stages.size() + 1), 16));
             pools_budget.set_payload_pool(ckpt_payload_pool);
         }
+        strata::core::AsyncParkWorker park_worker;
+        auto park_staging_ring = std::make_shared<strata::core::PinnedParkStagingRing>(
+            4, 4ULL << 20,
+            [](size_t sz) -> void* {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                void* p = nullptr;
+                if (cudaHostAlloc(&p, sz, cudaHostAllocDefault) == cudaSuccess && p != nullptr) return p;
+                (void) cudaGetLastError();
+#endif
+                return std::malloc(sz);
+            },
+            [](void* p, size_t) {
+                if (!p) return;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                cudaPointerAttributes attr{};
+                if (cudaPointerGetAttributes(&attr, p) == cudaSuccess && attr.type == cudaMemoryTypeHost) {
+                    (void) cudaFreeHost(p);
+                    return;
+                }
+                (void) cudaGetLastError();
+#endif
+                std::free(p);
+            });
+        struct AsyncParkShutdownGuard {
+            strata::core::ConversationCache& cache;
+            strata::core::AsyncParkWorker& worker;
+            ~AsyncParkShutdownGuard() {
+                cache.set_async_drop_sink(nullptr);
+                worker.stop();
+            }
+        } async_park_shutdown_guard{conversations, park_worker};
         if (park_slot_async_on && conversations.enabled()) {
             park_worker.start();
             conversations.set_async_drop_sink([&](std::shared_ptr<strata::core::SavedConversation> victim) {
@@ -23521,15 +23556,21 @@ int main(int argc, char** argv) {
                     : std::shared_ptr<const strata::core::SavedConversation>{};
                 int64_t base_dedup_len = 0;
                 auto base_reuse = best_base
-                    ? strata::core::ConversationCache::prepare_base_dedup_reuse(best_base, sl.ids, base_dedup_len)
+                    ? strata::core::ConversationCache::prepare_base_dedup_reuse(best_base, sl.ids, base_dedup_len, g.idx_block)
                     : strata::core::ConversationKvReuse{};
                 std::vector<strata::core::ConversationKvReuse> st_reuse = std::move(base_reuse.stages);
                 st_reuse.resize(n_st_a);
                 base_reuse.stages.clear();
 
                 // 3. Stage live VRAM GDN + delta QSA [base_dedup_len..n_tok) + compact MTP with targeted per-stage stream sync
-                //    (zero global cudaDeviceSynchronize across unrelated GPUs!), fencing slot `b` before overwrite.
+                //    (zero global cudaDeviceSynchronize across unrelated GPUs!), fencing slot `b` before immediate overwrite.
+                //    On single-GPU when VRAM permits, conversation_park_async_begin/launch moves PCIe D2H off the main thread;
+                //    in all modes, stage assembly, base_ref/dedup linking, DMA join, and victim munmap run off-thread on park_worker.
                 const auto ta0 = Clock::now();
+                auto staging_slot = park_staging_ring->acquire(sl.ids.size() * sizeof(int32_t));
+                if (staging_slot && staging_slot->ptr && !sl.ids.empty()) {
+                    std::memcpy(staging_slot->ptr, sl.ids.data(), sl.ids.size() * sizeof(int32_t));
+                }
                 std::vector<ConvCheckpoint> checks_copy = sl.checks;  // ~10 ns refcount bumps when zero_copy_ckpt_on!
                 strata::core::ConversationCheckpointSplit cs_a;
                 if (n_st_a > 0) cs_a = strata::core::conversation_checkpoints_split(std::move(checks_copy), n_st_a);
@@ -23541,10 +23582,26 @@ int main(int argc, char** argv) {
                         ? &slot_mtp[(size_t) b]->kv_state() : nullptr;
                 };
                 auto captured_ptr = std::make_shared<strata::core::SavedConversation>();
-                std::vector<strata::core::SavedConversation> st_parts(n_st_a);
+                auto st_parts_ptr = std::make_shared<std::vector<strata::core::SavedConversation>>(n_st_a);
                 std::vector<std::string> st_errs(n_st_a + 1);
                 std::vector<uint8_t> st_oks(n_st_a + 1, 0);
                 std::vector<size_t> st_reused(n_st_a + 1, 0);
+                bool used_vram_async_dma = false;
+                if (n_st_a == 0) {
+                    const strata::core::OnDevice on0(primary_device);
+                    size_t est_bytes = 0;
+                    std::string est_err;
+#ifdef STRATA_WITH_LOOP
+                    const strata::core::ConversationView v0_est{sl.ids, no_imgs_a, checks_copy, sl.cvec, 0};
+#else
+                    const strata::core::ConversationView v0_est{sl.ids, no_imgs_a, checks_copy, sl.cvec};
+#endif
+                    if (strata::core::conversation_snapshot_capture_bytes(
+                            base_reuse, v0_est, *bslot_ss[0][(size_t) b], g, d0_a, est_bytes, est_err) &&
+                        est_bytes > 0) {
+                        used_vram_async_dma = strata::core::conversation_park_async_begin(est_bytes);
+                    }
+                }
                 static StageThreads async_slot_park_threads;
                 async_slot_park_threads.run(n_st_a + 1, [&](size_t idx) {
                     const int dev_k = (idx == 0) ? primary_device : stages[idx - 1]->dev;
@@ -23567,7 +23624,7 @@ int main(int argc, char** argv) {
                         const strata::core::ConversationView vk{sl.ids, no_imgs_a, cs_a.parts[k], sl.cvec};
 #endif
                         st_oks[idx] = strata::core::conversation_snapshot_save(
-                            st_parts[k], vk, *bslot_ss[idx][(size_t) b], g, d_of_a(k), st_errs[idx],
+                            (*st_parts_ptr)[k], vk, *bslot_ss[idx][(size_t) b], g, d_of_a(k), st_errs[idx],
                             std::move(st_reuse[k]), &st_reused[idx], nullptr, nullptr) ? 1 : 0;
                     }
                 });
@@ -23575,25 +23632,44 @@ int main(int argc, char** argv) {
                 for (size_t idx = 0; idx <= n_st_a; ++idx) {
                     if (!st_oks[idx]) { all_staged_ok = false; break; }
                 }
-                if (all_staged_ok) {
-                    captured_ptr->stage_images = std::move(st_parts);
-                    captured_ptr->nvme_key = sl.nvme_key;
-                    if (best_base && base_dedup_len > 0) {
-                        captured_ptr->base_ref = best_base;
-                        captured_ptr->base_tokens = base_dedup_len;
-                        if (captured_ptr->parent_base_key.empty() && !best_base->nvme_key.empty()) {
-                            captured_ptr->parent_base_key = best_base->nvme_key;
+                if (used_vram_async_dma) {
+                    if (all_staged_ok) {
+                        std::string launch_err;
+                        if (!strata::core::conversation_park_async_launch(launch_err)) {
+                            all_staged_ok = false;
                         }
+                    } else {
+                        strata::core::conversation_park_async_abandon();
                     }
+                }
+                if (all_staged_ok) {
                     size_t tot_reused = 0;
                     for (size_t r : st_reused) tot_reused += r;
                     std::vector<int32_t> ids_for_map = sl.ids;
                     const std::string key_for_map = sl.nvme_key;
                     const double stage_ms = std::chrono::duration<double, std::milli>(Clock::now() - ta0).count();
-                    // 4. Register in inflight_parks_ immediately and offload finalization/eviction to park_worker!
+                    // 4. Register in inflight_parks_ immediately and offload DMA join, stage assembly, base_ref linking,
+                    //    and eviction munmap to park_worker (off the request critical path!).
                     park_worker.submit_park(
                         key_for_map, std::move(ids_for_map), deepest_turn_k, 0,
-                        [conv = std::move(captured_ptr)]() mutable -> std::shared_ptr<strata::core::SavedConversation> {
+                        [conv = std::move(captured_ptr),
+                         parts = std::move(st_parts_ptr),
+                         base = std::move(best_base),
+                         b_dedup = base_dedup_len,
+                         nkey = key_for_map,
+                         join_dma = used_vram_async_dma,
+                         stage_guard = std::move(staging_slot)]() mutable -> std::shared_ptr<strata::core::SavedConversation> {
+                            if (join_dma) strata::core::conversation_park_join();
+                            if (parts && !parts->empty()) conv->stage_images = std::move(*parts);
+                            conv->nvme_key = std::move(nkey);
+                            if (base && b_dedup > 0) {
+                                conv->base_ref = std::move(base);
+                                conv->base_tokens = b_dedup;
+                                if (conv->parent_base_key.empty() && !conv->base_ref->nvme_key.empty()) {
+                                    conv->parent_base_key = conv->base_ref->nvme_key;
+                                }
+                            }
+                            stage_guard.reset();
                             return std::move(conv);
                         });
                     std::fprintf(stderr, "strata serve: conversation cache: async-parked %zu tokens from slot %d "
@@ -29053,9 +29129,12 @@ int main(int argc, char** argv) {
                         }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                         if (merkle_cursor_on &&
-                            !strata::core::MerkleCursor::verify_badmit_turn_k(
-                                bs[(size_t) b].ids.data(), bs[(size_t) b].ids.size(),
-                                cp->ids_view().data(), cp->ids_view().size(), t.pfx)) {
+                            (!strata::core::MerkleCursor::verify_badmit_turn_k(
+                                 bs[(size_t) b].ids.data(), bs[(size_t) b].ids.size(),
+                                 cp->ids_view().data(), cp->ids_view().size(), t.pfx) ||
+                             (size_t) t.pfx > t.all.size() ||
+                             !strata::core::merkle_cursor_equal_i32_i64(
+                                 cp->ids_view().data(), t.all.data(), (size_t) t.pfx))) {
                             serve_printf("ERR BADMIT_SLOT %d merkle cursor turn_k mismatch\n", b);
                             t.ok = false;
                             continue;
@@ -29074,13 +29153,19 @@ int main(int argc, char** argv) {
                                     checkpoint_restore(k == 0 ? *cp : cp->stage_parts[k - 1],
                                                        *bslot_ss[k][(size_t) b], g, conv_ckpt_pool_env())) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                    bool trunc_sync_ok = true;
                                     if (merkle_cursor_on && bslot_ss[k][(size_t) b]->shared_kv) {
                                         cudaStream_t st_k = (k == 0) ? main_stream : stages[k - 1]->stream;
                                         strata::core::shared_kv_truncate(*bslot_ss[k][(size_t) b], t.pfx, (void*) st_k);
-                                        (void) cudaStreamSynchronize(st_k);
+                                        if (cudaStreamSynchronize(st_k) != cudaSuccess) {
+                                            (void) cudaGetLastError();
+                                            trunc_sync_ok = false;
+                                        }
                                     }
-#endif
+                                    if (trunc_sync_ok) ck_ok[k] = 1;
+#else
                                     ck_ok[k] = 1;
+#endif
                                 }
                             });
                             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -29107,7 +29192,12 @@ int main(int argc, char** argv) {
                                 if (merkle_cursor_on && bslot_ss[k][(size_t) b]->shared_kv) {
                                     cudaStream_t st_k = (k == 0) ? main_stream : stages[k - 1]->stream;
                                     strata::core::shared_kv_truncate(*bslot_ss[k][(size_t) b], t.pfx, (void*) st_k);
-                                    (void) cudaStreamSynchronize(st_k);
+                                    if (cudaStreamSynchronize(st_k) != cudaSuccess) {
+                                        (void) cudaGetLastError();
+                                        serve_printf("ERR BADMIT_SLOT %d shared_kv_truncate stream sync failed\n", b);
+                                        t.ok = false;
+                                        break;
+                                    }
                                 }
 #endif
                             }
@@ -29132,6 +29222,17 @@ int main(int argc, char** argv) {
                     if (!slot_mtp[(size_t) b]->idle(err)) {
                         serve_printf("ERR BADMIT_SLOT %d %s\n", b, err.c_str()); t.ok = false; continue;
                     }
+#ifdef STRATA_Q4_OPT
+                    if (merkle_cursor_on && !t.nvme_restored) {
+                        int64_t rs_floor = 0;
+                        bool rs_vram_only = false;
+                        if (strata::core::mtp_ring_get_fields(slot_mtp[(size_t) b]->kv_state(),
+                                nullptr, nullptr, &rs_floor, nullptr, &rs_vram_only, nullptr) &&
+                            rs_vram_only && t.pfx < rs_floor) {
+                            strata::core::mtp_ring_reset(slot_mtp[(size_t) b]->kv_state());
+                        }
+                    }
+#endif
                     if (!t.nvme_restored) slot_mtp[(size_t) b]->kv_restore(t.pfx);
                     slot_mtp[(size_t) b]->set_prompt_len(n_i);
                     ver.set_slot_sampling(b, t.sp);
@@ -33949,49 +34050,66 @@ int main(int argc, char** argv) {
                         if (planned) sl.partial_plan = plan;   // the resend reads the rest in these chunks
                         sl.cvec = cvec_cached;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        bool byield_cow_ok = true;
                         if (zero_copy_byield_on && ss.shared_kv && ss.shared_kv->arena && strata::core::prefix_cow_enabled()) {
                             const int64_t ps_y = ss.shared_kv->arena->page_size;
                             if (ps_y > 0 && (q % ps_y) != 0) {
-                                // BYIELD tail-page isolation invariant: never share a partial tail page across main_ss and yielded slot.
+                                // BYIELD tail-page isolation invariant: never share a partial tail page across main_ss and yielded slot;
+                                // synchronize each stage stream so verifier-stream reads/writes never race cross-stream, and fail closed.
                                 const int64_t tail_page_pos = (q / ps_y) * ps_y;
                                 for (size_t ky = 0; ky < bslot_ss.size(); ++ky) {
                                     if (!bslot_ss[ky][(size_t) ys] || !bslot_ss[ky][(size_t) ys]->shared_kv) continue;
                                     const strata::core::OnDevice on_ky(ky == 0 ? primary_device : stages[ky - 1]->dev);
+                                    cudaStream_t st_ky = (ky == 0) ? main_stream : stages[ky - 1]->stream;
                                     std::string cow_err;
                                     if (!strata::core::shared_kv_prepare_write(
                                             *bslot_ss[ky][(size_t) ys], tail_page_pos, ps_y,
-                                            (void*) (ky == 0 ? main_stream : stages[ky - 1]->stream), cow_err)) {
-                                        std::fprintf(stderr, "strata batch: BYIELD tail-page COW warning on stage %zu: %s\n",
-                                                     ky, cow_err.c_str());
+                                            (void*) st_ky, cow_err) ||
+                                        cudaStreamSynchronize(st_ky) != cudaSuccess) {
+                                        (void) cudaGetLastError();
+                                        ye = !cow_err.empty() ? cow_err : "BYIELD tail-page CoW stream sync failed";
+                                        byield_cow_ok = false;
+                                        break;
                                     }
                                 }
                             }
                         }
-                        for (const ConvCheckpoint& c : checks) {   // the root / periodic checkpoints of this read
-                            const bool match_y = (int64_t) c.ids.size() <= q &&
-                                (merkle_cursor_on
-                                    ? strata::core::merkle_cursor_equal_i32_i64(c.ids.data(), ids.data(), c.ids.size())
-                                    : std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
-                                                 [](int32_t x, int64_t y) { return (int64_t) x == y; }));
-                            if (match_y) sl.checks.push_back(c);
+                        if (byield_cow_ok) {
+                            for (const ConvCheckpoint& c : checks) {   // the root / periodic checkpoints of this read
+                                const bool match_y = (int64_t) c.ids.size() <= q &&
+                                    (merkle_cursor_on
+                                        ? strata::core::merkle_cursor_equal_i32_i64(c.ids.data(), ids.data(), c.ids.size())
+                                        : std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
+                                                     [](int32_t x, int64_t y) { return (int64_t) x == y; }));
+                                if (match_y) sl.checks.push_back(c);
+                            }
+                            yielded_at = q;
+                            yielded_slot = ys;
+                            if (main_ss_auto_release_on) live_handed_to_slot = ys;
+                            std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
+                                                 "holds it (copied in %.1f ms)\n", (long long) q, (long long) n, ys,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
+                            err = "yield";
+                            return true;
                         }
+                        sl.reset_keep_cap();
+                        sl.cached = false;
+                        release_slot_shared_kv(ys);
+                    }
 #else
                         for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                             if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
                                     [](int32_t x, int64_t y) { return (int64_t) x == y; }))
                                 sl.checks.push_back(c);
-#endif
                         yielded_at = q;
                         yielded_slot = ys;
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                        if (main_ss_auto_release_on) live_handed_to_slot = ys;
-#endif
                         std::fprintf(stderr, "strata batch: the prompt read gives way at %lld of %lld tokens; slot %d "
                                              "holds it (copied in %.1f ms)\n", (long long) q, (long long) n, ys,
                                      std::chrono::duration<double, std::milli>(Clock::now() - ty).count());
                         err = "yield";
                         return true;
                     }
+#endif
                     if (can) { bs[(size_t) ys].cached = false; release_slot_shared_kv(ys); }   // half written
                     std::fprintf(stderr, "strata batch: BYIELD %d not taken at %lld of %lld%s%s\n", ys, (long long) q,
                                  (long long) n, ye.empty() ? "" : ": ", ye.c_str());
@@ -34822,7 +34940,8 @@ int main(int argc, char** argv) {
                 turn_at > read_from && turn_at != root_at && turn_at != message_at &&
                 turn_at != pin_at && turn_at != base_save_at &&
                 stage_ckpt_async.size() == stages.size() + 1 &&
-                strata::core::plan_pf_tail_fuse_cut(read_from, turn_at, n - 1, 2048);
+                strata::core::plan_pf_tail_fuse_cut(read_from, turn_at, n - 1, 2048,
+                                                    sp.tail_room() > 0, sp.stream_all_min_tokens(), sp.tail_room());
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, fuse_turn_tail ? -1 : turn_at, n - 1};
             if (fuse_turn_tail) {
                 fused_tail_turn_at = turn_at;

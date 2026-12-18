@@ -12565,7 +12565,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wrote && !r16_ok && !r16_live && !use_r16 && !cv_fused && !steered && !kva_moe_only &&
                         !gr_unfused() && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) &&
                         !pf8_fused_amax() && !pf_hcdown() && !pf_hcdown_cuda() &&
-                        !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !xf16 &&
+                        !m.f16_io && !m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo && !xf16 &&
                         pf_fuse_inject_mode() != 2 && hc_upmix_check_env <= 0 &&
                         strata::core::pf_gr_fused_upmix_enabled() &&
                         wdn != nullptr && wdn->kind == core::WeightKind::Bf16InF32 && wdn->data &&
@@ -12573,7 +12573,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         wun != nullptr && wun->kind == core::WeightKind::Bf16InF32 && wun->data &&
                         wun->q8_scale == nullptr && wun->ne0 == LR && wun->ne1 == D) {
                         const int next_half = 1 - half;
-                        bool next_need_mixed_f32 = (next_half == 1);
+                        // Mirror exact L8690 need_mixed_f32 / need_mixed_h contract for (nl, next_half).
+                        // Also materialize FP32 m.mixed whenever mixed_h or mixed_bf is absent so non-FP16 paths never see stale m.mixed.
+                        bool next_need_mixed_f32 = (next_half == 1) || (m.mixed_h == nullptr) || (m.mixed_bf == nullptr);
+                        const bool next_need_mixed_h = (m.mixed_h != nullptr);
 #ifdef STRATA_WITH_LOOP
                         if (lora_on) next_need_mixed_f32 = true;
 #endif
@@ -12590,6 +12593,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
 #endif
                         float* const next_mixed_out = next_need_mixed_f32 ? m.mixed : nullptr;
+                        uint16_t* const next_mixed_h_out = next_need_mixed_h ? m.mixed_h : nullptr;
+                        float* const next_inj_out = win ? inj_alt : nullptr;
                         auto ovl = [](const void* a, size_t asz, const void* b, size_t bsz) noexcept -> bool {
                             if (!a || !b || asz == 0 || bsz == 0) return false;
                             const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), a1 = a0 + asz;
@@ -12597,25 +12602,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return a0 < b1 && b0 < a1;
                         };
                         const bool fc = (half == 1 && moe_combine_deferred);
+                        const size_t r_sz = (size_t) T * (size_t) D * sizeof(float);
+                        const size_t grs_sz = (size_t) T * sizeof(float);
+                        const size_t inj_sz = (size_t) T * (size_t) HC * sizeof(float);
                         const size_t xn_sz = (size_t) T * (size_t) ldx * sizeof(uint16_t);
                         const size_t lo_sz = (size_t) T * (size_t) LR * sizeof(uint16_t);
                         const size_t mx_sz = (size_t) T * (size_t) N * sizeof(float);
                         const size_t m16_sz = (size_t) T * (size_t) N * sizeof(uint16_t);
-                        auto out_safe_vs = [&](const void* in_p, size_t in_sz) noexcept -> bool {
-                            return !ovl(m.xn16, xn_sz, in_p, in_sz) &&
-                                   !ovl(m.lo16, lo_sz, in_p, in_sz) &&
-                                   !ovl(next_mixed_out, mx_sz, in_p, in_sz) &&
-                                   !ovl(m.mixed_bf, m16_sz, in_p, in_sz) &&
-                                   !ovl(m.mixed_h, m16_sz, in_p, in_sz);
+                        const std::pair<const void*, size_t> outs[] = {
+                            {m.grs, grs_sz}, {next_inj_out, inj_sz},
+                            {m.xn16, xn_sz}, {m.lo16, lo_sz},
+                            {next_mixed_out, mx_sz}, {m.mixed_bf, m16_sz}, {next_mixed_h_out, m16_sz},
                         };
-                        const bool scratch_disjoint =
-                            !ovl(m.xn16, xn_sz, m.lo16, lo_sz) &&
-                            !ovl(m.xn16, xn_sz, next_mixed_out, mx_sz) &&
-                            !ovl(m.xn16, xn_sz, m.mixed_bf, m16_sz) &&
-                            !ovl(m.xn16, xn_sz, m.mixed_h, m16_sz) &&
-                            !ovl(m.lo16, lo_sz, next_mixed_out, mx_sz) &&
-                            !ovl(m.lo16, lo_sz, m.mixed_bf, m16_sz) &&
-                            !ovl(m.lo16, lo_sz, m.mixed_h, m16_sz);
+                        bool scratch_disjoint = true;
+                        for (size_t oi = 0; oi < 7 && scratch_disjoint; ++oi) {
+                            if (ovl(outs[oi].first, outs[oi].second, m.R, r_sz)) scratch_disjoint = false;
+                            if (ovl(outs[oi].first, outs[oi].second, inj_cur, inj_sz)) scratch_disjoint = false;
+                            for (size_t oj = oi + 1; oj < 7 && scratch_disjoint; ++oj) {
+                                if (ovl(outs[oi].first, outs[oi].second, outs[oj].first, outs[oj].second))
+                                    scratch_disjoint = false;
+                            }
+                        }
+                        auto out_safe_vs = [&](const void* in_p, size_t in_sz) noexcept -> bool {
+                            for (const auto& op : outs) {
+                                if (ovl(op.first, op.second, in_p, in_sz)) return false;
+                            }
+                            return true;
+                        };
                         const bool no_alias = scratch_disjoint && (fc
                             ? (out_safe_vs(m.Dm, (size_t) T * K * N * (moe_combine_dm16 ? sizeof(uint16_t) : sizeof(float))) &&
                                out_safe_vs(m.slot_dev, (size_t) T * K * sizeof(int32_t)) &&
@@ -12638,8 +12651,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 (const uint16_t*) wdn->data,
                                 (const uint16_t*) wun->data,
                                 EPS, m.grs, m.xn16, ldx,
-                                m.lo16, win ? inj_alt : nullptr,
-                                next_mixed_out, m.mixed_bf, m.mixed_h,
+                                m.lo16, next_inj_out,
+                                next_mixed_out, m.mixed_bf, next_mixed_h_out,
                                 T, m.cs, /*write_full_xn16=*/win == nullptr);
                             if (fuse_ok) {
                                 wrote = true;
