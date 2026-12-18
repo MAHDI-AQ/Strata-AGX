@@ -83,15 +83,39 @@ struct QsaIndexerLayers {
     bool pooled_fp16 = false;
 #ifdef STRATA_Q4_OPT
     const int32_t* page_table = nullptr;
+    bool pooled_fp8 = false;
 #endif
 };
 
 void copy_f32_to_f16(const float* src, void* dst, int64_t n, void* stream);
+#ifdef STRATA_Q4_OPT
+void copy_f32_to_f8(const float* src, void* dst, int64_t n, void* stream);
+#endif
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,
                                             int64_t max_cells, const RopeScaling& scaling, void* stream);
 
+#ifdef STRATA_Q4_OPT
+void native_qsa_indexer_append_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* raw,
+                                    const int32_t* step_base, int step_stride, const float* gamma, float epsilon,
+                                    const QsaShapes& shapes, bool pooled_fp16, int64_t max_cells_ref,
+                                    const RopeScaling& scaling, int cap_runs, void* stream, bool pooled_fp8 = false,
+                                    bool defer_pooled = false);
+
+void native_qsa_indexer_append_steps_layers_meta(const BatchCommitMeta* cmeta, const SlotQsaPtrs* slot_qsa_table,
+                                                 int n_slots, const float* dc_idx, int64_t qsa0, int64_t R,
+                                                 const int32_t* commitd_base, int64_t CB,
+                                                 const float* const* gammas_dev, int n_layers, float epsilon,
+                                                 const QsaShapes& shapes, bool pooled_fp16, int64_t max_cells_ref,
+                                                 const RopeScaling& scaling, int cap_runs, void* stream,
+                                                 bool pooled_fp8 = false);
+
+void native_qsa_indexer_append_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const float* raw,
+                                         const int32_t* step_base, int step_stride, const float* gamma, float epsilon,
+                                         const QsaShapes& shapes, bool pooled_fp16, int64_t max_cells_ref,
+                                         const RopeScaling& scaling, void* stream, bool pooled_fp8 = false);
+#else
 void native_qsa_indexer_append_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa, const float* raw,
                                     const int32_t* step_base, int step_stride, const float* gamma, float epsilon,
                                     const QsaShapes& shapes, bool pooled_fp16, int64_t max_cells_ref,
@@ -108,6 +132,7 @@ void native_qsa_indexer_append_pair_ctrl(const PairChainCtrl* ctrl, int slot_mod
                                          const int32_t* step_base, int step_stride, const float* gamma, float epsilon,
                                          const QsaShapes& shapes, bool pooled_fp16, int64_t max_cells_ref,
                                          const RopeScaling& scaling, void* stream);
+#endif
 
 // R9700_Q4_TREE_EXACT: exact intra-window QSA indexer block scoring along each tree node's ancestor path.
 // Overwrites scores[t * max_blocks + b] for pos0/4 <= b < step_sel[t].n_bid without mutating idx_tail/idx_pooled.
