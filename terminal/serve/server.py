@@ -6475,6 +6475,8 @@ class StrataEngine:
                         if was_promoted_sf:
                             self._finish_nvme_sf(sf_key, existing, None)
                             return "FAILED", 0
+                        if (cancel is not None and cancel.is_set()) or (wstate and wstate[0] == "cancelled"):
+                            return "FAILED", 0
                         if res_race is not None:
                             st_r, toks_r = res_race
                             if is_base_clone and base_key and st_r in ("HIT_RAM", "READY") and toks_r > 0:
@@ -6488,12 +6490,15 @@ class StrataEngine:
                     except ValueError:
                         pass
                     was_promoted_woke = bool(wstate and wstate[0] == "promoted")
+                    was_cancelled_woke = bool(wstate and wstate[0] == "cancelled")
                 if was_promoted_woke:
                     if cancel is not None and cancel.is_set():
                         self._finish_nvme_sf(sf_key, existing, None)
                         return "FAILED", 0
                     sf_entry = existing
                     break
+                if was_cancelled_woke or (cancel is not None and cancel.is_set()):
+                    return "FAILED", 0
                 res_sf = existing.get("res")
                 if res_sf is not None:
                     st_sf, toks_sf = res_sf
