@@ -17470,6 +17470,12 @@ int main(int argc, char** argv) {
             zero_copy_ckpt_on, std::max<size_t>(ckpt_pool.cap() * 4, 16));
         auto maybe_freeze_ckpt = [&](ConvCheckpoint& c, bool mark_turn_k = false) {
             if (mark_turn_k) c.turn_k_preserved = true;
+            for (ConvCheckpoint& sp_part : c.stage_parts) {
+                sp_part.used = c.used;
+                sp_part.pinned = c.pinned;
+                sp_part.turn_k_preserved = c.turn_k_preserved;
+                sp_part.plan = c.plan;
+            }
             if (!zero_copy_ckpt_on || c.is_shared()) return;
             if (!c.gdn.empty()) strata::core::conversation_checkpoint_join(c.gdn.data());
             for (const ConvCheckpoint& sp_part : c.stage_parts)
@@ -28611,13 +28617,97 @@ int main(int argc, char** argv) {
                     if (bad) { serve_printf("ERR BADMIT_SLOT %d bad max_new\n", t.b); continue; }
                     if (t.pfx > 0) {
                         const std::vector<int32_t>& have = bs[(size_t) t.b].ids;
+#ifdef STRATA_Q4_OPT
+                        const int64_t orig_pfx = t.pfx;
+                        const int64_t max_rewind_delta = std::max<int64_t>(batch_admit_max_delta, 2048);
+                        bool slot_can_resume = true;
+                        int64_t slot_rewind_pfx = orig_pfx;
+                        if (strata::core::base_clone_direct_enabled()) {
+                            slot_can_resume = !bs[(size_t) t.b].tainted && ((size_t) orig_pfx == have.size());
+                            if (!slot_can_resume && !bs[(size_t) t.b].tainted && (size_t) orig_pfx < have.size()) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                                materialize_slot_deferred_ckpt(t.b, true);
+#endif
+                                const int64_t ck_len = strata::core::badmit_find_slot_rewind_ckpt(
+                                    bs[(size_t) t.b].checks, stages.size(), orig_pfx,
+                                    (int64_t) bin.size(), max_rewind_delta);
+                                if (ck_len > 0 && (ck_len == orig_pfx || t.ckpt)) {
+                                    slot_can_resume = true;
+                                    slot_rewind_pfx = ck_len;
+                                }
+                            }
+                        }
+                        bool slot_match = slot_can_resume && t.has_hash && (uint64_t) orig_pfx <= have.size() &&
+                                          batch_crc32_prefix(have, (size_t) orig_pfx) == t.hash;
+                        if (slot_match) {
+                            t.pfx = slot_rewind_pfx;
+                        }
+                        if (!slot_match && nvme_persist_on && !t.nvme_key.empty()) {
+                            fence_inflight_park_key(t.nvme_key);
+                            if (auto ram_conv = conversations.find_by_nvme_key(t.nvme_key)) {
+                                const auto& rids = ram_conv->live.ids;
+                                int64_t ram_ck = 0;
+                                if ((int64_t) rids.size() == orig_pfx && ram_conv->stage_images.size() == stages.size()) {
+                                    ram_ck = orig_pfx;
+                                } else if ((int64_t) rids.size() > orig_pfx) {
+                                    ram_ck = strata::core::badmit_find_saved_rewind_ckpt(
+                                        *ram_conv, stages.size(), orig_pfx, (int64_t) bin.size(), max_rewind_delta);
+                                }
+                                if (ram_ck > 0 && ram_conv->stage_images.size() == stages.size() &&
+                                    (!t.has_hash || batch_crc32_prefix(rids, (size_t) orig_pfx) == t.hash)) {
+                                    t.nvme_conv = ram_conv;
+                                    t.nvme_restored = true;
+                                    conversations.unpin_admission(t.nvme_key);
+                                    t.all.assign(rids.begin(), rids.begin() + (size_t) orig_pfx);
+                                    t.all.insert(t.all.end(), bin.begin(), bin.end());
+                                    t.pfx = ram_ck;
+                                    slot_match = true;
+                                }
+                            }
+                        }
+                        if (!slot_match && nvme_persist_on && strata::core::base_clone_direct_enabled() &&
+                            nvme_mgr.active() && !t.base_key.empty()) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                            auto base_conv = nvme_mgr.find_base_cache(t.base_key);
+                            if (!base_conv && async_base_save_on && nvme_mgr.is_base_capture_pending(t.base_key)) {
+                                base_conv = nvme_mgr.wait_pending_base_cache(t.base_key, 2000);
+                            }
+                            if (base_conv) {
+#else
+                            if (auto base_conv = nvme_mgr.find_base_cache(t.base_key)) {
+#endif
+                                const auto& rids = base_conv->live.ids;
+                                int64_t base_ck = 0;
+                                if ((int64_t) rids.size() == orig_pfx && base_conv->stage_images.size() == stages.size()) {
+                                    base_ck = orig_pfx;
+                                } else if ((int64_t) rids.size() > orig_pfx) {
+                                    base_ck = strata::core::badmit_find_saved_rewind_ckpt(
+                                        *base_conv, stages.size(), orig_pfx, (int64_t) bin.size(), max_rewind_delta);
+                                }
+                                if (base_ck > 0 && base_conv->stage_images.size() == stages.size() &&
+                                    (!t.has_hash || batch_crc32_prefix(rids, (size_t) orig_pfx) == t.hash)) {
+                                    t.nvme_conv = std::move(base_conv);
+                                    t.nvme_restored = true;
+                                    t.all.assign(rids.begin(), rids.begin() + (size_t) orig_pfx);
+                                    t.all.insert(t.all.end(), bin.begin(), bin.end());
+                                    t.pfx = base_ck;
+                                    slot_match = true;
+                                }
+                            }
+                        }
+                        if (!slot_match) {
+                            serve_printf("ERR BGEND_MISMATCH %d\n", t.b);   // discard only this ticket's bin
+                            continue;
+                        }
+                        if (!t.nvme_restored) {
+                            t.all.assign(have.begin(), have.begin() + (size_t) orig_pfx);
+                            t.all.insert(t.all.end(), bin.begin(), bin.end());
+                        }
+#else
                         bool slot_can_resume = true;
                         if (strata::core::base_clone_direct_enabled()) {
                             slot_can_resume = !bs[(size_t) t.b].tainted && ((size_t) t.pfx == have.size());
                             if (!slot_can_resume && !bs[(size_t) t.b].tainted && (size_t) t.pfx < have.size()) {
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                                materialize_slot_deferred_ckpt(t.b, true);
-#endif
                                 for (const ConvCheckpoint& c : bs[(size_t) t.b].checks) {
                                     if (c.ids.size() == (size_t) t.pfx && c.stage_parts.size() == stages.size()) {
                                         slot_can_resume = true;
@@ -28629,9 +28719,6 @@ int main(int argc, char** argv) {
                         bool slot_match = slot_can_resume && t.has_hash && (uint64_t) t.pfx <= have.size() &&
                                           batch_crc32_prefix(have, (size_t) t.pfx) == t.hash;
                         if (!slot_match && nvme_persist_on && !t.nvme_key.empty()) {
-#ifdef STRATA_Q4_OPT
-                            fence_inflight_park_key(t.nvme_key);
-#endif
                             if (auto ram_conv = conversations.find_by_nvme_key(t.nvme_key)) {
                                 const auto& rids = ram_conv->live.ids;
                                 bool has_cp = ((int64_t) rids.size() == t.pfx);
@@ -28653,15 +28740,7 @@ int main(int argc, char** argv) {
                         }
                         if (!slot_match && nvme_persist_on && strata::core::base_clone_direct_enabled() &&
                             nvme_mgr.active() && !t.base_key.empty()) {
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                            auto base_conv = nvme_mgr.find_base_cache(t.base_key);
-                            if (!base_conv && async_base_save_on && nvme_mgr.is_base_capture_pending(t.base_key)) {
-                                base_conv = nvme_mgr.wait_pending_base_cache(t.base_key, 2000);
-                            }
-                            if (base_conv) {
-#else
                             if (auto base_conv = nvme_mgr.find_base_cache(t.base_key)) {
-#endif
                                 const auto& rids = base_conv->live.ids;
                                 bool has_cp = ((int64_t) rids.size() == t.pfx);
                                 if (!has_cp && (int64_t) rids.size() > t.pfx) {
@@ -28687,6 +28766,7 @@ int main(int argc, char** argv) {
                             t.all.assign(have.begin(), have.begin() + (size_t) t.pfx);
                             t.all.insert(t.all.end(), bin.begin(), bin.end());
                         }
+#endif
                     } else {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                         if (bin.empty() || (int64_t) bin.size() > badmit_cold_max_delta) {
@@ -29094,11 +29174,19 @@ int main(int argc, char** argv) {
                         rsl.checks.clear();
                         if (stages.empty()) {
                             for (const auto& c : t.nvme_conv->checkpoints)
+#ifdef STRATA_Q4_OPT
+                                if ((int64_t) c.ids_view().size() <= t.pfx) rsl.checks.push_back(c);
+#else
                                 if ((int64_t) c.ids.size() <= t.pfx) rsl.checks.push_back(c);
+#endif
                         } else {
                             strata::core::ConversationCheckpointSplit cs;
                             for (const auto& c : t.nvme_conv->checkpoints)
+#ifdef STRATA_Q4_OPT
+                                if ((int64_t) c.ids_view().size() <= t.pfx) cs.stage0.push_back(c);
+#else
                                 if ((int64_t) c.ids.size() <= t.pfx) cs.stage0.push_back(c);
+#endif
                             cs.parts.resize(stages.size());
                             for (size_t k = 0; k < stages.size(); ++k)
                                 for (const auto& c : t.nvme_conv->stage_images[k].checkpoints)
@@ -29121,7 +29209,11 @@ int main(int argc, char** argv) {
                         if (!conv_ckpt_pool_env() && bs[(size_t) b].cached) park_slot(b);
                         const ConvCheckpoint* cp = nullptr;
                         for (const ConvCheckpoint& c : bs[(size_t) b].checks)
+#ifdef STRATA_Q4_OPT
+                            if ((int64_t) c.ids_view().size() == t.pfx && c.stage_parts.size() == stages.size()) {
+#else
                             if ((int64_t) c.ids.size() == t.pfx && c.stage_parts.size() == stages.size()) {
+#endif
                                 cp = &c; break;
                             }
                         if (cp == nullptr) {
@@ -31274,7 +31366,11 @@ int main(int argc, char** argv) {
                 } else if (slot_source < 0 && lent_slot == b && !from_live && !bs[(size_t) b].active && bs[(size_t) b].cached) {
                     // (the main sessions still hold this conversation and would restore the slot's checkpoint there)
                     for (const ConvCheckpoint& c : bs[(size_t) b].checks)
+#ifdef STRATA_Q4_OPT
+                        if ((int64_t) c.ids_view().size() == resume && starts_with(c.ids_view(), c.imgs_view())) {
+#else
                         if ((int64_t) c.ids.size() == resume && starts_with(c.ids, c.imgs)) {
+#endif
                             rd_ck = &c;
                             rd_from = resume;
                         }
@@ -32594,7 +32690,22 @@ int main(int argc, char** argv) {
                     strata::core::ConversationCheckpointSplit cs;
                     cs.stage0 = std::move(incoming->checkpoints);
                     for (auto& si : incoming->stage_images) cs.parts.push_back(std::move(si.checkpoints));
+#ifdef STRATA_Q4_OPT
+                    const size_t s0_n = cs.stage0.size();
+                    std::vector<size_t> part_ns;
+                    part_ns.reserve(cs.parts.size());
+                    for (const auto& p : cs.parts) part_ns.push_back(p.size());
+                    if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) {
+                        std::fprintf(stderr, "strata serve: checkpoint merge failed on restore (stage0=%zu, parts=%zu",
+                                     s0_n, part_ns.size());
+                        for (size_t k = 0; k < part_ns.size(); ++k)
+                            std::fprintf(stderr, " p%zu=%zu", k, part_ns[k]);
+                        std::fprintf(stderr, ")\n");
+                        checks.clear();
+                    }
+#else
                     if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
+#endif
                 }
                 if (incoming->from_nvme || from_ssd) nvme_restored = true;
                 if (!req_nvme_key.empty()) {
@@ -32646,7 +32757,11 @@ int main(int argc, char** argv) {
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {
+#ifdef STRATA_Q4_OPT
+                return (int64_t) c.ids_view().size() > resume || !starts_with(c.ids_view(), c.imgs_view());
+#else
                 return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
+#endif
             };
             if (ckpt_pool.on())   // STRATA_CKPT_POOL: their storage is the next checkpoint's
                 ckpt_pool.erase_if(checks, off_path);
@@ -32769,11 +32884,19 @@ int main(int argc, char** argv) {
                 checks.clear();
             } else if (!from_live) {
                 ConvCheckpoint* c = nullptr;
+#ifdef STRATA_Q4_OPT
+                for (ConvCheckpoint& k : checks) if ((int64_t) k.ids_view().size() == resume) c = &k;
+                bool lent = false;   // STRATA_SLOT_CKPT_MOVE: the one a slot keeps (found above)
+                if (c == nullptr && lent_slot >= 0)
+                    for (ConvCheckpoint& k : bs[(size_t) lent_slot].checks)
+                        if ((int64_t) k.ids_view().size() == resume && starts_with(k.ids_view(), k.imgs_view())) { c = &k; lent = true; }
+#else
                 for (ConvCheckpoint& k : checks) if ((int64_t) k.ids.size() == resume) c = &k;
                 bool lent = false;   // STRATA_SLOT_CKPT_MOVE: the one a slot keeps (found above)
                 if (c == nullptr && lent_slot >= 0)
                     for (ConvCheckpoint& k : bs[(size_t) lent_slot].checks)
                         if ((int64_t) k.ids.size() == resume && starts_with(k.ids, k.imgs)) { c = &k; lent = true; }
+#endif
                 if (!lent) lent_slot = -1;
                 if (c != nullptr) c->used = ++check_clock;   // mounting through it is the use LRU counts
                 static const bool reread = std::getenv("STRATA_CKPT_REREAD") != nullptr;
@@ -34906,7 +35029,12 @@ int main(int argc, char** argv) {
             auto pin_checkpoint = [&](int64_t L) {
                 bool found = false;
                 for (ConvCheckpoint& c : checks) {
+#ifdef STRATA_Q4_OPT
+                    c.pinned = (int64_t) c.ids_view().size() == L;
+                    for (ConvCheckpoint& sp_part : c.stage_parts) sp_part.pinned = c.pinned;
+#else
                     c.pinned = (int64_t) c.ids.size() == L;
+#endif
                     found = found || c.pinned;
                 }
                 return found;

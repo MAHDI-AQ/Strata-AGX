@@ -971,6 +971,30 @@ class TestRedTeamConcurrencyAndIsolationRegressions(unittest.TestCase):
             eng._set_slot_held(0, held)
             self.assertEqual(eng._estimate_uncached_len(prompt), len(prompt))
 
+    def test_zero_copy_lcp_and_prefix_eq_cold_344k_o1_short_circuit(self) -> None:
+        """Regression: cold 344K prompt compared across 64 short held slots must short-circuit
+        in O(1) without converting 344K Python ints to array('i') on every slot."""
+        cold_prompt = [999] + list(range(1, 344129))
+        held_slots = [[i + 1] + list(range(1, 584)) for i in range(64)]
+        t0 = time.perf_counter()
+        for h in held_slots:
+            self.assertEqual(srv._lcp_len_zero_copy(cold_prompt, h), 0)
+            self.assertFalse(srv._prefix_eq_zero_copy(cold_prompt, h, len(h)))
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(dt_ms, 50.0, f"64x 344K cold LCP/prefix_eq took {dt_ms:.1f} ms (expected O(1) < 50 ms)")
+
+        # Matching first token but short held slot (584 tok): must slice [:584], not convert all 344K!
+        match_held = [999] + list(range(1, 500)) + [777777] * 84
+        t1 = time.perf_counter()
+        for _ in range(16):
+            self.assertEqual(srv._lcp_len_zero_copy(cold_prompt, match_held), 500)
+        dt2_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertLess(dt2_ms, 50.0, f"16x 344K-vs-584 matching LCP took {dt2_ms:.1f} ms (expected < 50 ms)")
+
+        # _prefix_crc32_zero_copy on short prefix of 344K list must slice [:512]
+        expected_crc = zlib.crc32(array.array("i", cold_prompt[:512]).tobytes()) & 0xFFFFFFFF
+        self.assertEqual(srv._prefix_crc32_zero_copy(cold_prompt, 512), expected_crc)
+
 
 if __name__ == "__main__":
     unittest.main()
