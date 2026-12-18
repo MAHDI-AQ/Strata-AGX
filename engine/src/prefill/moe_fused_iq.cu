@@ -3469,13 +3469,13 @@ native_kscalar_i8tc_kernel(const WideBatch b, const NativeGeom geo, const Tables
 }
 
 // STRATA_QWEN4_PF_MOE_KSCALAR_TR128=1 (opt-in under STRATA_Q4_OPT, default 0, unified sm_80+ [sm_86 + sm_89]):
-// Paired TR=128 INT8 TC K-scalar MoE prefill with locked blk64 activation scale and merged K=64 accumulation:
+// Paired TR=128 INT8 TC K-scalar MoE prefill with per-32 blk32 activation scales (matching I8TC TR=64):
 // - 42.02 KiB SMEM (<= 48 KiB -> 2 resident CTAs/SM and 0 stack spills on BOTH sm_86 and sm_89!).
-// - Exact q*sc in [0..45] merged K=64 int32 accumulation on Q2_K (keeping -dmin*m_j*s16[j]
-//   paired at dx64) and Q2_0 (single fp16 d per 64 elems); Q3_K NEVER pre-scales q*sc into int8 (stays mma16
-//   per 16-elem sub-block so (-4)*(-32)=+128 never wraps!).
-// - Locked blk64 activation scale (d64 stored in both m.x and m.y of existing 80 B/64-elem
-//   block, 0 extra VRAM; VETO blk256 on ffn_down_exps).
+// - Exact q*sc in [0..45] per-32 mma32 accumulation on Q2_K (keeping -dmin*m_j*s16[j] paired with per-32
+//   dx0/dx1) and Q2_0 (single fp16 d per 64 elems, per-32 mma32 half steps); Q3_K NEVER pre-scales q*sc
+//   into int8 (stays mma16 per 16-elem sub-block so (-4)*(-32)=+128 never wraps!).
+// - Independent per-32 blk32 activation scales (d0 in m.x, d1 in m.y of existing 80 B/64-elem block,
+//   0 extra VRAM/SMEM/MMAs, unified with q4_x16_to_q8s16_kernel kind=2).
 __host__ __device__ constexpr size_t q4_kscalar_i8tc_tr128_smem_bytes() {
     constexpr size_t wt_b = (size_t) 2 * 128 * 64;     // 16,384 B
     constexpr size_t ws_b = (size_t) 2 * 128 * 16;     //  4,096 B
@@ -3483,49 +3483,6 @@ __host__ __device__ constexpr size_t q4_kscalar_i8tc_tr128_smem_bytes() {
     constexpr size_t am_b = (size_t) 2 * 128 * 16;     //  4,096 B
     constexpr size_t ps_b = (((size_t) (kBatchRoom + 1) * sizeof(int32_t)) + 15u) & ~(size_t) 15u;  // 2,064 B
     return wt_b + ws_b + aq_b + am_b + ps_b;           // 43,024 B (42.02 KiB <= 48 KiB -> 2 CTAs/SM!)
-}
-
-__global__ void __launch_bounds__(256, 4)
-q4_x16_to_q8s16_blk64_kernel(const uint16_t* __restrict__ x16, uint8_t* __restrict__ xa, int64_t nblk64) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const int lane = threadIdx.x & 31;
-    const int64_t warps_per_blk = (int64_t) (blockDim.x >> 5);
-    const int64_t stride = (int64_t) gridDim.x * warps_per_blk;
-    for (int64_t w = (int64_t) blockIdx.x * warps_per_blk + (threadIdx.x >> 5); w < nblk64; w += stride) {
-        const float r0 = __half2float(__ushort_as_half(x16[w * 64 + lane]));
-        const float r1 = __half2float(__ushort_as_half(x16[w * 64 + 32 + lane]));
-        const float v0 = isfinite(r0) ? r0 : 0.0f;
-        const float v1 = isfinite(r1) ? r1 : 0.0f;
-        float a64 = fmaxf(fabsf(v0), fabsf(v1));
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            a64 = fmaxf(a64, __shfl_xor_sync(0xffffffffu, a64, o));
-        }
-        const float inv = (a64 > 0.0f && isfinite(a64)) ? __fdiv_rn(127.0f, a64) : 0.0f;
-        const int c0 = (inv != 0.0f) ? max(-127, min(127, __float2int_rn(v0 * inv))) : 0;
-        const int c1 = (inv != 0.0f) ? max(-127, min(127, __float2int_rn(v1 * inv))) : 0;
-        uint8_t* out = xa + w * 80;
-        out[lane] = (uint8_t) (int8_t) c0;
-        out[32 + lane] = (uint8_t) (int8_t) c1;
-        // Exact 16-element sums at the single blk64 activation scale.
-        int h0 = c0, h1 = c1;
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) {
-            h0 += __shfl_xor_sync(0xffffffffu, h0, o);
-            h1 += __shfl_xor_sync(0xffffffffu, h1, o);
-        }
-        const int s0_hi = __shfl_xor_sync(0xffffffffu, h0, 16);
-        const int s1_hi = __shfl_xor_sync(0xffffffffu, h1, 16);
-        if (lane == 0) {
-            const uint32_t d64_u = __float_as_uint(isfinite(a64) ? __fdiv_rn(a64, 127.0f) : 0.0f);
-            const uint32_t pk01 = ((uint32_t) (uint16_t) (int16_t) h0) | (((uint32_t) (uint16_t) (int16_t) s0_hi) << 16);
-            const uint32_t pk23 = ((uint32_t) (uint16_t) (int16_t) h1) | (((uint32_t) (uint16_t) (int16_t) s1_hi) << 16);
-            *reinterpret_cast<uint4*>(out + 64) = make_uint4(d64_u, d64_u, pk01, pk23);
-        }
-    }
-#else
-    (void) x16; (void) xa; (void) nblk64;
-#endif
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -3600,8 +3557,6 @@ native_kscalar_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const 
     static_assert(kBatchRoom <= 512, "tr128 pair_ps scan assumes kBatchRoom <= 512");
     static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) OFF_PS,
                   "down epilogue scratch overlaps tr128 pair_ps");
-    static_assert((size_t) TR * 2 * sizeof(float) <= (size_t) OFF_PS,
-                  "GU blk64 epilogue amax scratch overlaps tr128 pair_ps");
 
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t* const wt_base = smem;
@@ -3774,7 +3729,7 @@ native_kscalar_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const 
             // Unified TR=128 i-outer mma_half(0..1) across all 5 K-scalar formats (Q2_K, Q2_0, Q3_K, Q4_K, Q5_K):
             // - Reuses each weight ldsm4 across all 4 token-tile slots (4x fewer weight ldsm4)
             // - Q2_K: exact q*sc in [0..45] mma32 + PRMT+DP2A per-16-elem s16 subtraction (0 I2F)
-            // - Q2_0: exact int8 {-1,0,+1,+2} mma32 + locked blk64 activation scale
+            // - Q2_0: exact int8 {-1,0,+1,+2} mma32 + per-32 blk32 activation scale
             // - Q3_K: NEVER pre-scales q*sc into int8 ((-4)*(-32)=+128 wraps) -> exact mma16 per 16 elems
             // - Q4_K / Q5_K: exact int8 mma32 + paired s16 min subtraction
             // -> 0 stack/local spills across all 10 templates on BOTH sm_89 and sm_86!
@@ -3901,7 +3856,7 @@ native_kscalar_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const 
 
         __syncthreads();
         if constexpr (GU) {
-            // Fused SwiGLU + locked blk64 Q8_1+s16 quantization via dead smem[0..32768] (disjoint from pair_ps at OFF_PS=40960).
+            // Fused SwiGLU + per-32 blk32 Q8_1+s16 quantization via dead smem[0..32768] (disjoint from pair_ps at OFF_PS=40960).
             // Staging h[128][64] releases all 64 acc registers immediately (0 spills!) and enables coalesced 32B + uint4 STG.128 stores.
             static_assert((size_t) TR * 64 * sizeof(float) <= (size_t) OFF_PS,
                           "GU ep_h[128][64] overlaps tr128 pair_ps");
@@ -3931,14 +3886,16 @@ native_kscalar_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const 
             for (int r = warp; r < nrows; r += 8) {
                 const float v0 = ep_h[r][lane];
                 const float v1 = ep_h[r][32 + lane];
-                float a64 = fmaxf(fabsf(v0), fabsf(v1));
+                float a0 = fabsf(v0), a1 = fabsf(v1);
 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) {
-                    a64 = fmaxf(a64, __shfl_xor_sync(0xffffffffu, a64, o));
+                    a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
+                    a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
                 }
-                const float inv = (a64 > 0.0f && isfinite(a64)) ? __fdiv_rn(127.0f, a64) : 0.0f;
-                const int q0 = (inv != 0.0f) ? max(-127, min(127, __float2int_rn(v0 * inv))) : 0;
-                const int q1 = (inv != 0.0f) ? max(-127, min(127, __float2int_rn(v1 * inv))) : 0;
+                const float inv0 = (a0 > 0.0f && isfinite(a0)) ? __fdiv_rn(127.0f, a0) : 0.0f;
+                const float inv1 = (a1 > 0.0f && isfinite(a1)) ? __fdiv_rn(127.0f, a1) : 0.0f;
+                const int q0 = (inv0 != 0.0f) ? max(-127, min(127, __float2int_rn(v0 * inv0))) : 0;
+                const int q1 = (inv1 != 0.0f) ? max(-127, min(127, __float2int_rn(v1 * inv1))) : 0;
                 uint8_t* hblk = out + (size_t) (row0 + r) * H_ROW_BYTES + (size_t) fb * 80u;
                 hblk[lane] = (uint8_t) (int8_t) q0;
                 hblk[32 + lane] = (uint8_t) (int8_t) q1;
@@ -3951,10 +3908,11 @@ native_kscalar_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const 
                 const int s0_hi = __shfl_xor_sync(0xffffffffu, h0, 16);
                 const int s1_hi = __shfl_xor_sync(0xffffffffu, h1, 16);
                 if (lane == 0) {
-                    const uint32_t d64_u = __float_as_uint(isfinite(a64) ? __fdiv_rn(a64, 127.0f) : 0.0f);
+                    const uint32_t d0_u = __float_as_uint(isfinite(a0) ? __fdiv_rn(a0, 127.0f) : 0.0f);
+                    const uint32_t d1_u = __float_as_uint(isfinite(a1) ? __fdiv_rn(a1, 127.0f) : 0.0f);
                     const uint32_t pk01 = ((uint32_t) (uint16_t) (int16_t) h0) | (((uint32_t) (uint16_t) (int16_t) s0_hi) << 16);
                     const uint32_t pk23 = ((uint32_t) (uint16_t) (int16_t) h1) | (((uint32_t) (uint16_t) (int16_t) s1_hi) << 16);
-                    *reinterpret_cast<uint4*>(hblk + 64) = make_uint4(d64_u, d64_u, pk01, pk23);
+                    *reinterpret_cast<uint4*>(hblk + 64) = make_uint4(d0_u, d1_u, pk01, pk23);
                 }
             }
             __syncthreads();
@@ -6147,7 +6105,7 @@ struct DevInfo {
     int occ_kscalar_fp8_async = 0; // min blocks/SM for K-scalar FP8 E4M3 async kernels (STRATA_QWEN4_PF_MOE_KSCALAR_FP8=1)
     int occ_kscalar_i8tc = 0;      // min blocks/SM for sm_80+ K-scalar INT8 TC kernels (STRATA_QWEN4_PF_MOE_KSCALAR_I8TC=1)
     int occ_kscalar_i8tc_type[64][2] = {};
-    int occ_kscalar_i8tc_tr128 = 0; // min blocks/SM for sm_80+ paired TR=128 blk64 INT8 TC (STRATA_QWEN4_PF_MOE_KSCALAR_TR128=1)
+    int occ_kscalar_i8tc_tr128 = 0; // min blocks/SM for sm_80+ paired TR=128 blk32 INT8 TC (STRATA_QWEN4_PF_MOE_KSCALAR_TR128=1)
     int occ_kscalar_i8tc_tr128_type[64][2] = {};
     int occ_f16a_iq1m_async = 0;    // blocks/SM for sm_89+ IQ1_M e4m3 async GU kernel (STRATA_QWEN4_PF_MOE_IQ1M_FUSED=1)
 #endif
@@ -8637,23 +8595,18 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
                 const uint16_t* x16 = static_cast<const uint16_t*>(g_q4_f16a_x16);
                 uint8_t* x_q8 = const_cast<uint8_t*>(static_cast<const uint8_t*>(xa));
                 const int64_t n_tok = g_q4_f16a_tokens;
-                const int want_kind = use_tr128 ? 3 : 2;
-                if (g_q4_f16a_e8_kind != want_kind || g_q4_f16a_e8_src != g_q4_f16a_x16 || g_q4_f16a_e8_dst != xa ||
+                if (g_q4_f16a_e8_kind != 2 || g_q4_f16a_e8_src != g_q4_f16a_x16 || g_q4_f16a_e8_dst != xa ||
                     g_q4_f16a_e8_tok < n_tok || g_q4_f16a_e8_stream != stream) {
                     const int64_t nblk64 = (n_tok * (int64_t) GU_ROWS_K) / 64;
                     if (nblk64 > 0) {
                         const unsigned qgrid = (unsigned) std::min<int64_t>((nblk64 + 7) / 8, (int64_t) d.sms * 16);
-                        if (use_tr128) {
-                            q4_x16_to_q8s16_blk64_kernel<<<qgrid, 256, 0, sf>>>(x16, x_q8, nblk64);
-                        } else {
-                            q4_x16_to_q8s16_kernel<<<qgrid, 256, 0, sf>>>(x16, x_q8, nblk64);
-                        }
+                        q4_x16_to_q8s16_kernel<<<qgrid, 256, 0, sf>>>(x16, x_q8, nblk64);
                     }
                     g_q4_f16a_e8_src = g_q4_f16a_x16;
                     g_q4_f16a_e8_dst = xa;
                     g_q4_f16a_e8_tok = n_tok;
                     g_q4_f16a_e8_stream = stream;
-                    g_q4_f16a_e8_kind = want_kind;
+                    g_q4_f16a_e8_kind = 2;
                 }
                 uint8_t* h_q8 = static_cast<uint8_t*>(ha);
                 constexpr size_t sm_i8 = q4_kscalar_i8tc_smem_bytes();
