@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (909)
+## Switches you can turn on (911)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -592,6 +592,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PIPE_BYIELD_NODRAIN` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
 | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
+| `STRATA_PLE_GATHER_POOL` | on / off | NVIDIA and AMD | - |
+| `STRATA_PLE_HUGEPAGE_RAM` | on / off | NVIDIA and AMD | - |
 | `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_POOL_STATIC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PREFILL_ALWAYS_BORROW` | on / off | NVIDIA and AMD | - |
@@ -1287,7 +1289,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `STRATA_QWEN4_SCHED_HRRN_LREM` | Highest-response-ratio-next (HRRN) remaining-length priority for Qwen4-35B-A3B admission scheduling (default 0). | env | opt-in |
 
 
-## Serve-side scheduling, session, vision & NVMe switches (Terminal) (39)
+## Serve-side scheduling, session, vision & NVMe switches (Terminal) (42)
 
 Environment variables read by the Python serving frontend (`terminal/serve/`). All opt-in switches stay off unless enabled.
 
@@ -1332,4 +1334,7 @@ Environment variables read by the Python serving frontend (`terminal/serve/`). A
 | `STRATA_UNIFIED_SESSION_LEASE` | Route Chat Completions and Responses API traffic through the unified session lease manager (default 0). | env | opt-in |
 | `STRATA_VISION_LAZY` | Load the vision encoder on demand and unload after idle timeout so text-only workloads keep maximum VRAM headroom (default 0). | env | opt-in |
 | `STRATA_VISION_IDLE_S` | Idle timeout in seconds before a lazily loaded vision encoder is unloaded (default 300). | env | opt-in |
+| `STRATA_LINEAGE_MEM_MAX_MIB` | Maximum in-memory byte cap in MiB for the ResponseLineageStore response cache (default 64). | env | opt-in |
+| `STRATA_LINEAGE_TTL_SEC` | Maximum age in seconds before response_lineage.sqlite rows expire under the background reaper (default inherits STRATA_NVME_TTL_SEC = 604800 = 7 days). | env | opt-in |
+| `STRATA_LINEAGE_MAX_ROWS` | Maximum retained rows per table in response_lineage.sqlite enforced by the background reaper (default 50000). | env | opt-in |
 

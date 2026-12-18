@@ -39,6 +39,29 @@
 #include <windows.h>
 #endif
 
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#include <condition_variable>
+#include <memory>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <linux/mman.h>
+#include <pthread.h>
+#ifndef MAP_HUGE_SHIFT
+#define MAP_HUGE_SHIFT 26
+#endif
+#ifndef MAP_HUGE_2MB
+#define MAP_HUGE_2MB (21 << MAP_HUGE_SHIFT)
+#endif
+#ifndef MAP_HUGE_1GB
+#define MAP_HUGE_1GB (30 << MAP_HUGE_SHIFT)
+#endif
+#endif
+#endif
+#endif
+
 namespace strata::kernels {
 
 namespace {
@@ -278,6 +301,368 @@ std::string ple_format_list() {
 
 static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_FP8, "row buffers too small");
 
+#ifdef STRATA_Q4_OPT
+namespace {
+
+/// Persistent reusable worker pool for in-memory PLE gathers (STRATA_PLE_GATHER_POOL=1).
+/// Owned by PleTable::Impl so threads join deterministically in PleTable::close() / ~PleTable()
+/// with zero static-destructor ordering hazards.
+class PleGatherPool {
+public:
+    explicit PleGatherPool(unsigned max_workers) {
+        workers_.reserve(max_workers);
+        for (unsigned w = 0; w < max_workers; ++w) {
+            workers_.emplace_back([this, w] { worker_loop(w); });
+        }
+    }
+    ~PleGatherPool() { shutdown(); }
+    PleGatherPool(const PleGatherPool&) = delete;
+    PleGatherPool& operator=(const PleGatherPool&) = delete;
+
+    unsigned worker_count() const { return (unsigned) workers_.size(); }
+    unsigned total_threads() const { return 1u + (unsigned) workers_.size(); }
+    uint64_t dispatches() const { return dispatches_.load(std::memory_order_relaxed); }
+
+    void shutdown() {
+        std::lock_guard<std::mutex> dlk(dispatch_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopping_) return;
+            stopping_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+        workers_.clear();
+    }
+
+    template <class Fn>
+    void run(unsigned use_thr, Fn&& fn) {
+        if (use_thr <= 1u || workers_.empty()) {
+            fn(0u, 1u);
+            return;
+        }
+        const unsigned max_total = 1u + (unsigned) workers_.size();
+        if (use_thr > max_total) use_thr = max_total;
+        const unsigned active_workers = use_thr - 1u;
+
+        std::lock_guard<std::mutex> dlk(dispatch_mu_);
+        auto trampoline = [](void* ctx, unsigned tid, unsigned total) {
+            (*static_cast<Fn*>(ctx))(tid, total);
+        };
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopping_) {
+                for (unsigned tid = 0; tid < use_thr; ++tid) fn(tid, use_thr);
+                return;
+            }
+            task_fn_ = trampoline;
+            task_ctx_ = &fn;
+            task_total_ = use_thr;
+            task_active_workers_ = active_workers;
+            remaining_.store(active_workers, std::memory_order_release);
+            ++epoch_;
+        }
+        dispatches_.fetch_add(1u, std::memory_order_relaxed);
+        cv_work_.notify_all();
+
+        struct WaitGuard {
+            PleGatherPool* self;
+            ~WaitGuard() {
+                if (self->remaining_.load(std::memory_order_acquire) != 0) {
+                    std::unique_lock<std::mutex> lk(self->mu_);
+                    self->cv_done_.wait(lk, [this] {
+                        return self->remaining_.load(std::memory_order_acquire) == 0;
+                    });
+                }
+                std::lock_guard<std::mutex> lk(self->mu_);
+                self->task_fn_ = nullptr;
+                self->task_ctx_ = nullptr;
+            }
+        } guard{this};
+
+        fn(0u, use_thr);
+    }
+
+private:
+    void worker_loop(unsigned wid) {
+#if defined(__linux__)
+        char tname[16];
+        std::snprintf(tname, sizeof(tname), "strata-ple-%u", wid);
+        (void) pthread_setname_np(pthread_self(), tname);
+#endif
+        uint64_t seen_epoch = 0;
+        for (;;) {
+            void (*fn)(void*, unsigned, unsigned) = nullptr;
+            void* ctx = nullptr;
+            unsigned total = 0;
+            bool active = false;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [this, seen_epoch] {
+                    return stopping_ || epoch_ != seen_epoch;
+                });
+                if (stopping_) return;
+                seen_epoch = epoch_;
+                if (wid < task_active_workers_) {
+                    fn = task_fn_;
+                    ctx = task_ctx_;
+                    total = task_total_;
+                    active = true;
+                }
+            }
+            if (active) {
+                fn(ctx, wid + 1u, total);
+                if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::mutex dispatch_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
+    uint64_t epoch_ = 0;
+    bool stopping_ = false;
+    void (*task_fn_)(void*, unsigned, unsigned) = nullptr;
+    void* task_ctx_ = nullptr;
+    unsigned task_total_ = 0;
+    unsigned task_active_workers_ = 0;
+    std::atomic<unsigned> remaining_{0};
+    std::atomic<uint64_t> dispatches_{0};
+};
+
+inline void ple_prefetch_row(const uint8_t* src, size_t rb) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(src, 0, 0);
+    if (rb > 64) __builtin_prefetch(src + 64, 0, 0);
+    if (rb > 128) __builtin_prefetch(src + 128, 0, 0);
+    if (rb > 192) __builtin_prefetch(src + 192, 0, 0);
+    if (rb > 256) __builtin_prefetch(src + 256, 0, 0);
+#else
+    (void) src;
+    (void) rb;
+#endif
+}
+
+#if !defined(_WIN32)
+inline uint64_t ple_align_up_u64(uint64_t v, uint64_t align) {
+    if (align == 0 || v > std::numeric_limits<uint64_t>::max() - (align - 1)) return 0;
+    return (v + align - 1) & ~(align - 1);
+}
+
+inline uint64_t ple_measure_smaps_hugepage_bytes(const void* base, size_t len) {
+#if defined(__linux__)
+    if (base == nullptr || len == 0) return 0;
+    const uintptr_t target_lo = (uintptr_t) base;
+    const uintptr_t target_hi = target_lo + (uintptr_t) len;
+    std::ifstream f("/proc/self/smaps");
+    if (!f) return 0;
+    std::string line;
+    bool in_vma = false;
+    uint64_t total_kb = 0;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line[0] != ' ' && line[0] != '\t') {
+            const size_t dash = line.find('-');
+            const size_t sp = line.find(' ');
+            if (dash != std::string::npos && sp != std::string::npos && dash < sp) {
+                char* end1 = nullptr;
+                char* end2 = nullptr;
+                const unsigned long long lo = std::strtoull(line.c_str(), &end1, 16);
+                const unsigned long long hi = std::strtoull(line.c_str() + dash + 1, &end2, 16);
+                if (end1 == line.c_str() + dash && end2 == line.c_str() + sp) {
+                    in_vma = ((uintptr_t) lo < target_hi && (uintptr_t) hi > target_lo);
+                    continue;
+                }
+            }
+        }
+        if (!in_vma) continue;
+        unsigned long long kb = 0;
+        if (std::sscanf(line.c_str(), "AnonHugePages: %llu kB", &kb) == 1 ||
+            std::sscanf(line.c_str(), "Private_Hugetlb: %llu kB", &kb) == 1 ||
+            std::sscanf(line.c_str(), "Shared_Hugetlb: %llu kB", &kb) == 1) {
+            total_kb += kb;
+        }
+    }
+    return total_kb * 1024ull;
+#else
+    (void) base;
+    (void) len;
+    return 0;
+#endif
+}
+
+inline bool ple_pread_full(int fd, uint8_t* dst, size_t len, uint64_t file_off) {
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t r = ::pread(fd, dst + done, len - done, (off_t) (file_off + (uint64_t) done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += (size_t) r;
+    }
+    return true;
+}
+
+struct PleAnonHugeMapping {
+    void* base = nullptr;
+    size_t map_len = 0;
+    bool is_hugetlb = false;
+    uint64_t huge_bytes = 0;
+    const char* tier = "none";
+};
+
+inline bool ple_try_alloc_hugepage_anon(uint64_t need, PleAnonHugeMapping& out) {
+    out = PleAnonHugeMapping{};
+    if (need == 0) return false;
+    constexpr uint64_t k2MiB = uint64_t(2) << 20;
+    constexpr uint64_t k1GiB = uint64_t(1) << 30;
+
+#if defined(__linux__) && defined(MAP_HUGETLB)
+    // Rung 1a: 1 GiB explicit hugetlbfs pages (for real multi-GiB PLE tables when boot pool is provisioned).
+    if (need >= (uint64_t(512) << 20)) {
+        const uint64_t len1g = ple_align_up_u64(need, k1GiB);
+        if (len1g != 0 && len1g <= (uint64_t) std::numeric_limits<size_t>::max()) {
+            void* p = ::mmap(nullptr, (size_t) len1g, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_1GB, -1, 0);
+            if (p != MAP_FAILED) {
+                out.base = p;
+                out.map_len = (size_t) len1g;
+                out.is_hugetlb = true;
+                out.tier = "1 GiB hugetlb";
+                return true;
+            }
+        }
+    }
+    // Rung 1b: 2 MiB explicit hugetlbfs pages when pre-provisioned in HugePages_Total.
+    if (need >= k2MiB) {
+        const uint64_t len2m = ple_align_up_u64(need, k2MiB);
+        if (len2m != 0 && len2m <= (uint64_t) std::numeric_limits<size_t>::max()) {
+            void* p = ::mmap(nullptr, (size_t) len2m, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
+            if (p != MAP_FAILED) {
+                out.base = p;
+                out.map_len = (size_t) len2m;
+                out.is_hugetlb = true;
+                out.tier = "2 MiB hugetlb";
+                return true;
+            }
+        }
+    }
+#endif
+
+    // Rung 2: 2 MiB-aligned anonymous RAM + madvise(MADV_HUGEPAGE) before touching any byte.
+    const uint64_t len2m = ple_align_up_u64(need, k2MiB);
+    if (len2m != 0 && len2m <= (uint64_t) std::numeric_limits<size_t>::max() - k2MiB) {
+        const size_t map_len = (size_t) len2m;
+        const size_t reserve_len = map_len + (size_t) k2MiB;
+        void* raw = ::mmap(nullptr, reserve_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw != MAP_FAILED) {
+            const uintptr_t raw_addr = (uintptr_t) raw;
+            const uintptr_t aligned = (raw_addr + (uintptr_t) (k2MiB - 1)) & ~(uintptr_t) (k2MiB - 1);
+            const size_t lead = (size_t) (aligned - raw_addr);
+            const size_t tail = reserve_len - lead - map_len;
+            if (lead > 0) (void) ::munmap(raw, lead);
+            if (tail > 0) (void) ::munmap((void*) (aligned + map_len), tail);
+#ifdef MADV_HUGEPAGE
+            (void) ::madvise((void*) aligned, map_len, MADV_HUGEPAGE);
+#endif
+            out.base = (void*) aligned;
+            out.map_len = map_len;
+            out.is_hugetlb = false;
+            out.tier = "2 MiB THP";
+            return true;
+        }
+    }
+
+    // Fallback plain page-aligned anonymous mapping.
+    const uint64_t len4k = ple_align_up_u64(need, 4096ull);
+    if (len4k == 0 || len4k > (uint64_t) std::numeric_limits<size_t>::max()) return false;
+    void* p = ::mmap(nullptr, (size_t) len4k, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+#ifdef MADV_HUGEPAGE
+    (void) ::madvise(p, (size_t) len4k, MADV_HUGEPAGE);
+#endif
+    out.base = p;
+    out.map_len = (size_t) len4k;
+    out.is_hugetlb = false;
+    out.tier = "4 KiB anon fallback";
+    return true;
+}
+
+inline bool ple_try_load_hugepage_ram(const std::string& gguf_path, uint64_t table_offset, uint64_t need,
+                                      PleAnonHugeMapping& out) {
+    if (!ple_try_alloc_hugepage_anon(need, out)) return false;
+    const int fd = ::open(gguf_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        (void) ::munmap(out.base, out.map_len);
+        out = PleAnonHugeMapping{};
+        return false;
+    }
+#ifdef POSIX_FADV_SEQUENTIAL
+    (void) ::posix_fadvise(fd, (off_t) table_offset, (off_t) need, POSIX_FADV_SEQUENTIAL);
+#endif
+
+    // 64 MiB (32 x 2 MiB) chunk boundaries keep threads on disjoint 2 MiB PMDs with zero fault lock contention.
+    constexpr uint64_t kChunk = uint64_t(64) << 20;
+    const uint64_t n_chunks = (need + kChunk - 1) / kChunk;
+    const unsigned max_thr = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    const unsigned n_thr = (unsigned) std::min<uint64_t>(max_thr, n_chunks);
+    std::atomic<uint64_t> next_chunk{0};
+    std::atomic<bool> ok{true};
+
+    auto reader_worker = [&] {
+        for (;;) {
+            if (!ok.load(std::memory_order_relaxed)) return;
+            const uint64_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
+            if (c >= n_chunks) return;
+            const uint64_t off = c * kChunk;
+            const size_t chunk_len = (size_t) std::min<uint64_t>(kChunk, need - off);
+            if (!ple_pread_full(fd, static_cast<uint8_t*>(out.base) + off, chunk_len, table_offset + off)) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+#ifdef POSIX_FADV_DONTNEED
+            (void) ::posix_fadvise(fd, (off_t) (table_offset + off), (off_t) chunk_len, POSIX_FADV_DONTNEED);
+#endif
+        }
+    };
+
+    if (n_thr > 1u) {
+        std::vector<std::thread> pool;
+        pool.reserve(n_thr - 1u);
+        for (unsigned t = 1u; t < n_thr; ++t) pool.emplace_back(reader_worker);
+        reader_worker();
+        for (auto& t : pool) t.join();
+    } else {
+        reader_worker();
+    }
+    ::close(fd);
+
+    if (!ok.load(std::memory_order_acquire)) {
+        (void) ::munmap(out.base, out.map_len);
+        out = PleAnonHugeMapping{};
+        return false;
+    }
+
+    (void) ::mprotect(out.base, out.map_len, PROT_READ);
+    out.huge_bytes = ple_measure_smaps_hugepage_bytes(out.base, out.map_len);
+    if (out.is_hugetlb && out.huge_bytes == 0) out.huge_bytes = (uint64_t) out.map_len;
+    if (!out.is_hugetlb) out.tier = (out.huge_bytes > 0) ? "2 MiB THP" : "4 KiB anon fallback";
+    return true;
+}
+#endif  // !defined(_WIN32)
+
+}  // namespace
+#endif  // STRATA_Q4_OPT
+
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
@@ -299,6 +684,24 @@ struct PleTable::Impl {
 #endif
     bool locked = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
+#ifdef STRATA_Q4_OPT
+    std::unique_ptr<PleGatherPool> gather_pool;
+    PleGatherPool* get_gather_pool() {
+        if (!gather_pool) {
+            const unsigned max_thr = std::thread::hardware_concurrency();
+            const unsigned total = (max_thr > 1u) ? std::min(8u, max_thr) : 1u;
+            if (total > 1u) gather_pool = std::make_unique<PleGatherPool>(total - 1u);
+        }
+        return gather_pool.get();
+    }
+#if !defined(_WIN32)
+    void* anon_buf = nullptr;
+    size_t anon_map_len = 0;
+    bool anon_is_hugetlb = false;
+    uint64_t anon_huge_bytes = 0;
+    const char* ram_backing = "none";
+#endif
+#endif
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -472,6 +875,64 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
         impl_->n_rows = n_rows;
     }
+#if defined(STRATA_Q4_OPT) && !defined(_WIN32)
+    if (io.mode == PleIo::Mmap && impl_->data != nullptr) {
+        impl_->ram_backing = "file-mmap";
+    }
+    if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr && strata::core::ple_hugepage_ram_enabled()) {
+        const uint64_t table_offset = impl_->file->data_start() + t->offset;
+        PleAnonHugeMapping hm;
+        if (ple_try_load_hugepage_ram(gguf_path, table_offset, need, hm)) {
+            impl_->path = gguf_path;
+            impl_->table_offset = table_offset;
+            delete impl_->file;
+            impl_->file = nullptr;
+            impl_->anon_buf = hm.base;
+            impl_->anon_map_len = hm.map_len;
+            impl_->anon_is_hugetlb = hm.is_hugetlb;
+            impl_->data = static_cast<const uint8_t*>(hm.base);
+            impl_->faulted = true;
+            if (hm.is_hugetlb) {
+                impl_->locked = true;
+            } else {
+                struct rlimit rl {};
+                if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+                    (uint64_t) rl.rlim_cur < (uint64_t) hm.map_len && rl.rlim_max > rl.rlim_cur) {
+                    const rlim_t room = (rlim_t) hm.map_len + ((rlim_t) 1 << 30);
+                    const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
+                    struct rlimit up = rl;
+                    up.rlim_cur = want;
+                    if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
+                        std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
+                                     (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
+                }
+                if (::mlock(hm.base, hm.map_len) == 0) {
+                    impl_->locked = true;
+                } else {
+                    const int why = errno;
+                    std::fprintf(stderr, "strata: PLE hugepage RAM mlock failed (%s; raise `ulimit -l`): anonymous hugepages stay resident but unlocked\n",
+                                 std::strerror(why));
+                }
+            }
+            const uint64_t post_huge = ple_measure_smaps_hugepage_bytes(hm.base, hm.map_len);
+            impl_->anon_huge_bytes = (post_huge > 0) ? post_huge : hm.huge_bytes;
+            impl_->ram_backing = hm.is_hugetlb ? hm.tier : ((impl_->anon_huge_bytes > 0) ? "2 MiB THP" : "4 KiB anon fallback");
+            const double huge_pct = (hm.map_len > 0) ? (100.0 * (double) impl_->anon_huge_bytes / (double) hm.map_len) : 0.0;
+            std::fprintf(stderr,
+                         "strata: PLE table hugepage RAM backing: tier=%s, table=%.2f MiB, mapped=%.2f MiB, "
+                         "AnonHugePages/Hugetlb=%.2f MiB (%.1f%%), locked=%d\n",
+                         impl_->ram_backing,
+                         (double) need / (1024.0 * 1024.0),
+                         (double) hm.map_len / (1024.0 * 1024.0),
+                         (double) impl_->anon_huge_bytes / (1024.0 * 1024.0),
+                         huge_pct,
+                         impl_->locked ? 1 : 0);
+            impl_->mode = io.mode;
+            return true;
+        }
+        std::fprintf(stderr, "strata: PLE hugepage RAM load failed for %s; falling back to file-mmap\n", gguf_path.c_str());
+    }
+#endif
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
 #if defined(_WIN32)
         // Windows has no mlock: the platform helper raises the process's minimum working set and
@@ -600,8 +1061,29 @@ void PleTable::close() {
     impl_->batch_rows.clear();
     impl_->batch_out_raw = nullptr;
 #endif
+#ifdef STRATA_Q4_OPT
+    if (impl_->gather_pool) {
+        impl_->gather_pool->shutdown();
+        impl_->gather_pool.reset();
+    }
+#endif
     impl_->reader.close();
     impl_->pending = false;
+#if defined(STRATA_Q4_OPT) && !defined(_WIN32)
+    if (impl_->anon_buf != nullptr) {
+        if (impl_->locked && !impl_->anon_is_hugetlb) {
+            (void) ::munlock(impl_->anon_buf, impl_->anon_map_len);
+        }
+        (void) ::munmap(impl_->anon_buf, impl_->anon_map_len);
+        impl_->anon_buf = nullptr;
+        impl_->anon_map_len = 0;
+        impl_->anon_is_hugetlb = false;
+        impl_->anon_huge_bytes = 0;
+        impl_->ram_backing = "none";
+    } else {
+        impl_->ram_backing = "none";
+    }
+#endif
     impl_->locked = false;   // the unmap below releases the lock
     impl_->faulted = false;
     impl_->mode = PleIo::Mmap;
@@ -620,12 +1102,56 @@ bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->locked || impl_->data == nullptr) return false;
+#if defined(STRATA_Q4_OPT) && !defined(_WIN32)
+    if (impl_->anon_buf != nullptr) {
+        if (impl_->anon_is_hugetlb) return false;
+        (void) ::munlock(impl_->anon_buf, impl_->anon_map_len);
+        impl_->locked = false;
+        return true;
+    }
+#endif
     strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
     impl_->locked = false;
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }
 PleIo PleTable::mode() const { return impl_->mode; }
+#ifdef STRATA_Q4_OPT
+const char* PleTable::ram_backing_tier() const {
+#if !defined(_WIN32)
+    return impl_->ram_backing;
+#else
+    return impl_->data != nullptr ? "file-mmap" : "none";
+#endif
+}
+uint64_t PleTable::hugepage_bytes() const {
+#if !defined(_WIN32)
+    return impl_->anon_huge_bytes;
+#else
+    return 0;
+#endif
+}
+const void* PleTable::anon_mapping_base() const {
+#if !defined(_WIN32)
+    return impl_->anon_buf;
+#else
+    return nullptr;
+#endif
+}
+size_t PleTable::anon_mapping_len() const {
+#if !defined(_WIN32)
+    return impl_->anon_map_len;
+#else
+    return 0;
+#endif
+}
+unsigned PleTable::gather_pool_workers() const {
+    return impl_->gather_pool ? impl_->gather_pool->worker_count() : 0u;
+}
+uint64_t PleTable::gather_pool_dispatches() const {
+    return impl_->gather_pool ? impl_->gather_pool->dispatches() : 0ull;
+}
+#endif
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
@@ -855,7 +1381,11 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         // reclaimable, and on a unified-memory box the expert fill right after open evicts most of it: skipping the
         // WILLNEED hints then turns every row into a synchronous major fault (Strix Halo: 1.6-8 GB of faults per
         // prompt for the first minutes after a start, 16K prompt 14.2 s vs 9.3 s). Keep the hinted path for it.
+#if defined(STRATA_Q4_OPT) && !defined(_WIN32)
+        const bool in_ram = impl_->locked || (impl_->anon_buf != nullptr);
+#else
         const bool in_ram = impl_->locked;
+#endif
         const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
@@ -872,6 +1402,27 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             // --ple-io ram already faulted/locked every page into RAM: skip 32K+ per-row madvise syscalls and run ONE
             // thread-team pass over the whole batch.
             const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) ((n + 255) / 256));
+#ifdef STRATA_Q4_OPT
+            if (strata::core::ple_gather_pool_enabled()) {
+                if (PleGatherPool* pool = impl_->get_gather_pool()) {
+                    constexpr size_t kPrefetchAhead = 16;
+                    pool->run(use_thr, [&](unsigned tid, unsigned tot) {
+                        const size_t lo = (n * tid) / tot;
+                        const size_t hi = (n * (tid + 1u)) / tot;
+                        uint64_t ok = 0;
+                        for (size_t i = lo; i < hi; ++i) {
+                            if (i + kPrefetchAhead < hi && rows[i + kPrefetchAhead] < n_rows)
+                                ple_prefetch_row(data + (size_t) rows[i + kPrefetchAhead] * rb, rb);
+                            ok += decode_fn(rows[i], out + i * PLE_HEAD_DIM) ? 1u : 0u;
+                        }
+                        valid_rows.fetch_add(ok, std::memory_order_relaxed);
+                    });
+                    strata::core::progress_beat();
+                    impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
+                    return true;
+                }
+            }
+#endif
             std::vector<std::thread> workers;
             workers.reserve(use_thr - 1u);
             auto work = [&](unsigned tid) {
@@ -953,6 +1504,38 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+#ifdef STRATA_Q4_OPT
+    if (strata::core::ple_gather_pool_enabled()) {
+        const uint8_t* data = impl_->data;
+        const uint64_t n_rows = impl_->n_rows;
+        constexpr size_t kPrefetchAhead = 16;
+        auto copy_iq4_range = [&](size_t lo, size_t hi) {
+            for (size_t i = lo; i < hi; ++i) {
+                if (i + kPrefetchAhead < hi && rows[i + kPrefetchAhead] < n_rows)
+                    ple_prefetch_row(data + (size_t) rows[i + kPrefetchAhead] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+                uint8_t* o = out + i * PLE_ROW_BYTES;
+                if (rows[i] >= n_rows) {
+                    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+                        uint8_t* blk = o + (size_t) b * 18;
+                        std::memset(blk, 0, 2);
+                        std::memset(blk + 2, 0x88, 16);
+                    }
+                } else std::memcpy(o, data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+            }
+        };
+        PleGatherPool* pool = (n >= 2048) ? impl_->get_gather_pool() : nullptr;
+        if (pool != nullptr) {
+            const unsigned use_thr = std::min<unsigned>(pool->total_threads(), (unsigned) ((n + 255) / 256));
+            pool->run(use_thr, [&](unsigned tid, unsigned tot) {
+                copy_iq4_range((n * tid) / tot, (n * (tid + 1u)) / tot);
+            });
+        } else {
+            copy_iq4_range(0, n);
+        }
+        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
+        return true;
+    }
+#endif
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
         if (rows[i] >= impl_->n_rows) {
@@ -1081,12 +1664,46 @@ void copy_raw_rows(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32
         copy_range(0, n);
     }
 }
+#ifdef STRATA_Q4_OPT
+void copy_raw_rows_pooled(PleGatherPool* pool, const uint8_t* data, uint64_t n_rows, size_t rb,
+                          const uint32_t* rows, size_t n, uint8_t* out) {
+    constexpr size_t kPrefetchAhead = 16;
+    auto copy_range = [&](size_t lo, size_t hi) {
+        for (size_t i = lo; i < hi; ++i) {
+            if (i + kPrefetchAhead < hi && rows[i + kPrefetchAhead] < n_rows) {
+                ple_prefetch_row(data + (size_t) rows[i + kPrefetchAhead] * rb, rb);
+            }
+            uint8_t* o = out + i * rb;
+            if (rows[i] >= n_rows) std::memset(o, 0, rb);
+            else std::memcpy(o, data + (size_t) rows[i] * rb, rb);
+        }
+    };
+    if (pool != nullptr && n >= 2048) {
+        const unsigned use_thr = std::min<unsigned>(pool->total_threads(), (unsigned) ((n + 255) / 256));
+        if (use_thr > 1u) {
+            pool->run(use_thr, [&](unsigned tid, unsigned tot) {
+                copy_range((n * tid) / tot, (n * (tid + 1u)) / tot);
+            });
+            return;
+        }
+    }
+    copy_range(0, n);
+}
+#endif
 }  // namespace
 
 bool PleTable::gather_raw_q8_0(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::Q8_0 || impl_->rb != PLE_ROW_BYTES_Q8_0) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+#ifdef STRATA_Q4_OPT
+    if (strata::core::ple_gather_pool_enabled()) {
+        PleGatherPool* pool = (n >= 2048) ? impl_->get_gather_pool() : nullptr;
+        copy_raw_rows_pooled(pool, impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n, out);
+        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_Q8_0;
+        return true;
+    }
+#endif
     copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_Q8_0, rows, n, out);
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_Q8_0;
     return true;
@@ -1096,6 +1713,14 @@ bool PleTable::gather_raw_bf16(const uint32_t* rows, size_t n_tokens, uint8_t* o
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::BF16 || impl_->rb != PLE_ROW_BYTES_BF16) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+#ifdef STRATA_Q4_OPT
+    if (strata::core::ple_gather_pool_enabled()) {
+        PleGatherPool* pool = (n >= 2048) ? impl_->get_gather_pool() : nullptr;
+        copy_raw_rows_pooled(pool, impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n, out);
+        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_BF16;
+        return true;
+    }
+#endif
     copy_raw_rows(impl_->data, impl_->n_rows, PLE_ROW_BYTES_BF16, rows, n, out);
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES_BF16;
     return true;
