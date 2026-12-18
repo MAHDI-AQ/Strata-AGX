@@ -53285,6 +53285,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NO_HOT_DEV_SYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/shared_kv_pool.cpp",
+     "line": 1016,
+     "backend": "cuda-hip",
+     "fn": "env_flag_set"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "agx",
+   "note": "Opt-in (default 0): replace hot-path cudaDeviceSynchronize() with targeted per-stage stream/event syncs and enable batched inline-PTX bulk D2D page copies in SharedKvArena.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NO_IQ128",
    "backends": [
     "cpu",
@@ -65299,6 +65327,53 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "code_default=0 in engine/src/kernels/cuda/dense_i8_tc.cu:1256; opt-in INT8 tensor-core dense prefill GEMM",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 3528,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 27534,
+     "backend": "cuda",
+     "fn": "env_on"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 33632,
+     "backend": "cuda-hip",
+     "fn": "env_on"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 34078,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "agx",
+   "note": "Opt-in (default 0): pre-allocate disjoint >=24 MiB GPU1 Prefill::draft_kv scratch + dedicated cublasHandle_t/stream (unlocking STRATA_SPLIT_MTP_BATCH + STRATA_PIPED_CONCURRENT) and dynamic concurrent micro-chunk scaling.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -78629,7 +78704,7 @@
    "last_date": "2026-12-14",
    "status": "opt-in",
    "owner": "",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap \u2014 producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap — producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -97504,6 +97579,34 @@
    "status": "opt-in",
    "owner": "core",
    "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): cache active CUDA device in thread-local storage inside OnDevice to eliminate redundant cudaGetDevice/cudaSetDevice calls on GPU-pinned threads.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_TIER0_PINNED_ASYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/shared_kv_pool.cpp",
+     "line": 1011,
+     "backend": "cuda-hip",
+     "fn": "env_flag_set"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "agx",
+   "note": "Opt-in (default 0): pre-allocate 4x1 GiB per-GPU pinned-async Tier-0 GDN/metadata staging slabs + double-buffered tmp_dev + dedicated low-priority D2H stream with event fences and dma_inflight_refs.",
    "retire_after": "",
    "retired_in": ""
   },

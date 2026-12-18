@@ -7,6 +7,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#ifdef STRATA_Q4_OPT
+#include <mutex>
+#include <unordered_set>
+#endif
 
 namespace strata::program {
 
@@ -57,12 +61,19 @@ struct ConcurrentReadSetup {
                                     ///< it recycles the buffers it hands out, one thread at a time
     bool other_source = false;      ///< an expert source that is neither the GGUF source nor the arena
     bool resident_experts_only = false;
+#ifdef STRATA_Q4_OPT
+    bool disjoint_draft_scratch = false;  ///< STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1: boot-preallocated GPU1 draft scratch + dedicated cublasHandle_t
+#endif
 };
 
 /// Why the concurrent read stays off with `s` (the first reason, for the log line), or nullptr when it can run.
 inline const char* concurrent_read_off(const ConcurrentReadSetup& s) {
     if (s.prefill_help) return "STRATA_PREFILL_HELP";
+#ifdef STRATA_Q4_OPT
+    if (s.split_mtp_batch && !s.disjoint_draft_scratch) return "STRATA_SPLIT_MTP_BATCH";
+#else
     if (s.split_mtp_batch) return "STRATA_SPLIT_MTP_BATCH";
+#endif
     if (s.fs_slots) return "STRATA_FS_SLOTS";
     if (s.pcie_dma) return "--pcie-mode dma";
     if (s.helper_caches) return "the helper caches (--expert-cache-device1..3)";
@@ -117,5 +128,72 @@ inline bool piped_read_lead_in(bool enabled, bool beside_slots, double ms_since_
     return enabled && beside_slots && ms_since_prev_end >= 0.0 &&
            ms_since_prev_end <= kPipedLeadInWindowMs + std::max(0.0, budget_ms);
 }
+
+#ifdef STRATA_Q4_OPT
+/// Dynamic concurrent prefill micro-chunk budget (opt-in under STRATA_PREFILL_DISJOINT_DRAFT_SCRATCH=1):
+/// Keeps QSA prompt_attn waves <= 8 ms while concurrent decodes are active, with 0% solo prefill impact.
+/// - active_decodes < 1: returns base_chunk unchanged (solo prefill untouched)
+/// - active_decodes >= 1 and kv_horizon >= 196608 (192K): min(base_chunk, 512)
+/// - active_decodes >= 1 and kv_horizon >= 65536  (64K):  min(base_chunk, 1024)
+/// - otherwise: base_chunk unchanged.
+inline int64_t concurrent_prefill_micro_chunk(int64_t base_chunk, int active_decodes, int64_t kv_horizon) {
+    if (active_decodes < 1 || base_chunk <= 512) return base_chunk;
+    if (kv_horizon >= 196608) return std::min<int64_t>(base_chunk, 512);
+    if (kv_horizon >= 65536) return std::min<int64_t>(base_chunk, 1024);
+    return base_chunk;
+}
+
+/// Exact persistent GPU1 disjoint draft_kv scratch slab size (>= 24 MiB) guaranteed to hold `min_rows` (64)
+/// blk.40 batch activations + dedicated Q8_0 dequant scratch + dedicated cuBLAS workspace + amax metadata
+/// so Prefill::draft_kv never declines with "too little scratch for a 64-row batch" under --prefill-slim-workspace.
+inline uint64_t disjoint_draft_scratch_bytes(int64_t n_embd, int64_t hc, int64_t hc_lr, int64_t kv_dim,
+                                             int64_t min_rows = 64) {
+    auto up256 = [](uint64_t v) -> uint64_t { return (v + 255ull) & ~255ull; };
+    const uint64_t Nn = static_cast<uint64_t>(std::max<int64_t>(1, n_embd));
+    const uint64_t HC = static_cast<uint64_t>(std::max<int64_t>(1, hc));
+    const uint64_t HCN = Nn * HC;
+    const uint64_t LR = static_cast<uint64_t>(std::max<int64_t>(1, hc_lr));
+    const uint64_t KV = static_cast<uint64_t>(std::max<int64_t>(1, kv_dim));
+    const uint64_t rows = static_cast<uint64_t>(std::max<int64_t>(64, min_rows));
+    const uint64_t per_row = 4ull * (2ull * Nn + 4ull * HCN + LR + HC + Nn + 2ull * KV + 1ull) +
+                             2ull * (Nn + 2ull * HCN + LR + Nn) + 64ull;
+    const uint64_t region_min = up256(rows * per_row + 32ull * 256ull);
+    const uint64_t gs_elems = std::max<uint64_t>(Nn * Nn, Nn * KV);
+    const uint64_t gs_bytes = up256(gs_elems * sizeof(uint16_t));
+    const uint64_t ws_bytes = uint64_t(2) << 20;
+    const uint64_t bmax_n = (std::max<uint64_t>(128ull, rows) * Nn + 255ull) / 256ull;
+    const uint64_t meta_bytes = 256ull + up256(bmax_n * sizeof(float));
+    const uint64_t need = up256(region_min + gs_bytes + ws_bytes + meta_bytes);
+    return std::max<uint64_t>(uint64_t(24) << 20, need);
+}
+
+struct DisjointDraftScratchRegistry {
+    std::mutex mu;
+    std::unordered_set<const void*> ready_instances;
+
+    static DisjointDraftScratchRegistry& instance() {
+        static DisjointDraftScratchRegistry reg;
+        return reg;
+    }
+};
+
+inline void set_prefill_disjoint_draft_scratch_ready(const void* prefill_inst, bool ready) {
+    if (prefill_inst == nullptr) return;
+    auto& reg = DisjointDraftScratchRegistry::instance();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    if (ready) {
+        reg.ready_instances.insert(prefill_inst);
+    } else {
+        reg.ready_instances.erase(prefill_inst);
+    }
+}
+
+inline bool prefill_disjoint_draft_scratch_ready(const void* prefill_inst) {
+    if (prefill_inst == nullptr) return false;
+    auto& reg = DisjointDraftScratchRegistry::instance();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    return reg.ready_instances.find(prefill_inst) != reg.ready_instances.end();
+}
+#endif
 
 }  // namespace strata::program

@@ -645,6 +645,14 @@ def _hrrn_affinity_on() -> bool:
     )
 
 
+def _sched_fair_max_cold_on() -> bool:
+    """Opt-in gate: STRATA_SCHED_FAIR_MAX_COLD=1 (default: 0).
+    Hoists STRATA_MAX_CONCURRENT_COLD_PREFILLS above HRRN_LREM=1, replaces O(W^2) slot_cv.notify_all()
+    with O(1) per-entry Event wakeups + cached (l_rem, hit) refreshed on cache_epoch bumps, enforces
+    lost-wakeup guards in finally:, and prevents ADMIT_MAX_WAIT_S aging from bypassing cold_active >= max_cold."""
+    return os.environ.get("STRATA_SCHED_FAIR_MAX_COLD", "0").strip() == "1" 
+
+
 def _sse_keepalive_s() -> float:
     """Opt-in SSE `: keepalive\n\n` comment heartbeat interval in seconds (`STRATA_SSE_KEEPALIVE_S`, default 0)."""
     raw = os.environ.get("STRATA_SSE_KEEPALIVE_S", "0").strip()
@@ -2373,6 +2381,10 @@ def maybe_acquire_session_lease(
         if req_ttl is not None:
             ttl = req_ttl
     lease = svc.session_leases.acquire(session_id=session_id, slot=slot, ttl=ttl, held_count=held_tokens, token_ids=token_ids, session_key=getattr(cancel, "_strata_nvme_key", ""))
+    if _sched_fair_max_cold_on():
+        eng_l = getattr(svc, "engine", None)
+        if eng_l is not None and hasattr(eng_l, "_bump_sched_cache_epoch"):
+            eng_l._bump_sched_cache_epoch(wake=True)
     return lease
 
 
@@ -3156,6 +3168,7 @@ class StrataEngine:
             # a lazy first start never reached the post-READY __init__ where slot_cv is made (#1527)
             if "slot_cv" in self.__dict__:
                 with self.slot_cv:               # #1012: wake the requests that waited through it: they go on with the
+                    self._schedule_and_wake_next_locked()
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
         self.info = {**info, **self.info}
 
@@ -3507,11 +3520,13 @@ class StrataEngine:
                         with self.slot_cv:
                             busy[slot] = False
                             releasing.discard(slot)
+                            self._schedule_and_wake_next_locked()
                             self.slot_cv.notify_all()
             finally:
                 if holding:
                     self._release_control()
                 with self.slot_cv:
+                    self._schedule_and_wake_next_locked()
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
 
@@ -3750,6 +3765,7 @@ class StrataEngine:
             pass
         q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
         held_crc = getattr(self, "slot_held_crc", None)
+        held_meta = getattr(self, "slot_held_meta", None)
         releasing, claims = self.slot_releasing, self.slot_claims
         if self.gen != born:     # #5657: a restart came in since the check above (its number moves before its objects
             return               # do): these sets may be the NEW engine's, whose request holds this slot number now
@@ -3792,9 +3808,14 @@ class StrataEngine:
             held[slot] = tail[:-1] if stream and tail else []
             if held_crc is not None and slot < len(held_crc):
                 held_crc[slot] = None
+            if held_meta is not None and slot < len(held_meta):
+                held_meta[slot] = None
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
+                if self.gen == born and _sched_fair_max_cold_on():
+                    self._bump_sched_cache_epoch_locked(wake=False)
+                self._schedule_and_wake_next_locked()
                 self.slot_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
 
@@ -3836,44 +3857,48 @@ class StrataEngine:
     def _set_slot_held(self, slot: int, tokens: list[int],
                        prev_len: int = 0, prev_crc: int | None = None) -> None:
         self.slot_held[slot] = tokens
-        crc_list = self._ensure_slot_held_crc(slot)
-        fast_meta_on = _slot_held_fast_meta_on()
-        meta_list = self._ensure_slot_held_meta(slot) if (fast_meta_on or getattr(self, "slot_held_meta", None) is not None) else None
-        if not tokens or array.array("i").itemsize != 4:
-            crc_list[slot] = None
-            if meta_list is not None:
-                meta_list[slot] = None
-            return
-        prev_meta = meta_list[slot] if (fast_meta_on and meta_list is not None) else None
-        if prev_crc is not None and 0 < prev_len <= len(tokens):
-            delta = tokens[prev_len:]
-            crc = (zlib.crc32(array.array("i", delta).tobytes(), prev_crc) & 0xFFFFFFFF) if delta else prev_crc
+        try:
+            crc_list = self._ensure_slot_held_crc(slot)
+            fast_meta_on = _slot_held_fast_meta_on()
+            meta_list = self._ensure_slot_held_meta(slot) if (fast_meta_on or getattr(self, "slot_held_meta", None) is not None) else None
+            if not tokens or array.array("i").itemsize != 4:
+                crc_list[slot] = None
+                if meta_list is not None:
+                    meta_list[slot] = None
+                return
+            prev_meta = meta_list[slot] if (fast_meta_on and meta_list is not None) else None
+            if prev_crc is not None and 0 < prev_len <= len(tokens):
+                delta = tokens[prev_len:]
+                crc = (zlib.crc32(array.array("i", delta).tobytes(), prev_crc) & 0xFFFFFFFF) if delta else prev_crc
+                crc_list[slot] = (len(tokens), crc)
+                if fast_meta_on and meta_list is not None:
+                    tlen = len(tokens)
+                    turn_id = getattr(self, "TURN_ID", -1)
+                    if prev_meta is not None and prev_meta[0] == prev_len:
+                        p64 = prev_meta[1] if prev_len >= 64 else _tokens_prefix64_hash64(tokens)
+                        last_t = self._scan_last_turn_idx(tokens, turn_id, start_floor=prev_len, fallback=prev_meta[3]) if turn_id >= 0 else 0
+                    else:
+                        p64 = _tokens_prefix64_hash64(tokens)
+                        last_t = self._scan_last_turn_idx(tokens, turn_id) if turn_id >= 0 else 0
+                    meta_list[slot] = (tlen, p64, crc, last_t)
+                elif meta_list is not None:
+                    meta_list[slot] = None
+                return
+            crc = zlib.crc32(array.array("i", tokens).tobytes()) & 0xFFFFFFFF
             crc_list[slot] = (len(tokens), crc)
             if fast_meta_on and meta_list is not None:
-                tlen = len(tokens)
                 turn_id = getattr(self, "TURN_ID", -1)
-                if prev_meta is not None and prev_meta[0] == prev_len:
-                    p64 = prev_meta[1] if prev_len >= 64 else _tokens_prefix64_hash64(tokens)
-                    last_t = self._scan_last_turn_idx(tokens, turn_id, start_floor=prev_len, fallback=prev_meta[3]) if turn_id >= 0 else 0
-                else:
-                    p64 = _tokens_prefix64_hash64(tokens)
-                    last_t = self._scan_last_turn_idx(tokens, turn_id) if turn_id >= 0 else 0
-                meta_list[slot] = (tlen, p64, crc, last_t)
+                meta_list[slot] = (
+                    len(tokens),
+                    _tokens_prefix64_hash64(tokens),
+                    crc,
+                    self._scan_last_turn_idx(tokens, turn_id) if turn_id >= 0 else 0,
+                )
             elif meta_list is not None:
                 meta_list[slot] = None
-            return
-        crc = zlib.crc32(array.array("i", tokens).tobytes()) & 0xFFFFFFFF
-        crc_list[slot] = (len(tokens), crc)
-        if fast_meta_on and meta_list is not None:
-            turn_id = getattr(self, "TURN_ID", -1)
-            meta_list[slot] = (
-                len(tokens),
-                _tokens_prefix64_hash64(tokens),
-                crc,
-                self._scan_last_turn_idx(tokens, turn_id) if turn_id >= 0 else 0,
-            )
-        elif meta_list is not None:
-            meta_list[slot] = None
+        finally:
+            if _sched_fair_max_cold_on():
+                self._bump_sched_cache_epoch(wake=True)
 
     def _get_slot_held_meta(self, slot: int, held_snap: list[int]) -> tuple[int, int, int, int]:
         meta_list = self._ensure_slot_held_meta(slot)
@@ -3920,7 +3945,7 @@ class StrataEngine:
             with self.slot_cv:
                 if slot not in self.slot_claims and slot not in self.slot_releasing:
                     busy[slot] = False
-                self.slot_cv.notify_all()
+                self._schedule_and_wake_next_locked()
         t = threading.Timer(self.SLOT_PARK_S, free)
         t.daemon = True
         t.start()
@@ -3947,6 +3972,7 @@ class StrataEngine:
         if freed:
             print(f"[strata] parallel: slot(s) {', '.join(map(str, freed))} were marked busy with no request using them "
                   "(issue #1603); freed, the waiting request goes on", flush=True)
+            self._schedule_and_wake_next_locked()
             self.slot_cv.notify_all()
         return freed
 
@@ -3963,12 +3989,164 @@ class StrataEngine:
             self._pre_admit = max(0, getattr(self, "_pre_admit", 0) - 1)
             self.slot_cv.notify_all()
 
+    def _sched_meta_map(self) -> dict:
+        m = self.__dict__.get("_sched_meta")
+        if m is None:
+            m = {}
+            self.__dict__["_sched_meta"] = m
+        return m
+
+    def _sched_entry_meta(self, entry) -> dict:
+        m = self._sched_meta_map()
+        eid = id(entry)
+        meta = m.get(eid)
+        if meta is None:
+            meta = {"ev": threading.Event(), "epoch": -1, "mode": None, "l_rem": None, "hit": False}
+            m[eid] = meta
+        return meta
+
+    def _bump_sched_cache_epoch_locked(self, *, wake: bool = True) -> int:
+        """Bump scheduler cache_epoch (caller holds self.slot_cv) so cached (l_rem, hit) lazily refreshes."""
+        ep = int(self.__dict__.get("_sched_cache_epoch", 0)) + 1
+        self.__dict__["_sched_cache_epoch"] = ep
+        if wake and _sched_fair_max_cold_on():
+            self._schedule_and_wake_next_locked()
+        return ep
+
+    def _bump_sched_cache_epoch(self, *, wake: bool = True) -> int:
+        cv = self.__dict__.get("slot_cv")
+        if cv is None:
+            ep = int(self.__dict__.get("_sched_cache_epoch", 0)) + 1
+            self.__dict__["_sched_cache_epoch"] = ep
+            return ep
+        with cv:
+            return self._bump_sched_cache_epoch_locked(wake=wake)
+
+    def _notify_slot_live_changed(self) -> None:
+        """Wake next eligible waiter when a slot leaves 'reading' (cold_active drops) or frees."""
+        if not _sched_fair_max_cold_on():
+            return
+        cv = self.__dict__.get("slot_cv")
+        if cv is None:
+            return
+        with cv:
+            self._schedule_and_wake_next_locked()
+
+    @staticmethod
+    def _max_cold_prefills() -> int:
+        try:
+            return max(1, int(os.environ.get("STRATA_MAX_CONCURRENT_COLD_PREFILLS", "2")))
+        except ValueError:
+            return 2
+
+    def _count_cold_active(self) -> int:
+        cold_active = 0
+        for rlive in getattr(self, "slot_live", ()) or ():
+            if isinstance(rlive, dict) and rlive.get("state") == "reading":
+                if int(rlive.get("prompt_tokens", 0) or 0) - int(rlive.get("prompt_read", 0) or 0) >= 2048:
+                    cold_active += 1
+        return cold_active
+
+    @staticmethod
+    def _entry_priority_rank(entry) -> int:
+        rq = entry[4] if len(entry) > 4 else None
+        raw = str(getattr(rq, "_strata_priority", "") or "").strip().lower() if rq is not None else ""
+        if raw == "interactive":
+            return 0
+        if raw == "background":
+            return 2
+        return 1
+
+    def _cached_entry_lrem_and_hit(self, entry, mode: str) -> tuple[int, bool]:
+        """Return cached (l_rem, hit) for `entry`, recomputing ONLY when cache_epoch advances."""
+        cur_epoch = int(self.__dict__.get("_sched_cache_epoch", 0))
+        meta = self._sched_entry_meta(entry)
+        if meta["epoch"] == cur_epoch and meta["mode"] == mode and meta["l_rem"] is not None:
+            return meta["l_rem"], meta["hit"]
+        prompt_e = entry[3] if len(entry) > 3 else None
+        cancel_e = entry[4] if len(entry) > 4 else None
+        if mode == "hrrn_lrem":
+            l_rem, hit = self._hrrn_lrem_and_hit(entry[0], prompt_e, cancel_e)
+        elif mode == "hrrn_affinity":
+            l_rem = self._merkle_affinity_lrem(entry)
+            hit = bool(prompt_e is not None and l_rem < len(prompt_e))
+        else:
+            l_rem = max(0, int(entry[0]))
+            hit = False
+        meta["epoch"] = cur_epoch
+        meta["mode"] = mode
+        meta["l_rem"] = l_rem
+        meta["hit"] = hit
+        self.__dict__["_sched_lrem_recomputes"] = int(self.__dict__.get("_sched_lrem_recomputes", 0)) + 1
+        return l_rem, hit
+
+    def _entry_after_ok_locked(self, entry) -> bool:
+        """Whether `entry` is eligible under its `after_epoch` yield guard (caller holds `self.slot_cv`)."""
+        ae = entry[5] if len(entry) > 5 else None
+        return ae is None or self.ctl_epoch > ae or self.waiting <= 1
+
+    def _schedule_and_wake_next_locked(self):
+        """Compute _admit_next() ONCE under self.slot_cv and wake ONLY that single waiter's Event (O(1))."""
+        if not _sched_fair_max_cold_on():
+            self.slot_cv.notify_all()
+            return None
+        meta_map = self._sched_meta_map()
+        if not self.alive() and not getattr(self, "starting", False):
+            self.__dict__["_sched_next_entry"] = None
+            for meta in list(meta_map.values()):
+                meta["ev"].set()
+            self.slot_cv.notify_all()
+            return None
+        wait_lens = getattr(self, "wait_lens", ()) or ()
+        order_active = ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on()
+        nxt = self._admit_next() if order_active else None
+        if nxt is None:
+            # Non-ordered continuation waiters (new=False) — or any waiter when ordering is off —
+            # are never blocked by cold_active cap, but MUST still respect after_epoch eligibility.
+            for e in wait_lens:
+                if not self._entry_after_ok_locked(e):
+                    continue
+                if (not order_active) or not (len(e) > 2 and e[2]):
+                    nxt = e
+                    break
+        self.__dict__["_sched_next_entry"] = nxt
+        if nxt is not None:
+            meta = meta_map.get(id(nxt))
+            if meta is not None:
+                meta["ev"].set()
+                self.__dict__["_sched_o1_wakeups"] = int(self.__dict__.get("_sched_o1_wakeups", 0)) + 1
+        for e in wait_lens:
+            rq = e[4] if len(e) > 4 else None
+            if rq is not None and rq.is_set():
+                meta = meta_map.get(id(e))
+                if meta is not None:
+                    meta["ev"].set()
+        return nxt
+
+    def _next_starve_timeout_locked(self, entry, now: float, max_wait: float) -> float:
+        """Exact wait until the next ADMIT_MAX_WAIT_S aging transition (0 ms poll gap)."""
+        timeout = max_wait
+        if ADMIT_MAX_WAIT_S > 0 and self._count_cold_active() < self._max_cold_prefills():
+            for e in getattr(self, "wait_lens", ()) or ():
+                if len(e) > 2 and e[2]:
+                    rem = (float(e[1]) + ADMIT_MAX_WAIT_S) - now
+                    if 0.0 < rem < timeout:
+                        timeout = rem
+        return max(0.001, timeout) if timeout > 0.0 else 0.0
+
     def _release_control(self) -> None:
         if ADMIT_FIFO:
             with self.slot_cv:
                 self._ctl_owner = None
                 self.ctl.release()
                 self.slot_cv.notify_all()
+        elif _sched_fair_max_cold_on():
+            with self.slot_cv:
+                self._ctl_seq = getattr(self, "_ctl_seq", 0) + 1
+                self.ctl.release()
+                self._schedule_and_wake_next_locked()
+                if getattr(self, "_admit_tickets", None):
+                    self.slot_cv.notify_all()
         elif BATCH_ADMIT and BATCH_ADMIT_WAKE:
             # WAKE: no follower may sit in the bounded 250 ms ticket wait after ctl is freed.
             with self.slot_cv:
@@ -4105,7 +4283,9 @@ class StrataEngine:
                 if ticket.slot < len(self.slot_live):
                     self.slot_live[ticket.slot] = None
                 ticket.slot = None
-            self.slot_cv.notify_all()
+            self._schedule_and_wake_next_locked()
+            if getattr(self, "_admit_tickets", None):
+                self.slot_cv.notify_all()
 
     def _send_batch_admit(self, records) -> None:
         """Write `BADMIT n ...` and the n BGBD frames + binary arrays as ONE wlock section/flush.
@@ -4706,11 +4886,14 @@ class StrataEngine:
                     self._set_admit_outcome(t, "serial")
                     if getattr(t.cancel, "_strata_admit_ticket", None) is t:
                         t.cancel._strata_admit_ticket = None
+                self._schedule_and_wake_next_locked()
                 self.slot_cv.notify_all()
                 return False
             if stolen_idle_leases and hasattr(self, "session_leases") and self.session_leases is not None:
                 for _st_slot, displaced_sid in stolen_idle_leases:
                     self.session_leases.demote_to_ram(displaced_sid)
+                    if _sched_fair_max_cold_on():
+                        self._bump_sched_cache_epoch(wake=True)
             records = []
             for t in chosen:
                 nvme_opts = self._nvme_ipc_opts(t.cancel, is_badmit=True, include_base_save=(t.pfx == 0))
@@ -4735,6 +4918,7 @@ class StrataEngine:
                 self._set_admit_outcome(t, "serial")
                 if getattr(t.cancel, "_strata_admit_ticket", None) is t:
                     t.cancel._strata_admit_ticket = None
+            self._schedule_and_wake_next_locked()
             self.slot_cv.notify_all()
         claim_ms = (time.monotonic() - claimed_at) * 1000.0
         for t in chosen:                                # a previous request's BT/BDONE must not be read as this one's
@@ -4830,14 +5014,19 @@ class StrataEngine:
                     with self.slot_cv:
                         self.arrivals.append(time.monotonic())
                         self.ctl_epoch += 1
+                        self._schedule_and_wake_next_locked()
                         self.slot_cv.notify_all()
                     return True
         entry = [plen, time.monotonic(), new, prompt, cancel, after_epoch]  # (length, arrival, ordered, prompt, cancel, after_epoch)
         use_fifo = ADMIT_FIFO
+        fair_o1 = _sched_fair_max_cold_on() and not use_fifo
+        my_ev = None
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
+            if fair_o1:
+                my_ev = self._sched_entry_meta(entry)["ev"]
             if (BATCH_ADMIT and not ADMIT_FIFO and new
                     and prompt is not None and lines_q is not None):
                 ticket = AdmitTicket(entry, cancel, list(prompt), plen, admit_opts,
@@ -4848,6 +5037,8 @@ class StrataEngine:
                 prep_guard.release(under_slot_cv=True)
             elif ticket is not None:
                 self.slot_cv.notify_all()
+            if fair_o1:
+                self._schedule_and_wake_next_locked()
 
             if use_fifo:
                 fifo_q = self.__dict__.setdefault("_ctl_fifo_q", collections.deque())
@@ -4871,6 +5062,7 @@ class StrataEngine:
                             if ticket in self._admit_tickets:
                                 self._admit_tickets.remove(ticket)
                             self.ctl_epoch += 1
+                            self._schedule_and_wake_next_locked()
                             self.slot_cv.notify_all()
                         cohort_claimed = True
                         return True
@@ -4948,6 +5140,56 @@ class StrataEngine:
                             self.slot_cv.wait(timeout=min(0.5, max(0, left)))
                     if got:
                         break
+                elif fair_o1:
+                    order_active = ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on()
+                    wait_s = None
+                    with self.slot_cv:
+                        cur_next = self.__dict__.get("_sched_next_entry")
+                        if (cur_next is None
+                                or (cur_next not in self.wait_lens)
+                                or not self._entry_after_ok_locked(cur_next)):
+                            self._schedule_and_wake_next_locked()
+                            cur_next = self.__dict__.get("_sched_next_entry")
+                        after_ok = self._entry_after_ok_locked(entry)
+                        if new and order_active:
+                            turn = after_ok and (cur_next is entry)
+                        else:
+                            turn = after_ok and (cur_next is entry or not order_active)
+                        if not turn or not self.alive():
+                            my_ev.clear()
+                            now_w = time.monotonic()
+                            beat_left = max(0.001, 10.0 - (now_w - beat))
+                            cap_w = min(max(0.0, left), beat_left) if deadline is not None else beat_left
+                            wait_s = self._next_starve_timeout_locked(entry, now_w, cap_w)
+                    if turn and self.alive() and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
+                        if new and order_active:
+                            with self.slot_cv:
+                                first = self._admit_next() is entry
+                                if not first:
+                                    self.ctl.release()
+                                    self._schedule_and_wake_next_locked()
+                            if not first:
+                                continue
+                        if self.alive():
+                            if deadline is not None and time.monotonic() >= deadline:
+                                self.ctl.release()
+                                with self.slot_cv:
+                                    self._schedule_and_wake_next_locked()
+                                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                            if new and order_active and _admit_interleave_aged_on():
+                                with self.slot_cv:
+                                    self._record_admitted_aged_heavy(entry)
+                            break
+                        self.ctl.release()
+                        with self.slot_cv:
+                            self._schedule_and_wake_next_locked()
+                        continue
+                    if wait_s is not None and wait_s > 0.0:
+                        woke = my_ev.wait(timeout=wait_s)
+                        if not woke:
+                            # Exact ADMIT_MAX_WAIT_S deadline reached (0 ms poll gap): re-evaluate winner once.
+                            with self.slot_cv:
+                                self._schedule_and_wake_next_locked()
                 else:
                     order_active = ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on()
                     with self.slot_cv:
@@ -4997,7 +5239,14 @@ class StrataEngine:
                 fifo_q = self.__dict__.get("_ctl_fifo_q")
                 if fifo_q is not None and entry in fifo_q:
                     fifo_q.remove(entry)
-                if use_fifo or (previous_waiting > 1 and self.waiting <= 1) or (new and (ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on())):
+                if fair_o1:
+                    self._sched_meta_map().pop(id(entry), None)
+                    if self.__dict__.get("_sched_next_entry") is entry:
+                        self.__dict__["_sched_next_entry"] = None
+                    # Lost-wakeup guard: unconditionally re-pick and wake next eligible waiter
+                    # whether this entry disconnected, cancelled, expired, or admitted while waiters remain.
+                    self._schedule_and_wake_next_locked()
+                elif use_fifo or (previous_waiting > 1 and self.waiting <= 1) or (new and (ADMIT_SHORT_FIRST > 0 or _qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on())):
                     # a waiter that leaves (cancelled, closed) can make another one the next in turn: tell it
                     self.slot_cv.notify_all()
                 if ticket is not None:
@@ -5008,10 +5257,14 @@ class StrataEngine:
                         ticket.ready_ev.set()
                     if not cohort_claimed and getattr(cancel, "_strata_admit_ticket", None) is ticket:
                         cancel._strata_admit_ticket = None
-                    self.slot_cv.notify_all()
+                    if not fair_o1 or self._admit_tickets:
+                        self.slot_cv.notify_all()
         with self.slot_cv:
             self.ctl_epoch += 1
-            self.slot_cv.notify_all()
+            if fair_o1:
+                self._schedule_and_wake_next_locked()
+            else:
+                self.slot_cv.notify_all()
         return True
 
     def _release_preslot(self, cancel):
@@ -5023,6 +5276,7 @@ class StrataEngine:
         with self.slot_cv:
             self.slot_busy[slot] = False
             self.slot_claims.discard(slot)
+            self._schedule_and_wake_next_locked()
             self.slot_cv.notify_all()
 
     def _coalesce(self, cancel, lead_prompt, eff_plen=None):
@@ -5153,8 +5407,48 @@ class StrataEngine:
         Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
+        if _sched_fair_max_cold_on():
+            ordered = [e for e in ordered if self._entry_after_ok_locked(e)]
         if not ordered:
             return None
+        if _sched_fair_max_cold_on() and (_qwen4_sched_hrrn_lrem_on() or _hrrn_affinity_on()):
+            hrrn_lrem_mode = _qwen4_sched_hrrn_lrem_on()
+            mode = "hrrn_lrem" if hrrn_lrem_mode else "hrrn_affinity"
+            max_cold = self._max_cold_prefills()
+            cold_active = self._count_cold_active()
+
+            def _cached_lrem(e) -> int:
+                return self._cached_entry_lrem_and_hit(e, mode)[0]
+
+            # Fair max_cold guard: max_cold is hoisted ABOVE HRRN_LREM=1 and ADMIT_MAX_WAIT_S aging NEVER
+            # bypasses cold_active >= max_cold (zero simultaneous cold stampede!).
+            if cold_active >= max_cold:
+                candidates = [e for e in ordered if _cached_lrem(e) < 2048]
+                if not candidates:
+                    return None
+            else:
+                candidates = ordered
+
+            # Aged cold waiters immediately jump ahead of warm waiters once cold_active < max_cold.
+            rescued = self._aged_starvation_pick(candidates, now, _cached_lrem)
+            if rescued is not None:
+                return rescued
+
+            if hrrn_lrem_mode:
+                def _fair_lrem_key(e):
+                    l_rem, hit = self._cached_entry_lrem_and_hit(e, mode)
+                    prio_k = self._hrrn_priority_key(l_rem, float(e[1]), now, hit)
+                    return (self._entry_priority_rank(e), prio_k[0], prio_k[1], prio_k[2])
+                return min(candidates, key=_fair_lrem_key)
+
+            def _fair_aff_key(e):
+                l_rem, _ = self._cached_entry_lrem_and_hit(e, mode)
+                wait_s = max(0.0, now - float(e[1]))
+                service_s = max(0.015, float(l_rem) / 35000.0)
+                hrrn = (wait_s + service_s) / service_s
+                return (0 if l_rem < 2048 else 1, self._entry_priority_rank(e), -hrrn, l_rem, float(e[1]))
+
+            return min(candidates, key=_fair_aff_key)
         if _qwen4_sched_hrrn_lrem_on():
             rescued = self._aged_starvation_pick(
                 ordered,
@@ -5423,6 +5717,8 @@ class StrataEngine:
                 evicted += 1
             if evicted:
                 self.__dict__["_tier2_explicit_evictions"] = self.__dict__.get("_tier2_explicit_evictions", 0) + evicted
+        if _sched_fair_max_cold_on():
+            self._bump_sched_cache_epoch(wake=True)
 
     def _tier2_on_slot_overwrite(
         self,
@@ -5458,7 +5754,10 @@ class StrataEngine:
             return False
         shadow, lock = self._tier2_shadow_state()
         with lock:
-            return shadow.pop(key, None) is not None
+            removed = shadow.pop(key, None) is not None
+        if removed and _sched_fair_max_cold_on():
+            self._bump_sched_cache_epoch(wake=True)
+        return removed
 
     def _tier2_shadow_reconcile_evictions(self, evictions_total: int) -> int:
         if not _tier2_delta_admit_on():
@@ -5466,24 +5765,28 @@ class StrataEngine:
         shadow, lock = self._tier2_shadow_state()
         with lock:
             last_seen = int(self.__dict__.get("_tier2_last_evictions_total", 0))
+            reset_cleared = False
+            popped = 0
             if evictions_total < last_seen:
                 # Engine restarted: reset counter and clear stale entries.
                 self.__dict__["_tier2_last_evictions_total"] = evictions_total
                 self.__dict__["_tier2_explicit_evictions"] = 0
                 shadow.clear()
-                return 0
-            delta = evictions_total - last_seen
-            self.__dict__["_tier2_last_evictions_total"] = evictions_total
-            explicit = int(self.__dict__.get("_tier2_explicit_evictions", 0))
-            accounted = min(delta, explicit)
-            self.__dict__["_tier2_explicit_evictions"] = max(0, explicit - accounted)
-            unaccounted = delta - accounted
-            popped = 0
-            while unaccounted > 0 and shadow:
-                shadow.popitem(last=False)
-                unaccounted -= 1
-                popped += 1
-            return popped
+                reset_cleared = True
+            else:
+                delta = evictions_total - last_seen
+                self.__dict__["_tier2_last_evictions_total"] = evictions_total
+                explicit = int(self.__dict__.get("_tier2_explicit_evictions", 0))
+                accounted = min(delta, explicit)
+                self.__dict__["_tier2_explicit_evictions"] = max(0, explicit - accounted)
+                unaccounted = delta - accounted
+                while unaccounted > 0 and shadow:
+                    shadow.popitem(last=False)
+                    unaccounted -= 1
+                    popped += 1
+        if (popped > 0 or reset_cleared) and _sched_fair_max_cold_on():
+            self._bump_sched_cache_epoch(wake=True)
+        return popped
 
     def _tier2_shadow_lookup_lcp(self, session_id_or_key: str | None, prompt: list[int]) -> int:
         if not _tier2_delta_admit_on() or not prompt:
@@ -5683,6 +5986,8 @@ class StrataEngine:
         leases = getattr(self, "session_leases", None)
         if leases is not None and evicted and hasattr(leases, "sync_cpp_evictions"):
             leases.sync_cpp_evictions(evicted)
+        if evicted and _sched_fair_max_cold_on():
+            self._bump_sched_cache_epoch(wake=True)
         return out
 
     def _register_nvme_hydrate_waiter(self, req_id: str) -> tuple[threading.Event, list]:
@@ -6190,6 +6495,8 @@ class StrataEngine:
             else:
                 sf.release(bkey)
         setattr(cancel, "_strata_base_singleflight_owned", False)
+        if ok and _sched_fair_max_cold_on() and hasattr(eng_or_self, "_bump_sched_cache_epoch"):
+            eng_or_self._bump_sched_cache_epoch(wake=True)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -6418,6 +6725,7 @@ class StrataEngine:
                         with self.slot_cv:
                             self.slot_busy[reserved] = False
                             self.slot_claims.discard(reserved)
+                            self._schedule_and_wake_next_locked()
                             self.slot_cv.notify_all()
                         reserved = None
                     if slot is None:
@@ -6633,6 +6941,7 @@ class StrataEngine:
                                               retry_after=5) from e
                                 self.slot_live[slot] = None
                                 self._set_slot_held(slot, [])
+                                self._notify_slot_live_changed()
                                 phase = "none"
                                 self._ctl_erred = False
                                 self._park_slot(slot)
@@ -6695,6 +7004,8 @@ class StrataEngine:
                 adm_tok = len(out) > adm_from
                 live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
                             generated=len(out))
+                if adm_tok:
+                    self._notify_slot_live_changed()
                 gen0 = len(out) - 1 if adm_tok else len(out)   # the admission's own token: the slot feeds it first
                 going_solo = False
                 pending_lines.clear()
@@ -6722,6 +7033,7 @@ class StrataEngine:
                         live["generated"] = len(out)
                         if live["first_token"] is None:
                             live.update(state="decoding", first_token=first_at or time.time())
+                            self._notify_slot_live_changed()
                         if cancel.is_set():
                             if not stop_sent:
                                 self._send_for(born, f"BSTOP {slot}")
@@ -6780,7 +7092,9 @@ class StrataEngine:
                             with self.slot_cv:
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
-                                self.slot_cv.notify_all()
+                                self._schedule_and_wake_next_locked()
+                                if getattr(self, "_admit_tickets", None):
+                                    self.slot_cv.notify_all()
                             slot, gen0 = None, None
                             if reused0 is None:
                                 reused0 = (self.last or {}).get("reused")
@@ -6869,12 +7183,19 @@ class StrataEngine:
                 # this conversation (or its own continuation in a slot) finds it there; a short request that continues nothing is
                 # sent elsewhere (_inkling_route).  Written here, not after the leg: a client that stops at the stop token closes
                 # this generator at its last yield.
-                held[0] = (solo_leg[0] + out[solo_leg[1]:-1]) if len(out) > solo_leg[1] else []
+                solo_tokens = (solo_leg[0] + out[solo_leg[1]:-1]) if len(out) > solo_leg[1] else []
+                if self.slot_held is held:
+                    self._set_slot_held(0, solo_tokens)
+                else:
+                    held[0] = solo_tokens
+                    if _sched_fair_max_cold_on():
+                        self._bump_sched_cache_epoch(wake=True)
                 used[0] = time.time()
             if reserved is not None and same and reserved < len(busy):
                 with self.slot_cv:
                     busy[reserved] = False
                     claims.discard(reserved)
+                    self._schedule_and_wake_next_locked()
                     self.slot_cv.notify_all()
             if slot is not None and same and not handed and slot < len(busy):
                 live_slots[slot] = None
@@ -6886,6 +7207,7 @@ class StrataEngine:
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
+                        self._schedule_and_wake_next_locked()
                         self.slot_cv.notify_all()
                 elif phase == "slot" and self.alive():
                     self._set_slot_held(slot, [])
@@ -6902,6 +7224,7 @@ class StrataEngine:
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
+                        self._schedule_and_wake_next_locked()
                         self.slot_cv.notify_all()
 
     slot_groups = 1         # --batch-groups (set when the engine starts)
@@ -6990,7 +7313,8 @@ class StrataEngine:
                     if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
                         return None
         if hasattr(self, "session_leases"):
-            self.session_leases.cleanup_expired()
+            if self.session_leases.cleanup_expired() and _sched_fair_max_cold_on():
+                self._bump_sched_cache_epoch(wake=True)
 
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
@@ -7055,7 +7379,8 @@ class StrataEngine:
                 nvme_pool = unleased_free if unleased_free else free
                 candidate_slot = min(nvme_pool, key=lambda b: (busy_in.get(slot_group[b], 0) if self.slot_groups > 1 else 0, bool(self.slot_held[b]), self.slot_used[b]))
                 print(f"[strata 3-tier] Tier 3 (NVMe) hit for session={session_id}. Promoting to slot {candidate_slot}...", flush=True)
-                self.session_leases.promote_from_nvme(session_id, candidate_slot, self)
+                if self.session_leases.promote_from_nvme(session_id, candidate_slot, self) and _sched_fair_max_cold_on():
+                    self._bump_sched_cache_epoch(wake=True)
                 return candidate_slot
             elif tier == "ram":
                 ram_held_est = int(getattr(sdata, "held_count", 0) or (sdata.get("held_count", 0) if isinstance(sdata, dict) else 0))
@@ -13460,6 +13785,10 @@ def make_handler(svc: Service):
                     sid = (req.get("session_id") or req.get("user") or "").strip()
                     if sid and hasattr(svc, "session_leases"):
                         res = svc.session_leases.demote_to_nvme(sid)
+                        if res and _sched_fair_max_cold_on():
+                            eng_sp = getattr(svc, "engine", None)
+                            if eng_sp is not None and hasattr(eng_sp, "_bump_sched_cache_epoch"):
+                                eng_sp._bump_sched_cache_epoch(wake=True)
                         status_str = "spilled_to_nvme" if res else "failed"
                         self._json(200, {"status": status_str, "session_id": sid, "tier": "nvme", "lease": res})
                         print(f"[strata 3-tier] /v1/session/spill session={sid} status={status_str}", flush=True)
@@ -14011,6 +14340,10 @@ def make_handler(svc: Service):
             if self.headers.get("X-Session-Release") == "true" or req.get("session_action") == "release":
                 if hasattr(svc, "session_leases") and sid:
                     svc.session_leases.release(sid)
+                    if _sched_fair_max_cold_on():
+                        eng_rel = getattr(svc, "engine", None)
+                        if eng_rel is not None and hasattr(eng_rel, "_bump_sched_cache_epoch"):
+                            eng_rel._bump_sched_cache_epoch(wake=True)
             messages, validator = prepare_format(rf, messages, with_tools=bool(tools))
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
@@ -14093,6 +14426,10 @@ def make_handler(svc: Service):
                 if self.headers.get("X-Session-Release") == "true" or req.get("session_action") == "release":
                     if hasattr(svc, "session_leases") and sid:
                         svc.session_leases.release(sid)
+                        if _sched_fair_max_cold_on():
+                            eng_rel = getattr(svc, "engine", None)
+                            if eng_rel is not None and hasattr(eng_rel, "_bump_sched_cache_epoch"):
+                                eng_rel._bump_sched_cache_epoch(wake=True)
                     setattr(cancel, "_strata_session_release", True)
                 self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
                 eng_spec = getattr(svc, "engine", None)
