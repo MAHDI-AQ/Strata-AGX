@@ -1074,6 +1074,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(prefill_noblock_sync_byield_parity tests/cuda/prefill_noblock_sync_byield_parity.cu)
     target_link_libraries(prefill_noblock_sync_byield_parity PRIVATE strata_prefill)
     add_test(NAME prefill_noblock_sync_byield_parity COMMAND prefill_noblock_sync_byield_parity)
+    add_executable(decode_xray_kernels_parity tests/cuda/decode_xray_kernels_parity.cu)
+    target_link_libraries(decode_xray_kernels_parity PRIVATE strata_kernels)
+    add_test(NAME decode_xray_kernels_parity COMMAND decode_xray_kernels_parity)
+    set_tests_properties(decode_xray_kernels_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     # Pascal, opt-in STRATA_DENSE_F32=1: the dense projections' FP16 GEMMs as cublasSgemm on FP32 copies, bitwise vs
     # the cuBLAS FP16 call over a sweep of chunk sizes (GPU, synthetic, no model; --full sweeps every size, --bench
     # adds timings).  Not a ctest: whether the two agree is a property of the cuBLAS build, which this checks.
