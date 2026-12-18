@@ -3113,7 +3113,12 @@ static bool launch_i8_fused_tile(
     i8_gemm_fused_scale_epilogue_kernel<BM, BN, WM, WN, STAGES, MIN_CTA, HAS_BETA>
         <<<static_cast<unsigned>(total_tiles), kThreads, kSmem, stream>>>(
             X, W, d_sx, d_sw, Y, T, N, K, ldy, beta);
-    return cudaPeekAtLastError() == cudaSuccess;
+    const cudaError_t le = cudaPeekAtLastError();
+    if (le != cudaSuccess) {
+        if (!is_sticky_fatal_cuda_error(le)) (void) cudaGetLastError();
+        return false;
+    }
+    return true;
 }
 
 static bool device_supports_sm80_i8_fused(int dev) {
@@ -3128,10 +3133,15 @@ static bool device_supports_sm80_i8_fused(int dev) {
         const cudaError_t e2 = (e1 == cudaSuccess)
             ? cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev)
             : e1;
-        if (e1 != cudaSuccess || e2 != cudaSuccess) (void) cudaGetLastError();
+        cudaFuncAttributes fa{};
+        const cudaError_t e3 = (e1 == cudaSuccess && e2 == cudaSuccess)
+            ? cudaFuncGetAttributes(&fa, i8_gemm_fused_scale_epilogue_kernel<32, 64, 2, 2, 3, 4, false>)
+            : e2;
+        if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess) (void) cudaGetLastError();
         if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
-        if (e1 != cudaSuccess || e2 != cudaSuccess) return false;
-        cc = maj * 10 + min;
+        if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess) return false;
+        const bool bin_ok = (fa.binaryVersion >= 80 && fa.ptxVersion >= 80);
+        cc = bin_ok ? (maj * 10 + min) : -1;
         cached_cc[dev].store(cc, std::memory_order_release);
     }
     return cc >= 80;
@@ -3168,6 +3178,7 @@ static bool launch_i8_gemm_fused_scale_epilogue(
         std::fflush(stderr);
         std::exit(1);
     }
+    if (pre_err != cudaSuccess) return false;
 
     const bool has_beta = (beta != 0.0f);
     const int64_t ctas_128x128 = ((T + 127) / 128) * ((N + 127) / 128);
