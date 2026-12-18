@@ -24,6 +24,18 @@ inline constexpr int kDefaultMinSamChainDrafts = 3;
 inline constexpr int kAdaptiveMaxMtpDrafts = 3;
 inline constexpr int kAdaptiveMaxSamDrafts = 5;
 
+/// Grace-pick stall timeout (ms) before cancelling a lagging slot's pending MTP drafts in a piped group.
+/// Returns <= 0.0 when grace-pick must NOT cancel the slot's drafts:
+///   - A solo active slot (`n_act <= 1`) blocks no sibling slot in its group; cancelling its own MTP chain
+///     at 0.5 ms starves low-concurrency adaptive depth=3 (`c=1..4`) down to 0-draft decode.
+///   - For multi-slot groups (`n_act >= 2`) under adaptive depth (`pm_drafts > 1`), scale the 0.5 ms
+///     single-draft grace window proportionally so healthy multi-draft MTP chains complete cleanly.
+inline double piped_grace_stall_threshold_ms(int n_act, int pm_drafts, bool adaptive_active) {
+    if (n_act <= 1) return 0.0;
+    if (adaptive_active && pm_drafts > 1) return 0.5 * (double) pm_drafts;
+    return 0.5;
+}
+
 struct AdaptivePipedSchedule {
     int pm_drafts = 1;
     int sam_k_suf = 0;

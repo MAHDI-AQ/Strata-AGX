@@ -857,6 +857,7 @@ int test_swap_ab_tier_b2(cudaStream_t s, std::mt19937& rng, bool sanitizer) {
         {42, 42, 2048, 512, "Q2_0/Q2_0 2048x512"},
         {10, 11, 2048, 512, "Q2_K/Q3_K 2048x512"},
         {42, 10, 2048, 512, "Q2_0/Q2_K 2048x512"},
+        {42, 12, 2048, 512, "Q2_0/Q4_K 2048x512(blk2)"},
         {11, 42, 2048, 512, "Q3_K/Q2_0 2048x512"},
         {13, 10, 2048, 512, "Q5_K/Q2_K 2048x512(blk38)"},
         {12, 12, 2048, 512, "Q4_K/Q4_K 2048x512"},
@@ -870,11 +871,12 @@ int test_swap_ab_tier_b2(cudaStream_t s, std::mt19937& rng, bool sanitizer) {
         {10, 10, 2048, 512, "Q2_K/Q2_K 2048x512"},
         {11, 11, 2048, 512, "Q3_K/Q3_K 2048x512"},
         {42, 10, 2048, 512, "Q2_0/Q2_K 2048x512"},
+        {42, 12, 2048, 512, "Q2_0/Q4_K 2048x512(blk2)"},
         {11, 10, 768, 256, "Q3_K/Q2_K 768x256(odd_sb)"},
         {42, 42, 768, 256, "Q2_0/Q2_0 768x256(odd_sb)"},
     };
     const Case* cases = sanitizer ? cases_san : cases_full;
-    const int n_cases = sanitizer ? 5 : 12;
+    const int n_cases = sanitizer ? 6 : 13;
 
     const int ms_full[] = {1, 4, 8, 16, 17, 32, 33, 64};
     const int ms_san[]  = {1, 17, 33};
@@ -1017,6 +1019,50 @@ int test_swap_ab_tier_b2(cudaStream_t s, std::mt19937& rng, bool sanitizer) {
                     ++fails;
                 }
             }
+        }
+        if (c.gu == 42 && c.dn == 12) {
+            // Exact i8_few prefill call shape on blk.2 (Q2_0/Q4_K): cap_groups=16 < cap_entries=160, grid_groups=0.
+            const int i8_ng = 16, i8_nr = 160;
+            std::vector<unsigned long long> hp(i8_ng);
+            std::vector<int32_t> hs(i8_ng + 1), hd(i8_nr), ht(i8_nr);
+            int cur_r = 0;
+            for (int g = 0; g < i8_ng; ++g) {
+                hp[(size_t) g] = (unsigned long long) (uintptr_t) d_blobs[(size_t) (g % n_blobs)];
+                hs[(size_t) g] = cur_r;
+                const int cnt = (g < 4) ? 18 : ((g < 8) ? 12 : 5);  // 72 + 48 + 40 = 160 (mixed hot & cold!)
+                for (int k = 0; k < cnt; ++k) {
+                    hd[(size_t) cur_r] = cur_r;
+                    ht[(size_t) cur_r] = (cur_r * 7 + g * 3) % max_M;
+                    ++cur_r;
+                }
+            }
+            hs[(size_t) i8_ng] = cur_r;
+            ck(cudaMemcpyAsync(d_ptr, hp.data(), (size_t) i8_ng * sizeof(unsigned long long), cudaMemcpyHostToDevice, s), "i8few ptr");
+            ck(cudaMemcpyAsync(d_start, hs.data(), (size_t) (i8_ng + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, s), "i8few start");
+            ck(cudaMemcpyAsync(d_ng, &i8_ng, sizeof(int32_t), cudaMemcpyHostToDevice, s), "i8few ng");
+            ck(cudaMemcpyAsync(d_dst, hd.data(), (size_t) i8_nr * sizeof(int32_t), cudaMemcpyHostToDevice, s), "i8few dst");
+            ck(cudaMemcpyAsync(d_tok, ht.data(), (size_t) i8_nr * sizeof(int32_t), cudaMemcpyHostToDevice, s), "i8few tok");
+            set_env_var("STRATA_QWEN4_MOE_W64_TC", "0");
+            set_env_var("STRATA_MOE_W64_TC", "0");
+            set_env_var("STRATA_EXP_MODE", "8");
+            K::native_expert_set_mode(-1, 0);
+            ck(cudaMemsetAsync(d_base, 0, (size_t) i8_nr * N * sizeof(float), s), "i8few zero base");
+            K::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, i8_ng, i8_nr, d_xq, d_scratch, d_base, s, 0);
+            ck(cudaStreamSynchronize(s), "i8few base sync");
+            std::vector<float> hb((size_t) i8_nr * N);
+            ck(cudaMemcpy(hb.data(), d_base, hb.size() * sizeof(float), cudaMemcpyDeviceToHost), "i8few d2h base");
+            set_env_var("STRATA_EXP_MODE", nullptr);
+            set_env_var("STRATA_MOE_W64_TC", nullptr);
+            set_env_var("STRATA_QWEN4_MOE_W64_TC", "1");
+            ck(cudaMemsetAsync(d_tc1, 0, (size_t) i8_nr * N * sizeof(float), s), "i8few zero tc1");
+            K::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, i8_ng, i8_nr, d_xq, d_scratch, d_tc1, s, 0);
+            ck(cudaStreamSynchronize(s), "i8few tc1 sync");
+            std::vector<float> ht1((size_t) i8_nr * N);
+            ck(cudaMemcpy(ht1.data(), d_tc1, ht1.size() * sizeof(float), cudaMemcpyDeviceToHost), "i8few d2h tc1");
+            const ErrStats e18 = compare_f32(ht1.data(), hb.data(), ht1.size());
+            std::printf("  CHECK Swap-AB i8_few Q2_0/Q4_K (ng=16, nr=160, grid_groups=0): nans=%d rms=%.2e max_abs=%.2e\n",
+                        e18.nans, e18.rel_rms, e18.max_abs);
+            if (e18.nans > 0 || e18.rel_rms > 5e-4) ++fails;
         }
         std::printf("  PASS Swap-AB %-28s (mode=1 & mode=5, M=1..64, graph det=1, worst_rms=%.2e)\n", c.tag, worst_rms);
 
