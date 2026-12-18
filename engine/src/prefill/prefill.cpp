@@ -38,13 +38,19 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/program/draft_kv_plan.hpp"
+namespace strata::core {
+bool mtp_ring_get_fields(const QsaState& st, int64_t* ring_tokens, int64_t* sink_tokens, int64_t* valid_floor,
+                         int64_t* high_water, bool* vram_only, bool* sink_populated);
+void mtp_ring_reset(const QsaState& st);
+void mtp_ring_note_write(const QsaState& st, int64_t pos_begin, int64_t pos_end, bool sync_h_floor);
+void mtp_ring_note_skipped(const QsaState& st, int64_t skipped_end, bool sync_h_floor);
+int64_t mtp_ring_pre_launch_floor(const QsaState& st, int64_t round_write_end, int64_t cell_floor);
+}  // namespace strata::core
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
 #include "strata/core/conversation_snapshot.hpp"
-#include "strata/program/draft_kv_plan.hpp"
-#ifdef STRATA_Q4_OPT
 #include "strata/program/batch_read.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
-#endif
 #endif
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -4611,7 +4617,27 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // the cells the drafter's window can still reach
     mtp.note_prefill_tokens(next_tokens, n, cell0);
     const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
+#ifdef STRATA_Q4_OPT
+    int64_t rs_ring_tok = 0, rs_sink_tok = 0;
+    const bool rs_on =
+        strata::core::mtp_ring_get_fields(st, &rs_ring_tok, &rs_sink_tok, nullptr, nullptr, nullptr, nullptr);
+    const auto rs_plan = strata::program::draft_kv::plan_ring_sink_ranges(cell0, n, mtp.first_needed(), rs_on, rs_sink_tok);
+    if (rs_plan.n_ranges == 0) {
+        if (rs_on) {
+            if (cell0 == 0) strata::core::mtp_ring_reset(st);
+            if (rs_plan.skipped_end_cell > 0) strata::core::mtp_ring_note_skipped(st, rs_plan.skipped_end_cell, false);
+            (void) strata::core::mtp_ring_pre_launch_floor(st, 0, mtp.cell_floor());
+        }
+        return true;
+    }
+    int64_t rs_max_span = 0;
+    for (int ri = 0; ri < rs_plan.n_ranges; ++ri) {
+        const int64_t span = rs_plan.ranges[ri].end - rs_plan.ranges[ri].begin;
+        if (span > rs_max_span) rs_max_span = span;
+    }
+#else
     if (r0 >= n) return true;
+#endif
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
     // mixed_h, K and V (KV each), the token id
     // E-9: the drafter's Q8_0 matrices through FP16 GEMMs (Gemm::native: dequantize + cuBLAS / hipBLAS), our own code
@@ -4634,11 +4660,12 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 8 * g.hc : 0);   // (8 * hc: the row table twice, see its margin below)
 #ifdef STRATA_Q4_OPT
     const int64_t cap_B = (int64_t) (scratch_bytes / per_row) & ~(int64_t) 63;
-    int64_t B = std::min<int64_t>(n - r0, cap_B);
-    if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
-        B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
+    int64_t B = std::min<int64_t>(rs_max_span, cap_B);
+    if (st.kv_mode == 2)   // a ring: one batch's cells must not share a rolling slot (a batch can straddle one page more)
+        B = std::min<int64_t>(B, strata::program::draft_kv::ring_batch_cap_rows(
+                                     st.n_slots, strata::kernels::qsa_real_shapes().page_size, rs_on, rs_sink_tok));
     if (B < 64) {
-        if (n - r0 < 64 && cap_B >= 64) return decline("chunk shorter than 64 rows");
+        if (rs_max_span < 64 && cap_B >= 64) return decline("chunk shorter than 64 rows");
         return decline("too little scratch for a 64-row batch");
     }
 #else
@@ -4725,8 +4752,17 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         p.dst = y; p.ld_dst = n_out;
         m.mmq_ctx->run(p, dcs);
     };
-    for (int64_t b0 = r0; b0 < n; b0 += B) {
-        const int64_t nb = std::min(B, n - b0), c0 = cell0 + b0;
+    if (rs_on && cell0 == 0) strata::core::mtp_ring_reset(st);
+    bool rs_skipped_noted = false;
+    for (int ri = 0; ri < rs_plan.n_ranges; ++ri) {
+        const int64_t rng_begin = rs_plan.ranges[ri].begin;
+        const int64_t rng_end = rs_plan.ranges[ri].end;
+        if (rs_on && !rs_skipped_noted && rs_plan.skipped_end_cell > 0 && cell0 + rng_begin >= rs_plan.skipped_end_cell) {
+            strata::core::mtp_ring_note_skipped(st, rs_plan.skipped_end_cell, false);
+            rs_skipped_noted = true;
+        }
+        for (int64_t b0 = rng_begin; b0 < rng_end; b0 += B) {
+        const int64_t nb = std::min(B, rng_end - b0), c0 = cell0 + b0;
         for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = next_tokens[b0 + i];
         const int32_t bh[4] = {0, (int32_t) nb, 0, (int32_t) (nb * g.hc)};
         // #1996: bh is on this stack and tk is refilled every pass: both go up through pinned slots
@@ -4792,6 +4828,11 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, dcs, st.host.present() ? &st.host : nullptr);
         }
+        if (rs_on) strata::core::mtp_ring_note_write(st, c0, c0 + nb, false);
+        }
+    }
+    if (rs_on && !rs_skipped_noted && rs_plan.skipped_end_cell > 0) {
+        strata::core::mtp_ring_note_skipped(st, rs_plan.skipped_end_cell, false);
     }
     if (cudaStreamSynchronize(dcs) != cudaSuccess) {
 #else
@@ -4800,11 +4841,12 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 8 * g.hc : 0);   // (8 * hc: the row table twice, see its margin below)
 #ifdef STRATA_Q4_OPT
     const int64_t cap_B = (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63;
-    int64_t B = std::min<int64_t>(n - r0, cap_B);
-    if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
-        B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
+    int64_t B = std::min<int64_t>(rs_max_span, cap_B);
+    if (st.kv_mode == 2)   // a ring: one batch's cells must not share a rolling slot (a batch can straddle one page more)
+        B = std::min<int64_t>(B, strata::program::draft_kv::ring_batch_cap_rows(
+                                     st.n_slots, strata::kernels::qsa_real_shapes().page_size, rs_on, rs_sink_tok));
     if (B < 64) {
-        if (n - r0 < 64 && cap_B >= 64) return decline("chunk shorter than 64 rows");
+        if (rs_max_span < 64 && cap_B >= 64) return decline("chunk shorter than 64 rows");
         return decline("too little scratch for a 64-row batch");
     }
 #else
@@ -4862,8 +4904,22 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         p.dst = y; p.ld_dst = n_out;
         m.mmq_ctx->run(p, m.cs);
     };
+#ifdef STRATA_Q4_OPT
+    if (rs_on && cell0 == 0) strata::core::mtp_ring_reset(st);
+    bool rs_skipped_noted = false;
+    for (int ri = 0; ri < rs_plan.n_ranges; ++ri) {
+        const int64_t rng_begin = rs_plan.ranges[ri].begin;
+        const int64_t rng_end = rs_plan.ranges[ri].end;
+        if (rs_on && !rs_skipped_noted && rs_plan.skipped_end_cell > 0 && cell0 + rng_begin >= rs_plan.skipped_end_cell) {
+            strata::core::mtp_ring_note_skipped(st, rs_plan.skipped_end_cell, false);
+            rs_skipped_noted = true;
+        }
+        for (int64_t b0 = rng_begin; b0 < rng_end; b0 += B) {
+        const int64_t nb = std::min(B, rng_end - b0), c0 = cell0 + b0;
+#else
     for (int64_t b0 = r0; b0 < n; b0 += B) {
         const int64_t nb = std::min(B, n - b0), c0 = cell0 + b0;
+#endif
         for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = next_tokens[b0 + i];
         const int32_t bh[4] = {0, (int32_t) nb, 0, (int32_t) (nb * g.hc)};
         // #1996: bh is on this stack and tk is refilled every pass: both go up through pinned slots
@@ -4929,12 +4985,24 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
             kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, st.host.present() ? &st.host : nullptr);
         }
+#ifdef STRATA_Q4_OPT
+        if (rs_on) strata::core::mtp_ring_note_write(st, c0, c0 + nb, false);
+        }
     }
+    if (rs_on && !rs_skipped_noted && rs_plan.skipped_end_cell > 0) {
+        strata::core::mtp_ring_note_skipped(st, rs_plan.skipped_end_cell, false);
+    }
+#else
+    }
+#endif
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
 #endif
         err = std::string("prefill: the draft layer's K/V: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    if (rs_on) (void) strata::core::mtp_ring_pre_launch_floor(st, 0, mtp.cell_floor());
+#endif
     mtp.ms_prefill += ms_since(t0);
     if (timing)
         std::fprintf(stderr, "strata draft kv: %lld cells from %lld (first needed %lld), batch %lld: drafter idle %.1f ms, "

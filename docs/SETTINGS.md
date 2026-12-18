@@ -126,7 +126,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_DUMP_FIRST_LOGITS` | on / off | NVIDIA and AMD, Intel Arc | [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md) |
 | `STRATA_DUMP_MOE_INPUT` | text | NVIDIA and AMD | [NVFP4.md](NVFP4.md) |
 | `STRATA_DYNAMIC_PREFILL` | on / off | NVIDIA and AMD | - |
-| `STRATA_EMBED_IN_VRAM` | on / off | NVIDIA | - |
+| `STRATA_EMBED_IN_VRAM` | on / off | NVIDIA and AMD | - |
 | `STRATA_EMBED_VRAM` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [DETAILS.md](DETAILS.md), [AGENTS.md](../AGENTS.md) |
 | `STRATA_EP_MIRROR` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_EP_PREFILL_PUSH` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
@@ -177,7 +177,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GREEN_PREFILL_MIN_TOKENS` | number | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_GREEN_PREFILL_SMS` | number | NVIDIA | [BATCHING.md](BATCHING.md) |
 | `STRATA_GROUP_SPREAD_MTP` | text | NVIDIA and AMD | - |
-| `STRATA_GR_DOWN_LOWREG` | on / off | NVIDIA | - |
+| `STRATA_GR_DOWN_LOWREG` | on / off | NVIDIA and AMD | - |
 | `STRATA_GR_DOWN_NOSPILL` | on / off | NVIDIA and AMD | - |
 | `STRATA_GR_DOWN_TG` | number | NVIDIA and AMD | [DGX_SPARK_LINUX.md](DGX_SPARK_LINUX.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_GR_FUSED` | on / off | NVIDIA and AMD, Intel Arc | [INTEL.md](INTEL.md), [README.md](bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md) |
@@ -187,7 +187,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GR_RDNA` | on / off | NVIDIA and AMD | - |
 | `STRATA_GR_SMEM_SWIZZLE` | number | NVIDIA and AMD | - |
 | `STRATA_GR_SPLIT` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
-| `STRATA_GR_UP_3CTA` | on / off | NVIDIA | - |
+| `STRATA_GR_UP_3CTA` | on / off | NVIDIA and AMD | - |
 | `STRATA_GR_V70` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_HALO_Q4` | text | NVIDIA and AMD | [QWEN4_35B.md](QWEN4_35B.md) |
 | `STRATA_HALO_Q4_EXACT` | text | NVIDIA and AMD | [QWEN4_35B.md](QWEN4_35B.md) |
@@ -571,7 +571,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PF_HCDOWN_CUDA` | on / off | NVIDIA | - |
 | `STRATA_PF_HC_REGION` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_I8` | on / off | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
-| `STRATA_PF_MOE_PREEMPT_NONPERSISTENT` | number | NVIDIA | - |
+| `STRATA_PF_MOE_PREEMPT_NONPERSISTENT` | on / off | NVIDIA | - |
 | `STRATA_PF_MXFP8` | number | NVIDIA and AMD | - |
 | `STRATA_PF_MXFP8_CACHE_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_PF_MXFP8_HCDOWN` | on / off | NVIDIA and AMD | - |
@@ -622,7 +622,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PLE_HUGEPAGE_RAM` | on / off | NVIDIA and AMD | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_POOL_STATIC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
-| `STRATA_PP4_FUSED_HANDOFF` | on / off | NVIDIA | - |
+| `STRATA_PP4_FUSED_HANDOFF` | on / off | NVIDIA and AMD | - |
 | `STRATA_PREFILL_ALWAYS_BORROW` | on / off | NVIDIA and AMD | - |
 | `STRATA_PREFILL_AUTO_MAX` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_PREFILL_BORROW` | on / off | NVIDIA, AMD | [STRIX_HALO_WINDOWS.md](STRIX_HALO_WINDOWS.md), [STRIX_HALO.md](STRIX_HALO.md) |
@@ -737,7 +737,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_LSA_SCAN_EXACT` | text | NVIDIA and AMD | - |
 | `STRATA_QSA_MERGE_SPLIT_MIN` | number | NVIDIA and AMD | - |
 | `STRATA_QSA_PA_V3` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
-| `STRATA_QSA_PROMPT_ATTN_POW2` | on / off | NVIDIA | - |
+| `STRATA_QSA_PROMPT_ATTN_POW2` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_PROMPT_ATTN_SHARED_KV` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_ROWS_RUNS` | on / off | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
 | `STRATA_QSA_SCORES_META_RUN_SHARE` | number | NVIDIA and AMD | - |
