@@ -1160,9 +1160,10 @@ class InflightBaseHandle:
         "cached_tokens",
         "aborted",
         "_waiters",
+        "_sf",
     )
 
-    def __init__(self, key: str, current_chunk: int = 0) -> None:
+    def __init__(self, key: str, current_chunk: int = 0, sf: "BasePrefixSingleflight | None" = None) -> None:
         self.key = key
         self.event = threading.Event()
         self._lock = threading.Lock()
@@ -1173,6 +1174,7 @@ class InflightBaseHandle:
         self.cached_tokens = 0
         self.aborted = False
         self._waiters: collections.deque[tuple[threading.Event, threading.Event | None, list[str]]] = collections.deque()
+        self._sf = sf
 
     @property
     def capture_requested(self) -> bool:
@@ -1248,6 +1250,14 @@ class InflightBaseHandle:
                 return True
             return False
 
+    def _handoff_abandoned_promotion(self) -> None:
+        """Release leadership cleanly if this waiter was promoted right as it cancelled/timed out."""
+        sf = self._sf
+        if sf is not None:
+            sf.finish_leader(self.key, ok=False, promote_on_abort=True)
+        elif not self.promote_one_waiter():
+            self.abort()
+
     def wait_or_promote(self, timeout_s: float = 30.0, cancel: threading.Event | None = None) -> tuple[str, int]:
         """Bounded-timeout, cancel-safe wait supporting single-sibling leader promotion.
         Returns ('completed', cached_tokens), ('promoted', 0), ('cancelled', 0), ('timeout', 0), or ('aborted', 0)."""
@@ -1261,24 +1271,49 @@ class InflightBaseHandle:
                 return "aborted", 0
             self._waiters.append(entry)
         deadline = time.monotonic() + max(0.0, float(timeout_s))
-        try:
-            while not wev.is_set():
-                if cancel is not None and cancel.is_set():
-                    return "cancelled", 0
+        while not wev.is_set():
+            leave_reason = ""
+            if cancel is not None and cancel.is_set():
+                leave_reason = "cancelled"
+            else:
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
-                    return "timeout", 0
-                wev.wait(timeout=min(0.05, rem))
+                    leave_reason = "timeout"
+            if leave_reason:
+                was_promoted = False
+                was_completed = False
+                completed_toks = 0
+                with self._lock:
+                    try:
+                        self._waiters.remove(entry)
+                        return leave_reason, 0
+                    except ValueError:
+                        st_race = wstate[0] if wstate else ""
+                        if st_race == "promoted":
+                            was_promoted = True
+                        elif st_race == "completed" or (self.completed and not self.aborted):
+                            was_completed = True
+                            completed_toks = int(self.cached_tokens)
+                if was_promoted:
+                    self._handoff_abandoned_promotion()
+                    return leave_reason, 0
+                if was_completed:
+                    return "completed", completed_toks
+                return leave_reason, 0
+            wev.wait(timeout=min(0.05, rem))
+        with self._lock:
+            try:
+                self._waiters.remove(entry)
+            except ValueError:
+                pass
             st = wstate[0] if wstate else ("completed" if (self.completed and not self.aborted) else "aborted")
-            if st == "completed":
-                return "completed", int(self.cached_tokens)
-            return st, 0
-        finally:
-            with self._lock:
-                try:
-                    self._waiters.remove(entry)
-                except ValueError:
-                    pass
+            toks_out = int(self.cached_tokens)
+        if st == "completed":
+            return "completed", toks_out
+        if st == "promoted" and cancel is not None and cancel.is_set():
+            self._handoff_abandoned_promotion()
+            return "cancelled", 0
+        return st, 0
 
     def wait(self, timeout_s: float = 30.0, cancel: threading.Event | None = None) -> bool:
         """Bounded-timeout, cancel-safe wait for leader capture completion."""
@@ -1338,7 +1373,7 @@ class BasePrefixSingleflight:
             if existing is not None:
                 existing.request_capture(target_chunk)
                 return "follower", existing
-            handle = InflightBaseHandle(k, current_chunk=current_chunk)
+            handle = InflightBaseHandle(k, current_chunk=current_chunk, sf=self)
             self._handles[k] = handle
             self._inflight.add(k)
             return "leader", handle
@@ -1396,7 +1431,7 @@ class BasePrefixSingleflight:
             owned: list[str] = []
             deepest_handle: InflightBaseHandle | None = None
             for nk, _tc in norm_pairs:
-                h = InflightBaseHandle(nk, current_chunk=current_chunk)
+                h = InflightBaseHandle(nk, current_chunk=current_chunk, sf=self)
                 self._handles[nk] = h
                 self._inflight.add(nk)
                 owned.append(nk)

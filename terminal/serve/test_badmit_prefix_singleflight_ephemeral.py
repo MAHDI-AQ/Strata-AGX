@@ -142,7 +142,7 @@ class TestThinkAwareBadmit(unittest.TestCase):
         turn_id = eng.TURN_ID
         # Turn 1 held: 2500-token prefix + TURN_ID + <think> block (500 toks) + answer
         # If earlier_turn: add a second TURN_ID after the first one where divergence happens at the first.
-        prefix_body = list(range(10, 2510))
+        prefix_body = list(range(10, 8510 if earlier_turn else 2510))
         if earlier_turn:
             held_0 = prefix_body + [turn_id, 5001, 5002, 5003, turn_id, 6001, 6002]
             held_1 = [x + 10000 for x in prefix_body] + [turn_id, 5011, 5012, 5013, turn_id, 6011, 6012]
@@ -719,6 +719,257 @@ class TestHarnessAndCiFixes(unittest.TestCase):
             timeout=15,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+
+
+
+class TestRedTeamConcurrencyAndIsolationRegressions(unittest.TestCase):
+    def test_inflight_handle_promoted_waiter_cancel_handoff_no_deadlock(self) -> None:
+        """P0 regression: if a promoted waiter hits cancel/timeout concurrently with leader abort,
+        leadership MUST hand off to the next live waiter (or clear the key cleanly when none remain)."""
+        sf = BasePrefixSingleflight()
+        role1, _h1, _mk1, owned1 = sf.acquire_or_join_hierarchy(["l0_race"])
+        self.assertEqual(role1, "leader")
+        role2, h2, mk2, _ = sf.acquire_or_join_hierarchy(["l0_race"])
+        role3, h3, _mk3, _ = sf.acquire_or_join_hierarchy(["l0_race"])
+        self.assertEqual((role2, role3), ("follower", "follower"))
+        self.assertIs(h2, h3)
+
+        c2 = threading.Event()
+        res: dict[str, tuple[str, int]] = {}
+
+        def _w2():
+            res["w2"] = h2.wait_or_promote(timeout_s=2.0, cancel=c2)
+
+        def _w3():
+            res["w3"] = h3.wait_or_promote(timeout_s=2.0)
+
+        t2 = threading.Thread(target=_w2)
+        t3 = threading.Thread(target=_w3)
+        t2.start()
+        time.sleep(0.03)
+        t3.start()
+        time.sleep(0.03)
+
+        c2.set()
+        sf.finish_leader(mk2, ok=False, promote_on_abort=True)
+        t2.join(timeout=2.0)
+        t3.join(timeout=2.0)
+        self.assertEqual(res.get("w2"), ("cancelled", 0))
+        self.assertEqual(res.get("w3"), ("promoted", 0))
+
+        # Also exercise exact post-pop race: waiter promoted while cancel fires concurrently
+        c4 = threading.Event()
+        res4: dict[str, tuple[str, int]] = {}
+        t4 = threading.Thread(target=lambda: res4.__setitem__("w4", h3.wait_or_promote(timeout_s=2.0, cancel=c4)))
+        t4.start()
+        time.sleep(0.03)
+        # Promote w4 via handle lock then immediately mark c4 before w4 returns
+        with h3._lock:
+            wev4, _wc4, wstate4 = h3._waiters.popleft()
+            wstate4[:] = ["promoted"]
+            c4.set()
+            wev4.set()
+        t4.join(timeout=2.0)
+        self.assertEqual(res4.get("w4"), ("cancelled", 0))
+        # Key must have been cleanly released by _handoff_abandoned_promotion (zero leak!)
+        role4, _h4, _mk4, owned4 = sf.acquire_or_join_hierarchy(["l0_race"])
+        self.assertEqual(role4, "leader")
+        sf.finish_hierarchy(owned4, ok=True, default_tokens=1024)
+
+    def test_nvme_sf_promoted_waiter_cancel_handoff_no_deadlock(self) -> None:
+        """P0 regression: in nvme_pre_admit_hydrate singleflight, if the promoted waiter cancels
+        right as the leader fails, leadership must pass cleanly to the next live waiter."""
+        eng = _bare_engine(batch=4)
+        calls = 0
+        calls_lock = threading.Lock()
+        first_entered = threading.Event()
+        release_first = threading.Event()
+
+        def _fake_ipc(cmd: str, timeout: float = 30.0) -> str:
+            nonlocal calls
+            with calls_lock:
+                calls += 1
+                n = calls
+            if n == 1:
+                first_entered.set()
+                release_first.wait(timeout=2.0)
+                return "FAILED leader_cancel"
+            return "HIT_RAM 2048"
+
+        eng._nvme_ipc = _fake_ipc
+        c1, c2, c3 = threading.Event(), threading.Event(), threading.Event()
+        out: dict[str, tuple[str, int]] = {}
+
+        def _run(tag: str, cancel_ev: threading.Event):
+            out[tag] = eng.nvme_pre_admit_hydrate(
+                f"s_{tag}",
+                base_key="base_race_01",
+                base_len=2048,
+                is_base_clone=True,
+                cancel=cancel_ev,
+                timeout_s=3.0,
+            )
+
+        with mock.patch.dict(os.environ, {"STRATA_NVME_SINGLEFLIGHT": "1"}):
+            srv._refresh_env_settings()
+            t1 = threading.Thread(target=_run, args=("t1", c1))
+            t1.start()
+            self.assertTrue(first_entered.wait(timeout=2.0))
+            t2 = threading.Thread(target=_run, args=("t2", c2))
+            t2.start()
+            time.sleep(0.03)
+            t3 = threading.Thread(target=_run, args=("t3", c3))
+            t3.start()
+            time.sleep(0.03)
+            c2.set()
+            release_first.set()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            t3.join(timeout=3.0)
+        srv._refresh_env_settings()
+        self.assertEqual(out.get("t2"), ("FAILED", 0))
+        self.assertEqual(out.get("t3"), ("HIT_RAM", 2048))
+        self.assertEqual(eng.__dict__.get("_nvme_sf_inflight", {}), {})
+
+    def test_zero_wait_bypass_does_not_steal_ctl_when_waiters_queued(self) -> None:
+        """P0 regression: over-delta newcomer with waiting > 0 must NOT bypass wait_lens/ctl fairness."""
+        eng = _bare_engine(batch=4)
+        short_cancel = threading.Event()
+        short_prompt = list(range(1, 256))
+        short_entry = [len(short_prompt), time.monotonic() - 1.0, True, short_prompt, short_cancel, None]
+        eng.waiting = 1
+        eng.wait_lens = [short_entry]
+        eng.arrivals = [time.monotonic()]
+        big_prompt = list(range(1, 20_000))
+        big_cancel = threading.Event()
+
+        env_patch = {
+            "STRATA_BATCH_ADMIT": "1",
+            "STRATA_BATCH_ADMIT_WINDOW_MS": "250",
+            "STRATA_BATCH_ADMIT_MAX_DELTA": "2048",
+            "STRATA_ADMIT_SHORT_FIRST": "2048",
+            "STRATA_BADMIT_ZERO_WAIT_BYPASS": "1",
+        }
+        with mock.patch.dict(os.environ, env_patch):
+            srv._refresh_env_settings()
+            got_big = []
+            def _run_big():
+                gen = eng._take_control(big_cancel, len(big_prompt), new=True, prompt=big_prompt)
+                try:
+                    while True:
+                        next(gen)
+                except StopIteration as stop:
+                    got_big.append(stop.value)
+                    if stop.value:
+                        eng._release_control()
+
+            th = threading.Thread(target=_run_big)
+            th.start()
+            time.sleep(0.06)
+            self.assertEqual(got_big, [])
+            with eng.slot_cv:
+                eng.wait_lens.remove(short_entry)
+                eng.waiting = max(0, eng.waiting - 1)
+                eng.slot_cv.notify_all()
+            th.join(timeout=2.0)
+        srv._refresh_env_settings()
+        self.assertEqual(got_big, [True])
+
+    def test_slot_held_mv_invalidates_on_same_length_same_endpoints_replacement(self) -> None:
+        """P1 regression: replacing slot_held[slot] with a new list having identical length and endpoints
+        must invalidate the cached memoryview via object identity check."""
+        eng = _bare_engine(batch=2)
+        h1 = [248045, 10, 20, 30, 40, 248046]
+        h2 = [248045, 99, 88, 77, 66, 248046]
+        with mock.patch.dict(os.environ, {"STRATA_FAST_BINARY_PREFIX": "1"}):
+            eng._set_slot_held(0, h1)
+            mv1 = eng._get_slot_held_mv(0, h1)
+            self.assertEqual(list(mv1), h1)
+            eng.slot_held[0] = h2
+            mv2 = eng._get_slot_held_mv(0, h2)
+            self.assertEqual(list(mv2), h2)
+            self.assertEqual(eng._slot_agree(0, h2, {}), len(h2))
+            self.assertEqual(eng._slot_agree(0, h1, {}), 1)
+
+    def test_ephemeral_with_active_and_tier3_session_id_never_claims_or_promotes(self) -> None:
+        """P1 regression: an ephemeral request carrying an active VRAM or Tier-3 NVMe session_id
+        must never claim/overwrite the leased slot, never promote_from_nvme, and never call _tier2_on_slot_overwrite."""
+        eng = _bare_engine(batch=2)
+        eng.session_leases.acquire("hot-agent-1", slot=0, ttl=600.0, held_count=100, token_ids=[1] * 100)
+        eng.session_leases.acquire("hot-agent-nvme", slot=1, ttl=600.0, held_count=100, token_ids=[2] * 100)
+        eng.session_leases.leases["hot-agent-nvme"]["tier"] = "nvme"
+        eng.session_leases.leases["hot-agent-nvme"]["slot"] = None
+
+        promote_spy = mock.Mock(return_value=True)
+        eng.session_leases.promote_from_nvme = promote_spy
+
+        slot_picked = eng.pick_slot([9, 9, 9], session_id=None, allow_lease_steal=False, allow_nvme_promote=False)
+        self.assertEqual(slot_picked, 1)
+        promote_spy.assert_not_called()
+
+        seen = {}
+        class _SpyEngine:
+            def __init__(self):
+                self.info = {"context": 8192}
+                self.max_context = 8192
+                self.last = {"prompt_tokens": 10, "cached_tokens": 0}
+                self.slot_held = [[], []]
+                self.batch = 2
+                self.progress = None
+                self.progress_ms = 0
+                self.reused = 0
+            def alive(self):
+                return True
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                seen["sid"] = getattr(cancel, "_strata_session_id", None)
+                seen["nkey"] = getattr(cancel, "_strata_nvme_key", None)
+                seen["ephemeral"] = getattr(cancel, "_strata_ephemeral", False)
+                for b in b"OK":
+                    yield b
+
+        spy_eng = _SpyEngine()
+        svc = Service(spy_eng, ByteTokenizer(), ChatTemplate(CHAT_TEMPLATE_PATH), model_name="qwen4-test")
+        svc.session_leases.acquire("hot-agent-1", slot=0, ttl=600.0, held_count=100, token_ids=[1] * 100)
+        with mock.patch.dict(os.environ, {"STRATA_UNIFIED_SESSION_LEASE": "1", "STRATA_CACHE_TELEMETRY": "1"}):
+            httpd = serve(svc, "127.0.0.1", 0)
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+            try:
+                port = httpd.server_address[1]
+                body = json.dumps({"model": "qwen4-test", "messages": [{"role": "user", "content": "eval"}]}).encode()
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Session-ID": "hot-agent-1",
+                        "X-Strata-Cache-Role": "ephemeral",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("X-Strata-Cache-Role"), "ephemeral")
+                    _ = resp.read()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        self.assertEqual(seen.get("sid"), "")
+        self.assertEqual(seen.get("nkey"), "")
+        self.assertTrue(seen.get("ephemeral"))
+        self.assertEqual(svc.session_leases.get_slot("hot-agent-1"), 0)
+
+    def test_think_rewind_ignores_shared_header_below_branch_boundary_min(self) -> None:
+        """P2 regression: earlier_tk below BRANCH_BOUNDARY_MIN (e.g. shared <|im_start|>system header)
+        must NOT trigger false pfx rewind in _estimate_uncached_len."""
+        eng = _bare_engine(batch=2)
+        eng.BRANCH_BOUNDARY_MIN = 256
+        tid = eng.TURN_ID
+        held = list(range(1, 11)) + [tid] + list(range(12, 1000)) + [tid] + list(range(2000, 2100))
+        prompt = list(range(1, 11)) + [tid] + list(range(12, 50)) + list(range(9000, 12000))
+        with mock.patch.dict(os.environ, {"STRATA_BADMIT_THINK_REWIND": "1", "STRATA_FAST_BINARY_PREFIX": "1"}):
+            eng._set_slot_held(0, held)
+            self.assertEqual(eng._estimate_uncached_len(prompt), len(prompt))
 
 
 if __name__ == "__main__":

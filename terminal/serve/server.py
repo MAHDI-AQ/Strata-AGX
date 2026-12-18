@@ -4039,8 +4039,11 @@ class StrataEngine:
         return meta_list
 
     @staticmethod
-    def _scan_last_turn_idx(tokens: list[int], turn_id: int, start_floor: int = 0, fallback: int = 0) -> int:
-        for idx in range(len(tokens) - 1, start_floor - 1, -1):
+    def _scan_last_turn_idx(tokens: list[int], turn_id: int, start_floor: int = 0, fallback: int = 0, end_ceil: int | None = None) -> int:
+        hi = len(tokens) - 1 if end_ceil is None else min(len(tokens) - 1, int(end_ceil))
+        if hi < start_floor:
+            return fallback
+        for idx in range(hi, start_floor - 1, -1):
             if tokens[idx] == turn_id:
                 return idx
         return fallback
@@ -4055,7 +4058,7 @@ class StrataEngine:
             sp.extend([] for _ in range(slot + 1 - len(sp)))
         return sp
 
-    def _ensure_slot_held_arr(self, slot: int) -> list[array.array | None]:
+    def _ensure_slot_held_arr(self, slot: int) -> list[tuple[object, array.array] | None]:
         arr_list = getattr(self, "slot_held_arr", None)
         if arr_list is None:
             arr_list = [None] * max(len(getattr(self, "slot_held", ())), slot + 1)
@@ -4069,11 +4072,12 @@ class StrataEngine:
             return None
         arr_list = self._ensure_slot_held_arr(slot)
         cached = arr_list[slot]
-        if cached is not None and len(cached) == len(held_snap):
-            if held_snap[0] == cached[0] and held_snap[-1] == cached[-1]:
-                return memoryview(cached)
+        if isinstance(cached, tuple) and len(cached) == 2:
+            cached_ref, cached_arr = cached
+            if cached_ref is held_snap and len(cached_arr) == len(held_snap):
+                return memoryview(cached_arr)
         arr = _to_i32_array(held_snap)
-        arr_list[slot] = arr
+        arr_list[slot] = (held_snap, arr) if arr is not None else None
         return memoryview(arr) if arr is not None else None
 
     def _set_slot_held(self, slot: int, tokens: list[int],
@@ -4081,7 +4085,8 @@ class StrataEngine:
         self.slot_held[slot] = tokens
         if _fast_binary_prefix_on() or getattr(self, "slot_held_arr", None) is not None:
             arr_list = self._ensure_slot_held_arr(slot)
-            arr_list[slot] = _to_i32_array(tokens) if tokens else None
+            arr = _to_i32_array(tokens) if tokens else None
+            arr_list[slot] = (tokens, arr) if arr is not None else None
         try:
             crc_list = self._ensure_slot_held_crc(slot)
             fast_meta_on = _slot_held_fast_meta_on()
@@ -4933,10 +4938,11 @@ class StrataEngine:
                     if getattr(self.pick_slot, "__func__", None) is StrataEngine.pick_slot
                     else {}
                 )
-                eff_steal_flag = False if getattr(t.cancel, "_strata_ephemeral", False) else allow_steal_flag
+                is_ephem_t = bool(getattr(t.cancel, "_strata_ephemeral", False))
+                eff_steal_flag = False if is_ephem_t else allow_steal_flag
                 slot = self.pick_slot(
                     t.prompt,
-                    session_id=t.session_id,
+                    session_id=(None if is_ephem_t else t.session_id),
                     allow_lease_steal=eff_steal_flag,
                     allow_nvme_promote=False,
                     **pick_kwargs,
@@ -4991,9 +4997,12 @@ class StrataEngine:
                                 cand_tk = turn_k
                             elif turn_id >= 0:
                                 lcp = _lcp_len_zero_copy(t.prompt, h_ref, mv_a=mv_p, mv_b=mv_h) if fast_bin_pfx_on else self._slot_agree(slot, t.prompt, {})
-                                if 0 < lcp < len(t.prompt):
-                                    earlier_tk = self._scan_last_turn_idx(h_ref[:min(lcp + 1, len(h_ref))], turn_id)
-                                    if 0 < earlier_tk <= lcp and earlier_tk < len(t.prompt):
+                                branch_min = max(1, int(getattr(self, "BRANCH_BOUNDARY_MIN", 256) or 0))
+                                if branch_min <= lcp < len(t.prompt):
+                                    earlier_tk = self._scan_last_turn_idx(
+                                        h_ref, turn_id, start_floor=branch_min, fallback=0, end_ceil=min(lcp, len(h_ref) - 1)
+                                    )
+                                    if branch_min <= earlier_tk <= lcp and earlier_tk < len(t.prompt):
                                         cand_tk = earlier_tk
                             if cand_tk > 0:
                                 pfx = cand_tk
@@ -5012,7 +5021,8 @@ class StrataEngine:
                             if actual_crc == exp_crc:
                                 pfx = hyd
                                 pfx_crc = actual_crc
-                    if pfx == 0 and think_rewind_on:
+                    base_len_h = int(getattr(t.cancel, "_strata_base_len", 0) or 0)
+                    if pfx == 0 and think_rewind_on and not (base_len_h > 0 and hyd == base_len_h):
                         exp_tk = int(getattr(t.cancel, "_strata_expected_turn_k", 0) or 0)
                         exp_tk_crc = int(getattr(t.cancel, "_strata_expected_turn_crc32", 0) or 0)
                         if 0 < exp_tk < len(t.prompt) and exp_tk <= hyd and exp_tk_crc:
@@ -5284,12 +5294,22 @@ class StrataEngine:
                     _eff_d = min(_eff_d, max(1, len(prompt) - _hyd_d))
                 if _eff_d > _tmax_d and len(prompt) > _tmax_d:
                     with self.slot_cv:
-                        _elig_wait = sum(
-                            1 for _tk in self._admit_tickets
-                            if _tk.state == "waiting" and not _tk.cancel.is_set() and _tk.plen <= _tmax_d
-                        )
-                        if _elig_wait < 2:
-                            bypass_ticket_create = True
+                        _snap_wait_tks = [
+                            _tk for _tk in self._admit_tickets
+                            if _tk.state == "waiting" and not _tk.cancel.is_set() and _tk.prompt is not None
+                        ]
+                    _elig_wait = 0
+                    for _tk in _snap_wait_tks:
+                        _tk_eff = self._estimate_uncached_len(_tk.prompt, session_id=_tk.session_id)
+                        _tk_hyd = int(getattr(_tk.cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
+                        if 0 < _tk_hyd < len(_tk.prompt):
+                            _tk_eff = min(_tk_eff, max(1, len(_tk.prompt) - _tk_hyd))
+                        if _tk_eff <= _tmax_d:
+                            _elig_wait += 1
+                            if _elig_wait >= 2:
+                                break
+                    if _elig_wait < 2:
+                        bypass_ticket_create = True
             if has_active_guard:
                 with self.slot_cv:
                     recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
@@ -5298,7 +5318,7 @@ class StrataEngine:
                     own_pre = 1 if (BATCH_ADMIT_WAKE and prep_guard.active) else 0
                     other_pre_admit = max(0, raw_pre - own_pre)
                     _idle_bypass = (waiting == 0 and other_pre_admit == 0 and (recent < 2 or (zero_wait_bypass and inflight_tok_tc == 0 and not self._admit_tickets)))
-                    if (_idle_bypass or bypass_ticket_create) and self.ctl.acquire(blocking=False):
+                    if (_idle_bypass or (bypass_ticket_create and waiting == 0)) and self.ctl.acquire(blocking=False):
                         prep_guard.release(under_slot_cv=True)
                         if cancel.is_set():
                             self.ctl.release()
@@ -5315,8 +5335,8 @@ class StrataEngine:
                     recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
                     waiting = self.waiting
                     pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
-                _idle_bypass2 = (waiting == 0 and pre_admit == 0 and (recent < 2 or (zero_wait_bypass and inflight_tok_tc == 0 and not self._admit_tickets)))
-                if (_idle_bypass2 or bypass_ticket_create) and self.ctl.acquire(blocking=False):
+                    _idle_bypass2 = (waiting == 0 and pre_admit == 0 and (recent < 2 or (zero_wait_bypass and inflight_tok_tc == 0 and not self._admit_tickets)))
+                if (_idle_bypass2 or (bypass_ticket_create and waiting == 0)) and self.ctl.acquire(blocking=False):
                     if cancel.is_set():
                         self.ctl.release()
                         return False
@@ -6174,9 +6194,10 @@ class StrataEngine:
                 if _badmit_think_rewind_on() and getattr(self, "TURN_ID", -1) >= 0:
                     mv_h = self._get_slot_held_mv(b, h) if _fast_binary_prefix_on() else None
                     lcp = _lcp_len_zero_copy(prompt, h, mv_b=mv_h) if _fast_binary_prefix_on() else self._slot_agree(b, prompt, {})
-                    if 0 < lcp < plen:
-                        ek = self._scan_last_turn_idx(h[:min(lcp + 1, len(h))], self.TURN_ID)
-                        if 0 < ek <= lcp and ek < plen:
+                    branch_min = max(1, int(getattr(self, "BRANCH_BOUNDARY_MIN", 256) or 0))
+                    if branch_min <= lcp < plen:
+                        ek = self._scan_last_turn_idx(h, self.TURN_ID, start_floor=branch_min, fallback=0, end_ceil=min(lcp, len(h) - 1))
+                        if branch_min <= ek <= lcp and ek < plen:
                             return ek
                 return 0
             if len(h) < plen and prompt[:len(h)] == h:
@@ -6187,9 +6208,10 @@ class StrataEngine:
             if _badmit_think_rewind_on() and getattr(self, "TURN_ID", -1) >= 0:
                 mv_h = self._get_slot_held_mv(b, h) if _fast_binary_prefix_on() else None
                 lcp = _lcp_len_zero_copy(prompt, h, mv_b=mv_h) if _fast_binary_prefix_on() else self._slot_agree(b, prompt, {})
-                if 0 < lcp < plen:
-                    ek = self._scan_last_turn_idx(h[:min(lcp + 1, len(h))], self.TURN_ID)
-                    if 0 < ek <= lcp and ek < plen:
+                branch_min = max(1, int(getattr(self, "BRANCH_BOUNDARY_MIN", 256) or 0))
+                if branch_min <= lcp < plen:
+                    ek = self._scan_last_turn_idx(h, self.TURN_ID, start_floor=branch_min, fallback=0, end_ceil=min(lcp, len(h) - 1))
+                    if branch_min <= ek <= lcp and ek < plen:
                         return ek
             return 0
 
@@ -6430,21 +6452,46 @@ class StrataEngine:
                     w_item = (wev, cancel, wstate)
                     existing["waiters"].append(w_item)
                 deadline_sf = time.monotonic() + max(0.5, timeout_s)
-                try:
-                    while not wev.is_set() and not existing["ev"].is_set():
-                        if cancel is not None and cancel.is_set():
-                            return "FAILED", 0
+                while not wev.is_set() and not existing["ev"].is_set():
+                    leave_sf = False
+                    if cancel is not None and cancel.is_set():
+                        leave_sf = True
+                    else:
                         rem_sf = deadline_sf - time.monotonic()
                         if rem_sf <= 0:
+                            leave_sf = True
+                    if leave_sf:
+                        was_promoted_sf = False
+                        res_race = None
+                        with sf_lock:
+                            try:
+                                existing["waiters"].remove(w_item)
+                                return "FAILED", 0
+                            except ValueError:
+                                if wstate and wstate[0] == "promoted":
+                                    was_promoted_sf = True
+                                else:
+                                    res_race = existing.get("res")
+                        if was_promoted_sf:
+                            self._finish_nvme_sf(sf_key, existing, None)
                             return "FAILED", 0
-                        wev.wait(timeout=min(0.05, rem_sf))
-                finally:
-                    with sf_lock:
-                        try:
-                            existing["waiters"].remove(w_item)
-                        except ValueError:
-                            pass
-                if wstate and wstate[0] == "promoted":
+                        if res_race is not None:
+                            st_r, toks_r = res_race
+                            if is_base_clone and base_key and st_r in ("HIT_RAM", "READY") and toks_r > 0:
+                                return "HIT_RAM", int(toks_r)
+                            return str(st_r), int(toks_r)
+                        return "FAILED", 0
+                    wev.wait(timeout=min(0.05, rem_sf))
+                with sf_lock:
+                    try:
+                        existing["waiters"].remove(w_item)
+                    except ValueError:
+                        pass
+                    was_promoted_woke = bool(wstate and wstate[0] == "promoted")
+                if was_promoted_woke:
+                    if cancel is not None and cancel.is_set():
+                        self._finish_nvme_sf(sf_key, existing, None)
+                        return "FAILED", 0
                     sf_entry = existing
                     break
                 res_sf = existing.get("res")
@@ -7023,7 +7070,7 @@ class StrataEngine:
         except BaseException:
             _release_prep_guard(cancel)
             raise
-        session_id = getattr(cancel, "_strata_session_id", None)
+        session_id = None if getattr(cancel, "_strata_ephemeral", False) else getattr(cancel, "_strata_session_id", None)
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
@@ -7160,7 +7207,7 @@ class StrataEngine:
                             self._side_note_said = True
                             print(f"[strata] a side request ({len(prompt)} tokens) replaced the cached chat ({len(self.slot_held[0])} tokens); "
                                   "--parallel 2 keeps it", flush=True)
-                        self.slot_held[0] = []
+                        self._set_slot_held(0, [])
                         self.slot_used[0] = time.time()
                         sp0 = self._ensure_slot_prompt(0)
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(sp0[0])] == sp0[0]):
@@ -7382,11 +7429,12 @@ class StrataEngine:
                         started = getattr(cancel, "_strata_queue_started", None)
                         if started is not None:
                             started()
-                        self._tier2_on_slot_overwrite(
-                            slot,
-                            held_snap,
-                            getattr(cancel, "_strata_nvme_key", None) or session_id,
-                        )
+                        if not getattr(cancel, "_strata_ephemeral", False):
+                            self._tier2_on_slot_overwrite(
+                                slot,
+                                held_snap,
+                                getattr(cancel, "_strata_nvme_key", None) or session_id,
+                            )
                         self._set_slot_held(slot, [])           # the admission overwrites what the slot held
                         sp_s = self._ensure_slot_prompt(slot)
                         if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(sp_s[slot])] == sp_s[slot]):
@@ -14931,9 +14979,10 @@ def make_handler(svc: Service):
                 setattr(cancel, "_strata_cache_role", cache_role)
                 if cache_role == "ephemeral":
                     setattr(cancel, "_strata_ephemeral", True)
+                    req["_session_id"] = ""
                     if sres is not None:
                         sres.cache_role = "ephemeral"
-                setattr(cancel, "_strata_session_id", sid)
+                setattr(cancel, "_strata_session_id", "" if cache_role == "ephemeral" else sid)
                 setattr(cancel, "_strata_api_kind", "openai")
                 if _cache_telemetry_on():
                     openai_cache_opts = _parse_cache_control_options(req, api="openai")
@@ -14986,8 +15035,8 @@ def make_handler(svc: Service):
                         prompt_tokens=ids,
                     )
                     sid = sres.session_id
-                    req["_session_id"] = sid
-                    setattr(cancel, "_strata_session_id", sid)
+                    req["_session_id"] = "" if cache_role == "ephemeral" else sid
+                    setattr(cancel, "_strata_session_id", "" if cache_role == "ephemeral" else sid)
                     if cache_role == "ephemeral":
                         sres.cache_role = "ephemeral"
                     setattr(cancel, "_strata_nvme_key", "" if cache_role == "ephemeral" else sres.session_key)
@@ -15046,6 +15095,7 @@ def make_handler(svc: Service):
                                 assistant_message=res["choices"][0]["message"],
                                 lineage_store=getattr(svc, "lineage_store", None),
                                 reaper=getattr(svc, "nvme_reaper", None),
+                                cache_role=getattr(cancel, "_strata_cache_role", "session"),
                             )
                         except Exception:
                             logger.warning("_openai non-stream _record_turn_lineage failed", exc_info=True)
@@ -15269,6 +15319,7 @@ def make_handler(svc: Service):
                                 assistant_message=asst_msg,
                                 lineage_store=getattr(svc, "lineage_store", None),
                                 reaper=getattr(svc, "nvme_reaper", None),
+                                cache_role=getattr(cancel, "_strata_cache_role", "session"),
                             )
                         except Exception:
                             logger.warning("_openai stream _record_turn_lineage failed", exc_info=True)
@@ -15417,6 +15468,7 @@ def make_handler(svc: Service):
                                 response_id=str(resp_obj.get("id") or ""),
                                 lineage_store=getattr(svc, "lineage_store", None),
                                 reaper=getattr(svc, "nvme_reaper", None),
+                                cache_role=getattr(cancel, "_strata_cache_role", "session"),
                             )
                         except Exception:
                             logger.warning("_responses _record_turn_lineage failed", exc_info=True)
@@ -15641,6 +15693,8 @@ def make_handler(svc: Service):
                     setattr(cancel, "_strata_cache_role", resp_cache_role)
                     if resp_cache_role == "ephemeral":
                         setattr(cancel, "_strata_ephemeral", True)
+                        req["_session_id"] = ""
+                        setattr(cancel, "_strata_session_id", "")
                     if _parse_cache_control_options(req, api="responses").get("mode") == "bypass":
                         setattr(cancel, "_strata_cache_bypass", True)
             use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
@@ -15668,7 +15722,8 @@ def make_handler(svc: Service):
                     _rcr = getattr(cancel, "_strata_cache_role", "session")
                     if _rcr == "ephemeral":
                         sres.cache_role = "ephemeral"
-                    setattr(cancel, "_strata_session_id", sres.session_id)
+                        req["_session_id"] = ""
+                    setattr(cancel, "_strata_session_id", "" if _rcr == "ephemeral" else sres.session_id)
                     setattr(cancel, "_strata_nvme_key", "" if _rcr == "ephemeral" else sres.session_key)
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
@@ -15901,10 +15956,12 @@ def make_handler(svc: Service):
                 setattr(cancel, "_strata_cache_role", anth_cache_role)
                 if anth_cache_role == "ephemeral":
                     setattr(cancel, "_strata_ephemeral", True)
+                    req["_session_id"] = ""
+                    setattr(cancel, "_strata_session_id", "")
                     if sres is not None:
                         sres.cache_role = "ephemeral"
                 if sres is not None and sres.session_id:
-                    setattr(cancel, "_strata_session_id", sres.session_id)
+                    setattr(cancel, "_strata_session_id", "" if anth_cache_role == "ephemeral" else sres.session_id)
                     setattr(cancel, "_strata_nvme_key", "" if anth_cache_role == "ephemeral" else sres.session_key)
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
@@ -16014,6 +16071,7 @@ def make_handler(svc: Service):
                                 assistant_message=asst_msg,
                                 lineage_store=getattr(svc, "lineage_store", None),
                                 reaper=getattr(svc, "nvme_reaper", None),
+                                cache_role=getattr(cancel, "_strata_cache_role", "session"),
                             )
                         except Exception:
                             logger.warning("_anthropic non-stream _record_turn_lineage failed", exc_info=True)
@@ -16213,6 +16271,7 @@ def make_handler(svc: Service):
                                 assistant_message=asst_msg,
                                 lineage_store=getattr(svc, "lineage_store", None),
                                 reaper=getattr(svc, "nvme_reaper", None),
+                                cache_role=getattr(cancel, "_strata_cache_role", "session"),
                             )
                         except Exception:
                             logger.warning("_anthropic stream _record_turn_lineage failed", exc_info=True)
