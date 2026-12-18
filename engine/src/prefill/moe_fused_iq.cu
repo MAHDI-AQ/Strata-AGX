@@ -3767,19 +3767,19 @@ native_kscalar_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const 
                             const uint32_t sp1 = (H == 0) ? m1.z : m1.w;
                             int ms = MAGIC;
                             asm("dp2a.lo.s32.u32 %0, %1, %2, %0;" : "+r"(ms) : "r"(sp0), "r"(mpa));
-                            acc[i][n_slot][0] = fmaf(dwa * dx0, dotf(d[0]), fmaf(nma * dx0, dotf(ms), acc[i][n_slot][0]));
+                            acc[i][n_slot][0] = fmaf(dx0, fmaf(nma, dotf(ms), dwa * dotf(d[0])), acc[i][n_slot][0]);
                             ms = MAGIC;
                             asm("dp2a.lo.s32.u32 %0, %1, %2, %0;" : "+r"(ms) : "r"(sp1), "r"(mpa));
-                            acc[i][n_slot][1] = fmaf(dwa * dx1, dotf(d[1]), fmaf(nma * dx1, dotf(ms), acc[i][n_slot][1]));
+                            acc[i][n_slot][1] = fmaf(dx1, fmaf(nma, dotf(ms), dwa * dotf(d[1])), acc[i][n_slot][1]);
                             const float dwb = Sbuf[rb * 4 + 0];
                             const float nmb = Sbuf[rb * 4 + 2];
                             const uint32_t mpb = __byte_perm(__float_as_uint(Sbuf[rb * 4 + (H == 0 ? 1 : 3)]), 0u, 0x4420u);
                             ms = MAGIC;
                             asm("dp2a.lo.s32.u32 %0, %1, %2, %0;" : "+r"(ms) : "r"(sp0), "r"(mpb));
-                            acc[i][n_slot][2] = fmaf(dwb * dx0, dotf(d[2]), fmaf(nmb * dx0, dotf(ms), acc[i][n_slot][2]));
+                            acc[i][n_slot][2] = fmaf(dx0, fmaf(nmb, dotf(ms), dwb * dotf(d[2])), acc[i][n_slot][2]);
                             ms = MAGIC;
                             asm("dp2a.lo.s32.u32 %0, %1, %2, %0;" : "+r"(ms) : "r"(sp1), "r"(mpb));
-                            acc[i][n_slot][3] = fmaf(dwb * dx1, dotf(d[3]), fmaf(nmb * dx1, dotf(ms), acc[i][n_slot][3]));
+                            acc[i][n_slot][3] = fmaf(dx1, fmaf(nmb, dotf(ms), dwb * dotf(d[3])), acc[i][n_slot][3]);
                         };
                         flush_q2k(0, Mbuf0, nb0 + 2 * tig, bq0[0], bq0[1]);
                         if (on1) flush_q2k(1, Mbuf0, nb0 + 8 + 2 * tig, bq0[2], bq0[3]);
@@ -3833,10 +3833,10 @@ native_kscalar_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const 
                                 const float sx1 = dx1 * dotf(MAGIC + qs1);
                                 int d[4];
                                 mma32(d, a, b0, b1);
-                                acc[i][n_slot][0] = fmaf(sa0 * dx0, dotf(d[0]), fmaf(sa1, sx0, acc[i][n_slot][0]));
-                                acc[i][n_slot][1] = fmaf(sa0 * dx1, dotf(d[1]), fmaf(sa1, sx1, acc[i][n_slot][1]));
-                                acc[i][n_slot][2] = fmaf(sb0 * dx0, dotf(d[2]), fmaf(sb1, sx0, acc[i][n_slot][2]));
-                                acc[i][n_slot][3] = fmaf(sb0 * dx1, dotf(d[3]), fmaf(sb1, sx1, acc[i][n_slot][3]));
+                                acc[i][n_slot][0] = fmaf(sa1, sx0, fmaf(sa0 * dx0, dotf(d[0]), acc[i][n_slot][0]));
+                                acc[i][n_slot][1] = fmaf(sa1, sx1, fmaf(sa0 * dx1, dotf(d[1]), acc[i][n_slot][1]));
+                                acc[i][n_slot][2] = fmaf(sb1, sx0, fmaf(sb0 * dx0, dotf(d[2]), acc[i][n_slot][2]));
+                                acc[i][n_slot][3] = fmaf(sb1, sx1, fmaf(sb0 * dx1, dotf(d[3]), acc[i][n_slot][3]));
                             }
                         };
                         flush_nn(0, Mbuf0, nb0 + 2 * tig, bq0[0], bq0[1]);

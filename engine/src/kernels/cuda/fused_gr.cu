@@ -10973,13 +10973,18 @@ bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1
     uint8_t* tmp = nullptr;
     if (cudaMalloc(&tmp, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     cudaStream_t st = (cudaStream_t) stream;
+    if (st != nullptr && cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        cudaFree(tmp);
+        (void) cudaGetLastError();
+        return false;
+    }
     if (!is_up) {
         const unsigned blocks = (unsigned) ((LR * Q8_NKC * 32 + 255) / 256);
         gr_repack_hc_down_soa128_kernel<<<blocks, 256, 0, st>>>(q8_dev, tmp);
     } else {
         gr_repack_hc_up4_soa128_kernel<<<(unsigned) (N / 4), 128, 0, st>>>(q8_dev, tmp);
     }
-    const bool ok = (cudaGetLastError() == cudaSuccess) &&
+    const bool ok = (cudaPeekAtLastError() == cudaSuccess) &&
                     (cudaMemcpyAsync(q8_dev, tmp, bytes, cudaMemcpyDeviceToDevice, st) == cudaSuccess) &&
                     (cudaStreamSynchronize(st) == cudaSuccess);
     cudaFree(tmp);

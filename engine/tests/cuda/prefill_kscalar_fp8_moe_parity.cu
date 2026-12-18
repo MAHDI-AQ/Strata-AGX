@@ -1708,7 +1708,7 @@ void run_tr128_blk32_parity_and_cache_test(std::mt19937& rng, bool quick) {
             const double kl_fp64 = compute_projected_kl(kl_ref, kl_got);
             std::printf("  [PASS] tr128-blk32 %-12s T=%3d all_rows=%4lld | vs_tr64(rel=%.6f cos=%.8f) cache_diff=%.1e fp64(rel=%.5f kl=%.6f) blk32(rel=%.6f)\n",
                         pc.label, T, (long long) n_rows, rel_vs_64, cos_vs_64, max_cache_diff, rel_fp64, kl_fp64, rel_q8);
-            if (rel_vs_64 > 5e-4 || cos_vs_64 < 0.999999 || max_cache_diff > 0.0 ||
+            if (rel_vs_64 > 1e-5 || cos_vs_64 < 0.99999999 || max_cache_diff > 0.0 ||
                 rel_fp64 > 0.020 || rel_q8 > 1e-3 || kl_fp64 >= 0.001) {
                 std::fprintf(stderr, "FAIL [TR128-blk32]: %s T=%d vs_tr64(rel=%.6f cos=%.8f) cache_diff=%.1e fp64(rel=%.5f kl=%.6f) blk32(rel=%.6f)\n",
                              pc.label, T, rel_vs_64, cos_vs_64, max_cache_diff, rel_fp64, kl_fp64, rel_q8);
@@ -1716,6 +1716,195 @@ void run_tr128_blk32_parity_and_cache_test(std::mt19937& rng, bool quick) {
             }
         }
     }
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", nullptr);
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC", "0");
+    set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_TR128", "0");
+}
+
+// Realistic sparse E=256, K=8, T=170 routed-expert regression (matching live Q3_K_XXS T>=128 prefill):
+// spans 0-row experts, 1..15-row sparse experts, and odd/even 64-row tile boundaries (63, 64, 65, 128, 129)
+// via group_bounds() under both PREEMPT=0 and PREEMPT=2, verifying strict TR128-blk32 vs I8TC-blk32 parity
+// across Q2_K/Q3_K/Q2_0/Q4_K/Q5_K (catches FMA contraction-order drift that compounds across 40 MoE layers).
+void run_tr128_sparse_e256_routed_parity(std::mt19937& rng, bool quick) {
+    const PairCase cases_all[] = {
+        {QType::Q2_K, QType::Q2_K, "Q2_K / Q2_K"},
+        {QType::Q2_0, QType::Q4_K, "Q2_0 / Q4_K"},
+        {QType::Q2_K, QType::Q3_K, "Q2_K / Q3_K"},
+        {QType::Q2_0, QType::Q2_K, "Q2_0 / Q2_K"},
+        {QType::Q3_K, QType::Q3_K, "Q3_K / Q3_K"},
+        {QType::Q4_K, QType::Q5_K, "Q4_K / Q5_K"},
+    };
+    const int n_cases = quick ? 2 : 6;
+    constexpr int E = 256;
+    constexpr int T = 170;
+    constexpr int64_t n_rows = (int64_t) T * K;  // 1360 routed rows
+    constexpr int kPool = 16;
+
+    // Build deterministic sparse E=256 row counts summing to exactly 1360:
+    // explicit boundary counts (0, 1, 63, 64, 65, 128, 129) + realistic 1..15 sparse experts + >120 zero-row experts.
+    std::vector<int32_t> counts(E, 0);
+    counts[0] = 0;
+    counts[1] = 1;
+    counts[2] = 0;
+    counts[3] = 63;
+    counts[7] = 64;
+    counts[13] = 65;
+    counts[29] = 128;
+    counts[55] = 129;
+    counts[99] = 1;
+    counts[100] = 0;
+    counts[255] = 1;
+    int64_t used = 0;
+    for (int e = 0; e < E; ++e) used += counts[e];
+    int e_cur = 110;
+    for (int step = 0; used < n_rows && e_cur < 254; ++step, ++e_cur) {
+        if ((e_cur & 1) == 0) continue;  // interleave 0-row experts between active experts
+        const int c = std::min<int>((int) (n_rows - used), 1 + (step * 7) % 15);
+        counts[e_cur] = c;
+        used += c;
+    }
+    for (int e = 4; used < n_rows && e < E; ++e) {
+        if (counts[e] != 0) continue;
+        const int c = std::min<int>((int) (n_rows - used), 1 + (e % 15));
+        counts[e] = c;
+        used += c;
+    }
+    if (used != n_rows) {
+        std::fprintf(stderr, "FAIL [TR128-E256]: internal count sum %lld != %lld\n", (long long) used, (long long) n_rows);
+        std::exit(1);
+    }
+
+    std::vector<int32_t> h_bounds(E + 1, 0);
+    for (int e = 0; e < E; ++e) h_bounds[e + 1] = h_bounds[e] + counts[e];
+    std::vector<int32_t> h_src((size_t) n_rows, 0);
+    for (int e = 0; e < E; ++e) {
+        for (int r = h_bounds[e]; r < h_bounds[e + 1]; ++r) {
+            h_src[r] = (e * 17 + (r - h_bounds[e]) * 13) % T;
+        }
+    }
+
+    // Activations with realistic RMSNorm + non-zero mean & occasional outlier channels (amplifies Q2_K/Q4_K min cancellation)
+    std::vector<uint16_t> h_x16((size_t) T * N, 0);
+    std::normal_distribution<float> norm(0.0f, 0.55f);
+    for (int t = 0; t < T; ++t) {
+        for (int c = 0; c < N; ++c) {
+            float v = 0.25f + norm(rng);
+            if ((c & 63) == (t & 63)) v *= 4.0f;
+            v = std::max(-6.0f, std::min(6.0f, v));
+            h_x16[(size_t) t * N + c] = f32_to_f16_bits(v);
+        }
+    }
+
+    DevBuf d_x16((size_t) T * N * sizeof(uint16_t));
+    DevBuf d_xa(fused::act_bytes(T, N));
+    DevBuf d_bounds((size_t) (E + 1) * sizeof(int32_t));
+    DevBuf d_scratch(fused::group_bytes(n_rows, E));
+    DevBuf d_src((size_t) n_rows * sizeof(int32_t));
+    const size_t h_bytes = fused::act_bytes(n_rows, FF);
+    DevBuf d_ha(h_bytes);
+    DevBuf d_dm((size_t) n_rows * N * sizeof(float));
+
+    ck(cudaMemcpy(d_x16.p, h_x16.data(), (size_t) T * N * sizeof(uint16_t), cudaMemcpyHostToDevice), "h2d x16 e256");
+    ck(cudaMemcpy(d_bounds.p, h_bounds.data(), h_bounds.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d bounds e256");
+    ck(cudaMemcpy(d_src.p, h_src.data(), h_src.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d src e256");
+    fused::group_bounds(d_bounds.as<int32_t>(), E, d_scratch.p, nullptr);
+    ck(cudaDeviceSynchronize(), "sync group_bounds e256");
+
+    const int preempt_modes[] = {0, 2};
+    for (int ci = 0; ci < n_cases; ++ci) {
+        const PairCase& pc = cases_all[ci];
+        const size_t gu_row = strata::quant::row_bytes((int) pc.gu, N);
+        const size_t d_row = strata::quant::row_bytes((int) pc.d, FF);
+        const size_t up_off = (size_t) FF * gu_row;
+        const size_t down_off = 2u * up_off;
+        const size_t blob_bytes = down_off + (size_t) N * d_row;
+        const size_t gu_nb = (size_t) (N / strata::quant::type_info(pc.gu)->blck);
+        const size_t d_nb = (size_t) (FF / strata::quant::type_info(pc.d)->blck);
+
+        std::vector<std::unique_ptr<DevBuf>> pool;
+        pool.reserve(kPool);
+        std::vector<uint8_t> h_blob(blob_bytes);
+        for (int p = 0; p < kPool; ++p) {
+            fill_kscalar_blocks(pc.gu, h_blob.data(), (size_t) (2 * FF) * gu_nb, rng, true);
+            fill_kscalar_blocks(pc.d, h_blob.data() + down_off, (size_t) N * d_nb, rng, true);
+            // Boost Q2_K/Q4_K/Q5_K min terms on half the blocks so opposite-sign (d*q - dmin*m) cancellation
+            // exercises full FP32 dynamic range matching trained GGUF Q3_K_XXS weights.
+            if (pc.gu == QType::Q2_K) {
+                for (size_t b = 0; b < (size_t) (2 * FF) * gu_nb; ++b) {
+                    uint8_t* blk = h_blob.data() + b * 84u;
+                    const uint16_t dmin_h = f32_to_f16_bits(0.18f);
+                    blk[82] = (uint8_t) (dmin_h & 0xFFu);
+                    blk[83] = (uint8_t) (dmin_h >> 8);
+                    for (int j = 0; j < 16; ++j) blk[j] = (uint8_t) ((blk[j] & 0x0Fu) | (((j % 7) + 8) << 4));
+                }
+            }
+            if (pc.d == QType::Q2_K) {
+                for (size_t b = 0; b < (size_t) N * d_nb; ++b) {
+                    uint8_t* blk = h_blob.data() + down_off + b * 84u;
+                    const uint16_t dmin_h = f32_to_f16_bits(0.18f);
+                    blk[82] = (uint8_t) (dmin_h & 0xFFu);
+                    blk[83] = (uint8_t) (dmin_h >> 8);
+                    for (int j = 0; j < 16; ++j) blk[j] = (uint8_t) ((blk[j] & 0x0Fu) | (((j % 7) + 8) << 4));
+                }
+            }
+            pool.push_back(std::make_unique<DevBuf>(blob_bytes));
+            ck(cudaMemcpy(pool.back()->p, h_blob.data(), blob_bytes, cudaMemcpyHostToDevice), "h2d pool e256");
+        }
+
+        fused::WideBatch wb;
+        wb.e0 = 0;
+        wb.e1 = E;
+        for (int e = 0; e < E; ++e) wb.blob[e] = pool[e % kPool]->as<uint8_t>();
+        const fused::NativeGeom ng{(int) pc.gu, (int) pc.d, gu_row, d_row, up_off, down_off};
+
+        for (int pm : preempt_modes) {
+            auto run_one = [&](bool use_tr128, std::vector<float>& out) {
+                set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", "0");
+                set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC", "1");
+                set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_TR128", use_tr128 ? "1" : "0");
+                set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", "64");
+                set_env_var("STRATA_PF_MOE_PREEMPT_NONPERSISTENT", pm == 0 ? "0" : "2");
+                ck(cudaMemset(d_dm.p, 0, (size_t) n_rows * N * sizeof(float)), "memset dm e256");
+                fused::p1a_input(d_x16.p, h_bytes);
+                fused::q4_f16a_set_tokens(T);
+                fused::experts_native(wb, ng, E, n_rows, d_scratch.p, d_xa.p, d_src.as<int32_t>(), d_ha.p, d_dm.as<float>(), nullptr);
+                fused::p1a_input(nullptr, 0);
+                ck(cudaDeviceSynchronize(), "sync e256");
+                out.resize((size_t) n_rows * N);
+                ck(cudaMemcpy(out.data(), d_dm.p, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h dm e256");
+            };
+
+            std::vector<float> out_i8tc, out_tr128;
+            run_one(false, out_i8tc);
+            run_one(true, out_tr128);
+
+            double err2 = 0.0, ref2 = 0.0, got2 = 0.0, dot = 0.0, max_abs = 0.0;
+            size_t bit_diffs = 0;
+            for (size_t i = 0; i < out_i8tc.size(); ++i) {
+                const float a = out_i8tc[i], b = out_tr128[i];
+                uint32_t ua = 0, ub = 0;
+                std::memcpy(&ua, &a, 4);
+                std::memcpy(&ub, &b, 4);
+                if (ua != ub) ++bit_diffs;
+                const double d = (double) b - (double) a;
+                err2 += d * d;
+                ref2 += (double) a * (double) a;
+                got2 += (double) b * (double) b;
+                dot += (double) a * (double) b;
+                max_abs = std::fmax(max_abs, std::fabs(d));
+            }
+            const double rel = (ref2 > 0.0) ? std::sqrt(err2 / ref2) : 0.0;
+            const double cos = (ref2 > 0.0 && got2 > 0.0) ? (dot / std::sqrt(ref2 * got2)) : 1.0;
+            std::printf("  [PASS] tr128-sparse-E256 %-12s T=%d preempt=%d | rel=%.6e cos=%.10f max_abs=%.6e bit_diffs=%zu\n",
+                        pc.label, T, pm, rel, cos, max_abs, bit_diffs);
+            if (rel > 1e-5 || cos < 0.99999999 || bit_diffs != 0) {
+                std::fprintf(stderr, "FAIL [TR128-E256]: %s T=%d preempt=%d diverged from I8TC-blk32 (rel=%.6e cos=%.10f max_abs=%.6e bit_diffs=%zu)\n",
+                             pc.label, T, pm, rel, cos, max_abs, bit_diffs);
+                std::exit(1);
+            }
+        }
+    }
+    set_env_var("STRATA_PF_MOE_PREEMPT_NONPERSISTENT", "0");
     set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", nullptr);
     set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC", "0");
     set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_TR128", "0");
@@ -2250,6 +2439,7 @@ int main(int argc, char** argv) {
             run_pair_e2e_tr128({QType::Q2_0, QType::Q4_K, "Q2_0 / Q4_K"}, 129, 10, 14, false, 0, true, true, rng4);
             run_pair_e2e_tr128({QType::Q5_K, QType::Q2_K, "Q5_K / Q2_K"}, 131, 10, 2, false, 0, true, false, rng4);
             run_tr128_blk32_parity_and_cache_test(rng4, true);
+            run_tr128_sparse_e256_routed_parity(rng4, true);
             if (eff_cc >= 89) {
                 run_pair_e2e_iq1m({QType::IQ1_M, QType::IQ2_XXS, "IQ1_M / IQ2_XXS"}, 257, 10, 6, -1.0f, false, rng4);
                 run_pair_e2e_iq1m({QType::IQ1_M, QType::IQ2_XXS, "IQ1_M / IQ2_XXS"}, 257, 8, 2, 1.5e-4f, true, rng4);
@@ -2275,6 +2465,7 @@ int main(int argc, char** argv) {
             run_pair_e2e_tr128({QType::Q3_K, QType::Q3_K, "Q3_K / Q3_K"}, 64, 12, 6, false, 2, true, false, rng4);
             run_pair_e2e_tr128({QType::Q3_K, QType::Q3_K, "Q3_K / Q3_K"}, 129, 12, 14, false, 2, true, false, rng4);
             run_tr128_blk32_parity_and_cache_test(rng4, false);
+            run_tr128_sparse_e256_routed_parity(rng4, false);
 
             // Gate 4C (sm_89+): IQ1_M fused gate/up + d = 1.5e-4f underflow canary
             if (eff_cc >= 89) {
