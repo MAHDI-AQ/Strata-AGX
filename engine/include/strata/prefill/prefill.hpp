@@ -21,6 +21,7 @@
 #include <cstdint>
 #ifdef STRATA_Q4_OPT
 #include <atomic>
+#include <utility>
 #endif
 #include <functional>
 #include <future>
@@ -373,6 +374,13 @@ public:
     std::atomic<bool>* inflight_base_capture = nullptr;
     int64_t merkle_chunk_tokens = 2048;
     std::vector<int64_t> merkle_semantic_roots;
+    /// Consume a pre-committed PLE lookahead chunk length when valid, else resolve live.
+    /// Keeps ple_gather(c1, T1) and ple_land(c1, T) identical across 0 <-> 1 active-decoder transitions.
+    template <typename ResolveFn>
+    static int64_t consume_or_resolve_run_chunk_len(int64_t& ple_prefetched_T, ResolveFn&& resolve_live_T) {
+        if (ple_prefetched_T > 0) return std::exchange(ple_prefetched_T, 0);
+        return resolve_live_T();
+    }
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     /// STRATA_QWEN4_PF_ASYNC_RING_WINS: max ring depth (2..4 pinned host buffers) and pinned-memory cap (128 MiB/stage).
@@ -400,6 +408,11 @@ public:
     /// Opt-in (STRATA_QWEN4_ADAPTIVE_BYIELD=1 + STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE=1024):
     /// adaptive PP4 micro-chunking (n >= 2048, C_eff % 256 == 0, <256 tail merge into <= C_eff+256).
     static bool adaptive_byield_env();
+    static bool depth_adaptive_byield_env();
+    static int64_t resolve_depth_adaptive_chunk(int64_t cur_pos, int64_t rem, int64_t base_C,
+                                                int active_decodes, bool want_yield,
+                                                bool fused_bufs, int64_t stream_all_min_tok,
+                                                int64_t tail_room_tok);
     static int64_t pf_micro_chunk_active_env();
     static int64_t resolve_adaptive_pf_micro_chunk(int64_t n, int64_t chunk_size, int64_t micro_chunk,
                                                    int64_t active_micro_chunk, int active_decodes, bool want_yield,
@@ -421,6 +434,8 @@ public:
     bool record_stage_done_events(void** evs, int max_stages, int& n_recorded, std::string& err);
     /// Opt-in non-blocking sync: return the copy stream (`m.copy`) of stage `stage_idx` in the chain (or nullptr).
     void* stage_copy_stream(int stage_idx) const;
+    /// Opt-in non-blocking sync: return the KV prefetch stream (`m.kv_copy`) of stage `stage_idx` in the chain (or nullptr).
+    void* stage_kv_copy_stream(int stage_idx) const;
 #endif
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
