@@ -781,6 +781,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
         }
         if (hc_q8_env() && strata::kernels::fused_gr_hc_soa128_enabled()) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "native dense (STRATA_HC_SOA128): pre-repack device sync failed";
+                return false;
+            }
+#endif
             size_t soa_repacked = 0;
             for (auto& [name, ref] : table.table_) {
                 if (ref.hc_q8 == nullptr || name.rfind("blk.", 0) != 0 || !hc_q8_name(name)) continue;
@@ -796,6 +803,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 ++soa_repacked;
             }
             if (soa_repacked > 0) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "native dense (STRATA_HC_SOA128): post-repack device sync failed";
+                    return false;
+                }
+#endif
                 std::fprintf(stderr, "strata: STRATA_HC_SOA128=1: repacked %zu HC Q8_0 matrices in-place (+0.0 MiB VRAM)\n",
                              soa_repacked);
             }

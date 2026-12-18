@@ -90,11 +90,17 @@ bool boot_crc_hash_device_entries(int dev, const std::vector<BootCrcEntry>& matc
         err = "boot_weight_crc: invalid CUDA device index (" + std::to_string(dev) + ")";
         return false;
     }
+    tls_cuda_dev_invalidate();
     const OnDevice on_dev(dev);
     int cur_dev = -1;
     if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev) {
         (void) cudaGetLastError();
         err = "boot_weight_crc: cannot select CUDA" + std::to_string(dev);
+        return false;
+    }
+    if (const cudaError_t sync_st = cudaDeviceSynchronize(); sync_st != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("boot_weight_crc: CUDA") + std::to_string(dev) + " device sync: " + cudaGetErrorString(sync_st);
         return false;
     }
 
@@ -219,6 +225,9 @@ bool boot_weight_crc_verify_all(std::string& err) {
                 res.err = "boot_weight_crc: invalid CUDA device index (" + std::to_string(dev) + ")";
                 return;
             }
+#ifdef STRATA_Q4_OPT
+            tls_cuda_dev_invalidate();
+#endif
             const OnDevice on_dev(dev);
             int cur_dev = -1;
             if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev) {
@@ -227,6 +236,16 @@ bool boot_weight_crc_verify_all(std::string& err) {
                 res.err = "boot_weight_crc: cannot select CUDA" + std::to_string(dev);
                 return;
             }
+#ifdef STRATA_Q4_OPT
+            // Drain all prior H2D copies and in-place weight repack kernels across default and
+            // non-blocking streams before hashing on a fresh cudaStreamNonBlocking stream.
+            if (const cudaError_t sync_st = cudaDeviceSynchronize(); sync_st != cudaSuccess) {
+                (void) cudaGetLastError();
+                res.ok = false;
+                res.err = std::string("boot_weight_crc: CUDA") + std::to_string(dev) + " device sync: " + cudaGetErrorString(sync_st);
+                return;
+            }
+#endif
 
             const size_t n = idxs.size();
             std::vector<BootCrcDevDesc> h_descs(n);
