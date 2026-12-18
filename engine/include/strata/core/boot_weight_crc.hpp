@@ -157,6 +157,53 @@ public:
         return entries_;
     }
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    struct DeviceRange {
+        const void* dev_ptr = nullptr;
+        uint64_t bytes = 0;
+    };
+
+    static bool range_overlaps(const BootCrcEntry& e, const DeviceRange& r) {
+        if (r.dev_ptr == nullptr || r.bytes == 0 || e.dev_ptr == nullptr || e.bytes == 0) return false;
+        const std::uintptr_t e0 = reinterpret_cast<std::uintptr_t>(e.dev_ptr);
+        const std::uintptr_t e1 = e0 + static_cast<std::uintptr_t>(e.bytes);
+        const std::uintptr_t r0 = reinterpret_cast<std::uintptr_t>(r.dev_ptr);
+        const std::uintptr_t r1 = r0 + static_cast<std::uintptr_t>(r.bytes);
+        if (e1 < e0 || r1 < r0) return false;
+        return e0 < r1 && r0 < e1;
+    }
+
+    std::vector<BootCrcEntry> matching_entries(int dev, const DeviceRange* ranges, size_t n_ranges) const {
+        std::vector<BootCrcEntry> out;
+        if (ranges == nullptr || n_ranges == 0) return out;
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const BootCrcEntry& e : entries_) {
+            if (e.dev != dev) continue;
+            for (size_t i = 0; i < n_ranges; ++i) {
+                if (range_overlaps(e, ranges[i])) {
+                    out.push_back(e);
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    void update_expected_by_key(int dev, const std::vector<BootCrcEntry>& updated) {
+        if (updated.empty()) return;
+        std::lock_guard<std::mutex> lock(mu_);
+        for (BootCrcEntry& e : entries_) {
+            if (e.dev != dev) continue;
+            for (const BootCrcEntry& u : updated) {
+                if (e.dev_ptr == u.dev_ptr && e.bytes == u.bytes) {
+                    e.expected = u.expected;
+                    break;
+                }
+            }
+        }
+    }
+#endif
+
 private:
     mutable std::mutex mu_;
     std::vector<BootCrcEntry> entries_;
@@ -176,6 +223,11 @@ void boot_crc_clear_holder(int dev, const char* kind);
 void boot_crc_clear_all();
 size_t boot_crc_region_count();
 bool boot_weight_crc_verify_all(std::string& err);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+using BootCrcDeviceRange = BootCrcTable::DeviceRange;
+bool boot_crc_verify_device_ranges(int dev, const BootCrcDeviceRange* ranges, size_t n_ranges, std::string& err);
+bool boot_crc_refresh_device_ranges(int dev, const BootCrcDeviceRange* ranges, size_t n_ranges, std::string& err);
+#endif
 #endif
 
 }  // namespace strata::core

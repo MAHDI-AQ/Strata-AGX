@@ -1487,6 +1487,53 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
         return false;
     }
+#if defined(STRATA_Q4_OPT) && defined(STRATA_WITH_LOOP) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (strata::kernels::loop_adapter().has_single_pass_lora() &&
+        (strata::kernels::loop_lora_static_merge_q8_enabled() || strata::kernels::loop_lora_fast_bf16_enabled())) {
+        using LT = strata::kernels::LoopTarget;
+        struct TargetNameSpec { LT tgt; const char* suffix; };
+        static const TargetNameSpec kQ8Targets[] = {
+            {LT::kGdnQkv, ".attn_qkv.weight"},
+            {LT::kGdnZ,   ".attn_gate.weight"},
+            {LT::kGdnOut, ".ssm_out.weight"},
+            {LT::kQsaQ,   ".attn_q.weight"},
+            {LT::kQsaK,   ".attn_k.weight"},
+            {LT::kQsaV,   ".attn_v.weight"},
+            {LT::kQsaO,   ".attn_output.weight"},
+            {LT::kShGate, ".ffn_gate_shexp.weight"},
+            {LT::kShUp,   ".ffn_up_shexp.weight"},
+            {LT::kShDown, ".ffn_down_shexp.weight"},
+        };
+        std::vector<strata::kernels::LoraWeightTargetDesc> descs;
+        if (strata::kernels::loop_lora_static_merge_q8_enabled()) {
+            descs.reserve((size_t) (le_ - lb_) * 8);
+            for (int64_t l = lb_; l < le_; ++l) {
+                const std::string pfx = "blk." + std::to_string(l);
+                for (const auto& ts : kQ8Targets) {
+                    const WeightRef* w = wt.find(pfx + ts.suffix);
+                    if (w == nullptr || w->native_data == nullptr || w->native_type != 8) continue;
+                    strata::kernels::LoraWeightTargetDesc d;
+                    d.layer = l;
+                    d.target = ts.tgt;
+                    d.native_q8_data = const_cast<void*>(w->native_data);
+                    d.native_bytes = w->native_bytes;
+                    d.in_dim = (int) w->ne0;
+                    d.out_dim = (int) w->ne1;
+                    // Zero double-quant for BF16-in-file projections served as Q8_0 (attn_k / attn_v, #4741)
+                    if (!w->quantized() && w->kind == WeightKind::Bf16InF32 && w->resident &&
+                        w->data != nullptr && w->q8_scale == nullptr) {
+                        d.bf16_data = w->data;
+                        d.bf16_mut_data = const_cast<void*>(w->data);
+                    }
+                    descs.push_back(d);
+                }
+            }
+        }
+        if (!strata::kernels::loop_lora_prepare_stage(lb_, le_, descs.data(), descs.size(), err)) {
+            return false;
+        }
+    }
+#endif
 #ifdef STRATA_WITH_LOOP
     if (cyclic()) {
         bool ok_c = !cyc_visits_.empty() && cyc_out_.size() == cyc_visits_.size();
@@ -2196,9 +2243,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool side_mixer = side_mixer_mode >= 1;
     const bool batch_side = batch_rec_ && batch_side_mixer_on();
 #ifdef STRATA_WITH_LOOP
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    const bool lora_opt_on = strata::kernels::loop_lora_fast_bf16_enabled() ||
+                             strata::kernels::loop_lora_static_merge_q8_enabled();
+    const bool side_proj_lora_ok = !lora_on ||
+                                   (!loop_on && lora_opt_on &&
+                                    (strata::kernels::loop_lora_fast_bf16_enabled() ||
+                                     !strata::kernels::loop_lora_stage_has_online_hooks(lb_, le_)));
+    const bool side_proj = side_proj_lora_ok &&
+                           ((!batch_rec_ && side_mixer_mode >= 2) || (batch_rec_ && (bside_mode >= 2 || (side_mixer_mode >= 2 && batch_side)))) &&
+                           side2_ != nullptr && pfork_ != nullptr && pjoin_ != nullptr;
+#else
     const bool side_proj = !lora_on &&
                            ((!batch_rec_ && side_mixer_mode >= 2) || (batch_rec_ && (bside_mode >= 2 || (side_mixer_mode >= 2 && batch_side)))) &&
                            side2_ != nullptr && pfork_ != nullptr && pjoin_ != nullptr;
+#endif
 #else
     const bool side_proj = ((!batch_rec_ && side_mixer_mode >= 2) || (batch_rec_ && (bside_mode >= 2 || (side_mixer_mode >= 2 && batch_side)))) &&
                            side2_ != nullptr && pfork_ != nullptr && pjoin_ != nullptr;
@@ -2788,8 +2847,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool has_gdn_l = lora_on && loop_adapter().has_gdn_lora(pass, l);
                 const bool has_ab_l = lora_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
                                                   loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                const bool has_gdn_qkv_l = lora_on && loop_adapter().has_lora(pass, l, LoopTarget::kGdnQkv);
+                const bool has_gdn_z_l = lora_on && loop_adapter().has_lora(pass, l, LoopTarget::kGdnZ);
+                const bool has_gdn_out_l = lora_on && loop_adapter().has_lora(pass, l, LoopTarget::kGdnOut);
+                const bool gdn_sidem = sidem && (lora_opt_on ? !has_ab_l : !has_gdn_l);
+                const bool gdn_side_proj = side_proj && (lora_opt_on ? !has_ab_l : !has_gdn_l);
+#else
                 const bool gdn_sidem = sidem && !has_gdn_l;
                 const bool gdn_side_proj = side_proj && !has_gdn_l;
+#endif
                 const bool gdn_br = br && !has_gdn_l;
                 const bool use_mk = !has_gdn_l && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                                     next_ == nullptr && !gdn_br && !gdn_sidem && !gdn_side_proj && !batch_rec_ && !self_commit &&
@@ -2928,7 +2995,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                     if (!gdn_z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
                 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                bool gdn_z_tmp_ready = false;
+                if (lora_opt_on && has_gdn_qkv_l && has_gdn_z_l) {
+                    gdn_z_tmp_ready = strata::kernels::loop_lora_a_pair_precompute(
+                        xm, (int) N, pass, l, LoopTarget::kGdnQkv, LoopTarget::kGdnZ, n, cs);
+                    if (gdn_z_tmp_ready) {
+                        strata::kernels::loop_lora_b_from_tmp(qkv + (size_t) tb * C, (int) C, pass, l,
+                                                              LoopTarget::kGdnQkv, 0, n, cs);
+                    }
+                }
+                if (!gdn_z_tmp_ready && has_gdn_qkv_l) {
+                    loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
+                }
+#else
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
+#endif
 #else
                 if (!side_proj && !gdn_qkvz_fused) {   // with side_proj: above, first
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -3067,19 +3149,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
                 if (!gdn_side_proj && !gdn_qkvz_fused && !gdn_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
-                if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
-#else
-                if (!side_proj && !gdn_qkvz_fused && !gdn_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
-#endif
-                stamp(l, 5, grp);
-#ifdef STRATA_WITH_LOOP
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (!gdn_qkvz_fused && gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
-#else
-                if (!gdn_qkvz_fused && side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
-#endif
                     err = "verify: the gate projection's branch could not join";
                     return false;
                 }
+                if (gdn_z_tmp_ready) {
+                    strata::kernels::loop_lora_b_from_tmp(z_ + (size_t) tb * ZV, (int) ZV, pass, l,
+                                                          LoopTarget::kGdnZ, 1, n, cs);
+                } else if (has_gdn_z_l) {
+                    loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+                }
+                stamp(l, 5, grp);
+#else
+                if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+                stamp(l, 5, grp);
+                if (!gdn_qkvz_fused && gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    err = "verify: the gate projection's branch could not join";
+                    return false;
+                }
+#endif
+#else
+                if (!side_proj && !gdn_qkvz_fused && !gdn_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                stamp(l, 5, grp);
+                if (!gdn_qkvz_fused && side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    err = "verify: the gate projection's branch could not join";
+                    return false;
+                }
+#endif
 #ifdef STRATA_WITH_LOOP
                 if (gdn_sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
 #else
@@ -3285,7 +3382,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
 #ifdef STRATA_WITH_LOOP
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                if (has_gdn_out_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+#else
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+#endif
 #endif
                 }
             } else {
@@ -3305,6 +3406,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                const bool has_qsa_kv_l = lora_on && loop_adapter().has_kv_lora(pass, l);
+                const bool has_qsa_o_l = lora_on && loop_adapter().has_lora(pass, l, LoopTarget::kQsaO);
+                // When K/V are static-merged (has_qsa_kv_l==false), cs runs 0 LoRA kernels while side2_ runs q_chain
+                // (including optional kQsaQ LoRA) -> 0 scratch race and full side_proj overlap!
+                const bool qsa_side_proj_eff = side_proj && !has_qsa_kv_l;
+#define STRATA_QSA_SIDE_PROJ qsa_side_proj_eff
+#else
+#define STRATA_QSA_SIDE_PROJ side_proj
+#endif
+#else
+#define STRATA_QSA_SIDE_PROJ side_proj
 #endif
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
@@ -3387,7 +3500,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
                         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
                     }();
-                    const bool qsa_can_fuse_qkv = !qsa_qkv_fused && qsa_fuse_on && !batch_rec_ && !tree_rec_ && !side_proj &&
+                    const bool qsa_can_fuse_qkv = !qsa_qkv_fused && qsa_fuse_on && !batch_rec_ && !tree_rec_ && !STRATA_QSA_SIDE_PROJ &&
                                                   n >= qsa_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                   wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
                                                   dense_i8_tc_decode_enabled();
@@ -3901,7 +4014,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
                 // split with norm and RoPE, the rotation
-                const bool q_il = side_proj && g_mmvq_il() &&
+                const bool q_il = STRATA_QSA_SIDE_PROJ && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
                     if (!qsa_qkv_fused) {
@@ -3956,7 +4069,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
                 }
                 if (!qbr) try_fuse_qsa_qkv();
-                if (side_proj) {   // the queries beside the keys and values (fork b063c13)
+                if (STRATA_QSA_SIDE_PROJ) {   // the queries beside the keys and values (fork b063c13)
                     if (!qsa_qkv_fused && q_il && !il_ready && n >= 2) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
@@ -3966,7 +4079,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 bool qsa_idx_fused = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                if (!sidem && !side_proj && !qbr && qb) {
+                if (!sidem && !STRATA_QSA_SIDE_PROJ && !qbr && qb) {
                     qsa_idx_fused = bf16_gemv_pair_r97(mixed_ + tb * N, N,
                                                        (const uint16_t*) wik->data, idx_raw + tb * ID, ID, ID,
                                                        (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID, IQ * ID,
@@ -3987,10 +4100,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    if (lora_opt_on) {
+                        if (has_qsa_kv_l) {
+                            strata::kernels::loop_lora_add_pair(
+                                xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD),
+                                vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD),
+                                pass, l, LoopTarget::kQsaK, LoopTarget::kQsaV, n, cs);
+                        }
+                    } else {
+                        loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
+                                      LoopTarget::kQsaK, n, cs);
+                        loop_lora_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
+                                      LoopTarget::kQsaV, n, cs);
+                    }
+#else
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
                                   LoopTarget::kQsaK, n, cs);
                     loop_lora_add(xm, (int) N, vcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
                                   LoopTarget::kQsaV, n, cs);
+#endif
                 }
 #endif
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
@@ -4146,7 +4275,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (qbr) {
                     join(1);   // the indexer query, for the block scores
                 } else {
-                    if (!side_proj) {
+                    if (!STRATA_QSA_SIDE_PROJ) {
                         if (qsa_qkv_fused) {
 #ifdef STRATA_WITH_LOOP
                             if (has_qsa_l)
@@ -4196,7 +4325,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         strata::kernels::kv_stream_resolve_groups(rg, sel_ + (size_t) tb * cap_,
                                                                   step_ + tb * kStepCount, cap_, s, cs);
                     stamp(l, 12, grp);
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    if (STRATA_QSA_SIDE_PROJ && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
@@ -4224,7 +4353,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         err = "verify: the indexer's branch could not join";
                         return false;
                     }
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    if (STRATA_QSA_SIDE_PROJ && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
@@ -4539,7 +4668,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     stamp(l, 11, grp);
                     stamp(l, 12, grp);
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    if (STRATA_QSA_SIDE_PROJ && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
@@ -4558,7 +4687,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         stamp(l, 11, grp);
                         stamp(l, 12, grp);
-                        if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        if (STRATA_QSA_SIDE_PROJ && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                             err = "verify: the queries' branch could not join";
                             return false;
                         }
@@ -4577,7 +4706,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                           attn_ + t * NH * HD, 1, cs);
                         }
                     } else {
-                        if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                        if (STRATA_QSA_SIDE_PROJ && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                             err = "verify: the queries' branch could not join";
                             return false;
                         }
@@ -4678,7 +4807,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         stamp(l, 11, grp);
                     }
-                    if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                    if (STRATA_QSA_SIDE_PROJ && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
@@ -4742,7 +4871,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: the indexer's branch could not join";
                     return false;
                 }
-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (STRATA_QSA_SIDE_PROJ && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the queries' branch could not join";
                     return false;
                 }
@@ -4752,13 +4881,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_step, n, cap_, cs);
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
+#undef STRATA_QSA_SIDE_PROJ
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1|2: split tensor-core attention where it applies (int8 KV, sm_80+);
                 // fuse output gate + Q8_1 quantization directly into merge when no post-attn FWHT or QSA LoRA runs.
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
                 static const bool split_fuse_q8_env = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_FUSE_Q8"); return !v || v[0] != '0'; }();
 #ifdef STRATA_WITH_LOOP
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                const bool can_fuse_qsa_q8 = split_attn && split_fuse_q8_env && !st.kv_rot && !st.kv_hybrid &&
+                                             (lora_opt_on ? !has_qsa_o_l : !has_qsa_l);
+#else
                 const bool can_fuse_qsa_q8 = split_attn && split_fuse_q8_env && !st.kv_rot && !st.kv_hybrid && !has_qsa_l;
+#endif
 #else
                 const bool can_fuse_qsa_q8 = split_attn && split_fuse_q8_env && !st.kv_rot && !st.kv_hybrid;
 #endif

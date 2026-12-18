@@ -1896,8 +1896,18 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
 #ifdef STRATA_WITH_LOOP
     if (has_sh_lora) {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (loop_lora_fast_bf16_enabled()) {
+            loop_lora_add_pair(x, (int) n_embd, gate, (int) n_ff, up, (int) n_ff,
+                               loop_pass, loop_layer, LoopTarget::kShGate, LoopTarget::kShUp, n_tok, stream);
+        } else {
+            loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShGate, n_tok, stream);
+            loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShUp, n_tok, stream);
+        }
+#else
         loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShGate, n_tok, stream);
         loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShUp, n_tok, stream);
+#endif
     }
     const bool has_down_lora =
         has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
