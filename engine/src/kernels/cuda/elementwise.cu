@@ -285,6 +285,103 @@ __global__ void copy_mapped_handoff_meta_kernel(float* dst_base, const float* sr
     }
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Opt-in (STRATA_PP4_FUSED_HANDOFF=1, default 0): collapses the 3-segment PP4 decode handoff
+// (R_, bo_, inj2_) into 1 kernel launch, and during CUDA Graph capture fuses the trailing egress
+// doorbell_ring into the same kernel node (21 -> 6 graph nodes across 3 PP4 hops, bit-exact FP32).
+__device__ uint32_t g_pp4_fused_handoff_counters[64];
+
+struct FusedHandoff3Args {
+    float* dst[3];
+    const float* src[3];
+    long long sub_off[3];
+    long long row_elems[3];
+    long long hb_stride;
+    const BatchStepMeta* meta;
+    int dst_at_hbase;
+    uint32_t* d_seq;
+    uint32_t counter_slot;
+};
+
+constexpr unsigned kFusedHandoffBlocks = 32u;
+
+__global__ void __launch_bounds__(THREADS)
+copy_mapped_handoff_meta_fused3_kernel(FusedHandoff3Args p) {
+    const long long active_S = (long long) p.meta->active_S;
+    const long long hbase_off = (long long) p.meta->hbase * p.hb_stride;
+    const long long n4_0 = (active_S * p.row_elems[0]) >> 2;
+    const long long n4_1 = (active_S * p.row_elems[1]) >> 2;
+    const long long n4_2 = (active_S * p.row_elems[2]) >> 2;
+    const long long n4_01 = n4_0 + n4_1;
+    const long long total_n4 = n4_01 + n4_2;
+    const long long stride = (long long) gridDim.x * blockDim.x;
+    for (long long idx = (long long) blockIdx.x * blockDim.x + threadIdx.x; idx < total_n4; idx += stride) {
+        int seg;
+        long long li;
+        if (idx < n4_0) {
+            seg = 0;
+            li = idx;
+        } else if (idx < n4_01) {
+            seg = 1;
+            li = idx - n4_0;
+        } else {
+            seg = 2;
+            li = idx - n4_01;
+        }
+        const long long off = hbase_off + p.sub_off[seg];
+        float4* d = reinterpret_cast<float4*>(p.dst_at_hbase ? (p.dst[seg] + off) : p.dst[seg]);
+        const float4* s = reinterpret_cast<const float4*>(p.dst_at_hbase ? p.src[seg] : (p.src[seg] + off));
+        d[li] = s[li];
+    }
+    if (p.d_seq != nullptr) {
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t* ctr = &g_pp4_fused_handoff_counters[p.counter_slot & 63u];
+            const uint32_t prev = atomicAdd(ctr, 1u);
+            if (prev == gridDim.x - 1u) {
+                atomicExch(ctr, 0u);
+                __threadfence_system();
+                *(volatile uint32_t*) p.d_seq = *(volatile uint32_t*) p.d_seq + 1u;
+            }
+        }
+    }
+}
+
+struct PendingHandoff3State {
+    int count = 0;
+    long long sum_row_elems = 0;
+    void* stream = nullptr;
+    FusedHandoff3Args args{};
+    bool has_egress_node = false;
+    void* egress_stream = nullptr;
+    unsigned long long egress_capture_id = 0;
+    cudaGraphNode_t egress_node = nullptr;
+    FusedHandoff3Args egress_args{};
+};
+
+thread_local PendingHandoff3State g_tls_handoff;
+
+inline bool pp4_fused_handoff_enabled() {
+    const char* q4 = std::getenv("STRATA_Q4_OPT");
+    if (q4 != nullptr && q4[0] == '0') return false;
+    const char* v = std::getenv("STRATA_PP4_FUSED_HANDOFF");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline void flush_pending_handoff_individually() {
+    auto& st = g_tls_handoff;
+    for (int i = 0; i < st.count; ++i) {
+        copy_mapped_handoff_meta_kernel<<<64, 256, 0, (cudaStream_t) st.stream>>>(
+            st.args.dst[i], st.args.src[i], st.args.hb_stride, st.args.sub_off[i], st.args.row_elems[i],
+            st.args.meta, st.args.dst_at_hbase);
+    }
+    st.count = 0;
+    st.sum_row_elems = 0;
+    st.stream = nullptr;
+}
+#endif
+
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
 __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
@@ -687,6 +784,71 @@ void copy_mapped_handoff_meta(float* dst, const float* src, int64_t hb_stride, i
         std::fprintf(stderr, "copy_mapped_handoff_meta: alignment/divisibility error\n");
         std::exit(1);
     }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (pp4_fused_handoff_enabled()) {
+        auto& st = g_tls_handoff;
+        st.has_egress_node = false;
+        const int dir = dst_at_hbase ? 1 : 0;
+        if (st.count > 0) {
+            const bool same_base = dir ? (dst == st.args.dst[0]) : (src == st.args.src[0]);
+            const bool compat = (st.stream == stream) && (st.args.hb_stride == (long long) hb_stride) &&
+                                (st.args.meta == meta) && (st.args.dst_at_hbase == dir) && same_base &&
+                                (st.count < 3) && ((long long) sub_off > st.args.sub_off[st.count - 1]);
+            if (!compat) {
+                flush_pending_handoff_individually();
+                check_launch("copy_mapped_handoff_meta");
+            }
+        }
+        if (st.count == 0 && (long long) row_elems >= (long long) hb_stride) {
+            // Standalone full-stride copy: dispatch immediately without buffering.
+            copy_mapped_handoff_meta_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(
+                dst, src, (long long) hb_stride, (long long) sub_off, (long long) row_elems, meta, dir);
+            check_launch("copy_mapped_handoff_meta");
+            return;
+        }
+        const int idx = st.count;
+        if (idx == 0) {
+            st.stream = stream;
+            st.args = FusedHandoff3Args{};
+            st.args.hb_stride = (long long) hb_stride;
+            st.args.meta = meta;
+            st.args.dst_at_hbase = dir;
+            st.sum_row_elems = 0;
+        }
+        st.args.dst[idx] = dst;
+        st.args.src[idx] = src;
+        st.args.sub_off[idx] = (long long) sub_off;
+        st.args.row_elems[idx] = (long long) row_elems;
+        st.sum_row_elems += (long long) row_elems;
+        st.count = idx + 1;
+        if (st.count == 3) {
+            const FusedHandoff3Args launch_args = st.args;
+            st.count = 0;
+            st.sum_row_elems = 0;
+            st.stream = nullptr;
+            copy_mapped_handoff_meta_fused3_kernel<<<kFusedHandoffBlocks, THREADS, 0, (cudaStream_t) stream>>>(
+                launch_args);
+            check_launch("copy_mapped_handoff_meta_fused3");
+            if (launch_args.dst_at_hbase) {
+                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                unsigned long long cap_id = 0;
+                cudaGraph_t cap_graph = nullptr;
+                const cudaGraphNode_t* deps = nullptr;
+                size_t num_deps = 0;
+                if (cudaStreamGetCaptureInfo_v2((cudaStream_t) stream, &cap_st, &cap_id, &cap_graph, &deps,
+                                                &num_deps) == cudaSuccess &&
+                    cap_st == cudaStreamCaptureStatusActive && num_deps == 1 && deps != nullptr) {
+                    st.has_egress_node = true;
+                    st.egress_stream = stream;
+                    st.egress_capture_id = cap_id;
+                    st.egress_node = deps[0];
+                    st.egress_args = launch_args;
+                }
+            }
+        }
+        return;
+    }
+#endif
     copy_mapped_handoff_meta_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(
         dst, src, (long long) hb_stride, (long long) sub_off, (long long) row_elems, meta,
         dst_at_hbase ? 1 : 0);
@@ -722,6 +884,45 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
 
 void doorbell_ring(uint32_t* d_seq, void* stream) {
     if (d_seq == nullptr) return;
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (pp4_fused_handoff_enabled()) {
+        auto& st = g_tls_handoff;
+        if (st.count > 0 && st.stream == stream) {
+            flush_pending_handoff_individually();
+            check_launch("copy_mapped_handoff_meta");
+        }
+        if (st.has_egress_node && st.egress_stream == stream) {
+            const cudaGraphNode_t prev_node = st.egress_node;
+            const unsigned long long prev_cap_id = st.egress_capture_id;
+            FusedHandoff3Args patched = st.egress_args;
+            st.has_egress_node = false;
+            st.egress_node = nullptr;
+            st.egress_stream = nullptr;
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            unsigned long long cap_id = 0;
+            cudaGraph_t cap_graph = nullptr;
+            const cudaGraphNode_t* deps = nullptr;
+            size_t num_deps = 0;
+            if (cudaStreamGetCaptureInfo_v2((cudaStream_t) stream, &cap_st, &cap_id, &cap_graph, &deps, &num_deps) ==
+                    cudaSuccess &&
+                cap_st == cudaStreamCaptureStatusActive && cap_id == prev_cap_id && num_deps == 1 &&
+                deps != nullptr && deps[0] == prev_node) {
+                cudaKernelNodeParams knp{};
+                if (cudaGraphKernelNodeGetParams(prev_node, &knp) == cudaSuccess &&
+                    knp.func == reinterpret_cast<void*>(copy_mapped_handoff_meta_fused3_kernel)) {
+                    patched.d_seq = d_seq;
+                    patched.counter_slot = (uint32_t) ((((uintptr_t) d_seq >> 2) ^ ((uintptr_t) d_seq >> 12)) & 63u);
+                    void* kparams[1] = {&patched};
+                    knp.kernelParams = kparams;
+                    if (cudaGraphKernelNodeSetParams(prev_node, &knp) == cudaSuccess) {
+                        sync_if_needed(stream, "doorbell_ring");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+#endif
     doorbell_ring_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_seq);
     check_launch("doorbell_ring");
     sync_if_needed(stream, "doorbell_ring");

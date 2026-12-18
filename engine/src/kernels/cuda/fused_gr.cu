@@ -6205,6 +6205,247 @@ gr_up_q8_zero_ulp_kernel(GrMulti m, const float* __restrict__ part, const float*
     (void) m; (void) part; (void) ssg;
 #endif
 }
+
+// Opt-in (STRATA_GR_UP_3CTA=1, default 0): 4-CTA/SM (20,672 B SMEM, <=64 regs, 0 spills) 0-ULP Q8_0 GR up kernel.
+// Tiles the 32 output columns into two 16-col 16-byte-aligned cp.async passes (17,408 B s_w vs 34,816 B) while
+// splitting kh=0..1 vs kh=2..3 across the 8 warps so every warp stays busy on INT8 TC and Pass 1 DMA overlaps
+// Pass 0's R/bo_prev/w_norm DRAM traffic. Exact 0-ULP bitwise parity with gr_up_q8_zero_ulp_kernel.
+[[maybe_unused]] static inline bool gr_up_3cta_enabled() {
+    if (!strata::core::q4_opt_enabled()) return false;
+    const char* v = std::getenv("STRATA_GR_UP_3CTA");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// Supports STRATA_GR_DOWN_LOWREG=1 (all T, backwards-compatible) and STRATA_GR_DOWN_LOWREG=<2..8> (T >= threshold).
+[[maybe_unused]] static inline int gr_down_lowreg_min_t() {
+    if (!strata::core::q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_GR_DOWN_LOWREG");
+    if (v == nullptr || v[0] == '\0' || (v[0] == '0' && v[1] == '\0')) return 0;
+    if (v[0] == '1' && v[1] == '\0') return 1;
+    char* end = nullptr;
+    const long parsed = std::strtol(v, &end, 10);
+    if (end != v && *end == '\0' && parsed >= 2 && parsed <= 16) return (int) parsed;
+    return 0;
+}
+
+template <int T, bool SPLIT_T>
+__global__ void __launch_bounds__(THREADS, 4)
+gr_up_q8_3cta_kernel(GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
+#if STRATA_GR_Q8_TC_SM80
+    if constexpr (N == 2048 && HC == 4 && LR == 256) {
+        constexpr int UP32_COLS = 32;
+        constexpr int NB_UP = LR / 32;                               // 8
+        constexpr int STREAM_BYTES = UP32_COLS * NB_UP * Q8B;        // 8,704 B (% 16 == 0)
+        constexpr int STREAM_U4 = STREAM_BYTES / 16;                 // 544 uint4s per stream
+        constexpr int MAX_TL = 4;
+
+        __shared__ alignas(16) uint4 s_w[2][STREAM_U4];              // 17,408 B (2 streams x 32 cols)
+        __shared__ alignas(16) float g_out[MAX_TL][HC][UP32_COLS];   //  2,048 B
+        __shared__ alignas(16) int8_t lo_q[MAX_TL][LR];              //  1,024 B
+        __shared__ float lo_d[MAX_TL][NB_UP];                        //    128 B
+        __shared__ float rsS[MAX_TL][HC];                            //     64 B
+        // Total SMEM = 20,672 B (+ 1,024 B runtime reserve = 21,696 B -> 4 CTAs/SM on sm_89 & sm_86).
+
+        const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+        const int d0 = blockIdx.x * UP32_COLS;
+        const int by = SPLIT_T ? (int) blockIdx.y : 0;
+        const int k_base = by * 4;
+        const int T_loc = SPLIT_T ? ((by == 0) ? 4 : (T - 4)) : T;
+
+        auto issue_pair_dma = [&](int c_base) {
+            const int lc = warp & 1;
+            const int lq = warp >> 1;
+            const uint4* src4 = reinterpret_cast<const uint4*>(
+                m.a[0].q8_up + (size_t) ((c_base + lc) * N + d0) * NB_UP * Q8B);
+            for (int u = lq * 32 + lane; u < STREAM_U4; u += 128) {
+                cp_async16(&s_w[lc][u], src4 + u);
+            }
+            cp_async_commit();
+        };
+
+        // 1. Issue Pass 0 (streams 0..1, 17,408 B) 16-byte coalesced cp.async.cg DMA first.
+        issue_pair_dma(0);
+
+        // 2. Compute rsS + reduce part -> SiLU(sum/HC) -> exact warp-level Q8 quant while Pass 0 DMA is in flight.
+        if (t < T_loc * HC) {
+            const int kl = t / HC, c = t - kl * HC;
+            const int k = k_base + kl;
+            float ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
+            const float r = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[k].eps));
+            rsS[kl][c] = r;
+            if (blockIdx.x == 0) m.a[k].rs[c] = r;
+        }
+        __syncthreads();
+
+        for (int kb = warp; kb < T_loc * NB_UP; kb += WARPS) {
+            const int kl = kb / NB_UP;
+            const int b = kb - kl * NB_UP;
+            const int k = k_base + kl;
+            const int r = b * 32 + lane;
+            float sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                float p = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+                sum = fmaf(rsS[kl][c], p, sum);
+            }
+            const float x = sum / (float) HC;
+            const float xv = x / (1.0f + __expf(-x));
+            float amax = fabsf(xv);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float dx = amax * (1.0f / 127.0f);
+            const float inv = dx > 0.0f ? (1.0f / dx) : 0.0f;
+            int qv = dx > 0.0f ? __float2int_rn(xv * inv) : 0;
+            qv = max(-127, min(127, qv));
+            lo_q[kl][r] = (int8_t) qv;
+            if (lane == 0) lo_d[kl][b] = dx;
+        }
+        if (blockIdx.x == 0 && (m.a[0].w_inject != nullptr || m.a[0].q8_inject != nullptr) && t < T_loc * HC) {
+            const int kl = t / HC, ir = t - kl * HC;
+            const int k = k_base + kl;
+            float sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                float p = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + LR + ir];
+                sum = fmaf(rsS[kl][c], p, sum);
+            }
+            m.a[k].inject_out[ir] = sum;
+        }
+
+        // 8 warps = 4 col-groups (all 32 cols) x 2 kh-halves (s01 vs s23). All 8 warps active in BOTH MMA and write_gout!
+        const int cg = warp >> 1;
+        const int kh_half = warp & 1;
+        const int g = lane >> 2;
+        const int tig = lane & 3;
+        const int t0 = 2 * tig;
+        const int t1 = t0 + 1;
+        const int col = cg * 8 + g;
+        const int gcol = d0 + col;
+        const uint8_t* w0 = reinterpret_cast<const uint8_t*>(s_w[0]) + (size_t) col * NB_UP * Q8B;
+        const uint8_t* w1 = reinterpret_cast<const uint8_t*>(s_w[1]) + (size_t) col * NB_UP * Q8B;
+
+        auto load_q8_u32 = [&](const uint8_t* blk, int byte_off, bool odd_blk) -> uint32_t {
+            if (odd_blk) {
+                return *reinterpret_cast<const uint32_t*>(blk + byte_off);
+            }
+            const uint32_t lo = *reinterpret_cast<const uint32_t*>(blk + byte_off - 2);
+            const uint32_t hi = *reinterpret_cast<const uint32_t*>(blk + byte_off + 2);
+            return __funnelshift_r(lo, hi, 16);
+        };
+
+        auto write_gout = [&](int kl, int sc, float dot) {
+            const FusedGrArgs& a = m.a[k_base + kl];
+            const int r_idx = sc * N + gcol;
+            float rv = a.R[r_idx];
+            if (a.apply) {
+                const float gw = 2.0f * sigmoidf_(a.inj_prev[sc] / (float) HC);
+                rv = fmaf(a.bo_prev[gcol], gw, rv);
+                a.R_out[r_idx] = rv;
+            }
+            g_out[kl][sc][col] = (rv * a.w_norm[r_idx] * rsS[kl][sc]) * sigmoidf_(dot);
+        };
+
+        // Two stream-pair passes: sp=0 -> streams (0, 1); sp=1 -> streams (2, 3).
+#pragma unroll 1
+        for (int sp = 0; sp < 2; ++sp) {
+            cp_async_wait0();
+            __syncthreads();
+
+            float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+            const int kh_start = kh_half * 2;
+#pragma unroll
+            for (int kh_i = 0; kh_i < 2; ++kh_i) {
+                const int kh = kh_start + kh_i;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int b = kh * 2 + j;
+                    const bool odd_b = (j == 1);
+                    const uint8_t* blk0 = w0 + b * Q8B;
+                    const uint8_t* blk1 = w1 + b * Q8B;
+                    const float dw0 = q8_half(q8_smem_ld16(blk0));
+                    const float dw1 = q8_half(q8_smem_ld16(blk1));
+                    const uint32_t ma0 = load_q8_u32(blk0, 2 + tig * 4, odd_b);
+                    const uint32_t ma2 = load_q8_u32(blk0, 18 + tig * 4, odd_b);
+                    const uint32_t ma1 = load_q8_u32(blk1, 2 + tig * 4, odd_b);
+                    const uint32_t ma3 = load_q8_u32(blk1, 18 + tig * 4, odd_b);
+                    const uint32_t mb0 = (g < T_loc) ? *reinterpret_cast<const uint32_t*>(&lo_q[g][b * 32 + tig * 4]) : 0u;
+                    const uint32_t mb1 = (g < T_loc) ? *reinterpret_cast<const uint32_t*>(&lo_q[g][b * 32 + 16 + tig * 4]) : 0u;
+                    int32_t d[4] = {0, 0, 0, 0};
+                    gr_mma_s8_m16n8k32(d, ma0, ma1, ma2, ma3, mb0, mb1);
+                    if (t0 < T_loc) {
+                        const float dx0 = lo_d[t0][b];
+                        a0 = fmaf(dw0 * dx0, (float) d[0], a0);
+                        a2 = fmaf(dw1 * dx0, (float) d[2], a2);
+                    }
+                    if (t1 < T_loc) {
+                        const float dx1 = lo_d[t1][b];
+                        a1 = fmaf(dw0 * dx1, (float) d[1], a1);
+                        a3 = fmaf(dw1 * dx1, (float) d[3], a3);
+                    }
+                }
+                if (kh_i == 0) { p0 = a0; p1 = a1; p2 = a2; p3 = a3; }
+                else { p0 += a0; p1 += a1; p2 += a2; p3 += a3; }
+            }
+
+            const int c0 = sp * 2;
+            const int c1 = c0 + 1;
+            if (kh_half == 0) {
+                if (t0 < T_loc) g_out[t0][c1][col] = p2;
+                if (t1 < T_loc) g_out[t1][c1][col] = p3;
+            } else {
+                if (t0 < T_loc) g_out[t0][c0][col] = p0;
+                if (t1 < T_loc) g_out[t1][c0][col] = p1;
+            }
+            __syncthreads();
+
+            // All 8 warps finished reading s_w: immediately overlap Pass 1 DMA with all-8-warps Pass 0 write_gout.
+            if (sp == 0) issue_pair_dma(2);
+
+            if (kh_half == 0) {
+                if (t0 < T_loc) write_gout(t0, c0, p0 + g_out[t0][c0][col]);
+                if (t1 < T_loc) write_gout(t1, c0, p1 + g_out[t1][c0][col]);
+            } else {
+                if (t0 < T_loc) write_gout(t0, c1, g_out[t0][c1][col] + p2);
+                if (t1 < T_loc) write_gout(t1, c1, g_out[t1][c1][col] + p3);
+            }
+        }
+        __syncthreads();
+
+        // 4. In-warp 32-col mixed + zero-atomic Q8_1 quantization (bit-exact with gr_up_q8_zero_ulp_kernel).
+        if (warp < T_loc) {
+            const int kl = warp;
+            const int k = k_base + kl;
+            float sum = 0.0f;
+#pragma unroll
+            for (int sc = 0; sc < HC; ++sc) sum += g_out[kl][sc][lane];
+            const float xi = sum / (float) HC;
+            m.a[k].mixed[d0 + lane] = xi;
+            if (m.a[k].q8_mixed != nullptr) {
+                float amax = fabsf(xi), qsum = xi;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) qsum += __shfl_xor_sync(0xffffffffu, qsum, o);
+                const bool ieee = m.a[0].q8_ieee;
+                const float d = q8_1_finite(q81_div_sel(amax, 127.0f, ieee));
+                const int8_t q = q8_1_quant_sel(xi, d, amax, ieee);
+                GrQ81* y = reinterpret_cast<GrQ81*>(m.a[k].q8_mixed) + d0 / 32;
+                y->qs[lane] = q;
+                if (lane == 0) y->ds = q8_1_ds(d, qsum);
+            }
+        }
+    }
+#else
+    (void) m; (void) part; (void) ssg;
+#endif
+}
 #endif
 // STRATA_GR_DOWN_RPW=1|2|4 (default 1 for T = 1, 4 for windows; the variable sets every T): rows per warp of the down kernel; fewer rows per warp = more blocks (the T = 1 decode read runs 72 blocks on a 170-SM card).  The per-row arithmetic does not depend on it.
 // STRATA_GR_DOWN_NOSPILL=1 (opt-in, default 0, CUDA only): zero-spill 0-ULP per-T schedule when STRATA_GR_DOWN_RPW is unset (T=1 orig rpw=1, T=2 nospill rpw=1 prefetch, T=3..7 orig rpw=2, T=8 nospill rpw=2 streaming; STACK:0 LOCAL:0 on sm_86 and sm_120).
@@ -6217,12 +6458,15 @@ static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cuda
         return (x == 1 || x == 2) ? x : 4;
     }();
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-    if (strata::core::gr_down_lowreg_enabled()) {
-        const int rpw = (rpw_env > 0) ? rpw_env : (T == 1 ? 1 : 4);
-        if (rpw == 2) gr_down_q8_lowreg_kernel<T, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
-        else if (rpw == 1) gr_down_q8_lowreg_kernel<T, 1><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
-        else gr_down_q8_lowreg_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
-        return;
+    {
+        const int lowreg_min_t = gr_down_lowreg_min_t();
+        if (lowreg_min_t > 0 && T >= lowreg_min_t) {
+            const int rpw = (rpw_env > 0) ? rpw_env : (T == 1 ? 1 : 4);
+            if (rpw == 2) gr_down_q8_lowreg_kernel<T, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            else if (rpw == 1) gr_down_q8_lowreg_kernel<T, 1><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            else gr_down_q8_lowreg_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            return;
+        }
     }
 #endif
 #if !defined(__HIPCC__)
@@ -6322,12 +6566,20 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
             }
             return;
         }
-        if (tc_mode == 1 && hc_is_aos && strata::core::qwen4_gr_up_zero_ulp_enabled() && q4_sm80_bin &&
-            (reinterpret_cast<uintptr_t>(m.a[0].q8_up) & 15u) == 0) {
+        const bool up_3cta = gr_up_3cta_enabled();
+        if (tc_mode == 1 && hc_is_aos && (up_3cta || strata::core::qwen4_gr_up_zero_ulp_enabled()) && q4_sm80_bin &&
+            (reinterpret_cast<uintptr_t>(m.a[0].q8_up) & 15u) == 0 &&
+            !(up_3cta && strata::core::qwen4_gr_fuse_zero_ulp_enabled() && !strata::core::qwen4_gr_up_zero_ulp_enabled())) {
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
             launch_down_fast_pfs<T>(m, part, ssg, st);
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-            if constexpr (T > 4) {
+            if (up_3cta) {
+                if constexpr (T > 4) {
+                    gr_up_q8_3cta_kernel<T, true><<<dim3(N / 32, 2), THREADS, 0, st>>>(m, part, ssg);
+                } else {
+                    gr_up_q8_3cta_kernel<T, false><<<dim3(N / 32, 1), THREADS, 0, st>>>(m, part, ssg);
+                }
+            } else if constexpr (T > 4) {
                 gr_up_q8_zero_ulp_kernel<T, true><<<dim3(N / 32, 2), THREADS, 0, st>>>(m, part, ssg);
             } else {
                 gr_up_q8_zero_ulp_kernel<T, false><<<dim3(N / 32, 1), THREADS, 0, st>>>(m, part, ssg);
@@ -6345,7 +6597,13 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
                 gr_down_q8_zero_ulp_kernel<T, 1><<<dim3(LR / WARPS + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
             }
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-            if constexpr (T > 4) {
+            if (up_3cta) {
+                if constexpr (T > 4) {
+                    gr_up_q8_3cta_kernel<T, true><<<dim3(N / 32, 2), THREADS, 0, st>>>(m, part, ssg);
+                } else {
+                    gr_up_q8_3cta_kernel<T, false><<<dim3(N / 32, 1), THREADS, 0, st>>>(m, part, ssg);
+                }
+            } else if constexpr (T > 4) {
                 gr_up_q8_zero_ulp_kernel<T, true><<<dim3(N / 32, 2), THREADS, 0, st>>>(m, part, ssg);
             } else {
                 gr_up_q8_zero_ulp_kernel<T, false><<<dim3(N / 32, 1), THREADS, 0, st>>>(m, part, ssg);

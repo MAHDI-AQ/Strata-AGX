@@ -2,6 +2,8 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
+#include <mutex>
+#include <unordered_map>
 #endif
 #include "strata/core/boot_weight_crc.hpp"
 #include "strata/core/env_flag.hpp"
@@ -868,13 +870,47 @@ void NativeHead::materialize_logits(float* head_logits_dev0, int T, void* stream
 namespace {
 const NativeEmbed* g_embed = nullptr;
 }
+#ifdef STRATA_Q4_OPT
+namespace {
+constexpr uint64_t kEmbedInVramGuardBytes = (uint64_t) 1536 << 20;   // 1.5 GiB free VRAM headroom guard (3090-safe)
+
+bool embed_in_vram_enabled() {
+    if (!q4_opt_enabled()) return false;
+    const char* v = std::getenv("STRATA_EMBED_IN_VRAM");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+struct EmbedPeerHostFallback {
+    void* host_ptr = nullptr;
+    const void* dev_aliases[16]{};
+};
+std::mutex g_embed_peer_host_mu;
+std::unordered_map<const NativeEmbed*, EmbedPeerHostFallback> g_embed_peer_host;
+}  // namespace
+#endif
+
 void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
+#ifdef STRATA_Q4_OPT
+    EmbedPeerHostFallback peer_fb{};
+    {
+        std::lock_guard<std::mutex> lk(g_embed_peer_host_mu);
+        auto it = g_embed_peer_host.find(this);
+        if (it != g_embed_peer_host.end()) {
+            peer_fb = it->second;
+            g_embed_peer_host.erase(it);
+        }
+    }
+#endif
     if (host_ == nullptr && boot_weight_crc_enabled()) {
         for (int d = 0; d < kMaxDevices; ++d) {
+#ifdef STRATA_Q4_OPT
+            if (dev_weights_[d] != nullptr && dev_weights_[d] != peer_fb.dev_aliases[d]) boot_crc_clear_holder(d, "embed");
+#else
             if (dev_weights_[d] != nullptr) boot_crc_clear_holder(d, "embed");
+#endif
         }
         if (primary_dev_ >= 0) boot_crc_clear_holder(primary_dev_, "embed");
     }
@@ -885,6 +921,12 @@ NativeEmbed::~NativeEmbed() {
         bool freed_primary = false;
         for (int d = 0; d < kMaxDevices; ++d) {
             if (dev_weights_[d] != nullptr) {
+#ifdef STRATA_Q4_OPT
+                if (peer_fb.dev_aliases[d] != nullptr && dev_weights_[d] == peer_fb.dev_aliases[d]) {
+                    dev_weights_[d] = nullptr;
+                    continue;
+                }
+#endif
                 if (dev_weights_[d] == dev_) freed_primary = true;
                 int prev = 0;
                 cudaGetDevice(&prev);
@@ -904,6 +946,11 @@ NativeEmbed::~NativeEmbed() {
         }
         if (dev_ && !freed_primary) cudaFree(const_cast<void*>(dev_));
     }
+#ifdef STRATA_Q4_OPT
+    if (peer_fb.host_ptr != nullptr) {
+        cudaFreeHost(peer_fb.host_ptr);
+    }
+#endif
 }
 
 bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, std::string& err) {
@@ -937,6 +984,39 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         // prompt's scattered row reads go: over a PCIe Gen2 x4 link they cost more than the table's size in VRAM
         // is worth. Taken only with the table plus 512 MiB free; otherwise, or when the upload fails, the mapped
         // placement below is used as before (and the fallback is said).
+#ifdef STRATA_Q4_OPT
+        if (embed_in_vram_enabled()) {
+            size_t free_b = 0, total_b = 0;
+            const bool have_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+            void* d = nullptr;
+            if (have_free && (uint64_t) free_b >= kEmbedInVramGuardBytes &&
+                (uint64_t) free_b - kEmbedInVramGuardBytes >= bytes_ &&
+                cudaMalloc(&d, bytes_) == cudaSuccess) {
+                if (cudaMemcpy(d, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) == cudaSuccess) {
+                    std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_IN_VRAM=1: %llu MiB placed in VRAM "
+                                         "(%llu MiB were free, %llu MiB guard)\n",
+                                 (unsigned long long) (bytes_ >> 20), (unsigned long long) (free_b >> 20),
+                                 (unsigned long long) (kEmbedInVramGuardBytes >> 20));
+                    int cur_dev = 0;
+                    cudaGetDevice(&cur_dev);
+                    primary_dev_ = cur_dev;
+                    if (cur_dev >= 0 && cur_dev < kMaxDevices) dev_weights_[cur_dev] = d;
+                    if (boot_weight_crc_enabled()) boot_crc_record(cur_dev, "embed", "token_embd", d, bytes_, gguf.tensor_data(*t));
+                    dev_ = d;   // host_ stays null: the destructor frees dev_weights_
+                    type_ = (int) t->type;
+                    n_embd_ = n_embd;
+                    n_vocab_ = n_vocab;
+                    return true;
+                }
+                (void) cudaFree(d);
+            }
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_IN_VRAM=1 not taken (%llu MiB free, needs "
+                                 "%llu MiB plus %llu MiB guard): kept in mapped host memory\n",
+                         (unsigned long long) (have_free ? free_b >> 20 : 0), (unsigned long long) (bytes_ >> 20),
+                         (unsigned long long) (kEmbedInVramGuardBytes >> 20));
+        } else
+#endif
         if (const char* ev = std::getenv("STRATA_EMBED_VRAM"); ev != nullptr && ev[0] == '1') {
             size_t free_b = 0, total_b = 0;
             const bool have_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
@@ -1069,10 +1149,63 @@ bool NativeEmbed::ensure_device(int dev, std::string& err) const {
     cudaSetDevice(dev);
 #endif
     size_t free_b = 0, total_b = 0;
+#ifdef STRATA_Q4_OPT
+    const bool use_guard_fb = embed_in_vram_enabled();
+    const uint64_t guard_b = use_guard_fb ? kEmbedInVramGuardBytes : ((uint64_t) 512 << 20);
+    const bool have_peer_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+    if (!have_peer_free || (uint64_t) free_b < guard_b || (uint64_t) free_b - guard_b < bytes_) {
+#else
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
         (uint64_t) free_b <= bytes_ + ((uint64_t) 512 << 20)) {
+#endif
         cudaGetLastError();
 #ifdef STRATA_Q4_OPT
+        if (use_guard_fb && dev >= 0 && dev < 16 &&
+            primary_dev_ >= 0 && primary_dev_ < kMaxDevices && dev_weights_[primary_dev_] != nullptr) {
+            std::lock_guard<std::mutex> lk(g_embed_peer_host_mu);
+            auto& entry = g_embed_peer_host[this];
+            const void* mapped_dp = nullptr;
+            if (entry.host_ptr == nullptr) {
+                void* hp = nullptr;
+                void* dp = nullptr;
+                if (cudaHostAlloc(&hp, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+                    (void) tls_cuda_set_device(primary_dev_);
+                    if (cudaMemcpy(hp, dev_weights_[primary_dev_], bytes_, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        entry.host_ptr = hp;
+                        entry.dev_aliases[dev] = dp;
+                        mapped_dp = dp;
+                    } else {
+                        cudaGetLastError();
+                        cudaFreeHost(hp);
+                    }
+                } else {
+                    if (hp) cudaFreeHost(hp);
+                    cudaGetLastError();
+                }
+            } else {
+                void* dp = nullptr;
+                if (cudaHostGetDevicePointer(&dp, entry.host_ptr, 0) == cudaSuccess) {
+                    entry.dev_aliases[dev] = dp;
+                    mapped_dp = dp;
+                } else {
+                    cudaGetLastError();
+                }
+            }
+            if (entry.host_ptr == nullptr) g_embed_peer_host.erase(this);
+            (void) tls_cuda_set_device(prev_dev);
+            if (mapped_dp != nullptr) {
+                dev_weights_[dev] = mapped_dp;
+                std::fprintf(stderr, "strata: native embedding: STRATA_EMBED_IN_VRAM=1 CUDA%d below %llu MiB guard "
+                                     "(%llu MiB free): mapped host fallback on CUDA%d (CUDA%d remains in VRAM)\n",
+                             dev, (unsigned long long) (guard_b >> 20),
+                             (unsigned long long) (have_peer_free ? free_b >> 20 : 0), dev, primary_dev_);
+                return true;
+            }
+            err = "native embedding: insufficient VRAM on CUDA" + std::to_string(dev) +
+                  " and mapped host fallback failed for " + std::to_string(bytes_ >> 20) + " MiB";
+            return false;
+        }
         (void) tls_cuda_set_device(prev_dev);
 #else
         cudaSetDevice(prev_dev);
