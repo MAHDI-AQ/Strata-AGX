@@ -3004,6 +3004,68 @@ __global__ void window_ids_floor_pair_ctrl_kernel(int32_t* steps, int window, in
     __syncthreads();
     if (blockIdx.x == 0 && threadIdx.x == 0) st[3] = width;
 }
+#ifdef STRATA_Q4_OPT
+namespace {
+// Emits [0 .. min(n_kv, eff_sink)) U [max(eff_sink, floor_val, n_kv - (window - eff_sink)) .. n_kv)
+// so deep truncate_to rewinds below valid_floor_ never read overwritten ring slots, and pinned sink
+// tokens [0 .. eff_sink) stay attended with their true native RoPE positions.
+__device__ __forceinline__ void window_ids_ring_sink_emit(int32_t* __restrict__ st, int window, int sink_tokens,
+                                                          int floor_val, int32_t* __restrict__ ids_row) {
+    const int n_kv = st[1] > 0 ? st[1] : 0;
+    const int eff_sink = (sink_tokens > 0 && sink_tokens < window) ? sink_tokens : 0;
+    const int n_sink = n_kv < eff_sink ? n_kv : eff_sink;
+    const int w_roll = window > eff_sink ? (window - eff_sink) : 0;
+    const int roll_lo = n_kv > w_roll ? (n_kv - w_roll) : 0;
+    int roll_start = n_sink;
+    if (floor_val > roll_start) roll_start = floor_val;
+    if (roll_lo > roll_start) roll_start = roll_lo;
+    const int n_roll = n_kv > roll_start ? (n_kv - roll_start) : 0;
+    const int width = n_sink + n_roll;
+    for (int j = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; j < width;
+         j += (int) gridDim.x * (int) blockDim.x) {
+        ids_row[j] = (j < n_sink) ? j : (roll_start + (j - n_sink));
+    }
+    __syncthreads();
+    if (blockIdx.x == 0 && threadIdx.x == 0) st[3] = width;
+}
+
+__global__ void __launch_bounds__(256)
+window_ids_ring_sink_kernel(int32_t* __restrict__ steps, int window, int sink_tokens, int32_t* __restrict__ ids,
+                            long long stride, const volatile int32_t* floor_cell) {
+    const int q = (int) blockIdx.y;
+    const int fval = floor_cell != nullptr ? *floor_cell : 0;
+    window_ids_ring_sink_emit(steps + q * 4, window, sink_tokens, fval, ids + (long long) q * stride);
+}
+
+__global__ void __launch_bounds__(256)
+window_ids_ring_sink_batch_kernel(int32_t* __restrict__ steps, int window, int sink_tokens, int32_t* __restrict__ ids,
+                                  long long stride, const volatile int32_t* floors_per_row) {
+    const int q = (int) blockIdx.y;
+    const int fval = floors_per_row != nullptr ? floors_per_row[q] : 0;
+    window_ids_ring_sink_emit(steps + q * 4, window, sink_tokens, fval, ids + (long long) q * stride);
+}
+
+__global__ void __launch_bounds__(256)
+window_ids_ring_sink_pair_ctrl_kernel(int32_t* __restrict__ steps, int window, int sink_tokens,
+                                      int32_t* __restrict__ ids, long long stride, const volatile int32_t* floor0,
+                                      const PairChainCtrl* __restrict__ ctrl) {
+    const int q = (int) blockIdx.y;
+    const volatile int32_t* fl = (q == 0) ? floor0 : (const volatile int32_t*) ctrl->m_floor1;
+    const int fval = fl != nullptr ? *fl : 0;
+    window_ids_ring_sink_emit(steps + q * 4, window, sink_tokens, fval, ids + (long long) q * stride);
+}
+
+__global__ void __launch_bounds__(256)
+window_ids_ring_sink_quad_ctrl_kernel(int32_t* __restrict__ steps, int window, int sink_tokens,
+                                      int32_t* __restrict__ ids, long long stride,
+                                      const QuadChainCtrl* __restrict__ ctrl) {
+    const int q = (int) blockIdx.y;
+    const volatile int32_t* fl = (q < 4) ? (const volatile int32_t*) ctrl->m_floor[q] : nullptr;
+    const int fval = fl != nullptr ? *fl : 0;
+    window_ids_ring_sink_emit(steps + q * 4, window, sink_tokens, fval, ids + (long long) q * stride);
+}
+}  // namespace
+#endif
 
 __global__ void dc_save_rows_meta_kernel(const BatchStepMeta* __restrict__ meta,
                                          float* __restrict__ dc_qkv, float* __restrict__ dc_h,
@@ -3103,6 +3165,39 @@ void window_ids_floor_pair_ctrl(int32_t* steps, int window, int32_t* ids, int64_
         steps, window, ids, (long long) ids_stride, floor0, ctrl);
     check("window_ids_floor_pair_ctrl");
 }
+#ifdef STRATA_Q4_OPT
+void window_ids_ring_sink(int32_t* steps, int n, int window, int sink_tokens, int32_t* ids, int64_t ids_stride,
+                          const int32_t* floor_cell, void* stream) {
+    if (n <= 0) return;
+    window_ids_ring_sink_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(
+        steps, window, sink_tokens, ids, (long long) ids_stride, floor_cell);
+    check("window_ids_ring_sink");
+}
+
+void window_ids_ring_sink_batch(int32_t* steps, int n, int window, int sink_tokens, int32_t* ids, int64_t ids_stride,
+                                const int32_t* floors_per_row, void* stream) {
+    if (n <= 0) return;
+    window_ids_ring_sink_batch_kernel<<<dim3(8, (unsigned) n), 256, 0, (cudaStream_t) stream>>>(
+        steps, window, sink_tokens, ids, (long long) ids_stride, floors_per_row);
+    check("window_ids_ring_sink_batch");
+}
+
+void window_ids_ring_sink_pair_ctrl(int32_t* steps, int window, int sink_tokens, int32_t* ids, int64_t ids_stride,
+                                    const int32_t* floor0, const PairChainCtrl* ctrl, void* stream) {
+    if (!ctrl) return;
+    window_ids_ring_sink_pair_ctrl_kernel<<<dim3(8, 2u), 256, 0, (cudaStream_t) stream>>>(
+        steps, window, sink_tokens, ids, (long long) ids_stride, floor0, ctrl);
+    check("window_ids_ring_sink_pair_ctrl");
+}
+
+void window_ids_ring_sink_quad_ctrl(int32_t* steps, int n_slots, int window, int sink_tokens, int32_t* ids,
+                                    int64_t ids_stride, const QuadChainCtrl* ctrl, void* stream) {
+    if (n_slots <= 0 || !ctrl) return;
+    window_ids_ring_sink_quad_ctrl_kernel<<<dim3(8, (unsigned) n_slots), 256, 0, (cudaStream_t) stream>>>(
+        steps, window, sink_tokens, ids, (long long) ids_stride, ctrl);
+    check("window_ids_ring_sink_quad_ctrl");
+}
+#endif
 
 void gdn_conv_l2_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, const float* qkv, const float* conv_w,
                       float* h, int channels, int qk_heads, float eps, bool commit, int cap_S, int cap_runs,
