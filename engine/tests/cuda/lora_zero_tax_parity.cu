@@ -1,4 +1,4 @@
-// engine/tests/cuda/lora_zero_tax_parity.cu - Offline CUDA2 parity, graph-capture & memcheck test for W8-L1 Zero-Tax LoRA.
+// engine/tests/cuda/lora_zero_tax_parity.cu - Offline CUDA2 parity, graph-capture & memcheck test for Zero-Tax LoRA.
 // Covers:
 //   1. Static in-place GPU Q8_0 merge (STRATA_LORA_STATIC_MERGE_Q8=1) vs FP32 reference, BF16->Q8_0 zero-double-quant
 //      (attn_k/v), pointer idempotency, packed-Q8_0 skip guard, and has_sh_lora/has_kv_lora clearing.
@@ -7,6 +7,7 @@
 //      (loop_lora_a_pair_precompute + loop_lora_b_from_tmp), FP16 input (loop_lora_add_f16), odd tails & non-r32 rank,
 //      CUDA Graph capture + replay, and strict stage-sharding [lb, le).
 //   3. Legacy default (=0) byte-identical FP32 path verification.
+#include "strata/core/boot_weight_crc.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/loop_adapter.hpp"
@@ -28,6 +29,12 @@
 #include <vector>
 
 namespace {
+
+__global__ void flip_vram_bit_kernel(uint8_t* ptr, uint64_t byte_offset, uint8_t bit_mask) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        ptr[byte_offset] ^= bit_mask;
+    }
+}
 
 #define CHECK_CUDA(expr)                                                                                   \
     do {                                                                                                   \
@@ -252,6 +259,31 @@ void test_static_merge_q8(const std::filesystem::path& tmp_root) {
 
     strata::kernels::native_q8_0_packed_register(d_pk_q8, d_pk_q8, pk_in, pk_out);
 
+    // Register all weights in BootCrcTable (including chunked BF16 + >2 MiB multi-slice unmerged sibling)
+    // to verify STRATA_BOOT_WEIGHT_CRC=1 refreshes mutated Q8/BF16 entries while keeping unmerged weights protected.
+    int cur_dev = 0;
+    CHECK_CUDA(cudaGetDevice(&cur_dev));
+    const uint64_t big_unmerged_bytes = (4ULL << 20) + 12345ULL;  // > 2 MiB (3 BootCrc slices)
+    std::vector<uint8_t> h_unmerged(big_unmerged_bytes);
+    for (size_t i = 0; i < h_unmerged.size(); ++i) h_unmerged[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xffu);
+    void* d_unmerged = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_unmerged, big_unmerged_bytes));
+    CHECK_CUDA(cudaMemcpy(d_unmerged, h_unmerged.data(), big_unmerged_bytes, cudaMemcpyHostToDevice));
+
+    strata::core::boot_crc_clear_all();
+    strata::core::boot_crc_record(cur_dev, "dense", "blk.0.ffn_gate_shexp.weight", d_sh_q8, w_sh_q8_orig.size(), w_sh_q8_orig.data());
+    strata::core::boot_crc_record(cur_dev, "dense", "blk.0.attn_k.weight", d_kv_q8, w_kv_q8_orig.size(), w_kv_q8_orig.data());
+    // Split BF16 weight across two staging chunks just like weights.cpp:565
+    const size_t bf16_total_bytes = w_kv_bf16.size() * 2;
+    const size_t bf16_half = (bf16_total_bytes / 2) & ~7ULL;
+    strata::core::boot_crc_record(cur_dev, "wt", "blk.0.attn_k.weight", d_kv_bf16, bf16_half, w_kv_bf16.data());
+    strata::core::boot_crc_record(cur_dev, "wt", "blk.0.attn_k.weight",
+                                  static_cast<const uint8_t*>(d_kv_bf16) + bf16_half,
+                                  bf16_total_bytes - bf16_half,
+                                  reinterpret_cast<const uint8_t*>(w_kv_bf16.data()) + bf16_half);
+    strata::core::boot_crc_record(cur_dev, "dense", "blk.0.ffn_down_shexp.weight", d_pk_q8, w_pk_q8_orig.size(), w_pk_q8_orig.data());
+    strata::core::boot_crc_record(cur_dev, "dense", "blk.0.unmerged_big.weight", d_unmerged, big_unmerged_bytes, h_unmerged.data());
+
     std::vector<strata::kernels::LoraWeightTargetDesc> descs(3);
     descs[0] = {0, strata::kernels::LoopTarget::kShGate, d_sh_q8, w_sh_q8_orig.size(), nullptr, nullptr, in_dim, out_dim};
     descs[1] = {0, strata::kernels::LoopTarget::kQsaK,   d_kv_q8, w_kv_q8_orig.size(), d_kv_bf16, d_kv_bf16, in_dim, out_dim};
@@ -259,6 +291,35 @@ void test_static_merge_q8(const std::filesystem::path& tmp_root) {
 
     CHECK(strata::kernels::loop_lora_prepare_stage(0, 1, descs.data(), descs.size(), err),
           ("loop_lora_prepare_stage failed: " + err).c_str());
+
+    // Blocker #1 proof: boot_weight_crc_verify_all() MUST PASS after in-place Q8_0 + BF16 merge!
+    std::string crc_err;
+    CHECK(strata::core::boot_weight_crc_verify_all(crc_err),
+          ("boot_weight_crc_verify_all failed after static Q8 merge: " + crc_err).c_str());
+
+    // Prove unmerged >2 MiB sibling STILL fails closed on 1-bit flip
+    flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_unmerged), big_unmerged_bytes - 1, 0x08);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    std::string flip_err;
+    CHECK(!strata::core::boot_weight_crc_verify_all(flip_err), "unmerged sibling 1-bit flip was not caught!");
+    flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_unmerged), big_unmerged_bytes - 1, 0x08);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK(strata::core::boot_weight_crc_verify_all(crc_err), "boot_crc should pass after restoring unmerged sibling");
+
+    // Prove post-merge Q8_0 and chunked BF16 weights ALSO fail closed on subsequent 1-bit flips
+    flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_sh_q8), w_sh_q8_orig.size() - 1, 0x01);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK(!strata::core::boot_weight_crc_verify_all(flip_err), "post-merge Q8_0 1-bit flip was not caught!");
+    flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_sh_q8), w_sh_q8_orig.size() - 1, 0x01);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_kv_bf16), bf16_total_bytes - 3, 0x02);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK(!strata::core::boot_weight_crc_verify_all(flip_err), "post-merge BF16 chunk 1-bit flip was not caught!");
+    flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_kv_bf16), bf16_total_bytes - 3, 0x02);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK(strata::core::boot_weight_crc_verify_all(crc_err), "boot_crc should pass after restoring post-merge weights");
+    std::printf("  STRATA_BOOT_WEIGHT_CRC=1 post-merge PASS + unmerged/Q8/BF16 1-bit flip fail-closed PASS\n");
 
     // Check hook clearing: sh_gate and k_proj merged (cleared!), packed sh_down skipped (still online!)
     CHECK(!strata::kernels::loop_adapter().has_lora(0, 0, strata::kernels::LoopTarget::kShGate), "kShGate should be cleared");
@@ -316,11 +377,70 @@ void test_static_merge_q8(const std::filesystem::path& tmp_root) {
     CHECK(es_bf.nmse < 5e-5, "bf16_mut_data update NMSE too high");
 
     strata::kernels::native_q8_0_packed_unregister(d_pk_q8);
+    strata::core::boot_crc_clear_all();
+    CHECK_CUDA(cudaFree(d_unmerged));
     CHECK_CUDA(cudaFree(d_sh_q8));
     CHECK_CUDA(cudaFree(d_kv_q8));
     CHECK_CUDA(cudaFree(d_kv_bf16));
     CHECK_CUDA(cudaFree(d_pk_q8));
     strata::kernels::loop_adapter_free();
+
+    // Test 1B: Pre-merge VRAM corruption MUST fail closed BEFORE merge mutates/refreshes CRC!
+    {
+        void* d_corrupt = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_corrupt, w_sh_q8_orig.size()));
+        CHECK_CUDA(cudaMemcpy(d_corrupt, w_sh_q8_orig.data(), w_sh_q8_orig.size(), cudaMemcpyHostToDevice));
+        strata::core::boot_crc_clear_all();
+        strata::core::boot_crc_record(cur_dev, "dense", "blk.0.ffn_gate_shexp.weight", d_corrupt, w_sh_q8_orig.size(), w_sh_q8_orig.data());
+        flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_corrupt), 17, 0x10);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK(strata::kernels::loop_lora_load(dir.string() + ":0.75", geo, sum, err), ("pre-merge reload failed: " + err).c_str());
+        strata::kernels::LoraWeightTargetDesc d_bad{0, strata::kernels::LoopTarget::kShGate, d_corrupt, w_sh_q8_orig.size(), nullptr, nullptr, in_dim, out_dim};
+        std::string pre_err;
+        CHECK(!strata::kernels::loop_lora_prepare_stage(0, 1, &d_bad, 1, pre_err),
+              "pre-merge H2D VRAM bitflip was silently masked instead of failing closed!");
+        CHECK(pre_err.find("boot_weight_crc MISMATCH") != std::string::npos,
+              ("unexpected pre-merge error: " + pre_err).c_str());
+        strata::core::boot_crc_clear_all();
+        CHECK_CUDA(cudaFree(d_corrupt));
+        strata::kernels::loop_adapter_free();
+        std::printf("  Pre-merge H2D bitflip fail-closed PASS (%s)\n", pre_err.c_str());
+    }
+
+    // Test 1C (Blocker #2): CLI order — lazy lora() lookup BEFORE loop_lora_prepare_stage() MUST NOT skip static Q8 merge!
+    {
+        void* d_cli_q8 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_cli_q8, w_sh_q8_orig.size()));
+        CHECK_CUDA(cudaMemcpy(d_cli_q8, w_sh_q8_orig.data(), w_sh_q8_orig.size(), cudaMemcpyHostToDevice));
+        strata::core::boot_crc_clear_all();
+        strata::core::boot_crc_record(cur_dev, "dense", "blk.0.ffn_gate_shexp.weight", d_cli_q8, w_sh_q8_orig.size(), w_sh_q8_orig.data());
+        CHECK(strata::kernels::loop_lora_load(dir.string() + ":0.75", geo, sum, err), ("cli reload failed: " + err).c_str());
+
+        // Simulate CLI prefill.run() calling loop_adapter().lora() before Verifier::init()!
+        CHECK(strata::kernels::loop_adapter().lora(0, 0, strata::kernels::LoopTarget::kShGate) != nullptr,
+              "lazy CLI prefill lookup should return valid online hook before Verifier::init()");
+
+        strata::kernels::LoraWeightTargetDesc d_cli{0, strata::kernels::LoopTarget::kShGate, d_cli_q8, w_sh_q8_orig.size(), nullptr, nullptr, in_dim, out_dim};
+        CHECK(strata::kernels::loop_lora_prepare_stage(0, 1, &d_cli, 1, err),
+              ("CLI post-lazy prepare_stage failed: " + err).c_str());
+        CHECK(!strata::kernels::loop_adapter().has_lora(0, 0, strata::kernels::LoopTarget::kShGate),
+              "CLI post-lazy prepare_stage skipped static Q8 merge (hook still online!)");
+
+        std::vector<uint8_t> cli_q8_after(w_sh_q8_orig.size());
+        CHECK_CUDA(cudaMemcpy(cli_q8_after.data(), d_cli_q8, cli_q8_after.size(), cudaMemcpyDeviceToHost));
+        const auto cli_got = dequantize_q8_0_cpu(cli_q8_after);
+        const auto cli_es = compare_vecs(ref_sh, cli_got, out_dim, in_dim, in_dim);
+        CHECK(cli_es.nmse < 2e-4, "CLI post-lazy merged Q8_0 weight mismatch!");
+        std::string cli_crc_err;
+        CHECK(strata::core::boot_weight_crc_verify_all(cli_crc_err),
+              ("CLI post-lazy boot_crc failed: " + cli_crc_err).c_str());
+
+        strata::core::boot_crc_clear_all();
+        CHECK_CUDA(cudaFree(d_cli_q8));
+        strata::kernels::loop_adapter_free();
+        std::printf("  CLI lazy-before-prepare static Q8 merge PASS (NMSE=%.3e + boot_crc PASS)\n", cli_es.nmse);
+    }
+
     std::printf("  [PASS TEST 1]\n");
 }
 
@@ -599,7 +719,164 @@ void test_online_bf16_and_legacy(const std::filesystem::path& tmp_root) {
 
 }  // namespace
 
+void test_split_same_two_stages(const std::filesystem::path& tmp_root) {
+    std::printf("[TEST 4] Multi-stage-per-GPU (--split-same): [20,40) then [0,20) union + zero wipe + per-stage online check...\n");
+    std::mt19937 rng(2026);
+    const int n_layers = 40;
+    const int in_dim = 256;
+    const int out_dim = 128;
+    const int rank = 32;
+    const float alpha = 32.0f;
+
+    const auto a_l0_qkv  = rand_vec((size_t) rank * in_dim, rng, 0.08f);
+    const auto b_l0_qkv  = rand_vec((size_t) out_dim * rank, rng, 0.08f);
+    const auto a_l19_qkv = rand_vec((size_t) rank * in_dim, rng, 0.08f);
+    const auto b_l19_qkv = rand_vec((size_t) out_dim * rank, rng, 0.08f);
+    const auto a_l20_qkv = rand_vec((size_t) rank * in_dim, rng, 0.08f);
+    const auto b_l20_qkv = rand_vec((size_t) out_dim * rank, rng, 0.08f);
+    const auto a_l39_qkv = rand_vec((size_t) rank * in_dim, rng, 0.08f);
+    const auto b_l39_qkv = rand_vec((size_t) out_dim * rank, rng, 0.08f);
+    const auto a_l0_sh   = rand_vec((size_t) rank * in_dim, rng, 0.06f);
+    const auto b_l0_sh   = rand_vec((size_t) out_dim * rank, rng, 0.06f);
+    const auto a_l20_sh  = rand_vec((size_t) rank * in_dim, rng, 0.06f);
+    const auto b_l20_sh  = rand_vec((size_t) out_dim * rank, rng, 0.06f);
+
+    // Part A: both [20,40) and [0,20) have both merged Q8 hooks and unmerged online hooks
+    const auto dir_a = tmp_root / "lora_split_same_a";
+    write_safetensors_dir(dir_a, rank, alpha, {
+        {"base_model.model.model.layers.0.linear_attn.in_proj_qkv.lora_A.weight",  {rank, in_dim}, a_l0_qkv},
+        {"base_model.model.model.layers.0.linear_attn.in_proj_qkv.lora_B.weight",  {out_dim, rank}, b_l0_qkv},
+        {"base_model.model.model.layers.0.mlp.shared_expert.gate_proj.lora_A.weight", {rank, in_dim}, a_l0_sh},
+        {"base_model.model.model.layers.0.mlp.shared_expert.gate_proj.lora_B.weight", {out_dim, rank}, b_l0_sh},
+        {"base_model.model.model.layers.19.linear_attn.in_proj_qkv.lora_A.weight", {rank, in_dim}, a_l19_qkv},
+        {"base_model.model.model.layers.19.linear_attn.in_proj_qkv.lora_B.weight", {out_dim, rank}, b_l19_qkv},
+        {"base_model.model.model.layers.20.linear_attn.in_proj_qkv.lora_A.weight", {rank, in_dim}, a_l20_qkv},
+        {"base_model.model.model.layers.20.linear_attn.in_proj_qkv.lora_B.weight", {out_dim, rank}, b_l20_qkv},
+        {"base_model.model.model.layers.20.mlp.shared_expert.gate_proj.lora_A.weight", {rank, in_dim}, a_l20_sh},
+        {"base_model.model.model.layers.20.mlp.shared_expert.gate_proj.lora_B.weight", {out_dim, rank}, b_l20_sh},
+        {"base_model.model.model.layers.39.linear_attn.in_proj_qkv.lora_A.weight", {rank, in_dim}, a_l39_qkv},
+        {"base_model.model.model.layers.39.linear_attn.in_proj_qkv.lora_B.weight", {out_dim, rank}, b_l39_qkv},
+    });
+
+    const auto w0_q8_orig  = quantize_q8_0_cpu(rand_vec((size_t) out_dim * in_dim, rng, 0.5f));
+    const auto w20_q8_orig = quantize_q8_0_cpu(rand_vec((size_t) out_dim * in_dim, rng, 0.5f));
+    void *d_w0 = nullptr, *d_w20 = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_w0, w0_q8_orig.size()));
+    CHECK_CUDA(cudaMalloc(&d_w20, w20_q8_orig.size()));
+    CHECK_CUDA(cudaMemcpy(d_w0, w0_q8_orig.data(), w0_q8_orig.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_w20, w20_q8_orig.data(), w20_q8_orig.size(), cudaMemcpyHostToDevice));
+
+    int cur_dev = 0;
+    CHECK_CUDA(cudaGetDevice(&cur_dev));
+    strata::core::boot_crc_clear_all();
+    strata::core::boot_crc_record(cur_dev, "dense", "blk.0.ffn_gate_shexp.weight", d_w0, w0_q8_orig.size(), w0_q8_orig.data());
+    strata::core::boot_crc_record(cur_dev, "dense", "blk.20.ffn_gate_shexp.weight", d_w20, w20_q8_orig.size(), w20_q8_orig.data());
+
+    setenv("STRATA_LORA_STATIC_MERGE_Q8", "1", 1);
+    setenv("STRATA_LORA_FAST_BF16", "1", 1);
+    strata::kernels::LoraGeometrySpec geo;
+    geo.n_layers = n_layers; geo.n_embd = in_dim; geo.hc = 4; geo.validate_geometry = false;
+    std::string sum, err;
+    CHECK(strata::kernels::loop_lora_load(dir_a.string(), geo, sum, err), ("split-same load failed: " + err).c_str());
+
+    // Step 1: Prepare upper stage [20, 40) first (exactly as generate.cpp:16887 ver_same.init() does!)
+    strata::kernels::LoraWeightTargetDesc d20{20, strata::kernels::LoopTarget::kShGate, d_w20, w20_q8_orig.size(), nullptr, nullptr, in_dim, out_dim};
+    CHECK(strata::kernels::loop_lora_prepare_stage(20, 40, &d20, 1, err), ("prepare [20,40) failed: " + err).c_str());
+    CHECK(!strata::kernels::loop_adapter().has_lora(0, 20, strata::kernels::LoopTarget::kShGate), "l20 kShGate should be merged");
+    CHECK(strata::kernels::loop_adapter().has_lora(0, 20, strata::kernels::LoopTarget::kGdnQkv), "l20 online hook missing");
+    CHECK(strata::kernels::loop_adapter().has_lora(0, 39, strata::kernels::LoopTarget::kGdnQkv), "l39 online hook missing");
+    CHECK(!strata::kernels::loop_adapter().has_lora(0, 0, strata::kernels::LoopTarget::kGdnQkv), "l0 should not be uploaded yet");
+    CHECK(!strata::kernels::loop_adapter().has_lora(0, 19, strata::kernels::LoopTarget::kGdnQkv), "l19 should not be uploaded yet");
+
+    std::vector<uint8_t> w20_after_s1(w20_q8_orig.size());
+    CHECK_CUDA(cudaMemcpy(w20_after_s1.data(), d_w20, w20_after_s1.size(), cudaMemcpyDeviceToHost));
+
+    // Step 2: Prepare lower stage [0, 20) second on the SAME GPU (generate.cpp:17001 ver.init()!)
+    strata::kernels::LoraWeightTargetDesc d0{0, strata::kernels::LoopTarget::kShGate, d_w0, w0_q8_orig.size(), nullptr, nullptr, in_dim, out_dim};
+    CHECK(strata::kernels::loop_lora_prepare_stage(0, 20, &d0, 1, err), ("prepare [0,20) failed: " + err).c_str());
+
+    // Assert ZERO WIPE: all 4 online hooks (0, 19, 20, 39) exist simultaneously, and both Q8 hooks (0, 20) are merged!
+    CHECK(!strata::kernels::loop_adapter().has_lora(0, 0, strata::kernels::LoopTarget::kShGate), "l0 kShGate should be merged");
+    CHECK(!strata::kernels::loop_adapter().has_lora(0, 20, strata::kernels::LoopTarget::kShGate), "l20 kShGate must stay merged");
+    CHECK(strata::kernels::loop_adapter().has_lora(0, 0, strata::kernels::LoopTarget::kGdnQkv), "l0 online hook missing");
+    CHECK(strata::kernels::loop_adapter().has_lora(0, 19, strata::kernels::LoopTarget::kGdnQkv), "l19 online hook missing");
+    CHECK(strata::kernels::loop_adapter().has_lora(0, 20, strata::kernels::LoopTarget::kGdnQkv), "l20 online hook WIPED by [0,20)!");
+    CHECK(strata::kernels::loop_adapter().has_lora(0, 39, strata::kernels::LoopTarget::kGdnQkv), "l39 online hook WIPED by [0,20)!");
+
+    // Idempotency check on both stages
+    CHECK(strata::kernels::loop_lora_prepare_stage(20, 40, &d20, 1, err), "repeat prepare [20,40) failed");
+    CHECK(strata::kernels::loop_lora_prepare_stage(0, 20, &d0, 1, err), "repeat prepare [0,20) failed");
+    std::vector<uint8_t> w20_after_s2(w20_q8_orig.size());
+    CHECK_CUDA(cudaMemcpy(w20_after_s2.data(), d_w20, w20_after_s2.size(), cudaMemcpyDeviceToHost));
+    CHECK(w20_after_s1 == w20_after_s2, "l20 Q8 weight mutated on repeat prepare!");
+
+    std::string crc_err;
+    CHECK(strata::core::boot_weight_crc_verify_all(crc_err), ("split-same boot_crc failed: " + crc_err).c_str());
+
+    // Execute loop_lora_add on BOTH stages (l=0, 19, 20, 39) and verify exact numerical parity!
+    const int M = 12;
+    const auto h_x = rand_vec((size_t) M * in_dim, rng, 1.0f);
+    const auto h_y0 = rand_vec((size_t) M * out_dim, rng, 0.5f);
+    float *d_x = nullptr, *d_y = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_y, h_y0.size() * sizeof(float)));
+    CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    cudaStream_t stream = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&stream));
+
+    struct StageCheck { int layer; const std::vector<float>* a; const std::vector<float>* b; };
+    const StageCheck checks[4] = {
+        {0, &a_l0_qkv, &b_l0_qkv},
+        {19, &a_l19_qkv, &b_l19_qkv},
+        {20, &a_l20_qkv, &b_l20_qkv},
+        {39, &a_l39_qkv, &b_l39_qkv},
+    };
+    double worst_nmse = 0.0;
+    for (const auto& sc : checks) {
+        CHECK_CUDA(cudaMemcpyAsync(d_y, h_y0.data(), h_y0.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        strata::kernels::loop_lora_add(d_x, in_dim, d_y, out_dim, 0, sc.layer, strata::kernels::LoopTarget::kGdnQkv, M, stream);
+        std::vector<float> got(h_y0.size());
+        CHECK_CUDA(cudaMemcpyAsync(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        auto ref = h_y0;
+        cpu_lora_ref(h_x, in_dim, *sc.a, *sc.b, 1.0f, ref, out_dim, M, in_dim, out_dim, rank);
+        const auto es = compare_vecs(ref, got, M, out_dim, out_dim);
+        worst_nmse = std::max(worst_nmse, es.nmse);
+        CHECK(es.nmse < 5e-5, ("split-same parity failed at layer " + std::to_string(sc.layer)).c_str());
+    }
+    strata::kernels::loop_adapter_free();
+
+    // Part B: Asymmetric online hooks ([0,20) all merged -> 0 online hooks; [20,40) has online hooks)
+    const auto dir_b = tmp_root / "lora_split_same_b";
+    write_safetensors_dir(dir_b, rank, alpha, {
+        {"base_model.model.model.layers.0.mlp.shared_expert.gate_proj.lora_A.weight", {rank, in_dim}, a_l0_sh},
+        {"base_model.model.model.layers.0.mlp.shared_expert.gate_proj.lora_B.weight", {out_dim, rank}, b_l0_sh},
+        {"base_model.model.model.layers.20.linear_attn.in_proj_qkv.lora_A.weight", {rank, in_dim}, a_l20_qkv},
+        {"base_model.model.model.layers.20.linear_attn.in_proj_qkv.lora_B.weight", {out_dim, rank}, b_l20_qkv},
+    });
+    strata::core::boot_crc_clear_all();
+    CHECK_CUDA(cudaMemcpy(d_w0, w0_q8_orig.data(), w0_q8_orig.size(), cudaMemcpyHostToDevice));
+    CHECK(strata::kernels::loop_lora_load(dir_b.string(), geo, sum, err), ("split-same B load failed: " + err).c_str());
+    CHECK(strata::kernels::loop_lora_prepare_stage(20, 40, nullptr, 0, err), "split-same B prepare [20,40) failed");
+    CHECK(strata::kernels::loop_lora_prepare_stage(0, 20, &d0, 1, err), "split-same B prepare [0,20) failed");
+    CHECK(!strata::kernels::loop_lora_stage_has_online_hooks(0, 20), "[0,20) has 0 online hooks after merge");
+    CHECK(strata::kernels::loop_lora_stage_has_online_hooks(20, 40), "[20,40) must still report online hooks");
+
+    strata::kernels::loop_adapter_free();
+    strata::core::boot_crc_clear_all();
+    CHECK_CUDA(cudaStreamDestroy(stream));
+    CHECK_CUDA(cudaFree(d_x));
+    CHECK_CUDA(cudaFree(d_y));
+    CHECK_CUDA(cudaFree(d_w0));
+    CHECK_CUDA(cudaFree(d_w20));
+    std::printf("  [20,40) then [0,20) union PASS (worst_nmse=%.3e, 0 wipes, per-stage online_hooks exact)\n", worst_nmse);
+    std::printf("  [PASS TEST 4]\n");
+}
+
 int main() {
+    // Enable STRATA_BOOT_WEIGHT_CRC before the first boot_weight_crc_enabled() static init
+    setenv("STRATA_BOOT_WEIGHT_CRC", "1", 1);
+
     int dev = 0;
     CHECK_CUDA(cudaGetDevice(&dev));
     cudaDeviceProp prop{};
@@ -610,6 +887,7 @@ int main() {
     std::filesystem::remove_all(tmp_root);
     test_static_merge_q8(tmp_root);
     test_online_bf16_and_legacy(tmp_root);
+    test_split_same_two_stages(tmp_root);
     std::filesystem::remove_all(tmp_root);
     std::printf("ALL LORA ZERO-TAX PARITY TESTS PASSED!\n");
     return 0;
