@@ -81,6 +81,80 @@ BootCrcTable& global_table() {
     return tbl;
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+bool boot_crc_hash_device_entries(int dev, const std::vector<BootCrcEntry>& matched,
+                                  std::vector<uint64_t>& h_got, std::string& err) {
+    h_got.clear();
+    if (matched.empty()) return true;
+    if (dev < 0) {
+        err = "boot_weight_crc: invalid CUDA device index (" + std::to_string(dev) + ")";
+        return false;
+    }
+    const OnDevice on_dev(dev);
+    int cur_dev = -1;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev) {
+        (void) cudaGetLastError();
+        err = "boot_weight_crc: cannot select CUDA" + std::to_string(dev);
+        return false;
+    }
+
+    const size_t n = matched.size();
+    std::vector<BootCrcDevDesc> h_descs(n);
+    h_got.assign(n, 0);
+    for (size_t k = 0; k < n; ++k) {
+        h_descs[k].ptr = static_cast<const uint8_t*>(matched[k].dev_ptr);
+        h_descs[k].bytes = matched[k].bytes;
+    }
+
+    cudaStream_t stream = nullptr;
+    void* dev_buf = nullptr;
+    auto cleanup = [&]() {
+        if (dev_buf) (void) cudaFree(dev_buf);
+        if (stream) (void) cudaStreamDestroy(stream);
+    };
+
+    cudaError_t st = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (st != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("boot_weight_crc: CUDA") + std::to_string(dev) + " stream create: " + cudaGetErrorString(st);
+        cleanup();
+        return false;
+    }
+
+    const size_t desc_bytes = n * sizeof(BootCrcDevDesc);
+    const size_t out_bytes = n * sizeof(uint64_t);
+    st = cudaMalloc(&dev_buf, desc_bytes + out_bytes);
+    if (st != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("boot_weight_crc: CUDA") + std::to_string(dev) + " alloc failed: " + cudaGetErrorString(st);
+        cleanup();
+        return false;
+    }
+    auto* d_descs = static_cast<BootCrcDevDesc*>(dev_buf);
+    auto* d_out = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(dev_buf) + desc_bytes);
+
+    st = cudaMemcpyAsync(d_descs, h_descs.data(), desc_bytes, cudaMemcpyHostToDevice, stream);
+    if (st == cudaSuccess) {
+        boot_crc_verify_kernel<<<(unsigned) n, 256, 0, stream>>>(d_descs, d_out);
+        st = cudaPeekAtLastError();
+    }
+    if (st == cudaSuccess) {
+        st = cudaMemcpyAsync(h_got.data(), d_out, out_bytes, cudaMemcpyDeviceToHost, stream);
+    }
+    if (st == cudaSuccess) {
+        st = cudaStreamSynchronize(stream);
+    }
+    cleanup();
+
+    if (st != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("boot_weight_crc: CUDA") + std::to_string(dev) + " hash failed: " + cudaGetErrorString(st);
+        return false;
+    }
+    return true;
+}
+#endif
+
 }  // namespace
 
 bool boot_weight_crc_enabled() {
@@ -243,5 +317,39 @@ bool boot_weight_crc_verify_all(std::string& err) {
                  by_dev.size(), by_dev.size(), (double) total_bytes / 1073741824.0, entries.size(), elapsed_ms);
     return true;
 }
+
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+bool boot_crc_verify_device_ranges(int dev, const BootCrcDeviceRange* ranges, size_t n_ranges, std::string& err) {
+    const std::vector<BootCrcEntry> matched = global_table().matching_entries(dev, ranges, n_ranges);
+    if (matched.empty()) return true;
+    std::vector<uint64_t> h_got;
+    if (!boot_crc_hash_device_entries(dev, matched, h_got, err)) return false;
+    for (size_t k = 0; k < matched.size(); ++k) {
+        const BootCrcEntry& e = matched[k];
+        if (h_got[k] != e.expected) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "(pre-merge CUDA%d %s:%s bytes=%" PRIu64 " expected=0x%016" PRIx64 " got=0x%016" PRIx64 ")",
+                          e.dev, e.kind, e.tag, e.bytes, e.expected, h_got[k]);
+            err = std::string("boot_weight_crc MISMATCH ") + buf;
+            std::fprintf(stderr, "strata generate: STRATA_BOOT_WEIGHT_CRC=1 FAIL %s\n", buf);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool boot_crc_refresh_device_ranges(int dev, const BootCrcDeviceRange* ranges, size_t n_ranges, std::string& err) {
+    std::vector<BootCrcEntry> matched = global_table().matching_entries(dev, ranges, n_ranges);
+    if (matched.empty()) return true;
+    std::vector<uint64_t> h_got;
+    if (!boot_crc_hash_device_entries(dev, matched, h_got, err)) return false;
+    for (size_t k = 0; k < matched.size(); ++k) {
+        matched[k].expected = h_got[k];
+    }
+    global_table().update_expected_by_key(dev, matched);
+    return true;
+}
+#endif
 
 }  // namespace strata::core
