@@ -349,13 +349,15 @@ private:
                 if (!conv_no_mlock) {
                     ::munlock(p, n * sizeof(T));
                 }
-                static const bool madv_dontneed = [] {
-                    const char* v = std::getenv("STRATA_CONV_MADV_DONTNEED");
-                    return v != nullptr && v[0] == '1';
-                }();
-                if (madv_dontneed) {
-                    ::madvise(p, n * sizeof(T), MADV_DONTNEED);
-                }
+                // NEVER call madvise(MADV_DONTNEED) on p here:
+                // - Allocations < SegmentPool::min_alloc (512 KiB) come from ::operator new (jemalloc slabs / glibc
+                //   heap) shared with libcuda.so.1 and the rest of the process. On Linux, MADV_DONTNEED succeeds on
+                //   any 4 KiB-aligned slab slot and rounds length UP to PAGE_SIZE, silently zero-wiping live
+                //   neighboring objects on the same page (including CUDA stream semaphores -> Xid 31 HUBCLIENT_FE
+                //   FAULT_PDE @ 0x0 + SIGSEGV inside cuStreamSynchronize, and glibc chunk headers -> SIGABRT).
+                // - Allocations >= 512 KiB from SegmentPool are managed by SegmentPool::shrink(), which already
+                //   issues MADV_DONTNEED strictly on 256 KiB granules under mu_ when state==kFreeWarm and io_pins==0.
+                // - Heap page return belongs exclusively to the allocator (STRATA_CONV_JEMALLOC_PURGE=1).
             }
 #endif
             conversation_buffer_detail::segment_free(p, n * sizeof(T));

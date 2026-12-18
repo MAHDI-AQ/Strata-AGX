@@ -1071,6 +1071,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
         ENVIRONMENT "STRATA_QWEN4_GDN_PINGPONG=1;STRATA_QWEN4_INGRAPH_ZERO_EPOCH=1;STRATA_THREAD_LOCAL_CUDA_DEV=1;STRATA_VERIFY_TLS_DEV=1"
         SKIP_RETURN_CODE 77 TIMEOUT 180)
     endif()
+    if(STRATA_GEOMETRY STREQUAL "q4_lite" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/xid31_gdn_ckpt_madv_test.cu")
+      add_executable(xid31_gdn_ckpt_madv_test tests/cuda/xid31_gdn_ckpt_madv_test.cu)
+      target_link_libraries(xid31_gdn_ckpt_madv_test PRIVATE strata_engine ${_strata_gpu_runtime_target})
+      add_test(NAME xid31_gdn_ckpt_madv_test COMMAND xid31_gdn_ckpt_madv_test)
+      set_tests_properties(xid31_gdn_ckpt_madv_test PROPERTIES
+        ENVIRONMENT "STRATA_CONV_MADV_DONTNEED=1;STRATA_CONV_NO_MLOCK=1;STRATA_QWEN4_GDN_PINGPONG=1;STRATA_CKPT_ASYNC=0;STRATA_ZERO_COPY_CKPT=1;STRATA_PARK_ASYNC=1;STRATA_PARK_STAGE_POOL=1;STRATA_THREAD_LOCAL_CUDA_DEV=1;STRATA_VERIFY_TLS_DEV=1"
+        SKIP_RETURN_CODE 77 TIMEOUT 180 LABELS "cuda;sanitizer")
+    endif()
 
     add_executable(handoff_fp8_parity tests/cuda/handoff_fp8_parity.cu)
     target_link_libraries(handoff_fp8_parity PRIVATE strata_prefill)
