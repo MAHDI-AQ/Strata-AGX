@@ -721,6 +721,100 @@ inline bool ple_gather_pool_enabled() {
     const char* v = std::getenv("STRATA_PLE_GATHER_POOL");
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 }
+
+/// Opt-in (STRATA_PF_GR_FUSED_UPMIX=1, default 0): wire CUDA gr_down_silu and L2-strip-mined
+/// FP32 gr_write_norm_rs_fused_upmix across intra-GPU prefill sub-layer transitions (KL = 0.0).
+inline bool pf_gr_fused_upmix_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_PF_GR_FUSED_UPMIX");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_PF_TAIL_FUSE=1, default 0): keep final <2048-token remainder after a
+/// turn checkpoint boundary inside the same PP4 sp.run() pipeline pass while capturing the
+/// anchor asynchronously in-stream (zero PP4 drain, KL = 0.0).
+inline bool qwen4_pf_tail_fuse_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_PF_TAIL_FUSE");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_PF_ACTIVE_1K_KV_MIN=N|auto, default 0): depth-gate the active-decode
+/// 1024-token prefill micro-chunk downshift so kv < threshold keeps 2048-token chunks while
+/// 1-tile MoE preemption protects ITL. "auto" resolves to 65536 on sm_89/4-stage and 32768 on sm_86/2-stage.
+inline int64_t qwen4_pf_active_1k_kv_min(int stage_count = 0, int cc_major = 0, int cc_minor = 0) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    (void) stage_count; (void) cc_major; (void) cc_minor;
+    return 0;
+#else
+    if (!q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_QWEN4_PF_ACTIVE_1K_KV_MIN");
+    if (!v || !*v) return 0;
+    if ((v[0] == 'a' || v[0] == 'A') && (v[1] == 'u' || v[1] == 'U') &&
+        (v[2] == 't' || v[2] == 'T') && (v[3] == 'o' || v[3] == 'O') && v[4] == '\0') {
+        if (cc_major == 8 && cc_minor == 6) return int64_t(32768);
+        if (stage_count > 0 && stage_count <= 2) return int64_t(32768);
+        return int64_t(65536);
+    }
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed <= 0) return 0;
+    return static_cast<int64_t>(parsed);
+#endif
+}
+
+/// Opt-in (STRATA_ZERO_COPY_CKPT=1, default 0): immutable shared_ptr<const ConvCheckpointPayload>
+/// with custom pool-recycling deleter so slot/BYIELD/gave_back/ConversationCache checkpoint sharing
+/// bumps an atomic refcount instead of memcpy'ing 62.8 MiB GDN blobs.
+inline bool zero_copy_ckpt_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_ZERO_COPY_CKPT");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_ZERO_COPY_BYIELD=1, default 0): zero-copy SharedKvPool page-table transfer and
+/// immutable checkpoint handle transfer on BYIELD with partial tail-page COW isolation and stream event fence.
+inline bool zero_copy_byield_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_ZERO_COPY_BYIELD");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_PARK_SLOT_ASYNC=1, default 0): stage slot GDN + delta QSA [base_dedup_len..n_tok) +
+/// compact MTP into a pre-allocated pinned staging ring on stage copy streams, run host assembly and
+/// eviction asynchronously on park_worker, and expose an inflight_parks_ read-through map.
+inline bool park_slot_async_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_PARK_SLOT_ASYNC");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_MERKLE_CURSOR=1, default 0): 33 us AVX2 exact MerkleCursor prefix/fork detection
+/// (zero CRC32 collision risk), prompt-tail 2K-floor Tier-0 anchor capture, and safe BADMIT turn_k
+/// GDN/QSA/MTP checkpoint rewind.
+inline bool merkle_cursor_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_MERKLE_CURSOR");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
 #endif
 
 }  // namespace strata::core

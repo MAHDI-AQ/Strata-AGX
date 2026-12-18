@@ -328,4 +328,20 @@ bool qsa_prompt_attn_q4_r9700(const float* q, const strata::kernels::QsaAttnPool
                               const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
                               void* scratch_attn, void* stream);
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+/// Opt-in (STRATA_PF_GR_FUSED_UPMIX=1, default 0): L2-strip-mined FP32 producer-consumer fusion
+/// of gr_write_norm_rs_tok_vec128 -> gr_down_silu_cuda -> gr_upmix_cuda_f32_vec128 (KL == 0.0).
+bool gr_write_norm_rs_fused_upmix(
+    float* R, const float* bo,
+    const void* Dm, const int32_t* slot, const float* moe_w, const float* shared, const float* sg,
+    bool fuse_combine, bool dm16,
+    const float* inj, int64_t inj_ld,
+    const float* w_norm_next, const uint16_t* w_inj_next,
+    const uint16_t* w_down_next, const uint16_t* w_up_next,
+    float eps, float* rs, uint16_t* xn16_scratch, int64_t ldx,
+    uint16_t* lo16_scratch, float* inj_next_out,
+    float* mixed, uint16_t* mixed16, uint16_t* mixed_h,
+    int64_t T, void* stream, bool write_full_xn16);
+#endif
+
 }  // namespace strata::prefill

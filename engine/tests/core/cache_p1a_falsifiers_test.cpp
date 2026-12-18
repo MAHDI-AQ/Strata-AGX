@@ -195,6 +195,7 @@ void test_f2_gdn_32_bounce() {
 // ============================================================================
 void test_f5_segpool_iopins_and_delta_v2(const std::filesystem::path& scratch_dir) {
     // 1. SegPool V2 LinuxSegmentPoolOs(true) MADV_NOHUGEPAGE reserve/release smoke
+#if defined(__linux__)
     {
         LinuxSegmentPoolOs os_v2(true);
         check(os_v2.uses_nohugepage(), "F5: SegPool V2 OS layer uses MADV_NOHUGEPAGE");
@@ -206,6 +207,7 @@ void test_f5_segpool_iopins_and_delta_v2(const std::filesystem::path& scratch_di
         check(real_pool.deallocate(p, size_t(2) << 20), "F5: deallocate 2 MiB");
         check(real_pool.shrink(size_t(2) << 20) >= (size_t(2) << 20), "F5: shrink unpinned extent succeeds");
     }
+#endif
 
     // 2. Concurrent io_pins FSM chaos test: MADV_DONTNEED MUST NEVER fire while io_pins > 0!
     {
@@ -418,6 +420,9 @@ void test_flat_ring_tbw_and_upstream_fixes() {
 
     // 2. TbwWriteGovernor (150 GB/day soft / 300 GB/day hard)
     TbwWriteGovernor tbw;
+#ifdef STRATA_Q4_OPT
+    tbw.set_force_ram_only_path("");
+#endif
     constexpr uint64_t GB = 1000ULL * 1000ULL * 1000ULL;
     const uint64_t t0 = 100000;
     check(tbw.regime(t0) == TbwWriteGovernor::Regime::Green, "TBW starts Green");
