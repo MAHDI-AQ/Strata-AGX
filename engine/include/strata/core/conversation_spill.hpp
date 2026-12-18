@@ -1522,6 +1522,27 @@ struct DeltaSessionState {
 };
 
 inline void serialize_checkpoint_meta_and_state(const ConversationCheckpoint& c, bool include_gdn, std::vector<uint8_t>& out) {
+#ifdef STRATA_Q4_OPT
+    const auto& c_ids = c.ids_view();
+    const auto& c_imgs = c.imgs_view();
+    const auto& c_gdn = c.gdn_view();
+    const auto& c_ple = c.ple_view();
+    const auto& c_tails = c.tails_view();
+    const auto& c_dead = c.dead_view();
+    const auto& c_bpos = c.block_pos_view();
+    append_u64(out, c_ids.size());
+    if (!c_ids.empty()) {
+        const size_t at = out.size(); out.resize(at + c_ids.size() * sizeof(int32_t));
+        std::memcpy(out.data() + at, c_ids.data(), c_ids.size() * sizeof(int32_t));
+    }
+    append_u64(out, c_imgs.size());
+    for (const auto& im : c_imgs) { append_i64(out, im.start); append_u64(out, im.hash); }
+    append_bytes(out, include_gdn ? c_gdn.data() : nullptr, include_gdn ? c_gdn.size() : 0);
+    append_bytes(out, c_ple.data(), c_ple.size());
+    append_bytes(out, c_tails.data(), c_tails.size());
+    append_bytes(out, c_dead.data(), c_dead.size());
+    append_bytes(out, c_bpos.data(), c_bpos.size());
+#else
     append_u64(out, c.ids.size());
     if (!c.ids.empty()) {
         const size_t at = out.size(); out.resize(at + c.ids.size() * sizeof(int32_t));
@@ -1534,6 +1555,7 @@ inline void serialize_checkpoint_meta_and_state(const ConversationCheckpoint& c,
     append_bytes(out, c.tails.data(), c.tails.size());
     append_bytes(out, c.dead.data(), c.dead.size());
     append_bytes(out, c.block_pos.data(), c.block_pos.size());
+#endif
     append_u64(out, c.used);
 }
 
@@ -1720,6 +1742,30 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
         append_u32(idx_tail, static_cast<uint32_t>(sc.checkpoints.size()));
         for (const auto& cp : sc.checkpoints) {
             // Compress checkpoint GDN too when enabled
+#ifdef STRATA_Q4_OPT
+            if (cp.is_shared()) {
+                const auto& cg_src = cp.gdn_view();
+                if (!cg_src.empty()) {
+                    std::vector<uint8_t> cg;
+                    GdnCompressMode cm = GdnCompressMode::None;
+                    if (compress_gdn_bytes(sc, cg_src, req_mode, false, shash, next_seq, 0, 0, cg, cm, err)) {
+                        ConversationCheckpoint ctmp;
+                        ctmp.ids = cp.ids_view();
+                        ctmp.imgs = cp.imgs_view();
+                        ctmp.gdn = std::move(cg);
+                        ctmp.ple = cp.ple_view();
+                        ctmp.tails = cp.tails_view();
+                        ctmp.dead = cp.dead_view();
+                        ctmp.block_pos = cp.block_pos_view();
+                        ctmp.used = cp.used;
+                        serialize_checkpoint_meta_and_state(ctmp, true, idx_tail);
+                        continue;
+                    }
+                }
+                serialize_checkpoint_meta_and_state(cp, true, idx_tail);
+                continue;
+            }
+#endif
             ConversationCheckpoint ctmp = cp;
             if (!cp.gdn.empty()) {
                 std::vector<uint8_t> cg;
@@ -4044,6 +4090,13 @@ private:
     }
 
     static ConversationCheckpoint clone_checkpoint_deep(const ConversationCheckpoint& c) {
+#ifdef STRATA_Q4_OPT
+        if (c.is_shared()) {
+            ConversationCheckpoint o = c;
+            o.pinned = false;
+            return o;
+        }
+#endif
         ConversationCheckpoint o;
         o.ids = c.ids;
         o.imgs = c.imgs;

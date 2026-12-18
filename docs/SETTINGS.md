@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (964)
+## Switches you can turn on (970)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -439,6 +439,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MEGAKERNEL` | number | NVIDIA and AMD | - |
 | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_MERKLE_CACHE` | text | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md), [README.md](../README.md) |
+| `STRATA_MERKLE_CURSOR` | on / off | NVIDIA | - |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md), [README_MAC-Metal.md](hy4-flash/README_MAC-Metal.md) |
 | `STRATA_METAL_CONTIG` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_EXP_CACHE_GB` | number | Mac | - |
@@ -522,6 +523,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PARK_ASYNC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PARK_COPY_THREADS` | number | NVIDIA and AMD | - |
 | `STRATA_PARK_HOST_MEMCPY` | on / off | NVIDIA and AMD | - |
+| `STRATA_PARK_SLOT_ASYNC` | on / off | NVIDIA | - |
 | `STRATA_PARK_STAGE_POOL` | number | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
 | `STRATA_PARK_STAGE_THREADS` | on / off | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
 | `STRATA_PARK_TRACE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -788,6 +790,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PA_F16TC_FAST` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PA_FP16_TC` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PA_FP16_TC_MIN_NQ` | number | NVIDIA and AMD | [README.md](../README.md) |
+| `STRATA_QWEN4_PF_ACTIVE_1K_KV_MIN` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_ASYNC_PP4` | on / off | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_ASYNC_RING_WINS` | number | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_CKPT_ASYNC_D2H` | number | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
@@ -810,6 +813,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PF_PIPELINE_OVERLAP` | on / off | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_POOL_BARRIERS` | on / off | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_QWEN4_PF_PREALLOC_HOST` | on / off | NVIDIA and AMD | [README.md](../README.md) |
+| `STRATA_QWEN4_PF_TAIL_FUSE` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_W8I8` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_W8I8_AUTOTUNE` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) |
 | `STRATA_QWEN4_PF_W8I8_G3` | on / off | NVIDIA and AMD | - |
@@ -979,6 +983,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WARM_DELTA_CKPT_MIN` | number | NVIDIA and AMD | - |
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_ZERO_COPY_BYIELD` | on / off | NVIDIA | - |
+| `STRATA_ZERO_COPY_CKPT` | on / off | NVIDIA | - |
 | `STRATA_ZERO_DRAM_SAMPLER` | on / off | NVIDIA and AMD | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 
 ## Switches that go back to earlier behaviour (277)
