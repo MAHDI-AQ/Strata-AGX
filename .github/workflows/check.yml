@@ -16,6 +16,7 @@ on:
       - engine/cmake/**
       - engine/src/**
       - engine/include/**
+      - engine/tests/**
       - engine/bench/micro/**
       - engine/third_party/**
       - tests/**
@@ -42,6 +43,7 @@ on:
       - engine/cmake/**
       - engine/src/**
       - engine/include/**
+      - engine/tests/**
       - engine/bench/micro/**
       - engine/third_party/**
       - tests/**
