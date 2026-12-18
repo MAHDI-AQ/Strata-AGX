@@ -96,7 +96,7 @@ public:
             if (!had_prev) (void) cudaGetLastError();
             if (!had_prev || prev != dev) {
 #ifdef STRATA_Q4_OPT
-                const cudaError_t sd = tls_cuda_set_device(dev);
+                const cudaError_t sd = tls_cuda_set_device_force(dev);
 #else
                 const cudaError_t sd = cudaSetDevice(dev);
 #endif
@@ -112,7 +112,7 @@ public:
                 ec = cudaEventCreateWithFlags(&g.xfer_done, cudaEventDisableTiming);
             }
 #ifdef STRATA_Q4_OPT
-            if (had_prev && prev >= 0 && prev != dev) (void) tls_cuda_set_device(prev);
+            if (had_prev && prev >= 0 && prev != dev) (void) tls_cuda_set_device_force(prev);
 #else
             if (had_prev && prev >= 0 && prev != dev) (void) cudaSetDevice(prev);
 #endif
@@ -157,7 +157,7 @@ public:
             if (!had_prev) (void) cudaGetLastError();
             if (!had_prev || prev != dev) {
 #ifdef STRATA_Q4_OPT
-                if (tls_cuda_set_device(dev) != cudaSuccess) {
+                if (tls_cuda_set_device_force(dev) != cudaSuccess) {
 #else
                 if (cudaSetDevice(dev) != cudaSuccess) {
 #endif
@@ -170,7 +170,7 @@ public:
         }
         ~ScopedDev() {
 #ifdef STRATA_Q4_OPT
-            if (restore) (void) tls_cuda_set_device(prev);
+            if (restore) (void) tls_cuda_set_device_force(prev);
 #else
             if (restore) (void) cudaSetDevice(prev);
 #endif

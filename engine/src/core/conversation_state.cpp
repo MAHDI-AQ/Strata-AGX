@@ -522,7 +522,7 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
     if (a.stage != nullptr && (a.cap < total || a.dev != dev)) {
         const int cur = dev;
 #ifdef STRATA_Q4_OPT
-        (void) tls_cuda_set_device(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host); (void) tls_cuda_set_device(cur);
+        (void) tls_cuda_set_device_force(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host); (void) tls_cuda_set_device_force(cur);
 #else
         (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host); (void) cudaSetDevice(cur);
 #endif
@@ -648,6 +648,7 @@ bool gdn_t2_active(const SessionState& ss) {
 }
 
 bool gdn_t2_save_to_dev(void* dst_f32, const SessionState& ss, const ModelGeometry& g, std::string& error) {
+    if (dst_f32 == nullptr) return fail(error, "gdn t2 null destination");
     cudaStream_t pst = nullptr;
     if (conversation_detail::private_stream(pst) != cudaSuccess) return fail(error, "private stream failed");
     const int64_t ssm_elems = (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
@@ -672,8 +673,9 @@ bool gdn_t2_zero_parity(SessionState& ss, std::string& error) {
 
 bool gdn_t2_save_to_host(std::vector<uint8_t>& dst_host, const SessionState& ss, const ModelGeometry& g,
                          std::string& error) {
+    if (dst_host.empty()) return true;
     void* tmp_dev = nullptr;
-    if (cudaMalloc(&tmp_dev, dst_host.size()) != cudaSuccess) return fail(error, "gdn t2 temp alloc failed");
+    if (cudaMalloc(&tmp_dev, dst_host.size()) != cudaSuccess || tmp_dev == nullptr) return fail(error, "gdn t2 temp alloc failed");
     const bool ok = gdn_t2_save_to_dev(tmp_dev, ss, g, error) &&
                     copy(dst_host.data(), tmp_dev, dst_host.size(), error);
     (void) cudaFree(tmp_dev);
@@ -732,12 +734,12 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
         if (a.stage != nullptr && (a.cap < c.gdn.size() || a.dev != dev)) {
             const int cur = dev;
 #ifdef STRATA_Q4_OPT
-            (void) tls_cuda_set_device(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host);
+            (void) tls_cuda_set_device_force(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host);
 #else
             (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaFreeHost(a.host);
 #endif
 #ifdef STRATA_Q4_OPT
-            (void) cudaStreamDestroy(a.stream); (void) tls_cuda_set_device(cur);
+            (void) cudaStreamDestroy(a.stream); (void) tls_cuda_set_device_force(cur);
 #else
             (void) cudaStreamDestroy(a.stream); (void) cudaSetDevice(cur);
 #endif
@@ -1325,7 +1327,11 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         return std::chrono::duration<double, std::milli>(b - a).count(); };
     const auto pj = now();
     conversation_checkpoint_join(nullptr);   // the last turn checkpoint's DMA (STRATA_CKPT_ASYNC)
-    conversation_park_join();                // the previous park's K/V DMA
+    {
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess) { (void) cudaGetLastError(); cur_dev = 0; }
+        conversation_park_join_device(cur_dev);   // this device's previous park K/V DMA
+    }
     const auto p0 = now();
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
@@ -1534,9 +1540,11 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
         // carries a token of its own too (the layers outlive the image when they are retained for the next park, and
         // the copy fills their buffers).  Without a slot: the image's join as before, no layer tokens.
         const uint64_t slot = conversation_park_slot_tag();
-        auto token = [slot] {
-            return std::shared_ptr<void>(new char, [slot](void* p) {
-                conversation_park_join();
+        int staged_dev = 0;
+        if (cudaGetDevice(&staged_dev) != cudaSuccess) { (void) cudaGetLastError(); staged_dev = 0; }
+        auto token = [slot, staged_dev] {
+            return std::shared_ptr<void>(new char, [slot, staged_dev](void* p) {
+                conversation_park_join_device(staged_dev);
                 conversation_park_slot_release(slot);
                 delete (char*) p;
             });

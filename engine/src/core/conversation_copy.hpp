@@ -146,10 +146,10 @@ inline void prewarm_copy_handles(int dev, int count) {
     int prev_dev = -1;
     const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
     if (have_prev && prev_dev != dev) {
-        if (strata::core::tls_cuda_set_device(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+        if (strata::core::tls_cuda_set_device_force(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
     } else if (!have_prev) {
         (void) cudaGetLastError();
-        if (strata::core::tls_cuda_set_device(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+        if (strata::core::tls_cuda_set_device_force(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
     }
     CopyHandlePool& p = copy_handle_pool();
     {
@@ -177,7 +177,7 @@ inline void prewarm_copy_handles(int dev, int count) {
         }
     }
     if (have_prev && prev_dev >= 0 && prev_dev != dev) {
-        (void) strata::core::tls_cuda_set_device(prev_dev);
+        (void) strata::core::tls_cuda_set_device_force(prev_dev);
     }
 }
 #endif

@@ -23781,7 +23781,7 @@ int main(int argc, char** argv) {
                     static StageThreads nvme_snap_threads;
                     nvme_snap_threads.run(n_st + 1, [&](size_t idx) {
                         if (idx == 0) {
-                            const strata::core::OnDevice on0(0);
+                            const strata::core::OnDevice on0(primary_device);
                             if (cudaDeviceSynchronize() != cudaSuccess) { err0 = "stage 0 sync failed"; return; }
                             ok0 = strata::core::conversation_snapshot_save(
                                 *snap, view0, *bslot_ss[0][(size_t) b], g, d0, err0);

@@ -73,6 +73,17 @@ inline cudaError_t tls_cuda_set_device(int device) noexcept {
     else cached = -1;
     return e;
 }
+
+/// Unconditional device switch that also re-synchronizes g_tls_cuda_dev.
+/// Use on slow/mismatch branches where cudaGetDevice(&cur) already observed cur != target so a stale
+/// g_tls_cuda_dev (e.g. after an external raw cudaSetDevice) can never silently elide the switch.
+inline cudaError_t tls_cuda_set_device_force(int device) noexcept {
+    const cudaError_t e = cudaSetDevice(device);
+    if (thread_local_cuda_dev_enabled()) {
+        tls_cuda_dev_slot() = (e == cudaSuccess && device >= 0) ? device : -1;
+    }
+    return e;
+}
 #endif
 
 struct OnDevice {

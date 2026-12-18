@@ -272,8 +272,9 @@ struct VramKvSlot {
     std::vector<Part> parts;
 };
 struct VramKv {
+    std::mutex mu;
     std::vector<std::unique_ptr<VramKvSlot>> slots;
-    uint64_t next_tag = 1;   // slot and layer tags, never reused
+    std::atomic<uint64_t> next_tag{1};   // slot and layer tags, never reused
 };
 VramKv& vram_kv() { static VramKv v; return v; }
 size_t park_vram_budget() {
@@ -289,27 +290,32 @@ void vram_kv_free(VramKvSlot& s) {
     int cur = s.dev;
     (void) cudaGetDevice(&cur);
 #ifdef STRATA_Q4_OPT
-    if (cur != s.dev) (void) tls_cuda_set_device(s.dev);
+    if (cur != s.dev) (void) tls_cuda_set_device_force(s.dev);
 #else
     if (cur != s.dev) (void) cudaSetDevice(s.dev);
 #endif
     (void) cudaFree(s.p);
 #ifdef STRATA_Q4_OPT
-    if (cur != s.dev) (void) tls_cuda_set_device(cur);
+    if (cur != s.dev) (void) tls_cuda_set_device_force(cur);
 #else
     if (cur != s.dev) (void) cudaSetDevice(cur);
 #endif
     (void) cudaGetLastError();
     s.p = nullptr; s.cap = 0;
 }
-void vram_kv_release(VramKvSlot& s) { s.tag = 0; s.used = 0; s.parts.clear(); }   // free, kept for reuse
+void vram_kv_release_locked(VramKvSlot& s) { s.tag = 0; s.used = 0; s.parts.clear(); }   // caller holds vram_kv().mu
+void vram_kv_release(VramKvSlot& s) {
+    std::lock_guard<std::mutex> lk(vram_kv().mu);
+    vram_kv_release_locked(s);
+}
 // A slot of `need` bytes on `dev`: the best-fitting free one, else (the free ones freed first) a new one, rounded up
 // to 64 MiB so a growing conversation's next parks reuse it, while the slots' total stays within the budget and
 // 1.5 GB of VRAM stays free beside it.  nullptr, with `why`, otherwise.
 VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
-    VramKv& v = vram_kv();
     const size_t budget = park_vram_budget();
     if (budget == 0) { why = "off"; return nullptr; }
+    VramKv& v = vram_kv();
+    std::lock_guard<std::mutex> lk(v.mu);
     VramKvSlot* best = nullptr;
     for (auto& s : v.slots)
         if (s->tag == 0 && s->dev == dev && s->cap >= need && (best == nullptr || s->cap < best->cap)) best = s.get();
@@ -335,7 +341,7 @@ VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
         best = s.get();
         v.slots.push_back(std::move(s));
     }
-    best->tag = v.next_tag++;
+    best->tag = v.next_tag.fetch_add(1, std::memory_order_relaxed);
     best->used = 0;
     best->parts.clear();
     return best;
@@ -345,7 +351,9 @@ const VramKvSlot* vram_kv_find(uint64_t tag) {
     if (tag == 0) return nullptr;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
-    for (const auto& s : vram_kv().slots) {
+    VramKv& v = vram_kv();
+    std::lock_guard<std::mutex> lk(v.mu);
+    for (const auto& s : v.slots) {
         if (s->tag == 0 || s->dev != dev) continue;
         for (const auto& p : s->parts)
             if (p.tag == tag) return s.get();
@@ -376,19 +384,27 @@ struct ParkAsync {
     VramKvSlot* slot = nullptr;   // STRATA_PARK_VRAM_MIB: the begun park's slot (the stage is not used then)
     uint64_t slot_tag = 0;        // its tag, kept past launch for the image's and its layers' tokens
 };
-ParkAsync& park_async() {
-    static const bool per_dev = [] {
-        const char* v = std::getenv("STRATA_PARK_STAGE_POOL");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    static ParkAsync a[16];
-    if (!per_dev) return a[0];
+bool park_async_per_dev() {
 #if defined(STRATA_GPU_METAL)
-    return a[0];
+    return false;
+#else
+    return true;
+#endif
+}
+ParkAsync& park_async_slot(int dev) {
+    static ParkAsync a[16];
+    if (!park_async_per_dev()) return a[0];
+    if (dev < 0 || dev >= 16) dev = 0;
+    return a[dev];
+}
+ParkAsync& park_async() {
+    if (!park_async_per_dev()) return park_async_slot(0);
+#if defined(STRATA_GPU_METAL)
+    return park_async_slot(0);
 #else
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) dev = 0;
-    return a[dev];
+    return park_async_slot(dev);
 #endif
 }
 constexpr size_t kParkPiece = (size_t) 4 << 20;
@@ -454,7 +470,7 @@ struct ScopedCudaDevice {
         prev = cur;
         if (cur != target_dev) {
 #ifdef STRATA_Q4_OPT
-            if (tls_cuda_set_device(target_dev) == cudaSuccess) {
+            if (tls_cuda_set_device_force(target_dev) == cudaSuccess) {
 #else
             if (cudaSetDevice(target_dev) == cudaSuccess) {
 #endif
@@ -468,7 +484,7 @@ struct ScopedCudaDevice {
     ~ScopedCudaDevice() {
         if (switched && prev >= 0) {
 #ifdef STRATA_Q4_OPT
-            if (tls_cuda_set_device(prev) != cudaSuccess) (void) cudaGetLastError();
+            if (tls_cuda_set_device_force(prev) != cudaSuccess) (void) cudaGetLastError();
 #else
             if (cudaSetDevice(prev) != cudaSuccess) (void) cudaGetLastError();
 #endif
@@ -1727,7 +1743,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         ScopedCudaDevice shared_dev_guard(arena_dev, false);
 #endif
         ParkAsync& a = park_async();
-        image.dev_tag = (a.slot != nullptr && a.slot->dev == arena_dev) ? vram_kv().next_tag++ : 0;
+        image.dev_tag = (a.slot != nullptr && a.slot->dev == arena_dev) ? vram_kv().next_tag.fetch_add(1, std::memory_order_relaxed) : 0;
         const int64_t n_pages = l.cells / l.page_size;
         const int64_t n_idx_pages = std::min<int64_t>(l.pooled_rows, n_pages);
 #ifdef STRATA_Q4_OPT
@@ -1854,7 +1870,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     ScopedCudaDevice stage_dev_guard(stage_or_ring_enabled ? expected_dev : -1, true);
 #endif
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
-    image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
+    image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag.fetch_add(1, std::memory_order_relaxed) : 0;
     int ring_dev = expected_dev;
     if (use_kv_ring && !stage_or_ring_enabled) (void) cudaGetDevice(&ring_dev);
     conversation_detail::DmaRingBatch ring_batch(ring_dev, bounce_slot);
@@ -3317,12 +3333,22 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     return true;
 }
 
-void conversation_park_join() {
-    ParkAsync& a = park_async();
+void conversation_park_join_device(int dev) {
+    ParkAsync& a = park_async_slot(dev);
     std::lock_guard<std::mutex> lk(a.mu);
     if (a.pending.valid()) {
         const cudaError_t e = a.pending.get();
         if (e != cudaSuccess) std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V copy failed (%s)\n", cudaGetErrorString(e));
+    }
+}
+
+void conversation_park_join() {
+    if (!park_async_per_dev()) {
+        conversation_park_join_device(0);
+        return;
+    }
+    for (int d = 0; d < 16; ++d) {
+        conversation_park_join_device(d);
     }
 }
 
@@ -3342,16 +3368,17 @@ bool conversation_park_async_begin(size_t need) {
         std::lock_guard<std::mutex> lk(kv_save_trace_mu());
         kv_save_trace() = {};   // (the sums cover this park's saves)
     }
-    conversation_park_join();   // (the stage is reused)
-    ParkAsync& a = park_async();
+    int dev = 0;
+    const bool have_dev = (cudaGetDevice(&dev) == cudaSuccess);
+    if (!have_dev) { (void) cudaGetLastError(); dev = 0; }
+    conversation_park_join_device(dev);   // (only this device's stage is reused)
+    ParkAsync& a = park_async_slot(dev);
     a.active = false;
     a.items.clear();
     a.used = 0;
     a.slot = nullptr;
     a.slot_tag = 0;
-    if (!park_async_on() || need == 0) return false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (!park_async_on() || need == 0 || !have_dev) return false;
     // STRATA_PARK_VRAM_MIB: a slot of the whole K/V instead of the stage, while the budget allows - taken before the
     // stage would be re-allocated, so a growing conversation's park pays no cudaFree (a device sync) when it gets one
     const char* why = "";
@@ -3366,7 +3393,7 @@ bool conversation_park_async_begin(size_t need) {
     if (a.stage != nullptr && ((a.slot == nullptr && a.cap < need) || a.dev != dev)) {
         const int cur = dev;
 #ifdef STRATA_Q4_OPT
-        (void) tls_cuda_set_device(a.dev); (void) cudaFree(a.stage); (void) tls_cuda_set_device(cur);
+        (void) tls_cuda_set_device_force(a.dev); (void) cudaFree(a.stage); (void) tls_cuda_set_device_force(cur);
 #else
         (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaSetDevice(cur);
 #endif
@@ -3375,12 +3402,12 @@ bool conversation_park_async_begin(size_t need) {
     if (a.stream != nullptr && a.dev != dev) {
         const int cur = dev;
 #ifdef STRATA_Q4_OPT
-        (void) tls_cuda_set_device(a.dev); (void) cudaStreamDestroy(a.stream);
+        (void) tls_cuda_set_device_force(a.dev); (void) cudaStreamDestroy(a.stream);
 #else
         (void) cudaSetDevice(a.dev); (void) cudaStreamDestroy(a.stream);
 #endif
 #ifdef STRATA_Q4_OPT
-        (void) cudaFreeHost(a.host[0]); (void) cudaFreeHost(a.host[1]); (void) tls_cuda_set_device(cur);
+        (void) cudaFreeHost(a.host[0]); (void) cudaFreeHost(a.host[1]); (void) tls_cuda_set_device_force(cur);
 #else
         (void) cudaFreeHost(a.host[0]); (void) cudaFreeHost(a.host[1]); (void) cudaSetDevice(cur);
 #endif
@@ -3457,7 +3484,7 @@ bool conversation_park_async_launch(std::string& error) {
     a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev] {
         conversation_detail::background_thread_placement();
 #ifdef STRATA_Q4_OPT
-        (void) tls_cuda_set_device(dev);
+        (void) tls_cuda_set_device_force(dev);
 #else
         (void) cudaSetDevice(dev);
 #endif
@@ -3494,39 +3521,52 @@ uint64_t conversation_park_slot_tag() { return park_async().slot_tag; }
 
 void conversation_park_slot_release(uint64_t tag) {
     if (tag == 0) return;
-    for (auto& s : vram_kv().slots)
-        if (s->tag == tag) { vram_kv_release(*s); return; }
+    VramKv& v = vram_kv();
+    std::lock_guard<std::mutex> lk(v.mu);
+    for (auto& s : v.slots)
+        if (s->tag == tag) { vram_kv_release_locked(*s); return; }
 }
 
 size_t conversation_park_vram_release_all() {
     if (park_vram_budget() == 0) return 0;   // off: nothing was taken, and the stage stays as it was
     conversation_park_join();   // the background copy may be reading a slot or the stage
-    ParkAsync& a = park_async();
     VramKv& v = vram_kv();
     size_t freed = 0;
-    for (size_t i = 0; i < v.slots.size();) {
-        if (a.active && v.slots[i].get() == a.slot) { ++i; continue; }   // a park in progress keeps its own
-        freed += v.slots[i]->cap;
-        vram_kv_free(*v.slots[i]);
-        v.slots.erase(v.slots.begin() + (std::ptrdiff_t) i);
+    const int n_slots = park_async_per_dev() ? 16 : 1;
+    {
+        std::lock_guard<std::mutex> lk(v.mu);
+        for (size_t i = 0; i < v.slots.size();) {
+            bool in_use = false;
+            for (int d = 0; d < n_slots; ++d) {
+                ParkAsync& ad = park_async_slot(d);
+                if (ad.active && v.slots[i].get() == ad.slot) { in_use = true; break; }
+            }
+            if (in_use) { ++i; continue; }   // a park in progress keeps its own
+            freed += v.slots[i]->cap;
+            vram_kv_free(*v.slots[i]);
+            v.slots.erase(v.slots.begin() + (std::ptrdiff_t) i);
+        }
     }
-    if (a.stage != nullptr && !a.active) {
-        int cur = a.dev;
-        (void) cudaGetDevice(&cur);
+    for (int d = 0; d < n_slots; ++d) {
+        ParkAsync& a = park_async_slot(d);
+        if (a.stage != nullptr && !a.active) {
+            int cur = a.dev;
+            (void) cudaGetDevice(&cur);
 #ifdef STRATA_Q4_OPT
-        if (cur != a.dev) (void) tls_cuda_set_device(a.dev);
+            if (cur != a.dev) (void) tls_cuda_set_device_force(a.dev);
 #else
-        if (cur != a.dev) (void) cudaSetDevice(a.dev);
+            if (cur != a.dev) (void) cudaSetDevice(a.dev);
 #endif
-        (void) cudaFree(a.stage);
+            (void) cudaFree(a.stage);
 #ifdef STRATA_Q4_OPT
-        if (cur != a.dev) (void) tls_cuda_set_device(cur);
+            if (cur != a.dev) (void) tls_cuda_set_device_force(cur);
 #else
-        if (cur != a.dev) (void) cudaSetDevice(cur);
+            if (cur != a.dev) (void) cudaSetDevice(cur);
 #endif
-        (void) cudaGetLastError();
-        freed += a.cap;
-        a.stage = nullptr; a.cap = 0;
+            (void) cudaGetLastError();
+            freed += a.cap;
+            a.stage = nullptr; a.cap = 0;
+        }
     }
     return freed;
 }
