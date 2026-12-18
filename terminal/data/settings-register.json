@@ -78977,7 +78977,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): =1 enables the paired-tile TR=128 (<= 48 KiB SMEM, 2 CTAs/SM on sm_86 and sm_89, 0 spills) INT8 Tensor Core MoE prefill kernel (native_kscalar_i8tc_tr128_kernel) for K-scalar formats (Q2_K, Q2_0, Q3_K, Q4_K, Q5_K) with locked blk64 Q8_1+s16 activations, exact Q2_K q*sc in [0..45] + DP2A s16 min subtraction, non-overflow Q3_K mma16 per 16 elements, and default MIN_T=64 (overridable via STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T).",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): =1 enables the paired-tile TR=128 (<= 48 KiB SMEM, 2 CTAs/SM on sm_86 and sm_89, 0 spills) INT8 Tensor Core MoE prefill kernel (native_kscalar_i8tc_tr128_kernel) for K-scalar formats (Q2_K, Q2_0, Q3_K, Q4_K, Q5_K) with per-32 blk32 Q8_1+s16 activations, exact Q2_K q*sc in [0..45] + DP2A s16 min subtraction, non-overflow Q3_K mma16 per 16 elements, and default MIN_T=64 (overridable via STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T).",
    "retire_after": "",
    "retired_in": ""
   },
