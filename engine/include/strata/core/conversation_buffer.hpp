@@ -14,6 +14,9 @@
 #include <iostream>
 #include <memory>
 #include <new>
+#ifdef STRATA_Q4_OPT
+#include <type_traits>
+#endif
 #include <utility>
 #include <vector>
 
@@ -55,6 +58,21 @@ public:
     }
     ConversationBuffer(const ConversationBuffer&) = default;
     ConversationBuffer& operator=(const ConversationBuffer&) = default;
+#ifdef STRATA_Q4_OPT
+    ConversationBuffer(ConversationBuffer&& other) noexcept
+        : segments_(std::move(other.segments_)),
+          size_(std::exchange(other.size_, 0)),
+          shared_prefix_(std::move(other.shared_prefix_)),
+          shared_prefix_bytes_(std::exchange(other.shared_prefix_bytes_, 0)) {}
+    ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
+        if (this == &other) return *this;
+        segments_ = std::move(other.segments_);
+        size_ = std::exchange(other.size_, 0);
+        shared_prefix_ = std::move(other.shared_prefix_);
+        shared_prefix_bytes_ = std::exchange(other.shared_prefix_bytes_, 0);
+        return *this;
+    }
+#else
     ConversationBuffer(ConversationBuffer&& other) noexcept
         : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
     ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
@@ -63,6 +81,7 @@ public:
         size_ = std::exchange(other.size_, 0);
         return *this;
     }
+#endif
 
     size_t size() const { return size_; }
     bool empty() const { return size_ == 0; }
@@ -72,6 +91,80 @@ public:
         for (const auto& segment : segments_) n += segment.capacity();
         return n;
     }
+#ifdef STRATA_Q4_OPT
+    bool has_shared_prefix() const noexcept { return shared_prefix_ != nullptr && shared_prefix_bytes_ > 0; }
+    size_t shared_prefix_bytes() const noexcept { return shared_prefix_bytes_; }
+    size_t private_size() const noexcept { return size_ >= shared_prefix_bytes_ ? (size_ - shared_prefix_bytes_) : 0; }
+    bool shares_prefix_with(const ConversationBuffer& base, size_t prefix_bytes) const noexcept {
+        return shared_prefix_.get() == &base && shared_prefix_bytes_ == prefix_bytes;
+    }
+    void clear_shared_prefix() {
+        shared_prefix_.reset();
+        shared_prefix_bytes_ = 0;
+        segments_.clear();
+        size_ = 0;
+    }
+    /// Copy-on-write materialization of an attached immutable shared prefix into private owned segments.
+    void materialize_prefix() {
+        if (!has_shared_prefix()) return;
+        std::shared_ptr<const ConversationBuffer> sp = std::move(shared_prefix_);
+        const size_t pb = std::exchange(shared_prefix_bytes_, 0);
+        const size_t total = size_;
+        std::vector<Segment> old_tail = std::move(segments_);
+        segments_.clear();
+        size_ = 0;
+        resize_for_overwrite(total);
+        size_t dst_off = 0;
+        (void) sp->visit(0, pb, [&](const uint8_t* p, size_t n, size_t) {
+            write_private_bytes(dst_off, p, n);
+            dst_off += n;
+            return true;
+        });
+        for (const auto& seg : old_tail) {
+            if (!seg.empty()) {
+                write_private_bytes(dst_off, seg.data(), seg.size());
+                dst_off += seg.size();
+            }
+        }
+    }
+    /// Attach an immutable shared prefix [0 .. prefix_bytes) and allocate private delta storage for [prefix_bytes .. total_size).
+    bool attach_shared_prefix(std::shared_ptr<const ConversationBuffer> base, size_t prefix_bytes, size_t total_size) {
+        if (!base || prefix_bytes > base->size() || prefix_bytes > total_size) return false;
+        segments_.clear();
+        shared_prefix_ = (prefix_bytes > 0) ? std::move(base) : nullptr;
+        shared_prefix_bytes_ = prefix_bytes;
+        size_ = prefix_bytes;
+        if (total_size > prefix_bytes) resize_for_overwrite(total_size);
+        return true;
+    }
+    /// Replace [0 .. prefix_bytes) with an immutable refcounted view of `base` after verifying bit-exact equality.
+    bool deduplicate_prefix_with(std::shared_ptr<const ConversationBuffer> base, size_t prefix_bytes,
+                                 bool verify_equal = true) {
+        if (!base || prefix_bytes == 0 || prefix_bytes > size_ || prefix_bytes > base->size()) return false;
+        if (shared_prefix_.get() == base.get() && shared_prefix_bytes_ == prefix_bytes) return true;
+        if (verify_equal && !equal_prefix(*base, prefix_bytes)) return false;
+        const size_t tail_bytes = size_ - prefix_bytes;
+        ConversationBuffer delta;
+        if (tail_bytes > 0) {
+            delta.resize_for_overwrite(tail_bytes);
+            size_t dst_at = 0;
+            if (!visit(prefix_bytes, tail_bytes, [&](const uint8_t* p, size_t n, size_t) {
+                    delta.write_private_bytes(dst_at, p, n);
+                    dst_at += n;
+                    return true;
+                })) return false;
+        }
+        segments_ = std::move(delta.segments_);
+        shared_prefix_ = std::move(base);
+        shared_prefix_bytes_ = prefix_bytes;
+        return true;
+    }
+    /// Visits every SegmentPool/heap backing allocation including any attached immutable shared prefix (for O_DIRECT extent pinning).
+    template<class Fn> bool visit_all_backing_allocations(Fn fn) const {
+        if (shared_prefix_ && !shared_prefix_->visit_all_backing_allocations(fn)) return false;
+        return visit_allocations(fn);
+    }
+#endif
     // Includes the old directory while reserve allocates its replacement.
     // Saturation makes an overflowing estimate fail admission before resize.
     size_t allocation_peak(size_t n) const {
@@ -81,8 +174,14 @@ public:
         const size_t extra = n - size_ - std::min(n - size_, spare);
         const size_t full = extra / segment_bytes, tail = extra % segment_bytes;
         if (!add(total, full * segment_bytes)) return SIZE_MAX;
+#ifdef STRATA_Q4_OPT
+        const size_t held = private_size();
+        if (tail && !add(total, segment_capacity(tail, full ? segment_bytes :
+                segments_.empty() ? 0 : segments_.back().capacity(), held != 0, held))) return SIZE_MAX;
+#else
         if (tail && !add(total, segment_capacity(tail, full ? segment_bytes :
                 segments_.empty() ? 0 : segments_.back().capacity(), size_ != 0, size_))) return SIZE_MAX;
+#endif
         size_t count = segments_.size();
         if (!add(count, full + (tail != 0))) return SIZE_MAX;
         if (count > segments_.capacity() &&
@@ -91,8 +190,25 @@ public:
     }
     void resize(size_t n, uint8_t value = 0) { resize_impl(n, &value); }
     void resize_impl(size_t n, const uint8_t* value) {
+#ifdef STRATA_Q4_OPT
+        if (n < shared_prefix_bytes_) {
+            segments_.clear();
+            if (n == 0) {
+                shared_prefix_.reset();
+                shared_prefix_bytes_ = 0;
+            } else {
+                shared_prefix_bytes_ = n;
+            }
+            size_ = n;
+            return;
+        }
+#endif
         if (n > size_) {
+#ifdef STRATA_Q4_OPT
+            const size_t held = private_size();
+#else
             const size_t held = size_;
+#endif
             const bool growing = held != 0;
             const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
             const size_t extend = std::min(n - size_, spare);
@@ -137,6 +253,10 @@ public:
 
     // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) {
+#ifdef STRATA_Q4_OPT
+        if (offset > size_ || count > size_ - offset) return false;
+        if (count > 0 && offset < shared_prefix_bytes_) materialize_prefix();
+#endif
         return visit_impl(*this, offset, count, fn);
     }
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) const {
@@ -150,6 +270,16 @@ public:
     }
     bool operator==(const ConversationBuffer& other) const {
         if (size_ != other.size_) return false;
+#ifdef STRATA_Q4_OPT
+        if (has_shared_prefix() || other.has_shared_prefix()) {
+            size_t cmp_off = 0;
+            if (shared_prefix_.get() == other.shared_prefix_.get() && shared_prefix_ != nullptr &&
+                shared_prefix_bytes_ == other.shared_prefix_bytes_) {
+                cmp_off = shared_prefix_bytes_;
+            }
+            return equal_range(other, cmp_off, size_ - cmp_off);
+        }
+#endif
         size_t a = 0, b = 0, x = 0, y = 0;
         while (a < segments_.size() && b < other.segments_.size()) {
             const auto& left = segments_[a];
@@ -249,6 +379,75 @@ private:
         n += extra;
         return true;
     }
+#ifdef STRATA_Q4_OPT
+    void write_private_bytes(size_t offset, const uint8_t* src, size_t count) {
+        size_t begin = shared_prefix_bytes_;
+        size_t src_at = 0;
+        for (auto& segment : segments_) {
+            if (!count) break;
+            const size_t end = begin + segment.size();
+            if (offset < end) {
+                const size_t n = std::min(count, end - offset);
+                std::memcpy(segment.data() + (offset - begin), src + src_at, n);
+                offset += n; src_at += n; count -= n;
+            }
+            begin = end;
+        }
+    }
+    bool equal_prefix(const ConversationBuffer& other, size_t len) const {
+        return equal_range(other, 0, len);
+    }
+    bool equal_range(const ConversationBuffer& other, size_t offset, size_t len) const {
+        if (len == 0) return true;
+        if (offset > size_ || len > size_ - offset || offset > other.size_ || len > other.size_ - offset) return false;
+        struct Span { const uint8_t* ptr; size_t len; };
+        std::vector<Span> a_spans, b_spans;
+        (void) visit(offset, len, [&](const uint8_t* p, size_t n, size_t) {
+            if (n) a_spans.push_back({p, n});
+            return true;
+        });
+        (void) other.visit(offset, len, [&](const uint8_t* p, size_t n, size_t) {
+            if (n) b_spans.push_back({p, n});
+            return true;
+        });
+        size_t ai = 0, bi = 0, ax = 0, bx = 0, rem = len;
+        while (rem > 0 && ai < a_spans.size() && bi < b_spans.size()) {
+            const size_t n = std::min(rem, std::min(a_spans[ai].len - ax, b_spans[bi].len - bx));
+            if (std::memcmp(a_spans[ai].ptr + ax, b_spans[bi].ptr + bx, n) != 0) return false;
+            ax += n; bx += n; rem -= n;
+            if (ax == a_spans[ai].len) { ++ai; ax = 0; }
+            if (bx == b_spans[bi].len) { ++bi; bx = 0; }
+        }
+        return rem == 0;
+    }
+    template<class Self, class Fn> static bool visit_impl(Self& self, size_t offset, size_t count, Fn fn) {
+        if (offset > self.size_ || count > self.size_ - offset) return false;
+        if constexpr (std::is_const_v<Self>) {
+            if (count > 0 && offset < self.shared_prefix_bytes_ && self.shared_prefix_) {
+                const size_t take = std::min(count, self.shared_prefix_bytes_ - offset);
+                if (!self.shared_prefix_->visit(offset, take, fn)) return false;
+                offset += take;
+                count -= take;
+            }
+        }
+        size_t begin = self.shared_prefix_bytes_;
+        for (auto& segment : self.segments_) {
+            if (!count) break;
+            const size_t end = begin + segment.size();
+            if (offset < end) {
+                const size_t n = std::min(count, end - offset);
+                if (!fn(segment.data() + (offset - begin), n, offset)) return false;
+                offset += n; count -= n;
+            }
+            begin = end;
+        }
+        return count == 0;
+    }
+    std::vector<Segment> segments_;
+    size_t size_ = 0;
+    std::shared_ptr<const ConversationBuffer> shared_prefix_;
+    size_t shared_prefix_bytes_ = 0;
+#else
     template<class Self, class Fn> static bool visit_impl(Self& self, size_t offset, size_t count, Fn fn) {
         if (offset > self.size_ || count > self.size_ - offset) return false;
         size_t begin = 0;
@@ -266,6 +465,7 @@ private:
     }
     std::vector<Segment> segments_;
     size_t size_ = 0;
+#endif
 };
 
 // The caller has validated non-overlapping CPU ranges and grown `parked` to

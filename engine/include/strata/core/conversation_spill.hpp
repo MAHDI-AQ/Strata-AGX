@@ -841,12 +841,159 @@ public:
         uint16_t leaf_min_hits_green = 2;
         uint16_t leaf_min_hits_soft = 3;
         uint64_t soft_leaf_pace_bps = 1740000ULL;  // 1.74 MB/s
+#ifdef STRATA_Q4_OPT
+        static Config from_env() noexcept {
+            Config c{};
+            c.hard_bytes_per_day = 200ULL * 1000ULL * 1000ULL * 1000ULL;  // 200 GB/day graceful RAM-only fallback
+            c.soft_leaf_pace_bps = 0ULL;                                  // 0 ms sleep stall: non-stalling admission-only throttling
+            if (const char* sv = std::getenv("STRATA_TBW_SOFT_GB_DAY"); sv != nullptr && sv[0] != '\0') {
+                const long long gb = std::atoll(sv);
+                if (gb > 0) c.soft_bytes_per_day = static_cast<uint64_t>(gb) * 1000ULL * 1000ULL * 1000ULL;
+            }
+            if (const char* hv = std::getenv("STRATA_TBW_HARD_GB_DAY"); hv != nullptr && hv[0] != '\0') {
+                const long long gb = std::atoll(hv);
+                if (gb > 0) c.hard_bytes_per_day = static_cast<uint64_t>(gb) * 1000ULL * 1000ULL * 1000ULL;
+            }
+            if (c.hard_bytes_per_day < c.soft_bytes_per_day) c.hard_bytes_per_day = c.soft_bytes_per_day;
+            return c;
+        }
+#endif
     };
 
     TbwWriteGovernor() : cfg_(Config{}) {}
     explicit TbwWriteGovernor(const Config& cfg) : cfg_(cfg) {}
 
+#ifdef STRATA_Q4_OPT
+    const Config& config() const noexcept { return cfg_; }
+    void set_state_path(std::string path) { state_path_ = std::move(path); }
+    void set_force_ram_only_path(std::string path) { force_ram_only_path_ = std::move(path); }
+    bool force_ram_only_active() const noexcept {
+#if !defined(_WIN32)
+        if (!force_ram_only_path_.empty() && ::access(force_ram_only_path_.c_str(), F_OK) == 0) return true;
+#endif
+        return false;
+    }
+    void maybe_log_regime_transition(Regime r, uint64_t now_s = 0) const noexcept {
+        if (r == last_logged_regime_) return;
+        last_logged_regime_ = r;
+        const double gb = static_cast<double>(rolling_24h_bytes(now_s)) / 1e9;
+        if (r == Regime::Hard) {
+            std::fprintf(stderr, "[TBW-GOV] regime=HARD_RAM_ONLY rolling_24h_gb=%.2f force_ram_only=%d\n",
+                         gb, force_ram_only_active() ? 1 : 0);
+        } else if (r == Regime::Soft) {
+            std::fprintf(stderr, "[TBW-GOV] regime=SOFT_EVICT_ONLY rolling_24h_gb=%.2f\n", gb);
+        } else {
+            std::fprintf(stderr, "[TBW-GOV] regime=GREEN rolling_24h_gb=%.2f\n", gb);
+        }
+    }
+    bool save_state_file(const std::string& path, uint64_t now_s = 0) const noexcept {
+        if (path.empty()) return false;
+        if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
+        const uint64_t cur_hr = now_s / 3600ULL;
+        const uint64_t now_unix_s = static_cast<uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
+        const std::string tmp = path + ".tmp." + std::to_string(
+#if defined(_WIN32)
+            0
+#else
+            static_cast<long>(::getpid())
+#endif
+        );
+        std::FILE* fp = std::fopen(tmp.c_str(), "wb");
+        if (!fp) return false;
+        std::fprintf(fp, "{\"version\":1,\"updated_unix_s\":%llu,\"buckets\":[",
+                     static_cast<unsigned long long>(now_unix_s));
+        bool first = true;
+        for (size_t i = 0; i < 24; ++i) {
+            const auto& b = buckets_[i];
+            if (b.hour != UINT64_MAX && cur_hr >= b.hour && (cur_hr - b.hour) < 24ULL && b.bytes > 0) {
+                const uint64_t age = cur_hr - b.hour;
+                const uint64_t cur_unix_hr = now_unix_s / 3600ULL;
+                const uint64_t uh = b.unix_hour > 0 ? b.unix_hour : (cur_unix_hr >= age ? cur_unix_hr - age : 0);
+                std::fprintf(fp, "%s{\"unix_hour\":%llu,\"bytes\":%llu,\"hard_base_bytes\":%llu}",
+                             first ? "" : ",",
+                             static_cast<unsigned long long>(uh),
+                             static_cast<unsigned long long>(b.bytes),
+                             static_cast<unsigned long long>(b.hard_base_bytes));
+                first = false;
+            }
+        }
+        std::fprintf(fp, "]}\n");
+        const bool ok = (std::fflush(fp) == 0);
+        std::fclose(fp);
+        if (!ok) { std::remove(tmp.c_str()); return false; }
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+            std::remove(tmp.c_str());
+            return false;
+        }
+        return true;
+    }
+    bool load_state_file(const std::string& path, uint64_t now_s = 0) noexcept {
+        if (path.empty()) return false;
+        std::FILE* fp = std::fopen(path.c_str(), "rb");
+        if (!fp) return false;
+        std::string text;
+        char buf[1024];
+        while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+            text.append(buf, n);
+            if (text.size() > 65536) break;
+        }
+        std::fclose(fp);
+        if (text.empty()) return false;
+        if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
+        const uint64_t cur_hr = now_s / 3600ULL;
+        const uint64_t cur_unix_hr = static_cast<uint64_t>(std::max<std::time_t>(0, std::time(nullptr))) / 3600ULL;
+        size_t pos = 0;
+        bool loaded_any = false;
+        auto parse_u64_after = [&](const char* key, size_t from, uint64_t& val, size_t& next_pos) -> bool {
+            const size_t k = text.find(key, from);
+            if (k == std::string::npos) return false;
+            size_t p2 = k + std::strlen(key);
+            while (p2 < text.size() && (text[p2] == ' ' || text[p2] == ':' || text[p2] == '\t')) ++p2;
+            char* endp = nullptr;
+            val = std::strtoull(text.c_str() + p2, &endp, 10);
+            if (endp == text.c_str() + p2) return false;
+            next_pos = static_cast<size_t>(endp - text.c_str());
+            return true;
+        };
+        while (pos < text.size()) {
+            uint64_t uh = 0, by = 0, hb = 0;
+            size_t p1 = 0, p2 = 0, p3 = 0;
+            if (!parse_u64_after("\"unix_hour\"", pos, uh, p1)) break;
+            if (!parse_u64_after("\"bytes\"", p1, by, p2)) break;
+            if (!parse_u64_after("\"hard_base_bytes\"", p2, hb, p3)) break;
+            pos = p3;
+            if (cur_unix_hr >= uh && (cur_unix_hr - uh) < 24ULL && by > 0) {
+                const uint64_t age = cur_unix_hr - uh;
+                if (cur_hr >= age) {
+                    const uint64_t target_hr = cur_hr - age;
+                    auto& b = buckets_[target_hr % 24ULL];
+                    if (b.hour != target_hr) {
+                        b.hour = target_hr;
+                        b.unix_hour = uh;
+                        b.bytes = 0;
+                        b.hard_base_bytes = 0;
+                    }
+                    b.bytes += by;
+                    b.hard_base_bytes += hb;
+                    loaded_any = true;
+                }
+            }
+        }
+        return loaded_any;
+    }
+    void maybe_persist_state(uint64_t now_s = 0) const noexcept {
+        if (state_path_.empty()) return;
+        if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
+        if (last_persist_s_ == 0 || (now_s >= last_persist_s_ && (now_s - last_persist_s_) >= 300ULL)) {
+            if (save_state_file(state_path_, now_s)) last_persist_s_ = now_s;
+        }
+    }
+#endif
+
     Regime regime(uint64_t now_s = 0) const noexcept {
+#ifdef STRATA_Q4_OPT
+        if (force_ram_only_active()) return Regime::Hard;
+#endif
         const uint64_t used = rolling_24h_bytes(now_s);
         if (used >= cfg_.hard_bytes_per_day) return Regime::Hard;
         if (used >= cfg_.soft_bytes_per_day) return Regime::Soft;
@@ -878,6 +1025,9 @@ public:
     }
 
     bool allow_write(bool is_base, uint64_t tokens, uint16_t hits, uint64_t bytes, uint64_t now_s = 0) const noexcept {
+#ifdef STRATA_Q4_OPT
+        if (force_ram_only_active()) return false; // Watchdog force_ram_only: block 100% of NVMe writes (leaves AND bases, 0 B)
+#endif
         if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
         const Regime r = regime(now_s);
         if (is_base) {
@@ -908,6 +1058,9 @@ public:
         auto& b = buckets_[cur_hr % 24ULL];
         if (b.hour != cur_hr) {
             b.hour = cur_hr;
+#ifdef STRATA_Q4_OPT
+            b.unix_hour = static_cast<uint64_t>(std::max<std::time_t>(0, std::time(nullptr))) / 3600ULL;
+#endif
             b.bytes = 0;
             b.hard_base_bytes = 0;
         }
@@ -918,11 +1071,20 @@ public:
 private:
     struct HourBucket {
         uint64_t hour = UINT64_MAX;
+#ifdef STRATA_Q4_OPT
+        uint64_t unix_hour = 0;
+#endif
         uint64_t bytes = 0;
         uint64_t hard_base_bytes = 0;
     };
     Config cfg_;
     std::array<HourBucket, 24> buckets_{};
+#ifdef STRATA_Q4_OPT
+    std::string state_path_;
+    std::string force_ram_only_path_ = "/run/nvme-tbw-watchdog/force_ram_only";
+    mutable Regime last_logged_regime_ = Regime::Green;
+    mutable uint64_t last_persist_s_ = 0;
+#endif
 };
 
 template <class Item>
@@ -1823,6 +1985,950 @@ inline bool read_conversation_delta_v2(const std::string& base_prefix,
 }  // namespace spill_v2_detail
 #endif
 
+#ifdef STRATA_Q4_OPT
+struct SessionState;
+struct ModelGeometry;
+struct QsaState;
+
+inline bool nvme_stream_hydrate_enabled() noexcept {
+    const char* v = std::getenv("STRATA_NVME_STREAM_HYDRATE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+struct StreamHydrateHostPinHooks {
+    bool (*register_portable)(void* ptr, size_t bytes) = nullptr;
+    void (*unregister)(void* ptr) = nullptr;
+};
+
+inline StreamHydrateHostPinHooks& stream_hydrate_host_pin_hooks() noexcept {
+    static StreamHydrateHostPinHooks hooks{};
+    return hooks;
+}
+
+/// Double-buffered 2 x 64 MiB (configurable) O_DIRECT-safe pinned host ring.
+/// Allocates via posix_memalign(2 MiB), pre-faults every page via memset() BEFORE cudaHostRegisterPortable()
+/// so Linux ext4 O_DIRECT pin_user_pages_fast() always succeeds with zero NVIDIA VM_PFNMAP faults.
+class StreamDirectSlabRing {
+public:
+    static constexpr size_t kDefaultSlabBytes = size_t(64) << 20;
+    static constexpr size_t kAlignBytes = size_t(2) << 20;
+    static constexpr size_t kDirectBlock = 4096u;
+
+    explicit StreamDirectSlabRing(size_t slab_bytes = kDefaultSlabBytes) noexcept
+        : slab_bytes_(align_slab(slab_bytes)) {}
+
+    ~StreamDirectSlabRing() { release(); }
+
+    StreamDirectSlabRing(const StreamDirectSlabRing&) = delete;
+    StreamDirectSlabRing& operator=(const StreamDirectSlabRing&) = delete;
+
+    bool init(std::string& err) {
+        if (slabs_[0] != nullptr && slabs_[1] != nullptr) return true;
+        release();
+        auto& hooks = stream_hydrate_host_pin_hooks();
+        for (int i = 0; i < 2; ++i) {
+            void* p = nullptr;
+#if defined(_WIN32)
+            p = ::_aligned_malloc(slab_bytes_, kDirectBlock);
+            if (!p) { release(); err = "stream hydrate: aligned alloc failed"; return false; }
+#else
+            const size_t align = (slab_bytes_ >= kAlignBytes) ? kAlignBytes : kDirectBlock;
+            if (::posix_memalign(&p, align, slab_bytes_) != 0 || !p) {
+                if (align != kDirectBlock && ::posix_memalign(&p, kDirectBlock, slab_bytes_) != 0) p = nullptr;
+                if (!p) { release(); err = "stream hydrate: posix_memalign failed"; return false; }
+            }
+#endif
+            // Mandatory pre-fault BEFORE cudaHostRegister(..., cudaHostRegisterPortable)!
+            std::memset(p, 0, slab_bytes_);
+            slabs_[i] = static_cast<uint8_t*>(p);
+            if (hooks.register_portable != nullptr) {
+                cuda_pinned_[i] = hooks.register_portable(p, slab_bytes_);
+            }
+        }
+        return true;
+    }
+
+    void release() noexcept {
+        auto& hooks = stream_hydrate_host_pin_hooks();
+        for (int i = 0; i < 2; ++i) {
+            if (slabs_[i] != nullptr) {
+                if (cuda_pinned_[i] && hooks.unregister != nullptr) {
+                    hooks.unregister(slabs_[i]);
+                }
+                cuda_pinned_[i] = false;
+#if defined(_WIN32)
+                ::_aligned_free(slabs_[i]);
+#else
+                std::free(slabs_[i]);
+#endif
+                slabs_[i] = nullptr;
+            }
+        }
+    }
+
+    uint8_t* slab(int idx) noexcept { return slabs_[idx & 1]; }
+    const uint8_t* slab(int idx) const noexcept { return slabs_[idx & 1]; }
+    size_t slab_bytes() const noexcept { return slab_bytes_; }
+    size_t total_ring_bytes() const noexcept { return (slabs_[0] ? slab_bytes_ : 0) + (slabs_[1] ? slab_bytes_ : 0); }
+    bool all_cuda_pinned() const noexcept { return cuda_pinned_[0] && cuda_pinned_[1]; }
+
+private:
+    static size_t align_slab(size_t n) noexcept {
+        if (n < 16384u) n = 16384u;
+        return ((n + kDirectBlock - 1u) / kDirectBlock) * kDirectBlock;
+    }
+    size_t slab_bytes_ = kDefaultSlabBytes;
+    uint8_t* slabs_[2] = {nullptr, nullptr};
+    bool cuda_pinned_[2] = {false, false};
+};
+
+namespace stream_hydrate_detail {
+
+struct DirectRoFile {
+    int fd = -1;
+    bool used_direct = false;
+    uint64_t file_size = 0;
+    std::string path;
+
+    ~DirectRoFile() { close_fd(); }
+    DirectRoFile() = default;
+    DirectRoFile(const DirectRoFile&) = delete;
+    DirectRoFile& operator=(const DirectRoFile&) = delete;
+
+    void close_fd() noexcept {
+#if !defined(_WIN32)
+        if (fd >= 0) { ::close(fd); fd = -1; }
+#endif
+    }
+
+    bool open(const std::string& p, std::string& err) {
+        close_fd();
+        path = p;
+#if defined(_WIN32)
+        err = "stream hydrate requires POSIX";
+        return false;
+#else
+        used_direct = false;
+#ifdef O_DIRECT
+        fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        if (fd >= 0) {
+            used_direct = true;
+        } else if (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM) {
+            // Auto-fallback off O_DIRECT on tmpfs / non-DIO filesystems.
+            fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            used_direct = false;
+        }
+#else
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
+        if (fd < 0) {
+            err = std::string("stream hydrate open failed: ") + std::strerror(errno);
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close_fd();
+            err = "stream hydrate: not a regular file";
+            return false;
+        }
+        file_size = static_cast<uint64_t>(st.st_size);
+        return true;
+#endif
+    }
+
+    bool reopen_buffered(std::string& err) {
+#if defined(_WIN32)
+        err = "stream hydrate requires POSIX";
+        return false;
+#else
+        close_fd();
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        used_direct = false;
+        if (fd < 0) {
+            err = std::string("stream hydrate buffered reopen failed: ") + std::strerror(errno);
+            return false;
+        }
+        return true;
+#endif
+    }
+
+    /// 3-way 4096-aligned O_DIRECT pread into `slab` (slab_bytes multiple of 4096, 4096-aligned ptr)
+    /// with sub-slicing via `out_lead` and seamless EINVAL fallback to buffered O_RDONLY.
+    bool pread_aligned(uint8_t* slab, size_t slab_bytes, uint64_t file_off, size_t want_len,
+                       size_t& out_lead, size_t& out_got, std::string& err) {
+        out_lead = 0;
+        out_got = 0;
+        if (want_len == 0) return true;
+#if defined(_WIN32)
+        (void) slab; (void) slab_bytes; (void) file_off;
+        err = "stream hydrate requires POSIX";
+        return false;
+#else
+        if (!slab || slab_bytes < 8192u) { err = "stream hydrate: invalid slab"; return false; }
+        const uint64_t aligned_off = file_off & ~uint64_t(4095);
+        const size_t lead = static_cast<size_t>(file_off - aligned_off);
+        const size_t max_payload = slab_bytes - lead;
+        const size_t clamped_want = std::min(want_len, max_payload);
+        const size_t aligned_len = ((lead + clamped_want + 4095u) / 4096u) * 4096u;
+        if (aligned_len > slab_bytes) {
+            err = "stream hydrate: aligned read exceeds slab";
+            return false;
+        }
+        size_t total = 0;
+        while (total < lead + clamped_want) {
+            const size_t rem = aligned_len - total;
+            const ssize_t r = ::pread(fd, slab + total, rem, static_cast<off_t>(aligned_off + total));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EINVAL && used_direct) {
+                    if (!reopen_buffered(err)) return false;
+                    total = 0;
+                    continue;
+                }
+                err = std::string("stream hydrate pread failed: ") + std::strerror(errno);
+                return false;
+            }
+            if (r == 0) break;
+            total += static_cast<size_t>(r);
+            strata::core::progress_beat();
+        }
+        if (total < lead + clamped_want) {
+            err = "stream hydrate: short read before EOF";
+            return false;
+        }
+        out_lead = lead;
+        out_got = clamped_want;
+        return true;
+#endif
+    }
+};
+
+struct BufReader {
+    const uint8_t* p = nullptr;
+    size_t n = 0;
+    size_t pos = 0;
+    std::string& err;
+    bool need(size_t k) {
+        if (k > n - pos) { err = "stream hydrate v2: truncated metadata"; return false; }
+        return true;
+    }
+    bool raw(void* dst, size_t k) {
+        if (!need(k)) return false;
+        if (k) std::memcpy(dst, p + pos, k);
+        pos += k;
+        return true;
+    }
+    bool u8(uint8_t& v) { return raw(&v, 1); }
+    bool u32(uint32_t& v) { return raw(&v, 4); }
+    bool u64(uint64_t& v) { return raw(&v, 8); }
+    bool i64(int64_t& v) { return raw(&v, 8); }
+    bool i32s(std::vector<int32_t>& v, uint64_t limit) {
+        uint64_t cnt = 0;
+        if (!u64(cnt)) return false;
+        if (cnt > limit || cnt > (n - pos) / sizeof(int32_t)) { err = "stream hydrate v2: token count exceeds limit"; return false; }
+        v.resize(static_cast<size_t>(cnt));
+        return raw(v.data(), static_cast<size_t>(cnt) * sizeof(int32_t));
+    }
+    bool imgs(std::vector<ConversationImageKey>& v, uint64_t limit) {
+        uint64_t cnt = 0;
+        if (!u64(cnt)) return false;
+        if (cnt > limit || cnt > (n - pos) / 16) { err = "stream hydrate v2: image count exceeds limit"; return false; }
+        v.resize(static_cast<size_t>(cnt));
+        for (auto& k : v) if (!i64(k.start) || !u64(k.hash)) return false;
+        return true;
+    }
+};
+
+struct StageMetaDesc {
+    struct CpMeta {
+        std::vector<int32_t> ids;
+        std::vector<ConversationImageKey> imgs;
+        uint64_t used = 0;
+        bool pinned = false;
+        uint64_t gdn_sz = 0, ple_sz = 0, tails_sz = 0, dead_sz = 0, block_pos_sz = 0, dead_fp16_elems = 0;
+    };
+    struct KvMeta {
+        int64_t format = 0, cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
+        std::array<uint64_t, 5> sizes{};
+    };
+    std::array<int64_t, 18> geometry{};
+    int64_t layer_lo = 0, layer_hi = 0;
+    bool cvec = true;
+    CpMeta live;
+    std::vector<CpMeta> checkpoints;
+    std::vector<KvMeta> kv;
+};
+
+inline bool is_draft_kv_meta(const StageMetaDesc& sd, size_t idx) noexcept {
+    if (sd.kv.size() <= 1 || idx + 1 != sd.kv.size()) return false;
+    return sd.kv[0].idx_dim > 0 && sd.kv[idx].idx_dim == 0;
+}
+
+inline bool hex_decode_32(const std::string& hex, std::array<uint8_t, 32>& out) noexcept {
+    if (hex.size() != 64) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < 32; ++i) {
+        const int hi = nib(hex[2 * i]), lo = nib(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+inline bool parse_stage_meta(BufReader& rd, std::vector<StageMetaDesc>& out, const SessionReadLimits& limits,
+                             std::string& error) {
+    uint32_t n_stages = 0;
+    if (!rd.u32(n_stages)) return false;
+    if (n_stages == 0 || n_stages > 64) { error = "stream hydrate v2: invalid stage count"; return false; }
+    if (!limits.stage_limits.empty() && n_stages != limits.stage_limits.size()) {
+        error = "stream hydrate v2: stage count mismatch";
+        return false;
+    }
+    out.resize(n_stages);
+    auto read_cp = [&](StageMetaDesc::CpMeta& m, const std::array<uint64_t, 5>& max_state) -> bool {
+        uint8_t pin = 0;
+        if (!rd.i32s(m.ids, limits.max_tokens) || !rd.imgs(m.imgs, limits.max_tokens) ||
+            !rd.u64(m.used) || !rd.u8(pin) ||
+            !rd.u64(m.gdn_sz) || !rd.u64(m.ple_sz) || !rd.u64(m.tails_sz) ||
+            !rd.u64(m.dead_sz) || !rd.u64(m.block_pos_sz) || !rd.u64(m.dead_fp16_elems)) return false;
+        m.pinned = pin != 0;
+        if (m.gdn_sz > max_state[0] || m.ple_sz > max_state[1] ||
+            m.tails_sz > max_state[2] || m.dead_sz > max_state[3] ||
+            m.block_pos_sz > max_state[4] || m.dead_fp16_elems > max_state[3]) {
+            error = "stream hydrate v2: checkpoint state exceeds limit";
+            return false;
+        }
+        return true;
+    };
+    for (uint32_t s = 0; s < n_stages; ++s) {
+        const bool has_sl = !limits.stage_limits.empty();
+        const auto& st_geom = has_sl ? limits.stage_limits[s].geometry : limits.geometry;
+        const auto& st_range = has_sl ? limits.stage_limits[s].layer_range : limits.layer_range;
+        const auto& st_state = has_sl ? limits.stage_limits[s].max_state_bytes : limits.max_state_bytes;
+        const uint64_t st_kv_layers = has_sl ? limits.stage_limits[s].max_kv_layers : limits.max_kv_layers;
+        const auto& st_kv_bytes = has_sl ? limits.stage_limits[s].max_kv_bytes : limits.max_kv_bytes;
+        const bool check_stage = has_sl || (s == 0);
+        StageMetaDesc& d = out[s];
+        for (auto& g : d.geometry) if (!rd.i64(g)) return false;
+        if (check_stage && st_geom && *st_geom != d.geometry) {
+            error = "stream hydrate v2: model geometry mismatch";
+            return false;
+        }
+        uint8_t cv = 0;
+        if (!rd.i64(d.layer_lo) || !rd.i64(d.layer_hi) || !rd.u8(cv)) return false;
+        if (check_stage && st_range && (st_range->first != d.layer_lo || st_range->second != d.layer_hi)) {
+            error = "stream hydrate v2: layer range mismatch";
+            return false;
+        }
+        d.cvec = cv != 0;
+        if (!read_cp(d.live, st_state)) return false;
+        uint64_t n_ck = 0;
+        if (!rd.u64(n_ck) || n_ck > limits.max_checkpoints || n_ck > 65536) {
+            error = "stream hydrate v2: checkpoint count exceeds limit";
+            return false;
+        }
+        d.checkpoints.resize(static_cast<size_t>(n_ck));
+        for (size_t i = 0; i < static_cast<size_t>(n_ck); ++i) if (!read_cp(d.checkpoints[i], st_state)) return false;
+        uint64_t n_kv = 0;
+        if (!rd.u64(n_kv) || n_kv > st_kv_layers || n_kv > 4096) {
+            error = "stream hydrate v2: K/V layer count exceeds limit";
+            return false;
+        }
+        d.kv.resize(static_cast<size_t>(n_kv));
+        for (size_t l = 0; l < static_cast<size_t>(n_kv); ++l) {
+            auto& km = d.kv[l];
+            if (!rd.i64(km.format) || !rd.i64(km.cells) || !rd.i64(km.heads) || !rd.i64(km.head_dim) ||
+                !rd.i64(km.page_size) || !rd.i64(km.pooled_rows) || !rd.i64(km.idx_dim)) return false;
+            for (size_t part = 0; part < 5; ++part) {
+                if (!rd.u64(km.sizes[part])) return false;
+                if (check_stage && l < st_kv_bytes.size() && km.sizes[part] > st_kv_bytes[l][part]) {
+                    error = "stream hydrate v2: K/V buffer exceeds limit";
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+enum class StreamSpanKind : uint8_t {
+    HostVec = 0,
+    KvPart  = 1,
+    Discard = 2,
+};
+
+struct StreamSpan {
+    uint64_t pay_off = 0;
+    uint64_t len = 0;
+    StreamSpanKind kind = StreamSpanKind::Discard;
+    uint32_t stage = 0;
+    uint32_t layer = 0;
+    uint32_t part = 0;        // 0=k,1=v,2=k_scale,3=v_scale,4=pooled
+    bool is_draft = false;
+    bool ends_stage_state = false;
+    uint8_t* host_dst = nullptr;
+};
+
+struct StreamReadCallbacks {
+    // Called after TokenIds + StageMeta are parsed and validated; returns false to abort.
+    std::function<bool(const std::vector<int32_t>& top_ids,
+                       const std::vector<StageMetaDesc>& stage_descs,
+                       std::vector<SavedConversation>& stage_states,
+                       std::string& err)> on_meta_ready;
+    // Called right before slab_idx (0 or 1) is overwritten by the next pread (cudaEventSynchronize across all 4 GPUs).
+    std::function<bool(int slab_idx, std::string& err)> on_before_reuse_slab;
+    // Called as soon as a stage's TailState + GdnState finish streaming (for immediate async GDN H2D).
+    std::function<bool(size_t stage_idx, SavedConversation& stg, std::string& err)> on_stage_state_ready;
+    // Called for every KV/Idx/Mtp slice living directly inside the pinned ring slab `slab_idx`.
+    std::function<bool(int slab_idx, uint32_t stage_idx, uint32_t layer_idx, uint32_t part_idx,
+                       bool is_draft, uint64_t logical_off, const uint8_t* slab_ptr, size_t len,
+                       std::string& err)> on_kv_slice;
+    // Called after a full slab's slices have been dispatched (record per-GPU events before looping to next slab).
+    std::function<bool(int slab_idx, std::string& err)> on_slab_dispatched;
+    // Called after the entire payload & all chunk hashes pass verification.
+    std::function<bool(std::string& err)> on_finish;
+};
+
+struct StreamReadSummary {
+    uint64_t bytes_read = 0;
+    uint64_t slabs_streamed = 0;
+    uint64_t peak_ring_bytes = 0;
+    bool used_direct_io = false;
+    bool ring_cuda_pinned = false;
+};
+
+/// Single-pass Stage-0-first <= slab_bytes O_DIRECT streaming STRSESS\x02 reader.
+/// Never assumes Step 1 (TokenIds + StageMeta + TailState + GdnState) fits in a single slab;
+/// streams all metadata, states, and KV in 4096-aligned <= slab_bytes slices with full chunk-hash verification.
+inline bool stream_read_v2_staged(const std::string& path,
+                                  const SessionFileIdentity& id,
+                                  StreamDirectSlabRing& ring,
+                                  const SessionReadLimits& limits,
+                                  const SessionV2ReadOptions& v2_options,
+                                  const StreamReadCallbacks& cb,
+                                  StreamReadSummary& summary,
+                                  std::string& error) {
+    summary = StreamReadSummary{};
+    if (!ring.init(error)) return false;
+    summary.peak_ring_bytes = ring.total_ring_bytes();
+    summary.ring_cuda_pinned = ring.all_cuda_pinned();
+
+    DirectRoFile f;
+    if (!f.open(path, error)) return false;
+    const uint64_t min_size = uint64_t(kSessV2HeaderBytes) + uint64_t(kSessV2FooterBytes);
+    const uint64_t max_allowed = v2_options.max_file_bytes > 0 ? v2_options.max_file_bytes : session_nvme_max_file_bytes();
+    if (f.file_size < min_size || f.file_size > max_allowed) {
+        error = "stream hydrate v2: invalid file size";
+        return false;
+    }
+
+    // Read 12 KiB header + 4 KiB footer into slab 0 via 4096-aligned O_DIRECT pread.
+    size_t lead = 0, got = 0;
+    if (!f.pread_aligned(ring.slab(0), ring.slab_bytes(), 0, kSessV2HeaderBytes, lead, got, error)) return false;
+    std::vector<uint8_t> hdr_copy(kSessV2HeaderBytes);
+    std::memcpy(hdr_copy.data(), ring.slab(0) + lead, kSessV2HeaderBytes);
+    const uint8_t* h = hdr_copy.data();
+
+    static constexpr char kMagicV2[8] = {'S', 'T', 'R', 'S', 'E', 'S', 'S', 2};
+    static constexpr char kEndV2[8]   = {'S', 'T', 'R', 'S', 'E', 'N', 'D', 2};
+    if (std::memcmp(h, kMagicV2, 8) != 0) { error = "stream hydrate v2: bad magic"; return false; }
+    uint32_t ver = 0, hbytes = 0, flags = 0, n_stages = 0, chunk_bytes = 0, chunk_count = 0, sec_cnt = 0;
+    uint64_t model_fp = 0, cfg_fp = 0, seq_len = 0, payload_bytes = 0, padded_payload = 0, total_fb = 0;
+    uint64_t hdr_tok_h = 0, hdr_p64_h = 0, stored_hh = 0;
+    std::array<uint8_t, 32> tok_sha{}, sess_key_b{};
+    std::memcpy(&ver, h + 8, 4);
+    std::memcpy(&hbytes, h + 12, 4);
+    std::memcpy(&flags, h + 16, 4);
+    std::memcpy(&n_stages, h + 20, 4);
+    std::memcpy(&model_fp, h + 24, 8);
+    std::memcpy(&cfg_fp, h + 32, 8);
+    std::memcpy(&seq_len, h + 40, 8);
+    std::memcpy(&payload_bytes, h + 48, 8);
+    std::memcpy(&padded_payload, h + 56, 8);
+    std::memcpy(&total_fb, h + 64, 8);
+    std::memcpy(&chunk_bytes, h + 80, 4);
+    std::memcpy(&chunk_count, h + 84, 4);
+    std::memcpy(tok_sha.data(), h + 88, 32);
+    std::memcpy(sess_key_b.data(), h + 120, 32);
+    std::memcpy(&hdr_tok_h, h + 184, 8);
+    std::memcpy(&hdr_p64_h, h + 224, 8);
+    std::memcpy(&sec_cnt, h + 240, 4);
+    std::memcpy(&stored_hh, h + 248, 8);
+
+    std::vector<uint8_t> hcheck = hdr_copy;
+    std::memset(hcheck.data() + 248, 0, 8);
+    if (session_hash64(hcheck.data(), kSessV2HeaderBytes, 0) != stored_hh) {
+        error = "stream hydrate v2: header checksum mismatch";
+        return false;
+    }
+    if (ver != 2u || hbytes != kSessV2HeaderBytes || n_stages == 0 || n_stages > 64 ||
+        sec_cnt > kSessV2MaxSections || chunk_count > kSessV2MaxChunks ||
+        chunk_bytes == 0 || (chunk_bytes % kSessV2AlignBytes) != 0 ||
+        (padded_payload % kSessV2AlignBytes) != 0 || payload_bytes > padded_payload ||
+        total_fb != f.file_size ||
+        total_fb != uint64_t(kSessV2HeaderBytes) + padded_payload + uint64_t(kSessV2FooterBytes)) {
+        error = "stream hydrate v2: invalid header geometry";
+        return false;
+    }
+    if ((id.model != 0 && model_fp != id.model) || (id.config != 0 && cfg_fp != id.config)) {
+        error = "stream hydrate v2: model/config identity mismatch";
+        return false;
+    }
+    if (v2_options.expect_seq >= 0 && seq_len != static_cast<uint64_t>(v2_options.expect_seq)) {
+        error = "stream hydrate v2: expect_seq mismatch";
+        return false;
+    }
+    if (v2_options.is_base_clone) {
+        if (v2_options.prompt_len >= 0 && seq_len > static_cast<uint64_t>(v2_options.prompt_len)) {
+            error = "stream hydrate v2: base_clone seq_len > prompt_len";
+            return false;
+        }
+        if (v2_options.expect_hash64 != 0 && hdr_tok_h != 0 && hdr_tok_h != v2_options.expect_hash64) {
+            error = "stream hydrate v2: base_clone token hash mismatch";
+            return false;
+        }
+    } else {
+        if (v2_options.prompt_len >= 0 && v2_options.prompt_len < v2_options.min_hydrate_tokens) {
+            error = "stream hydrate v2: prompt_len below min_hydrate_tokens";
+            return false;
+        }
+    }
+    if (v2_options.expect_prefix_hash64 != 0 && hdr_p64_h != 0 && hdr_p64_h != v2_options.expect_prefix_hash64) {
+        error = "stream hydrate v2: prefix64 hash mismatch";
+        return false;
+    }
+    if (!v2_options.expect_token_sha256_hex.empty()) {
+        std::array<uint8_t, 32> exp_sha{};
+        if (!hex_decode_32(v2_options.expect_token_sha256_hex, exp_sha) || exp_sha != tok_sha) {
+            error = "stream hydrate v2: token_ids_sha256 mismatch";
+            return false;
+        }
+    }
+
+    // Read 4 KiB footer
+    if (!f.pread_aligned(ring.slab(0), ring.slab_bytes(), kSessV2HeaderBytes + padded_payload,
+                         kSessV2FooterBytes, lead, got, error)) return false;
+    const uint8_t* ftr = ring.slab(0) + lead;
+    uint64_t ftr_payload_hash = 0, ftr_seq = 0;
+    std::array<uint8_t, 32> ftr_sess_key{};
+    std::memcpy(&ftr_payload_hash, ftr + 0, 8);
+    std::memcpy(&ftr_seq, ftr + 8, 8);
+    std::memcpy(ftr_sess_key.data(), ftr + 16, 32);
+    if (std::memcmp(ftr + 4088, kEndV2, 8) != 0 || ftr_seq != seq_len || ftr_sess_key != sess_key_b) {
+        error = "stream hydrate v2: footer validation failed";
+        return false;
+    }
+
+    std::vector<SessV2SectionEntry> sections(sec_cnt);
+    if (sec_cnt > 0) std::memcpy(sections.data(), h + 256, sec_cnt * sizeof(SessV2SectionEntry));
+    std::vector<uint64_t> chunk_hashes(chunk_count, 0);
+    if (chunk_count > 0) std::memcpy(chunk_hashes.data(), h + 2304, chunk_count * sizeof(uint64_t));
+    if (ftr_payload_hash != session_hash64(chunk_hashes.data(), chunk_hashes.size() * sizeof(uint64_t), payload_bytes)) {
+        error = "stream hydrate v2: payload_hash64 mismatch";
+        return false;
+    }
+
+    uint64_t tok_off = 0, tok_bytes = 0, meta_off = 0, meta_bytes = 0;
+    bool have_tok = false, have_meta = false;
+    for (const auto& s : sections) {
+        if (s.offset > payload_bytes || s.bytes > payload_bytes - s.offset) {
+            error = "stream hydrate v2: section out of bounds";
+            return false;
+        }
+        if (s.kind == static_cast<uint32_t>(SessV2SectionKind::TokenIds)) {
+            tok_off = s.offset; tok_bytes = s.bytes; have_tok = true;
+        } else if (s.kind == static_cast<uint32_t>(SessV2SectionKind::StageMeta)) {
+            meta_off = s.offset; meta_bytes = s.bytes; have_meta = true;
+        }
+    }
+    if (!have_tok || !have_meta || tok_off != 0 || meta_off != tok_bytes) {
+        error = "stream hydrate v2: missing or misordered TokenIds/StageMeta";
+        return false;
+    }
+    const uint64_t header_meta_end = meta_off + meta_bytes;
+    if (header_meta_end > (uint64_t(128) << 20)) {
+        error = "stream hydrate v2: metadata section too large";
+        return false;
+    }
+
+    // Incremental per-chunk streaming SessionHasher verifying 100% of chunk_hashes[0..chunk_count-1]
+    // regardless of slab_bytes (< or >= chunk_bytes)!
+    uint32_t hash_chunk_idx = 0;
+    uint64_t hash_chunk_done = 0;
+    SessionHasher chunk_hasher(0);
+    auto feed_chunk_hash = [&](const uint8_t* ptr, size_t len) -> bool {
+        size_t off = 0;
+        while (off < len) {
+            if (hash_chunk_idx >= chunk_count) { error = "stream hydrate v2: payload exceeds chunk count"; return false; }
+            const uint64_t chunk_start = uint64_t(hash_chunk_idx) * chunk_bytes;
+            const uint64_t chunk_valid = std::min<uint64_t>(chunk_bytes, payload_bytes - chunk_start);
+            const size_t take = static_cast<size_t>(std::min<uint64_t>(len - off, chunk_valid - hash_chunk_done));
+            chunk_hasher.update(ptr + off, take);
+            hash_chunk_done += take;
+            off += take;
+            if (hash_chunk_done == chunk_valid) {
+                if (chunk_hasher.digest() != chunk_hashes[hash_chunk_idx]) {
+                    error = "stream hydrate v2: chunk " + std::to_string(hash_chunk_idx) + " checksum mismatch";
+                    return false;
+                }
+                ++hash_chunk_idx;
+                hash_chunk_done = 0;
+                chunk_hasher = SessionHasher(0);
+            }
+        }
+        return true;
+    };
+
+    // Step 1A: Stream TokenIds + StageMeta in <= (slab_bytes - 4096) chunks (never assume metadata fits in one 64 MiB slab)
+    std::vector<uint8_t> meta_raw(static_cast<size_t>(header_meta_end));
+    const size_t max_step = ring.slab_bytes() - 4096u;
+    uint64_t pay_cur = 0;
+    while (pay_cur < header_meta_end) {
+        if (v2_options.cancel && v2_options.cancel->load(std::memory_order_acquire)) {
+            error = "stream hydrate v2: cancelled";
+            return false;
+        }
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(max_step, header_meta_end - pay_cur));
+        if (!f.pread_aligned(ring.slab(0), ring.slab_bytes(), kSessV2HeaderBytes + pay_cur, want, lead, got, error)) {
+            return false;
+        }
+        const uint8_t* pdata = ring.slab(0) + lead;
+        if (!feed_chunk_hash(pdata, got)) return false;
+        std::memcpy(meta_raw.data() + pay_cur, pdata, got);
+        pay_cur += got;
+        summary.bytes_read += got;
+        ++summary.slabs_streamed;
+    }
+
+    std::vector<int32_t> top_ids;
+    {
+        BufReader trd{meta_raw.data(), static_cast<size_t>(tok_bytes), 0, error};
+        if (!trd.i32s(top_ids, limits.max_tokens) || trd.pos != tok_bytes) {
+            if (error.empty()) error = "stream hydrate v2: invalid TokenIds";
+            return false;
+        }
+        if (top_ids.size() != seq_len || session_tokens_sha256(top_ids) != tok_sha) {
+            error = "stream hydrate v2: token_ids SHA-256 mismatch";
+            return false;
+        }
+    }
+    std::vector<StageMetaDesc> stage_descs;
+    {
+        BufReader mrd{meta_raw.data() + meta_off, static_cast<size_t>(meta_bytes), 0, error};
+        if (!parse_stage_meta(mrd, stage_descs, limits, error) || mrd.pos != meta_bytes) {
+            if (error.empty()) error = "stream hydrate v2: invalid StageMeta";
+            return false;
+        }
+    }
+    meta_raw.clear();
+    meta_raw.shrink_to_fit();
+
+    // Allocate lightweight stage_states (TailState + GdnState only; NO monolithic KV allocation in Direct-to-VRAM mode!)
+    std::vector<SavedConversation> stage_states(stage_descs.size());
+    for (size_t s = 0; s < stage_descs.size(); ++s) {
+        const auto& sd = stage_descs[s];
+        auto& stg = stage_states[s];
+        stg.geometry = sd.geometry;
+        stg.layer_lo = sd.layer_lo;
+        stg.layer_hi = sd.layer_hi;
+        stg.cvec = sd.cvec;
+        auto alloc_cp = [](const StageMetaDesc::CpMeta& m, ConversationCheckpoint& cp) {
+            cp.ids = m.ids;
+            cp.imgs = m.imgs;
+            cp.used = m.used;
+            cp.pinned = m.pinned;
+            cp.ple.resize(static_cast<size_t>(m.ple_sz));
+            cp.tails.resize(static_cast<size_t>(m.tails_sz));
+            cp.dead.resize(static_cast<size_t>(m.dead_sz));
+            cp.block_pos.resize(static_cast<size_t>(m.block_pos_sz));
+            cp.gdn.resize(static_cast<size_t>(m.gdn_sz));
+        };
+        alloc_cp(sd.live, stg.live);
+        stg.checkpoints.resize(sd.checkpoints.size());
+        for (size_t ci = 0; ci < sd.checkpoints.size(); ++ci) alloc_cp(sd.checkpoints[ci], stg.checkpoints[ci]);
+    }
+    if (cb.on_meta_ready && !cb.on_meta_ready(top_ids, stage_descs, stage_states, error)) return false;
+
+    // Build exact ordered payload span map [header_meta_end .. payload_bytes) (already Stage-0-first!)
+    std::vector<StreamSpan> spans;
+    spans.reserve(stage_descs.size() * 64);
+    uint64_t sp_off = header_meta_end;
+    auto push_host = [&](uint32_t s, uint8_t* dst, uint64_t len, bool ends_state = false) {
+        if (len == 0) return;
+        spans.push_back(StreamSpan{sp_off, len, StreamSpanKind::HostVec, s, 0, 0, false, ends_state, dst});
+        sp_off += len;
+    };
+    auto push_discard = [&](uint32_t s, uint64_t len) {
+        if (len == 0) return;
+        spans.push_back(StreamSpan{sp_off, len, StreamSpanKind::Discard, s, 0, 0, false, false, nullptr});
+        sp_off += len;
+    };
+    auto push_kv = [&](uint32_t s, uint32_t l, uint32_t part, bool is_draft, uint64_t len) {
+        if (len == 0) return;
+        spans.push_back(StreamSpan{sp_off, len, StreamSpanKind::KvPart, s, l, part, is_draft, false, nullptr});
+        sp_off += len;
+    };
+
+    std::vector<bool> stage_has_state_spans(stage_descs.size(), false);
+    for (uint32_t s = 0; s < static_cast<uint32_t>(stage_descs.size()); ++s) {
+        const auto& sd = stage_descs[s];
+        auto& stg = stage_states[s];
+        const size_t before_state = spans.size();
+        auto add_tail = [&](ConversationCheckpoint& cp) {
+            push_host(s, cp.ple.data(), cp.ple.size());
+            push_host(s, cp.tails.data(), cp.tails.size());
+            push_host(s, cp.dead.data(), cp.dead.size());
+            push_host(s, cp.block_pos.data(), cp.block_pos.size());
+        };
+        add_tail(stg.live);
+        for (auto& cp : stg.checkpoints) add_tail(cp);
+        push_host(s, stg.live.gdn.data(), stg.live.gdn.size());
+        for (auto& cp : stg.checkpoints) push_host(s, cp.gdn.data(), cp.gdn.size());
+        if (spans.size() > before_state) {
+            spans.back().ends_stage_state = true;
+            stage_has_state_spans[s] = true;
+        }
+
+        // IdxFp16: dead_fp16 (recomputed/not needed by VRAM restore) + main kv pooled (part 4)
+        push_discard(s, sd.live.dead_fp16_elems * sizeof(uint16_t));
+        for (const auto& cm : sd.checkpoints) push_discard(s, cm.dead_fp16_elems * sizeof(uint16_t));
+        for (uint32_t l = 0; l < static_cast<uint32_t>(sd.kv.size()); ++l) {
+            if (!is_draft_kv_meta(sd, l)) push_kv(s, l, 4u, false, sd.kv[l].sizes[4]);
+        }
+        // QsaKv: main kv parts 0..3
+        for (uint32_t l = 0; l < static_cast<uint32_t>(sd.kv.size()); ++l) {
+            if (is_draft_kv_meta(sd, l)) continue;
+            for (uint32_t part = 0; part < 4u; ++part) push_kv(s, l, part, false, sd.kv[l].sizes[part]);
+        }
+        // MtpDraft: draft kv parts 0..4
+        for (uint32_t l = 0; l < static_cast<uint32_t>(sd.kv.size()); ++l) {
+            if (!is_draft_kv_meta(sd, l)) continue;
+            for (uint32_t part = 0; part < 5u; ++part) push_kv(s, l, part, true, sd.kv[l].sizes[part]);
+        }
+    }
+    if (sp_off != payload_bytes) {
+        error = "stream hydrate v2: payload layout mismatch";
+        return false;
+    }
+
+    // Fire on_stage_state_ready immediately for any stage with 0 state bytes
+    for (size_t s = 0; s < stage_descs.size(); ++s) {
+        if (!stage_has_state_spans[s] && cb.on_stage_state_ready) {
+            if (!cb.on_stage_state_ready(s, stage_states[s], error)) return false;
+        }
+    }
+
+    // Step 1B + Step 2: Double-buffered <= slab_bytes Stage-0-first O_DIRECT streaming loop
+    size_t span_idx = 0;
+    int slab_idx = 0;
+    while (pay_cur < payload_bytes) {
+        if (v2_options.cancel && v2_options.cancel->load(std::memory_order_acquire)) {
+            error = "stream hydrate v2: cancelled";
+            return false;
+        }
+        // Fence ALL touched GPU restore streams BEFORE overwriting ring slab `slab_idx` (prevents host DMA overwrite while GPU reads slab)
+        if (cb.on_before_reuse_slab && !cb.on_before_reuse_slab(slab_idx, error)) return false;
+
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(max_step, payload_bytes - pay_cur));
+        if (!f.pread_aligned(ring.slab(slab_idx), ring.slab_bytes(), kSessV2HeaderBytes + pay_cur,
+                             want, lead, got, error)) {
+            return false;
+        }
+        const uint8_t* pdata = ring.slab(slab_idx) + lead;
+        if (!feed_chunk_hash(pdata, got)) return false;
+
+        const uint64_t slab_end = pay_cur + got;
+        uint64_t cur = pay_cur;
+        while (cur < slab_end && span_idx < spans.size()) {
+            const StreamSpan& sp = spans[span_idx];
+            const uint64_t sp_end = sp.pay_off + sp.len;
+            if (cur >= sp_end) { ++span_idx; continue; }
+            const uint64_t take = std::min(slab_end, sp_end) - cur;
+            const uint64_t in_span = cur - sp.pay_off;
+            const uint8_t* slice_ptr = pdata + (cur - pay_cur);
+            if (sp.kind == StreamSpanKind::HostVec && sp.host_dst != nullptr) {
+                std::memcpy(sp.host_dst + in_span, slice_ptr, static_cast<size_t>(take));
+            } else if (sp.kind == StreamSpanKind::KvPart && cb.on_kv_slice) {
+                if (!cb.on_kv_slice(slab_idx, sp.stage, sp.layer, sp.part, sp.is_draft,
+                                    in_span, slice_ptr, static_cast<size_t>(take), error)) {
+                    return false;
+                }
+            }
+            cur += take;
+            if (cur == sp_end) {
+                if (sp.ends_stage_state && cb.on_stage_state_ready) {
+                    if (!cb.on_stage_state_ready(sp.stage, stage_states[sp.stage], error)) return false;
+                }
+                ++span_idx;
+            }
+        }
+        if (cb.on_slab_dispatched && !cb.on_slab_dispatched(slab_idx, error)) return false;
+        pay_cur = slab_end;
+        summary.bytes_read += got;
+        ++summary.slabs_streamed;
+        slab_idx ^= 1;
+    }
+
+    if (hash_chunk_idx != chunk_count || hash_chunk_done != 0) {
+        error = "stream hydrate v2: incomplete chunk checksum verification";
+        return false;
+    }
+    if (cb.on_finish && !cb.on_finish(error)) return false;
+    summary.used_direct_io = f.used_direct;
+    return true;
+}
+
+/// Host-cache streaming hydrate into a SavedConversation using the <= 64 MiB O_DIRECT slab ring.
+inline bool stream_read_v2_to_conversation(const std::string& path,
+                                           const SessionFileIdentity& id,
+                                           SavedConversation& out,
+                                           size_t& bytes_read,
+                                           std::string& error,
+                                           const SessionReadLimits& limits = {},
+                                           const SessionV2ReadOptions& v2_options = {},
+                                           size_t slab_bytes = StreamDirectSlabRing::kDefaultSlabBytes,
+                                           StreamReadSummary* out_summary = nullptr) {
+    bytes_read = 0;
+    StreamDirectSlabRing ring(slab_bytes);
+    SavedConversation parsed;
+    std::vector<StageMetaDesc> metas;
+
+    StreamReadCallbacks cb;
+    cb.on_meta_ready = [&](const std::vector<int32_t>&,
+                           const std::vector<StageMetaDesc>& stage_descs,
+                           std::vector<SavedConversation>& stage_states,
+                           std::string& err) -> bool {
+        if (limits.admit) {
+            uint64_t total_est = 0;
+            for (const auto& sd : stage_descs) {
+                total_est += sd.live.gdn_sz + sd.live.ple_sz + sd.live.tails_sz + sd.live.dead_sz + sd.live.block_pos_sz;
+                for (const auto& cm : sd.checkpoints) {
+                    total_est += cm.gdn_sz + cm.ple_sz + cm.tails_sz + cm.dead_sz + cm.block_pos_sz;
+                }
+                for (const auto& km : sd.kv) {
+                    for (uint64_t sz : km.sizes) total_est += sz;
+                }
+            }
+            std::string why;
+            if (!limits.admit(session_read_peak_bytes(total_est), why)) {
+                err = "stream hydrate v2: " + why;
+                return false;
+            }
+        }
+        metas = stage_descs;
+        parsed = SavedConversation{};
+        if (stage_descs.size() > 1) parsed.stage_images.resize(stage_descs.size() - 1);
+        for (size_t s = 0; s < stage_descs.size(); ++s) {
+            SavedConversation& dst = (s == 0) ? parsed : parsed.stage_images[s - 1];
+            const auto& sd = stage_descs[s];
+            dst.geometry = sd.geometry;
+            dst.layer_lo = sd.layer_lo;
+            dst.layer_hi = sd.layer_hi;
+            dst.cvec = sd.cvec;
+            dst.kv.resize(sd.kv.size());
+            for (size_t l = 0; l < sd.kv.size(); ++l) {
+                const auto& km = sd.kv[l];
+                auto& k = dst.kv[l];
+                k.format = static_cast<int>(km.format);
+                k.cells = km.cells; k.heads = km.heads; k.head_dim = km.head_dim;
+                k.page_size = km.page_size; k.pooled_rows = km.pooled_rows; k.idx_dim = km.idx_dim;
+                k.k.resize_for_overwrite(static_cast<size_t>(km.sizes[0]));
+                k.v.resize_for_overwrite(static_cast<size_t>(km.sizes[1]));
+                k.k_scale.resize_for_overwrite(static_cast<size_t>(km.sizes[2]));
+                k.v_scale.resize_for_overwrite(static_cast<size_t>(km.sizes[3]));
+                k.pooled.resize_for_overwrite(static_cast<size_t>(km.sizes[4]));
+            }
+        }
+        (void) stage_states;
+        return true;
+    };
+    cb.on_stage_state_ready = [&](size_t s, SavedConversation& stg, std::string&) -> bool {
+        SavedConversation& dst = (s == 0) ? parsed : parsed.stage_images[s - 1];
+        dst.live = std::move(stg.live);
+        dst.checkpoints = std::move(stg.checkpoints);
+        return true;
+    };
+    cb.on_kv_slice = [&](int, uint32_t s, uint32_t l, uint32_t part, bool,
+                         uint64_t logical_off, const uint8_t* ptr, size_t len, std::string& err) -> bool {
+        SavedConversation& dst = (s == 0) ? parsed : parsed.stage_images[s - 1];
+        if (l >= dst.kv.size()) { err = "stream hydrate v2: kv layer out of range"; return false; }
+        ConversationKv& kv = dst.kv[l];
+        ConversationBuffer* buf = nullptr;
+        switch (part) {
+            case 0: buf = &kv.k; break;
+            case 1: buf = &kv.v; break;
+            case 2: buf = &kv.k_scale; break;
+            case 3: buf = &kv.v_scale; break;
+            case 4: buf = &kv.pooled; break;
+            default: err = "stream hydrate v2: invalid kv part"; return false;
+        }
+        size_t copied = 0;
+        if (!buf->visit(static_cast<size_t>(logical_off), len, [&](uint8_t* dst_p, size_t n, size_t) {
+                std::memcpy(dst_p, ptr + copied, n);
+                copied += n;
+                return true;
+            })) {
+            err = "stream hydrate v2: kv slice write out of bounds";
+            return false;
+        }
+        return true;
+    };
+
+    StreamReadSummary summary;
+    if (!stream_read_v2_staged(path, id, ring, limits, v2_options, cb, summary, error)) return false;
+    std::string derr;
+    if (!spill_v2_detail::decompress_conv_gdn_inplace(parsed, derr)) {
+        error = derr;
+        return false;
+    }
+    bytes_read = static_cast<size_t>(summary.bytes_read);
+    if (out_summary) *out_summary = summary;
+    out = std::move(parsed);
+    return true;
+}
+
+}  // namespace stream_hydrate_detail
+
+struct StreamHydrateStageTarget {
+    SessionState* session = nullptr;
+    const ModelGeometry* geom = nullptr;
+    const QsaState* draft = nullptr;
+    int device = 0;
+};
+
+struct StreamHydrateGpuStats {
+    uint64_t bytes_read = 0;
+    uint64_t slabs_streamed = 0;
+    uint64_t scatter_launches = 0;
+    uint64_t direct_h2d_calls = 0;
+    uint64_t peak_ring_bytes = 0;
+    bool used_direct_io = false;
+    bool ring_cuda_pinned = false;
+};
+
+/// Direct-to-VRAM streaming 64 MiB O_DIRECT hydrate into 1..4 GPU SessionStates (implemented in conversation_snapshot.cpp).
+/// Eliminates monolithic 3.59 GiB host staging RAM, overlaps Stage-0-first O_DIRECT pread with 4-GPU async H2D,
+/// uses bulk H2D + GPU page-scatter kernel for fragmented SharedKvArena (>64 runs), and fences all 4 restore_streams
+/// via cudaEventSynchronize before reusing either ring slab.
+bool conversation_stream_hydrate_v2_to_sessions(
+    const std::string& path,
+    const SessionFileIdentity& id,
+    const std::vector<StreamHydrateStageTarget>& targets,
+    std::vector<int32_t>& out_tokens,
+    std::vector<ConversationImageKey>& out_images,
+    bool& out_cvec,
+    std::string& error,
+    const SessionReadLimits& limits = {},
+    const SessionV2ReadOptions& v2_options = {},
+    size_t slab_bytes = StreamDirectSlabRing::kDefaultSlabBytes,
+    StreamHydrateGpuStats* stats = nullptr);
+#endif
+
 class NvmeIoManager {
 public:
     using HydrateDoneCallback = std::function<void(const std::string& req_id, bool ok, size_t toks)>;
@@ -1880,6 +2986,10 @@ public:
 #ifdef STRATA_Q4_OPT
         write_queue_max_bytes_atomic_.store(write_queue_max_bytes_, std::memory_order_release);
         spill_dropped_queue_full_.store(0, std::memory_order_release);
+        tbw_gov_ = TbwWriteGovernor(TbwWriteGovernor::Config::from_env());
+        const std::string gov_state_path = (store_.root() / "tbw_governor_state.json").string();
+        tbw_gov_.set_state_path(gov_state_path);
+        (void) tbw_gov_.load_state_file(gov_state_path);
 #endif
         bool push_on = false;
         if (const char* hp = std::getenv("STRATA_NVME_HYDRATE_PUSH"); hp != nullptr && hp[0] != '\0') {
@@ -2037,6 +3147,23 @@ public:
     void record_tbw_write_for_test(uint64_t bytes, bool is_base) {
         std::lock_guard<std::mutex> lk(mu_);
         tbw_gov_.record_write(bytes, is_base);
+    }
+
+    void set_tbw_force_ram_only_path_for_test(const std::string& p) {
+        std::lock_guard<std::mutex> lk(mu_);
+        tbw_gov_.set_force_ram_only_path(p);
+    }
+
+    void set_tbw_config_for_test(const TbwWriteGovernor::Config& cfg) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const std::string sp = store_.is_open() ? (store_.root() / "tbw_governor_state.json").string() : std::string();
+        tbw_gov_ = TbwWriteGovernor(cfg);
+        if (!sp.empty()) tbw_gov_.set_state_path(sp);
+    }
+
+    uint64_t tbw_rolling_24h_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return tbw_gov_.rolling_24h_bytes();
     }
 
     bool host_memory_allows_base(uint64_t est_bytes) const noexcept {
@@ -2289,11 +3416,62 @@ public:
         return dst;
     }
 
+#ifdef STRATA_Q4_OPT
+    /// Zero-copy QSA KV prefix sharing from immutable const base while keeping 100% private GDN/tail/checkpoint states!
+    static std::shared_ptr<SavedConversation> clone_saved_conversation_dedup(
+        const std::shared_ptr<const SavedConversation>& src) {
+        auto dst = std::make_shared<SavedConversation>();
+        auto clone_stage = [&](SavedConversation& out_stg, const SavedConversation& in_stg) {
+            out_stg.geometry = in_stg.geometry;
+            out_stg.layer_lo = in_stg.layer_lo;
+            out_stg.layer_hi = in_stg.layer_hi;
+            // Strictly private GDN + conv4 + tail + dead + ple + block_pos per agent (never shared!)
+            out_stg.live = clone_checkpoint_deep(in_stg.live);
+            out_stg.checkpoints.reserve(in_stg.checkpoints.size());
+            for (const auto& cp : in_stg.checkpoints) out_stg.checkpoints.push_back(clone_checkpoint_deep(cp));
+            out_stg.cvec = in_stg.cvec;
+            out_stg.kv.resize(in_stg.kv.size());
+            for (size_t l = 0; l < in_stg.kv.size(); ++l) {
+                const ConversationKv& bkv = in_stg.kv[l];
+                ConversationKv& dkv = out_stg.kv[l];
+                dkv.format = bkv.format;
+                dkv.cells = bkv.cells;
+                dkv.heads = bkv.heads;
+                dkv.head_dim = bkv.head_dim;
+                dkv.page_size = bkv.page_size;
+                dkv.pooled_rows = bkv.pooled_rows;
+                dkv.idx_dim = bkv.idx_dim;
+                dkv.dev_tag = 0;
+                auto share_buf = [&](ConversationBuffer& d, const ConversationBuffer& b) {
+                    if (b.empty()) return;
+                    std::shared_ptr<const ConversationBuffer> alias(src, &b);
+                    (void) d.attach_shared_prefix(std::move(alias), b.size(), b.size());
+                };
+                share_buf(dkv.k, bkv.k);
+                share_buf(dkv.v, bkv.v);
+                share_buf(dkv.k_scale, bkv.k_scale);
+                share_buf(dkv.v_scale, bkv.v_scale);
+                share_buf(dkv.pooled, bkv.pooled);
+            }
+        };
+        clone_stage(*dst, *src);
+        dst->stage_images.resize(src->stage_images.size());
+        for (size_t s = 0; s < src->stage_images.size(); ++s) {
+            clone_stage(dst->stage_images[s], src->stage_images[s]);
+        }
+        dst->base_ref = src;
+        dst->base_tokens = static_cast<int64_t>(src->live.ids.size());
+        dst->is_immutable_base = false;
+        dst->from_nvme = true;
+        return dst;
+    }
+#endif
+
     // Queue coalesced async write-behind (session or immutable base).
 #ifdef STRATA_Q4_OPT
     bool enqueue_write(std::shared_ptr<SavedConversation> img, const std::string& raw_key,
                        bool is_base = false, const std::string& parent_base_key = {},
-                       bool speculative_base = false) {
+                       bool speculative_base = false, bool is_eviction = false) {
         if (!active() || !img || cancel_writes_.load(std::memory_order_acquire)) return false;
         const std::string k = NvmePersistStore::normalize_key(raw_key);
         if (k.empty()) return false;
@@ -2301,6 +3479,7 @@ public:
         img->wait_all_pending();
         const uint64_t seq = img->live.ids.size();
         const uint64_t img_bytes = img->bytes();
+        const bool evicting = is_eviction || img->evicted_from_ram;
         std::lock_guard<std::mutex> lk(mu_);
         if (stop_.load(std::memory_order_acquire)) return false;
         if (is_base && store_.file_exists(store_.base_path(k))) {
@@ -2309,24 +3488,40 @@ public:
             }
             return true; // write-once immutable base already persisted
         }
-        if (nvme_delta_v2_enabled()) {
-            const uint64_t kh = FlatCacheRingTable::hash_key(k);
-            const uint16_t hits = flat_ring_.touch(kh, static_cast<uint32_t>(seq),
-                                                   static_cast<uint32_t>(std::max<uint64_t>(1, img_bytes >> 10)), is_base);
-            if (!tbw_gov_.allow_write(is_base, seq, hits, img_bytes)) {
-                return false;
-            }
-        } else if (is_base && (speculative_base || tbw_gov_.regime() == TbwWriteGovernor::Regime::Hard)) {
-            const uint64_t kh = FlatCacheRingTable::hash_key(k);
-            const uint16_t hits = flat_ring_.touch(kh, static_cast<uint32_t>(seq),
-                                                   static_cast<uint32_t>(std::max<uint64_t>(1, img_bytes >> 10)), true);
-            if (!tbw_gov_.allow_write(true, seq, hits, img_bytes)) {
-                return false;
+        // Always-on non-stalling TbwWriteGovernor (runs EVEN WHEN STRATA_NVME_DELTA_V2=0!):
+        //   - force_ram_only (/run/nvme-tbw-watchdog/force_ram_only): 0 B ALL NVMe writes (BOTH leaves AND bases), full-speed NVMe reads.
+        //   - Hard (>= 200 GB/day): Graceful RAM-Only Fallback (0 B leaf writes; base trickle <= 16 GB/day), full-speed NVMe reads.
+        //   - Soft (150..200 GB/day): eviction-only leaf flush (>= 32K tok, hits >= 3, 0 ms sleep).
+        //   - Green (< 150 GB/day): full governor on DELTA_V2=1 or speculative bases; min-delta debounce on non-eviction leaves.
+        const bool force_ram_only = tbw_gov_.force_ram_only_active();
+        const TbwWriteGovernor::Regime gov_reg = tbw_gov_.regime();
+        tbw_gov_.maybe_log_regime_transition(gov_reg);
+        if (force_ram_only) return false; // Watchdog force_ram_only: block 100% of NVMe writes (leaves AND bases, 0 B)
+        const uint64_t kh = FlatCacheRingTable::hash_key(k);
+        const uint16_t hits = flat_ring_.touch(kh, static_cast<uint32_t>(seq),
+                                               static_cast<uint32_t>(std::max<uint64_t>(1, img_bytes >> 10)), is_base);
+        if (gov_reg == TbwWriteGovernor::Regime::Hard) {
+            if (!is_base) return false; // Graceful RAM-Only Fallback: 0 B leaf writes
+            if (!tbw_gov_.allow_write(true, seq, hits, img_bytes)) return false;
+        } else if (gov_reg == TbwWriteGovernor::Regime::Soft) {
+            if (!is_base && !evicting) return false; // Soft regime: eviction-only flush, 0 ms sleep
+            if (!tbw_gov_.allow_write(is_base, seq, hits, img_bytes)) return false;
+        } else {
+            if (nvme_delta_v2_enabled()) {
+                if (!tbw_gov_.allow_write(is_base, seq, hits, img_bytes)) return false;
+            } else if (is_base && speculative_base) {
+                if (!tbw_gov_.allow_write(true, seq, hits, img_bytes)) return false;
             }
         }
         if (!is_base) {
             auto it = committed_seq_.find(k);
-            if (it != committed_seq_.end() && it->second >= seq) return true;
+            if (it != committed_seq_.end()) {
+                if (it->second >= seq) return true;
+                const uint64_t min_delta = nvme_flush_min_delta_tokens();
+                if (!evicting && min_delta > 0 && it->second > 0 && (seq - it->second) < min_delta) {
+                    return false;
+                }
+            }
         }
         const uint64_t cap = write_queue_cap_for(is_base);
         for (auto& q : write_queue_) {
@@ -2769,6 +3964,11 @@ public:
         }
         hydrate_threads_.clear();
         if (write_thread_.joinable()) write_thread_.join();
+#ifdef STRATA_Q4_OPT
+        if (store_.is_open()) {
+            (void) tbw_gov_.save_state_file((store_.root() / "tbw_governor_state.json").string());
+        }
+#endif
         flush_dirty_dirs();
         store_.close();
         started_ = false;
@@ -3073,7 +4273,17 @@ private:
                 });
             }
 
+#ifdef STRATA_Q4_OPT
+            bool force_ram_now = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                force_ram_now = tbw_gov_.force_ram_only_active();
+            }
+            if (!stop_.load(std::memory_order_acquire) && !cancel_writes_.load(std::memory_order_acquire) &&
+                !force_ram_now && job.image) {
+#else
             if (!stop_.load(std::memory_order_acquire) && !cancel_writes_.load(std::memory_order_acquire) && job.image) {
+#endif
                 SavedConversation::IoPin pin(*job.image);
                 job.image->wait_all_pending();
 
@@ -3107,10 +4317,17 @@ private:
                     std::vector<SegmentPool::IoExtentPin> ext_pins;
                     if (SegmentPool* sp = segment_pool(); sp != nullptr) {
                         auto pin_buf = [&](const ConversationBuffer& buf) {
+#ifdef STRATA_Q4_OPT
+                            buf.visit_all_backing_allocations([&](const uint8_t* ptr, size_t cap, size_t) {
+                                if (ptr && cap && sp->contains(ptr)) ext_pins.emplace_back(sp, ptr, cap);
+                                return true;
+                            });
+#else
                             buf.visit_allocations([&](const uint8_t* ptr, size_t cap, size_t) {
                                 if (ptr && cap && sp->contains(ptr)) ext_pins.emplace_back(sp, ptr, cap);
                                 return true;
                             });
+#endif
                         };
                         auto pin_conv = [&](const SavedConversation& sc) {
                             for (const auto& kv : sc.kv) {
@@ -3178,7 +4395,13 @@ private:
                             std::lock_guard<std::mutex> lk(mu_);
                             dirty_dirs_.insert(dst.parent_path().string());
                             tbw_gov_.record_write(written, job.is_base);
+#ifdef STRATA_Q4_OPT
+                            tbw_gov_.maybe_persist_state();
+                            tbw_gov_.maybe_log_regime_transition(tbw_gov_.regime());
+                            pace_ms = tbw_gov_.soft_pace_delay_ms(job.is_base, written);
+#else
                             if (nvme_delta_v2_enabled()) pace_ms = tbw_gov_.soft_pace_delay_ms(job.is_base, written);
+#endif
                             if (!job.is_base) {
                                 auto& prev = committed_seq_[job.key];
                                 if (seq > prev) prev = seq;
@@ -3247,7 +4470,13 @@ private:
                 }
                 if (ok) {
                     try {
+#ifdef STRATA_Q4_OPT
+                        conv = conv_ram_base_dedup_enabled()
+                            ? clone_saved_conversation_dedup(task->cached_base)
+                            : clone_saved_conversation_deep(*task->cached_base);
+#else
                         conv = clone_saved_conversation_deep(*task->cached_base);
+#endif
                         if (!task->session_key.empty()) conv->nvme_key = task->session_key;
                         conv->is_immutable_base = false;
                         conv->parent_base_key = task->parent_base_key;
@@ -3296,15 +4525,22 @@ private:
             } else
 #endif
             {
-                ok = session_file_read_v2(task->path.string(), id, *loaded, read_bytes, err, task->limits, ro);
 #ifdef STRATA_Q4_OPT
-                if (ok) {
-                    std::string derr;
-                    if (!spill_v2_detail::decompress_conv_gdn_inplace(*loaded, derr)) {
-                        ok = false;
-                        err = derr;
+                if (nvme_stream_hydrate_enabled()) {
+                    ok = stream_hydrate_detail::stream_read_v2_to_conversation(
+                        task->path.string(), id, *loaded, read_bytes, err, task->limits, ro);
+                } else {
+                    ok = session_file_read_v2(task->path.string(), id, *loaded, read_bytes, err, task->limits, ro);
+                    if (ok) {
+                        std::string derr;
+                        if (!spill_v2_detail::decompress_conv_gdn_inplace(*loaded, derr)) {
+                            ok = false;
+                            err = derr;
+                        }
                     }
                 }
+#else
+                ok = session_file_read_v2(task->path.string(), id, *loaded, read_bytes, err, task->limits, ro);
 #endif
             }
 
@@ -3386,7 +4622,13 @@ private:
                         }
                         if (clone_ok) {
                             try {
+#ifdef STRATA_Q4_OPT
+                                conv = conv_ram_base_dedup_enabled()
+                                    ? clone_saved_conversation_dedup(const_base)
+                                    : clone_saved_conversation_deep(*const_base);
+#else
                                 conv = clone_saved_conversation_deep(*const_base);
+#endif
                                 if (!task->session_key.empty()) conv->nvme_key = task->session_key;
                                 conv->is_immutable_base = false;
                                 conv->parent_base_key = task->parent_base_key;

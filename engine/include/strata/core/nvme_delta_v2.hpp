@@ -48,7 +48,12 @@ inline bool nvme_delta_v2_enabled() {
 inline constexpr uint32_t kDeltaV2AlignBytes      = 4096u;
 inline constexpr uint32_t kDeltaV2QsaChunkTokens  = 64u;
 inline constexpr uint32_t kDeltaV2QsaChunkBytesQ4 = 64u * 6400u;     // 409,600 B = 400 KiB = 100 x 4 KiB blocks
+#ifdef STRATA_Q4_OPT
+inline constexpr uint64_t kDeltaV2PingPongSlotDef = 68ULL << 20;     // 68 MiB per slot (fits 63.95 MiB lossless FP32 GDN+conv4+tail + margin)
+inline constexpr uint64_t kDeltaV2LegacyPingPongSlotDef = 48ULL << 20; // legacy on-disk 48 MiB stride compat
+#else
 inline constexpr uint64_t kDeltaV2PingPongSlotDef = 48ULL << 20;     // 48 MiB per slot (96 MiB total: Slot 0 + Slot 1)
+#endif
 inline constexpr uint32_t kDeltaV2SlotHeaderBytes = 4096u;           // 4 KiB-aligned slot header
 
 namespace delta_v2_detail {
@@ -495,6 +500,36 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
             bool ro_direct = false;
             int ro_fd = delta_v2_detail::open_odirect_ro(gdn_path, ro_direct);
             if (ro_fd >= 0) {
+#ifdef STRATA_Q4_OPT
+                delta_v2_detail::Aligned4KBuf hb(kDeltaV2SlotHeaderBytes);
+                std::string perr;
+                auto try_read_stride = [&](uint64_t off) -> bool {
+                    if (!hb.ptr || off + kDeltaV2SlotHeaderBytes > fsz) return false;
+                    if (!delta_v2_detail::pread_all(ro_fd, hb.ptr, kDeltaV2SlotHeaderBytes, off, perr)) return false;
+                    PingPongGdnSlotHeader h0{};
+                    std::memcpy(&h0, hb.ptr, sizeof(h0));
+                    const uint32_t scrc = h0.header_crc32c;
+                    h0.header_crc32c = 0;
+                    if (std::memcmp(h0.magic, "STRGDN02", 8) == 0 && h0.version == 2 && h0.commit_seq > 0 &&
+                        delta_v2_detail::crc32c(&h0, sizeof(h0)) == scrc &&
+                        h0.slot_bytes >= kDeltaV2SlotHeaderBytes * 2 &&
+                        (h0.slot_bytes % kDeltaV2AlignBytes) == 0) {
+                        existing_slot_bytes = h0.slot_bytes;
+                        return true;
+                    }
+                    return false;
+                };
+                if (!try_read_stride(0)) {
+                    const uint64_t half = fsz / 2ULL;
+                    bool got = false;
+                    if (half >= kDeltaV2SlotHeaderBytes * 2 && (half % kDeltaV2AlignBytes) == 0) {
+                        got = try_read_stride(half);
+                    }
+                    if (!got && kDeltaV2LegacyPingPongSlotDef != half) {
+                        (void) try_read_stride(kDeltaV2LegacyPingPongSlotDef);
+                    }
+                }
+#else
                 delta_v2_detail::Aligned4KBuf hb(kDeltaV2SlotHeaderBytes);
                 std::string perr;
                 if (hb.ptr && delta_v2_detail::pread_all(ro_fd, hb.ptr, kDeltaV2SlotHeaderBytes, 0, perr)) {
@@ -509,6 +544,7 @@ inline DeltaV2CommitResult nvme_delta_v2_commit(const DeltaV2CommitRequest& req)
                         existing_slot_bytes = h0.slot_bytes;
                     }
                 }
+#endif
                 ::close(ro_fd);
             }
             if (existing_slot_bytes == 0 && (fsz % (2ULL * kDeltaV2AlignBytes)) == 0) {
@@ -726,10 +762,20 @@ inline bool nvme_delta_v2_probe(const std::string& base_path_prefix,
         if (half >= kDeltaV2SlotHeaderBytes * 2 && (half % kDeltaV2AlignBytes) == 0) {
             s1 = probe_at(half);
         }
+#ifdef STRATA_Q4_OPT
+        if (!s1 && slot_bytes_hint >= kDeltaV2SlotHeaderBytes * 2 &&
+            (slot_bytes_hint % kDeltaV2AlignBytes) == 0 && slot_bytes_hint != half) {
+            s1 = probe_at(slot_bytes_hint);
+        }
+        if (!s1 && kDeltaV2LegacyPingPongSlotDef != half && kDeltaV2LegacyPingPongSlotDef != slot_bytes_hint) {
+            (void) probe_at(kDeltaV2LegacyPingPongSlotDef);
+        }
+#else
         if (!s1 && slot_bytes_hint >= kDeltaV2SlotHeaderBytes * 2 &&
             (slot_bytes_hint % kDeltaV2AlignBytes) == 0 && slot_bytes_hint != half) {
             (void) probe_at(slot_bytes_hint);
         }
+#endif
     }
     ::close(gfd);
     if (!found) { error = "nvme_delta_v2_probe: no valid slot header"; return false; }
@@ -818,6 +864,12 @@ inline DeltaV2RestoreResult nvme_delta_v2_restore(const std::string& base_path_p
             (slot_bytes_hint % kDeltaV2AlignBytes) == 0 && slot_bytes_hint != half) {
             probe_slot(1, slot_bytes_hint);
         }
+#ifdef STRATA_Q4_OPT
+        if (!cands[1].hdr_valid && kDeltaV2LegacyPingPongSlotDef != half &&
+            kDeltaV2LegacyPingPongSlotDef != slot_bytes_hint) {
+            probe_slot(1, kDeltaV2LegacyPingPongSlotDef);
+        }
+#endif
     }
 
     // Order candidates highest commit_seq first; if highest fails payload CRC, roll back to previous slot!
