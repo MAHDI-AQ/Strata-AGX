@@ -42,6 +42,7 @@ from serve.nvme_reaper import (
     env_flag,
     env_int,
     normalize_nvme_key,
+    prune_lineage_sqlite,
     resolve_nvme_v2_dir,
     session_hash64,
     tokens_hash64,
@@ -484,32 +485,153 @@ def compute_merkle_ladder(
     return out
 
 
+_MSG_MAGIC_ZLIB = b"\x00STRATA_ZLIB1:"
+_MSG_MAGIC_ZSTD = b"\x00STRATA_ZSTD1:"
+_MEM_RESPONSES_DEFAULT_MAX_MIB = 64
+_NON_RESPONSES_ENDPOINTS = frozenset(
+    ("openai", "anthropic", "chat", "chat_completions", "messages", "/v1/chat/completions", "/v1/messages")
+)
+_RESPONSES_ENDPOINTS = frozenset(("responses", "/v1/responses"))
+_NON_RESPONSES_ID_PREFIXES = ("chatcmpl", "msg_", "cmpl-")
+
+
+def _zstd_decompress(data: bytes) -> bytes:
+    try:
+        from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+        return _stdlib_zstd.decompress(data)
+    except Exception:
+        pass
+    try:
+        import zstandard as _zstd_pkg  # type: ignore[import-not-found]
+        return _zstd_pkg.ZstdDecompressor().decompress(data)
+    except Exception as exc:
+        raise RuntimeError("zstd decompressor unavailable for STRATA_ZSTD1 lineage payload") from exc
+
+
+def _encode_messages_payload(messages: list[dict] | None) -> bytes | None:
+    """Serialize and zlib-compress /v1/responses messages with a magic prefix (transparent on read)."""
+    if messages is None:
+        return None
+    raw = _fast_json_bytes(messages)
+    return _MSG_MAGIC_ZLIB + zlib.compress(raw, level=3)
+
+
+def _decode_messages_payload(raw: Any) -> list[dict] | None:
+    """Decode compressed (zlib/zstd) or legacy uncompressed JSON messages_json column values."""
+    if raw is None or raw == "" or raw == b"":
+        return None
+    if isinstance(raw, memoryview):
+        raw = bytes(raw)
+    _loads = _orjson.loads if _orjson is not None else json.loads
+    if isinstance(raw, (bytes, bytearray)):
+        b = bytes(raw)
+        if b.startswith(_MSG_MAGIC_ZLIB):
+            return _loads(zlib.decompress(b[len(_MSG_MAGIC_ZLIB):]))
+        if b.startswith(_MSG_MAGIC_ZSTD):
+            return _loads(_zstd_decompress(b[len(_MSG_MAGIC_ZSTD):]))
+        return _loads(b)
+    if isinstance(raw, str):
+        return _loads(raw)
+    return None
+
+
+def _should_store_response_messages(
+    endpoint: str = "",
+    response_id: str = "",
+    store_messages: bool | None = None,
+) -> bool:
+    """Keep messages_json blobs ONLY for /v1/responses replay; skip stateless chat/messages endpoints."""
+    if store_messages is not None:
+        return bool(store_messages)
+    ep = (endpoint or "").strip().lower()
+    if ep in _NON_RESPONSES_ENDPOINTS:
+        return False
+    if ep in _RESPONSES_ENDPOINTS:
+        return True
+    if response_id and response_id.startswith(_NON_RESPONSES_ID_PREFIXES):
+        return False
+    return True
+
+
+def _estimate_obj_bytes(obj: Any) -> int:
+    """Iterative approximate heap-byte estimator for _mem_responses byte-budget accounting."""
+    total = 0
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if cur is None or isinstance(cur, (bool, int, float)):
+            total += 28
+        elif isinstance(cur, str):
+            total += 49 + len(cur)
+        elif isinstance(cur, (bytes, bytearray, memoryview)):
+            total += 33 + len(cur)
+        elif isinstance(cur, dict):
+            total += 240
+            for k, v in cur.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            total += 64 + 8 * len(cur)
+            stack.extend(cur)
+        else:
+            total += 64
+    return total
+
+
 class ResponseLineageStore:
     """Persistent SQLite WAL store with write-through RAM overlay and bounded async SQLite commit worker."""
 
     _MEM_MAX = 1024
+    _MEM_RESPONSES_MAX_BYTES = _MEM_RESPONSES_DEFAULT_MAX_MIB * 1024 * 1024
     _QUEUE_MAX = 2048
 
-    def __init__(self, root_dir: str | None = None, db_path: str | None = None) -> None:
+    def __init__(
+        self,
+        root_dir: str | None = None,
+        db_path: str | None = None,
+        *,
+        max_mem_response_bytes: int | None = None,
+        ttl_sec: float | None = None,
+    ) -> None:
         self.root_dir = root_dir or resolve_nvme_v2_dir()
         self.db_path = db_path or os.path.join(self.root_dir, "response_lineage.sqlite")
+        if max_mem_response_bytes is not None:
+            self.max_mem_response_bytes = max(0, int(max_mem_response_bytes))
+        else:
+            cap_mib = max(0, env_int("STRATA_LINEAGE_MEM_MAX_MIB", _MEM_RESPONSES_DEFAULT_MAX_MIB))
+            self.max_mem_response_bytes = cap_mib * 1024 * 1024
+        if ttl_sec is not None:
+            self.ttl_sec = float(ttl_sec)
+        elif os.environ.get("STRATA_LINEAGE_TTL_SEC", "").strip():
+            self.ttl_sec = float(env_int("STRATA_LINEAGE_TTL_SEC", 604800))
+        else:
+            self.ttl_sec = float(env_int("STRATA_NVME_TTL_SEC", 604800))
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._mem_lock = threading.Lock()
         self._mem_responses: collections.OrderedDict[str, dict] = collections.OrderedDict()
+        self._mem_response_sizes: dict[str, int] = {}
+        self._mem_response_bytes: int = 0
         self._mem_conversations: collections.OrderedDict[str, dict] = collections.OrderedDict()
         self._mem_aliases: collections.OrderedDict[str, dict] = collections.OrderedDict()
         self._write_q: queue.Queue = queue.Queue(maxsize=self._QUEUE_MAX)
         self._worker: threading.Thread | None = None
         self._closed = False
 
+    @property
+    def mem_response_bytes(self) -> int:
+        with self._mem_lock:
+            return self._mem_response_bytes
+
     def _ensure_conn(self) -> sqlite3.Connection:
         if self._conn is not None:
             return self._conn
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=2000;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS response_lineage (
@@ -547,6 +669,10 @@ class ResponseLineageStore:
             )
             """
         )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_response_lineage_updated_at ON response_lineage(updated_at);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_conversation_lineage_updated_at ON conversation_lineage(updated_at);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alias_lineage_updated_at ON alias_lineage(updated_at);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_alias_lineage_session_key ON alias_lineage(session_key);")
         conn.commit()
         self._conn = conn
         return conn
@@ -558,10 +684,37 @@ class ResponseLineageStore:
             while len(table) > self._MEM_MAX:
                 table.popitem(last=False)
 
+    def _mem_put_response(self, key: str, value: dict) -> None:
+        est = _estimate_obj_bytes(value)
+        with self._mem_lock:
+            old_sz = self._mem_response_sizes.pop(key, None)
+            if old_sz is not None:
+                self._mem_response_bytes = max(0, self._mem_response_bytes - old_sz)
+                self._mem_responses.pop(key, None)
+            if self.max_mem_response_bytes <= 0 or est > self.max_mem_response_bytes:
+                return
+            self._mem_responses[key] = value
+            self._mem_responses.move_to_end(key)
+            self._mem_response_sizes[key] = est
+            self._mem_response_bytes += est
+            while (
+                len(self._mem_responses) > self._MEM_MAX
+                or self._mem_response_bytes > self.max_mem_response_bytes
+            ):
+                ev_k, _ = self._mem_responses.popitem(last=False)
+                ev_sz = self._mem_response_sizes.pop(ev_k, 0)
+                self._mem_response_bytes = max(0, self._mem_response_bytes - ev_sz)
+
     def _mem_get(self, table: collections.OrderedDict[str, dict], key: str) -> dict | None:
         with self._mem_lock:
             hit = table.get(key)
             if hit is not None:
+                if self.ttl_sec > 0 and (time.time() - float(hit.get("updated_at", 0.0))) > self.ttl_sec:
+                    table.pop(key, None)
+                    if table is self._mem_responses:
+                        ev_sz = self._mem_response_sizes.pop(key, 0)
+                        self._mem_response_bytes = max(0, self._mem_response_bytes - ev_sz)
+                    return None
                 table.move_to_end(key)
                 return dict(hit)
             return None
@@ -575,7 +728,7 @@ class ResponseLineageStore:
         for item in batch:
             if item[0] == "response":
                 _, response_id, session_key, session_id, seq_len, prompt_crc32, messages, now = item
-                msg_json = _fast_json_bytes(messages).decode("utf-8") if messages is not None else None
+                msg_json = _encode_messages_payload(messages)
                 prepared.append(("response", response_id, session_key, session_id, int(seq_len), int(prompt_crc32), msg_json, now))
             else:
                 prepared.append(item)
@@ -721,13 +874,16 @@ class ResponseLineageStore:
         seq_len: int,
         prompt_crc32: int = 0,
         messages: list[dict] | None = None,
+        *,
+        endpoint: str = "",
+        store_messages: bool | None = None,
     ) -> None:
         if not response_id or not session_key:
             return
         now = time.time()
-        msgs_copy = list(messages) if messages is not None else None
-        self._mem_put(
-            self._mem_responses,
+        keep_msgs = _should_store_response_messages(endpoint, response_id, store_messages)
+        msgs_copy = list(messages) if (keep_msgs and messages is not None) else None
+        self._mem_put_response(
             response_id,
             {
                 "response_id": response_id,
@@ -749,6 +905,9 @@ class ResponseLineageStore:
             if hit.get("messages") is not None:
                 hit["messages"] = list(hit["messages"])
             return hit
+        w = self._worker
+        if not self._closed and w is not None and w.is_alive() and w is not threading.current_thread():
+            self.flush(timeout=1.0)
         with self._lock:
             if self._closed:
                 return None
@@ -759,10 +918,13 @@ class ResponseLineageStore:
             ).fetchone()
         if not row:
             return None
+        updated_at = float(row[5])
+        if self.ttl_sec > 0 and (time.time() - updated_at) > self.ttl_sec:
+            return None
         msgs = None
         if row[4]:
             try:
-                msgs = _orjson.loads(row[4]) if _orjson is not None else json.loads(row[4])
+                msgs = _decode_messages_payload(row[4])
             except Exception:
                 msgs = None
         res = {
@@ -772,10 +934,13 @@ class ResponseLineageStore:
             "seq_len": int(row[2]),
             "prompt_crc32": int(row[3]),
             "messages": msgs,
-            "updated_at": float(row[5]),
+            "updated_at": updated_at,
         }
-        self._mem_put(self._mem_responses, response_id, res)
-        return dict(res)
+        self._mem_put_response(response_id, res)
+        out = dict(res)
+        if out.get("messages") is not None:
+            out["messages"] = list(out["messages"])
+        return out
 
     def put_conversation(
         self,
@@ -880,6 +1045,51 @@ class ResponseLineageStore:
         }
         self._mem_put(self._mem_aliases, alias_hash, res)
         return dict(res)
+
+    def prune_expired(
+        self,
+        *,
+        ttl_sec: float | None = None,
+        max_rows: int = 50000,
+        vacuum_pages: int = 500,
+        now: float | None = None,
+        active_keys: Sequence[str] | set[str] | None = None,
+        reaped_keys: Sequence[str] | set[str] | None = None,
+        surviving_keys: Sequence[str] | set[str] | None = None,
+        orphan_alias_grace_sec: float | None = None,
+    ) -> dict:
+        """Flush queued writes, prune expired/orphan rows + incremental_vacuum, and evict stale RAM entries."""
+        self.flush(timeout=2.0)
+        eff_ttl = float(self.ttl_sec if ttl_sec is None else ttl_sec)
+        cur_time = time.time() if now is None else float(now)
+        with self._lock:
+            if self._closed:
+                return {}
+            conn = self._ensure_conn()
+            stats = prune_lineage_sqlite(
+                self.db_path,
+                ttl_sec=eff_ttl,
+                max_rows=max_rows,
+                vacuum_pages=vacuum_pages,
+                now=cur_time,
+                active_keys=active_keys,
+                reaped_keys=reaped_keys,
+                surviving_keys=surviving_keys,
+                orphan_alias_grace_sec=orphan_alias_grace_sec,
+                conn=conn,
+            )
+        if eff_ttl > 0:
+            cutoff = cur_time - eff_ttl
+            with self._mem_lock:
+                for k in [k for k, v in self._mem_responses.items() if float(v.get("updated_at", 0.0)) < cutoff]:
+                    self._mem_responses.pop(k, None)
+                    ev_sz = self._mem_response_sizes.pop(k, 0)
+                    self._mem_response_bytes = max(0, self._mem_response_bytes - ev_sz)
+                for k in [k for k, v in self._mem_conversations.items() if float(v.get("updated_at", 0.0)) < cutoff]:
+                    self._mem_conversations.pop(k, None)
+                for k in [k for k, v in self._mem_aliases.items() if float(v.get("updated_at", 0.0)) < cutoff]:
+                    self._mem_aliases.pop(k, None)
+        return stats
 
     def close(self, timeout: float = 5.0) -> None:
         t = self._worker
@@ -1081,6 +1291,8 @@ class SessionResolution:
     previous_messages: list[dict] | None = None
     conversation_id: str = ""
     previous_response_id: str = ""
+    endpoint: str = ""
+    store_response: bool = True
 
 
 @dataclass(slots=True)
@@ -1486,6 +1698,7 @@ def resolve_and_acquire_session(
     unified_on = env_flag("STRATA_UNIFIED_SESSION_LEASE", "0")
     hash_v2_on = env_flag("STRATA_SESSION_HASH_V2", "0")
     req_dict = req if isinstance(req, dict) else {}
+    store_resp = (req_dict.get("store") is not False) if endpoint == "responses" else False
     msgs = messages or []
     last_asst_idx = max(
         (i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "assistant"),
@@ -1505,6 +1718,8 @@ def resolve_and_acquire_session(
                 expected_crc32=row["prompt_crc32"],
                 previous_messages=row.get("messages"),
                 previous_response_id=prev_resp_id,
+                endpoint=endpoint,
+                store_response=store_resp,
             )
 
     # Priority 1b: Explicit headers / conversation / metadata / prompt_cache_key.
@@ -1526,6 +1741,8 @@ def resolve_and_acquire_session(
                     expected_seq=crow["seq_len"],
                     conversation_id=conv_id,
                     previous_response_id=prev_resp_id,
+                    endpoint=endpoint,
+                    store_response=store_resp,
                 )
 
     if raw_sid:
@@ -1537,6 +1754,8 @@ def resolve_and_acquire_session(
             is_turn1=(last_asst_idx < 0),
             conversation_id=conv_id,
             previous_response_id=prev_resp_id,
+            endpoint=endpoint,
+            store_response=store_resp,
         )
 
     # Priority 2: STRATA_SESSION_HASH_V2 (collision-proof Turn-1 UUIDv4 + post-turn token prefix alias).
@@ -1550,6 +1769,8 @@ def resolve_and_acquire_session(
                 is_turn1=True,
                 conversation_id=conv_id,
                 previous_response_id=prev_resp_id,
+                endpoint=endpoint,
+                store_response=store_resp,
             )
         prehydrate_v2 = env_flag("STRATA_HASH_V2_PREHYDRATE", "0")
         prefix_tokens: list[int] | None = None
@@ -1592,6 +1813,8 @@ def resolve_and_acquire_session(
                         expected_crc32=hit["prefix_crc32"],
                         conversation_id=conv_id,
                         previous_response_id=prev_resp_id,
+                        endpoint=endpoint,
+                        store_response=store_resp,
                     )
         skey = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
         return SessionResolution(
@@ -1600,6 +1823,8 @@ def resolve_and_acquire_session(
             source="hash_v2_miss",
             conversation_id=conv_id,
             previous_response_id=prev_resp_id,
+            endpoint=endpoint,
+            store_response=store_resp,
         )
 
     # Fallback: legacy STRATA_SESSION_HASH=1 behavior when hash_v2 is off.
@@ -1612,6 +1837,8 @@ def resolve_and_acquire_session(
             is_turn1=(last_asst_idx < 0),
             conversation_id=conv_id,
             previous_response_id=prev_resp_id,
+            endpoint=endpoint,
+            store_response=store_resp,
         )
     if prev_resp_id:
         skey = normalize_nvme_key(f"resp:{prev_resp_id}")
@@ -1620,6 +1847,8 @@ def resolve_and_acquire_session(
             session_key=skey,
             source="previous_response_id_fallback",
             previous_response_id=prev_resp_id,
+            endpoint=endpoint,
+            store_response=store_resp,
         )
     if unified_on and endpoint == "responses" and (allow_hash_v2 or not hash_v2_on):
         skey = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
@@ -1630,8 +1859,10 @@ def resolve_and_acquire_session(
             is_turn1=True,
             conversation_id=conv_id,
             previous_response_id=prev_resp_id,
+            endpoint=endpoint,
+            store_response=store_resp,
         )
-    return SessionResolution(session_id="", session_key="", source="none")
+    return SessionResolution(session_id="", session_key="", source="none", endpoint=endpoint, store_response=store_resp)
 
 
 def _compute_prefix_alias_bytes(tenant_fp: str, model_fp: str, prefix_bytes: bytes, suffix_bytes: bytes = b"") -> str:
@@ -1662,6 +1893,8 @@ def record_turn_lineage(
     response_id: str = "",
     lineage_store: ResponseLineageStore | None = None,
     reaper: Any = None,
+    endpoint: str = "",
+    store_messages: bool | None = None,
 ) -> None:
     """Register post-turn response_id, conversation_id, and O(completion_tokens) hash_v2 aliases."""
     if not resolution.session_key:
@@ -1691,9 +1924,18 @@ def record_turn_lineage(
                 else assistant_message
             )
             if response_id:
-                updated_msgs = list(messages or [])
-                if norm_asst is not None:
-                    updated_msgs.append(norm_asst)
+                eff_ep = endpoint or getattr(resolution, "endpoint", "") or ""
+                if store_messages is not None:
+                    keep_msgs = bool(store_messages)
+                elif eff_ep.strip().lower() in _RESPONSES_ENDPOINTS:
+                    keep_msgs = bool(getattr(resolution, "store_response", True))
+                else:
+                    keep_msgs = _should_store_response_messages(eff_ep, response_id)
+                updated_msgs = None
+                if keep_msgs:
+                    updated_msgs = list(messages or [])
+                    if norm_asst is not None:
+                        updated_msgs.append(norm_asst)
                 lineage_store.put_response(
                     response_id,
                     resolution.session_key,
@@ -1701,6 +1943,8 @@ def record_turn_lineage(
                     full_len,
                     prompt_crc32=full_crc,
                     messages=updated_msgs,
+                    endpoint=eff_ep,
+                    store_messages=keep_msgs,
                 )
             if resolution.conversation_id:
                 lineage_store.put_conversation(

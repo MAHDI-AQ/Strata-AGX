@@ -264,6 +264,18 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
+#ifdef STRATA_Q4_OPT
+    /// Backing tier for `--ple-io ram` ("1 GiB hugetlb", "2 MiB hugetlb", "2 MiB THP", "4 KiB anon fallback", "file-mmap", or "none").
+    const char* ram_backing_tier() const;
+    /// Achieved hugepage-backed bytes measured from `/proc/self/smaps` (0 on non-Linux or file-mmap).
+    uint64_t hugepage_bytes() const;
+    /// Base address and byte length of the anonymous hugepage mapping (nullptr / 0 when using file-mmap).
+    const void* anon_mapping_base() const;
+    size_t anon_mapping_len() const;
+    /// Diagnostics for the persistent gather worker pool (`STRATA_PLE_GATHER_POOL=1`).
+    unsigned gather_pool_workers() const;
+    uint64_t gather_pool_dispatches() const;
+#endif
 
 private:
     struct Impl;

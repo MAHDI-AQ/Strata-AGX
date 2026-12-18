@@ -26,6 +26,7 @@ import hashlib
 import logging
 import os
 import re
+import sqlite3
 import stat
 import struct
 import sys
@@ -373,6 +374,221 @@ class NvmeCatalogEntry:
     extra_files: tuple[tuple[str, str, int, int], ...] = ()  # linked delta V2 sidecars: ((name, path, size, ino), ...)
 
 
+
+def prune_lineage_sqlite(
+    db_path: str,
+    *,
+    ttl_sec: float = 604800.0,
+    max_rows: int = 50000,
+    max_delete_per_pass: int = 2000,
+    vacuum_pages: int = 500,
+    now: float | None = None,
+    active_keys: Iterable[str] | None = None,
+    reaped_keys: Iterable[str] | None = None,
+    surviving_keys: Iterable[str] | None = None,
+    orphan_alias_grace_sec: float | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> dict:
+    """
+    Bounded, non-blocking TTL + orphan-alias + row-cap pruner and incremental_vacuum pass
+    for response_lineage.sqlite.
+
+    Deletes rows in small committed chunks so live WAL readers/writers are never stalled.
+    """
+    stats = {
+        "deleted_responses": 0,
+        "deleted_conversations": 0,
+        "deleted_aliases": 0,
+        "deleted_orphan_aliases": 0,
+        "auto_vacuum_mode": 0,
+        "freelist_before": 0,
+        "freelist_after": 0,
+        "vacuumed_pages": 0,
+    }
+    own_conn = conn is None
+    if own_conn and (not db_path or not os.path.exists(db_path)):
+        return stats
+
+    def _norm_key_set(keys: Iterable[str] | None) -> set[str]:
+        out: set[str] = set()
+        if keys is None:
+            return out
+        for k in keys:
+            if not k:
+                continue
+            sk = str(k)
+            out.add(sk)
+            nk = normalize_nvme_key(sk)
+            if nk:
+                out.add(nk)
+        return out
+
+    pinned = _norm_key_set(active_keys)
+    reaped = _norm_key_set(reaped_keys)
+    surviving = _norm_key_set(surviving_keys) if surviving_keys is not None else None
+
+    def _is_pinned(sk: str) -> bool:
+        if not pinned or not sk:
+            return False
+        if sk in pinned:
+            return True
+        nk = normalize_nvme_key(sk)
+        return bool(nk and nk in pinned)
+
+    def _chunk_delete(c: sqlite3.Connection, table: str, pk_col: str, pks: list[str], chunk_size: int = 250) -> int:
+        deleted = 0
+        for i in range(0, len(pks), chunk_size):
+            batch = pks[i : i + chunk_size]
+            if not batch:
+                continue
+            placeholders = ",".join("?" for _ in batch)
+            cur_del = c.execute(f"DELETE FROM {table} WHERE {pk_col} IN ({placeholders})", batch)
+            c.commit()
+            deleted += max(0, int(cur_del.rowcount or 0))
+        return deleted
+
+    c = conn
+    try:
+        if own_conn:
+            c = sqlite3.connect(db_path, timeout=2.0)
+            c.execute("PRAGMA busy_timeout=2000;")
+        assert c is not None
+
+        tables = {
+            row[0]
+            for row in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        cur_time = time.time() if now is None else float(now)
+        ttl = float(ttl_sec)
+        cutoff = (cur_time - ttl) if ttl > 0 else None
+        budget = max(1, int(max_delete_per_pass))
+        chunk_cap = max(1, min(250, budget))
+
+        # 1) Bounded 7-day TTL expiry across all lineage tables (preserving pinned active sessions).
+        table_specs = (
+            ("response_lineage", "response_id", "deleted_responses"),
+            ("conversation_lineage", "conversation_id", "deleted_conversations"),
+            ("alias_lineage", "alias_hash", "deleted_aliases"),
+        )
+        if cutoff is not None:
+            for tbl, pk_col, stat_key in table_specs:
+                if tbl not in tables:
+                    continue
+                rows = c.execute(
+                    f"SELECT {pk_col}, session_key FROM {tbl} WHERE updated_at < ? ORDER BY updated_at ASC LIMIT ?",
+                    (cutoff, budget),
+                ).fetchall()
+                to_del = [r[0] for r in rows if not _is_pinned(str(r[1] or ""))]
+                if to_del:
+                    stats[stat_key] += _chunk_delete(c, tbl, pk_col, to_del, chunk_cap)
+
+        # 2) Orphan alias cleanup:
+        #    (a) aliases whose session file was just reaped from NVMe (not pinned),
+        #    (b) dangling aliases older than grace window with no live session/response/conversation.
+        if "alias_lineage" in tables:
+            rem_budget = max(0, budget - stats["deleted_aliases"])
+            if rem_budget > 0 and reaped:
+                orphan_pks: list[str] = []
+                for sk in sorted(reaped):
+                    if _is_pinned(sk):
+                        continue
+                    rows = c.execute(
+                        "SELECT alias_hash FROM alias_lineage WHERE session_key = ? LIMIT ?",
+                        (sk, rem_budget - len(orphan_pks)),
+                    ).fetchall()
+                    orphan_pks.extend(r[0] for r in rows)
+                    if len(orphan_pks) >= rem_budget:
+                        break
+                if orphan_pks:
+                    n_del = _chunk_delete(c, "alias_lineage", "alias_hash", orphan_pks, chunk_cap)
+                    stats["deleted_orphan_aliases"] += n_del
+                    rem_budget = max(0, rem_budget - n_del)
+
+            if rem_budget > 0 and surviving is not None:
+                grace = (
+                    float(orphan_alias_grace_sec)
+                    if orphan_alias_grace_sec is not None
+                    else (min(ttl, 86400.0) if ttl > 0 else 86400.0)
+                )
+                orphan_cutoff = cur_time - max(0.0, grace)
+                conds = ["a.updated_at < ?"]
+                if "response_lineage" in tables:
+                    conds.append("NOT EXISTS (SELECT 1 FROM response_lineage r WHERE r.session_key = a.session_key)")
+                if "conversation_lineage" in tables:
+                    conds.append("NOT EXISTS (SELECT 1 FROM conversation_lineage cv WHERE cv.session_key = a.session_key)")
+                sql = (
+                    "SELECT a.alias_hash, a.session_key FROM alias_lineage a "
+                    f"WHERE {' AND '.join(conds)} ORDER BY a.updated_at ASC LIMIT ?"
+                )
+                rows = c.execute(sql, (orphan_cutoff, rem_budget)).fetchall()
+                to_del = []
+                for ah, sk in rows:
+                    s_sk = str(sk or "")
+                    if _is_pinned(s_sk):
+                        continue
+                    nk = normalize_nvme_key(s_sk)
+                    if s_sk in surviving or (nk and nk in surviving):
+                        continue
+                    to_del.append(ah)
+                if to_del:
+                    stats["deleted_orphan_aliases"] += _chunk_delete(c, "alias_lineage", "alias_hash", to_del, chunk_cap)
+
+        # 3) Bounded row cap per table so unbounded traffic cannot grow SQLite indefinitely.
+        row_cap = max(0, int(max_rows))
+        if row_cap > 0:
+            for tbl, pk_col, stat_key in table_specs:
+                if tbl not in tables:
+                    continue
+                cnt_row = c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+                total_rows = int(cnt_row[0]) if cnt_row else 0
+                if total_rows > row_cap:
+                    excess = min(total_rows - row_cap, budget)
+                    rows = c.execute(
+                        f"SELECT {pk_col}, session_key FROM {tbl} ORDER BY updated_at ASC LIMIT ?",
+                        (excess,),
+                    ).fetchall()
+                    to_del = [r[0] for r in rows if not _is_pinned(str(r[1] or ""))]
+                    if to_del:
+                        stats[stat_key] += _chunk_delete(c, tbl, pk_col, to_del, chunk_cap)
+
+        # 4) Incremental vacuum & non-blocking passive WAL checkpoint.
+        av_row = c.execute("PRAGMA auto_vacuum;").fetchone()
+        auto_vacuum_mode = int(av_row[0]) if av_row else 0
+        fl_before_row = c.execute("PRAGMA freelist_count;").fetchone()
+        freelist_before = int(fl_before_row[0]) if fl_before_row else 0
+        stats["auto_vacuum_mode"] = auto_vacuum_mode
+        stats["freelist_before"] = freelist_before
+
+        v_pages = max(0, int(vacuum_pages))
+        if auto_vacuum_mode == 2 and freelist_before > 0 and v_pages > 0:
+            c.commit()
+            c.execute(f"PRAGMA incremental_vacuum({v_pages});").fetchall()
+
+        fl_after_row = c.execute("PRAGMA freelist_count;").fetchone()
+        freelist_after = int(fl_after_row[0]) if fl_after_row else 0
+        stats["freelist_after"] = freelist_after
+        stats["vacuumed_pages"] = max(0, freelist_before - freelist_after)
+
+        total_deleted = (
+            stats["deleted_responses"]
+            + stats["deleted_conversations"]
+            + stats["deleted_aliases"]
+            + stats["deleted_orphan_aliases"]
+        )
+        if total_deleted > 0 or stats["vacuumed_pages"] > 0:
+            try:
+                c.execute("PRAGMA wal_checkpoint(PASSIVE);").fetchall()
+            except sqlite3.OperationalError:
+                pass
+    finally:
+        if own_conn and c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+    return stats
+
+
 class NvmeReaper:
     """Startup catalog scanner, orphan sweeper, mtime touch tracker, and TTL/LRU reaper."""
 
@@ -388,6 +604,10 @@ class NvmeReaper:
         touch_min_interval_sec: float | None = None,
         pid_alive_fn: Callable[[int], bool] | None = None,
         active_keys_fn: Callable[[], Iterable[str]] | None = None,
+        lineage_db_path: str | None = None,
+        lineage_ttl_sec: float | None = None,
+        lineage_max_rows: int | None = None,
+        lineage_vacuum_pages: int = 500,
     ) -> None:
         self.root_dir = root_dir or resolve_nvme_v2_dir()
         self.ttl_sec = float(ttl_sec) if ttl_sec is not None else float(env_int("STRATA_NVME_TTL_SEC", 604800))
@@ -435,6 +655,19 @@ class NvmeReaper:
         )
         self._pid_alive = pid_alive_fn or is_pid_alive
         self._active_keys_fn = active_keys_fn
+        self.lineage_db_path = lineage_db_path or os.path.join(self.root_dir, "response_lineage.sqlite")
+        if lineage_ttl_sec is not None:
+            self.lineage_ttl_sec = float(lineage_ttl_sec)
+        elif os.environ.get("STRATA_LINEAGE_TTL_SEC", "").strip():
+            self.lineage_ttl_sec = float(env_int("STRATA_LINEAGE_TTL_SEC", int(self.ttl_sec)))
+        else:
+            self.lineage_ttl_sec = float(self.ttl_sec)
+        self.lineage_max_rows = (
+            max(0, int(lineage_max_rows))
+            if lineage_max_rows is not None
+            else max(0, env_int("STRATA_LINEAGE_MAX_ROWS", 50000))
+        )
+        self.lineage_vacuum_pages = max(0, int(lineage_vacuum_pages))
 
         self._touch_lock = threading.Lock()
         self._last_touch: dict[str, float] = {}
@@ -812,6 +1045,7 @@ class NvmeReaper:
             reaped_ttl = 0
             reaped_lru = 0
             reaped_bytes = 0
+            reaped_session_keys: set[str] = set()
             surviving: list[NvmeCatalogEntry] = []
 
             # Pass 1: 7-day TTL (skip pinned keys).
@@ -822,6 +1056,8 @@ class NvmeReaper:
                         reaped_ttl += 1
                         reaped_bytes += e.size
                         total_bytes = max(0, total_bytes - e.size)
+                        if e.kind == "session":
+                            reaped_session_keys.add(e.key)
                         continue
                 surviving.append(e)
 
@@ -852,10 +1088,24 @@ class NvmeReaper:
                         reaped_lru += 1
                         reaped_bytes += e.size
                         total_bytes = max(0, total_bytes - e.size)
+                        if e.kind == "session":
+                            reaped_session_keys.add(e.key)
                         if free_bytes is not None:
                             free_bytes += e.size
 
             remaining = [e for e in surviving if e.path not in unlinked_paths]
+            surviving_session_keys = {e.key for e in remaining if e.kind == "session"}
+            lineage_pruned = None
+            if self.lineage_db_path and os.path.exists(self.lineage_db_path):
+                try:
+                    lineage_pruned = self.prune_lineage_db(
+                        now=cur,
+                        active_keys=pinned,
+                        reaped_keys=reaped_session_keys,
+                        surviving_keys=surviving_session_keys,
+                    )
+                except Exception as exc:
+                    logger.warning("NVMe reaper lineage SQLite prune failed: %s", exc)
             stats = {
                 "sessions": sum(1 for e in remaining if e.kind == "session"),
                 "bases": sum(1 for e in remaining if e.kind == "base"),
@@ -867,8 +1117,32 @@ class NvmeReaper:
                 "scan_ms": round(self.last_scan_ms, 2),
                 "free_bytes": free_bytes,
             }
+            if lineage_pruned is not None:
+                stats["lineage_pruned"] = lineage_pruned
             self.last_stats = stats
             return stats
+
+    def prune_lineage_db(
+        self,
+        *,
+        now: float | None = None,
+        active_keys: Iterable[str] | None = None,
+        reaped_keys: Iterable[str] | None = None,
+        surviving_keys: Iterable[str] | None = None,
+        orphan_alias_grace_sec: float | None = None,
+    ) -> dict:
+        """Run bounded TTL + orphan-alias pruning and incremental_vacuum on response_lineage.sqlite."""
+        return prune_lineage_sqlite(
+            self.lineage_db_path,
+            ttl_sec=self.lineage_ttl_sec,
+            max_rows=self.lineage_max_rows,
+            vacuum_pages=self.lineage_vacuum_pages,
+            now=now,
+            active_keys=active_keys,
+            reaped_keys=reaped_keys,
+            surviving_keys=surviving_keys,
+            orphan_alias_grace_sec=orphan_alias_grace_sec,
+        )
 
     def start(self) -> None:
         """Start background reaper daemon thread (only when STRATA_NVME_REAPER=1)."""

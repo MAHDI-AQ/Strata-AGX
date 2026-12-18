@@ -704,6 +704,23 @@ inline bool mmvq_il_v2_ext_enabled() {
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }
+
+/// Opt-in (STRATA_PLE_HUGEPAGE_RAM=1, default 0): back `--ple-io ram` (`PleIo::Mmap` + `io.lock`)
+/// with an anonymous hugepage mapping (1 GiB MAP_HUGETLB when available, else 2 MiB-aligned
+/// anonymous RAM + madvise(MADV_HUGEPAGE)) loaded via chunked pread, replacing 4 KiB ext4 file-mmap
+/// to eliminate 4 KiB dTLB thrash on multi-GiB PLE tables.
+inline bool ple_hugepage_ram_enabled() {
+    const char* v = std::getenv("STRATA_PLE_HUGEPAGE_RAM");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+/// Opt-in (STRATA_PLE_GATHER_POOL=1, default 0): reuse a persistent worker thread pool for
+/// multi-threaded PLE gathers (`copy_raw_rows`, `gather_raw_iq4nl`, `gather_batch`) instead of
+/// spawning/joining OS threads per prefill chunk, with lookahead software prefetch (i + 16).
+inline bool ple_gather_pool_enabled() {
+    const char* v = std::getenv("STRATA_PLE_GATHER_POOL");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+}
 #endif
 
 }  // namespace strata::core

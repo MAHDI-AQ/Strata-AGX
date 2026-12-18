@@ -77,4 +77,16 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND TARGET strata_engine)
     TIMEOUT 90
     LABELS "tier0;sanitizer"
     ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID;STRATA_SSD_KEEPALIVE=100")
+
+  # 5. PLE anonymous hugepage RAM backing & persistent gather worker pool parity test
+  add_executable(ple_hugepage_pool_test
+    "${CMAKE_CURRENT_LIST_DIR}/ple/ple_hugepage_pool_test.cpp")
+  target_include_directories(ple_hugepage_pool_test PRIVATE "${_strata_cpp_tier0_inc}" ${_strata_gpu_include_directories})
+  target_link_libraries(ple_hugepage_pool_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME ple_hugepage_pool_test COMMAND ple_hugepage_pool_test)
+  set_tests_properties(ple_hugepage_pool_test PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 90
+    LABELS "tier0;sanitizer"
+    ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID")
 endif()
