@@ -291,6 +291,21 @@ def crc32_prefix(tokens: Sequence[int]) -> int:
     return int(zlib.crc32(tokens_to_le_bytes(tokens)) & 0xFFFFFFFF)
 
 
+def parse_cache_role(headers: Any, req: dict | None = None) -> str:
+    """Parse `X-Strata-Cache-Role` header (or request `cache_role` / `strata_cache_role`).
+    Returns `'ephemeral'` for one-shot/eval requests that must bypass Tier 2/NVMe persistence,
+    else `'session'` (default, byte-identical to baseline).
+    """
+    raw = header_get(headers, "X-Strata-Cache-Role", "X-Cache-Role")
+    if not raw and isinstance(req, dict):
+        for k in ("strata_cache_role", "cache_role"):
+            v = req.get(k)
+            if isinstance(v, str) and v.strip():
+                raw = v.strip()
+                break
+    return "ephemeral" if raw.strip().lower() == "ephemeral" else "session"
+
+
 def header_get(headers: Any, *names: str) -> str:
     """Case-insensitive HTTP header lookup supporting dict and email.message.Message."""
     if headers is None:
@@ -1131,7 +1146,8 @@ class ResponseLineageStore:
 
 
 class InflightBaseHandle:
-    """Singleflight promise + mid-flight follower atomic capture latch for inflight_base[H_k]."""
+    """Singleflight promise + mid-flight follower atomic capture latch for inflight_base[H_k]
+    with single-sibling leader promotion on abort/disconnect (zero stampede, zero hang)."""
 
     __slots__ = (
         "key",
@@ -1143,6 +1159,7 @@ class InflightBaseHandle:
         "completed",
         "cached_tokens",
         "aborted",
+        "_waiters",
     )
 
     def __init__(self, key: str, current_chunk: int = 0) -> None:
@@ -1155,6 +1172,7 @@ class InflightBaseHandle:
         self.completed = False
         self.cached_tokens = 0
         self.aborted = False
+        self._waiters: collections.deque[tuple[threading.Event, threading.Event | None, list[str]]] = collections.deque()
 
     @property
     def capture_requested(self) -> bool:
@@ -1196,12 +1214,71 @@ class InflightBaseHandle:
             self.completed = True
             self.cached_tokens = int(cached_tokens)
             self.aborted = False
+            waiters = list(self._waiters)
+            self._waiters.clear()
+        for wev, _wcancel, wstate in waiters:
+            wstate[:] = ["completed"]
+            wev.set()
         self.event.set()
 
     def abort(self) -> None:
         with self._lock:
             self.aborted = True
+            waiters = list(self._waiters)
+            self._waiters.clear()
+        for wev, _wcancel, wstate in waiters:
+            wstate[:] = ["aborted"]
+            wev.set()
         self.event.set()
+
+    def promote_one_waiter(self) -> bool:
+        """Promote at most one non-cancelled waiting sibling to become the new leader.
+        Returns True when a sibling took over (handle remains live); False when none remain."""
+        with self._lock:
+            if self.completed or self.aborted:
+                return False
+            while self._waiters:
+                wev, wcancel, wstate = self._waiters.popleft()
+                if wcancel is not None and wcancel.is_set():
+                    wstate[:] = ["cancelled"]
+                    wev.set()
+                    continue
+                wstate[:] = ["promoted"]
+                wev.set()
+                return True
+            return False
+
+    def wait_or_promote(self, timeout_s: float = 30.0, cancel: threading.Event | None = None) -> tuple[str, int]:
+        """Bounded-timeout, cancel-safe wait supporting single-sibling leader promotion.
+        Returns ('completed', cached_tokens), ('promoted', 0), ('cancelled', 0), ('timeout', 0), or ('aborted', 0)."""
+        wev = threading.Event()
+        wstate: list[str] = []
+        entry = (wev, cancel, wstate)
+        with self._lock:
+            if self.completed and not self.aborted:
+                return "completed", int(self.cached_tokens)
+            if self.aborted:
+                return "aborted", 0
+            self._waiters.append(entry)
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        try:
+            while not wev.is_set():
+                if cancel is not None and cancel.is_set():
+                    return "cancelled", 0
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return "timeout", 0
+                wev.wait(timeout=min(0.05, rem))
+            st = wstate[0] if wstate else ("completed" if (self.completed and not self.aborted) else "aborted")
+            if st == "completed":
+                return "completed", int(self.cached_tokens)
+            return st, 0
+        finally:
+            with self._lock:
+                try:
+                    self._waiters.remove(entry)
+                except ValueError:
+                    pass
 
     def wait(self, timeout_s: float = 30.0, cancel: threading.Event | None = None) -> bool:
         """Bounded-timeout, cancel-safe wait for leader capture completion."""
@@ -1266,11 +1343,15 @@ class BasePrefixSingleflight:
             self._inflight.add(k)
             return "leader", handle
 
-    def finish_leader(self, base_key: str, cached_tokens: int = 0, *, ok: bool = True) -> None:
+    def finish_leader(self, base_key: str, cached_tokens: int = 0, *, ok: bool = True, promote_on_abort: bool = False) -> None:
         k = normalize_nvme_key(base_key)
         if not k:
             return
         with self._lock:
+            handle = self._handles.get(k)
+            if handle is not None and (not ok) and promote_on_abort:
+                if handle.promote_one_waiter():
+                    return
             self._inflight.discard(k)
             handle = self._handles.pop(k, None)
         if handle is not None:
@@ -1278,6 +1359,111 @@ class BasePrefixSingleflight:
                 handle.complete(cached_tokens)
             else:
                 handle.abort()
+
+    def acquire_or_join_hierarchy(
+        self,
+        keys: Sequence[str],
+        *,
+        target_chunks: Sequence[int] | None = None,
+        current_chunk: int = 0,
+    ) -> tuple[str, InflightBaseHandle | None, str, tuple[str, ...]]:
+        """L0 -> L1 -> L2 hierarchical singleflight deduplication.
+
+        Given ordered prefix keys `[L0, L1, L2]` (coarsest to deepest):
+        - If any level is already inflight, join the DEEPEST inflight level so forked
+          agents share the deepest prefix work without stampeding.
+        - Otherwise, atomically claim leadership of all distinct non-empty levels in
+          canonical L0->L1->L2 order (deadlock-free).
+        Returns `(role, handle, matched_key, owned_keys)`.
+        """
+        norm_pairs: list[tuple[str, int]] = []
+        seen: set[str] = set()
+        for idx, raw_k in enumerate(keys):
+            nk = normalize_nvme_key(raw_k)
+            if not nk or nk in seen:
+                continue
+            seen.add(nk)
+            tc = int(target_chunks[idx]) if (target_chunks is not None and idx < len(target_chunks)) else 1
+            norm_pairs.append((nk, max(1, tc)))
+        if not norm_pairs:
+            return "none", None, "", ()
+        with self._lock:
+            for nk, tc in reversed(norm_pairs):
+                existing = self._handles.get(nk)
+                if existing is not None:
+                    existing.request_capture(tc)
+                    return "follower", existing, nk, ()
+            owned: list[str] = []
+            deepest_handle: InflightBaseHandle | None = None
+            for nk, _tc in norm_pairs:
+                h = InflightBaseHandle(nk, current_chunk=current_chunk)
+                self._handles[nk] = h
+                self._inflight.add(nk)
+                owned.append(nk)
+                deepest_handle = h
+            return "leader", deepest_handle, owned[-1], tuple(owned)
+
+    def finish_hierarchy(
+        self,
+        owned_keys: Sequence[str],
+        cached_tokens_map: dict[str, int] | None = None,
+        *,
+        ok: bool = True,
+        default_tokens: int = 0,
+        promote_on_abort: bool = True,
+    ) -> None:
+        """Complete or abort/promote all levels owned by a hierarchical leader."""
+        cmap = cached_tokens_map or {}
+        for raw_k in owned_keys:
+            nk = normalize_nvme_key(raw_k)
+            if not nk:
+                continue
+            toks = int(cmap.get(raw_k, cmap.get(nk, default_tokens)) if ok else 0)
+            self.finish_leader(nk, cached_tokens=toks, ok=ok, promote_on_abort=promote_on_abort)
+
+    def hierarchy_guard(
+        self,
+        owned_keys: Sequence[str],
+        *,
+        promote_on_abort: bool = True,
+    ) -> "SingleflightHierarchyGuard":
+        return SingleflightHierarchyGuard(self, owned_keys, promote_on_abort=promote_on_abort)
+
+
+class SingleflightHierarchyGuard:
+    """RAII guard ensuring leader disconnect/exception promotes 1 sibling instead of hanging or stampeding."""
+
+    def __init__(
+        self,
+        sf: BasePrefixSingleflight,
+        owned_keys: Sequence[str],
+        *,
+        promote_on_abort: bool = True,
+    ) -> None:
+        self._sf = sf
+        self._owned_keys = tuple(owned_keys)
+        self._promote_on_abort = bool(promote_on_abort)
+        self._finished = False
+
+    def finish(self, cached_tokens_map: dict[str, int] | None = None, *, ok: bool = True, default_tokens: int = 0) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._sf.finish_hierarchy(
+            self._owned_keys,
+            cached_tokens_map,
+            ok=ok,
+            default_tokens=default_tokens,
+            promote_on_abort=self._promote_on_abort,
+        )
+
+    def __enter__(self) -> "SingleflightHierarchyGuard":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if not self._finished:
+            self.finish(ok=False)
+        return False
 
 
 @dataclass(slots=True)
@@ -1293,6 +1479,9 @@ class SessionResolution:
     previous_response_id: str = ""
     endpoint: str = ""
     store_response: bool = True
+    expected_turn_k: int = 0
+    expected_turn_crc32: int = 0
+    cache_role: str = "session"
 
 
 @dataclass(slots=True)
@@ -1304,6 +1493,7 @@ class BasePrefixInfo:
     root_crc32: int = 0
     merkle_hashes: tuple[str, ...] = ()
     semantic_roots: tuple[int, ...] = ()
+    tail_anchor_len: int = 0
 
 
 def _msg_has_media(msg: Any) -> bool:
@@ -1804,7 +1994,17 @@ def resolve_and_acquire_session(
             alias_h = compute_prefix_alias(tfp, mfp, prefix_tokens)
             if lineage_store is not None:
                 hit = lineage_store.get_alias(alias_h)
+                turn_k_on = env_flag("STRATA_TURN_K_LINEAGE", "0")
+                tk_hit = None
+                if turn_k_on and last_asst_idx > 0:
+                    tk_toks = _encode_messages_no_gen_prompt(
+                        svc, msgs[:last_asst_idx], tools, kwargs, store_prompt_cache=False
+                    )
+                    if tk_toks:
+                        tk_hit = lineage_store.get_alias(compute_prefix_alias(tfp, mfp, tk_toks))
                 if hit is not None:
+                    exp_tk = int(tk_hit["seq_len"]) if (tk_hit is not None and tk_hit["session_key"] == hit["session_key"]) else 0
+                    exp_tk_crc = int(tk_hit["prefix_crc32"]) if (exp_tk > 0 and tk_hit is not None) else 0
                     return SessionResolution(
                         session_id=hit["session_id"],
                         session_key=hit["session_key"],
@@ -1815,6 +2015,22 @@ def resolve_and_acquire_session(
                         previous_response_id=prev_resp_id,
                         endpoint=endpoint,
                         store_response=store_resp,
+                        expected_turn_k=exp_tk,
+                        expected_turn_crc32=exp_tk_crc,
+                    )
+                if tk_hit is not None:
+                    return SessionResolution(
+                        session_id=tk_hit["session_id"],
+                        session_key=tk_hit["session_key"],
+                        source="hash_v2_turn_k_alias",
+                        expected_seq=tk_hit["seq_len"],
+                        expected_crc32=tk_hit["prefix_crc32"],
+                        conversation_id=conv_id,
+                        previous_response_id=prev_resp_id,
+                        endpoint=endpoint,
+                        store_response=store_resp,
+                        expected_turn_k=int(tk_hit["seq_len"]),
+                        expected_turn_crc32=int(tk_hit["prefix_crc32"]),
                     )
         skey = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
         return SessionResolution(
@@ -1895,8 +2111,11 @@ def record_turn_lineage(
     reaper: Any = None,
     endpoint: str = "",
     store_messages: bool | None = None,
+    cache_role: str = "session",
 ) -> None:
     """Register post-turn response_id, conversation_id, and O(completion_tokens) hash_v2 aliases."""
+    if cache_role == "ephemeral" or getattr(resolution, "cache_role", "session") == "ephemeral":
+        return
     if not resolution.session_key:
         return
     plen = len(prompt_tokens)
@@ -2018,6 +2237,31 @@ def record_turn_lineage(
                                     full_len,
                                     prefix_crc32=int(zlib.crc32(rbytes) & 0xFFFFFFFF),
                                 )
+                # Opt-in STRATA_TURN_K_LINEAGE=1 (turn-checkpoint rehydrate continuity): register pre-<think>
+                # turn_k prompt checkpoint alias so evicted sessions rehydrate cleanly to turn_k.
+                if env_flag("STRATA_TURN_K_LINEAGE", "0") and messages is not None:
+                    tk_bytes = b""
+                    tk_len = 0
+                    tk_crc = 0
+                    if stripped_ctx is not None and hist_bytes:
+                        tk_len = len(stripped_ctx[2])
+                        tk_bytes = hist_bytes
+                        tk_crc = int(hist_crc & 0xFFFFFFFF)
+                    else:
+                        tk_toks = _encode_messages_no_gen_prompt(svc, list(messages), tools, kwargs)
+                        if tk_toks:
+                            tk_len = len(tk_toks)
+                            tk_bytes = tokens_to_le_bytes(tk_toks)
+                            tk_crc = int(zlib.crc32(tk_bytes) & 0xFFFFFFFF) if tk_bytes else 0
+                    if 0 < tk_len <= plen and tk_bytes:
+                        ah_tk = _compute_prefix_alias_bytes(tfp, mfp, tk_bytes)
+                        lineage_store.put_alias(
+                            ah_tk,
+                            resolution.session_key,
+                            resolution.session_id,
+                            tk_len,
+                            prefix_crc32=tk_crc,
+                        )
                 # Also register exact token-level alias for raw token-stream continuations.
                 if full_len > 0:
                     ah_tok = _compute_prefix_alias_bytes(tfp, mfp, prompt_bytes, gen_bytes)
@@ -2220,6 +2464,7 @@ def extract_base_prefix(
     *,
     prepared_hint: tuple | None = None,
     full_ids_mv: memoryview | None = None,
+    cache_role: str = "session",
 ) -> BasePrefixInfo | None:
     """
     Extract canonical static root prefix (system+tools / instructions+tools / Anthropic cache_control).
@@ -2261,6 +2506,12 @@ def extract_base_prefix(
         if cached_base is not None:
             _BASE_PREFIX_CACHE.move_to_end(b_cache_key)
 
+    _tail_anchor_len = 0
+    if env_flag("STRATA_TAIL_CHUNK_ANCHOR", "0") and cache_role != "ephemeral":
+        _cand_tail = (len(full_ids) // MERKLE_CHUNK_TOKENS) * MERKLE_CHUNK_TOKENS
+        if MERKLE_CHUNK_TOKENS <= _cand_tail < len(full_ids):
+            _tail_anchor_len = _cand_tail
+
     def _build_merkle_and_roots(root_len_val: int) -> tuple[tuple[str, ...], tuple[int, ...]]:
         if not merkle_on:
             return (), ()
@@ -2279,6 +2530,8 @@ def extract_base_prefix(
             aligned = root_len_val & ~3
             if aligned >= 4:
                 sem_roots.append(aligned)
+        if _tail_anchor_len > 0 and _tail_anchor_len not in sem_roots:
+            sem_roots.append(_tail_anchor_len)
         return m_hashes, tuple(sem_roots)
 
     if cached_base is not None:
@@ -2309,6 +2562,7 @@ def extract_base_prefix(
                             root_crc32=sub_crc,
                             merkle_hashes=m_hashes,
                             semantic_roots=sem_roots,
+                            tail_anchor_len=_tail_anchor_len,
                         )
             return None
         if tuple(full_ids[:root_len]) != root_ids_tup:
@@ -2322,6 +2576,7 @@ def extract_base_prefix(
             root_crc32=root_crc32,
             merkle_hashes=m_hashes,
             semantic_roots=sem_roots,
+            tail_anchor_len=_tail_anchor_len,
         )
 
     literals = getattr(svc, "literals", None) or ()
@@ -2423,6 +2678,7 @@ def extract_base_prefix(
                         root_crc32=sub_crc,
                         merkle_hashes=m_hashes,
                         semantic_roots=sem_roots,
+                        tail_anchor_len=_tail_anchor_len,
                     )
         return None
     if tuple(full_ids[:root_len]) != root_ids_tup:
@@ -2437,4 +2693,5 @@ def extract_base_prefix(
         root_crc32=root_crc32,
         merkle_hashes=m_hashes,
         semantic_roots=sem_roots,
+        tail_anchor_len=_tail_anchor_len,
     )

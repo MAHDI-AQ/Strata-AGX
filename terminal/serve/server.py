@@ -141,43 +141,100 @@ def _tok_worker_init(tpath_str: str):
         pass
     _TOK_WORKER_INST = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None)
 
+def _tok_offload_workers_from_env(default: int = 8) -> int:
+    raw = os.environ.get("STRATA_TOK_OFFLOAD_WORKERS") or os.environ.get("STRATA_TOKENIZER_WORKERS")
+    if raw is None or not str(raw).strip():
+        return max(0, min(64, int(default)))
+    try:
+        return max(0, min(64, int(str(raw).strip())))
+    except ValueError:
+        return max(0, min(64, int(default)))
+
 def _tok_worker_encode(text, args, kwargs):
     ids = _TOK_WORKER_INST.encode(text, *args, **kwargs)
-    if isinstance(ids, list) and (not ids or (min(ids) >= 0 and max(ids) <= 0xFFFFFFFF)):
-        return array.array("I", ids)
+    if isinstance(ids, list):
+        if not ids:
+            return array.array("i")
+        lo, hi = min(ids), max(ids)
+        if 0 <= lo and hi <= 0x7FFFFFFF:
+            return array.array("i", ids)
+        if 0 <= lo and hi <= 0xFFFFFFFF:
+            return array.array("I", ids)
     return ids
 
 def _tok_worker_encode_marked(text, args, kwargs):
     ids, marks = _TOK_WORKER_INST.encode_marked(text, *args, **kwargs)
-    if isinstance(ids, list) and (not ids or (min(ids) >= 0 and max(ids) <= 0xFFFFFFFF)):
-        return array.array("I", ids), marks
+    if isinstance(ids, list):
+        if not ids:
+            return array.array("i"), marks
+        lo, hi = min(ids), max(ids)
+        if 0 <= lo and hi <= 0x7FFFFFFF:
+            return array.array("i", ids), marks
+        if 0 <= lo and hi <= 0xFFFFFFFF:
+            return array.array("I", ids), marks
     return ids, marks
 
 class _OffloadTokenizerProxy:
     def __init__(self, tok, pool):
         self._tok = tok
         self._pool = pool
+        self._inflight_lock = threading.Lock()
+        self._inflight = 0
         try:
             self._min_chars = max(0, int(os.environ.get("STRATA_TOK_OFFLOAD_MIN_CHARS", "4096")))
         except ValueError:
             self._min_chars = 4096
 
+    @property
+    def inflight_count(self) -> int:
+        with self._inflight_lock:
+            return self._inflight
+
+    def encode_array(self, text, *args, **kwargs):
+        """Return an array('i') without a .tolist() roundtrip when offloaded."""
+        if self._pool is not None and isinstance(text, str) and len(text) >= self._min_chars:
+            with self._inflight_lock:
+                self._inflight += 1
+            try:
+                res = self._pool.submit(_tok_worker_encode, text, args, kwargs).result()
+                if isinstance(res, array.array) and res.typecode == "i":
+                    return res
+                return _to_i32_array(res) or res
+            except Exception:
+                pass
+            finally:
+                with self._inflight_lock:
+                    self._inflight = max(0, self._inflight - 1)
+        ids = self._tok.encode(text, *args, **kwargs)
+        arr = _to_i32_array(ids)
+        return arr if arr is not None else ids
+
     def encode(self, text, *args, **kwargs):
         if self._pool is not None and isinstance(text, str) and len(text) >= self._min_chars:
+            with self._inflight_lock:
+                self._inflight += 1
             try:
                 res = self._pool.submit(_tok_worker_encode, text, args, kwargs).result()
                 return res.tolist() if isinstance(res, array.array) else res
             except Exception:
                 pass
+            finally:
+                with self._inflight_lock:
+                    self._inflight = max(0, self._inflight - 1)
         return self._tok.encode(text, *args, **kwargs)
 
     def encode_marked(self, text, *args, **kwargs):
         if self._pool is not None and isinstance(text, str) and len(text) >= self._min_chars:
+            with self._inflight_lock:
+                self._inflight += 1
             try:
                 ids, marks = self._pool.submit(_tok_worker_encode_marked, text, args, kwargs).result()
                 return (ids.tolist() if isinstance(ids, array.array) else ids), marks
             except Exception:
                 pass
+            finally:
+                with self._inflight_lock:
+                    self._inflight = max(0, self._inflight - 1)
         return self._tok.encode_marked(text, *args, **kwargs)
 
     def __getattr__(self, name):
@@ -527,6 +584,7 @@ from serve.session_router import (  # noqa: E402
     SessionResolution,
     canonicalize_tools as _canonicalize_tools,
     extract_base_prefix as _extract_base_prefix,
+    parse_cache_role as _parse_cache_role,
     record_turn_lineage as _record_turn_lineage,
     request_hash_scope as _request_hash_scope,
     resolve_and_acquire_session as _resolve_and_acquire_session,
@@ -813,6 +871,11 @@ try:
     BADMIT_HEAVY_PREP_WINDOW_MS = _parse_heavy_prep_window_ms_env()
     SLOT_HELD_FAST_META = os.environ.get("STRATA_SLOT_HELD_FAST_META", "0").strip() == "1"
     HASH_V2_PREHYDRATE = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
+    BADMIT_THINK_REWIND = os.environ.get("STRATA_BADMIT_THINK_REWIND", "0").strip() == "1"
+    BADMIT_ZERO_WAIT_BYPASS = os.environ.get("STRATA_BADMIT_ZERO_WAIT_BYPASS", "0").strip() == "1"
+    FAST_BINARY_PREFIX = os.environ.get("STRATA_FAST_BINARY_PREFIX", "0").strip() == "1"
+    NVME_SINGLEFLIGHT = os.environ.get("STRATA_NVME_SINGLEFLIGHT", "0").strip() == "1"
+    SINGLEFLIGHT_HIERARCHY = os.environ.get("STRATA_SINGLEFLIGHT_HIERARCHY", "0").strip() == "1"
     QWEN4_PP4_GROUP_BALANCE = os.environ.get("STRATA_QWEN4_PP4_GROUP_BALANCE", "0").strip() == "1"
     QWEN4_SCHED_HRRN_LREM = os.environ.get("STRATA_QWEN4_SCHED_HRRN_LREM", "0").strip() == "1"
     QWEN4_BADMIT_CONC_PREFILL = os.environ.get("STRATA_QWEN4_BADMIT_CONC_PREFILL", "0").strip() == "1"
@@ -838,6 +901,11 @@ except ValueError:
     BADMIT_HEAVY_PREP_WINDOW_MS = 0
     SLOT_HELD_FAST_META = False
     HASH_V2_PREHYDRATE = False
+    BADMIT_THINK_REWIND = False
+    BADMIT_ZERO_WAIT_BYPASS = False
+    FAST_BINARY_PREFIX = False
+    NVME_SINGLEFLIGHT = False
+    SINGLEFLIGHT_HIERARCHY = False
     QWEN4_PP4_GROUP_BALANCE = False
     QWEN4_SCHED_HRRN_LREM = False
     QWEN4_BADMIT_CONC_PREFILL = False
@@ -986,12 +1054,125 @@ def _hash_v2_prehydrate_on() -> bool:
     return bool(HASH_V2_PREHYDRATE)
 
 
+def _badmit_think_rewind_on() -> bool:
+    if "STRATA_BADMIT_THINK_REWIND" in os.environ:
+        return os.environ["STRATA_BADMIT_THINK_REWIND"].strip() == "1"
+    return bool(BADMIT_THINK_REWIND)
+
+
+def _badmit_zero_wait_bypass_on() -> bool:
+    if "STRATA_BADMIT_ZERO_WAIT_BYPASS" in os.environ:
+        return os.environ["STRATA_BADMIT_ZERO_WAIT_BYPASS"].strip() == "1"
+    return bool(BADMIT_ZERO_WAIT_BYPASS)
+
+
+def _fast_binary_prefix_on() -> bool:
+    if "STRATA_FAST_BINARY_PREFIX" in os.environ:
+        return os.environ["STRATA_FAST_BINARY_PREFIX"].strip() == "1"
+    return bool(FAST_BINARY_PREFIX)
+
+
+def _nvme_singleflight_on() -> bool:
+    if "STRATA_NVME_SINGLEFLIGHT" in os.environ:
+        return os.environ["STRATA_NVME_SINGLEFLIGHT"].strip() == "1"
+    if "STRATA_SINGLEFLIGHT_HIERARCHY" in os.environ:
+        return os.environ["STRATA_SINGLEFLIGHT_HIERARCHY"].strip() == "1"
+    return bool(NVME_SINGLEFLIGHT or SINGLEFLIGHT_HIERARCHY)
+
+
+def _singleflight_hierarchy_on() -> bool:
+    if "STRATA_SINGLEFLIGHT_HIERARCHY" in os.environ:
+        return os.environ["STRATA_SINGLEFLIGHT_HIERARCHY"].strip() == "1"
+    return bool(SINGLEFLIGHT_HIERARCHY)
+
+
+def _to_i32_array(seq) -> array.array | None:
+    """Return a 4-byte signed int32 array.array('i') for zero-copy memoryview prefix ops."""
+    if seq is None or array.array("i").itemsize != 4:
+        return None
+    if isinstance(seq, array.array) and seq.typecode == "i":
+        return seq
+    try:
+        return array.array("i", seq)
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
+def _lcp_len_zero_copy(a, b, *, mv_a: memoryview | None = None, mv_b: memoryview | None = None) -> int:
+    """O(log N) binary-search LCP via zero-copy memoryview(array('i'))[lo:mid].
+    Compares [lo:mid] (not [0:mid]) after fast full-prefix and index-0 checks:
+    zero list-slice allocations and <= N total element comparisons in C memcmp."""
+    if mv_a is None:
+        arr_a = _to_i32_array(a)
+        if arr_a is not None:
+            mv_a = memoryview(arr_a)
+    if mv_b is None:
+        arr_b = _to_i32_array(b)
+        if arr_b is not None:
+            mv_b = memoryview(arr_b)
+    if mv_a is not None and mv_b is not None:
+        lim = min(len(mv_a), len(mv_b))
+        if lim <= 0:
+            return 0
+        if mv_a[:lim] == mv_b[:lim]:
+            return lim
+        if mv_a[0] != mv_b[0]:
+            return 0
+        lo, hi = 1, lim - 1
+        while lo < hi:
+            mid = (lo + hi + 1) >> 1
+            if mv_a[lo:mid] == mv_b[lo:mid]:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+    # Fallback for non-int32 sequences
+    lim = min(len(a), len(b))
+    pfx = 0
+    while pfx < lim and a[pfx] == b[pfx]:
+        pfx += 1
+    return pfx
+
+
+def _prefix_eq_zero_copy(a, b, length: int, *, mv_a: memoryview | None = None, mv_b: memoryview | None = None) -> bool:
+    """Zero-copy exact prefix equality on the first `length` tokens."""
+    if length <= 0:
+        return True
+    if len(a) < length or len(b) < length:
+        return False
+    if mv_a is None:
+        arr_a = _to_i32_array(a)
+        if arr_a is not None:
+            mv_a = memoryview(arr_a)
+    if mv_b is None:
+        arr_b = _to_i32_array(b)
+        if arr_b is not None:
+            mv_b = memoryview(arr_b)
+    if mv_a is not None and mv_b is not None:
+        return mv_a[:length] == mv_b[:length]
+    return list(a[:length]) == list(b[:length])
+
+
+def _prefix_crc32_zero_copy(seq, length: int, *, mv: memoryview | None = None) -> int:
+    """Zero-copy CRC32 matching C++ batch_crc32_prefix over the first `length` int32 tokens."""
+    if length <= 0:
+        return 0
+    if mv is None:
+        arr = _to_i32_array(seq)
+        if arr is not None:
+            mv = memoryview(arr)
+    if mv is not None:
+        return int(zlib.crc32(mv[:length].cast("B")) & 0xFFFFFFFF)
+    return int(zlib.crc32(array.array("i", seq[:length]).tobytes()) & 0xFFFFFFFF)
+
+
 def _refresh_env_settings() -> None:
     """Re-read module-level STRATA_* globals after _main() injects cfg['env'] into os.environ."""
     global ADMIT_SHORT_FIRST, ADMIT_MAX_WAIT_S, ADMIT_FIFO, ADMIT_INTERLEAVE_AGED
     global BATCH_ADMIT, BATCH_ADMIT_WINDOW_MS, BATCH_ADMIT_MAX, BATCH_ADMIT_MAX_DELTA, BATCH_ADMIT_WAKE
     global BADMIT_STEAL_IDLE_LEASE, BATCH_ADMIT_PREP_WINDOW_MS, BADMIT_HEAVY_MAX_DELTA, BADMIT_HEAVY_PREP_WINDOW_MS
     global SLOT_HELD_FAST_META, HASH_V2_PREHYDRATE
+    global BADMIT_THINK_REWIND, BADMIT_ZERO_WAIT_BYPASS, FAST_BINARY_PREFIX, NVME_SINGLEFLIGHT, SINGLEFLIGHT_HIERARCHY
     global QWEN4_PP4_GROUP_BALANCE, QWEN4_SCHED_HRRN_LREM, QWEN4_BADMIT_CONC_PREFILL
     global QWEN4_BADMIT_COLD_CAP, QWEN4_BADMIT_COLD_MAX_DELTA
     global QWEN4_BADMIT_COLD_COHORT_BUDGET, QWEN4_BADMIT_MIXED_COLD_BUDGET
@@ -1017,6 +1198,11 @@ def _refresh_env_settings() -> None:
         BADMIT_HEAVY_PREP_WINDOW_MS = _parse_heavy_prep_window_ms_env()
         SLOT_HELD_FAST_META = os.environ.get("STRATA_SLOT_HELD_FAST_META", "0").strip() == "1"
         HASH_V2_PREHYDRATE = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
+        BADMIT_THINK_REWIND = os.environ.get("STRATA_BADMIT_THINK_REWIND", "0").strip() == "1"
+        BADMIT_ZERO_WAIT_BYPASS = os.environ.get("STRATA_BADMIT_ZERO_WAIT_BYPASS", "0").strip() == "1"
+        FAST_BINARY_PREFIX = os.environ.get("STRATA_FAST_BINARY_PREFIX", "0").strip() == "1"
+        NVME_SINGLEFLIGHT = os.environ.get("STRATA_NVME_SINGLEFLIGHT", "0").strip() == "1"
+        SINGLEFLIGHT_HIERARCHY = os.environ.get("STRATA_SINGLEFLIGHT_HIERARCHY", "0").strip() == "1"
         QWEN4_PP4_GROUP_BALANCE = os.environ.get("STRATA_QWEN4_PP4_GROUP_BALANCE", "0").strip() == "1"
         QWEN4_SCHED_HRRN_LREM = os.environ.get("STRATA_QWEN4_SCHED_HRRN_LREM", "0").strip() == "1"
         QWEN4_BADMIT_CONC_PREFILL = os.environ.get("STRATA_QWEN4_BADMIT_CONC_PREFILL", "0").strip() == "1"
@@ -1042,6 +1228,11 @@ def _refresh_env_settings() -> None:
         BADMIT_HEAVY_PREP_WINDOW_MS = 0
         SLOT_HELD_FAST_META = False
         HASH_V2_PREHYDRATE = False
+        BADMIT_THINK_REWIND = False
+        BADMIT_ZERO_WAIT_BYPASS = False
+        FAST_BINARY_PREFIX = False
+        NVME_SINGLEFLIGHT = False
+        SINGLEFLIGHT_HIERARCHY = False
         QWEN4_PP4_GROUP_BALANCE = False
         QWEN4_SCHED_HRRN_LREM = False
         QWEN4_BADMIT_CONC_PREFILL = False
@@ -1563,6 +1754,7 @@ class SessionLeaseRegistry:
                 "held_count": int(held_count),
                 "prompt_hash": str(prompt_hash),
                 "token_ids": list(token_ids) if token_ids else (old.get("token_ids", []) if old else []),
+                "token_ids_arr": (_to_i32_array(token_ids) if token_ids else (old.get("token_ids_arr") if old else None)),
                 "last_accessed": now
             }
             self.leases[session_id] = lease
@@ -2244,6 +2436,8 @@ def _build_cache_telemetry(
     }
     if sid:
         strata_cache["session_id"] = sid
+    if cancel is not None and getattr(cancel, "_strata_ephemeral", False):
+        strata_cache["cache_role"] = "ephemeral"
 
     return {
         "cache_write_tokens": cache_write_tokens,
@@ -2301,7 +2495,7 @@ def _build_cache_headers(strata_cache: dict, timings: dict | None = None) -> dic
                 pass
     st_parts.append(f'cache;desc="{status}:{tier}"')
 
-    return {
+    hdrs = {
         "X-Strata-Cache-Status": status,
         "X-Strata-Cache-Tier": tier,
         "X-Strata-Cache-TTL-Seconds": str(ttl_s),
@@ -2309,6 +2503,9 @@ def _build_cache_headers(strata_cache: dict, timings: dict | None = None) -> dic
         "X-Cache": x_cache,
         "Server-Timing": ", ".join(st_parts),
     }
+    if strata_cache.get("cache_role") == "ephemeral":
+        hdrs["X-Strata-Cache-Role"] = "ephemeral"
+    return hdrs
 
 
 def _truncate_oldest_non_system(messages: list[dict]) -> list[dict] | None:
@@ -2349,6 +2546,8 @@ def maybe_acquire_session_lease(
     if getattr(cancel, "_strata_session_release", False):
         return None
     telemetry_on = _cache_telemetry_on()
+    if getattr(cancel, "_strata_ephemeral", False):
+        return None
     opts = _parse_cache_control_options(req, api=api) if (telemetry_on and req is not None) else {}
     if telemetry_on and opts.get("mode") == "bypass":
         return None
@@ -2420,7 +2619,7 @@ class AdmitTicket:
     `StrataEngine.slot_cv`; `ready_ev` is the only cross-thread wakeup a follower needs.  The leader
     owns the control lines and sets `outcome` for every ticket before signalling it, so a follower
     never touches `ctl` or the shared control queues itself."""
-    __slots__ = ("entry", "cancel", "prompt", "plen", "opts", "session_id", "max_new", "slot",
+    __slots__ = ("entry", "cancel", "prompt", "prompt_arr", "plen", "opts", "session_id", "max_new", "slot",
                  "held_crc", "pfx", "delta_prev_len", "delta_prev_crc", "born", "state",
                  "ready_ev", "outcome", "admit_done")
 
@@ -2428,6 +2627,8 @@ class AdmitTicket:
         self.entry = entry
         self.cancel = cancel
         self.prompt = prompt
+        _pa = getattr(cancel, "_strata_prompt_arr", None) if cancel is not None else None
+        self.prompt_arr = _pa if (isinstance(_pa, array.array) and _pa.typecode == "i" and len(_pa) == len(prompt)) else None
         self.plen = plen
         self.opts = opts
         self.session_id = session_id
@@ -3854,9 +4055,33 @@ class StrataEngine:
             sp.extend([] for _ in range(slot + 1 - len(sp)))
         return sp
 
+    def _ensure_slot_held_arr(self, slot: int) -> list[array.array | None]:
+        arr_list = getattr(self, "slot_held_arr", None)
+        if arr_list is None:
+            arr_list = [None] * max(len(getattr(self, "slot_held", ())), slot + 1)
+            self.slot_held_arr = arr_list
+        elif slot >= len(arr_list):
+            arr_list.extend([None] * (slot + 1 - len(arr_list)))
+        return arr_list
+
+    def _get_slot_held_mv(self, slot: int, held_snap: list[int]) -> memoryview | None:
+        if not held_snap:
+            return None
+        arr_list = self._ensure_slot_held_arr(slot)
+        cached = arr_list[slot]
+        if cached is not None and len(cached) == len(held_snap):
+            if held_snap[0] == cached[0] and held_snap[-1] == cached[-1]:
+                return memoryview(cached)
+        arr = _to_i32_array(held_snap)
+        arr_list[slot] = arr
+        return memoryview(arr) if arr is not None else None
+
     def _set_slot_held(self, slot: int, tokens: list[int],
                        prev_len: int = 0, prev_crc: int | None = None) -> None:
         self.slot_held[slot] = tokens
+        if _fast_binary_prefix_on() or getattr(self, "slot_held_arr", None) is not None:
+            arr_list = self._ensure_slot_held_arr(slot)
+            arr_list[slot] = _to_i32_array(tokens) if tokens else None
         try:
             crc_list = self._ensure_slot_held_crc(slot)
             fast_meta_on = _slot_held_fast_meta_on()
@@ -4173,10 +4398,17 @@ class StrataEngine:
                 held = int(sdata.get("held_count", 0) or 0)
                 tids = sdata.get("token_ids") or ()
                 if prompt is not None and tids:
-                    lim = min(len(prompt), len(tids))
-                    pfx = 0
-                    while pfx < lim and prompt[pfx] == tids[pfx]:
-                        pfx += 1
+                    if _fast_binary_prefix_on():
+                        p_arr = getattr(cancel, "_strata_prompt_arr", None) if cancel is not None else None
+                        mv_p = memoryview(p_arr) if (isinstance(p_arr, array.array) and p_arr.typecode == "i" and len(p_arr) == len(prompt)) else None
+                        t_arr = sdata.get("token_ids_arr")
+                        mv_t = memoryview(t_arr) if (isinstance(t_arr, array.array) and t_arr.typecode == "i" and len(t_arr) == len(tids)) else None
+                        pfx = _lcp_len_zero_copy(prompt, tids, mv_a=mv_p, mv_b=mv_t)
+                    else:
+                        lim = min(len(prompt), len(tids))
+                        pfx = 0
+                        while pfx < lim and prompt[pfx] == tids[pfx]:
+                            pfx += 1
                     if pfx > 0:
                         l_rem = min(l_rem, max(1, len(prompt) - pfx))
                         hit = True
@@ -4550,6 +4782,17 @@ class StrataEngine:
         cold_max_ms = _qwen4_badmit_cold_coalesce_max_ms() if cold_conc_on else 0.0
         ticket_max_delta = max(BATCH_ADMIT_MAX_DELTA, cold_max_delta) if cold_conc_on else BATCH_ADMIT_MAX_DELTA
         hrrn_on = _qwen4_sched_hrrn_lrem_on()
+        zero_wait_bypass_on = _badmit_zero_wait_bypass_on()
+        think_rewind_on = _badmit_think_rewind_on()
+        fast_bin_pfx_on = _fast_binary_prefix_on()
+        tok_proxy = getattr(self, "_tok_proxy", None)
+
+        def _est_ticket_delta(t_obj) -> int:
+            eff_d = self._estimate_uncached_len(t_obj.prompt, session_id=t_obj.session_id)
+            hyd_d = int(getattr(t_obj.cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
+            if 0 < hyd_d < len(t_obj.prompt):
+                eff_d = min(eff_d, max(1, len(t_obj.prompt) - hyd_d))
+            return eff_d
 
         window = BATCH_ADMIT_WINDOW_MS / 1000.0
         prep_ms = _batch_admit_prep_window_ms() if BATCH_ADMIT_WAKE else 0
@@ -4622,6 +4865,16 @@ class StrataEngine:
                     eff_deadline = heavy_prep_deadline if (has_heavy and not has_short) else deadline
                 else:
                     eff_deadline = deadline
+                if zero_wait_bypass_on:
+                    inflight_tok = int(getattr(tok_proxy, "inflight_count", 0) or 0) if tok_proxy is not None else 0
+                    eligible_cand = [t for t in cand if _est_ticket_delta(t) <= ticket_max_delta]
+                    lead_over_delta = (lead is not None and lead in cand and lead not in eligible_cand)
+                    if not eligible_cand:
+                        break
+                    if lead_over_delta and len(eligible_cand) < 2:
+                        break
+                    if len(eligible_cand) < 2 and pre_admit == 0 and inflight_tok == 0 and self.waiting <= len(cand):
+                        break
                 if (enough or now >= eff_deadline
                         or (lead is not None and lead.cancel.is_set())
                         or ((not cold_hold_active) and len(cand) < 2 and self.waiting == 0
@@ -4680,10 +4933,11 @@ class StrataEngine:
                     if getattr(self.pick_slot, "__func__", None) is StrataEngine.pick_slot
                     else {}
                 )
+                eff_steal_flag = False if getattr(t.cancel, "_strata_ephemeral", False) else allow_steal_flag
                 slot = self.pick_slot(
                     t.prompt,
                     session_id=t.session_id,
-                    allow_lease_steal=allow_steal_flag,
+                    allow_lease_steal=eff_steal_flag,
                     allow_nvme_promote=False,
                     **pick_kwargs,
                 )
@@ -4699,6 +4953,14 @@ class StrataEngine:
                 if not displaced_sid:
                     h_ref = self.slot_held[slot]
                     if h_ref:
+                        mv_p = None
+                        mv_h = None
+                        if fast_bin_pfx_on:
+                            if t.prompt_arr is None:
+                                t.prompt_arr = _to_i32_array(t.prompt)
+                            mv_p = memoryview(t.prompt_arr) if t.prompt_arr is not None else None
+                            mv_h = self._get_slot_held_mv(slot, h_ref)
+                        meta_s = None
                         if fast_meta_on:
                             meta_s = self._get_slot_held_meta(slot, h_ref)
                             hlen = meta_s[0]
@@ -4706,15 +4968,36 @@ class StrataEngine:
                                 0 < hlen <= len(t.prompt)
                                 and (hlen < 64 or _tokens_prefix64_hash64(t.prompt) == meta_s[1])
                                 and t.prompt[hlen - 1] == h_ref[hlen - 1]
-                                and t.prompt[:hlen] == h_ref
+                                and (_prefix_eq_zero_copy(t.prompt, h_ref, hlen, mv_a=mv_p, mv_b=mv_h) if fast_bin_pfx_on else (t.prompt[:hlen] == h_ref))
                             ):
                                 pfx = hlen
                                 pfx_crc = meta_s[2]
                         else:
-                            held = list(h_ref)
-                            if t.prompt[:len(held)] == held:
-                                pfx = len(held)
-                                pfx_crc = self._get_slot_held_crc(slot, held)
+                            hlen = len(h_ref)
+                            if hlen <= len(t.prompt) and (_prefix_eq_zero_copy(t.prompt, h_ref, hlen, mv_a=mv_p, mv_b=mv_h) if fast_bin_pfx_on else (t.prompt[:hlen] == list(h_ref))):
+                                pfx = hlen
+                                pfx_crc = self._get_slot_held_crc(slot, h_ref)
+                        # Opt-in <think>-aware BADMIT prefix rewind: match pre-<think> turn_k checkpoint
+                        # in slot_held so multi-turn Qwen4 prompts join BADMIT instead of falling back to BGENB.
+                        if pfx == 0 and think_rewind_on:
+                            turn_id = getattr(self, "TURN_ID", -1)
+                            turn_k = meta_s[3] if meta_s is not None else (self._scan_last_turn_idx(h_ref, turn_id) if turn_id >= 0 else 0)
+                            cand_tk = 0
+                            if (
+                                0 < turn_k < len(t.prompt)
+                                and t.prompt[turn_k - 1] == h_ref[turn_k - 1]
+                                and (_prefix_eq_zero_copy(t.prompt, h_ref, turn_k, mv_a=mv_p, mv_b=mv_h) if fast_bin_pfx_on else (t.prompt[:turn_k] == h_ref[:turn_k]))
+                            ):
+                                cand_tk = turn_k
+                            elif turn_id >= 0:
+                                lcp = _lcp_len_zero_copy(t.prompt, h_ref, mv_a=mv_p, mv_b=mv_h) if fast_bin_pfx_on else self._slot_agree(slot, t.prompt, {})
+                                if 0 < lcp < len(t.prompt):
+                                    earlier_tk = self._scan_last_turn_idx(h_ref[:min(lcp + 1, len(h_ref))], turn_id)
+                                    if 0 < earlier_tk <= lcp and earlier_tk < len(t.prompt):
+                                        cand_tk = earlier_tk
+                            if cand_tk > 0:
+                                pfx = cand_tk
+                                pfx_crc = _prefix_crc32_zero_copy(h_ref, cand_tk, mv=mv_h)
                 if pfx == 0 and hyd > 0:
                     if hyd < len(t.prompt):
                         exp_seq = int(getattr(t.cancel, "_strata_expected_seq", 0) or 0)
@@ -4725,10 +5008,18 @@ class StrataEngine:
                             pfx = hyd
                             pfx_crc = base_crc_t
                         elif exp_seq > 0 and hyd == exp_seq and exp_crc:
-                            actual_crc = zlib.crc32(array.array("i", t.prompt[:hyd]).tobytes()) & 0xFFFFFFFF
+                            actual_crc = _prefix_crc32_zero_copy(t.prompt, hyd) if fast_bin_pfx_on else (zlib.crc32(array.array("i", t.prompt[:hyd]).tobytes()) & 0xFFFFFFFF)
                             if actual_crc == exp_crc:
                                 pfx = hyd
                                 pfx_crc = actual_crc
+                    if pfx == 0 and think_rewind_on:
+                        exp_tk = int(getattr(t.cancel, "_strata_expected_turn_k", 0) or 0)
+                        exp_tk_crc = int(getattr(t.cancel, "_strata_expected_turn_crc32", 0) or 0)
+                        if 0 < exp_tk < len(t.prompt) and exp_tk <= hyd and exp_tk_crc:
+                            tk_crc = _prefix_crc32_zero_copy(t.prompt, exp_tk) if fast_bin_pfx_on else (zlib.crc32(array.array("i", t.prompt[:exp_tk]).tobytes()) & 0xFFFFFFFF)
+                            if tk_crc == exp_tk_crc:
+                                pfx = exp_tk
+                                pfx_crc = tk_crc
                     if pfx == 0:
                         # Hydrated session without proven full-prefix CRC match (e.g. explicit-ID Turn 2 or
                         # <think>-stripped Turn 2 needing checkpoint rewind): route cleanly to BGENB.
@@ -4930,7 +5221,7 @@ class StrataEngine:
         _deferred_parks: list[tuple[str, list[int]]] = []
         with self.slot_cv:
             for t in chosen:
-                if _tier2_delta_admit_on():
+                if _tier2_delta_admit_on() and not getattr(t.cancel, "_strata_ephemeral", False):
                     _prev_held = list(self.slot_held[t.slot]) if self.slot_held[t.slot] else []
                     _dp = self._tier2_on_slot_overwrite(
                         t.slot,
@@ -4977,9 +5268,28 @@ class StrataEngine:
         has_active_guard = isinstance(prep_guard, AdmissionPrepGuard) and prep_guard.active
         # STRATA_BATCH_ADMIT c=1 fast path: no other recent arrival and nobody waiting.  No cohort,
         # no AdmitTicket, no BADMIT, no slot_cv wait - the solo/serial wire path is unchanged.
+        zero_wait_bypass = _badmit_zero_wait_bypass_on()
+        bypass_ticket_create = False
         if (BATCH_ADMIT and not ADMIT_FIFO and new
                 and prompt is not None and lines_q is not None):
             now = time.monotonic()
+            tok_proxy_tc = getattr(self, "_tok_proxy", None)
+            inflight_tok_tc = int(getattr(tok_proxy_tc, "inflight_count", 0) or 0) if (zero_wait_bypass and tok_proxy_tc is not None) else 0
+            if zero_wait_bypass:
+                _cold_on = _qwen4_badmit_conc_prefill_on()
+                _tmax_d = max(BATCH_ADMIT_MAX_DELTA, _qwen4_badmit_cold_max_delta()) if _cold_on else BATCH_ADMIT_MAX_DELTA
+                _eff_d = self._estimate_uncached_len(prompt, session_id=getattr(cancel, "_strata_session_id", None))
+                _hyd_d = int(getattr(cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
+                if 0 < _hyd_d < len(prompt):
+                    _eff_d = min(_eff_d, max(1, len(prompt) - _hyd_d))
+                if _eff_d > _tmax_d and len(prompt) > _tmax_d:
+                    with self.slot_cv:
+                        _elig_wait = sum(
+                            1 for _tk in self._admit_tickets
+                            if _tk.state == "waiting" and not _tk.cancel.is_set() and _tk.plen <= _tmax_d
+                        )
+                        if _elig_wait < 2:
+                            bypass_ticket_create = True
             if has_active_guard:
                 with self.slot_cv:
                     recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
@@ -4987,7 +5297,8 @@ class StrataEngine:
                     raw_pre = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
                     own_pre = 1 if (BATCH_ADMIT_WAKE and prep_guard.active) else 0
                     other_pre_admit = max(0, raw_pre - own_pre)
-                    if waiting == 0 and other_pre_admit == 0 and recent < 2 and self.ctl.acquire(blocking=False):
+                    _idle_bypass = (waiting == 0 and other_pre_admit == 0 and (recent < 2 or (zero_wait_bypass and inflight_tok_tc == 0 and not self._admit_tickets)))
+                    if (_idle_bypass or bypass_ticket_create) and self.ctl.acquire(blocking=False):
                         prep_guard.release(under_slot_cv=True)
                         if cancel.is_set():
                             self.ctl.release()
@@ -5004,7 +5315,8 @@ class StrataEngine:
                     recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
                     waiting = self.waiting
                     pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
-                if waiting == 0 and pre_admit == 0 and recent < 2 and self.ctl.acquire(blocking=False):
+                _idle_bypass2 = (waiting == 0 and pre_admit == 0 and (recent < 2 or (zero_wait_bypass and inflight_tok_tc == 0 and not self._admit_tickets)))
+                if (_idle_bypass2 or bypass_ticket_create) and self.ctl.acquire(blocking=False):
                     if cancel.is_set():
                         self.ctl.release()
                         return False
@@ -5027,7 +5339,7 @@ class StrataEngine:
             self.arrivals.append(entry[1])
             if fair_o1:
                 my_ev = self._sched_entry_meta(entry)["ev"]
-            if (BATCH_ADMIT and not ADMIT_FIFO and new
+            if (BATCH_ADMIT and not ADMIT_FIFO and new and not bypass_ticket_create
                     and prompt is not None and lines_q is not None):
                 ticket = AdmitTicket(entry, cancel, list(prompt), plen, admit_opts,
                                      getattr(cancel, "_strata_session_id", None), max_new, born)
@@ -5859,11 +6171,27 @@ class StrataEngine:
                     return len_h
                 if _fast_prefix_eq(h, last_turn_idx, h_p64):
                     return last_turn_idx
+                if _badmit_think_rewind_on() and getattr(self, "TURN_ID", -1) >= 0:
+                    mv_h = self._get_slot_held_mv(b, h) if _fast_binary_prefix_on() else None
+                    lcp = _lcp_len_zero_copy(prompt, h, mv_b=mv_h) if _fast_binary_prefix_on() else self._slot_agree(b, prompt, {})
+                    if 0 < lcp < plen:
+                        ek = self._scan_last_turn_idx(h[:min(lcp + 1, len(h))], self.TURN_ID)
+                        if 0 < ek <= lcp and ek < plen:
+                            return ek
                 return 0
             if len(h) < plen and prompt[:len(h)] == h:
                 return len(h)
             k = len(h) - 1 - h[::-1].index(self.TURN_ID) if self.TURN_ID in h else 0
-            return k if 0 < k < plen and prompt[:k] == h[:k] else 0
+            if 0 < k < plen and prompt[:k] == h[:k]:
+                return k
+            if _badmit_think_rewind_on() and getattr(self, "TURN_ID", -1) >= 0:
+                mv_h = self._get_slot_held_mv(b, h) if _fast_binary_prefix_on() else None
+                lcp = _lcp_len_zero_copy(prompt, h, mv_b=mv_h) if _fast_binary_prefix_on() else self._slot_agree(b, prompt, {})
+                if 0 < lcp < plen:
+                    ek = self._scan_last_turn_idx(h[:min(lcp + 1, len(h))], self.TURN_ID)
+                    if 0 < ek <= lcp and ek < plen:
+                        return ek
+            return 0
 
         with self.slot_cv:
             candidates = list(range(self.batch))
@@ -6074,6 +6402,124 @@ class StrataEngine:
         timeout_s: float = 30.0,
     ) -> tuple[str, int]:
         """2-phase non-blocking NVME_HYDRATE_START/NVME_CLONE_BASE + push Event (or NVME_HYDRATE_POLL fallback)."""
+        sf_on = _nvme_singleflight_on()
+        sf_key = ""
+        sf_entry = None
+        if sf_on:
+            if is_base_clone and base_key:
+                sf_key = f"base:{base_key}:{int(base_len)}"
+            elif session_key:
+                sf_key = f"sess:{session_key}:{int(expect_seq)}"
+        if sf_key:
+            sf_lock = self.__dict__.setdefault("_nvme_sf_lock", threading.Lock())
+            sf_map = self.__dict__.setdefault("_nvme_sf_inflight", {})
+            while True:
+                with sf_lock:
+                    existing = sf_map.get(sf_key)
+                    if existing is None:
+                        sf_entry = {
+                            "ev": threading.Event(),
+                            "res": None,
+                            "waiters": collections.deque(),
+                            "done": False,
+                        }
+                        sf_map[sf_key] = sf_entry
+                        break
+                    wev = threading.Event()
+                    wstate: list[str] = []
+                    w_item = (wev, cancel, wstate)
+                    existing["waiters"].append(w_item)
+                deadline_sf = time.monotonic() + max(0.5, timeout_s)
+                try:
+                    while not wev.is_set() and not existing["ev"].is_set():
+                        if cancel is not None and cancel.is_set():
+                            return "FAILED", 0
+                        rem_sf = deadline_sf - time.monotonic()
+                        if rem_sf <= 0:
+                            return "FAILED", 0
+                        wev.wait(timeout=min(0.05, rem_sf))
+                finally:
+                    with sf_lock:
+                        try:
+                            existing["waiters"].remove(w_item)
+                        except ValueError:
+                            pass
+                if wstate and wstate[0] == "promoted":
+                    sf_entry = existing
+                    break
+                res_sf = existing.get("res")
+                if res_sf is not None:
+                    st_sf, toks_sf = res_sf
+                    if is_base_clone and base_key and st_sf in ("HIT_RAM", "READY") and toks_sf > 0:
+                        # Leader warmed base_key into RAM; follower returns deduplicated result
+                        # without hammering _nvme_cmd_lock with redundant NVME_CLONE_BASE disk trips.
+                        return ("HIT_RAM", int(toks_sf))
+                    return str(st_sf), int(toks_sf)
+                return "FAILED", 0
+        try:
+            res_pair = self._nvme_pre_admit_hydrate_once(
+                session_key,
+                base_key=base_key,
+                base_len=base_len,
+                expect_seq=expect_seq,
+                expect_sha=expect_sha,
+                prompt_len=prompt_len,
+                expect_prefix_hash=expect_prefix_hash,
+                expect_hash64=expect_hash64,
+                cancel=cancel,
+                is_base_clone=is_base_clone,
+                timeout_s=timeout_s,
+            )
+        except BaseException:
+            if sf_entry is not None:
+                self._finish_nvme_sf(sf_key, sf_entry, None)
+            raise
+        if sf_entry is not None:
+            # On leader cancel/failure, promote 1 non-cancelled sibling; on success/miss, broadcast.
+            ok_pub = (res_pair[0] in ("HIT_RAM", "READY", "MISS"))
+            self._finish_nvme_sf(sf_key, sf_entry, res_pair if ok_pub else None)
+        return res_pair
+
+    def _finish_nvme_sf(self, sf_key: str, sf_entry: dict, res_pair: tuple[str, int] | None) -> None:
+        sf_lock = self.__dict__.setdefault("_nvme_sf_lock", threading.Lock())
+        sf_map = self.__dict__.setdefault("_nvme_sf_inflight", {})
+        with sf_lock:
+            if res_pair is None:
+                while sf_entry["waiters"]:
+                    wev, wcancel, wstate = sf_entry["waiters"].popleft()
+                    if wcancel is not None and wcancel.is_set():
+                        wstate[:] = ["cancelled"]
+                        wev.set()
+                        continue
+                    wstate[:] = ["promoted"]
+                    wev.set()
+                    return
+            sf_entry["res"] = res_pair if res_pair is not None else ("FAILED", 0)
+            sf_entry["done"] = True
+            if sf_map.get(sf_key) is sf_entry:
+                sf_map.pop(sf_key, None)
+            waiters = list(sf_entry["waiters"])
+            sf_entry["waiters"].clear()
+        sf_entry["ev"].set()
+        for wev, _wc, wstate in waiters:
+            wstate[:] = ["done"]
+            wev.set()
+
+    def _nvme_pre_admit_hydrate_once(
+        self,
+        session_key: str,
+        *,
+        base_key: str = "",
+        base_len: int = 0,
+        expect_seq: int = -1,
+        expect_sha: str = "",
+        prompt_len: int = -1,
+        expect_prefix_hash: int = 0,
+        expect_hash64: int = 0,
+        cancel: threading.Event | None = None,
+        is_base_clone: bool = False,
+        timeout_s: float = 30.0,
+    ) -> tuple[str, int]:
         req_id = uuid.uuid4().hex[:12]
         if is_base_clone and base_key:
             cmd = f"NVME_CLONE_BASE {req_id} {session_key} {base_key}"
@@ -6199,6 +6645,7 @@ class StrataEngine:
         if getattr(cancel, "_strata_cache_bypass", False):
             setattr(cancel, "_strata_nvme_hydrated_tokens", 0)
             return
+        is_ephemeral = bool(getattr(cancel, "_strata_ephemeral", False))
         if getattr(self, "nvme_lines", None) is None:
             return
 
@@ -6208,8 +6655,8 @@ class StrataEngine:
         else:
             spec = None
 
-        session_id = getattr(cancel, "_strata_session_id", "") or ""
-        session_key = getattr(cancel, "_strata_nvme_key", "") or (_normalize_nvme_key(session_id) if session_id else "")
+        session_id = "" if is_ephemeral else (getattr(cancel, "_strata_session_id", "") or "")
+        session_key = "" if is_ephemeral else (getattr(cancel, "_strata_nvme_key", "") or (_normalize_nvme_key(session_id) if session_id else ""))
         base_key = getattr(cancel, "_strata_base_key", "") or ""
         base_len = int(getattr(cancel, "_strata_base_len", 0) or 0)
         base_hash64 = int(getattr(cancel, "_strata_base_hash64", 0) or 0)
@@ -6315,8 +6762,11 @@ class StrataEngine:
         if session_key and reaper is not None and hasattr(reaper, "probe_key_header"):
             hdr_sess = reaper.probe_key_header(session_key, is_base=False)
 
-        is_turn1 = bool(getattr(cancel, "_strata_is_turn1", False))
+        is_turn1 = True if is_ephemeral else bool(getattr(cancel, "_strata_is_turn1", False))
         is_base_clone = bool(is_turn1 and base_key and (hdr_sess is None or hdr_sess.seq_len <= base_len))
+        if is_ephemeral and not is_base_clone:
+            setattr(cancel, "_strata_nvme_hydrated_tokens", 0)
+            return
         p64 = _tokens_prefix64_hash64(prompt)
         expect_hash64 = 0
         skip_hydrate = False
@@ -6401,11 +6851,13 @@ class StrataEngine:
                 if reaper is not None:
                     if base_key and toks == base_len:
                         reaper.touch_key(base_key, is_base=True)
-                    else:
+                    elif not is_ephemeral and session_key:
                         reaper.touch_key(session_key, is_base=False)
                 return
 
             setattr(cancel, "_strata_nvme_hydrated_tokens", 0)
+            if is_ephemeral:
+                return
             merkle_on = self._engine_nvme_flag("STRATA_MERKLE_CACHE", "0")
             if base_key and base_len > 0 and len(prompt) > base_len and (
                 self._engine_nvme_flag("STRATA_BASE_PREFIX_CLONE", "0") or merkle_on
@@ -6413,7 +6865,54 @@ class StrataEngine:
                 sf = getattr(self, "base_singleflight", None)
                 if sf is None:
                     sf = self.__dict__.setdefault("_base_singleflight", BasePrefixSingleflight())
-                if merkle_on:
+                if _singleflight_hierarchy_on() and hasattr(sf, "acquire_or_join_hierarchy"):
+                    m_hashes = getattr(cancel, "_strata_merkle_hashes", ()) or ()
+                    h_keys = [base_key]
+                    h_chunks = [max(1, base_len // 2048)]
+                    if m_hashes:
+                        l1_key = str(m_hashes[-1])
+                        if l1_key and l1_key != base_key:
+                            h_keys.append(l1_key)
+                            h_chunks.append(len(m_hashes))
+                    if session_key and session_key not in h_keys:
+                        h_keys.append(session_key)
+                        h_chunks.append(max(1, plen // 2048))
+                    role, handle, _matched_k, owned_keys = sf.acquire_or_join_hierarchy(h_keys, target_chunks=h_chunks)
+                    if role == "leader":
+                        setattr(cancel, "_strata_base_save_key", base_key)
+                        setattr(cancel, "_strata_base_save_len", base_len)
+                        setattr(cancel, "_strata_base_singleflight_owned", True)
+                        setattr(cancel, "_strata_sf_owned_keys", owned_keys)
+                    elif role == "follower" and handle is not None:
+                        wst, wtoks = handle.wait_or_promote(timeout_s=15.0, cancel=cancel)
+                        if wst == "promoted":
+                            setattr(cancel, "_strata_base_save_key", base_key)
+                            setattr(cancel, "_strata_base_save_len", base_len)
+                            setattr(cancel, "_strata_base_singleflight_owned", True)
+                            setattr(cancel, "_strata_sf_owned_keys", (_matched_k,))
+                        elif wst == "completed" and wtoks > 0:
+                            st2, toks2 = self.nvme_pre_admit_hydrate(
+                                session_key,
+                                base_key=base_key,
+                                base_len=base_len,
+                                prompt_len=plen,
+                                expect_prefix_hash=p64,
+                                expect_hash64=expect_hash64,
+                                cancel=cancel,
+                                is_base_clone=True,
+                            )
+                            if st2 in ("HIT_RAM", "READY") and toks2 > 0:
+                                setattr(cancel, "_strata_nvme_hydrated_tokens", toks2)
+                                setattr(cancel, "_strata_merkle_cached_tokens", toks2)
+                                setattr(cancel, "_strata_base_cloned_tokens", toks2)
+                                if st2 == "HIT_RAM":
+                                    setattr(cancel, "_strata_tier2_ram_hit", True)
+                                if reaper is not None:
+                                    reaper.touch_key(base_key, is_base=True)
+                                return
+                            setattr(cancel, "_strata_merkle_cached_tokens", int(wtoks))
+                            setattr(cancel, "_strata_base_cloned_tokens", int(wtoks))
+                elif merkle_on:
                     role, handle = sf.acquire_or_join(base_key, target_chunk=max(1, base_len // 2048))
                     if role == "leader":
                         setattr(cancel, "_strata_base_save_key", base_key)
@@ -6464,7 +6963,8 @@ class StrataEngine:
         if cancel is None or not _nvme_env_flag("STRATA_NVME_PERSIST", "0"):
             return ""
         parts = []
-        nkey = getattr(cancel, "_strata_nvme_key", "") or ""
+        is_ephemeral = bool(getattr(cancel, "_strata_ephemeral", False))
+        nkey = "" if is_ephemeral else (getattr(cancel, "_strata_nvme_key", "") or "")
         if nkey:
             parts.append(f"nvme_key={nkey}")
         if is_badmit:
@@ -6475,11 +6975,15 @@ class StrataEngine:
             hyd_direct = int(getattr(cancel, "_strata_nvme_hydrated_tokens", 0) or 0)
             if bkey_direct and blen_direct > 0 and hyd_direct == blen_direct:
                 parts.append(f"base_key={bkey_direct}")
-        if include_base_save:
+        if include_base_save and not is_ephemeral:
             bkey = getattr(cancel, "_strata_base_save_key", "") or ""
             blen = int(getattr(cancel, "_strata_base_save_len", 0) or 0)
             if bkey and blen > 0:
                 parts.append(f"base_save_key={bkey} base_save_len={blen}")
+        if not is_ephemeral and _nvme_env_flag("STRATA_TAIL_CHUNK_ANCHOR", "0") and _nvme_env_flag("STRATA_TAIL_CHUNK_ANCHOR_WIRE", "0"):
+            t_anc = int(getattr(cancel, "_strata_tail_anchor_len", 0) or 0)
+            if t_anc > 0:
+                parts.append(f"tail_anchor={t_anc}")
         return (" " + " ".join(parts)) if parts else ""
 
     @staticmethod
@@ -6489,7 +6993,11 @@ class StrataEngine:
         bkey = getattr(cancel, "_strata_base_save_key", "") or ""
         blen = int(getattr(cancel, "_strata_base_save_len", 0) or 0)
         sf = getattr(eng_or_self, "base_singleflight", None) or eng_or_self.__dict__.get("_base_singleflight")
-        if sf is not None and bkey:
+        owned_keys = getattr(cancel, "_strata_sf_owned_keys", None)
+        if sf is not None and owned_keys and hasattr(sf, "finish_hierarchy"):
+            sf.finish_hierarchy(owned_keys, ok=ok, default_tokens=(blen if ok else 0), promote_on_abort=True)
+            setattr(cancel, "_strata_sf_owned_keys", None)
+        elif sf is not None and bkey:
             if hasattr(sf, "finish_leader"):
                 sf.finish_leader(bkey, cached_tokens=blen if ok else 0, ok=ok)
             else:
@@ -6751,7 +7259,8 @@ class StrataEngine:
                             if deadline is not None and time.monotonic() >= deadline:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             strict_lease = os.environ.get("STRATA_STRICT_SESSION_LEASE") == "1"
-                            allow_steal = (not strict_lease) or (admit_wait and (time.monotonic() - admit_since >= 0.05))
+                            is_ephem_slot = bool(getattr(cancel, "_strata_ephemeral", False))
+                            allow_steal = (False if is_ephem_slot else ((not strict_lease) or (admit_wait and (time.monotonic() - admit_since >= 0.05))))
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
                                 slot = self.pick_slot(prompt, session_id=session_id, allow_lease_steal=allow_steal, **({'patience_until': patience} if (patience is not None and getattr(self.pick_slot, '__func__', None) is StrataEngine.pick_slot) else {}))
@@ -7239,14 +7748,18 @@ class StrataEngine:
         tokens); `agreed` keeps the answers of one decision."""
         if b not in agreed:
             h = self.slot_held[b]
-            lo, hi = 0, min(len(h), len(prompt))
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if h[:mid] == prompt[:mid]:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            agreed[b] = lo
+            if _fast_binary_prefix_on():
+                mv_h = self._get_slot_held_mv(b, h)
+                agreed[b] = _lcp_len_zero_copy(h, prompt, mv_a=mv_h)
+            else:
+                lo, hi = 0, min(len(h), len(prompt))
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if h[:mid] == prompt[:mid]:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                agreed[b] = lo
         return agreed[b]
 
     def _slot_prefix(self, b: int, prompt: list[int], agreed: dict) -> int:
@@ -9327,6 +9840,11 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        if engine is not None and hasattr(tokenizer, "inflight_count"):
+            try:
+                setattr(engine, "_tok_proxy", tokenizer)
+            except Exception:
+                pass
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -13132,7 +13650,7 @@ def make_handler(svc: Service):
                 self.send_header(
                     "Access-Control-Expose-Headers",
                     "X-Strata-Cache-Status, X-Strata-Cache-Tier, X-Strata-Cache-TTL-Seconds, "
-                    "X-Strata-Cache-Expires-At, X-Cache, Server-Timing",
+                    "X-Strata-Cache-Expires-At, X-Strata-Cache-Role, X-Cache, Server-Timing",
                 )
             self.send_header("Access-Control-Max-Age", "600")
 
@@ -14409,6 +14927,12 @@ def make_handler(svc: Service):
                 req["_session_id"] = sid
                 if eff_tools is not None:
                     setattr(cancel, "_strata_canonical_tools_id", id(eff_tools))
+                cache_role = _parse_cache_role(self.headers, req)
+                setattr(cancel, "_strata_cache_role", cache_role)
+                if cache_role == "ephemeral":
+                    setattr(cancel, "_strata_ephemeral", True)
+                    if sres is not None:
+                        sres.cache_role = "ephemeral"
                 setattr(cancel, "_strata_session_id", sid)
                 setattr(cancel, "_strata_api_kind", "openai")
                 if _cache_telemetry_on():
@@ -14419,9 +14943,13 @@ def make_handler(svc: Service):
                     if openai_cache_opts.get("mode") == "bypass":
                         setattr(cancel, "_strata_cache_bypass", True)
                 if sres is not None:
-                    setattr(cancel, "_strata_nvme_key", sres.session_key)
+                    if cache_role == "ephemeral":
+                        sres.cache_role = "ephemeral"
+                    setattr(cancel, "_strata_nvme_key", "" if cache_role == "ephemeral" else sres.session_key)
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                    setattr(cancel, "_strata_expected_turn_k", int(getattr(sres, "expected_turn_k", 0) or 0))
+                    setattr(cancel, "_strata_expected_turn_crc32", int(getattr(sres, "expected_turn_crc32", 0) or 0))
                     setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
                 if self.headers.get("X-Session-Release") == "true" or req.get("session_action") == "release":
                     if hasattr(svc, "session_leases") and sid:
@@ -14438,6 +14966,7 @@ def make_handler(svc: Service):
                     and sres.session_key
                     and not getattr(cancel, "_strata_session_release", False)
                     and not getattr(cancel, "_strata_cache_bypass", False)
+                    and not getattr(cancel, "_strata_ephemeral", False)
                     and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
                 ):
                     eng_spec.nvme_maybe_speculative_hydrate(cancel, sid, sres.session_key, getattr(svc, "nvme_reaper", None))
@@ -14459,11 +14988,15 @@ def make_handler(svc: Service):
                     sid = sres.session_id
                     req["_session_id"] = sid
                     setattr(cancel, "_strata_session_id", sid)
-                    setattr(cancel, "_strata_nvme_key", sres.session_key)
+                    if cache_role == "ephemeral":
+                        sres.cache_role = "ephemeral"
+                    setattr(cancel, "_strata_nvme_key", "" if cache_role == "ephemeral" else sres.session_key)
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                    setattr(cancel, "_strata_expected_turn_k", int(getattr(sres, "expected_turn_k", 0) or 0))
+                    setattr(cancel, "_strata_expected_turn_crc32", int(getattr(sres, "expected_turn_crc32", 0) or 0))
                     setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
-                _snapshot_pre_cache_state(svc, sid, cancel, session_key=(sres.session_key if sres is not None else ""))
+                _snapshot_pre_cache_state(svc, sid, cancel, session_key=("" if cache_role == "ephemeral" else (sres.session_key if sres is not None else "")))
                 _ids_mv = None
                 if _bin_token_ipc_enabled() and ids:
                     _ids_arr = _pack_ids_i32(ids)
@@ -14472,7 +15005,7 @@ def make_handler(svc: Service):
                         _ids_mv = memoryview(_ids_arr).cast("B")
                 _prep_hint = svc.pop_prepared_hint(len(ids)) if (_fast_prompt_prep_enabled() and hasattr(svc, "pop_prepared_hint")) else None
                 if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") or _nvme_env_flag("STRATA_MERKLE_CACHE", "0"):
-                    binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "openai", prepared_hint=_prep_hint, full_ids_mv=_ids_mv)
+                    binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "openai", prepared_hint=_prep_hint, full_ids_mv=_ids_mv, cache_role=cache_role)
                     if binfo is not None:
                         setattr(cancel, "_strata_base_key", binfo.base_key)
                         setattr(cancel, "_strata_base_len", binfo.root_len)
@@ -14482,6 +15015,8 @@ def make_handler(svc: Service):
                             setattr(cancel, "_strata_merkle_hashes", binfo.merkle_hashes)
                         if binfo.semantic_roots:
                             setattr(cancel, "_strata_merkle_roots", binfo.semantic_roots)
+                        if getattr(binfo, "tail_anchor_len", 0) > 0:
+                            setattr(cancel, "_strata_tail_anchor_len", int(binfo.tail_anchor_len))
                 _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
                 run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                    {t["name"] for t in extra}) if use_mcp else None
@@ -15100,8 +15635,12 @@ def make_handler(svc: Service):
                     req["_session_id"] = resp_sid
                     if cancel is not None:
                         setattr(cancel, "_strata_session_id", resp_sid)
+                resp_cache_role = _parse_cache_role(self.headers, req)
                 if cancel is not None:
                     setattr(cancel, "_strata_api_kind", "responses")
+                    setattr(cancel, "_strata_cache_role", resp_cache_role)
+                    if resp_cache_role == "ephemeral":
+                        setattr(cancel, "_strata_ephemeral", True)
                     if _parse_cache_control_options(req, api="responses").get("mode") == "bypass":
                         setattr(cancel, "_strata_cache_bypass", True)
             use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
@@ -15126,10 +15665,15 @@ def make_handler(svc: Service):
                     if not (len(cur_tail) > len(prev_tail) and cur_tail[:len(prev_tail)] == prev_tail):
                         messages = (cur_sys or prev_sys) + prev_tail + cur_tail
                 if cancel is not None and sres.session_id:
+                    _rcr = getattr(cancel, "_strata_cache_role", "session")
+                    if _rcr == "ephemeral":
+                        sres.cache_role = "ephemeral"
                     setattr(cancel, "_strata_session_id", sres.session_id)
-                    setattr(cancel, "_strata_nvme_key", sres.session_key)
+                    setattr(cancel, "_strata_nvme_key", "" if _rcr == "ephemeral" else sres.session_key)
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                    setattr(cancel, "_strata_expected_turn_k", int(getattr(sres, "expected_turn_k", 0) or 0))
+                    setattr(cancel, "_strata_expected_turn_crc32", int(getattr(sres, "expected_turn_crc32", 0) or 0))
                     setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
@@ -15283,7 +15827,7 @@ def make_handler(svc: Service):
                         _ids_mv = memoryview(_ids_arr).cast("B")
                 _prep_hint = svc.pop_prepared_hint(len(ids)) if (_fast_prompt_prep_enabled() and hasattr(svc, "pop_prepared_hint")) else None
                 if (_nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") or _nvme_env_flag("STRATA_MERKLE_CACHE", "0")) and cancel is not None:
-                    binfo = _extract_base_prefix(svc, req, messages, shown, kw, ids, "responses", prepared_hint=_prep_hint, full_ids_mv=_ids_mv)
+                    binfo = _extract_base_prefix(svc, req, messages, shown, kw, ids, "responses", prepared_hint=_prep_hint, full_ids_mv=_ids_mv, cache_role=getattr(cancel, "_strata_cache_role", "session"))
                     if binfo is not None:
                         setattr(cancel, "_strata_base_key", binfo.base_key)
                         setattr(cancel, "_strata_base_len", binfo.root_len)
@@ -15293,6 +15837,8 @@ def make_handler(svc: Service):
                             setattr(cancel, "_strata_merkle_hashes", binfo.merkle_hashes)
                         if binfo.semantic_roots:
                             setattr(cancel, "_strata_merkle_roots", binfo.semantic_roots)
+                        if getattr(binfo, "tail_anchor_len", 0) > 0:
+                            setattr(cancel, "_strata_tail_anchor_len", int(binfo.tail_anchor_len))
                 asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                               "reasoning.encrypted_content" in include, validator is not None)
                 if cancel is not None and sres is not None:
@@ -15351,11 +15897,19 @@ def make_handler(svc: Service):
                         setattr(cancel, "_strata_session_id", anth_sid)
                     if _parse_cache_control_options(req, api="anthropic").get("mode") == "bypass":
                         setattr(cancel, "_strata_cache_bypass", True)
+                anth_cache_role = _parse_cache_role(self.headers, req)
+                setattr(cancel, "_strata_cache_role", anth_cache_role)
+                if anth_cache_role == "ephemeral":
+                    setattr(cancel, "_strata_ephemeral", True)
+                    if sres is not None:
+                        sres.cache_role = "ephemeral"
                 if sres is not None and sres.session_id:
                     setattr(cancel, "_strata_session_id", sres.session_id)
-                    setattr(cancel, "_strata_nvme_key", sres.session_key)
+                    setattr(cancel, "_strata_nvme_key", "" if anth_cache_role == "ephemeral" else sres.session_key)
                     setattr(cancel, "_strata_expected_seq", sres.expected_seq)
                     setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                    setattr(cancel, "_strata_expected_turn_k", int(getattr(sres, "expected_turn_k", 0) or 0))
+                    setattr(cancel, "_strata_expected_turn_crc32", int(getattr(sres, "expected_turn_crc32", 0) or 0))
                     setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
                 self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
                 eng_spec = getattr(svc, "engine", None)
@@ -15363,6 +15917,7 @@ def make_handler(svc: Service):
                     sres is not None
                     and sres.session_key
                     and not getattr(cancel, "_strata_cache_bypass", False)
+                    and not getattr(cancel, "_strata_ephemeral", False)
                     and hasattr(eng_spec, "nvme_maybe_speculative_hydrate")
                 ):
                     eng_spec.nvme_maybe_speculative_hydrate(
@@ -15403,7 +15958,7 @@ def make_handler(svc: Service):
                         _ids_mv = memoryview(_ids_arr).cast("B")
                 _prep_hint = svc.pop_prepared_hint(len(ids)) if (_fast_prompt_prep_enabled() and hasattr(svc, "pop_prepared_hint")) else None
                 if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") or _nvme_env_flag("STRATA_MERKLE_CACHE", "0"):
-                    binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "anthropic", prepared_hint=_prep_hint, full_ids_mv=_ids_mv)
+                    binfo = _extract_base_prefix(svc, req, messages, eff_tools, kw, ids, "anthropic", prepared_hint=_prep_hint, full_ids_mv=_ids_mv, cache_role=anth_cache_role)
                     if binfo is not None:
                         setattr(cancel, "_strata_base_key", binfo.base_key)
                         setattr(cancel, "_strata_base_len", binfo.root_len)
@@ -15413,6 +15968,8 @@ def make_handler(svc: Service):
                             setattr(cancel, "_strata_merkle_hashes", binfo.merkle_hashes)
                         if binfo.semantic_roots:
                             setattr(cancel, "_strata_merkle_roots", binfo.semantic_roots)
+                        if getattr(binfo, "tail_anchor_len", 0) > 0:
+                            setattr(cancel, "_strata_tail_anchor_len", int(binfo.tail_anchor_len))
                 _debug_req("anthropic", req, messages, eff_tools, max_new, thinking, len(ids))
                 events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
                                           deferred=deferred)
@@ -16610,10 +17167,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
-        try:
-            _n_tok_workers = int(os.environ.get("STRATA_TOK_OFFLOAD_WORKERS") or os.environ.get("STRATA_TOKENIZER_WORKERS") or "8")
-        except ValueError:
-            _n_tok_workers = 8
+        _n_tok_workers = _tok_offload_workers_from_env(default=8)
         if _n_tok_workers > 0:
             global _PREFORK_TOK
             try:
