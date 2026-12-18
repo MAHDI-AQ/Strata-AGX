@@ -106,6 +106,9 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     const int step_idx = (int) (blockIdx.z / (unsigned) planes);
     const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
+#ifdef STRATA_Q4_OPT
+    if (pos < 0) return;
+#endif
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const long long step_off = (long long) step_idx * kv_heads * head_dim;
     const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
@@ -113,9 +116,15 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     const uint16_t d = q4_group(x, t, byte);
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+#ifdef STRATA_Q4_OPT
+    uint8_t* hdst = is_v ? host.v_q4 : host.k_q4;
+    if (hdst != nullptr)
+        q4_store(hdst, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+#else
     if (host.k_q4 != nullptr)
         q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
                  d, byte);
+#endif
 }
 
 __global__ void kv_append_q4_meta_kernel(const BatchStepMeta* __restrict__ meta,
@@ -130,6 +139,9 @@ __global__ void kv_append_q4_meta_kernel(const BatchStepMeta* __restrict__ meta,
     const QsaAttnPools& p = sq.attn_pools;
     const KvHostPools& host = sq.host;
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
+#ifdef STRATA_Q4_OPT
+    if (pos < 0) return;
+#endif
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const long long step_off = (long long) step_idx * kv_heads * head_dim;
     const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
@@ -157,6 +169,9 @@ __global__ void kv_append_q4_pair_ctrl_kernel(const PairChainCtrl* __restrict__ 
     const KvHostPools& host = use_s1 ? ctrl->host1 : ctrl->host0;
     const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
+#ifdef STRATA_Q4_OPT
+    if (pos < 0) return;
+#endif
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const long long step_off = (long long) step_idx * kv_heads * head_dim;
     const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
@@ -166,9 +181,15 @@ __global__ void kv_append_q4_pair_ctrl_kernel(const PairChainCtrl* __restrict__ 
     if (page >= 0)
         q4_store(const_cast<uint8_t*>(is_v ? p.v_q4 : p.k_q4), (page * kv_heads + h) * page_size + (pos % page_size),
                  b, t, d, byte);
+#ifdef STRATA_Q4_OPT
+    uint8_t* hdst = is_v ? host.v_q4 : host.k_q4;
+    if (hdst != nullptr)
+        q4_store(hdst, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
+#else
     if (host.k_q4 != nullptr)
         q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
                  d, byte);
+#endif
 }
 
 #ifdef STRATA_Q4_OPT
@@ -192,6 +213,7 @@ __global__ void kv_append_q4_quad_ctrl_kernel(const QuadChainCtrl* __restrict__ 
     const KvHostPools& host = ctrl->host[s_idx];
     const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
+    if (pos < 0) return;
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const long long step_off = (long long) step_idx * kv_heads * head_dim;
     const float x = (is_v ? vcur : kcur)[step_off + h * head_dim + b * QK4_0 + t];
@@ -201,9 +223,9 @@ __global__ void kv_append_q4_quad_ctrl_kernel(const QuadChainCtrl* __restrict__ 
     if (page >= 0)
         q4_store(const_cast<uint8_t*>(is_v ? p.v_q4 : p.k_q4), (page * kv_heads + h) * page_size + (pos % page_size),
                  b, t, d, byte);
-    if (host.k_q4 != nullptr)
-        q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
-                 d, byte);
+    uint8_t* hdst = is_v ? host.v_q4 : host.k_q4;
+    if (hdst != nullptr)
+        q4_store(hdst, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
 }
 #endif
 
@@ -215,6 +237,9 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
                                           KvHostPools stage) {
     const long long t = blockIdx.x;
     const long long pos = pos0 + t;
+#ifdef STRATA_Q4_OPT
+    if (pos < 0) return;
+#endif
     const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
     const bool is_v = is_v_grid != 0;
     const float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th];
@@ -223,8 +248,15 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     const long long page = (long long) table[pos / page_size];
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
+#ifdef STRATA_Q4_OPT
+    uint8_t* hdst = is_v ? host.v_q4 : host.k_q4;
+    if (hdst != nullptr) q4_store(hdst, row_id, b, th, d, byte);
+    uint8_t* sdst = is_v ? stage.v_q4 : stage.k_q4;
+    if (sdst != nullptr) q4_store(sdst, row_id, b, th, d, byte);
+#else
     if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
     if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
+#endif
 }
 
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths)
@@ -362,6 +394,34 @@ void kv_append_q4_pair_ctrl(const PairChainCtrl* ctrl, int slot_mode, const int3
 }
 
 #ifdef STRATA_Q4_OPT
+namespace {
+// Populate page_table with exact non-power-of-two sink-pinned modulo mapping:
+//   p < sink_pages ? p : sink_pages + (p - sink_pages) % (n_slots - sink_pages)
+// Never uses bitmask `& (cap - 1)` because pinning pages [0..sink_pages-1] makes
+// (n_slots - sink_pages) non-power-of-two (e.g. 4064 for 16K, 8160 for 32K).
+__global__ void __launch_bounds__(256)
+kv_ring_sink_table_kernel(int32_t* __restrict__ table, long long n_blocks, long long n_slots, long long sink_pages) {
+    const bool has_sink = (sink_pages > 0 && sink_pages < n_slots);
+    const long long roll_pages = has_sink ? (n_slots - sink_pages) : n_slots;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
+         i += (long long) gridDim.x * blockDim.x) {
+        if (has_sink) {
+            table[i] = (int32_t) (i < sink_pages ? i : sink_pages + ((i - sink_pages) % roll_pages));
+        } else {
+            table[i] = (int32_t) (i % n_slots);
+        }
+    }
+}
+}  // namespace
+
+void kv_ring_sink_table_cuda(int32_t* page_table, int64_t n_blocks, int64_t n_slots, int64_t sink_pages,
+                             void* stream) {
+    if (page_table == nullptr || n_blocks <= 0 || n_slots <= 0) return;
+    kv_ring_sink_table_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(
+        page_table, (long long) n_blocks, (long long) n_slots, (long long) sink_pages);
+    check("kv_ring_sink_table launch");
+}
+
 void kv_append_q4_quad_ctrl(const QuadChainCtrl* ctrl, int slot_mode, const int32_t* step, int step_stride, int cap_S,
                             const float* kcur, const float* vcur, const QsaShapes& s, void* stream) {
     if (cap_S < 1 || !ctrl) return;

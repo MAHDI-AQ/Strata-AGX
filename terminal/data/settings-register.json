@@ -51697,6 +51697,144 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_KV_RING_TOKENS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 994,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 212
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 285
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 335
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 450
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 503
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 646
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 652
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 725
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 817
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 844
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "engine",
+   "note": "Opt-in VRAM-only rolling MTP KV ring capacity in tokens (e.g. 16384 or 32768; 0 = legacy host-backed ring). Eliminates 4.78 GiB pinned host RAM and saves compact ring snapshots.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_KV_SINK_TOKENS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 1001,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 213
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 286
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 336
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 451
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 504
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 647
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 653
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 726
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 818
+    },
+    {
+     "file": "engine/src/core/mtp_ring_sink_test.cpp",
+     "line": 845
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "engine",
+   "note": "Opt-in pinned attention-sink token count at the start of the MTP KV ring (e.g. 128 = pages [0..31], native RoPE; 0 = off). Uses exact non-power-of-two modulo over rolling slots.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_MULTI_COPY",
    "backends": [
     "cuda-hip"

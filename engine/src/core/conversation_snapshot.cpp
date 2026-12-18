@@ -7,6 +7,15 @@
 #if defined(__linux__)
 #include <dlfcn.h>
 #endif
+namespace strata::core {
+int64_t mtp_kv_sink_tokens_env();
+int64_t mtp_kv_sink_sanitize_tokens(int64_t raw_sink, int64_t ring_tokens, int64_t page_size);
+int64_t mtp_ring_phys_page(int64_t logical_page, int64_t n_slots, int64_t sink_pages);
+bool mtp_ring_get_fields(const QsaState& st, int64_t* ring_tokens, int64_t* sink_tokens, int64_t* valid_floor,
+                         int64_t* high_water, bool* vram_only, bool* sink_populated);
+void mtp_ring_set_restored(const QsaState& st, int64_t upto, int64_t valid_floor, bool sink_populated,
+                           int64_t cell_floor);
+}  // namespace strata::core
 #endif
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
@@ -116,12 +125,117 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     return {host ? st.host.k_pool : st.k_pool, host ? st.host.v_pool : st.v_pool, nullptr, nullptr, st.idx_pooled};
 }
 
+#ifdef STRATA_Q4_OPT
+constexpr int kFormatCompactMtpRing = 64;
+constexpr uint64_t kCompactMtpRingMagic = 0x5354524d54505231ull;   // "STRMTPR1"
+constexpr uint32_t kCompactMtpRingVersion = 1u;
+constexpr uint32_t kCompactMtpRingFlagSinkPopulated = 1u;
+
+struct CompactMtpRingMetaV1 {
+    uint64_t magic = kCompactMtpRingMagic;
+    uint32_t version = kCompactMtpRingVersion;
+    uint32_t flags = 0;
+    int64_t upto_cells = 0;
+    int64_t valid_floor = 0;
+    int64_t sink_tokens = 0;
+    int64_t ring_tokens = 0;
+    int64_t roll_begin_page = 0;
+    int64_t roll_pages = 0;
+};
+static_assert(sizeof(CompactMtpRingMetaV1) == 64, "CompactMtpRingMetaV1 must be 64 bytes");
+
+inline bool is_vram_only_mtp_ring(const QsaState& st) {
+    return st.kv_mode == 2 && !st.host.present();
+}
+
+inline bool is_compact_mtp_ring_image(const ConversationKv& image) {
+    return (image.format & kFormatCompactMtpRing) != 0;
+}
+
+inline void resolve_mtp_ring_params(const QsaState& st, int64_t page_size, int64_t upto,
+                                    int64_t& ring_tokens, int64_t& sink_tokens,
+                                    int64_t& valid_floor, bool& sink_populated) {
+    ring_tokens = st.n_slots * page_size;
+    sink_tokens = 0;
+    valid_floor = 0;
+    sink_populated = (upto > 0);
+    if (mtp_ring_get_fields(st, &ring_tokens, &sink_tokens, &valid_floor, nullptr, nullptr, &sink_populated)) {
+        if (ring_tokens <= 0) ring_tokens = st.n_slots * page_size;
+        return;
+    }
+    sink_tokens = mtp_kv_sink_sanitize_tokens(mtp_kv_sink_tokens_env(), ring_tokens, page_size);
+    const int64_t roll_tokens = ring_tokens - sink_tokens;
+    valid_floor = (upto > ring_tokens && roll_tokens > 0) ? (upto - roll_tokens) : 0;
+}
+
+inline std::array<size_t, 4> compact_part_page_bytes(const QsaState& st, const ModelGeometry& g, int64_t page_size) {
+    const bool int8_keys = st.kv_int8 || st.kv_hybrid;
+    const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                                : (size_t) g.head_dim * (int8_keys ? 1u : 2u);
+    const size_t cell_heads = (size_t) page_size * (size_t) g.n_head_kv;
+    const size_t data_pg = cell_heads * per;
+    const size_t scale_pg = (int8_keys && !st.kv_q4) ? cell_heads * (size_t) (g.head_dim / 64) * 2u : 0u;
+    const size_t v_data_pg = st.kv_hybrid ? cell_heads * (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
+                                          : data_pg;
+    const size_t v_scale_pg = st.kv_hybrid ? 0u : scale_pg;
+    return {data_pg, v_data_pg, scale_pg, v_scale_pg};
+}
+
+inline bool encode_compact_meta(ConversationBuffer& pooled_buf, const CompactMtpRingMetaV1& meta) {
+    pooled_buf.resize_for_overwrite(sizeof(CompactMtpRingMetaV1));
+    const auto* raw = reinterpret_cast<const uint8_t*>(&meta);
+    return pooled_buf.visit(0, sizeof(CompactMtpRingMetaV1), [&](uint8_t* p, size_t n, size_t at) {
+        std::memcpy(p, raw + at, n);
+        return true;
+    });
+}
+
+inline bool decode_compact_meta(const ConversationBuffer& pooled_buf, CompactMtpRingMetaV1& meta, std::string& error) {
+    if (pooled_buf.size() != sizeof(CompactMtpRingMetaV1)) {
+        error = "conversation snapshot: invalid compact MTP ring metadata size";
+        return false;
+    }
+    uint8_t raw[sizeof(CompactMtpRingMetaV1)]{};
+    if (!pooled_buf.visit(0, sizeof(CompactMtpRingMetaV1), [&](const uint8_t* p, size_t n, size_t at) {
+            std::memcpy(raw + at, p, n);
+            return true;
+        })) {
+        error = "conversation snapshot: failed reading compact MTP ring metadata";
+        return false;
+    }
+    std::memcpy(&meta, raw, sizeof(CompactMtpRingMetaV1));
+    if (meta.magic != kCompactMtpRingMagic || meta.version != kCompactMtpRingVersion) {
+        error = "conversation snapshot: unrecognized compact MTP ring metadata header";
+        return false;
+    }
+    if (meta.upto_cells < 0 || meta.valid_floor < 0 || meta.sink_tokens < 0 || meta.ring_tokens <= 0 ||
+        meta.roll_begin_page < 0 || meta.roll_pages < 0) {
+        error = "conversation snapshot: invalid compact MTP ring metadata fields";
+        return false;
+    }
+    return true;
+}
+
+inline void compute_compact_ring_pages(int64_t upto, int64_t page_size, int64_t n_slots, int64_t sink_pages,
+                                       int64_t& total_pages, int64_t& saved_sink_pages,
+                                       int64_t& roll_begin_page, int64_t& saved_roll_pages) {
+    total_pages = upto > 0 ? ((upto + page_size - 1) / page_size) : 0;
+    const int64_t eff_sink = (sink_pages > 0 && sink_pages < n_slots) ? sink_pages : 0;
+    saved_sink_pages = std::min<int64_t>(total_pages, eff_sink);
+    const int64_t roll_avail = total_pages - saved_sink_pages;
+    const int64_t max_roll = n_slots - eff_sink;
+    saved_roll_pages = std::min<int64_t>(roll_avail, max_roll);
+    roll_begin_page = saved_roll_pages > 0 ? (total_pages - saved_roll_pages) : saved_sink_pages;
+}
+#endif
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && !st.shared_kv && st.n_slots < st.n_pages) ||
         (!st.shared_kv && l.pooled_rows > st.idx_pooled_rows) ||
+#ifndef STRATA_Q4_OPT
         (st.kv_mode == 2 && !st.host.present()) ||
+#endif
         (st.kv_mode == 1 && !st.host.present() && l.cells / l.page_size > st.n_slots)) {
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
         return false;
@@ -1435,7 +1549,27 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
                                    int64_t upto, bool index, size_t& bytes, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+#ifdef STRATA_Q4_OPT
+    std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    if (!index && is_vram_only_mtp_ring(st)) {
+        int64_t ring_tok = 0, sink_tok = 0, vf = 0;
+        bool sink_pop = false;
+        resolve_mtp_ring_params(st, l.page_size, upto, ring_tok, sink_tok, vf, sink_pop);
+        int64_t tot_p = 0, s_p = 0, r_b = 0, r_p = 0;
+        compute_compact_ring_pages(upto, l.page_size, st.n_slots, sink_tok / l.page_size, tot_p, s_p, r_b, r_p);
+        const int64_t saved_pages = s_p + r_p;
+        const auto pg_bytes = compact_part_page_bytes(st, g, l.page_size);
+        sizes = {
+            (size_t) saved_pages * pg_bytes[0],
+            (size_t) saved_pages * pg_bytes[1],
+            (size_t) saved_pages * pg_bytes[2],
+            (size_t) saved_pages * pg_bytes[3],
+            sizeof(CompactMtpRingMetaV1)
+        };
+    }
+#else
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+#endif
     const std::array<const ConversationBuffer*,5> buffers = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     bytes = 0;
     for (size_t i = 0; i < buffers.size(); ++i) {
@@ -1461,6 +1595,90 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
+#ifdef STRATA_Q4_OPT
+    if (!index && is_vram_only_mtp_ring(st)) {
+        if (unchanged_tokens < 0 || unchanged_tokens > upto) {
+            error = "conversation snapshot: invalid unchanged prefix";
+            return false;
+        }
+        int64_t ring_tok = 0, sink_tok = 0, vf = 0;
+        bool sink_pop = false;
+        resolve_mtp_ring_params(st, l.page_size, upto, ring_tok, sink_tok, vf, sink_pop);
+        const int64_t sink_pages = sink_tok / l.page_size;
+        int64_t total_pages = 0, saved_sink_pages = 0, roll_begin_page = 0, saved_roll_pages = 0;
+        compute_compact_ring_pages(upto, l.page_size, st.n_slots, sink_pages,
+                                   total_pages, saved_sink_pages, roll_begin_page, saved_roll_pages);
+        const int64_t saved_pages = saved_sink_pages + saved_roll_pages;
+        const auto pg_bytes = compact_part_page_bytes(st, g, l.page_size);
+        const auto src = pools(st, true);
+        const std::array<ConversationBuffer*, 4> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale};
+        image.format = l.format | kFormatCompactMtpRing;
+        image.cells = saved_pages * l.page_size;
+        image.heads = g.n_head_kv;
+        image.head_dim = g.head_dim;
+        image.page_size = l.page_size;
+        image.pooled_rows = 0;
+        image.idx_dim = g.idx_key_dim;
+        image.dev_tag = 0;
+
+        CompactMtpRingMetaV1 meta{};
+        meta.magic = kCompactMtpRingMagic;
+        meta.version = kCompactMtpRingVersion;
+        meta.flags = sink_pop ? kCompactMtpRingFlagSinkPopulated : 0u;
+        meta.upto_cells = upto;
+        meta.valid_floor = vf;
+        meta.sink_tokens = sink_tok;
+        meta.ring_tokens = ring_tok;
+        meta.roll_begin_page = roll_begin_page;
+        meta.roll_pages = saved_roll_pages;
+        if (!encode_compact_meta(image.pooled, meta)) {
+            error = "conversation snapshot: failed encoding compact MTP ring metadata";
+            return false;
+        }
+
+        int caller_dev = 0;
+        if (cudaGetDevice(&caller_dev) != cudaSuccess) { (void) cudaGetLastError(); caller_dev = 0; }
+        const void* anchor = nullptr;
+        const int expected_dev = infer_state_device(st, caller_dev, anchor);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        ScopedCudaDevice dev_guard(expected_dev, false);
+#endif
+        SharedKvPinnedD2hBatch d2h_batch(expected_dev);
+        for (size_t i = 0; i < 4; ++i) {
+            if (dst[i]->has_shared_prefix()) dst[i]->clear_shared_prefix();
+            const size_t total_b = (size_t) saved_pages * pg_bytes[i];
+            dst[i]->resize_for_overwrite(total_b);
+            if (total_b == 0) continue;
+            if (src[i] == nullptr) {
+                error = "conversation snapshot: missing VRAM ring buffer";
+                return false;
+            }
+            const auto* sbase = static_cast<const uint8_t*>(src[i]);
+            // Segment 0: pinned sink pages [0 .. saved_sink_pages) at physical [0 .. saved_sink_pages)
+            if (saved_sink_pages > 0) {
+                const size_t sink_b = (size_t) saved_sink_pages * pg_bytes[i];
+                if (!dst[i]->visit(0, sink_b, [&](uint8_t* p, size_t n, size_t at) {
+                        return d2h_batch.enqueue_d2h(p, sbase + at, n, error);
+                    })) return false;
+            }
+            // Segment 1: rolling pages [roll_begin_page .. total_pages) in <= 2 contiguous physical runs
+            int64_t done = 0;
+            while (done < saved_roll_pages) {
+                const int64_t lp = roll_begin_page + done;
+                const int64_t phys = mtp_ring_phys_page(lp, st.n_slots, sink_pages);
+                const int64_t run = std::min<int64_t>(saved_roll_pages - done, st.n_slots - phys);
+                const size_t dst_off = (size_t) (saved_sink_pages + done) * pg_bytes[i];
+                const size_t run_b = (size_t) run * pg_bytes[i];
+                const uint8_t* run_src = sbase + (size_t) phys * pg_bytes[i];
+                if (!dst[i]->visit(dst_off, run_b, [&](uint8_t* p, size_t n, size_t at) {
+                        return d2h_batch.enqueue_d2h(p, run_src + (at - dst_off), n, error);
+                    })) return false;
+                done += run;
+            }
+        }
+        return d2h_batch.finish(error);
+    }
+#endif
     if (unchanged_tokens < 0 || unchanged_tokens > upto || unchanged_tokens > image.cells) {
         error = "conversation snapshot: invalid unchanged prefix";
         return false;
@@ -1786,6 +2004,60 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
+#ifdef STRATA_Q4_OPT
+    if (is_compact_mtp_ring_image(image)) {
+        if (index || st.shared_kv) {
+            error = "conversation snapshot: compact MTP ring image cannot restore into indexed/shared state";
+            return false;
+        }
+        CompactMtpRingMetaV1 meta{};
+        if (!decode_compact_meta(image.pooled, meta, error)) return false;
+        const int base_fmt = image.format & ~kFormatCompactMtpRing;
+        if (base_fmt != l.format || image.heads != g.n_head_kv || image.head_dim != g.head_dim ||
+            image.page_size != l.page_size || image.pooled_rows != 0 || image.idx_dim != g.idx_key_dim) {
+            error = "conversation snapshot: incompatible compact MTP ring geometry";
+            return false;
+        }
+        if (meta.upto_cells != upto || image.cells < 0 || (image.cells % image.page_size) != 0) {
+            error = "conversation snapshot: incompatible compact MTP ring extent";
+            return false;
+        }
+        if ((meta.sink_tokens % l.page_size) != 0) {
+            error = "conversation snapshot: compact MTP ring sink_tokens not page-aligned";
+            return false;
+        }
+        const int64_t total_pages = upto > 0 ? ((upto + l.page_size - 1) / l.page_size) : 0;
+        const int64_t saved_pages = image.cells / image.page_size;
+        const int64_t meta_sink_pages = meta.sink_tokens / l.page_size;
+        const int64_t saved_sink_pages = std::min<int64_t>(total_pages, meta_sink_pages);
+        if (saved_pages > total_pages ||
+            meta.roll_pages > total_pages ||
+            meta.roll_begin_page > total_pages ||
+            meta.roll_pages > total_pages - saved_sink_pages ||
+            saved_sink_pages + meta.roll_pages != saved_pages ||
+            (meta.roll_pages > 0 && (meta.roll_begin_page < saved_sink_pages ||
+                                     meta.roll_begin_page > total_pages - meta.roll_pages ||
+                                     meta.roll_begin_page + meta.roll_pages != total_pages))) {
+            error = "conversation snapshot: inconsistent compact MTP ring page ranges";
+            return false;
+        }
+        const auto pg_bytes = compact_part_page_bytes(st, g, l.page_size);
+        const std::array<const ConversationBuffer*, 4> src4 = {&image.k, &image.v, &image.k_scale, &image.v_scale};
+        const auto dst = pools(st);
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t want = (size_t) saved_pages * pg_bytes[i];
+            if (src4[i]->size() != want) {
+                error = "conversation snapshot: invalid compact MTP ring payload size";
+                return false;
+            }
+            if (want > 0 && !dst[i]) {
+                error = "conversation snapshot: missing target state buffer";
+                return false;
+            }
+        }
+        return true;
+    }
+#endif
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     if (image.format != l.format || image.cells != l.cells || image.heads != g.n_head_kv ||
@@ -1809,6 +2081,12 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
 bool conversation_kv_prefix_reusable(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                      int64_t upto, bool index, int64_t unchanged_tokens, std::string& why) {
     if (unchanged_tokens <= 0) return true;
+#ifdef STRATA_Q4_OPT
+    if (is_compact_mtp_ring_image(image) || (!index && is_vram_only_mtp_ring(st))) {
+        why = "compact mtp ring snapshot";
+        return false;
+    }
+#endif
     Layout l{};
     if (!layout(st, g, upto, index, l, why)) return false;
     ConversationKvPrefixLayout nl;
@@ -1847,6 +2125,64 @@ bool refresh_residency_from(const QsaState& st, const ModelGeometry& g, int64_t 
         }
     }
     if (st.kv_mode == 2 && upto > 0) {
+#ifdef STRATA_Q4_OPT
+        if (!st.host.present()) {
+            // VRAM-only ring: VRAM slots are already authoritative.
+        } else {
+            int64_t ring_tok = 0, sink_tok = 0, vf = 0;
+            bool sink_pop = false;
+            resolve_mtp_ring_params(st, shapes.page_size, upto, ring_tok, sink_tok, vf, sink_pop);
+            const int64_t sink_pages = sink_tok / shapes.page_size;
+            if (sink_pages > 0 && sink_pages < st.n_slots) {
+                const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
+                const int64_t roll_pages = st.n_slots - sink_pages;
+                const auto pg_bytes = compact_part_page_bytes(st, g, shapes.page_size);
+                const auto src_h = pools(st, false);
+                const auto dst_v = pools(st, true);
+                auto copy_logical_range = [&](int64_t lp_begin, int64_t lp_end) -> bool {
+                    if (lp_begin >= lp_end) return true;
+                    for (size_t i = 0; i < 4; ++i) {
+                        if (pg_bytes[i] == 0 || !src_h[i] || !dst_v[i]) continue;
+                        for (int64_t b = lp_begin; b < lp_end;) {
+                            const int64_t phys = mtp_ring_phys_page(b, st.n_slots, sink_pages);
+                            const int64_t seg_end = (b < sink_pages) ? std::min(lp_end, sink_pages) : lp_end;
+                            const int64_t contig = (b < sink_pages) ? (seg_end - b)
+                                                                    : std::min<int64_t>(seg_end - b, st.n_slots - phys);
+                            const cudaError_t e = cudaMemcpyAsync(
+                                static_cast<uint8_t*>(dst_v[i]) + (size_t) phys * pg_bytes[i],
+                                static_cast<const uint8_t*>(src_h[i]) + (size_t) b * pg_bytes[i],
+                                (size_t) contig * pg_bytes[i], cudaMemcpyDefault, nullptr);
+                            if (e != cudaSuccess) {
+                                error = std::string("conversation snapshot sink-ring refresh: ") + cudaGetErrorString(e);
+                                return false;
+                            }
+                            b += contig;
+                        }
+                    }
+                    return true;
+                };
+                if (!copy_logical_range(0, std::min<int64_t>(end, sink_pages))) return false;
+                if (end > sink_pages) {
+                    int64_t rstart = std::max<int64_t>(sink_pages, end - roll_pages);
+                    if (from_token > 0 && kv_partial_invalidate_on()) {
+                        rstart = std::max<int64_t>(rstart, from_token / shapes.page_size);
+                    }
+                    if (!copy_logical_range(rstart, end)) return false;
+                }
+            } else {
+                shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
+                const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
+                int64_t start = std::max<int64_t>(0, end - st.n_slots);
+                if (from_token > 0 && kv_partial_invalidate_on()) {
+                    start = std::max<int64_t>(start, from_token / shapes.page_size);
+                }
+                if (start < end) {
+                    strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
+                                                    start, end, st.n_slots, shapes, nullptr);
+                }
+            }
+        }
+#else
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
         const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
         int64_t start = std::max<int64_t>(0, end - st.n_slots);
@@ -1857,6 +2193,7 @@ bool refresh_residency_from(const QsaState& st, const ModelGeometry& g, int64_t 
             strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
                                             start, end, st.n_slots, shapes, nullptr);
         }
+#endif
     }
 #ifdef STRATA_Q4_OPT
     if (qwen4_frontier_zero_enabled() && st.kv_mode == 0) {
@@ -1968,6 +2305,75 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         }
         return true;
     }
+#ifdef STRATA_Q4_OPT
+    if (!index && (is_vram_only_mtp_ring(from) || is_vram_only_mtp_ring(to))) {
+        const auto pg_bytes = compact_part_page_bytes(from, g, lf.page_size);
+        const int64_t end_page = upto > 0 ? ((upto + lf.page_size - 1) / lf.page_size) : 0;
+        int64_t f_ring = 0, f_sink = 0, f_vf = 0;
+        bool f_spop = false;
+        resolve_mtp_ring_params(from, lf.page_size, upto, f_ring, f_sink, f_vf, f_spop);
+        int64_t t_ring = 0, t_sink = 0, t_vf_unused = 0;
+        bool t_spop_unused = false;
+        resolve_mtp_ring_params(to, lt.page_size, upto, t_ring, t_sink, t_vf_unused, t_spop_unused);
+        const int64_t f_sink_p = f_sink / lf.page_size;
+        const int64_t t_sink_p = t_sink / lt.page_size;
+        const auto src_p = pools(from, is_vram_only_mtp_ring(from));
+        const auto dst_p = pools(to, is_vram_only_mtp_ring(to));
+        if (is_vram_only_mtp_ring(from) && is_vram_only_mtp_ring(to) &&
+            from.n_slots == to.n_slots && f_sink_p == t_sink_p) {
+            const int64_t copy_pages = std::min<int64_t>(end_page, from.n_slots);
+            for (size_t i = 0; i < 4; ++i) {
+                if (pg_bytes[i] == 0 || copy_pages == 0) continue;
+                if (!src_p[i] || !dst_p[i]) { error = "conversation snapshot: missing VRAM ring buffer"; return false; }
+                const cudaError_t e = conversation_detail::copy_nonblocking(
+                    dst_p[i], src_p[i], (size_t) copy_pages * pg_bytes[i], queued);
+                if (e != cudaSuccess) {
+                    error = std::string("conversation snapshot VRAM ring copy: ") + cudaGetErrorString(e);
+                    return false;
+                }
+            }
+        } else {
+            auto copy_logical = [&](int64_t lp) -> bool {
+                const int64_t sp = is_vram_only_mtp_ring(from) ? mtp_ring_phys_page(lp, from.n_slots, f_sink_p) : lp;
+                const int64_t dp = is_vram_only_mtp_ring(to) ? mtp_ring_phys_page(lp, to.n_slots, t_sink_p) : lp;
+                for (size_t i = 0; i < 4; ++i) {
+                    if (pg_bytes[i] == 0) continue;
+                    if (!src_p[i] || !dst_p[i]) { error = "conversation snapshot: missing ring buffer"; return false; }
+                    const cudaError_t e = conversation_detail::copy_nonblocking(
+                        static_cast<uint8_t*>(dst_p[i]) + (size_t) dp * pg_bytes[i],
+                        static_cast<const uint8_t*>(src_p[i]) + (size_t) sp * pg_bytes[i],
+                        pg_bytes[i], queued);
+                    if (e != cudaSuccess) {
+                        error = std::string("conversation snapshot ring remap copy: ") + cudaGetErrorString(e);
+                        return false;
+                    }
+                }
+                return true;
+            };
+            const int64_t sink_end = std::min<int64_t>(end_page, std::max(f_sink_p, t_sink_p));
+            for (int64_t lp = 0; lp < sink_end; ++lp) if (!copy_logical(lp)) return false;
+            const int64_t roll_cap = std::min<int64_t>(
+                is_vram_only_mtp_ring(from) ? (from.n_slots - f_sink_p) : end_page,
+                is_vram_only_mtp_ring(to) ? (to.n_slots - t_sink_p) : end_page);
+            const int64_t rlo = std::max<int64_t>(sink_end, end_page - roll_cap);
+            for (int64_t lp = rlo; lp < end_page; ++lp) if (!copy_logical(lp)) return false;
+            if (!is_vram_only_mtp_ring(to) && to.kv_mode == 2) {
+                if (queued) {
+                    const cudaError_t e = conversation_detail::order_after_queued();
+                    if (e != cudaSuccess) { error = std::string("conversation snapshot ring order: ") + cudaGetErrorString(e); return false; }
+                }
+                if (!refresh_residency_from(to, g, upto, 0, error)) return false;
+            }
+        }
+        int64_t new_vf = f_vf;
+        const int64_t t_roll = t_ring - t_sink;
+        if (upto > t_ring && t_roll > 0) new_vf = std::max<int64_t>(new_vf, upto - t_roll);
+        if (upto <= 0) new_vf = 0;
+        else if (upto < new_vf) new_vf = std::max<int64_t>(t_sink, upto);
+        mtp_ring_set_restored(to, upto, new_vf, f_spop && upto > 0, 0);
+        return true;
+    }
+#endif
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {
@@ -2003,12 +2409,163 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     return refresh_residency_from(to, g, upto, from_token, error);
 }
 
+#ifdef STRATA_Q4_OPT
+namespace {
+// Restore either a compact MTP ring snapshot (kFormatCompactMtpRing) OR a legacy v1 full linear
+// snapshot into a VRAM-only MTP ring (or a compact snapshot into a host-backed state).
+// Applies exact non-power-of-two sink-pinned modulo mapping and persists/restores valid_floor_
+// with the truncate_to floor invariant on prefix rewind below valid_floor_.
+bool restore_mtp_ring_snapshot(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                               int64_t captured, int64_t upto, std::string& error) {
+    const auto shapes = strata::kernels::qsa_real_shapes();
+    const int64_t P = shapes.page_size;
+    const int64_t end_page = upto > 0 ? ((upto + P - 1) / P) : 0;
+    const auto pg_bytes = compact_part_page_bytes(st, g, P);
+    const std::array<const ConversationBuffer*, 4> src4 = {&image.k, &image.v, &image.k_scale, &image.v_scale};
+    const bool dst_vram_ring = is_vram_only_mtp_ring(st);
+    const auto dst4 = pools(st, dst_vram_ring);
+
+    int64_t target_ring_tok = 0, target_sink_tok = 0, unused_vf = 0;
+    bool unused_sp = false;
+    if (st.kv_mode == 2) {
+        resolve_mtp_ring_params(st, P, upto, target_ring_tok, target_sink_tok, unused_vf, unused_sp);
+    } else {
+        target_ring_tok = st.max_cells;
+        target_sink_tok = 0;
+    }
+    const int64_t target_sink_pages = (st.kv_mode == 2 && target_sink_tok > 0) ? (target_sink_tok / P) : 0;
+    const int64_t target_roll_pages = (st.kv_mode == 2) ? (st.n_slots - target_sink_pages) : (st.n_pages);
+
+    int caller_dev = 0;
+    if (cudaGetDevice(&caller_dev) != cudaSuccess) { (void) cudaGetLastError(); caller_dev = 0; }
+    const void* anchor = nullptr;
+    const int expected_dev = infer_state_device(st, caller_dev, anchor);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    ScopedCudaDevice dev_guard(expected_dev, false);
+#endif
+
+    // Helper: copy logical pages [lp_begin .. lp_end) from image buffer starting at `buf_page0`
+    // into target state (VRAM ring via exact non-pow2 mtp_ring_phys_page, or linear logical offset).
+    auto copy_range = [&](int64_t lp_begin, int64_t lp_end, int64_t buf_page0) -> bool {
+        if (lp_begin >= lp_end) return true;
+        for (size_t i = 0; i < 4; ++i) {
+            if (pg_bytes[i] == 0) continue;
+            if (!dst4[i]) { error = "conversation snapshot: missing target ring buffer"; return false; }
+            auto* dbase = static_cast<uint8_t*>(dst4[i]);
+            int64_t b = lp_begin;
+            while (b < lp_end) {
+                int64_t phys = b;
+                int64_t run = lp_end - b;
+                if (dst_vram_ring) {
+                    phys = mtp_ring_phys_page(b, st.n_slots, target_sink_pages);
+                    if (b < target_sink_pages) {
+                        run = std::min<int64_t>(lp_end, target_sink_pages) - b;
+                    } else {
+                        run = std::min<int64_t>(lp_end - b, st.n_slots - phys);
+                    }
+                }
+                const size_t src_off = (size_t) (buf_page0 + (b - lp_begin)) * pg_bytes[i];
+                const size_t dst_off = (size_t) phys * pg_bytes[i];
+                const size_t bytes = (size_t) run * pg_bytes[i];
+                if (!src4[i]->visit(src_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                        return transfer(dbase + dst_off + (at - src_off), p, n, error);
+                    })) return false;
+                b += run;
+            }
+        }
+        return true;
+    };
+
+    if (is_compact_mtp_ring_image(image)) {
+        CompactMtpRingMetaV1 meta{};
+        if (!decode_compact_meta(image.pooled, meta, error)) return false;
+        const int64_t cap_pages = captured > 0 ? ((captured + P - 1) / P) : 0;
+        const int64_t src_sink_pages = std::min<int64_t>(cap_pages, meta.sink_tokens / P);
+        const int64_t src_roll_begin = meta.roll_begin_page;
+        const int64_t src_roll_end = meta.roll_begin_page + meta.roll_pages;
+
+        // 1. Copy target sink pages [0 .. min(end_page, target_sink_pages)) from source sink or rolling segment.
+        const int64_t want_sink_end = std::min<int64_t>(end_page, target_sink_pages);
+        if (want_sink_end > 0) {
+            const int64_t from_src_sink = std::min<int64_t>(want_sink_end, src_sink_pages);
+            if (!copy_range(0, from_src_sink, 0)) return false;
+            if (want_sink_end > from_src_sink && meta.roll_pages > 0) {
+                const int64_t ov_lo = std::max<int64_t>(from_src_sink, src_roll_begin);
+                const int64_t ov_hi = std::min<int64_t>(want_sink_end, src_roll_end);
+                if (ov_lo < ov_hi) {
+                    if (!copy_range(ov_lo, ov_hi, src_sink_pages + (ov_lo - src_roll_begin))) return false;
+                }
+            }
+        }
+
+        // 2. Copy target rolling pages [want_roll_lo .. end_page) overlapping source sink and rolling segments.
+        const int64_t want_roll_lo = dst_vram_ring
+            ? std::max<int64_t>(target_sink_pages, end_page - target_roll_pages)
+            : target_sink_pages;
+        if (want_roll_lo < end_page) {
+            if (want_roll_lo < src_sink_pages) {
+                const int64_t ov_hi = std::min<int64_t>(end_page, src_sink_pages);
+                if (!copy_range(want_roll_lo, ov_hi, want_roll_lo)) return false;
+            }
+            if (meta.roll_pages > 0) {
+                const int64_t ov_lo = std::max<int64_t>(want_roll_lo, src_roll_begin);
+                const int64_t ov_hi = std::min<int64_t>(end_page, src_roll_end);
+                if (ov_lo < ov_hi) {
+                    if (!copy_range(ov_lo, ov_hi, src_sink_pages + (ov_lo - src_roll_begin))) return false;
+                }
+            }
+        }
+
+        if (!dst_vram_ring && !refresh_residency(st, g, upto, error)) return false;
+
+        // 3. Reconstruct exact valid_floor_ with the truncate_to floor invariant on deep prefix rewinds.
+        int64_t vf = meta.valid_floor;
+        if (meta.roll_pages == 0) {
+            if (src_sink_pages < end_page) vf = std::max<int64_t>(vf, std::max<int64_t>(target_sink_tok, src_sink_pages * P));
+        } else if (src_roll_begin > src_sink_pages) {
+            vf = std::max<int64_t>(vf, src_roll_begin * P);
+        }
+        const int64_t target_roll_tok = target_ring_tok - target_sink_tok;
+        if (st.kv_mode == 2 && upto > target_ring_tok && target_roll_tok > 0) {
+            vf = std::max<int64_t>(vf, upto - target_roll_tok);
+        }
+        if (upto <= 0) {
+            vf = 0;
+        } else if (upto < vf) {
+            vf = std::max<int64_t>(target_sink_tok, upto);
+        }
+        const bool sink_pop = (upto > 0) &&
+            (((meta.flags & kCompactMtpRingFlagSinkPopulated) != 0) ||
+             (src_sink_pages >= want_sink_end));
+        if (st.kv_mode == 2) mtp_ring_set_restored(st, upto, vf, sink_pop, 0);
+        return true;
+    }
+
+    // Legacy v1 full linear snapshot -> VRAM-only MTP ring (100% backward-compatible!)
+    const int64_t want_sink_end = std::min<int64_t>(end_page, target_sink_pages);
+    if (!copy_range(0, want_sink_end, 0)) return false;
+    const int64_t want_roll_lo = std::max<int64_t>(target_sink_pages, end_page - target_roll_pages);
+    if (want_roll_lo < end_page) {
+        if (!copy_range(want_roll_lo, end_page, want_roll_lo)) return false;
+    }
+    const int64_t target_roll_tok = target_ring_tok - target_sink_tok;
+    const int64_t vf = (upto > target_ring_tok && target_roll_tok > 0) ? (upto - target_roll_tok) : 0;
+    mtp_ring_set_restored(st, upto, vf, upto > 0, 0);
+    return true;
+}
+}  // namespace
+#endif
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+#ifdef STRATA_Q4_OPT
+    if (!index && (is_compact_mtp_ring_image(image) || is_vram_only_mtp_ring(st))) {
+        return restore_mtp_ring_snapshot(image, st, g, upto, upto, error);
+    }
+#endif
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
     if (st.shared_kv) {
@@ -2151,6 +2708,11 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         return false;
     }
     if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
+#ifdef STRATA_Q4_OPT
+    if (!index && (is_compact_mtp_ring_image(image) || is_vram_only_mtp_ring(st))) {
+        return restore_mtp_ring_snapshot(image, st, g, captured, upto, error);
+    }
+#endif
     Layout l{};   // the prefix's extent; validation above checked the image against the captured one
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
@@ -2292,6 +2854,25 @@ bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int6
                                 std::array<uint64_t, 5>& sizes, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
+#ifdef STRATA_Q4_OPT
+    if (!index && is_vram_only_mtp_ring(st)) {
+        int64_t ring_tok = 0, sink_tok = 0, vf = 0;
+        bool sink_pop = false;
+        resolve_mtp_ring_params(st, l.page_size, upto, ring_tok, sink_tok, vf, sink_pop);
+        int64_t tot_p = 0, s_p = 0, r_b = 0, r_p = 0;
+        compute_compact_ring_pages(upto, l.page_size, st.n_slots, sink_tok / l.page_size, tot_p, s_p, r_b, r_p);
+        const int64_t saved_pages = s_p + r_p;
+        const auto pg_bytes = compact_part_page_bytes(st, g, l.page_size);
+        sizes = {
+            (uint64_t) saved_pages * pg_bytes[0],
+            (uint64_t) saved_pages * pg_bytes[1],
+            (uint64_t) saved_pages * pg_bytes[2],
+            (uint64_t) saved_pages * pg_bytes[3],
+            (uint64_t) sizeof(CompactMtpRingMetaV1)
+        };
+        return true;
+    }
+#endif
     sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     return true;
 }
@@ -2398,6 +2979,10 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         if (image.k.has_shared_prefix() || image.v.has_shared_prefix() || image.k_scale.has_shared_prefix() ||
             image.v_scale.has_shared_prefix() || image.pooled.has_shared_prefix()) {
             error = "conversation swap: shared prefix image";
+            return false;
+        }
+        if (is_compact_mtp_ring_image(image) || is_vram_only_mtp_ring(st)) {
+            error = "conversation swap: compact or VRAM-only MTP ring not supported";
             return false;
         }
 #endif
@@ -2546,6 +3131,12 @@ void conversation_kv_swap_publish(ConversationSwapPlan& plan, SavedConversation&
 
 bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, std::string& error) {
+#ifdef STRATA_Q4_OPT
+    if (is_vram_only_mtp_ring(st)) {
+        error = "conversation snapshot: VRAM-only MTP ring does not support linear K/V source";
+        return false;
+    }
+#endif
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     SessionKvSource s;
@@ -2584,6 +3175,70 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         return true;
     };
     const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+#ifdef STRATA_Q4_OPT
+    if (!index && (is_compact_mtp_ring_image(image) || is_vram_only_mtp_ring(st))) {
+        const auto resident = pools(st, true);
+        int64_t ring_tok = 0, sink_tok = 0, vf = 0;
+        bool sink_pop = false;
+        resolve_mtp_ring_params(st, image.page_size, upto, ring_tok, sink_tok, vf, sink_pop);
+        const int64_t sink_pages = sink_tok / image.page_size;
+        const auto pg_bytes = compact_part_page_bytes(st, g, image.page_size);
+        if (is_compact_mtp_ring_image(image)) {
+            CompactMtpRingMetaV1 meta{};
+            if (!decode_compact_meta(image.pooled, meta, error)) return false;
+            const int64_t tot_pages = upto > 0 ? ((upto + image.page_size - 1) / image.page_size) : 0;
+            const int64_t src_sink_pages = std::min<int64_t>(tot_pages, meta.sink_tokens / image.page_size);
+            for (size_t i = 0; i < 4; ++i) {
+                if (saved[i]->empty() || pg_bytes[i] == 0) continue;
+                for (int64_t lp = 0; lp < src_sink_pages; ++lp) {
+                    const int64_t phys = mtp_ring_phys_page(lp, st.n_slots, sink_pages);
+                    if (!saved[i]->visit((size_t) lp * pg_bytes[i], pg_bytes[i],
+                            [&](const uint8_t* p, size_t n, size_t at) {
+                                const size_t offset = (size_t) phys * pg_bytes[i] + (at - (size_t) lp * pg_bytes[i]);
+                                return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, true);
+                            })) return false;
+                }
+                for (int64_t r = 0; r < meta.roll_pages; ++r) {
+                    const int64_t lp = meta.roll_begin_page + r;
+                    const int64_t phys = mtp_ring_phys_page(lp, st.n_slots, sink_pages);
+                    const size_t buf_off = (size_t) (src_sink_pages + r) * pg_bytes[i];
+                    if (!saved[i]->visit(buf_off, pg_bytes[i],
+                            [&](const uint8_t* p, size_t n, size_t at) {
+                                const size_t offset = (size_t) phys * pg_bytes[i] + (at - buf_off);
+                                return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, true);
+                            })) return false;
+                }
+            }
+            fingerprint = hash;
+            return true;
+        }
+        // Legacy v1 full linear image verified against VRAM-only ring
+        const int64_t end = image.cells / image.page_size;
+        const int64_t roll_pages = st.n_slots - sink_pages;
+        for (size_t i = 0; i < 4; ++i) {
+            if (saved[i]->empty() || pg_bytes[i] == 0) continue;
+            const int64_t sink_end = std::min<int64_t>(end, sink_pages);
+            for (int64_t lp = 0; lp < sink_end; ++lp) {
+                if (!saved[i]->visit((size_t) lp * pg_bytes[i], pg_bytes[i],
+                        [&](const uint8_t* p, size_t n, size_t at) {
+                            const size_t offset = (size_t) lp * pg_bytes[i] + (at - (size_t) lp * pg_bytes[i]);
+                            return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, true);
+                        })) return false;
+            }
+            const int64_t rbegin = std::max<int64_t>(sink_pages, end - roll_pages);
+            for (int64_t lp = rbegin; lp < end; ++lp) {
+                const int64_t phys = mtp_ring_phys_page(lp, st.n_slots, sink_pages);
+                if (!saved[i]->visit((size_t) lp * pg_bytes[i], pg_bytes[i],
+                        [&](const uint8_t* p, size_t n, size_t at) {
+                            const size_t offset = (size_t) phys * pg_bytes[i] + (at - (size_t) lp * pg_bytes[i]);
+                            return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, true);
+                        })) return false;
+            }
+        }
+        fingerprint = hash;
+        return true;
+    }
+#endif
     const auto authoritative = pools(st);
     for (size_t i = 0; i < saved.size(); ++i)
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
@@ -2592,6 +3247,36 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     if (st.kv_mode == 2 && image.cells > 0) {
         const auto resident = pools(st, true);
         const int64_t end = image.cells / image.page_size;
+#ifdef STRATA_Q4_OPT
+        int64_t ring_tok = 0, sink_tok = 0, vf = 0;
+        bool sink_pop = false;
+        resolve_mtp_ring_params(st, image.page_size, upto, ring_tok, sink_tok, vf, sink_pop);
+        const int64_t sink_pages = sink_tok / image.page_size;
+        const int64_t roll_pages = st.n_slots - sink_pages;
+        const int64_t begin = (sink_pages > 0 && sink_pages < st.n_slots)
+            ? std::max<int64_t>(sink_pages, end - roll_pages)
+            : std::max<int64_t>(0, end - st.n_slots);
+        for (size_t i = 0; i < 4; ++i) {
+            if (saved[i]->empty()) continue;
+            const size_t page_bytes = saved[i]->size() / size_t(end);
+            if (sink_pages > 0 && sink_pages < st.n_slots) {
+                const int64_t sink_end = std::min<int64_t>(end, sink_pages);
+                for (int64_t page = 0; page < sink_end; ++page)
+                    if (!saved[i]->visit(size_t(page) * page_bytes, page_bytes,
+                            [&](const uint8_t* p, size_t n, size_t at) {
+                                const size_t offset = size_t(page) * page_bytes + at - size_t(page) * page_bytes;
+                                return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, false);
+                            })) return false;
+            }
+            for (int64_t page = begin; page < end; ++page)
+                if (!saved[i]->visit(size_t(page) * page_bytes, page_bytes,
+                        [&](const uint8_t* p, size_t n, size_t at) {
+                            const int64_t phys = mtp_ring_phys_page(page, st.n_slots, sink_pages);
+                            const size_t offset = size_t(phys) * page_bytes + at - size_t(page) * page_bytes;
+                            return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, false);
+                        })) return false;
+        }
+#else
         const int64_t begin = std::max<int64_t>(0, end - st.n_slots);
         for (size_t i = 0; i < 4; ++i) {
             if (saved[i]->empty()) continue;
@@ -2603,6 +3288,7 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
                             return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, false);
                         })) return false;
         }
+#endif
     }
     fingerprint = hash;
     return true;
@@ -3354,6 +4040,10 @@ bool conversation_stream_hydrate_v2_to_sessions(
             auto validate_kv_layer = [&](const stream_hydrate_detail::StageMetaDesc::KvMeta& km,
                                          const QsaState& qst, bool index,
                                          std::array<size_t, 5>& out_sizes) -> bool {
+                if (is_vram_only_mtp_ring(qst) || (km.format & kFormatCompactMtpRing) != 0) {
+                    err = "stream hydrate gpu: VRAM-only/compact MTP ring requires standard fallback";
+                    return false;
+                }
                 Layout lay{};
                 if (!layout(qst, g, seq_upto, index, lay, err)) return false;
                 if (!valid(qst, lay, seq_upto, err)) return false;
@@ -3633,6 +4323,10 @@ bool conversation_stream_hydrate_v2_to_sessions(
         }
 
         // Non-SharedKvArena layer (contiguous VRAM or host-mapped MTP draft)
+        if (is_vram_only_mtp_ring(*qst)) {
+            err = "stream hydrate gpu: VRAM-only MTP ring cannot stream linearly";
+            return false;
+        }
         if (part >= 5u) {
             err = "stream hydrate gpu: invalid K/V part index";
             return false;
