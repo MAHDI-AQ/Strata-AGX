@@ -272,6 +272,8 @@ void test_bm64_heads(std::mt19937& rng, cudaStream_t stream) {
     }
 
     // Test STRATA_AMPERE_SM86_STAGE Q8_0 SMEM-staged MMVQ (n_in=2048, n_out=2048 & 4096, NC=2,4,8)
+    // First call happens inside global CUDA graph capture while ampere_sm86_stage_mask()'s cache is cold.
+    bool tested_stage_graph_capture = false;
     for (int n_out_s : {2048, 4096}) {
         std::vector<uint8_t> h_ws;
         fill_q8_0(n_in, n_out_s, h_ws, rng);
@@ -280,11 +282,27 @@ void test_bm64_heads(std::mt19937& rng, cudaStream_t stream) {
         ck(cudaMemcpy(d_ws, h_ws.data(), h_ws.size(), cudaMemcpyHostToDevice), "copy ws");
         for (int T : {2, 4, 8}) {
             std::vector<float> ref((size_t) T * n_out_s), got((size_t) T * n_out_s);
+            cpu_ref_q8_0(h_ws.data(), h_xq.data(), ref.data(), n_in, n_out_s, T);
+            if (!tested_stage_graph_capture) {
+                tested_stage_graph_capture = true;
+                ck(cudaMemset(d_y, 0, (size_t) T * n_out_s * sizeof(float)), "zero ys cap");
+                cudaGraph_t g = nullptr;
+                cudaGraphExec_t gx = nullptr;
+                ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "stage begin capture");
+                strata::kernels::native_mmvq(8, d_ws, d_xq, d_y, n_in, n_out_s, T, stream);
+                ck(cudaStreamEndCapture(stream, &g), "stage end capture");
+                ck(cudaGraphInstantiate(&gx, g, nullptr, nullptr, 0), "stage graph instantiate");
+                ck(cudaGraphLaunch(gx, stream), "stage graph launch");
+                ck(cudaStreamSynchronize(stream), "stage graph sync");
+                ck(cudaGraphExecDestroy(gx), "stage graph exec destroy");
+                ck(cudaGraphDestroy(g), "stage graph destroy");
+                ck(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h ys cap");
+                check_err("STRATA_AMPERE_SM86_STAGE cold-graph-cap", got, ref, 1e-5);
+            }
             ck(cudaMemset(d_y, 0, (size_t) T * n_out_s * sizeof(float)), "zero ys");
             strata::kernels::native_mmvq(8, d_ws, d_xq, d_y, n_in, n_out_s, T, stream);
             ck(cudaDeviceSynchronize(), "sync ampere_q80");
             ck(cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h ys");
-            cpu_ref_q8_0(h_ws.data(), h_xq.data(), ref.data(), n_in, n_out_s, T);
             char lbl[64];
             std::snprintf(lbl, sizeof lbl, "STRATA_AMPERE_SM86_STAGE Q8 T=%d N=%d", T, n_out_s);
             check_err(lbl, got, ref, 1e-5);
@@ -470,6 +488,161 @@ void test_hc_bf16tc(std::mt19937& rng, cudaStream_t stream) {
         }
     }
 
+    // Coverage for q8_mixed with both q8_cnt != nullptr (BF16TC gr_q8_tail) and q8_cnt == nullptr (guard).
+    const size_t q8_row_bytes = (size_t) (N / 32) * 36;
+    const size_t q8_cnt_n = (size_t) (N / 32);
+    uint8_t *d_q8 = nullptr, *d_q8_ref = nullptr;
+    unsigned* d_q8_cnt = nullptr;
+    ck(cudaMalloc(&d_q8, (size_t) maxT * q8_row_bytes), "gr q8");
+    ck(cudaMalloc(&d_q8_ref, (size_t) maxT * q8_row_bytes), "gr q8_ref");
+    ck(cudaMalloc(&d_q8_cnt, q8_cnt_n * sizeof(unsigned)), "gr q8_cnt");
+    ck(cudaMemset(d_q8_cnt, 0, q8_cnt_n * sizeof(unsigned)), "gr q8_cnt zero");
+
+    auto cpu_ref_hc = [&](int T, bool apply, std::vector<float>& ref_mx) {
+        ref_mx.assign((size_t) T * N, 0.0f);
+        for (int k = 0; k < T; ++k) {
+            std::vector<float> Rk(D), xn(D), lo(LR), rs(HC);
+            for (int c = 0; c < HC; ++c) {
+                const float gw = apply ? (2.0f / (1.0f + std::exp(-h_inj_prev[k * HC + c] / (float) HC))) : 0.0f;
+                double ss = 0.0;
+                for (int j = 0; j < N; ++j) {
+                    float r = h_R[(size_t) k * D + c * N + j];
+                    if (apply) r += h_bo[(size_t) k * N + j] * gw;
+                    Rk[c * N + j] = r;
+                    ss += (double) r * r;
+                }
+                rs[c] = 1.0f / std::sqrt((float) (ss / (double) N) + eps);
+                for (int j = 0; j < N; ++j) xn[c * N + j] = Rk[c * N + j] * h_wn[c * N + j] * rs[c];
+            }
+            for (int r = 0; r < LR; ++r) {
+                double acc = 0.0;
+                for (int j = 0; j < D; ++j) acc += (double) from_bf16(h_wd[(size_t) r * D + j]) * (double) xn[j];
+                const float x = (float) (acc / (double) HC);
+                lo[r] = x / (1.0f + std::exp(-x));
+            }
+            for (int j = 0; j < N; ++j) {
+                double sum = 0.0;
+                for (int c = 0; c < HC; ++c) {
+                    double u = 0.0;
+                    for (int r = 0; r < LR; ++r) u += (double) from_bf16(h_wu[(size_t) (c * N + j) * LR + r]) * (double) lo[r];
+                    const float g = 1.0f / (1.0f + std::exp(-(float) u));
+                    sum += (double) xn[c * N + j] * (double) g;
+                }
+                ref_mx[(size_t) k * N + j] = (float) (sum / (double) HC);
+            }
+        }
+    };
+
+    for (int T : {1, 2, 4, 8}) {
+        // 1) q8_mixed != nullptr, q8_cnt != nullptr (2 consecutive launches verify q8_cnt resets to 0)
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool apply = (pass == 1);
+            ck(cudaMemcpy(d_R, h_R.data(), (size_t) T * D * sizeof(float), cudaMemcpyHostToDevice), "cp R q8c");
+            ck(cudaMemset(d_q8, 0xff, (size_t) T * q8_row_bytes), "poison q8c");
+            strata::kernels::FusedGrArgs args[8];
+            for (int k = 0; k < T; ++k) {
+                args[k].R = d_R + (size_t) k * D;
+                args[k].R_out = d_R + (size_t) k * D;
+                args[k].apply = apply;
+                args[k].bo_prev = d_bo + (size_t) k * N;
+                args[k].inj_prev = d_ip + (size_t) k * HC;
+                args[k].w_norm = d_wn;
+                args[k].w_down = d_wd;
+                args[k].w_up = d_wu;
+                args[k].w_inject = d_wi;
+                args[k].eps = eps;
+                args[k].lo = d_lo + (size_t) k * LR;
+                args[k].rs = d_rs + (size_t) k * HC;
+                args[k].inject_out = d_io + (size_t) k * HC;
+                args[k].mixed = d_mx + (size_t) k * N;
+                args[k].q8_mixed = d_q8 + (size_t) k * q8_row_bytes;
+                args[k].q8_cnt = d_q8_cnt;
+            }
+            const bool wrote = strata::kernels::fused_gr_read_multi(args, T, d_scr, stream);
+            if (!wrote) {
+                std::fprintf(stderr, "FAIL STRATA_HC_BF16TC q8_cnt!=null returned false (T=%d)\n", T);
+                std::exit(1);
+            }
+            strata::kernels::native_quantize_q8_1(d_mx, d_q8_ref, N, T, stream);
+            ck(cudaDeviceSynchronize(), "sync bf16tc q8c");
+
+            std::vector<uint8_t> hq((size_t) T * q8_row_bytes), hr((size_t) T * q8_row_bytes);
+            std::vector<unsigned> hcnt(q8_cnt_n, 1u);
+            std::vector<float> got_mx((size_t) T * N), ref_mx;
+            ck(cudaMemcpy(hq.data(), d_q8, hq.size(), cudaMemcpyDeviceToHost), "d2h q8c");
+            ck(cudaMemcpy(hr.data(), d_q8_ref, hr.size(), cudaMemcpyDeviceToHost), "d2h q8c_ref");
+            ck(cudaMemcpy(hcnt.data(), d_q8_cnt, q8_cnt_n * sizeof(unsigned), cudaMemcpyDeviceToHost), "d2h q8_cnt");
+            ck(cudaMemcpy(got_mx.data(), d_mx, got_mx.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h mx q8c");
+            if (std::memcmp(hq.data(), hr.data(), hq.size()) != 0) {
+                std::fprintf(stderr, "FAIL STRATA_HC_BF16TC q8_mixed mismatch (q8_cnt!=null T=%d pass=%d)\n", T, pass);
+                std::exit(1);
+            }
+            for (unsigned c : hcnt) {
+                if (c != 0u) {
+                    std::fprintf(stderr, "FAIL STRATA_HC_BF16TC q8_cnt not reset to 0 (T=%d pass=%d)\n", T, pass);
+                    std::exit(1);
+                }
+            }
+            cpu_ref_hc(T, apply, ref_mx);
+            char lbl[80];
+            std::snprintf(lbl, sizeof lbl, "STRATA_HC_BF16TC q8_mixed(cnt!=null) T=%d p=%d", T, pass);
+            check_err(lbl, got_mx, ref_mx, 3e-3);
+        }
+
+        // 2) q8_mixed != nullptr, q8_cnt == nullptr (must not deref null q8_cnt!)
+        {
+            ck(cudaMemcpy(d_R, h_R.data(), (size_t) T * D * sizeof(float), cudaMemcpyHostToDevice), "cp R q8n");
+            ck(cudaMemset(d_q8, 0xa5, (size_t) T * q8_row_bytes), "poison q8n");
+            strata::kernels::FusedGrArgs args[8];
+            for (int k = 0; k < T; ++k) {
+                args[k].R = d_R + (size_t) k * D;
+                args[k].R_out = d_R + (size_t) k * D;
+                args[k].apply = false;
+                args[k].bo_prev = d_bo + (size_t) k * N;
+                args[k].inj_prev = d_ip + (size_t) k * HC;
+                args[k].w_norm = d_wn;
+                args[k].w_down = d_wd;
+                args[k].w_up = d_wu;
+                args[k].w_inject = d_wi;
+                args[k].eps = eps;
+                args[k].lo = d_lo + (size_t) k * LR;
+                args[k].rs = d_rs + (size_t) k * HC;
+                args[k].inject_out = d_io + (size_t) k * HC;
+                args[k].mixed = d_mx + (size_t) k * N;
+                args[k].q8_mixed = d_q8 + (size_t) k * q8_row_bytes;
+                args[k].q8_cnt = nullptr;
+            }
+            const bool wrote = strata::kernels::fused_gr_read_multi(args, T, d_scr, stream);
+            if (wrote) strata::kernels::native_quantize_q8_1(d_mx, d_q8_ref, N, T, stream);
+            ck(cudaDeviceSynchronize(), "sync bf16tc q8n");
+
+            std::vector<uint8_t> hq((size_t) T * q8_row_bytes);
+            std::vector<float> got_mx((size_t) T * N), ref_mx;
+            ck(cudaMemcpy(hq.data(), d_q8, hq.size(), cudaMemcpyDeviceToHost), "d2h q8n");
+            ck(cudaMemcpy(got_mx.data(), d_mx, got_mx.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h mx q8n");
+            if (wrote) {
+                std::vector<uint8_t> hr((size_t) T * q8_row_bytes);
+                ck(cudaMemcpy(hr.data(), d_q8_ref, hr.size(), cudaMemcpyDeviceToHost), "d2h q8n_ref");
+                if (std::memcmp(hq.data(), hr.data(), hq.size()) != 0) {
+                    std::fprintf(stderr, "FAIL STRATA_HC_BF16TC q8_mixed mismatch (q8_cnt==null T=%d)\n", T);
+                    std::exit(1);
+                }
+            } else {
+                for (uint8_t b : hq) {
+                    if (b != 0xa5) {
+                        std::fprintf(stderr, "FAIL STRATA_HC_BF16TC q8_mixed modified when wrote=false (T=%d)\n", T);
+                        std::exit(1);
+                    }
+                }
+            }
+            cpu_ref_hc(T, false, ref_mx);
+            char lbl[80];
+            std::snprintf(lbl, sizeof lbl, "STRATA_HC_BF16TC q8_mixed(cnt==null) T=%d", T);
+            check_err(lbl, got_mx, ref_mx, 3e-3);
+        }
+    }
+
+    ck(cudaFree(d_q8), "fr q8"); ck(cudaFree(d_q8_ref), "fr q8_ref"); ck(cudaFree(d_q8_cnt), "fr q8_cnt");
     ck(cudaFree(d_R), "fr"); ck(cudaFree(d_bo), "fr"); ck(cudaFree(d_ip), "fr"); ck(cudaFree(d_wn), "fr");
     ck(cudaFree(d_wd), "fr"); ck(cudaFree(d_wu), "fr"); ck(cudaFree(d_wi), "fr");
     ck(cudaFree(d_lo), "fr"); ck(cudaFree(d_rs), "fr"); ck(cudaFree(d_io), "fr");

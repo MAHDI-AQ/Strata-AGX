@@ -6925,7 +6925,12 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return q8;
     }
 #ifdef STRATA_Q4_OPT
-    if (a[0].s_down == nullptr && a[0].s_up == nullptr && hc_bf16tc_native_on()) {
+    if (a[0].s_down == nullptr && a[0].s_up == nullptr &&
+        !(q8 && a[0].q8_cnt == nullptr) &&
+        a[0].w_down != nullptr && a[0].w_up != nullptr &&
+        ((reinterpret_cast<uintptr_t>(a[0].w_down) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(a[0].w_up) & 15u) == 0) &&
+        hc_bf16tc_native_on()) {
         launch_bf16tc_native(m, xn_scratch, st, stamp_buf, stamp_i0);
         const cudaError_t eb = cudaGetLastError();
         if (eb != cudaSuccess) {

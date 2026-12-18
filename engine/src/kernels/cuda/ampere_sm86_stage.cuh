@@ -13,6 +13,7 @@
 #pragma once
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdlib>
 
 namespace strata::kernels {
@@ -25,18 +26,29 @@ inline unsigned ampere_sm86_stage_mask() {
     if (!requested) return 0u;
 
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 0u;
-    static thread_local int last = -1;
-    static thread_local bool match_sm86 = false;
-    static thread_local bool match_sm80 = false;
-    if (dev != last) {
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return 0u;
-        match_sm80 = prop.major >= 8;
-        match_sm86 = prop.major == 8 && prop.minor == 6 && prop.multiProcessorCount >= 68;
-        last = dev;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0u;
     }
-    if (match_sm86 || ((requested & 32u) && match_sm80)) return requested & 31u;
+    static std::atomic<int> cap[64]{};
+    int cur = cap[dev].load(std::memory_order_acquire);
+    if (cur == 0) {
+        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+        if (!swapped) (void) cudaGetLastError();
+        int major = 0, minor = 0, sms = 0;
+        const bool ok =
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        if (swapped) {
+            if (cudaThreadExchangeStreamCaptureMode(&prev_mode) != cudaSuccess) (void) cudaGetLastError();
+        }
+        cur = ok ? ((major == 8 && minor == 6 && sms >= 68) ? 2 : (major >= 8 ? 1 : -1)) : -1;
+        cap[dev].store(cur, std::memory_order_release);
+    }
+    if (cur == 2 || ((requested & 32u) && cur > 0)) return requested & 31u;
     return 0u;
 }
 
