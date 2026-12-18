@@ -59555,6 +59555,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_MOE_PREEMPT_NONPERSISTENT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 6387,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA, default=0): =1 launches fused MoE prefill kernels (TR=128/TR=64 INT8 TC, K-scalar FP8, IQ1_M, and F16A async) with a non-persistent 1-tile-per-CTA grid whenever Gemm::active_decodes() >= 1 so GigaThread preempts promptly for concurrent high-priority decode kernels without reducing steady-state occupancy; =2 forces non-persistent 1-tile launch unconditionally for standalone determinism testing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_MXFP8",
    "backends": [
     "cuda",
@@ -77974,6 +78007,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PF_MOE_IQ1M_FUSED",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 6375,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_89+, default=0): =1 enables fused FP8 E4M3 Tensor Core MoE prefill for IQ1_M gate/up weights (e.g. blk.1 on IQ3_XXS models) under STRATA_QWEN4_PF_F16A_FAST=2 at T >= 256, unpacking shifted ternary grid values * (2*sc+1)*0.125 in E4M3 normal range and applying the FP16 super-scale d on the FP32 MMA accumulator to prevent E4M3 subnormal underflow.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PF_MOE_KSCALAR_FP8",
    "backends": [
     "cuda"
@@ -78079,6 +78145,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PF_MOE_KSCALAR_TR128",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 6371,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): =1 enables the paired-tile TR=128 (<= 48 KiB SMEM, 2 CTAs/SM on sm_86 and sm_89, 0 spills) INT8 Tensor Core MoE prefill kernel (native_kscalar_i8tc_tr128_kernel) for K-scalar formats (Q2_K, Q2_0, Q3_K, Q4_K, Q5_K) with locked blk64 Q8_1+s16 activations, exact Q2_K q*sc in [0..45] + DP2A s16 min subtraction, non-overflow Q3_K mma16 per 16 elements, and default MIN_T=64 (overridable via STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PF_NOBLOCK_SYNC",
    "backends": [
     "cuda"
@@ -78158,7 +78257,7 @@
    "last_date": "2026-12-14",
    "status": "opt-in",
    "owner": "",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap — producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap \u2014 producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
    "retire_after": "",
    "retired_in": ""
   },
