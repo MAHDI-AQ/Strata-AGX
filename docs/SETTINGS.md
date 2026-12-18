@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (945)
+## Switches you can turn on (947)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -557,6 +557,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PF_FUSED_WS` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_FUSE_GATE_ATTN` | on / off | NVIDIA and AMD | - |
 | `STRATA_PF_FUSE_INJECT` | on / off | NVIDIA | - |
+| `STRATA_PF_GEMM_FUSED_SCALE_EPILOGUE` | on / off | NVIDIA and AMD | - |
 | `STRATA_PF_GROUP_SCRATCH` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_HCDOWN_CUDA` | on / off | NVIDIA | - |
 | `STRATA_PF_HC_REGION` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -734,6 +735,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_SPLIT_MAX_SP` | number | NVIDIA and AMD | - |
 | `STRATA_QSA_TAU_PRUNE` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_TOPK_GVR` | number | NVIDIA | - |
+| `STRATA_QSA_TOPK_REG_NOSPILL` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_TOPK_SCAN` | text | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_QSA_VERIFY_SHARE` | on / off | NVIDIA and AMD | - |
 | `STRATA_QSA_VERIFY_SHARE_EXACT` | text | NVIDIA and AMD | - |
