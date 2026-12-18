@@ -1009,9 +1009,16 @@ __global__ void __launch_bounds__(512) native_down_lds_iq_sh9_kernel(const unsig
 //     weight reloads across hot c=16 batches) and runs 100% active 8-lane sub-warps
 //     for both IQ and K-quant (Q3_K / Q2_K) formats.
 // ============================================================================
-inline bool moe_sh9_vec128_enabled() {
+// STRATA_SH9_VEC128 mode (default 0):
+//   0 = disabled (default upstream sh9 path)
+//   1 = selective Q3_K(11) only (+12% Cold-L2 win without IQ/Q2_K staging drag)
+//   2 = all 6 supported formats (Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS + Q8_0 sh9)
+inline int moe_sh9_vec128_mode() {
+    if (!strata::core::q4_opt_enabled()) return 0;
     const char* v = std::getenv("STRATA_SH9_VEC128");
-    return strata::core::q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+    if (v == nullptr || v[0] == '\0') return 0;
+    const int mode = std::atoi(v);
+    return (mode == 1 || mode == 2) ? mode : 0;
 }
 
 // 100% branchless SMEM unaligned word extractors (s_w is padded by +1 uint4 so s_u32[w+1] is always in-bounds;
@@ -1060,6 +1067,8 @@ __device__ __forceinline__ uint32_t sh9_warp_stage_128(
     const uintptr_t aligned = raw & ~uintptr_t{15};
     const uint32_t n_vec = (n_bytes + misalign + 15u) >> 4;
     const uint4* aligned_src = reinterpret_cast<const uint4*>(aligned);
+    // WAR barrier: ensure all warp lanes have completed prior SMEM reads before overwriting s_dst_u4.
+    __syncwarp();
     if (__builtin_expect(aligned >= bounds_beg && aligned + (uintptr_t) n_vec * 16u <= bounds_end, 1)) {
         for (uint32_t v = (uint32_t) lane; v < n_vec; v += 32u) {
             s_dst_u4[v] = __ldg(aligned_src + v);
@@ -1095,10 +1104,14 @@ __device__ __forceinline__ uint32_t sh9_warp_stage_128_inbounds(
     const uint32_t n_vec = (n_bytes + misalign + 15u) >> 4;
     const uint4* aligned_src = reinterpret_cast<const uint4*>(aligned);
     if constexpr (SINGLE_WAVE) {
-        if (static_cast<uint32_t>(lane) < n_vec) s_dst_u4[lane] = __ldg(aligned_src + lane);
+        // Issue LDG.128 before the WAR barrier so global load latency overlaps prior SMEM reads.
+        uint4 v0 = (static_cast<uint32_t>(lane) < n_vec) ? __ldg(aligned_src + lane) : make_uint4(0u, 0u, 0u, 0u);
+        __syncwarp();
+        if (static_cast<uint32_t>(lane) < n_vec) s_dst_u4[lane] = v0;
     } else {
         uint4 v0 = (static_cast<uint32_t>(lane) < n_vec) ? __ldg(aligned_src + lane) : make_uint4(0u, 0u, 0u, 0u);
         uint4 v1 = (static_cast<uint32_t>(lane + 32) < n_vec) ? __ldg(aligned_src + lane + 32) : make_uint4(0u, 0u, 0u, 0u);
+        __syncwarp();
         if (static_cast<uint32_t>(lane) < n_vec) s_dst_u4[lane] = v0;
         if (static_cast<uint32_t>(lane + 32) < n_vec) s_dst_u4[lane + 32] = v1;
         for (uint32_t v = (uint32_t) lane + 64u; v < n_vec; v += 32u) {
@@ -1352,9 +1365,9 @@ __global__ void __launch_bounds__(512) native_gu_fused_sh9_vec128_kernel(
     constexpr uint32_t kHalfBytes = 4u * kBlkBytes;                          // 4 super-blocks per pass (<=32 uint4s for Q2_K/Q3_K/IQ3_XXS/IQ3_S/IQ2_S)
     constexpr uint32_t kSh8ChunkBytes = 8u * (uint32_t) sizeof(block_q8_0);  // 272 B
     constexpr uint32_t kGuStageBytes = (WITH_SH9 && kSh8ChunkBytes > kHalfBytes) ? kSh8ChunkBytes : kHalfBytes;
-    constexpr uint32_t kGuWarpVec16 = ((kGuStageBytes + 14u + 15u) >> 4) + 1u;
+    constexpr uint32_t kGuWarpVec16 = ((kGuStageBytes + 15u + 15u) >> 4) + 1u;
     constexpr bool kStageSplit = false;
-    constexpr bool kGuSingleWave = ((kHalfBytes + 14u + 15u) >> 4) <= 32u;
+    constexpr bool kGuSingleWave = ((kHalfBytes + 15u + 15u) >> 4) <= 32u;
 
     const uint32_t* sg_ptr = nullptr;
     __shared__ float res[LDS_NT][64];
@@ -1602,9 +1615,9 @@ __global__ void __launch_bounds__(512) native_down_lds_sh9_vec128_kernel(
     constexpr uint32_t kPairRowBytes = 4u * kBlkBytes;                        // 2 rows x 2 super-blocks (16 lanes/row parallel across kbx=0..1)
     constexpr uint32_t kSh8RowBytes = 16u * (uint32_t) sizeof(block_q8_0);    // 544 B
     constexpr uint32_t kDnStageBytes = (WITH_SH9 && kSh8RowBytes > kPairRowBytes) ? kSh8RowBytes : kPairRowBytes;
-    constexpr uint32_t kDnWarpVec16 = ((kDnStageBytes + 14u + 15u) >> 4) + 1u;
+    constexpr uint32_t kDnWarpVec16 = ((kDnStageBytes + 15u + 15u) >> 4) + 1u;
     constexpr bool kStageSplit = false;
-    constexpr bool kDnSingleWave = ((kPairRowBytes + 14u + 15u) >> 4) <= 32u;
+    constexpr bool kDnSingleWave = ((kPairRowBytes + 15u + 15u) >> 4) <= 32u;
 
     const uint32_t* sg_ptr = nullptr;
     __shared__ short2 s_q2k_sum16[(TD == 10) ? (LDS_NT * 16) : 1];
@@ -1788,17 +1801,22 @@ inline void sh9_dispatch_gu_pdl(
     const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
     const int32_t* ent_tok, const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq,
     const uint8_t* sh_g, const uint8_t* sh_u, block_q8_1* sh_hq, int sh_ntok) {
-    if (moe_sh9_vec128_enabled() && block.x == 512 && L.n_embd == 2048 && L.n_ff == 512) {
+    const int vec_mode = moe_sh9_vec128_mode();
+    if (vec_mode > 0 && block.x == 512 && L.n_embd == 2048 && L.n_ff == 512) {
         const bool with_sh9 = (sh_g != nullptr && sh_u != nullptr && sh_hq != nullptr);
         Sh9GuKernelFn vec_k = nullptr;
-        switch (L.gu_type) {
-            case 10: if (with_sh9) vec_k = native_gu_fused_sh9_vec128_kernel<10, true>; break;
-            case 11: if (with_sh9) vec_k = native_gu_fused_sh9_vec128_kernel<11, true>; break;
-            case 18: vec_k = with_sh9 ? native_gu_fused_sh9_vec128_kernel<18, true> : native_gu_fused_sh9_vec128_kernel<18, false>; break;
-            case 21: vec_k = with_sh9 ? native_gu_fused_sh9_vec128_kernel<21, true> : native_gu_fused_sh9_vec128_kernel<21, false>; break;
-            case 22: vec_k = with_sh9 ? native_gu_fused_sh9_vec128_kernel<22, true> : native_gu_fused_sh9_vec128_kernel<22, false>; break;
-            case 23: vec_k = with_sh9 ? native_gu_fused_sh9_vec128_kernel<23, true> : native_gu_fused_sh9_vec128_kernel<23, false>; break;
-            default: break;
+        if (vec_mode == 1) {
+            if (L.gu_type == 11 && with_sh9) vec_k = native_gu_fused_sh9_vec128_kernel<11, true>;
+        } else {
+            switch (L.gu_type) {
+                case 10: if (with_sh9) vec_k = native_gu_fused_sh9_vec128_kernel<10, true>; break;
+                case 11: if (with_sh9) vec_k = native_gu_fused_sh9_vec128_kernel<11, true>; break;
+                case 18: vec_k = with_sh9 ? native_gu_fused_sh9_vec128_kernel<18, true> : native_gu_fused_sh9_vec128_kernel<18, false>; break;
+                case 21: vec_k = with_sh9 ? native_gu_fused_sh9_vec128_kernel<21, true> : native_gu_fused_sh9_vec128_kernel<21, false>; break;
+                case 22: vec_k = with_sh9 ? native_gu_fused_sh9_vec128_kernel<22, true> : native_gu_fused_sh9_vec128_kernel<22, false>; break;
+                case 23: vec_k = with_sh9 ? native_gu_fused_sh9_vec128_kernel<23, true> : native_gu_fused_sh9_vec128_kernel<23, false>; break;
+                default: break;
+            }
         }
         if (vec_k != nullptr) {
             sh9_launch_pdl_raw(vec_k, grid, block, smem, stream,
@@ -1815,17 +1833,22 @@ inline void sh9_dispatch_dn_pdl(
     const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
     const int32_t* ent_dst, const block_q8_1* hq, NativeExpertLayout L, float* out,
     const uint8_t* sh_d, const block_q8_1* sh_hq, float* sh_out, int sh_ntok) {
-    if (moe_sh9_vec128_enabled() && block.x == 512 && L.n_embd == 2048 && L.n_ff == 512) {
+    const int vec_mode = moe_sh9_vec128_mode();
+    if (vec_mode > 0 && block.x == 512 && L.n_embd == 2048 && L.n_ff == 512) {
         const bool with_sh9 = (sh_d != nullptr && sh_hq != nullptr && sh_out != nullptr);
         Sh9DnKernelFn vec_k = nullptr;
-        switch (L.d_type) {
-            case 10: if (with_sh9) vec_k = native_down_lds_sh9_vec128_kernel<10, true>; break;
-            case 11: if (with_sh9) vec_k = native_down_lds_sh9_vec128_kernel<11, true>; break;
-            case 18: vec_k = with_sh9 ? native_down_lds_sh9_vec128_kernel<18, true> : native_down_lds_sh9_vec128_kernel<18, false>; break;
-            case 21: vec_k = with_sh9 ? native_down_lds_sh9_vec128_kernel<21, true> : native_down_lds_sh9_vec128_kernel<21, false>; break;
-            case 22: vec_k = with_sh9 ? native_down_lds_sh9_vec128_kernel<22, true> : native_down_lds_sh9_vec128_kernel<22, false>; break;
-            case 23: vec_k = with_sh9 ? native_down_lds_sh9_vec128_kernel<23, true> : native_down_lds_sh9_vec128_kernel<23, false>; break;
-            default: break;
+        if (vec_mode == 1) {
+            if (L.d_type == 11 && with_sh9) vec_k = native_down_lds_sh9_vec128_kernel<11, true>;
+        } else {
+            switch (L.d_type) {
+                case 10: if (with_sh9) vec_k = native_down_lds_sh9_vec128_kernel<10, true>; break;
+                case 11: if (with_sh9) vec_k = native_down_lds_sh9_vec128_kernel<11, true>; break;
+                case 18: vec_k = with_sh9 ? native_down_lds_sh9_vec128_kernel<18, true> : native_down_lds_sh9_vec128_kernel<18, false>; break;
+                case 21: vec_k = with_sh9 ? native_down_lds_sh9_vec128_kernel<21, true> : native_down_lds_sh9_vec128_kernel<21, false>; break;
+                case 22: vec_k = with_sh9 ? native_down_lds_sh9_vec128_kernel<22, true> : native_down_lds_sh9_vec128_kernel<22, false>; break;
+                case 23: vec_k = with_sh9 ? native_down_lds_sh9_vec128_kernel<23, true> : native_down_lds_sh9_vec128_kernel<23, false>; break;
+                default: break;
+            }
         }
         if (vec_k != nullptr) {
             sh9_launch_pdl_raw(vec_k, grid, block, smem, stream,
