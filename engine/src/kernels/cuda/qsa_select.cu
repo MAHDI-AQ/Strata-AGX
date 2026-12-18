@@ -7483,6 +7483,208 @@ __global__ void __launch_bounds__(128) tp_score1_kernel(const float* __restrict_
 }
 
 #ifdef STRATA_Q4_OPT
+// Opt-in Pass-1 TF32-TC 4-CTA/SM scorer (STRATA_QSA_TP_SCORE1_4CTA=1, default=0, sm_80+):
+//   - Unions non-overlapping sK (16,384 B, XOR-swizzled) and red (8,192 B, XOR-swizzled) + s_nbid (64 B)
+//     for 16,448 B SMEM (<= 24,576 B cliff -> 4 CTAs/SM at REG <= 128, +33% occupancy on sm_89 and sm_86).
+//   - Vectorizes q_idx and pooled (FP32/FP16/FP8) global loads to 128-bit LDG.128, replaces scalar sK loads
+//     with ldmatrix.sync.aligned.m8n8.x4.b16, and reduces head scores with 0-conflict LDS.128 + STG.128.
+//   - Preserves bit-exact TF32 MMA and head summation order against tp_score1_kernel (0-ULP, KL == 0.0).
+struct SmemTpScore1_4Cta {
+    union {
+        __align__(16) uint32_t sK[TC_NB][IDX_DIM];
+        __align__(16) float red[IDX_HEADS][TC_QT][TC_NB];
+    } u;
+    __align__(16) int s_nbid[TC_QT];
+};
+static_assert(sizeof(SmemTpScore1_4Cta) == 16448, "tp_score1_4cta_kernel SMEM must stay <= 24576 B for 4 CTAs/SM");
+
+__device__ __forceinline__ void tp4_ldsm_x4(uint32_t (&r)[4], const void* smem) {
+#if STRATA_SEL_SM80
+    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+#else
+    r[0] = r[1] = r[2] = r[3] = 0u;
+    (void) smem;
+    __trap();
+#endif
+}
+
+template <bool FP16 = false, bool FP8 = false>
+__global__ void __launch_bounds__(128, 4) tp_score1_4cta_kernel(const float* __restrict__ pooled,
+                                                                 const float* __restrict__ q_idx,
+                                                                 const int32_t* __restrict__ steps, int64_t nq,
+                                                                 int64_t max_blocks, int64_t reach,
+                                                                 float* __restrict__ out, int* __restrict__ tiles) {
+#if !STRATA_SEL_SM80
+    (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out; (void) tiles;
+    __trap();
+#else
+    __shared__ SmemTpScore1_4Cta sm;
+    const int t = threadIdx.x, lane = t & 31, h = t >> 5, gid = lane >> 2, tig = lane & 3;
+    const int64_t q0 = (int64_t) blockIdx.x * TC_QT;
+    if (blockIdx.y == 0 && t == 0) tiles[blockIdx.x] = 0;
+    if (t < TC_QT) sm.s_nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+
+    // Coalesced LDG.128 staging of q_idx (2 heads per pass into 16 KB sK) -> ldmatrix.m8n8.x4 into a[16][4].
+    uint32_t a[16][4];
+#pragma unroll
+    for (int hp = 0; hp < 2; ++hp) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int idx = t + k * 128;
+            const int r32 = idx >> 5;
+            const int col4 = idx & 31;
+            const int lh = r32 >> 4;
+            const int qr = r32 & 15;
+            const int64_t qi = q0 + qr;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (qi < nq) {
+                v = *reinterpret_cast<const float4*>(
+                    q_idx + qi * (IDX_HEADS * IDX_DIM) + (hp * 2 + lh) * IDX_DIM + col4 * 4);
+            }
+            *reinterpret_cast<uint4*>(&sm.u.sK[r32][(col4 ^ (r32 & 7)) << 2]) =
+                make_uint4(tf32_hi(v.x), tf32_hi(v.y), tf32_hi(v.z), tf32_hi(v.w));
+        }
+        __syncthreads();
+        if ((h >> 1) == hp) {
+            const int ar = (h & 1) * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);
+            const int ac_base = lane >> 4;
+#pragma unroll
+            for (int s = 0; s < 16; ++s) {
+                const int ac4 = (2 * s + ac_base) ^ (ar & 7);
+                tp4_ldsm_x4(a[s], &sm.u.sK[ar][ac4 << 2]);
+            }
+        }
+        __syncthreads();
+    }
+
+    int hi_nbid = sm.s_nbid[lane & 15];
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) hi_nbid = max(hi_nbid, __shfl_xor_sync(0xffffffffu, hi_nbid, off));
+
+    const int br0 = (lane & 7) + 8 * (lane >> 4);
+    const int br1 = 16 + br0;
+    const int bc_bit = (lane >> 3) & 1;
+
+    for (int it = 0; it < TP1_ITER; ++it) {
+        const int64_t b0 = ((int64_t) blockIdx.y * TP1_ITER + it) * TC_NB;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        if (it > 0) __syncthreads();
+        if constexpr (FP8) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int idx = t + k * 128;
+                const int r = idx >> 3;
+                const int c16 = idx & 7;
+                const uint4 u = (b0 + r < hi_nbid)
+                    ? reinterpret_cast<const uint4*>(pooled)[(size_t) (b0 + r) * (IDX_DIM / 16) + c16]
+                    : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float4 v = e4m3x4_to_f4_dev(uw[j]);
+                    const int col4 = c16 * 4 + j;
+                    *reinterpret_cast<uint4*>(&sm.u.sK[r][(col4 ^ (r & 7)) << 2]) =
+                        make_uint4(tf32_hi(v.x), tf32_hi(v.y), tf32_hi(v.z), tf32_hi(v.w));
+                }
+            }
+        } else if constexpr (FP16) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int idx = t + k * 128;
+                const int r = idx >> 4;
+                const int c8 = idx & 15;
+                const uint4 u = (b0 + r < hi_nbid)
+                    ? reinterpret_cast<const uint4*>(pooled)[(size_t) (b0 + r) * (IDX_DIM / 8) + c8]
+                    : make_uint4(0u, 0u, 0u, 0u);
+                const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+                const float2 f0 = __half22float2(h2[0]);
+                const float2 f1 = __half22float2(h2[1]);
+                const float2 f2 = __half22float2(h2[2]);
+                const float2 f3 = __half22float2(h2[3]);
+                const int col4_0 = c8 * 2;
+                const int col4_1 = col4_0 + 1;
+                *reinterpret_cast<uint4*>(&sm.u.sK[r][(col4_0 ^ (r & 7)) << 2]) =
+                    make_uint4(tf32_hi(f0.x), tf32_hi(f0.y), tf32_hi(f1.x), tf32_hi(f1.y));
+                *reinterpret_cast<uint4*>(&sm.u.sK[r][(col4_1 ^ (r & 7)) << 2]) =
+                    make_uint4(tf32_hi(f2.x), tf32_hi(f2.y), tf32_hi(f3.x), tf32_hi(f3.y));
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int idx = t + k * 128;
+                const int r = idx >> 5;
+                const int col4 = idx & 31;
+                const float4 v = (b0 + r < hi_nbid)
+                    ? reinterpret_cast<const float4*>(pooled)[(size_t) (b0 + r) * (IDX_DIM / 4) + col4]
+                    : make_float4(0.f, 0.f, 0.f, 0.f);
+                *reinterpret_cast<uint4*>(&sm.u.sK[r][(col4 ^ (r & 7)) << 2]) =
+                    make_uint4(tf32_hi(v.x), tf32_hi(v.y), tf32_hi(v.z), tf32_hi(v.w));
+            }
+        }
+        __syncthreads();
+
+        float acc[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+#pragma unroll
+        for (int s = 0; s < 16; ++s) {
+            const int bc = 2 * s + bc_bit;
+            uint32_t b01[4], b23[4];
+            tp4_ldsm_x4(b01, &sm.u.sK[br0][(bc ^ (br0 & 7)) << 2]);
+            tp4_ldsm_x4(b23, &sm.u.sK[br1][(bc ^ (br1 & 7)) << 2]);
+            mma_tf32(acc[0], a[s], &b01[0]);
+            mma_tf32(acc[1], a[s], &b01[2]);
+            mma_tf32(acc[2], a[s], &b23[0]);
+            mma_tf32(acc[3], a[s], &b23[2]);
+        }
+        __syncthreads();   // sK reads complete across all warps before aliasing union to red
+
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int c = n * 8 + 2 * tig;
+            const int sw = (((c >> 2) ^ ((gid & 3) << 1)) << 2) | (c & 3);
+            *reinterpret_cast<float2*>(&sm.u.red[h][gid][sw]) =
+                make_float2(acc[n][0] > 0.0f ? acc[n][0] : 0.0f, acc[n][1] > 0.0f ? acc[n][1] : 0.0f);
+            *reinterpret_cast<float2*>(&sm.u.red[h][gid + 8][sw]) =
+                make_float2(acc[n][2] > 0.0f ? acc[n][2] : 0.0f, acc[n][3] > 0.0f ? acc[n][3] : 0.0f);
+        }
+        __syncthreads();
+
+        const int r = t >> 3;
+        const int col4 = t & 7;
+        const int64_t qi = q0 + r;
+        const int64_t b = b0 + col4 * 4;
+        if (qi < nq) {
+            const int64_t lim = max_blocks < (int64_t) sm.s_nbid[r] ? max_blocks : (int64_t) sm.s_nbid[r];
+            if (b < lim) {
+                const int sw = (col4 ^ ((r & 3) << 1)) << 2;
+                float4 s = *reinterpret_cast<const float4*>(&sm.u.red[0][r][sw]);
+#pragma unroll
+                for (int h2 = 1; h2 < IDX_HEADS; ++h2) {
+                    const float4 v = *reinterpret_cast<const float4*>(&sm.u.red[h2][r][sw]);
+                    s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+                }
+                float* dst = out + qi * max_blocks + b;
+                if (b + 4 <= lim && ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0)) {
+                    asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};\n"
+                                 :: "l"(dst), "f"(s.x), "f"(s.y), "f"(s.z), "f"(s.w) : "memory");
+                } else {
+                    if (b + 0 < lim) dst[0] = s.x;
+                    if (b + 1 < lim) dst[1] = s.y;
+                    if (b + 2 < lim) dst[2] = s.z;
+                    if (b + 3 < lim) dst[3] = s.w;
+                }
+            }
+        }
+    }
+#endif
+}
+#endif
+
+#ifdef STRATA_Q4_OPT
 // Opt-in Pass-1 FP16-TC m16n8k16 scorer (STRATA_QWEN4_QSA_TPSCORE_FP16_TC=1, default=0, sm_80+):
 //   - 165 TFLOPS FP16 m16n8k16 (FP32 acc) vs 82.6 TFLOPS TF32 m16n8k8 (2x peak TC throughput)
 //   - Power-of-two per-(query, head) prescale (exact exponent shift, 0 rounding error) so FP16 mantissa
@@ -8485,12 +8687,62 @@ bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const flo
         }
     }
     if (!used_fp16_tc) {
-        if (pooled_fp8)
-            tp_score1_kernel<false, true><<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
-        else if (pooled_fp16)
-            tp_score1_kernel<true, false><<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
-        else
-            tp_score1_kernel<false, false><<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+        static const bool tp_score1_4cta_env = [] {
+            const char* q4 = std::getenv("STRATA_Q4_OPT");
+            if (q4 != nullptr && q4[0] == '0') return false;
+            const char* v = std::getenv("STRATA_QSA_TP_SCORE1_4CTA");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        bool used_4cta = false;
+        if (tp_score1_4cta_env && (reinterpret_cast<uintptr_t>(pooled) & 15u) == 0 &&
+            (reinterpret_cast<uintptr_t>(q_idx) & 15u) == 0) {
+            int dev = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                static std::atomic<int> tp4_bin_ok[64];
+                int fok = tp4_bin_ok[dev].load(std::memory_order_acquire);
+                if (fok == 0) {
+                    cudaFuncAttributes fa0{}, fa1{}, fa2{};
+                    const bool ok80 =
+                        cudaFuncGetAttributes(&fa0, tp_score1_4cta_kernel<false, false>) == cudaSuccess &&
+                        fa0.binaryVersion >= 80 &&
+                        cudaFuncGetAttributes(&fa1, tp_score1_4cta_kernel<true, false>) == cudaSuccess &&
+                        fa1.binaryVersion >= 80 &&
+                        cudaFuncGetAttributes(&fa2, tp_score1_4cta_kernel<false, true>) == cudaSuccess &&
+                        fa2.binaryVersion >= 80;
+                    if (ok80) {
+                        cudaFuncSetAttribute(tp_score1_4cta_kernel<false, false>,
+                                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                        cudaFuncSetAttribute(tp_score1_4cta_kernel<true, false>,
+                                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                        cudaFuncSetAttribute(tp_score1_4cta_kernel<false, true>,
+                                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    }
+                    cudaGetLastError();
+                    fok = ok80 ? 1 : -1;
+                    tp4_bin_ok[dev].store(fok, std::memory_order_release);
+                }
+                if (fok > 0) {
+                    const dim3 g4(qtiles, (unsigned) ((reach + per - 1) / per));
+                    if (pooled_fp8)
+                        tp_score1_4cta_kernel<false, true><<<g4, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+                    else if (pooled_fp16)
+                        tp_score1_4cta_kernel<true, false><<<g4, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+                    else
+                        tp_score1_4cta_kernel<false, false><<<g4, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+                    used_4cta = true;
+                }
+            } else {
+                cudaGetLastError();
+            }
+        }
+        if (!used_4cta) {
+            if (pooled_fp8)
+                tp_score1_kernel<false, true><<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+            else if (pooled_fp16)
+                tp_score1_kernel<true, false><<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+            else
+                tp_score1_kernel<false, false><<<dim3(qtiles, (unsigned) ((reach + per - 1) / per)), 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+        }
     }
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
     tp_band_kernel<<<(unsigned) nq, TPB_T, (size_t) two_pass::kCandCap * 8, st>>>(scores, q_idx, steps, max_blocks, kn, qc,
@@ -12599,4 +12851,39 @@ void qsa_gvr_select_meta(const BatchStepMeta* meta, const SlotQsaPtrs* slot_qsa,
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_gvr_select_meta: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 #endif
+#ifdef STRATA_Q4_OPT
+// Direct launcher for unit/parity tests comparing tp_score1_kernel vs tp_score1_4cta_kernel on identical buffers.
+bool qsa_tp_score1_direct_test(const float* pooled, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, int64_t reach, float* scores, int* tiles,
+                               bool pooled_fp16, bool pooled_fp8, bool use_4cta, void* stream) {
+    if (nq <= 0 || reach <= 0) return true;
+    const unsigned qtiles = (unsigned) ((nq + TC_QT - 1) / TC_QT);
+    const int64_t per = (int64_t) TC_NB * TP1_ITER;
+    const dim3 grid(qtiles, (unsigned) ((reach + per - 1) / per));
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (use_4cta) {
+        if ((reinterpret_cast<uintptr_t>(pooled) & 15u) != 0 || (reinterpret_cast<uintptr_t>(q_idx) & 15u) != 0)
+            return false;
+        cudaFuncSetAttribute(tp_score1_4cta_kernel<false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(tp_score1_4cta_kernel<true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(tp_score1_4cta_kernel<false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaGetLastError();
+        if (pooled_fp8)
+            tp_score1_4cta_kernel<false, true><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+        else if (pooled_fp16)
+            tp_score1_4cta_kernel<true, false><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+        else
+            tp_score1_4cta_kernel<false, false><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+    } else {
+        if (pooled_fp8)
+            tp_score1_kernel<false, true><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+        else if (pooled_fp16)
+            tp_score1_kernel<true, false><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+        else
+            tp_score1_kernel<false, false><<<grid, 128, 0, st>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores, tiles);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+#endif
+
 }  // namespace strata::kernels
