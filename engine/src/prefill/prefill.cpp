@@ -393,7 +393,8 @@ static cudaError_t create_prefill_stream(cudaStream_t* s) {
         return v != nullptr && std::atoi(v) != 0;
     }();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (!low_prio && !strata::core::qwen4_adaptive_byield_enabled()) return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
+    if (!low_prio && !strata::core::qwen4_adaptive_byield_enabled() &&
+        !strata::core::qwen4_depth_adaptive_byield_enabled()) return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
 #else
     if (!low_prio) return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
 #endif
@@ -5902,6 +5903,49 @@ bool Prefill::adaptive_byield_env() {
     return adaptive_byield_enabled();
 }
 
+bool Prefill::depth_adaptive_byield_env() {
+    return core::qwen4_depth_adaptive_byield_enabled();
+}
+
+int64_t Prefill::resolve_depth_adaptive_chunk(int64_t cur_pos, int64_t rem, int64_t base_C,
+                                              int active_decodes, bool want_yield,
+                                              bool fused_bufs, int64_t stream_all_min_tok,
+                                              int64_t tail_room_tok) {
+    if (base_C <= 0 || rem <= 0) return base_C;
+    if (active_decodes <= 0 && !want_yield) return base_C;
+    const int64_t depth_cap = core::qwen4_depth_adaptive_byield_chunk(cur_pos);
+    const int64_t eff = std::min(base_C, depth_cap);
+    if (eff < 512 || eff >= base_C) return base_C;
+    if (fused_bufs) {
+        if (eff < stream_all_min_tok && eff > tail_room_tok) return base_C;
+        int64_t pos_walk = cur_pos;
+        int64_t rem_walk = rem;
+        bool first_step = true;
+        while (rem_walk > 0) {
+            int64_t w_eff = eff;
+            if (!first_step) {
+                const int64_t w_cap = std::min(base_C, core::qwen4_depth_adaptive_byield_chunk(pos_walk));
+                w_eff = (w_cap >= 512 && w_cap < base_C) ? w_cap : base_C;
+                if (w_eff < stream_all_min_tok && w_eff > tail_room_tok) w_eff = base_C;
+            }
+            first_step = false;
+            const int64_t step = (w_eff < base_C)
+                ? resolve_adaptive_chunk_step(rem_walk, w_eff, base_C)
+                : std::min(base_C, rem_walk);
+            if (step < stream_all_min_tok && step > tail_room_tok) return base_C;
+            pos_walk += step;
+            rem_walk -= step;
+            if (rem_walk > 0) {
+                const int64_t base_tail = rem_walk % base_C;
+                if (base_tail > 0 && base_tail < stream_all_min_tok && base_tail > tail_room_tok) {
+                    return base_C;
+                }
+            }
+        }
+    }
+    return eff;
+}
+
 int64_t Prefill::pf_micro_chunk_active_env() {
     return pf_micro_chunk_active_size();
 }
@@ -6019,6 +6063,17 @@ void* Prefill::stage_copy_stream(int stage_idx) const {
     for (const Prefill* p = this; p != nullptr; p = p->next_, ++idx) {
         if (idx == stage_idx) {
             return (p->impl_ != nullptr) ? static_cast<void*>(p->impl_->copy) : nullptr;
+        }
+    }
+    return nullptr;
+}
+
+void* Prefill::stage_kv_copy_stream(int stage_idx) const {
+    if (stage_idx < 0) return nullptr;
+    int idx = 0;
+    for (const Prefill* p = this; p != nullptr; p = p->next_, ++idx) {
+        if (idx == stage_idx) {
+            return (p->impl_ != nullptr) ? static_cast<void*>(p->impl_->kv_copy) : nullptr;
         }
     }
     return nullptr;
@@ -6159,13 +6214,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t micro_cfg = pf_micro_chunk_size();
     const int64_t active_micro_cfg = pf_micro_chunk_active_size();
     const bool adaptive_byield = adaptive_byield_enabled();
-    const int active_dec_n = (adaptive_byield && active_decode_count_fn) ? active_decode_count_fn() : 0;
-    const bool want_yield_now = (adaptive_byield && stop_at_chunk) ? stop_at_chunk() : false;
-    const int64_t C = adaptive_byield
+    const bool depth_byield = core::qwen4_depth_adaptive_byield_enabled();
+    const bool any_adaptive_byield = adaptive_byield || depth_byield;
+    const int active_dec_n = (any_adaptive_byield && active_decode_count_fn) ? active_decode_count_fn() : 0;
+    const bool want_yield_now = (any_adaptive_byield && stop_at_chunk) ? stop_at_chunk() : false;
+    int64_t C = adaptive_byield
         ? resolve_adaptive_pf_micro_chunk(n, base_C, micro_cfg, active_micro_cfg, active_dec_n, want_yield_now,
                                           is_first, next_ != nullptr, m.fused_bufs, stream_all_min(), tail_room())
         : resolve_pf_micro_chunk(n, base_C, micro_cfg, is_first, next_ != nullptr,
                                  m.fused_bufs, stream_all_min(), tail_room());
+    if (depth_byield && is_first && (next_ != nullptr || static_cast<bool>(stop_at_chunk))) {
+        const int64_t dC = resolve_depth_adaptive_chunk(pos0, n, C, active_dec_n, want_yield_now,
+                                                        m.fused_bufs, stream_all_min(), tail_room());
+        if (dC < C) C = dC;
+    }
     const bool micro_chunked = (C < base_C);
     if (micro_chunked) {
         static std::atomic<bool> pf_micro_logged{false};
@@ -6250,8 +6312,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_Q4_OPT
     auto run_chunk_len = [&](int64_t off) -> int64_t {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-        return resolve_run_chunk_len(pos0, off, n, C, base_C,
-                                     is_first, adaptive_byield && micro_chunked,
+        int64_t step_C = C;
+        if (depth_byield && is_first && (next_ != nullptr || static_cast<bool>(stop_at_chunk))) {
+            const int live_dec = active_decode_count_fn ? active_decode_count_fn() : active_dec_n;
+            const bool live_yield = stop_at_chunk ? stop_at_chunk() : want_yield_now;
+            step_C = resolve_depth_adaptive_chunk(pos0 + off, n - off, C, live_dec, live_yield,
+                                                  m.fused_bufs, stream_all_min(), tail_room());
+        }
+        return resolve_run_chunk_len(pos0, off, n, step_C, base_C,
+                                     is_first, (adaptive_byield || depth_byield) && (step_C < base_C),
                                      merkle_active, merkle_chunk_tokens, merkle_semantic_roots,
                                      m.fused_bufs, stream_all_min(), tail_room());
 #else
@@ -6333,6 +6402,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+#ifdef STRATA_Q4_OPT
+    int64_t ple_prefetched_T = 0;
+#endif
 
     if (is_first) stopped_at_ = -1;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -6390,7 +6462,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::fflush(stderr);
         }
 #ifdef STRATA_Q4_OPT
-        step_T = run_chunk_len(c0);
+        step_T = consume_or_resolve_run_chunk_len(ple_prefetched_T, [&] { return run_chunk_len(c0); });
         const int64_t T = step_T, p0 = pos0 + c0;
 #else
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
@@ -7079,6 +7151,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     const int64_t c1 = c0 + T;
                     const int64_t T1 = run_chunk_len(c1);
+                    ple_prefetched_T = T1;
                     ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1, T1, b = ple_buf ^ 1] {
                         static const bool unpin = strata::core::r9700_pf_active() &&
                                                   strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_UNPIN", true);
@@ -7154,6 +7227,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 const int64_t c1 = c0 + T;
                 const int64_t T1 = run_chunk_len(c1);
+                ple_prefetched_T = T1;
                 ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1, T1, b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
                     return ple_gather(c1, T1, b, ple_next_err);
@@ -13952,7 +14026,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     if (!tap_layers_.empty() && (split || !on_taps || tap_cap_ <= 0)) { why = "the DFlash2 drafter's prompt taps on a layer split"; return 0; }
     if (kva_config().on) { why = "STRATA_KVA is on"; return 0; }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (stop_at_chunk && !adaptive_byield_enabled()) { why = "a batch read that yields at chunk boundaries"; return 0; }
+    if (stop_at_chunk && !adaptive_byield_enabled() && !core::qwen4_depth_adaptive_byield_enabled()) { why = "a batch read that yields at chunk boundaries"; return 0; }
 #else
     if (stop_at_chunk) { why = "a batch read that yields at chunk boundaries"; return 0; }
 #endif
@@ -15083,6 +15157,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     bool lm_h2d_signalled = false;
     const bool noblock_sync = pf_noblock_sync_enabled();
     const bool adaptive_byield = adaptive_byield_enabled();
+    const bool depth_byield = core::qwen4_depth_adaptive_byield_enabled();
     const bool pipe_overlap = pf_pipeline_overlap_enabled();
     const bool async_pp4 = pf_async_pp4_enabled() || pipe_overlap || noblock_sync;
     const bool lm_is_final = (given_super == nullptr) ? true : (hand_in != nullptr ? hand_in->is_final : std::exchange(lm_final_super_, true));
@@ -15179,18 +15254,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         int64_t lm_step_cap = S;
         bool lm_adaptive_step = false;
+        const int lm_active_dec_n = ((adaptive_byield || depth_byield) && active_decode_count_fn) ? active_decode_count_fn() : 0;
+        const bool lm_want_yield_now = ((adaptive_byield || depth_byield) && stop_at_chunk) ? stop_at_chunk() : false;
         if (adaptive_byield && segs.size() == 1 && segs[0].n >= 2048 && (stop_at_chunk || (next_ != nullptr))) {
-            const int active_dec_n = active_decode_count_fn ? active_decode_count_fn() : 0;
-            const bool want_yield_now = stop_at_chunk ? stop_at_chunk() : false;
             const int64_t c_eff = resolve_adaptive_pf_micro_chunk(
                 segs[0].n, S, pf_micro_chunk_size(), pf_micro_chunk_active_size(),
-                active_dec_n, want_yield_now, true, next_ != nullptr || (bool) stop_at_chunk,
+                lm_active_dec_n, lm_want_yield_now, true, next_ != nullptr || (bool) stop_at_chunk,
                 false, 0, 0);
             if (c_eff > 0 && c_eff < S) {
                 lm_step_cap = c_eff;
                 lm_adaptive_step = true;
             }
         }
+        const bool lm_depth_active = depth_byield && segs.size() == 1 && (stop_at_chunk || (next_ != nullptr)) &&
+                                     (lm_active_dec_n > 0 || lm_want_yield_now);
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         for (size_t si = 0; si < segs.size(); ++si) {
@@ -15199,8 +15276,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 const int64_t merkle_cap = (lm_merkle_split && si == 0)
                     ? merkle_next_super_piece(segs[si].pos0 + p0s, segs[si].n - p0s, S, merkle_chunk_tokens, merkle_semantic_roots)
                     : std::min(S, segs[si].n - p0s);
-                piece = lm_adaptive_step
-                    ? resolve_adaptive_chunk_step(segs[si].n - p0s, lm_step_cap, merkle_cap)
+                int64_t cur_cap = lm_step_cap;
+                bool use_step = lm_adaptive_step;
+                if (lm_depth_active) {
+                    const int64_t d_cap = core::qwen4_depth_adaptive_byield_chunk(segs[si].pos0 + p0s);
+                    if (d_cap < cur_cap) { cur_cap = d_cap; use_step = true; }
+                }
+                if (use_step && merkle_cap > 0 && cur_cap > merkle_cap) cur_cap = merkle_cap;
+                piece = use_step
+                    ? resolve_adaptive_chunk_step(segs[si].n - p0s, cur_cap, merkle_cap)
                     : merkle_cap;
 #else
         for (size_t si = 0; si < segs.size(); ++si)
@@ -15229,7 +15313,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 cur_rows += piece;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                if ((lm_adaptive_step || (lm_merkle_split && si == 0)) && !cur.empty()) {
+                if ((use_step || lm_depth_active || (lm_merkle_split && si == 0)) && !cur.empty()) {
                     supers_own.push_back(std::move(cur));
                     cur.clear();
                     cur_rows = 0;
@@ -16001,7 +16085,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     for (size_t sci = 0; sci < supers.size(); ++sci) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         if (sci > 0 && given_super == nullptr && stage_lb_ == 0 && segs.size() == 1 &&
-            adaptive_byield && stop_at_chunk && stop_at_chunk()) {
+            (adaptive_byield || depth_byield) && stop_at_chunk && stop_at_chunk()) {
             int64_t completed_rows = 0;
             for (size_t pi = 0; pi < sci; ++pi) {
                 for (const LmSub& sb : supers[pi]) completed_rows += sb.T;
@@ -18632,7 +18716,7 @@ bool Prefill::drain_pipeline(std::string& err) {
         }
     }
     if ((pf_async_pp4_enabled() || pf_pipeline_overlap_enabled() || pf_async_ring_wins() >= 2 ||
-         pf_noblock_sync_enabled() || adaptive_byield_enabled()) && impl_ != nullptr) {
+         pf_noblock_sync_enabled() || adaptive_byield_enabled() || core::qwen4_depth_adaptive_byield_enabled()) && impl_ != nullptr) {
         Impl& m = *impl_;
         const core::OnDevice on_device(m.device);
         if (m.fp8_pack_pending && m.fp8_pack_done != nullptr) {
