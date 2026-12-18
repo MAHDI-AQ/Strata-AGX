@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (947)
+## Switches you can turn on (950)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -562,6 +562,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PF_HCDOWN_CUDA` | on / off | NVIDIA | - |
 | `STRATA_PF_HC_REGION` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PF_I8` | on / off | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
+| `STRATA_PF_MOE_PREEMPT_NONPERSISTENT` | number | NVIDIA | - |
 | `STRATA_PF_MXFP8` | number | NVIDIA and AMD | - |
 | `STRATA_PF_MXFP8_CACHE_MIB` | number | NVIDIA and AMD | - |
 | `STRATA_PF_MXFP8_HCDOWN` | on / off | NVIDIA and AMD | - |
@@ -787,9 +788,11 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QWEN4_PF_MICRO_CHUNK_ACTIVE` | number | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_MOE_ASYNC_PIPE` | on / off | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_MOE_GROUPED` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
+| `STRATA_QWEN4_PF_MOE_IQ1M_FUSED` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_MOE_KSCALAR_FP8` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_MOE_KSCALAR_I8TC` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T` | number | NVIDIA | - |
+| `STRATA_QWEN4_PF_MOE_KSCALAR_TR128` | on / off | NVIDIA | - |
 | `STRATA_QWEN4_PF_NOBLOCK_SYNC` | on / off | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_PIPELINE_OVERLAP` | on / off | NVIDIA | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
 | `STRATA_QWEN4_PF_POOL_BARRIERS` | on / off | NVIDIA and AMD | [README.md](../README.md) |
