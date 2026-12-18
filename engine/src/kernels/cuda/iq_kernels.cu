@@ -1377,8 +1377,8 @@ template<> struct Split<18> {   // IQ3_XXS
             r.g[l0 + 0] = iq_sign_negate4((uint32_t) grid_pos.x, s8);
             r.g[l0 + 1] = iq_sign_negate4((uint32_t) grid_pos.y, s8 >> 4);
 #else
-#ifdef STRATA_Q4_OPT
-            // Bit-exact SWAR negation (Niko1221/Strata PR #9875): skips sign-mask LDS lookups and __vcmpne4/__vsub4.
+#if defined(STRATA_Q4_OPT) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+            // Bit-exact SWAR negation (Niko1221/Strata PR #9875): skips sign-mask LDS lookups and __vcmpne4/__vsub4 on sm_86 without regressing sm_89 spills.
             const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
             const uint32_t s = v | ((__popc(v) & 1u) << 7);
             r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, s);
@@ -1443,8 +1443,8 @@ template<> struct Split<21> {   // IQ3_S
             r.g[l0 + 0] = iq_sign_negate4((uint32_t) grid_pos.x, signs_packed_8[l0 / 2]);
             r.g[l0 + 1] = iq_sign_negate4((uint32_t) grid_pos.y, signs_packed_8[l0 / 2] >> 4);
 #else
-#ifdef STRATA_Q4_OPT
-            // Bit-exact SWAR negation (Niko1221/Strata PR #9875): every iq3s_grid byte is odd.
+#if defined(STRATA_Q4_OPT) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+            // Bit-exact SWAR negation (Niko1221/Strata PR #9875): every iq3s_grid byte is odd (sm_86 only; avoids sm_89 stack spill regression).
             const uint32_t sb = signs_packed_8[l0 / 2];
             r.g[l0 + 0] = iq3_swar_neg((uint32_t) grid_pos.x, sb);
             r.g[l0 + 1] = iq3_swar_neg((uint32_t) grid_pos.y, sb >> 4);

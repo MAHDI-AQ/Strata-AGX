@@ -3048,7 +3048,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         ++n_gdn_grp;
                     }
                 }
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
                 // Opt-in STRATA_GDN_GROUPS_QFUSE_COMMIT=1 (adapted from alesha-pro/Strata d131c1684, MIT):
                 // chunk GdnGroups across kVerifyMaxT and fuse q8_1 output quantization even with keep_rows=true.
                 static const bool gdn_grp_qfuse_commit = [] {
@@ -3074,7 +3074,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_Q4_OPT
                     !strata::core::q4_gdn_state_bf16_enabled() &&
                     d_gdn_t2_alt_pool_ == nullptr &&
-                    (gdn_grp_qfuse_commit || (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kVerifyMaxT : te - tb <= 8))) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                    ((gdn_grp_qfuse_commit && keep_rows) ||
+                     (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kVerifyMaxT : te - tb <= 8))) {
+#else
+                    (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kVerifyMaxT : te - tb <= 8)) {
+#endif
 #else
                     (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kVerifyMaxT : te - tb <= 8)) {
 #endif
@@ -3158,7 +3163,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                     }
 #else
-#ifdef STRATA_Q4_OPT
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -3167,10 +3171,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         gg.state[gg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
                         gg.first[gg.n] = first;
                         gg.ntok[gg.n] = t - first;
-                        gg.keep[gg.n] = keep_rows ? one_ : nullptr;
+                        gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
                         ++gg.n;
                     }
-#endif
 #if !defined(STRATA_GPU_METAL)
                     if ((g_qfuse() || strata::core::r9700_q4_gdn_fuse_q8()) && tb == 0 &&
                         (!keep_rows || strata::core::r9700_q4_active())) {
