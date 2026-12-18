@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (964)
+## Switches you can turn on (967)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -150,6 +150,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_FILL_AHEAD` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_FS_SLOTS` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [OLDER_GPUS.md](OLDER_GPUS.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_FUSED_ATTN` | on / off | NVIDIA and AMD | - |
+| `STRATA_GDN_AB_OCC16` | on / off | NVIDIA and AMD | - |
 | `STRATA_GDN_AB_SPLIT_T` | on / off | NVIDIA | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_GDN_CHUNK` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md), [GDN_CONTRACT.md](GDN_CONTRACT.md), [RESULTS.md](bench-results/2026-10-02-gdn-chunk/RESULTS.md) |
 | `STRATA_GDN_DEFERRED` | on / off | NVIDIA and AMD | - |
@@ -162,6 +163,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GDN_PIPE_T8` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_GDN_QKVZ` | number | NVIDIA and AMD | [AGENTS.md](../AGENTS.md) |
 | `STRATA_GDN_REC_HEADS` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_GDN_STEP_VEC128` | on / off | NVIDIA and AMD | - |
 | `STRATA_GDN_TC_ANY_SMS` | number | NVIDIA and AMD | - |
 | `STRATA_GDN_TC_TILES4` | on / off | NVIDIA and AMD | [README.md](../README.md) |
 | `STRATA_GDN_TC_VEC128` | on / off | NVIDIA and AMD | - |
@@ -887,6 +889,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SELECT_TWO_PASS_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_SELECT_XMX` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SH9_IQ3S` | text | NVIDIA and AMD | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
+| `STRATA_SH9_VEC128` | on / off | NVIDIA and AMD | - |
 | `STRATA_SHARED_KV_CELLS` | number | NVIDIA and AMD | [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md) |
 | `STRATA_SHARED_KV_POOL` | on / off | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [STRATA-AGX-GUIDE.md](STRATA-AGX-GUIDE.md), [README.md](../README.md) |
 | `STRATA_SHARED_KV_TIER0_MAX_MIB` | number | NVIDIA and AMD | [SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md), [README.md](../README.md) |
