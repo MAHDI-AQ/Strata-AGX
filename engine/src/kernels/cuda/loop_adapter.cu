@@ -11,6 +11,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#ifdef STRATA_Q4_OPT
+#include <cstdlib>
+#endif
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -385,6 +388,72 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
         yr[i] = xr[i] * inv * wr[i];
     }
 }
+#ifdef STRATA_Q4_OPT
+// Adapted from Niko1221/Strata PR #9090 (MIT License): opt-in weight-hoisted grouped RMSNorm for n_embd <= 2048.
+__global__ void grouped_rmsnorm_hoist_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                             float* __restrict__ out, float* __restrict__ rms_out, int n_embd, int hc,
+                                             float eps) {
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
+    const float* xr = x + base;
+    const float* wr = w + (size_t) c * (size_t) n_embd;
+    float* yr = out + base;
+    float xv[8];
+    float wv[8];
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i = tid + k * (int) blockDim.x;
+        if (i < n_embd) {
+            const float v = xr[i];
+            xv[k] = v;
+            wv[k] = wr[i];
+            sum += v * v;
+        }
+    }
+    __shared__ float smem[8];
+    const int lane = tid & 31, warp = tid >> 5;
+    sum = warp_sum_f(sum);
+    if (lane == 0) smem[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
+        tot = warp_sum_f(tot);
+        if (tid == 0) {
+            const float ms = tot / (float) n_embd + eps;
+            smem[0] = rsqrtf(ms);
+            if (rms_out != nullptr) rms_out[(size_t) t * (size_t) hc + (size_t) c] = sqrtf(ms);
+        }
+    }
+    __syncthreads();
+    const float inv = smem[0];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i = tid + k * (int) blockDim.x;
+        if (i < n_embd) {
+            yr[i] = xv[k] * inv * wv[k];
+        }
+    }
+}
+static bool loop_rmsnorm_hoist_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_RMSNORM_HOIST");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return on;
+}
+static void launch_grouped_rmsnorm(dim3 grid, int block, cudaStream_t cs,
+                                   const float* x, const float* w, float* out, float* rms_out,
+                                   int n_embd, int hc, float eps) {
+    if (block <= 256 && n_embd <= 8 * block && loop_rmsnorm_hoist_enabled()) {
+        grouped_rmsnorm_hoist_kernel<<<grid, block, 0, cs>>>(x, w, out, rms_out, n_embd, hc, eps);
+    } else {
+        grouped_rmsnorm_kernel<<<grid, block, 0, cs>>>(x, w, out, rms_out, n_embd, hc, eps);
+    }
+}
+#endif
 
 // Project A: tmp[t, r] = sum_k x[t, k] * A[r, k]
 // Launch: grid(rank, n_tok), block(256)
@@ -1624,10 +1693,17 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
         const float* s_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
 
+#ifdef STRATA_Q4_OPT
+        launch_grouped_rmsnorm(dim3((unsigned) hc, (unsigned) nt), 256, cs,
+                               s_ptr, st.we.norm_s_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
+        launch_grouped_rmsnorm(dim3((unsigned) hc, (unsigned) nt), 256, cs,
+                               a_ptr, st.we.norm_a_w, st.d_ws_na, st.d_ws_rms, n_embd, hc, kRmsEps);
+#else
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             s_ptr, st.we.norm_s_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             a_ptr, st.we.norm_a_w, st.d_ws_na, st.d_ws_rms, n_embd, hc, kRmsEps);
+#endif
         if (use_blas) {
             // entry_a is [rank, 2*hc_dim] row-major; split into A_left and A_right with lda = 2*hc_dim
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a, 2 * hc_dim,
@@ -1700,8 +1776,13 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
         const float* mp_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
 
+#ifdef STRATA_Q4_OPT
+        launch_grouped_rmsnorm(dim3((unsigned) hc, (unsigned) nt), 256, cs,
+                               mp_ptr, mx.norm_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
+#else
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             mp_ptr, mx.norm_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
+#endif
         if (use_blas) {
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim, st.d_ws_ns,
                         hc_dim, &zero, st.d_lora_tmp, rank);

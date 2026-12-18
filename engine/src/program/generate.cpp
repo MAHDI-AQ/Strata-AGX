@@ -22417,6 +22417,12 @@ int main(int argc, char** argv) {
         }();
         const char* self_commit_env = std::getenv("STRATA_BATCH_SELF_COMMIT");
         const bool fixed_graph = fixed_graph_min > 0 && self_commit_env && *self_commit_env && *self_commit_env != '0';
+#ifdef STRATA_Q4_OPT
+        const bool fixed_graph_buckets = fixed_graph && [] {
+            const char* v = std::getenv("STRATA_BATCH_FIXED_GRAPH_BUCKETS");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+#endif
         auto try_next_line = [&](std::string& out) -> bool {
             if (!in_has_lines.load(std::memory_order_acquire)) return false;
             std::lock_guard<std::mutex> lk(in_mu);
@@ -24123,8 +24129,23 @@ int main(int argc, char** argv) {
             }
             bool fixed = allow_fixed && fixed_graph && !slot_kv_elastic && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
                          bs.size() <= (size_t) strata::kernels::kVerifyMaxT;
+#ifdef STRATA_Q4_OPT
+            size_t fixed_limit = bs.size();
+            if (fixed && fixed_graph_buckets) {
+                int hi_slot = -1;
+                for (int a = 0; a < A; ++a) hi_slot = std::max(hi_slot, active[a]);
+                const int p_bucket = strata::program::batch_groups::batch_prefix_bucket(
+                    hi_slot, (int) bs.size(), A, fixed_graph_min);
+                if (p_bucket > 0) fixed_limit = (size_t) p_bucket;
+                else fixed = false;
+            }
+#endif
             if (fixed) {
+#ifdef STRATA_Q4_OPT
+                for (size_t b = 0; b < fixed_limit; ++b) {
+#else
                 for (size_t b = 0; b < bs.size(); ++b) {
+#endif
                     const BSlot& sl = bs[b];
                     if (!sl.active && (co_held((int) b) || sl.partial ||
                                        (in_prompt_read && (sl.cached || !sl.pad_ready)))) {
@@ -24148,7 +24169,11 @@ int main(int argc, char** argv) {
                                 *bslot_ss[k][(size_t) b], pos[first[a]], nrow[a]);
                             if (est > 0) need_k += est;
                         }
+#ifdef STRATA_Q4_OPT
+                        for (size_t b = 0; b < fixed_limit; ++b) if (!bs[b].active) {
+#else
                         for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+#endif
                             const int64_t est = strata::core::shared_kv_estimate_write_pages(*bslot_ss[k][b], 0, 1);
                             if (est > 0) need_k += est;
                         }
@@ -24170,11 +24195,19 @@ int main(int argc, char** argv) {
             }
             // An idle cache is deliberately evicted just as on admission; park is best-effort there too.
             if (fixed) {
+#ifdef STRATA_Q4_OPT
+                for (size_t b = 0; b < fixed_limit; ++b) if (!bs[b].active) {
+#else
                 for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+#endif
                     if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; release_slot_shared_kv((int) b); }
                     if (!bs[b].pad_ready && !prepare_pad((int) b)) return false;
                 }
+#ifdef STRATA_Q4_OPT
+                S = (int) fixed_limit;
+#else
                 S = (int) bs.size();
+#endif
                 for (int b = 0; b < S; ++b) {
                     rows[b] = b;
                     tok[b] = bs[(size_t) b].active ? bs[(size_t) b].x : 0;
@@ -24194,12 +24227,21 @@ int main(int argc, char** argv) {
             // The verifier's commit updates the host PLE hash for every row. Keep the idle slots' hash unchanged.
             std::vector<std::array<int32_t, 2>> idle_prev;
             if (fixed) {
+#ifdef STRATA_Q4_OPT
+                idle_prev.resize(bslot_ss.size() * fixed_limit);
+                for (size_t k = 0; k < bslot_ss.size(); ++k)
+                    for (size_t b = 0; b < fixed_limit; ++b) if (!bs[b].active) {
+                        const auto& p = bslot_ss[k][b]->ple_prev;
+                        idle_prev[k * fixed_limit + b] = {p[0], p[1]};
+                    }
+#else
                 idle_prev.resize(bslot_ss.size() * bs.size());
                 for (size_t k = 0; k < bslot_ss.size(); ++k)
                     for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
                         const auto& p = bslot_ss[k][b]->ple_prev;
                         idle_prev[k * bs.size() + b] = {p[0], p[1]};
                     }
+#endif
             }
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
@@ -24278,7 +24320,11 @@ int main(int argc, char** argv) {
                             }
                         }
                         if (fixed) {
+#ifdef STRATA_Q4_OPT
+                            for (size_t b = 0; b < fixed_limit; ++b) if (!bs[b].active) {
+#else
                             for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+#endif
                                 const int64_t est = strata::core::shared_kv_estimate_write_pages(*bslot_ss[k][b], 0, 1);
                                 if (est > 0) need_k += est;
                             }
@@ -24439,12 +24485,21 @@ int main(int argc, char** argv) {
                     if (pending) { std::string ign; (void) v.commit_slot_prefixes_wait(ign); }
                 }
             } batch_commit_guard{ver, async_commit_active};
+#ifdef STRATA_Q4_OPT
+            if (fixed) for (size_t k = 0; k < bslot_ss.size(); ++k)
+                for (size_t b = 0; b < fixed_limit; ++b) if (!bs[b].active) {
+                    auto& p = bslot_ss[k][b]->ple_prev;
+                    p[0] = idle_prev[k * fixed_limit + b][0];
+                    p[1] = idle_prev[k * fixed_limit + b][1];
+                }
+#else
             if (fixed) for (size_t k = 0; k < bslot_ss.size(); ++k)
                 for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
                     auto& p = bslot_ss[k][b]->ple_prev;
                     p[0] = idle_prev[k * bs.size() + b][0];
                     p[1] = idle_prev[k * bs.size() + b][1];
                 }
+#endif
             const Clock::time_point w2 = Clock::now();
             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
             bt_run += msd(w0, w1);

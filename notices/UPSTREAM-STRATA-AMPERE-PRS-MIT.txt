@@ -1,0 +1,43 @@
+Ampere sm_86 CUDA kernel & fixed-graph bucketing ports from Niko1221/Strata (MIT License)
+=========================================================================================
+
+The following opt-in optimizations in Strata-AGX are adapted from open-source MIT-licensed
+pull requests in https://github.com/Niko1221/Strata:
+
+- PR #9443 (osnoser1): double-buffered BM=64 cp.async.cg Q6_K decode lm_head kernels
+  (STRATA_Q6K_BM64_DEC in engine/src/kernels/cuda/dense_q6k_cpasync.cuh, dense_i8_tc.cu,
+  native_mmvq.cu), also motivating the Q8_0 BM=64 counterpart (STRATA_Q8_BM64_DEC).
+- PR #9875 (persano): bit-exact SWAR sign negation (iq3_swar_neg) for IQ3_XXS and IQ3_S
+  in engine/src/kernels/cuda/iq_kernels.cu.
+- PR #9876 (persano): opt-in native BF16 Tensor Core Hyper-Connection read (T=1..8)
+  (STRATA_HC_BF16TC in engine/src/kernels/cuda/fused_gr.cu).
+- PR #9090 (persano): opt-in register-cached RMSNorm weight hoisting above warp/block
+  reductions (STRATA_RMSNORM_HOIST in engine/src/kernels/cuda/elementwise.cu and
+  loop_adapter.cu).
+- PR #10036 (CyberZenSec): canonical {2, 4, 6, 8, ...} fixed-graph prefix bucketing
+  (batch_prefix_bucket / STRATA_BATCH_FIXED_GRAPH_BUCKETS in
+  engine/include/strata/program/batch_groups.hpp and engine/src/program/generate.cpp).
+
+Upstream Strata is distributed under the MIT License:
+
+MIT License
+
+Copyright (c) 2026 Niko1221 and the Strata contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
