@@ -9,6 +9,7 @@
 #include "strata/core/emulate.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/geometry.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
 #endif
 #include "strata/core/r9700_q4_pf.hpp"
@@ -948,7 +949,11 @@ Gemm::~Gemm() {
     bool switched_dev = false;
     if (dev_ >= 0) {
         if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev_) {
+#ifdef STRATA_Q4_OPT
+            if (strata::core::tls_cuda_set_device(dev_) == cudaSuccess) switched_dev = true;
+#else
             if (cudaSetDevice(dev_) == cudaSuccess) switched_dev = true;
+#endif
         }
     }
     for (W8Entry& e : w8_) {
@@ -1014,7 +1019,11 @@ Gemm::~Gemm() {
         if (workspace_) cudaFree(workspace_);
     }
     if (switched_dev && prev_dev >= 0) {
+#ifdef STRATA_Q4_OPT
+        (void) strata::core::tls_cuda_set_device(prev_dev);
+#else
         (void) cudaSetDevice(prev_dev);
+#endif
     }
 }
 
@@ -4027,11 +4036,19 @@ void Gemm::log_cache_summary_once() {
     int saved_dev = -1;
     const bool have_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
     if (!have_saved) (void) cudaGetLastError();
+#ifdef STRATA_Q4_OPT
+    if (strata::core::tls_cuda_set_device(dev_) != cudaSuccess) (void) cudaGetLastError();
+#else
     if (cudaSetDevice(dev_) != cudaSuccess) (void) cudaGetLastError();
+#endif
     size_t fb = 0, tb = 0;
     if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) (void) cudaGetLastError();
     if (have_saved && saved_dev >= 0 && saved_dev != dev_) {
+#ifdef STRATA_Q4_OPT
+        if (strata::core::tls_cuda_set_device(saved_dev) != cudaSuccess) (void) cudaGetLastError();
+#else
         if (cudaSetDevice(saved_dev) != cudaSuccess) (void) cudaGetLastError();
+#endif
     }
     const size_t pc = strata::core::qwen4_boot_prewarm_vram_bytes(dev_);
     std::fprintf(stderr,

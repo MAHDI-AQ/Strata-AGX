@@ -103,6 +103,89 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_meta_kernel(const BatchStepMeta
     gdn_conv_l2_body(blockIdx.x, t, hist, qkv + (size_t) f * C, w, h + (size_t) f * C, C, qk_heads, eps, 0, commit);
 }
 
+#ifdef STRATA_Q4_OPT
+// STRATA_QWEN4_GDN_PINGPONG=1: single-CTA-per-(channel_tile, run) conv4+SiLU+L2 kernel.
+// Loops t=0..ntok-1 in registers so (conv_0 -> conv_1 in alt, conv_2 in cur) is 100% WAR-race-free
+// and 0-ULP bitwise identical to gdn_conv_l2_body. Immediately returns on slot_n_tok[slot] == 0.
+__global__ void __launch_bounds__(S) gdn_conv_l2_meta_pingpong_kernel(
+    const BatchStepMeta* __restrict__ meta, const SlotGdnPtrs* __restrict__ slot_gdn,
+    const float* __restrict__ qkv, const float* __restrict__ w, float* __restrict__ h,
+    int C, int qk_heads, float eps) {
+    const int gi = (int) blockIdx.z;
+    if (gi >= meta->n_runs) return;
+    const int slot = meta->run_slot[gi];
+    if (slot < 0) return;
+    if (slot < kBatchGdnMaxSlots && meta->slot_n_tok[slot] == 0) return;
+    const int ntok = meta->run_ntok[gi];
+    if (ntok <= 0) return;
+    const int f = meta->run_first[gi];
+    const SlotGdnPtrs& sg = slot_gdn[slot];
+    const int cur = (sg.parity != nullptr)
+                        ? (*sg.parity & 1)
+                        : ((slot < kBatchGdnMaxSlots) ? (int) (meta->gdn_cur_buf[slot] & 1u) : 0);
+    float* hist_cur = (cur && sg.conv_alt != nullptr) ? sg.conv_alt : sg.conv;
+    float* hist_alt = (cur && sg.conv_alt != nullptr) ? sg.conv : sg.conv_alt;
+    const float* qkv_run = qkv + (size_t) f * C;
+    float* h_run = h + (size_t) f * C;
+    const int bx = (int) blockIdx.x;
+    const int c = bx * S + (int) threadIdx.x;
+
+    __shared__ float part[S / 32];
+    const float h0 = hist_cur[c * 3];
+    const float h1 = hist_cur[c * 3 + 1];
+    const float h2 = hist_cur[c * 3 + 2];
+    const float w0 = w[c * 4];
+    const float w1 = w[c * 4 + 1];
+    const float w2 = w[c * 4 + 2];
+    const float w3 = w[c * 4 + 3];
+
+    auto emit_tok = [&](int t, float v0, float v1, float v2, float x) {
+        const float sum = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+        float y = sum / (1.0f + __expf(-sum));
+        if (bx < qk_heads) {
+            float sq = y * y;
+            for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+            if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
+            __syncthreads();
+            const float ss = part[0] + part[1] + part[2] + part[3];
+            y *= rsqrtf(ss + eps);
+            __syncthreads();
+        }
+        h_run[(size_t) t * C + c] = y;
+    };
+
+    if (ntok == 1) {
+        const float x0 = qkv_run[c];
+        emit_tok(0, h0, h1, h2, x0);
+        hist_cur[c * 3] = h1;
+        hist_cur[c * 3 + 1] = h2;
+        hist_cur[c * 3 + 2] = x0;
+        return;
+    }
+    if (ntok == 2 && hist_alt != nullptr) {
+        const float x0 = qkv_run[c];
+        const float x1 = qkv_run[(size_t) C + c];
+        emit_tok(0, h0, h1, h2, x0);
+        emit_tok(1, h1, h2, x0, x1);
+        hist_alt[c * 3] = h1;
+        hist_alt[c * 3 + 1] = h2;
+        hist_alt[c * 3 + 2] = x0;
+        hist_cur[c * 3] = h2;
+        hist_cur[c * 3 + 1] = x0;
+        hist_cur[c * 3 + 2] = x1;
+        return;
+    }
+    float v0 = h0, v1 = h1, v2 = h2;
+    for (int t = 0; t < ntok; ++t) {
+        const float xt = qkv_run[(size_t) t * C + c];
+        emit_tok(t, v0, v1, v2, xt);
+        v0 = v1;
+        v1 = v2;
+        v2 = xt;
+    }
+}
+#endif
+
 __global__ void __launch_bounds__(S) gdn_conv_l2_groups_kernel(GdnConvGroups groups, const float* qkv,
                                                                const float* w, float* h, int C, int qk_heads,
                                                                float eps, bool commit) {
@@ -426,6 +509,29 @@ __global__ void __launch_bounds__(32 * RG, 4) gdn_step_commit_layers_kernel(floa
                          h_v, n);
 }
 
+#ifdef STRATA_Q4_OPT
+// STRATA_QWEN4_GDN_PINGPONG=1: 1-CTA parity-flip kernel for T==2 & n_acc==1 across all GDN layers on this stage.
+__global__ void __launch_bounds__(256) gdn_pingpong_commit_parity_kernel(
+    const BatchCommitMeta* __restrict__ cmeta, const SlotGdnPtrs* __restrict__ slot_gdn_table,
+    int n_slots, int n_gdn_stage, const int32_t* __restrict__ commitd_base, long long CB) {
+    const int n_runs = cmeta->n_runs;
+    const int total = n_runs * n_gdn_stage;
+    for (int idx = (int) threadIdx.x; idx < total; idx += (int) blockDim.x) {
+        const int r = idx / n_gdn_stage;
+        const int local_gi = idx % n_gdn_stage;
+        const int slot = cmeta->run_slot[r];
+        if (slot < 0 || slot >= n_slots) continue;
+        if (cmeta->run_ntok[r] == 2) {
+            const int n = commitd_base[(size_t) slot * CB];
+            if (n == 1) {
+                int32_t* par = slot_gdn_table[(size_t) local_gi * n_slots + slot].parity;
+                if (par != nullptr) *par = (*par ^ 1) & 1;
+            }
+        }
+    }
+}
+#endif
+
 __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_meta_kernel(
     const BatchCommitMeta* __restrict__ cmeta, const SlotGdnPtrs* __restrict__ slot_gdn_table, int n_slots,
     int n_gdn_stage, long long gdn0, long long R, const float* __restrict__ dc_h, const float* __restrict__ dc_gate,
@@ -435,10 +541,16 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_meta_kernel(
 #else
     long long CB) {
 #endif
+#ifdef STRATA_Q4_OPT
+    if (inline_commit == 3 && cmeta->gdn_skip_commit) return;
+#endif
     const int z = (int) blockIdx.z;
     const int r = z / n_gdn_stage;
     const int local_gi = z % n_gdn_stage;
     if (r >= cmeta->n_runs) return;
+#ifdef STRATA_Q4_OPT
+    if (inline_commit == 3 && cmeta->run_ntok[r] <= 2) return;
+#endif
     const int slot = cmeta->run_slot[r];
     const int n = commitd_base[(size_t) slot * CB];
     if (n <= 0) return;
@@ -450,6 +562,15 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_meta_kernel(
     const long long row = (gdn0 + local_gi) * R + cmeta->hbase + first;
     const SlotGdnPtrs& sg = slot_gdn_table[(size_t) local_gi * n_slots + slot];
 #ifdef STRATA_Q4_OPT
+    if (inline_commit == 3) {
+        const int cur = (sg.parity != nullptr)
+                            ? (*sg.parity & 1)
+                            : ((slot >= 0 && slot < kBatchGdnMaxSlots) ? (int) (cmeta->gdn_cur_buf[slot] & 1u) : 0);
+        float* st = (cur && sg.state_alt != nullptr) ? sg.state_alt : sg.state;
+        gdn_step_commit_body(st, dc_h + (size_t) row * C, C, dc_gate + (size_t) row * h_v,
+                             dc_beta + (size_t) row * h_v, h_k, h_v, n);
+        return;
+    }
     if (inline_commit == 2 && sg.parity != nullptr && sg.state_alt != nullptr) {
         if (n == cmeta->run_ntok[r]) {
             if (cmeta->run_ntok[r] > 1 &&
@@ -472,9 +593,19 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_meta_kernel(
 __global__ void gdn_conv_commit_layers_meta_kernel(
     const BatchCommitMeta* __restrict__ cmeta, const SlotGdnPtrs* __restrict__ slot_gdn_table, int n_slots,
     long long gdn0, long long R, const float* __restrict__ dc_qkv, int C,
+#ifdef STRATA_Q4_OPT
+    const int32_t* __restrict__ commitd_base, long long CB, int inline_commit = 0) {
+#else
     const int32_t* __restrict__ commitd_base, long long CB) {
+#endif
+#ifdef STRATA_Q4_OPT
+    if (inline_commit == 3 && cmeta->gdn_skip_commit) return;
+#endif
     const int r = (int) blockIdx.z;
     if (r >= cmeta->n_runs) return;
+#ifdef STRATA_Q4_OPT
+    if (inline_commit == 3 && cmeta->run_ntok[r] <= 2) return;
+#endif
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int local_gi = (int) blockIdx.y;
@@ -483,7 +614,18 @@ __global__ void gdn_conv_commit_layers_meta_kernel(
     if (n <= 0) return;
     const int first = cmeta->run_first[r];
     const long long row = (gdn0 + local_gi) * R + cmeta->hbase + first;
+#ifdef STRATA_Q4_OPT
+    const SlotGdnPtrs& sg = slot_gdn_table[(size_t) local_gi * n_slots + slot];
+    float* hist = sg.conv;
+    if (inline_commit == 3 && sg.conv_alt != nullptr) {
+        const int cur = (sg.parity != nullptr)
+                            ? (*sg.parity & 1)
+                            : ((slot >= 0 && slot < kBatchGdnMaxSlots) ? (int) (cmeta->gdn_cur_buf[slot] & 1u) : 0);
+        if (cur) hist = sg.conv_alt;
+    }
+#else
     float* hist = slot_gdn_table[(size_t) local_gi * n_slots + slot].conv;
+#endif
     const float* qkv = dc_qkv + (size_t) row * C;
     float seq[3];
 #pragma unroll
@@ -740,6 +882,121 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
 
 
 #ifdef STRATA_Q4_OPT
+// STRATA_QWEN4_GDN_PINGPONG=1: dedicated zero-spill 2-buffer FP32 GDN ping-pong recurrence kernel.
+// Eliminates GdnGroups/legacy args so sm_86 and sm_89 stay strictly 0 stack / 0 local spills.
+// For T==1: updates S_buf[cur] in-place.
+// For T==2: stores S_1 -> S_buf[cur^1] at t==0 and S_2 -> S_buf[cur] after loop (overwriting dead S_0).
+// For T>=3: read-only forward pass (gdn_step_commit_layers_meta replays 0..n_acc-1 into S_buf[cur]).
+// Immediately returns when slot_n_tok[slot] == 0 so inactive/paused slots never touch committed state.
+template <bool Q>
+__global__ void __launch_bounds__(S * RG) gdn_step_norm_meta_pingpong_kernel(
+    const BatchStepMeta* __restrict__ meta, const SlotGdnPtrs* __restrict__ slot_gdn,
+    const float* __restrict__ hbuf, int C, const float* __restrict__ gate, const float* __restrict__ beta,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps, float* __restrict__ y,
+    int h_k, int h_v, int t_out_begin, GdnQ81* __restrict__ xq) {
+    const int gi = (int) blockIdx.y;
+    if (gi >= meta->n_runs) return;
+    const int slot = meta->run_slot[gi];
+    if (slot < 0) return;
+    if (slot < kBatchGdnMaxSlots && meta->slot_n_tok[slot] == 0) return;
+    const int n = meta->run_ntok[gi];
+    if (n <= 0) return;
+
+    const int f = meta->run_first[gi];
+    const SlotGdnPtrs& sg = slot_gdn[slot];
+    const int cur = (sg.parity != nullptr)
+                        ? (*sg.parity & 1)
+                        : ((slot < kBatchGdnMaxSlots) ? (int) (meta->gdn_cur_buf[slot] & 1u) : 0);
+    float* const state_cur = (cur && sg.state_alt != nullptr) ? sg.state_alt : sg.state;
+    const bool has_alt = (sg.state_alt != nullptr);
+
+    hbuf += (size_t) f * C;
+    gate += (size_t) f * h_v;
+    beta += (size_t) f * h_v;
+    z += (size_t) f * S * h_v;
+    y += (size_t) f * S * h_v;
+    if constexpr (Q) xq += (size_t) f * (size_t) (S * h_v / 32);
+
+    __shared__ float sk[2][S], sq[2][S];
+    __shared__ float red_kv[RG][S];
+    __shared__ float red_o[RG][S];
+    __shared__ float wsum[S / 32];
+    const int head = (int) blockIdx.x;
+    const int col = (int) threadIdx.x;
+    const int rg = (int) threadIdx.y;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+
+    if (rg == 0) sk[0][col] = hbuf[qk + qh * S + col];
+    else if (rg == 1) sq[0][col] = hbuf[qh * S + col];
+
+    const float gam = (rg == 0) ? gamma[col] : 0.0f;
+    const size_t elem_off = ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+    float* const base = state_cur + elem_off;
+    float s[RPG];
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+
+    for (int t = 0; t < n; ++t) {
+        const int cur_b = t & 1, nxt_b = (t + 1) & 1;
+        const float* ht = hbuf + (size_t) t * C;
+        __syncthreads();
+        if (t + 1 < n) {
+            const float* ht_next = ht + C;
+            if (rg == 0) sk[nxt_b][col] = ht_next[qk + qh * S + col];
+            else if (rg == 1) sq[nxt_b][col] = ht_next[qh * S + col];
+        }
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur_b][rg * RPG + r], kv);
+        red_kv[rg][col] = kv;
+        __syncthreads();
+        const float kv_col = red_kv[0][col] + red_kv[1][col] + red_kv[2][col] + red_kv[3][col];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[cur_b][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[cur_b][rg * RPG + r], o);
+        }
+        red_o[rg][col] = o;
+        __syncthreads();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
+            sq_part = oc * oc;
+        }
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+        __syncthreads();
+        if (rg == 0) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = rsqrtf(ss / (float) S + eps);
+            const float zz = z[(size_t) t * value_dim + head * S + col];
+#if defined(__HIPCC__)
+            const float yv = oc * scale * gam * (1.0f / (1.0f + __expf(-zz)));
+#else
+            const float yv = __fmul_rn(oc * scale * gam, 1.0f / (1.0f + __expf(-zz)));
+#endif
+            y[(size_t) t * value_dim + head * S + col] = yv;
+            if constexpr (Q) gdn_q8_1_store(xq, (size_t) (t - t_out_begin) * value_dim + head * S + col, yv);
+        }
+        // T==2 at t==0: store S_1 into S_buf[cur^1] (recomputed from L1-cached slot_gdn -> zero extra live ptr reg).
+        if (t == 0 && n == 2 && has_alt) {
+            float* const alt_base = (cur ? sg.state : sg.state_alt) + elem_off;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) alt_base[r * row_stride] = s[r];
+        }
+    }
+    if (n == 1 || (n == 2 && has_alt)) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+}
+
 // STRATA_QWEN4_GDN_STATE_BF16=1: double-buffered (ping-pong) BF16 recurrent GDN state (1.0 MiB x 2 = 2.0 MiB,
 // 0 VRAM delta vs single FP32 buffer). Accumulation inside the step/commit kernels stays strictly FP32.
 __device__ __forceinline__ uint16_t gdn_f32_to_bf16_rn(float f) {
@@ -1088,21 +1345,62 @@ __global__ void __launch_bounds__(256) k_gdn_clear_parity(int32_t* __restrict__ 
 
 __global__ void __launch_bounds__(256) k_gdn_t2_active_copy_layers(
     const float* __restrict__ src_gdn_state, const float* __restrict__ src_gdn_state_alt,
-    const int32_t* __restrict__ parity, float* __restrict__ dst_f32_gdn_state,
-    size_t ssm_elems, size_t layer_stride_floats) {
+    const float* __restrict__ src_gdn_conv_alt, const int32_t* __restrict__ parity,
+    float* __restrict__ dst_f32_gdn_state, size_t ssm_elems, size_t conv_elems, size_t layer_stride_floats) {
     const size_t layer = blockIdx.y;
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= layer_stride_floats) return;
     float* dst_row = dst_f32_gdn_state + layer * layer_stride_floats;
+    const int par = (parity != nullptr) ? (parity[layer] & 1) : 0;
     if (i < ssm_elems) {
-        const int par = (parity != nullptr) ? (parity[layer] & 1) : 0;
         const float* src_s = (par && src_gdn_state_alt != nullptr)
                                  ? (src_gdn_state_alt + layer * ssm_elems)
                                  : (src_gdn_state + layer * layer_stride_floats);
         dst_row[i] = src_s[i];
     } else {
-        dst_row[i] = src_gdn_state[layer * layer_stride_floats + i];
+        const size_t ci = i - ssm_elems;
+        if (par && src_gdn_conv_alt != nullptr && ci < conv_elems) {
+            dst_row[i] = src_gdn_conv_alt[layer * conv_elems + ci];
+        } else {
+            dst_row[i] = src_gdn_state[layer * layer_stride_floats + i];
+        }
     }
+}
+
+// STRATA_QWEN4_INGRAPH_ZERO_EPOCH=1: 1 single-CTA uint4 zeroing kernel at graph root (0 multi-CTA races).
+__global__ void __launch_bounds__(256) k_ingraph_zero_ranges_u4(
+    const InGraphZeroDesc* __restrict__ desc, uint32_t* __restrict__ epoch_done) {
+    if (desc == nullptr) return;
+    const uint32_t n = desc->n_ranges;
+    if (n == 0u) return;
+    const uint32_t ep = desc->epoch;
+    if (epoch_done != nullptr && ep != 0u && *epoch_done == ep) return;
+    const uint32_t tid = (uint32_t) threadIdx.x;
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    const uint32_t lim = n <= (uint32_t) kInGraphZeroMaxRanges ? n : (uint32_t) kInGraphZeroMaxRanges;
+    for (uint32_t r = 0u; r < lim; ++r) {
+        const uint64_t addr = desc->ranges[r].ptr;
+        const uint32_t len = desc->ranges[r].bytes;
+        if (addr == 0ull || len == 0u) continue;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(addr));
+        if (((addr | (uint64_t) len) & 15ull) == 0ull) {
+            const uint32_t n16 = len >> 4;
+            uint4* dst4 = reinterpret_cast<uint4*>(dst);
+            for (uint32_t i = tid; i < n16; i += 256u) dst4[i] = z4;
+        } else {
+            const uint32_t head = (uint32_t) ((16ull - (addr & 15ull)) & 15ull);
+            const uint32_t head_clamped = head < len ? head : len;
+            for (uint32_t i = tid; i < head_clamped; i += 256u) dst[i] = 0u;
+            const uint32_t rem = len - head_clamped;
+            const uint32_t n16 = rem >> 4;
+            uint4* dst4 = reinterpret_cast<uint4*>(dst + head_clamped);
+            for (uint32_t i = tid; i < n16; i += 256u) dst4[i] = z4;
+            const uint32_t tail_off = head_clamped + (n16 << 4);
+            for (uint32_t i = tail_off + tid; i < len; i += 256u) dst[i] = 0u;
+        }
+    }
+    __syncthreads();
+    if (tid == 0u && epoch_done != nullptr && ep != 0u) *epoch_done = ep;
 }
 
 #endif
@@ -2701,7 +2999,11 @@ __global__ void dc_save_rows_meta_kernel(const BatchStepMeta* __restrict__ meta,
     const long long qkv_w = act * C;
     const long long gb_w = act * HV;
     const long long idx_w = act * ID;
+#ifdef STRATA_Q4_OPT
+    const long long total_gdn = meta->gdn_all_pingpong ? 0ll : (nG_stage * (2 * qkv_w + 2 * gb_w));
+#else
     const long long total_gdn = nG_stage * (2 * qkv_w + 2 * gb_w);
+#endif
     const long long total_qsa = nQ_stage * idx_w;
     const long long total_ple = ple ? (act * HS) : 0;
     const long long total = total_gdn + total_qsa + total_ple;
@@ -2782,8 +3084,21 @@ void window_ids_floor_pair_ctrl(int32_t* steps, int window, int32_t* ids, int64_
 
 void gdn_conv_l2_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, const float* qkv, const float* conv_w,
                       float* h, int channels, int qk_heads, float eps, bool commit, int cap_S, int cap_runs,
+#ifdef STRATA_Q4_OPT
+                      void* stream, int pingpong_mode) {
+#else
                       void* stream) {
+#endif
     if (cap_S < 1 || cap_runs < 1 || !meta || !slot_gdn) return;
+#ifdef STRATA_Q4_OPT
+    if (pingpong_mode == 1) {
+        gdn_conv_l2_meta_pingpong_kernel<<<dim3((unsigned) (channels / S), 1u, (unsigned) cap_runs), S, 0,
+                                           (cudaStream_t) stream>>>(meta, slot_gdn, qkv, conv_w, h, channels,
+                                                                    qk_heads, eps);
+        check("gdn_conv_l2_meta (pingpong)");
+        return;
+    }
+#endif
     gdn_conv_l2_meta_kernel<<<dim3((unsigned) (channels / S), (unsigned) cap_S, (unsigned) cap_runs), S, 0,
                               (cudaStream_t) stream>>>(meta, slot_gdn, qkv, conv_w, h, channels, qk_heads, eps, commit);
     check("gdn_conv_l2_meta");
@@ -2819,6 +3134,19 @@ void gdn_step_norm_meta(const BatchStepMeta* meta, const SlotGdnPtrs* slot_gdn, 
                     meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, nullptr, 0, nullptr, 1);
         }
         check("gdn_step_norm_meta (bf16)");
+        return;
+    }
+#endif
+#ifdef STRATA_Q4_OPT
+    if (inline_commit == 3) {
+        if (xq) {
+            gdn_step_norm_meta_pingpong_kernel<true><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, t_out_begin, xq);
+        } else {
+            gdn_step_norm_meta_pingpong_kernel<false><<<g1, b1, 0, (cudaStream_t) stream>>>(
+                meta, slot_gdn, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr);
+        }
+        check("gdn_step_norm_meta (pingpong)");
         return;
     }
 #endif
@@ -2892,11 +3220,25 @@ bool gdn_commit_layers_meta(const BatchCommitMeta* cmeta, const SlotGdnPtrs* slo
         n_max > kVerifyLongT || h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
+#ifdef STRATA_Q4_OPT
+    if (inline_commit == 3) {
+        gdn_pingpong_commit_parity_kernel<<<1, 256, 0, st>>>(
+            cmeta, slot_gdn_table, n_slots, (int) n_gdn_stage, commitd_base, (long long) CB);
+        if (n_max <= 2) {
+            check("gdn_commit_layers_meta (pingpong_skip)");
+            return true;
+        }
+    }
+#endif
     gdn_conv_commit_layers_meta_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_gdn_stage,
                                               (unsigned) cap_runs),
                                          256, 0, st>>>(
         cmeta, slot_gdn_table, n_slots, (long long) gdn0, (long long) R, dc_qkv, conv_channels, commitd_base,
+#ifdef STRATA_Q4_OPT
+        (long long) CB, inline_commit);
+#else
         (long long) CB);
+#endif
 #ifdef STRATA_Q4_OPT
     if (bf16_state) {
         gdn_step_commit_layers_meta_bf16_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) (n_gdn_stage * cap_runs)),
@@ -6310,13 +6652,112 @@ void gdn_state_f32_to_bf16_copy(const float* src_f32_gdn_state, float* dst_gdn_s
     check("gdn_state_f32_to_bf16_copy");
 }
 
+namespace {
+struct GdnPingPongSlotReg {
+    const float* state_alt_base = nullptr;
+    const float* state_alt_end = nullptr;
+    float* conv_alt_base = nullptr;
+    int64_t n_layers = 0;
+    int64_t ssm_elems = 0;
+    int64_t conv_elems = 0;
+    uint8_t* host_cur_buf = nullptr;
+};
+
+std::mutex& gdn_pp_reg_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::vector<GdnPingPongSlotReg>& gdn_pp_reg() {
+    static std::vector<GdnPingPongSlotReg> reg;
+    return reg;
+}
+
+bool gdn_pp_lookup_layer(const float* state_alt_ptr, float*& out_conv_alt, int64_t& out_conv_elems,
+                         uint8_t*& out_host_cur_buf) {
+    out_conv_alt = nullptr;
+    out_conv_elems = 0;
+    out_host_cur_buf = nullptr;
+    if (!state_alt_ptr) return false;
+    std::lock_guard<std::mutex> lk(gdn_pp_reg_mu());
+    for (const auto& e : gdn_pp_reg()) {
+        if (state_alt_ptr >= e.state_alt_base && state_alt_ptr < e.state_alt_end && e.ssm_elems > 0) {
+            const ptrdiff_t diff = state_alt_ptr - e.state_alt_base;
+            if (diff % e.ssm_elems == 0) {
+                const int64_t layer_idx = (int64_t) (diff / e.ssm_elems);
+                if (layer_idx >= 0 && layer_idx < e.n_layers) {
+                    out_conv_alt = e.conv_alt_base
+                                       ? (e.conv_alt_base + (size_t) layer_idx * (size_t) e.conv_elems)
+                                       : nullptr;
+                    out_conv_elems = e.conv_elems;
+                    out_host_cur_buf = e.host_cur_buf;
+                    return out_conv_alt != nullptr;
+                }
+            }
+        }
+    }
+    return false;
+}
+}  // namespace
+
+void gdn_pingpong_register_slot(const float* state_alt_base, float* conv_alt_base, int64_t n_layers,
+                                int64_t ssm_elems, int64_t conv_elems, uint8_t* host_cur_buf) {
+    if (!state_alt_base || !conv_alt_base || n_layers <= 0 || ssm_elems <= 0 || conv_elems <= 0) return;
+    std::lock_guard<std::mutex> lk(gdn_pp_reg_mu());
+    auto& reg = gdn_pp_reg();
+    for (auto& e : reg) {
+        if (e.state_alt_base == state_alt_base) {
+            e.state_alt_end = state_alt_base + (size_t) n_layers * (size_t) ssm_elems;
+            e.conv_alt_base = conv_alt_base;
+            e.n_layers = n_layers;
+            e.ssm_elems = ssm_elems;
+            e.conv_elems = conv_elems;
+            e.host_cur_buf = host_cur_buf;
+            return;
+        }
+    }
+    GdnPingPongSlotReg entry{};
+    entry.state_alt_base = state_alt_base;
+    entry.state_alt_end = state_alt_base + (size_t) n_layers * (size_t) ssm_elems;
+    entry.conv_alt_base = conv_alt_base;
+    entry.n_layers = n_layers;
+    entry.ssm_elems = ssm_elems;
+    entry.conv_elems = conv_elems;
+    entry.host_cur_buf = host_cur_buf;
+    reg.push_back(entry);
+}
+
+void gdn_pingpong_unregister_slot(const float* state_alt_base) {
+    if (!state_alt_base) return;
+    std::lock_guard<std::mutex> lk(gdn_pp_reg_mu());
+    auto& reg = gdn_pp_reg();
+    reg.erase(std::remove_if(reg.begin(), reg.end(),
+                             [state_alt_base](const GdnPingPongSlotReg& e) {
+                                 return e.state_alt_base == state_alt_base;
+                             }),
+              reg.end());
+}
+
 void gdn_state_t2_sync_to_primary(float* state, const float* state_alt, int32_t* parity,
                                   int64_t ssm_elems, void* stream) {
     if (!state || !state_alt || !parity || ssm_elems <= 0) return;
     cudaStream_t st = (cudaStream_t) stream;
     const unsigned blocks = (unsigned) (((size_t) ssm_elems + 1023u) / 1024u);
     k_gdn_t2_copy_if_odd<<<blocks, 256, 0, st>>>(state, state_alt, parity, (size_t) ssm_elems);
+    float* conv_alt = nullptr;
+    int64_t conv_elems = 0;
+    uint8_t* host_cur_buf = nullptr;
+    if (gdn_pp_lookup_layer(state_alt, conv_alt, conv_elems, host_cur_buf) && conv_elems > 0) {
+        const unsigned cblocks = (unsigned) (((size_t) conv_elems + 1023u) / 1024u);
+        k_gdn_t2_copy_if_odd<<<cblocks, 256, 0, st>>>(state + ssm_elems, conv_alt, parity, (size_t) conv_elems);
+    }
     k_gdn_clear_parity<<<1, 1, 0, st>>>(parity, 1);
+    if (host_cur_buf != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (st == nullptr || cudaStreamIsCapturing(st, &cap_st) != cudaSuccess || cap_st == cudaStreamCaptureStatusNone) {
+            *host_cur_buf = 0u;
+        }
+    }
     check("gdn_state_t2_sync_to_primary");
 }
 
@@ -6327,7 +6768,21 @@ void gdn_state_t2_sync_to_primary_layers(float* state, int64_t state_stride, con
     const unsigned blocks = (unsigned) (((size_t) ssm_elems + 1023u) / 1024u);
     k_gdn_t2_copy_if_odd_layers<<<dim3(blocks, (unsigned) n_layers), 256, 0, st>>>(
         state, (size_t) state_stride, state_alt, (size_t) ssm_elems, parity);
+    float* conv_alt = nullptr;
+    int64_t conv_elems = 0;
+    uint8_t* host_cur_buf = nullptr;
+    if (gdn_pp_lookup_layer(state_alt, conv_alt, conv_elems, host_cur_buf) && conv_elems > 0) {
+        const unsigned cblocks = (unsigned) (((size_t) conv_elems + 1023u) / 1024u);
+        k_gdn_t2_copy_if_odd_layers<<<dim3(cblocks, (unsigned) n_layers), 256, 0, st>>>(
+            state + ssm_elems, (size_t) state_stride, conv_alt, (size_t) conv_elems, parity);
+    }
     k_gdn_clear_parity<<<(unsigned) ((n_layers + 255) / 256), 256, 0, st>>>(parity, n_layers);
+    if (host_cur_buf != nullptr) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (st == nullptr || cudaStreamIsCapturing(st, &cap_st) != cudaSuccess || cap_st == cudaStreamCaptureStatusNone) {
+            *host_cur_buf = 0u;
+        }
+    }
     check("gdn_state_t2_sync_to_primary_layers");
 }
 
@@ -6336,11 +6791,21 @@ void gdn_state_t2_active_copy(const float* src_gdn_state, const float* src_gdn_s
                               int64_t layer_stride_floats, void* stream) {
     if (!src_gdn_state || !dst_f32_gdn_state || n_layers <= 0 || layer_stride_floats <= 0) return;
     cudaStream_t st = (cudaStream_t) stream;
+    float* conv_alt = nullptr;
+    int64_t conv_elems = 0;
+    uint8_t* host_cur_buf = nullptr;
+    (void) gdn_pp_lookup_layer(src_gdn_state_alt, conv_alt, conv_elems, host_cur_buf);
     const dim3 grid((unsigned) (((size_t) layer_stride_floats + 255u) / 256u), (unsigned) n_layers);
     k_gdn_t2_active_copy_layers<<<grid, 256, 0, st>>>(
-        src_gdn_state, src_gdn_state_alt, parity, dst_f32_gdn_state,
-        (size_t) ssm_elems, (size_t) layer_stride_floats);
+        src_gdn_state, src_gdn_state_alt, conv_alt, parity, dst_f32_gdn_state,
+        (size_t) ssm_elems, (size_t) conv_elems, (size_t) layer_stride_floats);
     check("gdn_state_t2_active_copy");
+}
+
+void ingraph_zero_ranges(const InGraphZeroDesc* d_desc, uint32_t* d_epoch_done, void* stream) {
+    if (!d_desc) return;
+    k_ingraph_zero_ranges_u4<<<1, 256, 0, (cudaStream_t) stream>>>(d_desc, d_epoch_done);
+    check("ingraph_zero_ranges");
 }
 #endif
 

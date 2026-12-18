@@ -1,6 +1,9 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 #include "strata/core/host_ranges.hpp"
 #include "strata/core/kv_lazy.hpp"
 #include "strata/core/session.hpp"
@@ -2005,8 +2008,12 @@ bool session_ensure_host(SessionState& ss, const ModelGeometry& g, int64_t upto,
         (void) cudaGetDevice(&prev_dev);
         cudaPointerAttributes pattr{};
         const int target_dev = (st.page_table && cudaPointerGetAttributes(&pattr, st.page_table) == cudaSuccess) ? pattr.device : prev_dev;
+#ifdef STRATA_Q4_OPT
+        const strata::core::OnDevice dev_guard(target_dev);
+#else
         if (target_dev >= 0 && target_dev != prev_dev) (void) cudaSetDevice(target_dev);
         struct DevGuard { int prev; int cur; ~DevGuard() { if (cur >= 0 && cur != prev) (void) cudaSetDevice(prev); } } dev_guard{prev_dev, target_dev};
+#endif
         const int64_t nb = strata::core::kv_host_backfill_blocks(ss.max_cells, st.n_slots, s.page_size, upto, backfill_upto, fast_init);
         cudaStream_t cs = nullptr;
         if (!fast_init || nb > 0) {
@@ -2105,8 +2112,12 @@ bool session_release_host(SessionState& ss, const ModelGeometry& g, std::string&
         (void) cudaGetDevice(&prev_dev);
         cudaPointerAttributes pattr{};
         const int target_dev = (st.page_table && cudaPointerGetAttributes(&pattr, st.page_table) == cudaSuccess) ? pattr.device : prev_dev;
+#ifdef STRATA_Q4_OPT
+        const strata::core::OnDevice dev_guard(target_dev);
+#else
         if (target_dev >= 0 && target_dev != prev_dev) (void) cudaSetDevice(target_dev);
         struct DevGuard { int prev; int cur; ~DevGuard() { if (cur >= 0 && cur != prev) (void) cudaSetDevice(prev); } } dev_guard{prev_dev, target_dev};
+#endif
         const int dev_bit = (target_dev >= 0 && target_dev < 64) ? target_dev : 0;
         if ((synced_dev_mask & (1ULL << dev_bit)) == 0) {
             if (cudaDeviceSynchronize() != cudaSuccess) { error = "session_release_host: device sync failed"; return false; }

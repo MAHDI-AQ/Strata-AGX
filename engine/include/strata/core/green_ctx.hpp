@@ -26,6 +26,9 @@
 #if __has_include(<cuda_runtime.h>) && __has_include(<cuda.h>)
 #include <cuda_runtime.h>
 #include <cuda.h>
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 #endif
 #endif
 #endif
@@ -141,22 +144,38 @@ public:
         }
         int prev_dev = 0;
         const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+#ifdef STRATA_Q4_OPT
+        if (strata::core::tls_cuda_set_device(device) != cudaSuccess || cudaFree(0) != cudaSuccess) {
+#else
         if (cudaSetDevice(device) != cudaSuccess || cudaFree(0) != cudaSuccess) {
+#endif
             err = "failed to initialize CUDA device context for Green Context partition";
+#ifdef STRATA_Q4_OPT
+            if (had_prev) (void) strata::core::tls_cuda_set_device(prev_dev);
+#else
             if (had_prev) (void) cudaSetDevice(prev_dev);
+#endif
             return false;
         }
 
         CUdevice cu_dev = 0;
         if (api_.dev_get(&cu_dev, device) != CUDA_SUCCESS) {
             err = "cuDeviceGet failed";
+#ifdef STRATA_Q4_OPT
+            if (had_prev) (void) strata::core::tls_cuda_set_device(prev_dev);
+#else
             if (had_prev) (void) cudaSetDevice(prev_dev);
+#endif
             return false;
         }
         CUdevResource full_sm{};
         if (api_.dev_res(cu_dev, &full_sm, CU_DEV_RESOURCE_TYPE_SM) != CUDA_SUCCESS) {
             err = "cuDeviceGetDevResource(SM) failed (unsupported GPU or WDDM/driver configuration)";
+#ifdef STRATA_Q4_OPT
+            if (had_prev) (void) strata::core::tls_cuda_set_device(prev_dev);
+#else
             if (had_prev) (void) cudaSetDevice(prev_dev);
+#endif
             return false;
         }
         int driver_version = 0;
@@ -166,7 +185,11 @@ public:
         if (!plan.valid) {
             err = "device SM count (" + std::to_string(full_sm.sm.smCount) + ") cannot satisfy two disjoint " +
                   std::to_string(align) + "-SM partitions";
+#ifdef STRATA_Q4_OPT
+            if (had_prev) (void) strata::core::tls_cuda_set_device(prev_dev);
+#else
             if (had_prev) (void) cudaSetDevice(prev_dev);
+#endif
             return false;
         }
 
@@ -174,7 +197,11 @@ public:
         unsigned int nb = 1;
         if (api_.split(&res_pf, &nb, &full_sm, &rem, 0, (unsigned int) plan.prefill_sms) != CUDA_SUCCESS || nb < 1) {
             err = "cuDevSmResourceSplitByCount(prefill) failed";
+#ifdef STRATA_Q4_OPT
+            if (had_prev) (void) strata::core::tls_cuda_set_device(prev_dev);
+#else
             if (had_prev) (void) cudaSetDevice(prev_dev);
+#endif
             return false;
         }
 
@@ -184,7 +211,11 @@ public:
             api_.create(&g_pf, desc_pf, cu_dev, CU_GREEN_CTX_DEFAULT_STREAM) != CUDA_SUCCESS) {
             err = "cuGreenCtxCreate(prefill) failed";
             if (g_pf) (void) api_.destroy(g_pf);
+#ifdef STRATA_Q4_OPT
+            if (had_prev) (void) strata::core::tls_cuda_set_device(prev_dev);
+#else
             if (had_prev) (void) cudaSetDevice(prev_dev);
+#endif
             return false;
         }
 
@@ -206,7 +237,11 @@ public:
             err = "cuGreenCtxCreate(decode) failed";
             (void) api_.destroy(g_pf);
             if (g_dec) (void) api_.destroy(g_dec);
+#ifdef STRATA_Q4_OPT
+            if (had_prev) (void) strata::core::tls_cuda_set_device(prev_dev);
+#else
             if (had_prev) (void) cudaSetDevice(prev_dev);
+#endif
             return false;
         }
 
@@ -223,7 +258,11 @@ public:
         prefill_sms_ = actual_pf;
         decode_sms_ = actual_dec;
         active_ = true;
+#ifdef STRATA_Q4_OPT
+        if (had_prev && prev_dev != device) (void) strata::core::tls_cuda_set_device(prev_dev);
+#else
         if (had_prev && prev_dev != device) (void) cudaSetDevice(prev_dev);
+#endif
         return true;
     }
 

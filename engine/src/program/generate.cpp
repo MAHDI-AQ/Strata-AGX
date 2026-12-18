@@ -735,7 +735,11 @@ void handler(int sig) {
         struct Shared { std::mutex mu; std::condition_variable cv; bool done = false, ok = false; };
         auto sh = std::make_shared<Shared>();
         std::thread([sh] {   // may never return on a GPU that hangs: the wait below is bounded, the process ends anyway
+#ifdef STRATA_Q4_OPT
+            (void) strata::core::tls_cuda_set_device(g_dev);
+#else
             (void) cudaSetDevice(g_dev);
+#endif
             const bool ok = cudaDeviceSynchronize() == cudaSuccess;
             std::lock_guard<std::mutex> lk(sh->mu);
             sh->done = true;
@@ -2980,7 +2984,11 @@ static void print_startup_gpu_report(const std::vector<int>& devices) {
     for (const int d : devices) {
         if (d < 0 || d >= count || std::find(seen.begin(), seen.end(), d) != seen.end()) continue;
         seen.push_back(d);
+#ifdef STRATA_Q4_OPT
+        if (strata::core::tls_cuda_set_device(d) != cudaSuccess) { (void) cudaGetLastError(); continue; }   // no context fits there either
+#else
         if (cudaSetDevice(d) != cudaSuccess) { (void) cudaGetLastError(); continue; }   // no context fits there either
+#endif
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); continue; }
         gr::Card c;
@@ -2997,7 +3005,11 @@ static void print_startup_gpu_report(const std::vector<int>& devices) {
 #endif
         cards.push_back(std::move(c));
     }
+#ifdef STRATA_Q4_OPT
+    if (prev >= 0 && prev < count) (void) strata::core::tls_cuda_set_device(prev);
+#else
     if (prev >= 0 && prev < count) (void) cudaSetDevice(prev);
+#endif
     (void) cudaGetLastError();
     if (cards.empty()) return;
 #if defined(_WIN32)
@@ -4113,7 +4125,11 @@ static void prime_hw_queues() {
         spec = "nn";
 #endif
     }
+#ifdef STRATA_Q4_OPT
+    if (dev != 0 && strata::core::tls_cuda_set_device(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+#else
     if (dev != 0 && cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+#endif
     void* buf = nullptr;
     if (cudaMalloc(&buf, 256) != cudaSuccess) { (void) cudaGetLastError(); return; }
     int lo = 0, hi = 0;
@@ -6585,7 +6601,11 @@ int main(int argc, char** argv) {
                          primary_device, n_vis);
             return 2;
         }
+#ifdef STRATA_Q4_OPT
+        if (strata::core::tls_cuda_set_device(primary_device) != cudaSuccess) {
+#else
         if (cudaSetDevice(primary_device) != cudaSuccess) {
+#endif
             std::fprintf(stderr, "strata generate: STRATA_PRIMARY_DEVICE=%d: cudaSetDevice failed: %s\n",
                          primary_device, cudaGetErrorString(cudaGetLastError()));
             return 1;
@@ -7452,7 +7472,11 @@ int main(int argc, char** argv) {
             if (th.joinable()) return;
             const int dev = device;
             th = std::thread([this, dev] {
+#ifdef STRATA_Q4_OPT
+                if (dev != 0) (void) strata::core::tls_cuda_set_device(dev);
+#else
                 if (dev != 0) (void) cudaSetDevice(dev);
+#endif
 #if !defined(_WIN32)
                 if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
 #endif
@@ -10490,7 +10514,11 @@ int main(int argc, char** argv) {
                 // Remediation 5: Enable peer access between all drafter GPUs when STRATA_DISTRIBUTED_MTP=1 is enabled
                 for (int i = 0; i < num_stages; ++i) {
                     const int dev_i = (i == 0) ? 0 : stages[(size_t) i - 1]->dev;
+#ifdef STRATA_Q4_OPT
+                    strata::core::tls_cuda_set_device(dev_i);
+#else
                     cudaSetDevice(dev_i);
+#endif
                     for (int j = 0; j < num_stages; ++j) {
                         if (i == j) continue;
                         const int dev_j = (j == 0) ? 0 : stages[(size_t) j - 1]->dev;
@@ -16907,7 +16935,11 @@ int main(int argc, char** argv) {
             std::vector<int64_t> reached;
             std::vector<int> slot0, nt;
             std::vector<cudaStream_t> cs;   // per stage: its copies into the landing (on the stage's own card)
+#ifdef STRATA_Q4_OPT
+            ~Df2PromptLand() { if (dev != nullptr) { strata::core::tls_cuda_set_device(dev_id); cudaFree(dev); } }
+#else
             ~Df2PromptLand() { if (dev != nullptr) { cudaSetDevice(dev_id); cudaFree(dev); } }
+#endif
         } dland;
         auto df2_stage_prefill = [&](int k) -> strata::prefill::Prefill& { return k == 0 ? sp : stages[(size_t) k - 1]->sp; };
         auto df2_stage_prompt_taps_reserve = [&](std::string& why) -> bool {

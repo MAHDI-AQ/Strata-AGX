@@ -2,6 +2,9 @@
 #include "strata/mgpu/device_guard.hpp"
 
 #include "rt.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 
 namespace strata::mgpu {
 
@@ -20,7 +23,11 @@ int DeviceGuard::count() {
 DeviceGuard::DeviceGuard(int ordinal) {
     prev_ = current();
     if (prev_ == ordinal) { ok_ = true; return; }
+#ifdef STRATA_Q4_OPT
+    const cudaError_t e = strata::core::tls_cuda_set_device(ordinal);
+#else
     const cudaError_t e = cudaSetDevice(ordinal);
+#endif
     if (e != cudaSuccess) {
         (void) cudaGetLastError();
         err_ = cudaGetErrorString(e);
@@ -31,7 +38,11 @@ DeviceGuard::DeviceGuard(int ordinal) {
 }
 
 DeviceGuard::~DeviceGuard() {
+#ifdef STRATA_Q4_OPT
+    if (ok_ && switched_) (void) strata::core::tls_cuda_set_device(prev_);
+#else
     if (ok_ && switched_) (void) cudaSetDevice(prev_);
+#endif
 }
 
 }  // namespace strata::mgpu

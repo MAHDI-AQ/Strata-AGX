@@ -21,6 +21,9 @@
 #if defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || (!defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL))
 #if __has_include(<cuda_runtime.h>)
 #include <cuda_runtime.h>
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 #define STRATA_HAS_CUDA_BOUNCE_RING 1
 #endif
 #endif
@@ -92,7 +95,11 @@ public:
             const bool had_prev = (cudaGetDevice(&prev) == cudaSuccess);
             if (!had_prev) (void) cudaGetLastError();
             if (!had_prev || prev != dev) {
+#ifdef STRATA_Q4_OPT
+                const cudaError_t sd = tls_cuda_set_device(dev);
+#else
                 const cudaError_t sd = cudaSetDevice(dev);
+#endif
                 if (sd != cudaSuccess) {
                     (void) cudaGetLastError();
                     error = std::string("pinned bounce ring cudaSetDevice failed: ") + cudaGetErrorString(sd);
@@ -104,7 +111,11 @@ public:
             if (sc == cudaSuccess) {
                 ec = cudaEventCreateWithFlags(&g.xfer_done, cudaEventDisableTiming);
             }
+#ifdef STRATA_Q4_OPT
+            if (had_prev && prev >= 0 && prev != dev) (void) tls_cuda_set_device(prev);
+#else
             if (had_prev && prev >= 0 && prev != dev) (void) cudaSetDevice(prev);
+#endif
             if (sc != cudaSuccess || ec != cudaSuccess) {
                 if (g.park_stream) { (void) cudaStreamDestroy(g.park_stream); g.park_stream = nullptr; }
                 if (g.xfer_done) { (void) cudaEventDestroy(g.xfer_done); g.xfer_done = nullptr; }
@@ -145,7 +156,11 @@ public:
             const bool had_prev = (ge == cudaSuccess);
             if (!had_prev) (void) cudaGetLastError();
             if (!had_prev || prev != dev) {
+#ifdef STRATA_Q4_OPT
+                if (tls_cuda_set_device(dev) != cudaSuccess) {
+#else
                 if (cudaSetDevice(dev) != cudaSuccess) {
+#endif
                     (void) cudaGetLastError();
                     ok = false;
                     return;
@@ -154,7 +169,11 @@ public:
             }
         }
         ~ScopedDev() {
+#ifdef STRATA_Q4_OPT
+            if (restore) (void) tls_cuda_set_device(prev);
+#else
             if (restore) (void) cudaSetDevice(prev);
+#endif
         }
         ScopedDev(const ScopedDev&) = delete;
         ScopedDev& operator=(const ScopedDev&) = delete;
@@ -393,7 +412,11 @@ public:
             if (!has_res) continue;
             bool dev_ok = false;
             if (cuda_alive) {
+#ifdef STRATA_Q4_OPT
+                const cudaError_t se = tls_cuda_set_device(static_cast<int>(d));
+#else
                 const cudaError_t se = cudaSetDevice(static_cast<int>(d));
+#endif
                 dev_ok = (se == cudaSuccess);
                 if (!dev_ok && se != cudaErrorCudartUnloading) (void) cudaGetLastError();
             }
@@ -418,7 +441,11 @@ public:
                 }
             }
         }
+#ifdef STRATA_Q4_OPT
+        if (cuda_alive && had_prev && prev >= 0) (void) tls_cuda_set_device(prev);
+#else
         if (cuda_alive && had_prev && prev >= 0) (void) cudaSetDevice(prev);
+#endif
         for (auto& s : slabs_) {
             if (s.ptr) {
                 if (cuda_alive) (void) cudaFreeHost(s.ptr);

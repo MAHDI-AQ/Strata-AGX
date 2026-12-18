@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 #include <atomic>
 #include <functional>
 #include <thread>
@@ -20,7 +23,11 @@ public:
         if (threaded) {
             pending_.store(true);
             worker_ = std::thread([this, graph, device] {
+#ifdef STRATA_Q4_OPT
+                auto error = tls_cuda_set_device(device);
+#else
                 auto error = cudaSetDevice(device);
+#endif
                 if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
                 error_ = error;
                 pending_.store(false, std::memory_order_release);

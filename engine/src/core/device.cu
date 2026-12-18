@@ -1,5 +1,8 @@
 // src/core/device.cu - P2.S1: the CUDA side of the runtime core.
 #include "strata/core/device.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -270,7 +273,11 @@ DeviceInfo device_info(int ordinal) {
     }
     DeviceInfo d;
     d.ordinal = ordinal;
+#ifdef STRATA_Q4_OPT
+    check(tls_cuda_set_device(ordinal), "cudaSetDevice");
+#else
     check(cudaSetDevice(ordinal), "cudaSetDevice");
+#endif
 
     cudaDeviceProp p{};
     check(cudaGetDeviceProperties(&p, ordinal), "cudaGetDeviceProperties");
@@ -327,7 +334,11 @@ DeviceInfo device_info(int ordinal) {
 DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     : capacity_(bytes), ordinal_(ordinal), poison_(poison) {
     if (bytes == 0) throw CudaError("DeviceArena of 0 bytes", -1);
+#ifdef STRATA_Q4_OPT
+    check(tls_cuda_set_device(ordinal), "cudaSetDevice");
+#else
     check(cudaSetDevice(ordinal), "cudaSetDevice");
+#endif
     // One allocation for the whole region.  cudaMalloc of a large block is the thing that can fail late, so it
     // happens once, here, before anything depends on it.
     check(cudaMalloc(&base_, (size_t) bytes), "cudaMalloc");

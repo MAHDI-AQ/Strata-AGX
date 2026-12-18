@@ -7163,7 +7163,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         int dev = 0;
         cudaGetDevice(&dev);
         reg = std::thread([a, &ready, dev] {
+#ifdef STRATA_Q4_OPT
+            tls_cuda_set_device(dev);
+#else
             cudaSetDevice(dev);
+#endif
             a->register_slices(ready);
         });
     }
@@ -7485,7 +7489,11 @@ void ForesightSwap::fill_loop() {
         Slot& sl = slot[(size_t) idx];
         const int64_t l = idx / slots;
         const int dev = layer_dev[(size_t) l];
+#ifdef STRATA_Q4_OPT
+        if (dev != cur_dev) { tls_cuda_set_device(dev); cur_dev = dev; }
+#else
         if (dev != cur_dev) { cudaSetDevice(dev); cur_dev = dev; }
+#endif
         cudaStream_t s = (cudaStream_t) card_stream[(size_t) layer_card[(size_t) l]];
         if (cudaMemcpyAsync((void*) sl.dptr, sl.src, sl.bytes, cudaMemcpyHostToDevice, s) != cudaSuccess ||
             cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {

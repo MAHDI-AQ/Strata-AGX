@@ -1,4 +1,7 @@
 #include "strata/core/remote_experts.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
 
@@ -43,14 +46,22 @@ struct DeviceScope {
             failed_step = "cudaGetDevice";
             return;
         }
+#ifdef STRATA_Q4_OPT
+        status = tls_cuda_set_device(device);
+#else
         status = cudaSetDevice(device);
+#endif
         if (status != cudaSuccess) {
             failed_step = "cudaSetDevice";
             return;
         }
         ok = true;
     }
+#ifdef STRATA_Q4_OPT
+    ~DeviceScope() { if (previous >= 0) tls_cuda_set_device(previous); }
+#else
     ~DeviceScope() { if (previous >= 0) cudaSetDevice(previous); }
+#endif
     std::string error(int device) const {
         return std::string("CUDA") + std::to_string(device) + " experts: " +
                (failed_step ? failed_step : "device switch") +

@@ -4,6 +4,7 @@
 #include "strata/core/host_ranges.hpp"
 #include "strata/core/progress.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
 #endif
 #include "strata/platform/aux_cpus.hpp"
@@ -145,10 +146,10 @@ inline void prewarm_copy_handles(int dev, int count) {
     int prev_dev = -1;
     const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
     if (have_prev && prev_dev != dev) {
-        if (cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+        if (strata::core::tls_cuda_set_device(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
     } else if (!have_prev) {
         (void) cudaGetLastError();
-        if (cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
+        if (strata::core::tls_cuda_set_device(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
     }
     CopyHandlePool& p = copy_handle_pool();
     {
@@ -176,7 +177,7 @@ inline void prewarm_copy_handles(int dev, int count) {
         }
     }
     if (have_prev && prev_dev >= 0 && prev_dev != dev) {
-        (void) cudaSetDevice(prev_dev);
+        (void) strata::core::tls_cuda_set_device(prev_dev);
     }
 }
 #endif

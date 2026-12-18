@@ -1,4 +1,7 @@
 #include "strata/core/native_fp8.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 #include "strata/kernels/native_head_gemv.cuh"
 #include "strata/kernels/native_embed_norm.cuh"
 #include "strata/artifact/dequant.hpp"
@@ -215,7 +218,11 @@ bool init_native_head_fp8(NativeHeadFp8State& state, const void* src_weights, in
 
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
+#ifdef STRATA_Q4_OPT
+    tls_cuda_set_device(device);
+#else
     cudaSetDevice(device);
+#endif
 
     cudaError_t st = cudaMalloc(&state.d_W_head, total_fp8_bytes);
     if (st == cudaSuccess) st = cudaMemcpy(state.d_W_head, h_fp8.data(), total_fp8_bytes, cudaMemcpyHostToDevice);
@@ -232,7 +239,11 @@ bool init_native_head_fp8(NativeHeadFp8State& state, const void* src_weights, in
     if (st != cudaSuccess) {
         err = "init_native_head_fp8 VRAM allocation error: " + std::string(cudaGetErrorString(st));
         free_native_head_fp8(state);
+#ifdef STRATA_Q4_OPT
+        tls_cuda_set_device(prev_dev);
+#else
         cudaSetDevice(prev_dev);
+#endif
         return false;
     }
 
@@ -241,7 +252,11 @@ bool init_native_head_fp8(NativeHeadFp8State& state, const void* src_weights, in
     state.device = device;
     state.enabled = true;
 
+#ifdef STRATA_Q4_OPT
+    tls_cuda_set_device(prev_dev);
+#else
     cudaSetDevice(prev_dev);
+#endif
     std::fprintf(stderr, "strata head: native Ada SM89 FP8 E4M3 tensor core head active on CUDA%d (%d x %d, %.2f MiB VRAM, per-channel scaled)\n",
                  device, V, K, (double)total_fp8_bytes / 1048576.0);
     return true;
@@ -251,7 +266,11 @@ void free_native_head_fp8(NativeHeadFp8State& state) {
     if (state.d_W_head) {
         int prev = 0;
         cudaGetDevice(&prev);
+#ifdef STRATA_Q4_OPT
+        if (state.device >= 0) tls_cuda_set_device(state.device);
+#else
         if (state.device >= 0) cudaSetDevice(state.device);
+#endif
         cudaFree(state.d_W_head);
         if (state.d_scale_w) cudaFree(state.d_scale_w);
         if (state.d_X_act) cudaFree(state.d_X_act);
@@ -259,7 +278,11 @@ void free_native_head_fp8(NativeHeadFp8State& state) {
         if (state.d_scratchpad) cudaFree(state.d_scratchpad);
         if (state.d_out_tokens) cudaFree(state.d_out_tokens);
         if (state.d_out_norms) cudaFree(state.d_out_norms);
+#ifdef STRATA_Q4_OPT
+        tls_cuda_set_device(prev);
+#else
         cudaSetDevice(prev);
+#endif
     }
     state.d_W_head = nullptr;
     state.d_scale_w = nullptr;
@@ -392,7 +415,11 @@ bool init_native_embed_fp8(NativeEmbedFp8State& state, const void* src_weights, 
 
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
+#ifdef STRATA_Q4_OPT
+    tls_cuda_set_device(device);
+#else
     cudaSetDevice(device);
+#endif
 
     cudaError_t st = cudaMalloc(&state.d_embed_table, total_fp8_bytes);
     if (st == cudaSuccess) st = cudaMemcpy(state.d_embed_table, h_fp8.data(), total_fp8_bytes, cudaMemcpyHostToDevice);
@@ -407,7 +434,11 @@ bool init_native_embed_fp8(NativeEmbedFp8State& state, const void* src_weights, 
     if (st != cudaSuccess) {
         err = "init_native_embed_fp8 VRAM allocation error: " + std::string(cudaGetErrorString(st));
         free_native_embed_fp8(state);
+#ifdef STRATA_Q4_OPT
+        tls_cuda_set_device(prev_dev);
+#else
         cudaSetDevice(prev_dev);
+#endif
         return false;
     }
 
@@ -416,7 +447,11 @@ bool init_native_embed_fp8(NativeEmbedFp8State& state, const void* src_weights, 
     state.device = device;
     state.enabled = true;
 
+#ifdef STRATA_Q4_OPT
+    tls_cuda_set_device(prev_dev);
+#else
     cudaSetDevice(prev_dev);
+#endif
     std::fprintf(stderr, "strata embed: native FP8 E4M3 embedding active on CUDA%d (%d x %d, %.2f MiB VRAM)\n",
                  device, V, K, (double)total_fp8_bytes / 1048576.0);
     return true;
@@ -426,10 +461,18 @@ void free_native_embed_fp8(NativeEmbedFp8State& state) {
     if (state.d_embed_table) {
         int prev = 0;
         cudaGetDevice(&prev);
+#ifdef STRATA_Q4_OPT
+        if (state.device >= 0) tls_cuda_set_device(state.device);
+#else
         if (state.device >= 0) cudaSetDevice(state.device);
+#endif
         cudaFree(state.d_embed_table);
         if (state.d_gamma) cudaFree(state.d_gamma);
+#ifdef STRATA_Q4_OPT
+        tls_cuda_set_device(prev);
+#else
         cudaSetDevice(prev);
+#endif
     }
     state.d_embed_table = nullptr;
     state.d_gamma = nullptr;

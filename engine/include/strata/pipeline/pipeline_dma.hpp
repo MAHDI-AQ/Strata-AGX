@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
+#endif
 #include <stdexcept>
 #include <string>
 
@@ -62,7 +65,11 @@ public:
         }
 
         // 2. Setup Source GPU (Producer)
+#ifdef STRATA_Q4_OPT
+        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device(dev_src));
+#else
         STRATA_CUDA_CHECK(cudaSetDevice(dev_src));
+#endif
         STRATA_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_src_compute, cudaStreamNonBlocking));
         STRATA_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_src_dma_tx, cudaStreamNonBlocking));
         for (int i = 0; i < SLOTS; ++i) {
@@ -72,7 +79,11 @@ public:
         }
 
         // 3. Setup Destination GPU (Consumer)
+#ifdef STRATA_Q4_OPT
+        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device(dev_dst));
+#else
         STRATA_CUDA_CHECK(cudaSetDevice(dev_dst));
+#endif
         STRATA_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_dst_dma_rx, cudaStreamNonBlocking));
         STRATA_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_dst_compute, cudaStreamNonBlocking));
         for (int i = 0; i < SLOTS; ++i) {
@@ -81,46 +92,86 @@ public:
             STRATA_CUDA_CHECK(cudaEventCreateWithFlags(&ev_dst_compute_done[i], cudaEventDisableTiming));
         }
 
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(prev_dev);
+#else
         cudaSetDevice(prev_dev);
+#endif
     }
 
     ~TripleBufferedDMAPipeline() {
         int prev_dev = 0;
         cudaGetDevice(&prev_dev);
 
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(dev_src);
+#else
         cudaSetDevice(dev_src);
+#endif
         cudaDeviceSynchronize();
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(dev_dst);
+#else
         cudaSetDevice(dev_dst);
+#endif
         cudaDeviceSynchronize();
 
         for (int i = 0; i < SLOTS; ++i) {
             if (h_staging[i]) cudaFreeHost(h_staging[i]);
             if (d_src_act[i]) {
+#ifdef STRATA_Q4_OPT
+                strata::core::tls_cuda_set_device(dev_src);
+#else
                 cudaSetDevice(dev_src);
+#endif
                 cudaFree(d_src_act[i]);
             }
             if (d_dst_recv[i]) {
+#ifdef STRATA_Q4_OPT
+                strata::core::tls_cuda_set_device(dev_dst);
+#else
                 cudaSetDevice(dev_dst);
+#endif
                 cudaFree(d_dst_recv[i]);
             }
+#ifdef STRATA_Q4_OPT
+            strata::core::tls_cuda_set_device(dev_src);
+#else
             cudaSetDevice(dev_src);
+#endif
             cudaEventDestroy(ev_src_compute_done[i]);
             cudaEventDestroy(ev_src_d2h_done[i]);
 
+#ifdef STRATA_Q4_OPT
+            strata::core::tls_cuda_set_device(dev_dst);
+#else
             cudaSetDevice(dev_dst);
+#endif
             cudaEventDestroy(ev_dst_h2d_done[i]);
             cudaEventDestroy(ev_dst_compute_done[i]);
         }
 
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(dev_src);
+#else
         cudaSetDevice(dev_src);
+#endif
         cudaStreamDestroy(stream_src_compute);
         cudaStreamDestroy(stream_src_dma_tx);
 
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(dev_dst);
+#else
         cudaSetDevice(dev_dst);
+#endif
         cudaStreamDestroy(stream_dst_dma_rx);
         cudaStreamDestroy(stream_dst_compute);
 
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(prev_dev);
+#else
         cudaSetDevice(prev_dev);
+#endif
     }
 
     /**
@@ -136,7 +187,11 @@ public:
         // -----------------------------------------------------------------
         // Producer GPU (Stage i)
         // -----------------------------------------------------------------
+#ifdef STRATA_Q4_OPT
+        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device(dev_src));
+#else
         STRATA_CUDA_CHECK(cudaSetDevice(dev_src));
+#endif
 
         // Backpressure check: Ensure consumer has completed reading slot s
         // from previous iteration (microbatch >= 3) before overwriting host memory.
@@ -162,7 +217,11 @@ public:
         // -----------------------------------------------------------------
         // Consumer GPU (Stage i + 1)
         // -----------------------------------------------------------------
+#ifdef STRATA_Q4_OPT
+        STRATA_CUDA_CHECK(strata::core::tls_cuda_set_device(dev_dst));
+#else
         STRATA_CUDA_CHECK(cudaSetDevice(dev_dst));
+#endif
 
         // Hardware Copy Engine on consumer GPU waits for producer D2H DMA to land in host RAM
         STRATA_CUDA_CHECK(cudaStreamWaitEvent(stream_dst_dma_rx, ev_src_d2h_done[s], 0));
@@ -182,7 +241,11 @@ public:
         // Consumer SM compute stream waits for H2D DMA to finish before launching kernel
         STRATA_CUDA_CHECK(cudaStreamWaitEvent(stream_dst_compute, ev_dst_h2d_done[s], 0));
 
+#ifdef STRATA_Q4_OPT
+        strata::core::tls_cuda_set_device(prev_dev);
+#else
         cudaSetDevice(prev_dev);
+#endif
     }
 };
 

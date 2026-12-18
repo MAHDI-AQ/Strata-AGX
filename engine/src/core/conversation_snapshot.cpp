@@ -1,5 +1,6 @@
 #include "strata/core/conversation_snapshot.hpp"
 #ifdef STRATA_Q4_OPT
+#include "strata/core/on_device.hpp"
 #include "strata/core/q4_opt.hpp"
 #endif
 #include "strata/kernels/kv_q4.hpp"
@@ -164,9 +165,17 @@ bool park_trace() { static const bool on = std::getenv("STRATA_PARK_TRACE") != n
 void vram_kv_free(VramKvSlot& s) {
     int cur = s.dev;
     (void) cudaGetDevice(&cur);
+#ifdef STRATA_Q4_OPT
+    if (cur != s.dev) (void) tls_cuda_set_device(s.dev);
+#else
     if (cur != s.dev) (void) cudaSetDevice(s.dev);
+#endif
     (void) cudaFree(s.p);
+#ifdef STRATA_Q4_OPT
+    if (cur != s.dev) (void) tls_cuda_set_device(cur);
+#else
     if (cur != s.dev) (void) cudaSetDevice(cur);
+#endif
     (void) cudaGetLastError();
     s.p = nullptr; s.cap = 0;
 }
@@ -321,7 +330,11 @@ struct ScopedCudaDevice {
         }
         prev = cur;
         if (cur != target_dev) {
+#ifdef STRATA_Q4_OPT
+            if (tls_cuda_set_device(target_dev) == cudaSuccess) {
+#else
             if (cudaSetDevice(target_dev) == cudaSuccess) {
+#endif
                 switched = true;
                 if (count_mismatch) note_stage_guard_hit();
             } else {
@@ -331,7 +344,11 @@ struct ScopedCudaDevice {
     }
     ~ScopedCudaDevice() {
         if (switched && prev >= 0) {
+#ifdef STRATA_Q4_OPT
+            if (tls_cuda_set_device(prev) != cudaSuccess) (void) cudaGetLastError();
+#else
             if (cudaSetDevice(prev) != cudaSuccess) (void) cudaGetLastError();
+#endif
         }
     }
     ScopedCudaDevice(const ScopedCudaDevice&) = delete;
@@ -2255,13 +2272,25 @@ bool conversation_park_async_begin(size_t need) {
     }
     if (a.stage != nullptr && ((a.slot == nullptr && a.cap < need) || a.dev != dev)) {
         const int cur = dev;
+#ifdef STRATA_Q4_OPT
+        (void) tls_cuda_set_device(a.dev); (void) cudaFree(a.stage); (void) tls_cuda_set_device(cur);
+#else
         (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaSetDevice(cur);
+#endif
         a.stage = nullptr; a.cap = 0;
     }
     if (a.stream != nullptr && a.dev != dev) {
         const int cur = dev;
+#ifdef STRATA_Q4_OPT
+        (void) tls_cuda_set_device(a.dev); (void) cudaStreamDestroy(a.stream);
+#else
         (void) cudaSetDevice(a.dev); (void) cudaStreamDestroy(a.stream);
+#endif
+#ifdef STRATA_Q4_OPT
+        (void) cudaFreeHost(a.host[0]); (void) cudaFreeHost(a.host[1]); (void) tls_cuda_set_device(cur);
+#else
         (void) cudaFreeHost(a.host[0]); (void) cudaFreeHost(a.host[1]); (void) cudaSetDevice(cur);
+#endif
         a.stream = nullptr; a.host[0] = a.host[1] = nullptr;
     }
     a.dev = dev;
@@ -2334,7 +2363,11 @@ bool conversation_park_async_launch(std::string& error) {
     // two pinned pieces in turn: the next piece's DMA runs while this one is copied into its segment
     a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev] {
         conversation_detail::background_thread_placement();
+#ifdef STRATA_Q4_OPT
+        (void) tls_cuda_set_device(dev);
+#else
         (void) cudaSetDevice(dev);
+#endif
         cudaEvent_t done[2] = {nullptr, nullptr};
         cudaError_t e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
         if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
@@ -2387,9 +2420,17 @@ size_t conversation_park_vram_release_all() {
     if (a.stage != nullptr && !a.active) {
         int cur = a.dev;
         (void) cudaGetDevice(&cur);
+#ifdef STRATA_Q4_OPT
+        if (cur != a.dev) (void) tls_cuda_set_device(a.dev);
+#else
         if (cur != a.dev) (void) cudaSetDevice(a.dev);
+#endif
         (void) cudaFree(a.stage);
+#ifdef STRATA_Q4_OPT
+        if (cur != a.dev) (void) tls_cuda_set_device(cur);
+#else
         if (cur != a.dev) (void) cudaSetDevice(cur);
+#endif
         (void) cudaGetLastError();
         freed += a.cap;
         a.stage = nullptr; a.cap = 0;
