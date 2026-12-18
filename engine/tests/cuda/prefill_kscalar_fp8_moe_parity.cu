@@ -1843,6 +1843,8 @@ void run_pair_e2e_iq1m(const PairCase& pc, int T, int n_expert, int blob_shift, 
     set_env_var("STRATA_QWEN4_PF_F16A_FAST", "0");
 }
 
+__global__ void probe_compiled_arch_kernel() {}
+
 int main(int argc, char** argv) {
 #if !defined(STRATA_Q4_OPT)
     std::printf("prefill_kscalar_fp8_moe_parity: built without STRATA_Q4_OPT -> skip (77)\n");
@@ -1896,11 +1898,15 @@ int main(int argc, char** argv) {
         std::printf("prefill_kscalar_fp8_moe_parity: sm_%d%d < sm_80 -> skip (77)\n", maj, min);
         return 77;
     }
-    std::printf("prefill_kscalar_fp8_moe_parity: running on dev=%d sm_%d%d (N=%d FF=%d K=%d smoke=%d nt256=%d)\n",
-                dev, maj, min, N, FF, K, (int) sanitizer_smoke, (int) nt256_kq_only);
+    cudaFuncAttributes pfa{};
+    const int bin_cc = (cudaFuncGetAttributes(&pfa, probe_compiled_arch_kernel) == cudaSuccess && pfa.binaryVersion > 0)
+                           ? pfa.binaryVersion : cc;
+    const int eff_cc = std::min(cc, bin_cc);
+    std::printf("prefill_kscalar_fp8_moe_parity: running on dev=%d sm_%d%d bin_sm_%d (eff=%d N=%d FF=%d K=%d smoke=%d nt256=%d)\n",
+                dev, maj, min, bin_cc, eff_cc, N, FF, K, (int) sanitizer_smoke, (int) nt256_kq_only);
     if (nt256_kq_only) {
         std::mt19937 rng_nt(20261218u);
-        return run_nt256_kq_small_t_regression(cc, rng_nt);
+        return run_nt256_kq_small_t_regression(eff_cc, rng_nt);
     }
 
     const PairCase pairs[] = {
@@ -1998,7 +2004,27 @@ int main(int argc, char** argv) {
         return 0;
     };
     if (check_gate_contract("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC") != 0) return 1;
-    if (cc >= 89 && check_gate_contract("STRATA_QWEN4_PF_MOE_KSCALAR_FP8") != 0) return 1;
+    if (eff_cc >= 89) {
+        if (check_gate_contract("STRATA_QWEN4_PF_MOE_KSCALAR_FP8") != 0) return 1;
+    } else {
+        set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_I8TC", "0");
+        set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_TR128", "0");
+        set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", "1");
+        if (fused::native_supported((int) QType::Q2_K, (int) QType::Q2_K) ||
+            fused::native_supported((int) QType::Q3_K, (int) QType::Q3_K)) {
+            std::fprintf(stderr, "FAIL: sm_%d binary unexpectedly enabled KSCALAR_FP8\n", bin_cc);
+            return 1;
+        }
+        set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_FP8", "0");
+        set_env_var("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "1");
+        if (fused::native_supported((int) QType::IQ1_M, (int) QType::IQ2_XXS) ||
+            fused::native_supported((int) QType::IQ1_M, (int) QType::IQ3_XXS)) {
+            std::fprintf(stderr, "FAIL: sm_%d binary unexpectedly enabled IQ1M_FUSED\n", bin_cc);
+            return 1;
+        }
+        set_env_var("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "0");
+        std::printf("  [PASS] bin_sm_%d safely refused sm_89+ KSCALAR_FP8 and IQ1M_FUSED dispatch\n", bin_cc);
+    }
 
     std::mt19937 rng(20261217u);
 
@@ -2017,7 +2043,7 @@ int main(int argc, char** argv) {
         }
         run_pair_e2e_i8tc({QType::Q2_K, QType::Q2_K, "Q2_K / Q2_K"}, 65, 8, 2, false, true, rng);
         run_midlayer_tail_group_regression({QType::Q4_K, QType::Q5_K, "Q4_K / Q5_K"}, false, rng);
-        if (cc >= 89) {
+        if (eff_cc >= 89) {
             for (const auto& pc : smoke_pairs) {
                 run_pair_e2e(pc, 129, 12, 6, false, rng);
                 run_pair_e2e(pc, 257, 12, 14, false, rng);
@@ -2040,7 +2066,7 @@ int main(int argc, char** argv) {
         run_midlayer_tail_group_regression({QType::Q4_K, QType::Q5_K, "Q4_K / Q5_K"}, false, rng);
         run_midlayer_tail_group_regression({QType::Q5_K, QType::Q5_K, "Q5_K / Q5_K"}, false, rng);
 
-        if (cc >= 89) {
+        if (eff_cc >= 89) {
             // Gate 3 (sm_89+): Legacy FP8 E4M3 odd-block unit checks + E2E parity + sync==async check
             run_odd_block_unit_checks(rng);
             for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
@@ -2130,8 +2156,8 @@ int main(int argc, char** argv) {
         set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T", nullptr);
         set_env_var("STRATA_QWEN4_PF_MOE_KSCALAR_TR128", "0");
 
-        if (cc >= 89) {
-            set_env_var("STRATA_QWEN4_PF_F16A_FAST", "2");
+        if (eff_cc >= 89) {
+            set_env_var("STRATA_QWEN4_PF_F16A_FAST", "0");
             set_env_var("STRATA_QWEN4_PF_MOE_IQ1M_FUSED", "0");
             if (fused::native_supported((int) QType::IQ1_M, (int) QType::IQ2_XXS) ||
                 fused::native_supported((int) QType::IQ1_M, (int) QType::IQ3_XXS)) {
@@ -2167,7 +2193,7 @@ int main(int argc, char** argv) {
             run_pair_e2e_tr128({QType::Q2_0, QType::Q4_K, "Q2_0 / Q4_K"}, 129, 10, 14, false, 0, true, true, rng4);
             run_pair_e2e_tr128({QType::Q5_K, QType::Q2_K, "Q5_K / Q2_K"}, 131, 10, 2, false, 0, true, false, rng4);
             run_blk32_blk64_cache_switch_test(rng4);
-            if (cc >= 89) {
+            if (eff_cc >= 89) {
                 run_pair_e2e_iq1m({QType::IQ1_M, QType::IQ2_XXS, "IQ1_M / IQ2_XXS"}, 257, 10, 6, -1.0f, false, rng4);
                 run_pair_e2e_iq1m({QType::IQ1_M, QType::IQ2_XXS, "IQ1_M / IQ2_XXS"}, 257, 8, 2, 1.5e-4f, true, rng4);
             }
@@ -2194,7 +2220,7 @@ int main(int argc, char** argv) {
             run_blk32_blk64_cache_switch_test(rng4);
 
             // Gate 4C (sm_89+): IQ1_M fused gate/up + d = 1.5e-4f underflow canary
-            if (cc >= 89) {
+            if (eff_cc >= 89) {
                 run_pair_e2e_iq1m({QType::IQ1_M, QType::IQ2_XXS, "IQ1_M / IQ2_XXS"}, 256, 12, 2, -1.0f, false, rng4);
                 run_pair_e2e_iq1m({QType::IQ1_M, QType::IQ2_XXS, "IQ1_M / IQ2_XXS"}, 300, 14, 6, -1.0f, false, rng4);
                 run_pair_e2e_iq1m({QType::IQ1_M, QType::IQ3_XXS, "IQ1_M / IQ3_XXS"}, 512, 14, 14, -1.0f, false, rng4);
@@ -2224,7 +2250,7 @@ int main(int argc, char** argv) {
             check_preempt_bitwise_tr128({QType::Q2_K, QType::Q2_K, "Q2_K / Q2_K"}, 129);
             check_preempt_bitwise_tr128({QType::Q2_0, QType::Q4_K, "Q2_0 / Q4_K"}, 257);
             check_preempt_bitwise_tr128({QType::Q3_K, QType::Q3_K, "Q3_K / Q3_K"}, 129);
-            if (cc >= 89) {
+            if (eff_cc >= 89) {
                 for (const PairCase& pc : {PairCase{QType::IQ1_M, QType::IQ2_XXS, "IQ1_M / IQ2_XXS"},
                                            PairCase{QType::IQ1_M, QType::IQ3_XXS, "IQ1_M / IQ3_XXS"}}) {
                     std::vector<float> out_p, out_np;
