@@ -425,7 +425,9 @@ void note_stage_guard_hit() noexcept {
 }
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-bool query_ptr_attrs(const void* p, int& out_dev, cudaMemoryType& out_type) noexcept {
+bool query_ptr_attrs(const void* p, int& out_dev, cudaMemoryType& out_type,
+                     void** out_host_ptr = nullptr) noexcept {
+    if (out_host_ptr) *out_host_ptr = nullptr;
     if (p == nullptr) return false;
     cudaPointerAttributes at{};
     if (cudaPointerGetAttributes(&at, p) != cudaSuccess) {
@@ -434,6 +436,7 @@ bool query_ptr_attrs(const void* p, int& out_dev, cudaMemoryType& out_type) noex
     }
     out_dev = at.device;
     out_type = at.type;
+    if (out_host_ptr) *out_host_ptr = at.hostPointer;
     return true;
 }
 
@@ -534,6 +537,30 @@ const uint8_t* host_pool_origin(const QsaState& st) noexcept {
     if (st.kv_q4) return reinterpret_cast<const uint8_t*>(st.host.k_q4);
     if (st.kv_int8) return reinterpret_cast<const uint8_t*>(st.host.k_q);
     return reinterpret_cast<const uint8_t*>(st.host.k_pool);
+}
+
+// Translate a device-mapped host alias (from pools(st)[0..3], carved from st.host_device_base)
+// back to its CPU virtual address (st.host_cpu_base + offset).  On WSL2/WDDM (/dev/dxg) with
+// cudaHostRegister (and in distinct-alias test fixtures), st.host_device_base != st.host_cpu_base
+// and the device alias is not mapped in CPU virtual address space: dereferencing it directly with
+// std::memcpy triggers SIGSEGV.  Returns nullptr when st is not host-backed, part >= 4, the CPU
+// mapping bounds are unavailable, or [pool_ptr + at, pool_ptr + at + n) falls outside the allocation.
+uint8_t* resolve_host_cpu_ptr(const QsaState& st, size_t part, const void* pool_ptr,
+                              size_t at, size_t n) noexcept {
+    if (part >= 4 || st.kv_mode == 0 || !st.host.present() || pool_ptr == nullptr) return nullptr;
+    uint8_t* const cpu_base = st.host_cpu_base != nullptr ? st.host_cpu_base : st.host_base;
+    const uint8_t* const dev_base = st.host_device_base != nullptr ? st.host_device_base : host_pool_origin(st);
+    const size_t alloc_bytes = st.host_allocation_bytes > 0 ? st.host_allocation_bytes
+                                                            : static_cast<size_t>(st.host_bytes);
+    if (cpu_base == nullptr || dev_base == nullptr || alloc_bytes == 0) return nullptr;
+    const uintptr_t alias = reinterpret_cast<uintptr_t>(pool_ptr);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(dev_base);
+    if (alias < base) return nullptr;
+    const size_t pool_off = static_cast<size_t>(alias - base);
+    if (pool_off > alloc_bytes || at > alloc_bytes - pool_off || n > alloc_bytes - pool_off - at) {
+        return nullptr;
+    }
+    return cpu_base + pool_off + at;
 }
 
 bool valid_device_source(const QsaState& st, const ModelGeometry& g, const Layout& l,
@@ -1377,33 +1404,32 @@ bool host_staged_fallback_copy(uint8_t* dst, const QsaState& st, size_t part, co
     const uint8_t* src = static_cast<const uint8_t*>(part_base) + at;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     if (conversation_detail::test_copy_fail_at() <= 0) {
-        // 1. Pinned host pool (kv_mode != 0 && st.host.present()): copy directly from st.host_base on CPU.
-        if (part < 4 && st.kv_mode != 0 && st.host.present() && st.host_base != nullptr) {
-            const uint8_t* origin = host_pool_origin(st);
-            if (origin != nullptr && static_cast<const uint8_t*>(part_base) >= origin) {
-                const size_t pool_off = (size_t) (static_cast<const uint8_t*>(part_base) - origin);
-                if (pool_off <= st.host_bytes && at <= st.host_bytes - pool_off &&
-                    n <= st.host_bytes - pool_off - at) {
-                    const uint8_t* hsrc = st.host_base + pool_off + at;
-                    constexpr size_t kSlice = (size_t) 1 << 20;
-                    for (size_t off = 0; off < n; off += kSlice) {
-                        const size_t chunk = std::min(kSlice, n - off);
-                        std::memcpy(dst + off, hsrc + off, chunk);
-                        progress_beat();
-                    }
-                    return true;
-                }
+        // 1. Pinned host pool (kv_mode != 0 && st.host.present()): translate device alias to CPU mapping.
+        if (const uint8_t* hsrc = resolve_host_cpu_ptr(st, part, part_base, at, n)) {
+            constexpr size_t kSlice = (size_t) 1 << 20;
+            for (size_t off = 0; off < n; off += kSlice) {
+                const size_t chunk = std::min(kSlice, n - off);
+                std::memcpy(dst + off, hsrc + off, chunk);
+                progress_beat();
             }
+            return true;
         }
         // 2. Inspect actual pointer residency: handles cross-device VRAM (non-P2P) and UVA/unregistered host buffers.
         int src_dev = -1;
         cudaMemoryType src_ty = cudaMemoryTypeUnregistered;
-        if (query_ptr_attrs(src, src_dev, src_ty)) {
-            if (src_ty == cudaMemoryTypeHost || src_ty == cudaMemoryTypeUnregistered) {
+        void* src_host_ptr = nullptr;
+        if (query_ptr_attrs(src, src_dev, src_ty, &src_host_ptr)) {
+            const uint8_t* cpu_src = nullptr;
+            if (src_ty == cudaMemoryTypeHost) {
+                cpu_src = static_cast<const uint8_t*>(src_host_ptr);
+            } else if (src_ty == cudaMemoryTypeUnregistered) {
+                cpu_src = src;
+            }
+            if (cpu_src != nullptr) {
                 constexpr size_t kSlice = (size_t) 1 << 20;
                 for (size_t off = 0; off < n; off += kSlice) {
                     const size_t chunk = std::min(kSlice, n - off);
-                    std::memcpy(dst + off, src + off, chunk);
+                    std::memcpy(dst + off, cpu_src + off, chunk);
                     progress_beat();
                 }
                 return true;
@@ -1874,7 +1900,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     int ring_dev = expected_dev;
     if (use_kv_ring && !stage_or_ring_enabled) (void) cudaGetDevice(&ring_dev);
     conversation_detail::DmaRingBatch ring_batch(ring_dev, bounce_slot);
-    const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
+    const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0 && st.host.present() &&
+                           conversation_detail::test_copy_fail_at() <= 0;
     std::vector<HostCopySpan> host_spans;
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
@@ -1889,7 +1916,10 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
 #ifdef STRATA_Q4_OPT
         if (unchanged_tokens == 0 && dst[i]->has_shared_prefix()) dst[i]->clear_shared_prefix();
 #endif
-        if (fast_host && i < 4) {
+        const uint8_t* const fast_host_src = (fast_host && i < 4 && sizes[i] > keep)
+            ? resolve_host_cpu_ptr(st, i, src[i], keep, sizes[i] - keep)
+            : nullptr;
+        if (fast_host && i < 4 && (sizes[i] == keep || fast_host_src != nullptr)) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
             const bool trace = park_trace_on();
             const auto t1 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1900,7 +1930,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
             }
             if (sizes[i] > keep && !dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({p, static_cast<const uint8_t*>(src[i]) + at, n});
+                    host_spans.push_back({p, fast_host_src + (at - keep), n});
                     return true;
                 })) return false;
             if (reused_bytes) *reused_bytes += keep;
@@ -2711,30 +2741,39 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         return refresh_residency(st, g, upto, error);
     }
     const bool dst_is_host = (st.kv_mode != 0 && st.host.present() && conversation_detail::test_copy_fail_at() <= 0);
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    std::array<uint8_t*, 4> host_dst{};
+    bool all_host_cpu_mapped = dst_is_host;
+    for (size_t i = 0; i < 4; ++i) {
+        if (sizes[i] == 0) continue;
+        host_dst[i] = dst_is_host ? resolve_host_cpu_ptr(st, i, dst[i], 0, sizes[i]) : nullptr;
+        if (host_dst[i] == nullptr) all_host_cpu_mapped = false;
+    }
+    if (park_host_memcpy_on() && all_host_cpu_mapped) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
-            if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
+            if (sizes[i] > 0 && !host_dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                    host_spans.push_back({host_dst[i] + at, p, n});
                     return true;
                 })) return false;
         }
         parallel_host_memcpy(host_spans);
-        if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+        if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
         return refresh_residency(st, g, upto, error);
     }
-    for (size_t i = 0; i < src.size(); ++i)
-        if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                if (dst_is_host && i < 4 && dst[i] != nullptr && p != nullptr) {
-                    if (n) std::memcpy(static_cast<uint8_t*>(dst[i]) + at, p, n);
+    for (size_t i = 0; i < src.size(); ++i) {
+        uint8_t* const cpu_dst = (i < 4) ? host_dst[i] : nullptr;
+        if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                if (cpu_dst != nullptr && p != nullptr) {
+                    if (n) std::memcpy(cpu_dst + at, p, n);
                     progress_beat();
                     return true;
                 }
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    }
     return refresh_residency(st, g, upto, error);
 }
 
@@ -2862,12 +2901,19 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         return refresh_residency(st, g, upto, error);
     }
     const bool dst_is_host = (st.kv_mode != 0 && st.host.present() && conversation_detail::test_copy_fail_at() <= 0);
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    std::array<uint8_t*, 4> host_dst{};
+    bool all_host_cpu_mapped = dst_is_host;
+    for (size_t i = 0; i < 4; ++i) {
+        if (sizes[i] == 0) continue;
+        host_dst[i] = dst_is_host ? resolve_host_cpu_ptr(st, i, dst[i], 0, sizes[i]) : nullptr;
+        if (host_dst[i] == nullptr) all_host_cpu_mapped = false;
+    }
+    if (park_host_memcpy_on() && all_host_cpu_mapped) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
-            if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            if (sizes[i] > 0 && !host_dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
             if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
+                    host_spans.push_back({host_dst[i] + at, p, n});
                     return true;
                 })) return false;
         }
@@ -2877,15 +2923,17 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
             })) return false;
         return refresh_residency(st, g, upto, error);
     }
-    for (size_t i = 0; i < src.size(); ++i)
+    for (size_t i = 0; i < src.size(); ++i) {
+        uint8_t* const cpu_dst = (i < 4) ? host_dst[i] : nullptr;
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
-                if (dst_is_host && i < 4 && dst[i] != nullptr && p != nullptr) {
-                    if (n) std::memcpy(static_cast<uint8_t*>(dst[i]) + at, p, n);
+                if (cpu_dst != nullptr && p != nullptr) {
+                    if (n) std::memcpy(cpu_dst + at, p, n);
                     progress_beat();
                     return true;
                 }
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    }
     return refresh_residency(st, g, upto, error);
 }
 
@@ -4408,12 +4456,17 @@ bool conversation_stream_hydrate_v2_to_sessions(
         }
         const bool dst_is_host = (qst->kv_mode != 0 && qst->host.present() && part < 4u);
         if (dst_is_host) {
-            std::memcpy(static_cast<uint8_t*>(dsts[part]) + logical_off, slab_ptr, len);
-            return true;
+            if (uint8_t* const host_dst = resolve_host_cpu_ptr(
+                    *qst, part, dsts[part], static_cast<size_t>(logical_off), len)) {
+                if (len > 0) std::memcpy(host_dst, slab_ptr, len);
+                return true;
+            }
         }
         ScopedCudaDevice on(gctx[s].dev, false);
         const cudaError_t ce = cudaMemcpyAsync(static_cast<uint8_t*>(dsts[part]) + logical_off,
-                                               slab_ptr, len, cudaMemcpyHostToDevice, gctx[s].restore_stream);
+                                               slab_ptr, len,
+                                               dst_is_host ? cudaMemcpyDefault : cudaMemcpyHostToDevice,
+                                               gctx[s].restore_stream);
         if (ce != cudaSuccess) {
             err = std::string("stream hydrate gpu: contiguous H2D failed: ") + cudaGetErrorString(ce);
             return false;

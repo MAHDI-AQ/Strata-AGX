@@ -1248,6 +1248,14 @@ public:
         bytes_ -= ptr->bytes();
         erase(index);
         ptr->wait_io_idle(true);
+        if (ptr.use_count() > 1) {
+            // Another owner (e.g. queued NVMe write job or shared-prefix child) still holds a
+            // shared_ptr to *ptr: clone instead of moving out from under concurrent readers.
+            SavedConversation out = *ptr;
+            out.io_guard.reset();
+            for (auto& stg : out.stage_images) stg.io_guard.reset();
+            return out;
+        }
         SavedConversation out = std::move(*ptr);
         return out;
     }

@@ -435,6 +435,20 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # prompt path borrows are served from RAM (the file source reads none of them).  The device calls are
     # wrapped - conversation_transfer_test's pattern - and `pin = false` keeps the copy pageable, so this
     # runs on a CPU-only PC.
+    if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/host_alias_kv_restore_test.cpp")
+      add_executable(host_alias_kv_restore_test tests/core/host_alias_kv_restore_test.cpp)
+      target_link_options(host_alias_kv_restore_test PRIVATE
+        -Wl,--wrap=cudaMemcpy -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize
+        -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice -Wl,--wrap=cudaStreamCreateWithFlags
+        -Wl,--wrap=cudaDeviceSynchronize -Wl,--wrap=cudaGetLastError -Wl,--wrap=cudaPeekAtLastError
+        -Wl,--wrap=cudaPointerGetAttributes)
+      target_link_libraries(host_alias_kv_restore_test PRIVATE strata_engine)
+      add_test(NAME host_alias_kv_restore_test COMMAND host_alias_kv_restore_test)
+      set_tests_properties(host_alias_kv_restore_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
+      add_test(NAME host_alias_kv_restore_test_park_memcpy COMMAND host_alias_kv_restore_test)
+      set_tests_properties(host_alias_kv_restore_test_park_memcpy PROPERTIES
+        ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;STRATA_PARK_HOST_MEMCPY=1" TIMEOUT 60)
+    endif()
     if(NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       add_executable(split_lend_complement_test tests/core/split_lend_complement_test.cpp)
       target_link_libraries(split_lend_complement_test PRIVATE strata_engine)
