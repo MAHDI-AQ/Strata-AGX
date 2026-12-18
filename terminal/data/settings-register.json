@@ -78017,6 +78017,12 @@
      "line": 6375,
      "backend": "cuda",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 3278,
+     "backend": "cuda",
+     "fn": "env_exactly_1"
     }
    ],
    "parse": "flag",
@@ -78035,7 +78041,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_89+, default=0): =1 enables fused FP8 E4M3 Tensor Core MoE prefill for IQ1_M gate/up weights (e.g. blk.1 on IQ3_XXS models) under STRATA_QWEN4_PF_F16A_FAST=2 at T >= 256, unpacking shifted ternary grid values * (2*sc+1)*0.125 in E4M3 normal range and applying the FP16 super-scale d on the FP32 MMA accumulator to prevent E4M3 subnormal underflow.",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_89+, default=0): =1 enables standalone fused FP8 E4M3 Tensor Core MoE prefill for IQ1_M gate/up with iq_down_format down weights (e.g. blk.1 on IQ3_XXS) at T >= 256 (allocating full FP16 H in moe_bufs and falling back cleanly if scratch is undersized), unpacking shifted ternary grid values * (2*sc+1)*0.125 in E4M3 normal range and applying the FP16 super-scale d on the FP32 MMA accumulator to prevent E4M3 subnormal underflow.",
    "retire_after": "",
    "retired_in": ""
   },
