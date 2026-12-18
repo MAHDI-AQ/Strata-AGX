@@ -2776,6 +2776,153 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
         if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
     }
 }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Opt-in low-register 0-ULP Q8_0 hyper-connection down kernel (STRATA_GR_DOWN_LOWREG=1):
+// Stages xs[T][Q8_KC] in 2-token waves BEFORE loading Q8_0 row weights so staging live ranges
+// (rr[2], bb[2], gwk[2], g) die before q/dq are born, then software-pipelines row loads after
+// __syncthreads() (unrolled by 2 for 100% compile-time register indexing, zero local memory).
+// Drops T=8 RPW=4 from REG=216 (1 CTA/SM, 16.7% occ) to REG<=128 (2 CTAs/SM, 33.3% occ)
+// with STACK:0 LOCAL:0 on sm_86 and sm_89 and bit-exact 0-ULP parity vs gr_down_q8_fast_kernel.
+template <int T, int RPW = Q8_RPW>
+__global__ void __launch_bounds__(THREADS, 2)
+gr_down_q8_lowreg_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+    constexpr int P = pow2_ceil(T);
+    constexpr int RG_ = LR / (WARPS * RPW);
+    __shared__ __align__(16) float xs[T][Q8_KC];
+    __shared__ float red[WARPS][T];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
+    const bool inj = rg == RG_;
+    const bool inj_bf16 = inj && m.a[0].q8_inject == nullptr;
+    const int nrows = inj ? (((m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr) && warp < HC) ? 1 : 0) : RPW;
+    const int row0 = inj ? warp : (rg * WARPS + warp) * RPW;
+    const uint8_t* wb = inj ? m.a[0].q8_inject : m.a[0].q8_down;
+    const int sub = lane & 7, bl = lane >> 3;
+    const int tk = tsum_token<P>(lane);
+    const bool owner = lane == tsum_lane<P>(tk) && tk < T;
+
+    // Phase 1: 2-token streaming PFS staging before weight loads (disjoint register live ranges).
+    {
+        float ssp[P];
+#pragma unroll
+        for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
+        static_assert(Q8_KC / 4 <= THREADS, "one staging chunk a thread");
+        if (t < Q8_KC / 4) {
+            const int col = kc * Q8_KC + 4 * t;
+            const float4 g = __ldg(reinterpret_cast<const float4*>(m.a[0].w_norm + col));
+#pragma unroll
+            for (int k0 = 0; k0 < T; k0 += 2) {
+                float4 rr[2], bb[2];
+                float gwk[2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int k = k0 + j;
+                    if (k < T) {
+                        const FusedGrArgs& a = m.a[k];
+                        rr[j] = *reinterpret_cast<const float4*>(a.R + col);
+                        gwk[j] = 0.0f;
+                        if (a.apply) {
+                            bb[j] = *reinterpret_cast<const float4*>(a.bo_prev + (col - c * N));
+                            gwk[j] = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int k = k0 + j;
+                    if (k < T) {
+                        float4 r = rr[j];
+                        if (m.a[k].apply) {
+                            const float4 b = bb[j];
+                            r.x = fmaf(b.x, gwk[j], r.x); r.y = fmaf(b.y, gwk[j], r.y);
+                            r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
+                        }
+                        if (rg == 0) {
+#if STRATA_GR_FAST_SSP_LOCKED
+                            ssp[k] = gr_ssp4_locked(r);
+#else
+                            if constexpr (T == 1) ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, __fmul_rn(r.x, r.x))));
+                            else ssp[k] = gr_ssp4_locked(r);
+#endif
+                        }
+                        *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+                    }
+                }
+            }
+        }
+        if (rg == 0) {
+            const float v = tsum<P>(ssp, lane);
+            if (owner) red[warp][tk] = v;
+        }
+    }
+    __syncthreads();
+    if (rg == 0 && t < T) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += red[w][t];
+        ssg[t * Q8_NKC + kc] = s;
+    }
+    if (nrows == 0) return;
+
+    // Phase 2: Software-pipelined Q8_0 row loads (compile-time ping-pong q0/q1, zero local memory).
+    auto load_row_q8 = [&](int r_idx, uint32_t* qr, float* dqr) {
+        const uint8_t* row = wb + (size_t) (row0 + r_idx) * (D / 32) * Q8B + (size_t) kc * (Q8_KC / 32) * Q8B;
+#pragma unroll
+        for (int s = 0; s < Q8_SPB; ++s) {
+            const uint8_t* blk = row + (4 * s + bl) * Q8B;
+            dqr[s] = q8_half(q8_ld16(blk));
+            qr[s] = q8_ld16(blk + 2 + 4 * sub) | (q8_ld16(blk + 4 + 4 * sub) << 16);
+        }
+    };
+
+    auto compute_row = [&](int r_idx, const uint32_t* qr, const float* dqr) {
+        float acc[P];
+#pragma unroll
+        for (int k = 0; k < P; ++k) acc[k] = 0.0f;
+#pragma unroll
+        for (int s = 0; s < Q8_SPB; ++s) {
+            const int v = 32 * (4 * s + bl) + 4 * sub;
+            float4 w;
+            if (inj_bf16) {
+                const uint2 b = *reinterpret_cast<const uint2*>(m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
+                w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
+                                __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
+            } else {
+                w = q8_four(qr[s], dqr[s]);
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
+                acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
+                acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+            }
+        }
+        const int prow = inj ? LR + warp : row0 + r_idx;
+        const float v = tsum<P>(acc, lane);
+        if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
+    };
+
+    if constexpr (RPW == 1) {
+        uint32_t q0[Q8_SPB];
+        float dq0[Q8_SPB];
+        if (!inj_bf16) load_row_q8(0, q0, dq0);
+        compute_row(0, q0, dq0);
+    } else {
+        uint32_t q0[Q8_SPB], q1[Q8_SPB];
+        float dq0[Q8_SPB], dq1[Q8_SPB];
+        if (!inj_bf16) load_row_q8(0, q0, dq0);
+#pragma unroll 1
+        for (int r = 0; r < RPW; r += 2) {
+            if (r >= nrows) break;
+            const bool has_r1 = (r + 1) < nrows;
+            if (!inj_bf16 && has_r1) load_row_q8(r + 1, q1, dq1);
+            compute_row(r, q0, dq0);
+            if (!has_r1) break;
+            if (!inj_bf16 && (r + 2) < nrows) load_row_q8(r + 2, q0, dq0);
+            compute_row(r + 1, q1, dq1);
+        }
+    }
+}
+#endif
 
 #if !defined(__HIPCC__)
 // Opt-in zero-spill 0-ULP Q8_0 down kernel (STRATA_GR_DOWN_NOSPILL=1):
@@ -6069,6 +6216,15 @@ static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cuda
         const int x = std::atoi(v);
         return (x == 1 || x == 2) ? x : 4;
     }();
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (strata::core::gr_down_lowreg_enabled()) {
+        const int rpw = (rpw_env > 0) ? rpw_env : (T == 1 ? 1 : 4);
+        if (rpw == 2) gr_down_q8_lowreg_kernel<T, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        else if (rpw == 1) gr_down_q8_lowreg_kernel<T, 1><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        else gr_down_q8_lowreg_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        return;
+    }
+#endif
 #if !defined(__HIPCC__)
     static const bool nospill_env = [] {
         const char* v = std::getenv("STRATA_GR_DOWN_NOSPILL");
