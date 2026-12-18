@@ -66,20 +66,20 @@ inline size_t mismatch_i32_avx2(const int32_t* a, const int32_t* b, size_t n) no
         const __m256i all = _mm256_and_si256(_mm256_and_si256(c0, c1), _mm256_and_si256(c2, c3));
         if (_mm256_movemask_epi8(all) != -1) {
             const uint32_t m0 = static_cast<uint32_t>(~_mm256_movemask_epi8(c0));
-            if (m0 != 0) return i + (static_cast<unsigned>(__builtin_ctz(m0)) >> 2);
+            if (m0 != 0) return i + (ctz32(m0) >> 2);
             const uint32_t m1 = static_cast<uint32_t>(~_mm256_movemask_epi8(c1));
-            if (m1 != 0) return i + 8 + (static_cast<unsigned>(__builtin_ctz(m1)) >> 2);
+            if (m1 != 0) return i + 8 + (ctz32(m1) >> 2);
             const uint32_t m2 = static_cast<uint32_t>(~_mm256_movemask_epi8(c2));
-            if (m2 != 0) return i + 16 + (static_cast<unsigned>(__builtin_ctz(m2)) >> 2);
+            if (m2 != 0) return i + 16 + (ctz32(m2) >> 2);
             const uint32_t m3 = static_cast<uint32_t>(~_mm256_movemask_epi8(c3));
-            return i + 24 + (static_cast<unsigned>(__builtin_ctz(m3)) >> 2);
+            return i + 24 + (ctz32(m3) >> 2);
         }
     }
     for (; i + 8 <= n; i += 8) {
         const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
         const __m256i bv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
         const uint32_t diff = static_cast<uint32_t>(~_mm256_movemask_epi8(_mm256_cmpeq_epi32(av, bv)));
-        if (diff != 0) return i + (static_cast<unsigned>(__builtin_ctz(diff)) >> 2);
+        if (diff != 0) return i + (ctz32(diff) >> 2);
     }
     for (; i < n; ++i) {
         if (a[i] != b[i]) return i;
@@ -104,9 +104,9 @@ inline size_t mismatch_i32_i64_avx2(const int32_t* a, const int64_t* b, size_t n
         const __m256i both = _mm256_and_si256(c0, c1);
         if (_mm256_movemask_epi8(both) != -1) {
             const uint32_t m0 = static_cast<uint32_t>(~_mm256_movemask_epi8(c0));
-            if (m0 != 0) return i + (static_cast<unsigned>(__builtin_ctz(m0)) >> 3);
+            if (m0 != 0) return i + (ctz32(m0) >> 3);
             const uint32_t m1 = static_cast<uint32_t>(~_mm256_movemask_epi8(c1));
-            return i + 4 + (static_cast<unsigned>(__builtin_ctz(m1)) >> 3);
+            return i + 4 + (ctz32(m1) >> 3);
         }
     }
     for (; i < n; ++i) {

@@ -170,11 +170,21 @@ public:
         work_cv_.notify_all();
         done_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
-        std::lock_guard<std::mutex> lk(mu_);
-        running_ = false;
-        inflight_parks_.clear();
-        ready_parks_.clear();
-        free_queue_.clear();
+        std::deque<CompletedPark> rem_ready;
+        std::deque<std::shared_ptr<SavedConversation>> rem_drops;
+        std::deque<PendingJob> rem_jobs;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            running_ = false;
+            inflight_parks_.clear();
+            inflight_by_key_.clear();
+            rem_jobs.swap(jobs_);
+            rem_ready.swap(ready_parks_);
+            rem_drops.swap(free_queue_);
+        }
+        rem_jobs.clear();
+        rem_ready.clear();
+        rem_drops.clear();
     }
 
     bool running() const noexcept {

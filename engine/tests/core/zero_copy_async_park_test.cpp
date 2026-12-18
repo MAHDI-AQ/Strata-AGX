@@ -274,6 +274,87 @@ int main() {
     test_multithread_shared_ckpt_stress();
     test_async_park_worker_read_through_and_async_evict();
     test_prealloc_base_dedup_and_turn_k_keep_policy();
+
+    // Regression 1: prepare_base_dedup_reuse respects true idx_block != page_size (no suffix over-attach)
+    // and skips ck.pooled attachment when idx_block is unverified (0).
+    {
+        auto base = std::make_shared<SavedConversation>();
+        base->live.ids.resize(256, 7);
+        ConversationKv bkv;
+        bkv.cells = 256;
+        bkv.page_size = 16;
+        bkv.idx_dim = 4;
+        bkv.pooled_rows = 4;  // idx_block = 64 -> 256 / 64 = 4 rows (page_size=16 != idx_block=64!)
+        bkv.k.resize(256 * 16);
+        bkv.v.resize(256 * 16);
+        bkv.pooled.resize(4 * 32);
+        base->kv.push_back(std::move(bkv));
+
+        std::vector<int32_t> child_ids(320, 7);
+        int64_t whole_no_idx = 0;
+        auto r0 = ConversationCache::prepare_base_dedup_reuse(base, child_ids, whole_no_idx, 0);
+        check(whole_no_idx == 256, "base_dedup without idx_block aligns to page_size");
+        check(r0.kv.size() == 1 && r0.kv[0].k.shared_prefix_bytes() == 256 * 16, "k prefix attached");
+        check(r0.kv[0].pooled.shared_prefix_bytes() == 0, "unverified idx_block=0 skips pooled prefix attach");
+
+        int64_t whole_idx64 = 0;
+        auto r64 = ConversationCache::prepare_base_dedup_reuse(base, child_ids, whole_idx64, 64);
+        check(whole_idx64 == 256, "base_dedup with idx_block=64 aligns to lcm(16,64)=64");
+        check(r64.kv[0].pooled.shared_prefix_bytes() == 4 * 32, "verified idx_block=64 attaches exact 4 pooled rows");
+
+        // Partial base (200 toks) with page_size=16, idx_block=64 -> lcm=64 -> whole_toks=192 -> 3 pooled rows (never 12!)
+        auto base_partial = std::make_shared<SavedConversation>();
+        base_partial->live.ids.resize(200, 7);
+        ConversationKv pkv;
+        pkv.cells = 200;
+        pkv.page_size = 16;
+        pkv.idx_dim = 4;
+        pkv.pooled_rows = 4;  // ceil(200/64) = 4
+        pkv.k.resize(200 * 16);
+        pkv.v.resize(200 * 16);
+        pkv.pooled.resize(4 * 32);
+        base_partial->kv.push_back(std::move(pkv));
+        int64_t whole_part = 0;
+        auto rp = ConversationCache::prepare_base_dedup_reuse(base_partial, child_ids, whole_part, 64);
+        check(whole_part == 192, "partial base aligns strictly to lcm(16,64)=192");
+        check(rp.kv[0].pooled.shared_prefix_bytes() == 3 * 32, "pooled attaches strictly 3 complete rows (never diverged 4th row)");
+    }
+
+    // Regression 2: AsyncParkWorker::stop() clears inflight_by_key_ & jobs_ completely
+    {
+        AsyncParkWorker w;
+        w.start();
+        std::atomic<bool> gate{false};
+        w.submit_park("k_stop_1", {1, 2, 3}, 0, 0, [&]() {
+            while (!gate.load(std::memory_order_acquire)) std::this_thread::yield();
+            return std::make_shared<SavedConversation>();
+        });
+        w.submit_park("k_stop_2", {4, 5, 6}, 0, 0, [&]() {
+            return std::make_shared<SavedConversation>();
+        });
+        gate.store(true, std::memory_order_release);
+        w.stop();
+        check(!w.has_inflight_key("k_stop_1") && !w.has_inflight_key("k_stop_2"),
+              "stop() clears inflight_by_key_ completely");
+        check(w.inflight_count() == 0, "stop() clears inflight_parks_ completely");
+    }
+
+    // Regression 3: Frozen multi-stage checkpoint bytes() does not double-count stage-0 ids across stages
+    {
+        auto pool = std::make_shared<ConvCheckpointPayloadPool>(true, 8);
+        ConversationCheckpoint raw;
+        raw.ids.assign(1024, 42);
+        raw.gdn.assign(4096, 1);
+        for (int k = 0; k < 3; ++k) {
+            ConversationCheckpoint p;
+            p.gdn.assign(4096, static_cast<uint8_t>(k + 2));
+            raw.stage_parts.push_back(std::move(p));
+        }
+        const size_t raw_b = raw.bytes();
+        ConversationCheckpoint frozen = freeze_shared_checkpoint(std::move(raw), pool);
+        const size_t frozen_b = frozen.bytes();
+        check(frozen_b <= raw_b + 512, "frozen multi-stage checkpoint bytes() does not double-count ids");
+    }
 #else
     check(true, "non-q4_lite CPU build smoke pass");
 #endif
