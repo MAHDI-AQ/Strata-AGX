@@ -216,7 +216,7 @@ class KvNvmeLeaseStateMachine(RuleBasedStateMachine):
         self.expected_ram_exp: dict[str, float] = {}
         self.nvme_on_disk: set[str] = set()
         self.bases_on_disk: set[str] = set()
-        self.expected_responses: dict[str, tuple[str, int]] = {}
+        self.expected_responses: dict[str, tuple[str, int, float]] = {}
         self.resp_seq = 0
 
     def teardown(self) -> None:
@@ -280,7 +280,7 @@ class KvNvmeLeaseStateMachine(RuleBasedStateMachine):
             seq_len=len(new_tokens),
             prompt_crc32=crc32_prefix(new_tokens),
         )
-        self.expected_responses[resp_id] = (sk, len(new_tokens))
+        self.expected_responses[resp_id] = (sk, len(new_tokens), self.clock)
 
     @rule(base_idx=st.integers(min_value=0, max_value=1))
     def publish_immutable_base_prefix(self, base_idx: int) -> None:
@@ -438,11 +438,14 @@ class KvNvmeLeaseStateMachine(RuleBasedStateMachine):
             assert st_info.st_size % STRSESS_V2_ALIGN_BYTES == 0
             assert probe_strsess_v2_header(p, verify_checksum=True) is not None
 
-        for resp_id, (exp_sk, exp_cnt) in self.expected_responses.items():
+        for resp_id, (exp_sk, exp_cnt, created_at) in self.expected_responses.items():
             row = self.lineage.get_response(resp_id)
-            assert row is not None
-            assert row["session_key"] == exp_sk
-            assert row["seq_len"] == exp_cnt
+            if self.lineage.ttl_sec > 0 and (self.clock - created_at) > self.lineage.ttl_sec:
+                assert row is None, f"Expired response {resp_id} was not filtered by lineage TTL"
+            else:
+                assert row is not None
+                assert row["session_key"] == exp_sk
+                assert row["seq_len"] == exp_cnt
 
 
 TestKvNvmeStateful = KvNvmeLeaseStateMachine.TestCase
