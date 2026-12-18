@@ -1,0 +1,287 @@
+{
+  "$schema": "agx-profiles-v1",
+  "description": "Curated Strata-AGX environment presets for Qwen4-35B-A3B across Ada Lovelace (sm_89) and Ampere (sm_86) multi-GPU topologies.",
+  "precedence": [
+    "Explicit process environment variables (highest)",
+    "Recipe config.json env{}",
+    "Selected profile env{} + quant_overrides{} from configs/agx-profiles.json",
+    "_base_universal env{} (unless profile.inherit_universal is false)"
+  ],
+  "unsafe_guards": [
+    {
+      "if": {
+        "STRATA_SPLIT_MTP_BATCH": "1",
+        "cli_has": "--layer-split"
+      },
+      "action": "reject_or_warn",
+      "reason": "Disables concurrent prefill/decode overlap (STRATA_PIPED_CONCURRENT) on layer-split topologies."
+    },
+    {
+      "if": {
+        "STRATA_PREFILL_HELP": "1",
+        "STRATA_PIPED_CONCURRENT": "1"
+      },
+      "action": "warn",
+      "reason": "STRATA_PREFILL_HELP=1 disables STRATA_PIPED_CONCURRENT."
+    },
+    {
+      "if": {
+        "STRATA_QWEN4_GDN_STATE_BF16": "1",
+        "STRATA_QWEN4_GDN_PINGPONG": "1"
+      },
+      "action": "warn",
+      "reason": "STRATA_QWEN4_GDN_STATE_BF16=1 disables zero-copy GDN ping-pong buffers."
+    },
+    {
+      "if": {
+        "STRATA_QSA_IDX_FP8": "1",
+        "STRATA_QSA_IDX_FP16": "1"
+      },
+      "action": "coerce",
+      "set": {
+        "STRATA_QSA_IDX_FP16": "0"
+      },
+      "reason": "FP8 indexer keys supersede FP16 indexer keys."
+    }
+  ],
+  "_base_universal": {
+    "description": "Architecture-independent engine, prefix-cache, NVMe persistence, and serving-plane flags safe on CUDA sm_80+ GPUs.",
+    "env": {
+      "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+      "STRATA_Q4_OPT": "1",
+      "STRATA_SHARED_KV_POOL": "1",
+      "STRATA_SHARED_KV_TIER0_MAX_MIB": "1024",
+      "STRATA_PREFIX_COW": "1",
+      "STRATA_MERKLE_CACHE": "1",
+      "STRATA_NVME_PERSIST": "1",
+      "STRATA_NVME_DELTA_V2": "1",
+      "STRATA_NVME_STREAM_HYDRATE": "1",
+      "STRATA_NVME_REAPER": "1",
+      "STRATA_NVME_TTL_SEC": "604800",
+      "STRATA_TBW_SOFT_GB_DAY": "150",
+      "STRATA_TBW_HARD_GB_DAY": "200",
+      "STRATA_CONV_PARK_KEEP_CKPTS": "2",
+      "STRATA_CONV_RAM_BASE_DEDUP": "1",
+      "STRATA_CONV_ADMIT_GDSF": "1",
+      "STRATA_ASYNC_BASE_SAVE": "1",
+      "STRATA_BASE_CLONE_CACHE": "1",
+      "STRATA_BASE_CLONE_DIRECT": "1",
+      "STRATA_BASE_PREFIX_CLONE": "1",
+      "STRATA_QSA_IDX_FP8": "1",
+      "STRATA_QSA_IDX_FP16": "0",
+      "STRATA_QSA_TOPK_GVR": "1",
+      "STRATA_QSA_TOPK_REG_NOSPILL": "1",
+      "STRATA_QSA_SHARED_PREFIX_DEDUP": "1",
+      "STRATA_PF_GEMM_FUSED_SCALE_EPILOGUE": "1",
+      "STRATA_QWEN4_PF_W8I8": "1",
+      "STRATA_QWEN4_PF_W8I8_T256": "1",
+      "STRATA_QWEN4_PF_MOE_GROUPED": "1",
+      "STRATA_QWEN4_PF_F16A_OPT": "1",
+      "STRATA_QWEN4_PF_F16A_FAST": "2",
+      "STRATA_QWEN4_PF_GDN_FUSE": "1",
+      "STRATA_QWEN4_GDN_PINGPONG": "1",
+      "STRATA_QWEN4_INGRAPH_ZERO_EPOCH": "1",
+      "STRATA_THREAD_LOCAL_CUDA_DEV": "1",
+      "STRATA_GDN_AB_SPLIT_T": "1",
+      "STRATA_MMVQ_IL_V2": "1",
+      "STRATA_MMVQ_IL_V2_EXT": "1",
+      "STRATA_HC_SOA128": "1",
+      "STRATA_HC_UPMIX": "1",
+      "STRATA_BATCH_ADMIT": "1",
+      "STRATA_BATCH_MTP": "1",
+      "STRATA_BATCH_MTP_MODE": "shared",
+      "STRATA_PIPED_MTP": "1",
+      "STRATA_PIPED_CONCURRENT": "1",
+      "STRATA_ADAPTIVE_BYIELD": "1",
+      "STRATA_MAIN_SS_AUTO_RELEASE": "1",
+      "STRATA_SUFFIX_EPOCH_TABLE": "1",
+      "STRATA_SUFFIX_SAM_528K": "1",
+      "STRATA_PIPED_LOOKUP": "1",
+      "STRATA_SPLIT_MTP_BATCH": "0",
+      "STRATA_PREFILL_HELP": "0",
+      "STRATA_BATCH_SELF_COMMIT": "0",
+      "STRATA_HANDOFF_FP8": "0",
+      "STRATA_HANDOFF_FP8_ASYNC": "0",
+      "STRATA_LM_HEAD_FP8": "0",
+      "STRATA_LM_HEAD_FP8_FAST": "0",
+      "STRATA_QSA_TAU_PRUNE": "0",
+      "STRATA_QWEN4_GDN_STATE_BF16": "0",
+      "STRATA_THP_DISABLE": "0",
+      "STRATA_PLE_COMPACT": "1",
+      "STRATA_PLE_COPY_STREAM": "1",
+      "STRATA_QWEN4_PLE_COMPACT_Q8": "1",
+      "STRATA_PLE_GATHER_POOL": "1",
+      "STRATA_PLE_HUGEPAGE_RAM": "1",
+      "STRATA_FAST_PROMPT_PREP": "1",
+      "STRATA_BINARY_IPC": "1",
+      "STRATA_BIN_TOKEN_IPC": "1",
+      "STRATA_IPC_DELTA": "1",
+      "STRATA_HTTP_TCP_NODELAY": "1",
+      "STRATA_CANONICAL_TOOLS": "1",
+      "STRATA_LOGPROBS_OPENAI_COMPAT": "1",
+      "STRATA_CACHE_TELEMETRY": "1"
+    }
+  },
+  "profiles": {
+    "ada-4x4090-max-concurrency": {
+      "description": "4x RTX 4090 (Ada Lovelace sm_89, 96 GiB VRAM) maximum throughput & 16-slot x 512K concurrent serving preset.",
+      "inherit_universal": true,
+      "recommended_args": {
+        "layer_split": "11,22,32",
+        "split_device": "3,2,1",
+        "batch": 16,
+        "batch_groups": 4,
+        "max_context": 524288,
+        "kv": "q4_0",
+        "ple": "q8",
+        "conversation_cache_mib": 16384,
+        "vram_reserve_mib": 200
+      },
+      "env": {
+        "STRATA_BATCH_ADMIT_MAX": "16",
+        "STRATA_QWEN4_BADMIT_COLD_CAP": "16",
+        "STRATA_HOST_CCD0_AFFINITY": "1",
+        "STRATA_MMVQ_IL_89_WIDE": "1",
+        "STRATA_MMVQ_IL_PF": "1",
+        "STRATA_QSA_HALVE_SM89": "1",
+        "STRATA_TOPK_ACTIVE_SM89": "1",
+        "STRATA_QWEN4_QSA_IDX_Q32": "1",
+        "STRATA_QWEN4_PF_MOE_ASYNC_PIPE": "1",
+        "STRATA_PF_W8_CACHE": "1",
+        "STRATA_PF_W8_CACHE_MIB": "768",
+        "STRATA_QWEN4_MOE_NC8": "1",
+        "STRATA_QWEN4_MOE_NC8_DOWN_ONLY": "1",
+        "STRATA_QWEN4_GR_UP_ZERO_ULP": "1",
+        "STRATA_QWEN4_PF_COMBINE_GR_FUSE": "1",
+        "STRATA_QWEN4_PF_LM_HC_UPMIX": "2",
+        "STRATA_QWEN4_PA_F16TC_FAST": "1",
+        "STRATA_QWEN4_SPLIT_HEAD_HOST": "1",
+        "STRATA_QWEN4_SPLIT_HEAD_GPU0": "1",
+        "STRATA_QWEN4_PP4_GROUP_BALANCE": "1",
+        "STRATA_PARK_SEGPOOL_MIB": "4608",
+        "STRATA_NVME_HIGH_GIB": "160",
+        "STRATA_NVME_LOW_GIB": "120",
+        "STRATA_NVME_MIN_FREE_GIB": "64",
+        "STRATA_PIPED_MTP_ADAPTIVE_DEPTH": "1",
+        "STRATA_PIPED_SUFFIX": "1",
+        "STRATA_SSE_KEEPALIVE_S": "15"
+      },
+      "quant_overrides": {
+        "iq3_xxs": {
+          "STRATA_SH9_IQ3S": "1",
+          "STRATA_QWEN4_DECODE_MOE_FUSED_IQ": "1",
+          "STRATA_QWEN4_PF_MOE_KSCALAR_I8TC": "0"
+        },
+        "q3_k_xxs": {
+          "STRATA_SH9_IQ3S": "0",
+          "STRATA_QWEN4_DECODE_MOE_FUSED_IQ": "0",
+          "STRATA_QWEN4_DECODE_MOE_KSCALAR": "1",
+          "STRATA_QWEN4_MOE_W64_TC": "0",
+          "STRATA_QWEN4_PF_MOE_KSCALAR_I8TC": "1",
+          "STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T": "65"
+        }
+      }
+    },
+    "ada-4x4090-max-quality": {
+      "description": "4x RTX 4090 (Ada Lovelace sm_89) maximum numerical fidelity preset: BF16 or Q8_0 PLE, optional LoRA/Loop adapters, strict KL=0.0 paths, and cache telemetry.",
+      "inherit_universal": true,
+      "recommended_args": {
+        "layer_split": "11,22,32",
+        "split_device": "3,2,1",
+        "batch": 8,
+        "batch_groups": 4,
+        "max_context": 524288,
+        "kv": "q4_0",
+        "ple": "bf16",
+        "effort": "high"
+      },
+      "env": {
+        "STRATA_BATCH_ADMIT_MAX": "8",
+        "STRATA_QWEN4_BADMIT_COLD_CAP": "8",
+        "STRATA_HOST_CCD0_AFFINITY": "1",
+        "STRATA_MMVQ_IL_89_WIDE": "1",
+        "STRATA_MMVQ_IL_PF": "1",
+        "STRATA_QSA_HALVE_SM89": "1",
+        "STRATA_TOPK_ACTIVE_SM89": "1",
+        "STRATA_QWEN4_QSA_IDX_Q32": "0",
+        "STRATA_SELECT_F16": "1",
+        "STRATA_PF_W8_CACHE": "0",
+        "STRATA_QWEN4_PF_F16A_FAST": "1",
+        "STRATA_QWEN4_PF_MOE_ASYNC_PIPE": "0",
+        "STRATA_QWEN4_PF_MOE_KSCALAR_I8TC": "0",
+        "STRATA_QWEN4_MOE_W64_TC": "0",
+        "STRATA_QWEN4_SPLIT_HEAD_HOST": "1",
+        "STRATA_QWEN4_SPLIT_HEAD_GPU0": "1",
+        "STRATA_QWEN4_PP4_GROUP_BALANCE": "1",
+        "STRATA_PARK_SEGPOOL_MIB": "4608",
+        "STRATA_NVME_HIGH_GIB": "160",
+        "STRATA_NVME_LOW_GIB": "120",
+        "STRATA_NVME_MIN_FREE_GIB": "64"
+      }
+    },
+    "ampere-2x3090-asym": {
+      "description": "Dual RTX 3090 (Ampere sm_86, 48 GiB VRAM) asymmetric display+headless preset with 4x512K (2M shared KV cells) and Ampere cp.async kernels.",
+      "inherit_universal": true,
+      "recommended_args": {
+        "layer_split": "14 (IQ3_XXS) or 12 (Q3_K_XXS)",
+        "split_device": "1",
+        "batch": 4,
+        "batch_groups": 2,
+        "max_context": 524288,
+        "kv": "q4_0",
+        "ple": "q8",
+        "conversation_cache_mib": 4096,
+        "vram_reserve_mib": 2500,
+        "vram_reserve_later_mib": 250
+      },
+      "env": {
+        "STRATA_RTX30_Q4": "1",
+        "STRATA_RTX30_Q4_PF_DENSE_MODE": "i8",
+        "STRATA_AMPERE_SM86_STAGE": "8",
+        "STRATA_Q8_BM64_DEC": "1",
+        "STRATA_RMSNORM_HOIST": "1",
+        "STRATA_GDN_GROUPS_QFUSE_COMMIT": "1",
+        "STRATA_SELECT_F16": "1",
+        "STRATA_PF_W8_CACHE": "0",
+        "STRATA_QWEN4_QSA_IDX_Q32": "0",
+        "STRATA_SHARED_KV_CELLS": "2097152",
+        "STRATA_VHEAD_BITPLANE": "0",
+        "STRATA_QWEN4_GDN_STATE_BF16": "0",
+        "STRATA_QWEN4_SPLIT_HEAD_HOST": "0",
+        "STRATA_BATCH_ADMIT_MAX": "4",
+        "STRATA_QWEN4_BADMIT_COLD_CAP": "4",
+        "STRATA_BATCH_FIXED_GRAPH_BUCKETS": "1",
+        "STRATA_PARK_SEGPOOL_MIB": "2048",
+        "STRATA_NVME_HIGH_GIB": "120",
+        "STRATA_NVME_LOW_GIB": "90",
+        "STRATA_NVME_MIN_FREE_GIB": "48"
+      },
+      "quant_overrides": {
+        "iq3_xxs": {
+          "STRATA_SH9_IQ3S": "1",
+          "STRATA_QWEN4_DECODE_MOE_FUSED_IQ": "1",
+          "STRATA_QWEN4_PF_MOE_KSCALAR_I8TC": "0"
+        },
+        "q3_k_xxs": {
+          "STRATA_SH9_IQ3S": "0",
+          "STRATA_QWEN4_DECODE_MOE_FUSED_IQ": "0",
+          "STRATA_QWEN4_DECODE_MOE_KSCALAR": "1",
+          "STRATA_QWEN4_MOE_W64_TC": "1",
+          "STRATA_QWEN4_PF_MOE_KSCALAR_I8TC": "1",
+          "STRATA_QWEN4_PF_MOE_KSCALAR_MIN_T": "65"
+        }
+      }
+    },
+    "safe-minimal": {
+      "description": "Byte-identical baseline and parity-debugging preset with all opt-in Strata-AGX optimizations disabled.",
+      "inherit_universal": false,
+      "env": {
+        "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+        "STRATA_Q4_OPT": "0",
+        "STRATA_RTX30_Q4": "0",
+        "STRATA_DEFAULTS": "026",
+        "STRATA_CACHE_TELEMETRY": "1"
+      }
+    }
+  }
+}

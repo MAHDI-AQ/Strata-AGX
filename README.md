@@ -242,5 +242,6 @@ curl -sS http://127.0.0.1:8096/v1/chat/completions -H "Content-Type: application
 
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Hardware disclosure, full serving curves, paired accuracy tables, 43-row head-to-head comparison, and provenance receipts.
 - [docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md](docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md) — `sm_89` architecture, topology profiles (`1×`/`2×`/`4×` GPU), verification gates, and upstream sync protocol.
+- [docs/STRATA-AGX-GUIDE.md](docs/STRATA-AGX-GUIDE.md) — Operator & AI agent guide: curated Ada (`sm_89`) and Ampere (`sm_86`) profiles ([configs/agx-profiles.json](configs/agx-profiles.json)), architecture-specific flags, safety bans, and prompt-cache telemetry.
 - [docs/SETTINGS.md](docs/SETTINGS.md) — Complete opt-in engine and server switch reference.
 - Built on [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT) — see [docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md#7-upstream--community-attribution](docs/SM89-ARCHITECTURE-AND-UPSTREAM-SYNC.md#7-upstream--community-attribution) for full upstream and community attributions.

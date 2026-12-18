@@ -2805,6 +2805,23 @@ struct IlQ4K {
     }
     __device__ static int xb(int iqs) { return 2 * ((iqs / 2) / 4); }   // the lane's q8_1 block and int within a 256-chunk
     __device__ static int xp(int iqs) { return (iqs / 2) % 4; }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    template <int NC, class X>
+    __device__ static void applyr_col1(const WR& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
+        const int b0 = kby + r.bq8_offset;
+        const int p0 = (iqs / 2) % 4;
+        constexpr int CP = X::CP;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int* q0 = x.q + std::size_t(b0 * 8 + p0) * CP + c;
+            const int* q1 = x.q + std::size_t((b0 + 1) * 8 + p0) * CP + c;
+            const int uc[4] = {q0[0], q0[4 * CP], q1[0], q1[4 * CP]};
+            const float dc[2] = {x.d[std::size_t(b0) * CP + c], x.d[std::size_t(b0 + 1) * CP + c]};
+            out[c] = q4_q8_dot_impl(r.v, uc, sc, sc + 2, r.dm, dc);
+        }
+    }
+#endif
     template <int NC, bool FAST, class X>
     __device__ static void applyr(const WR& r, const X& x, const int* qb, const float* db, int kby, int iqs, float (&out)[NC]) {
         if constexpr (!FAST) {
@@ -2900,6 +2917,23 @@ struct IlQ5K {
     }
     __device__ static int xb(int iqs) { return 2 * ((iqs / 2) / 4); }
     __device__ static int xp(int iqs) { return (iqs / 2) % 4; }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    template <int NC, class X>
+    __device__ static void applyr_col1(const WR& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
+        const int b0 = kby + r.bq8_offset;
+        const int p0 = (iqs / 2) % 4;
+        constexpr int CP = X::CP;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const int* q0 = x.q + std::size_t(b0 * 8 + p0) * CP + c;
+            const int* q1 = x.q + std::size_t((b0 + 1) * 8 + p0) * CP + c;
+            const int uc[4] = {q0[0], q0[4 * CP], q1[0], q1[4 * CP]};
+            const float dc[2] = {x.d[std::size_t(b0) * CP + c], x.d[std::size_t(b0 + 1) * CP + c]};
+            out[c] = q5_q8_dot_impl(r.vl, r.vh, uc, sc, sc + 2, r.dm, dc);
+        }
+    }
+#endif
     template <int NC, bool FAST, class X>
     __device__ static void applyr(const WR& r, const X& x, const int* qb, const float* db, int kby, int iqs, float (&out)[NC]) {
         if constexpr (!FAST) {
@@ -3136,6 +3170,13 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
 #pragma unroll
                     for (int i = 0; i < R; ++i) {
                         float o[NC];
+#if defined(STRATA_Q4_OPT) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+                        if constexpr (!FAST && DB == 0 && R == 2 &&
+                                      ((std::is_same_v<I, IlQ4K> && NC == 4) ||
+                                       (std::is_same_v<I, IlQ5K> && NC == 3))) {
+                            I::template applyr_col1<NC>(wv[v][i], x, kbx * F::KBY, kqs, o);
+                        } else
+#endif
                         I::template applyr<NC, FAST>(wv[v][i], x, qg + v * SUB * F::KBY * X::QB, dg + v * SUB * F::KBY * X::DB,
                                                      kbx * F::KBY, kqs, o);
 #pragma unroll

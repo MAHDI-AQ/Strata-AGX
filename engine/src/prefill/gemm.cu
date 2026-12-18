@@ -4914,7 +4914,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     const bool w8i_g3_active = (w8i_g3_mode_ == 1) && (dev_ == 3 || w8i_ignore_zone2_);
     const bool skip_w8_for_g3 = w8i_g3_active &&
         N >= 512 && K >= 512 && ((N & 3) == 0) && ((K & 3) == 0) && N * K <= scratch_elems_;
-    if (w8_budget_ > 0 && w8_dev_ok && !skip_w8_for_g3) {
+    // Skip sm_89+ FP8 dense weight cache (w8_) on pre-Ada GPUs (e.g. sm_86 RTX 3090) so we do not
+    // allocate VRAM or run E4M3 quantization before falling back to FP16 (w8i_ INT8 TC stays active above).
+    const bool w8_has_fp8 = (current_cc() >= 89);
+    if (w8_budget_ > 0 && w8_dev_ok && w8_has_fp8 && !skip_w8_for_g3) {
 #else
     if (w8_budget_ > 0 && w8_dev_ok) {
 #endif
