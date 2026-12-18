@@ -76,7 +76,7 @@ class _FakeBaseSF:
         self.finished.append((key, cached_tokens, ok))
 
 
-class TestW8SchedFairMaxCold(unittest.TestCase):
+class TestSchedFairMaxCold(unittest.TestCase):
     def test_default_off_preserves_legacy_hrrn_lrem_behavior(self):
         eng = _make_stub_engine(4)
         eng.slot_live[0] = {"state": "reading", "prompt_tokens": 131072, "prompt_read": 0}
@@ -123,7 +123,7 @@ class TestW8SchedFairMaxCold(unittest.TestCase):
                 eng.slot_live[0]["state"] = "decoding"
                 self.assertIs(eng._admit_next(), cold_a)
 
-    def test_aging_never_bypasses_max_cold_anti_stampede_carbon_q5_iii(self):
+    def test_aging_never_bypasses_max_cold_anti_stampede(self):
         eng = _make_stub_engine(8)
         eng.slot_live[0] = {"state": "reading", "prompt_tokens": 327680, "prompt_read": 0}
         eng.slot_live[1] = {"state": "reading", "prompt_tokens": 327680, "prompt_read": 0}
@@ -189,7 +189,7 @@ class TestW8SchedFairMaxCold(unittest.TestCase):
                 t_capped = eng._next_starve_timeout_locked(cold, now, 0.5)
                 self.assertAlmostEqual(t_capped, 0.5, places=3)
 
-    def test_cache_epoch_lazy_lrem_and_all_three_mutations_carbon_q5_i(self):
+    def test_cache_epoch_lazy_lrem_and_all_cache_mutations(self):
         eng = _make_stub_engine(4)
         leases = _FakeLeases()
         eng.session_leases = leases
@@ -257,7 +257,7 @@ class TestW8SchedFairMaxCold(unittest.TestCase):
                 with eng.slot_cv:
                     self.assertIsNone(eng._admit_next())
 
-    def test_o1_wakeup_and_lost_wakeup_guard_on_cancel_and_drain_carbon_q5_ii(self):
+    def test_o1_wakeup_and_lost_wakeup_guard_on_cancel_and_drain(self):
         eng = _make_stub_engine(16)
         admitted_order: list[int] = []
         errors: list[BaseException] = []
@@ -387,6 +387,258 @@ class TestW8SchedFairMaxCold(unittest.TestCase):
             self.assertFalse(th.is_alive(), "cold waiter did not wake after reading->decoding transition!")
             self.assertEqual(len(admitted_at), 1)
             self.assertLess(admitted_at[0] - t_release, 0.25, "cold waiter wake latency exceeded 250ms!")
+
+    def test_set_slot_held_updates_crc_and_meta_before_epoch_bump_and_wakes_on_empty(self):
+        eng = _make_stub_engine(4)
+        eng.slot_live[0] = {"state": "reading", "prompt_tokens": 320000, "prompt_read": 0}
+        eng.slot_live[1] = {"state": "reading", "prompt_tokens": 320000, "prompt_read": 0}
+        seen_snapshots = []
+        orig_bump = eng._bump_sched_cache_epoch
+
+        def _spy_bump(*, wake: bool = True):
+            seen_snapshots.append((
+                wake,
+                list(eng.slot_held[0]),
+                eng.slot_held_crc[0] if getattr(eng, "slot_held_crc", None) else None,
+                eng.slot_held_meta[0] if getattr(eng, "slot_held_meta", None) else None,
+            ))
+            return orig_bump(wake=wake)
+
+        with (
+            mock.patch.object(server, "BATCH_ADMIT", False),
+            mock.patch.object(server, "ADMIT_FIFO", False),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "STRATA_QWEN4_SCHED_HRRN_LREM": "1",
+                    "STRATA_SCHED_FAIR_MAX_COLD": "1",
+                    "STRATA_SLOT_HELD_FAST_META": "1",
+                    "STRATA_MAX_CONCURRENT_COLD_PREFILLS": "2",
+                },
+                clear=False,
+            ),
+            mock.patch.object(eng, "_bump_sched_cache_epoch", side_effect=_spy_bump),
+        ):
+            toks = list(range(100, 180))
+            eng._set_slot_held(0, toks)
+            self.assertEqual(len(seen_snapshots), 1)
+            wake1, held1, crc1, meta1 = seen_snapshots[0]
+            self.assertTrue(wake1)
+            self.assertEqual(held1, toks)
+            self.assertIsNotNone(crc1, "slot_held_crc must be populated BEFORE cache_epoch bump!")
+            self.assertEqual(crc1[0], len(toks))
+            self.assertIsNotNone(meta1, "slot_held_meta must be populated BEFORE cache_epoch bump!")
+            self.assertEqual(meta1[0], len(toks))
+
+            # Clearing a slot with tokens=[] MUST also clear crc/meta first AND pass wake=True!
+            eng._set_slot_held(0, [])
+            self.assertEqual(len(seen_snapshots), 2)
+            wake2, held2, crc2, meta2 = seen_snapshots[1]
+            self.assertTrue(wake2, "_set_slot_held(slot, []) must pass wake=True to avoid lost wakeups!")
+            self.assertEqual(held2, [])
+            self.assertIsNone(crc2)
+            self.assertIsNone(meta2)
+
+    def test_session_leases_acquire_and_cleanup_expired_bump_cache_epoch(self):
+        eng = _make_stub_engine(4)
+        eng.slot_order = [0, 1, 2, 3]
+        eng.slot_groups = 1
+
+        class _MutatingLeases(_FakeLeases):
+            def __init__(self):
+                super().__init__()
+                self.expired_count = 1
+                self.acquired = []
+
+            def acquire(self, **kwargs):
+                self.acquired.append(kwargs)
+                return {"session_id": kwargs.get("session_id"), "slot": kwargs.get("slot")}
+
+            def cleanup_expired(self) -> int:
+                c = self.expired_count
+                self.expired_count = 0
+                return c
+
+            def get_slot(self, sid: str):
+                return None
+
+            def get_leased_slots(self):
+                return {}
+
+        leases = _MutatingLeases()
+        eng.session_leases = leases
+
+        class _FakeSvc:
+            pass
+
+        svc = _FakeSvc()
+        svc.engine = eng
+        svc.session_leases = leases
+        cancel = threading.Event()
+        setattr(cancel, "_strata_session_id", "sess-acquire-1")
+        setattr(cancel, "_strata_slot", 0)
+        setattr(cancel, "_strata_held_count", 4096)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "STRATA_QWEN4_SCHED_HRRN_LREM": "1",
+                "STRATA_SCHED_FAIR_MAX_COLD": "1",
+            },
+            clear=False,
+        ):
+            ep0 = int(eng.__dict__.get("_sched_cache_epoch", 0))
+            server.maybe_acquire_session_lease(svc, "sess-acquire-1", cancel, "stop", False, req={}, api="openai")
+            ep1 = int(eng.__dict__.get("_sched_cache_epoch", 0))
+            self.assertGreater(ep1, ep0, "session_leases.acquire() must bump _sched_cache_epoch!")
+
+            # pick_slot() calling cleanup_expired() returning >0 must bump _sched_cache_epoch!
+            eng.pick_slot([1, 2, 3, 4], session_id="other-sid")
+            ep2 = int(eng.__dict__.get("_sched_cache_epoch", 0))
+            self.assertGreater(ep2, ep1, "session_leases.cleanup_expired() > 0 must bump _sched_cache_epoch!")
+
+    def test_slot_release_and_orphan_reaper_wake_fair_o1_waiter_without_10s_stall(self):
+        import queue as _q
+
+        eng = _make_stub_engine(4)
+        eng.gen = 1
+        eng.QUARANTINE_S = 2.0
+        eng.ORPHAN_SLOT_S = 0.01
+        eng._orphan_seen = {}
+        eng.slot_q = [_q.Queue() for _ in range(4)]
+        eng._send = lambda cmd: None
+        eng.slot_live[0] = {"state": "reading", "prompt_tokens": 65536, "prompt_read": 0}
+        eng.slot_live[1] = {"state": "reading", "prompt_tokens": 65536, "prompt_read": 0}
+        eng.slot_busy[0] = True
+        eng.slot_busy[1] = True
+        admitted_at: list[float] = []
+
+        with (
+            mock.patch.object(server, "BATCH_ADMIT", False),
+            mock.patch.object(server, "ADMIT_FIFO", False),
+            mock.patch.object(server, "ADMIT_MAX_WAIT_S", 30.0),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "STRATA_QWEN4_SCHED_HRRN_LREM": "1",
+                    "STRATA_SCHED_FAIR_MAX_COLD": "1",
+                    "STRATA_MAX_CONCURRENT_COLD_PREFILLS": "2",
+                },
+                clear=False,
+            ),
+        ):
+            cancel_ev = threading.Event()
+
+            def _cold_worker():
+                gen = eng._take_control(cancel_ev, plen=65536, new=True, prompt=[7] * 65536)
+                got = False
+                while True:
+                    try:
+                        next(gen)
+                    except StopIteration as st:
+                        got = bool(st.value)
+                        break
+                if got:
+                    admitted_at.append(time.monotonic())
+                    eng._release_control()
+
+            th = threading.Thread(target=_cold_worker, daemon=True)
+            th.start()
+            time.sleep(0.08)
+            self.assertEqual(admitted_at, [], "cold waiter should be blocked while cold_active == 2")
+
+            # Simulate client cancel/disconnect during reading: live_slots[0] = None + _release_slot_when_done -> BDONE
+            t_rel = time.monotonic()
+            eng.slot_live[0] = None
+            eng._release_slot_when_done(0, [1, 2, 3], born=1)
+            eng.slot_q[0].put("BDONE 0 0 stop")
+
+            th.join(timeout=2.0)
+            self.assertFalse(th.is_alive(), "_release_slot_when_done BDONE failed to wake fair_o1 waiter!")
+            self.assertEqual(len(admitted_at), 1)
+            self.assertLess(admitted_at[0] - t_rel, 0.35, "lost wakeup on _release_slot_when_done (>350ms)!")
+
+            # Also verify _reap_orphan_slots wakes a blocked fair_o1 waiter cleanly.
+            admitted_at.clear()
+            eng.slot_live[0] = {"state": "reading", "prompt_tokens": 65536, "prompt_read": 0}
+            eng.slot_live[1] = {"state": "reading", "prompt_tokens": 65536, "prompt_read": 0}
+            eng.slot_claims.add(1)
+            eng.slot_busy[2] = True
+            th2 = threading.Thread(target=_cold_worker, daemon=True)
+            th2.start()
+            time.sleep(0.08)
+            self.assertEqual(admitted_at, [])
+            with eng.slot_cv:
+                eng._reap_orphan_slots()  # records first-seen timestamp
+            time.sleep(0.02)
+            t_reap = time.monotonic()
+            eng.slot_live[0] = None
+            with eng.slot_cv:
+                freed = eng._reap_orphan_slots()
+            self.assertEqual(freed, [2])
+            th2.join(timeout=2.0)
+            self.assertFalse(th2.is_alive(), "_reap_orphan_slots failed to wake fair_o1 waiter!")
+            self.assertEqual(len(admitted_at), 1)
+            self.assertLess(admitted_at[0] - t_reap, 0.35, "lost wakeup on _reap_orphan_slots!")
+
+    def test_after_epoch_ineligible_waiter_never_head_of_line_blocks_eligible_waiter(self):
+        eng = _make_stub_engine(4)
+        eng.ctl_epoch = 10
+        order: list[tuple[str, float]] = []
+
+        with (
+            mock.patch.object(server, "BATCH_ADMIT", False),
+            mock.patch.object(server, "ADMIT_FIFO", False),
+            mock.patch.object(server, "ADMIT_MAX_WAIT_S", 30.0),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "STRATA_QWEN4_SCHED_HRRN_LREM": "1",
+                    "STRATA_SCHED_FAIR_MAX_COLD": "1",
+                    "STRATA_MAX_CONCURRENT_COLD_PREFILLS": "2",
+                },
+                clear=False,
+            ),
+        ):
+            # Hold ctl briefly while both waiters enqueue:
+            #   entry_A is shorter (would normally win HRRN_LREM!) but has after_epoch=10 (ineligible until ctl_epoch > 10)
+            #   entry_B is longer but has after_epoch=None (eligible immediately!)
+            eng.ctl.acquire()
+            c_a = threading.Event()
+            c_b = threading.Event()
+
+            def _run(name: str, plen: int, cancel_ev: threading.Event, after_ep):
+                gen = eng._take_control(cancel_ev, plen=plen, after_epoch=after_ep, new=True, prompt=[3] * plen)
+                got = False
+                while True:
+                    try:
+                        next(gen)
+                    except StopIteration as st:
+                        got = bool(st.value)
+                        break
+                if got:
+                    order.append((name, time.monotonic()))
+                    eng._release_control()
+
+            th_a = threading.Thread(target=_run, args=("A_yielded", 128, c_a, 10), daemon=True)
+            th_b = threading.Thread(target=_run, args=("B_eligible", 512, c_b, None), daemon=True)
+            th_a.start()
+            th_b.start()
+            deadline = time.monotonic() + 2.0
+            while eng.waiting < 2 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(eng.waiting, 2)
+
+            t_go = time.monotonic()
+            eng._release_control()
+
+            th_b.join(timeout=2.0)
+            th_a.join(timeout=2.0)
+            self.assertFalse(th_b.is_alive(), "B_eligible stalled behind after_epoch-ineligible A_yielded!")
+            self.assertFalse(th_a.is_alive(), "A_yielded did not wake after B_eligible bumped ctl_epoch!")
+            self.assertEqual([x[0] for x in order], ["B_eligible", "A_yielded"])
+            self.assertLess(order[0][1] - t_go, 0.35, "B_eligible suffered head-of-line stall!")
+            self.assertLess(order[1][1] - t_go, 0.50, "A_yielded did not proceed promptly after ctl_epoch bump!")
 
 
 if __name__ == "__main__":

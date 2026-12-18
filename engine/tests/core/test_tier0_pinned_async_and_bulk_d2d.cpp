@@ -398,6 +398,13 @@ void test_ptx_bulk_d2d_parity_for_format(int kv_fmt, const char* fmt_name) {
     }
 
     // 2b. Test multi-page fragmented shared_kv_clone_prefix (64 pages in 1 PTX launch!) vs legacy!
+    // Regression test for Blocker #3: deliberately poison from.dev_page_table with stale/corrupted
+    // page indices while keeping from.host_page_table valid. PTX bulk D2D MUST upload and use the
+    // locked `src_pages` snapshot via per-arena `dev_clone_src_pages` (never raw `from.dev_page_table`)!
+    {
+        std::vector<int32_t> poisoned((size_t) b_src->max_pages, 999999);
+        CUDA_OK(cudaMemcpy(d_pt_src, poisoned.data(), poisoned.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
     setenv("STRATA_NO_HOT_DEV_SYNC", "1", 1);
     CHECK(shared_kv_clone_prefix(*b_src, *b_ptx, 64 * 4, cs, err));
     setenv("STRATA_NO_HOT_DEV_SYNC", "0", 1);
@@ -437,6 +444,85 @@ void test_ptx_bulk_d2d_parity_for_format(int kv_fmt, const char* fmt_name) {
     CUDA_OK(cudaStreamDestroy(cs));
 }
 
+void test_tier0_pinned_slab_exhaustion_pre_evict_and_retry() {
+    std::printf("[Test 1b] STRATA_TIER0_PINNED_ASYNC=1 slab-exhaustion pre-evict & retry (total_bytes < max_bytes)...\n");
+    const ModelGeometry g = make_small_geom();
+    constexpr int64_t kMaxPages = 64;
+    constexpr int64_t kNGdn = 3;
+    constexpr int64_t kNQsa = 2;
+
+    std::string err;
+    auto arena = shared_kv_create_arena(g, kNQsa, 0, 256, strata::kernels::kKvQ4, false, true, 0, err);
+    CHECK(arena != nullptr);
+    if (!arena) return;
+
+    MockStageSession writer;
+    CHECK(writer.init(g, arena, kMaxPages, kNGdn, kNQsa, err));
+    cudaStream_t cap_s = nullptr;
+    CUDA_OK(cudaStreamCreateWithFlags(&cap_s, cudaStreamNonBlocking));
+    CHECK(shared_kv_prepare_write(*writer.ss.shared_kv, 0, 16, cap_s, err));
+    CUDA_OK(cudaStreamSynchronize(cap_s));
+
+    // Tiny 2 MiB pinned slab (~2-4 slots) vs huge 64 MiB index budget so the GPU slab fills while
+    // index total_bytes() << max_bytes() (simulating uneven GDN split or large STRATA_SHARED_KV_TIER0_MAX_MIB).
+    shared_kv_tier0_pinned_reset_for_test(0);
+    setenv("STRATA_TIER0_PINNED_ASYNC", "1", 1);
+    const size_t est_tmp = writer.gdn_floats * sizeof(float) + (size_t(1) << 20);
+    CHECK(shared_kv_tier0_pinned_prealloc(0, est_tmp, err, size_t(2) << 20));
+    SharedKvTier0Index idx(64, uint64_t(64) << 20);
+
+    uint64_t k = 1;
+    while (!shared_kv_tier0_pinned_slab_full(0) && k <= 32) {
+        SharedKvTier0StageAnchor anc;
+        err.clear();
+        CHECK(shared_kv_tier0_capture_stage(writer.ss, g, 16, 0, cap_s, anc, err));
+        SharedKvTier0Entry ent;
+        ent.merkle_key64 = 0xBEEF0000ull + k;
+        ent.prefix_tokens = 16;
+        ent.last_tick = k;
+        ent.stages.push_back(std::move(anc));
+        idx.put(std::move(ent));
+        ++k;
+    }
+    CHECK(shared_kv_tier0_pinned_slab_full(0));
+    CHECK(shared_kv_tier0_pinned_free_slots(0) == 0);
+    CHECK(idx.total_bytes() < idx.max_bytes());
+
+    // Direct capture without eviction MUST fail cleanly with the slab-exhausted error classifier.
+    {
+        SharedKvTier0StageAnchor anc_fail;
+        std::string fail_err;
+        const bool ok_direct = shared_kv_tier0_capture_stage(writer.ss, g, 16, 0, cap_s, anc_fail, fail_err);
+        CHECK(!ok_direct);
+        CHECK(shared_kv_tier0_is_slab_exhausted_error(fail_err));
+    }
+
+    // 8 consecutive captures with slab-full pre-eviction MUST all succeed with 0 starvation and 0 runtime cudaMalloc!
+    for (uint64_t step = 0; step < 8; ++step) {
+        while (shared_kv_tier0_pinned_slab_full(0) && idx.evict_oldest() > 0) {
+        }
+        CHECK(shared_kv_tier0_pinned_free_slots(0) >= 1);
+        SharedKvTier0StageAnchor anc;
+        err.clear();
+        CHECK(shared_kv_tier0_capture_stage(writer.ss, g, 16, 0, cap_s, anc, err));
+        SharedKvTier0Entry ent;
+        ent.merkle_key64 = 0xCAFE0000ull + step;
+        ent.prefix_tokens = 16;
+        ent.last_tick = k + step;
+        ent.stages.push_back(std::move(anc));
+        idx.put(std::move(ent));
+    }
+    CUDA_OK(cudaStreamSynchronize(cap_s));
+    const auto st_end = shared_kv_tier0_pinned_stats(0);
+    CHECK(st_end.runtime_dev_allocs == 0);
+    CHECK(st_end.runtime_dev_frees == 0);
+    CHECK(st_end.slot_reuses >= 8);
+
+    idx.clear();
+    CUDA_OK(cudaStreamDestroy(cap_s));
+    shared_kv_tier0_pinned_reset_for_test(0);
+}
+
 }  // namespace
 
 int main() {
@@ -446,6 +532,7 @@ int main() {
         return 77;
     }
     test_tier0_pinned_async_zero_malloc_and_concurrent_siblings();
+    test_tier0_pinned_slab_exhaustion_pre_evict_and_retry();
     test_ptx_bulk_d2d_parity_for_format(strata::kernels::kKvQ4, "kKvQ4");
     test_ptx_bulk_d2d_parity_for_format(strata::kernels::kKvInt8, "kKvInt8");
     test_ptx_bulk_d2d_parity_for_format(strata::kernels::kKvHybrid, "kKvHybrid");

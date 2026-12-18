@@ -7,6 +7,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#ifdef STRATA_Q4_OPT
+#include <mutex>
+#include <unordered_set>
+#endif
 
 namespace strata::program {
 
@@ -161,6 +165,34 @@ inline uint64_t disjoint_draft_scratch_bytes(int64_t n_embd, int64_t hc, int64_t
     const uint64_t meta_bytes = 256ull + up256(bmax_n * sizeof(float));
     const uint64_t need = up256(region_min + gs_bytes + ws_bytes + meta_bytes);
     return std::max<uint64_t>(uint64_t(24) << 20, need);
+}
+
+struct DisjointDraftScratchRegistry {
+    std::mutex mu;
+    std::unordered_set<const void*> ready_instances;
+
+    static DisjointDraftScratchRegistry& instance() {
+        static DisjointDraftScratchRegistry reg;
+        return reg;
+    }
+};
+
+inline void set_prefill_disjoint_draft_scratch_ready(const void* prefill_inst, bool ready) {
+    if (prefill_inst == nullptr) return;
+    auto& reg = DisjointDraftScratchRegistry::instance();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    if (ready) {
+        reg.ready_instances.insert(prefill_inst);
+    } else {
+        reg.ready_instances.erase(prefill_inst);
+    }
+}
+
+inline bool prefill_disjoint_draft_scratch_ready(const void* prefill_inst) {
+    if (prefill_inst == nullptr) return false;
+    auto& reg = DisjointDraftScratchRegistry::instance();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    return reg.ready_instances.find(prefill_inst) != reg.ready_instances.end();
 }
 #endif
 

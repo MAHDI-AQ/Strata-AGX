@@ -493,11 +493,12 @@ struct Tier0PinnedPool {
         }
     }
 
-    void destroy_device(int dev) {
-        if (dev < 0 || dev >= kMaxDevs) return;
-        PerGpu& g = gpus[dev];
-        std::lock_guard<std::mutex> lk(g.mu);
-        if (!g.initialized && g.slab_base == nullptr && g.tmp_dev[0] == nullptr && g.d2h_stream == nullptr) return;
+    static void destroy_device_locked(PerGpu& g, int dev) {
+        if (!g.initialized && g.slab_base == nullptr && g.tmp_dev[0] == nullptr && g.tmp_dev[1] == nullptr &&
+            g.d2h_stream == nullptr && g.ev_compute_ready[0] == nullptr && g.ev_compute_ready[1] == nullptr &&
+            g.ev_d2h_done[0] == nullptr && g.ev_d2h_done[1] == nullptr && g.slots.empty()) {
+            return;
+        }
         const ScopedDevice on(dev);
         if (g.d2h_stream != nullptr) {
             (void) cudaStreamSynchronize(g.d2h_stream);
@@ -558,6 +559,13 @@ struct Tier0PinnedPool {
         g.slot_wait_evictions = 0;
         g.initialized = false;
         (void) cudaGetLastError();
+    }
+
+    void destroy_device(int dev) {
+        if (dev < 0 || dev >= kMaxDevs) return;
+        PerGpu& g = gpus[dev];
+        std::lock_guard<std::mutex> lk(g.mu);
+        destroy_device_locked(g, dev);
     }
 
     static int32_t reap_slot_events(Slot& sl) {
@@ -621,12 +629,14 @@ struct Tier0PinnedPool {
             }
             if (se != cudaSuccess) {
                 err = std::string("shared_kv_pool: tier0 d2h stream create failed: ") + cudaGetErrorString(se);
+                destroy_device_locked(g, dev);
                 return false;
             }
             for (int i = 0; i < 2; ++i) {
                 if (cudaEventCreateWithFlags(&g.ev_compute_ready[i], cudaEventDisableTiming) != cudaSuccess ||
                     cudaEventCreateWithFlags(&g.ev_d2h_done[i], cudaEventDisableTiming) != cudaSuccess) {
                     err = "shared_kv_pool: tier0 sync event create failed";
+                    destroy_device_locked(g, dev);
                     return false;
                 }
             }
@@ -640,6 +650,7 @@ struct Tier0PinnedPool {
             }
             if (he != cudaSuccess || hp == nullptr) {
                 err = std::string("shared_kv_pool: tier0 pinned slab cudaHostAlloc failed: ") + cudaGetErrorString(he);
+                destroy_device_locked(g, dev);
                 return false;
             }
             g.slab_base = static_cast<uint8_t*>(hp);
@@ -648,6 +659,7 @@ struct Tier0PinnedPool {
                 const cudaError_t de = cudaMalloc(&g.tmp_dev[i], want_tmp);
                 if (de != cudaSuccess) {
                     err = std::string("shared_kv_pool: tier0 tmp_dev prealloc failed: ") + cudaGetErrorString(de);
+                    destroy_device_locked(g, dev);
                     return false;
                 }
                 if (count_as_runtime) ++g.runtime_dev_allocs;
@@ -656,8 +668,8 @@ struct Tier0PinnedPool {
             g.initialized = true;
             return true;
         }
-        if (want_tmp > g.tmp_bytes) {
-            // Only happens if caller did not pass sufficient min_tmp_bytes at boot prealloc.
+        if (want_tmp > g.tmp_bytes || g.tmp_dev[0] == nullptr || g.tmp_dev[1] == nullptr) {
+            // Only happens if caller did not pass sufficient min_tmp_bytes at boot prealloc or after a prior grow OOM.
             if (g.d2h_stream != nullptr) (void) cudaStreamSynchronize(g.d2h_stream);
             for (int i = 0; i < 2; ++i) {
                 if (g.tmp_dev[i] != nullptr) {
@@ -666,13 +678,27 @@ struct Tier0PinnedPool {
                     if (count_as_runtime) ++g.runtime_dev_frees;
                 }
                 g.tmp_in_use[i] = false;
-                const cudaError_t de = cudaMalloc(&g.tmp_dev[i], want_tmp);
+            }
+            g.tmp_bytes = 0;
+            void* new_tmp[2] = {nullptr, nullptr};
+            for (int i = 0; i < 2; ++i) {
+                const cudaError_t de = cudaMalloc(&new_tmp[i], want_tmp);
                 if (de != cudaSuccess) {
+                    for (int j = 0; j < i; ++j) {
+                        if (new_tmp[j] != nullptr) {
+                            (void) cudaFree(new_tmp[j]);
+                            new_tmp[j] = nullptr;
+                            if (count_as_runtime) ++g.runtime_dev_frees;
+                        }
+                    }
+                    (void) cudaGetLastError();
                     err = std::string("shared_kv_pool: tier0 tmp_dev grow failed: ") + cudaGetErrorString(de);
                     return false;
                 }
                 if (count_as_runtime) ++g.runtime_dev_allocs;
             }
+            g.tmp_dev[0] = new_tmp[0];
+            g.tmp_dev[1] = new_tmp[1];
             g.tmp_bytes = want_tmp;
         }
         return true;
@@ -703,6 +729,15 @@ struct Tier0PinnedPool {
                 auto sl = std::make_unique<Slot>();
                 sl->host_ptr = g.slab_base + i * stride;
                 if (cudaEventCreateWithFlags(&sl->ready_ev, cudaEventDisableTiming) != cudaSuccess) {
+                    for (auto& sp_prev : g.slots) {
+                        if (sp_prev && sp_prev->ready_ev != nullptr) {
+                            (void) cudaEventDestroy(sp_prev->ready_ev);
+                            sp_prev->ready_ev = nullptr;
+                        }
+                    }
+                    g.slots.clear();
+                    g.slot_stride = 0;
+                    (void) cudaGetLastError();
                     err = "shared_kv_pool: tier0 slot ready_ev create failed";
                     return false;
                 }
@@ -813,12 +848,15 @@ struct Tier0PinnedPool {
         if (lease.pool_owner == nullptr || lease.slot_idx < 0) return true;
         PerGpu* g = static_cast<PerGpu*>(lease.pool_owner);
         Slot* slp = nullptr;
+        int dev = 0;
         {
             std::lock_guard<std::mutex> lk(g->mu);
             if ((size_t) lease.slot_idx >= g->slots.size() || !g->slots[(size_t) lease.slot_idx]) return true;
             slp = g->slots[(size_t) lease.slot_idx].get();
+            dev = g->device;
             ++g->attach_count;
         }
+        const ScopedDevice on(dev);
         std::lock_guard<std::mutex> elk(slp->ev_mu);
         // Prune already-completed H2D events while holding ev_mu.
         size_t i = 0;
@@ -873,6 +911,28 @@ struct Tier0PinnedPool {
             if (sp && sp->leased) ++st.active_slots;
         }
         return st;
+    }
+
+    size_t free_slots(int dev) {
+        if (dev < 0 || dev >= kMaxDevs) return 0;
+        PerGpu& g = gpus[dev];
+        std::lock_guard<std::mutex> lk(g.mu);
+        size_t free_n = 0;
+        for (const auto& sp : g.slots) {
+            if (sp && !sp->leased) ++free_n;
+        }
+        return free_n;
+    }
+
+    bool slab_full(int dev) {
+        if (dev < 0 || dev >= kMaxDevs) return false;
+        PerGpu& g = gpus[dev];
+        std::lock_guard<std::mutex> lk(g.mu);
+        if (!g.initialized || g.slots.empty()) return false;
+        for (const auto& sp : g.slots) {
+            if (sp && !sp->leased) return false;
+        }
+        return true;
     }
 };
 #endif
@@ -1019,8 +1079,18 @@ bool no_hot_dev_sync_enabled() {
 
 SharedKvArena::~SharedKvArena() {
 #ifdef STRATA_Q4_OPT
-    if (dev_plane_bases != nullptr || dev_plane_pbytes != nullptr) {
+    if (dev_plane_bases != nullptr || dev_plane_pbytes != nullptr ||
+        dev_clone_src_pages != nullptr || clone_src_done_ev != nullptr) {
         const ScopedDevice on(device);
+        if (clone_src_done_ev != nullptr) {
+            (void) cudaEventDestroy(static_cast<cudaEvent_t>(clone_src_done_ev));
+            clone_src_done_ev = nullptr;
+        }
+        if (dev_clone_src_pages != nullptr) {
+            (void) cudaFree(dev_clone_src_pages);
+            dev_clone_src_pages = nullptr;
+        }
+        dev_clone_src_cap = 0;
         if (dev_plane_bases != nullptr) {
             (void) cudaFree(dev_plane_bases);
             dev_plane_bases = nullptr;
@@ -1453,7 +1523,7 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
     }
     const int64_t n_pages = (int64_t) src_pages.size();
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    if (no_hot_dev_sync_enabled() && n_pages > 0 && from.dev_page_table != nullptr && to.dev_page_table != nullptr) {
+    if (no_hot_dev_sync_enabled() && n_pages > 0 && to.dev_page_table != nullptr) {
         const ScopedDevice on(a.device);
         cudaStream_t cs = static_cast<cudaStream_t>(stream);
         const int64_t upload_pages = std::max<int64_t>(n_pages, old_to_active);
@@ -1466,10 +1536,56 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
                 return false;
             }
         }
-        std::string ptx_err;
-        if (SharedKvBulkD2dPtx::launch_pairs(a, from.dev_page_table, to.dev_page_table,
-                                             static_cast<uint32_t>(n_pages), cs, ptx_err)) {
-            return true;
+        std::lock_guard<std::mutex> clk(a.clone_src_mu);
+        bool src_buf_ok = true;
+        if (a.clone_src_done_ev != nullptr) {
+            if (cudaStreamWaitEvent(cs, static_cast<cudaEvent_t>(a.clone_src_done_ev), 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                src_buf_ok = false;
+            }
+        }
+        if (src_buf_ok && (a.dev_clone_src_pages == nullptr || n_pages > a.dev_clone_src_cap)) {
+            if (a.clone_src_done_ev != nullptr) {
+                (void) cudaEventSynchronize(static_cast<cudaEvent_t>(a.clone_src_done_ev));
+            }
+            const int64_t new_cap = std::max<int64_t>(n_pages, std::max<int64_t>(a.dev_clone_src_cap * 2, 1024));
+            if (a.dev_clone_src_pages != nullptr) {
+                (void) cudaFree(a.dev_clone_src_pages);
+                a.dev_clone_src_pages = nullptr;
+                a.dev_clone_src_cap = 0;
+            }
+            if (cudaMalloc(reinterpret_cast<void**>(&a.dev_clone_src_pages), (size_t) new_cap * sizeof(int32_t)) == cudaSuccess) {
+                a.dev_clone_src_cap = new_cap;
+            } else {
+                a.dev_clone_src_pages = nullptr;
+                a.dev_clone_src_cap = 0;
+                (void) cudaGetLastError();
+                src_buf_ok = false;
+            }
+        }
+        if (src_buf_ok && a.clone_src_done_ev == nullptr) {
+            cudaEvent_t ev = nullptr;
+            if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
+                a.clone_src_done_ev = static_cast<void*>(ev);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        if (src_buf_ok && a.dev_clone_src_pages != nullptr) {
+            const cudaError_t se = cudaMemcpyAsync(a.dev_clone_src_pages, src_pages.data(),
+                                                   (size_t) n_pages * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
+            if (se == cudaSuccess) {
+                std::string ptx_err;
+                if (SharedKvBulkD2dPtx::launch_pairs(a, a.dev_clone_src_pages, to.dev_page_table,
+                                                     static_cast<uint32_t>(n_pages), cs, ptx_err)) {
+                    if (a.clone_src_done_ev != nullptr) {
+                        (void) cudaEventRecord(static_cast<cudaEvent_t>(a.clone_src_done_ev), cs);
+                    }
+                    return true;
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
         }
     }
 #endif
@@ -1867,14 +1983,19 @@ bool shared_kv_tier0_capture_stage(const SessionState& s, const ModelGeometry& g
                 }
             }
             // Hand off tmp_dev[buf] -> low-priority async D2H stream with 1 single pinned DMA transfer (0 CPU sync!).
+            bool d2h_queued = false;
             cudaError_t ce = cudaEventRecord(pg.ev_compute_ready[buf], cs);
             if (ce == cudaSuccess) ce = cudaStreamWaitEvent(pg.d2h_stream, pg.ev_compute_ready[buf], 0);
             if (ce == cudaSuccess) {
                 ce = cudaMemcpyAsync(sl.host_ptr, tmp_base, total_payload, cudaMemcpyDeviceToHost, pg.d2h_stream);
+                if (ce == cudaSuccess) d2h_queued = true;
             }
             if (ce == cudaSuccess) ce = cudaEventRecord(pg.ev_d2h_done[buf], pg.d2h_stream);
             if (ce == cudaSuccess) ce = cudaEventRecord(sl.ready_ev, pg.d2h_stream);
             if (ce != cudaSuccess) {
+                if (d2h_queued && pg.d2h_stream != nullptr) {
+                    (void) cudaStreamSynchronize(pg.d2h_stream);
+                }
                 sl.leased = false;
                 err = std::string("shared_kv_pool: tier0 pinned async D2H enqueue failed: ") + cudaGetErrorString(ce);
                 return false;
@@ -2184,7 +2305,25 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
                 return false;
             }
         }
+        bool h2d_queued = false;
+        bool h2d_recorded = false;
+        struct LeaseH2dGuard {
+            const SharedKvTier0PinnedLease& lease;
+            cudaStream_t cs;
+            bool& queued;
+            bool& recorded;
+            ~LeaseH2dGuard() {
+                if (queued && !recorded) {
+                    std::string ig_err;
+                    if (!Tier0PinnedPool::instance().record_h2d_on_lease(lease, cs, ig_err)) {
+                        (void) cudaStreamSynchronize(cs);
+                    }
+                    recorded = true;
+                }
+            }
+        } h2d_guard{lease, cs, h2d_queued, h2d_recorded};
         if (gdn_bytes > 0) {
+            h2d_queued = true;
             if (!shared_kv_upload_gdn_paced(dst.gdn_state, lease.host_ptr + lease.gdn_off, (size_t) gdn_bytes, cs, err,
                                             max_slice_bytes)) {
                 return false;
@@ -2203,6 +2342,7 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
         for (int64_t j = 0; j < n_qsa && j < 64; ++j) {
             QsaState& st = dst.qsa_states[dst.qsa_ord0 + j];
             if (st.idx_tail != nullptr && (lease.qsa_tail_mask & (1ull << j)) != 0 && lease.tail_bytes > 0) {
+                h2d_queued = true;
                 const cudaError_t ce = cudaMemcpyAsync(st.idx_tail, lease.host_ptr + lease.tail_off + (size_t) j * lease.tail_bytes,
                                                        lease.tail_bytes, cudaMemcpyHostToDevice, cs);
                 if (ce != cudaSuccess) {
@@ -2211,6 +2351,7 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
                 }
             }
             if (st.idx_dead != nullptr && (lease.qsa_dead_mask & (1ull << j)) != 0 && lease.dead_bytes > 0) {
+                h2d_queued = true;
                 const cudaError_t ce = cudaMemcpyAsync(st.idx_dead, lease.host_ptr + lease.dead_off + (size_t) j * lease.dead_bytes,
                                                        lease.dead_bytes, cudaMemcpyHostToDevice, cs);
                 if (ce != cudaSuccess) {
@@ -2219,6 +2360,7 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
                 }
             }
             if (st.idx_block_pos != nullptr && (lease.qsa_bpos_mask & (1ull << j)) != 0) {
+                h2d_queued = true;
                 const cudaError_t ce = cudaMemcpyAsync(st.idx_block_pos, lease.host_ptr + lease.bpos_off + (size_t) j * sizeof(int32_t),
                                                        sizeof(int32_t), cudaMemcpyHostToDevice, cs);
                 if (ce != cudaSuccess) {
@@ -2228,6 +2370,7 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
             }
         }
         if (dst.ple_hist != nullptr && lease.ple_bytes > 0) {
+            h2d_queued = true;
             const cudaError_t ce = cudaMemcpyAsync(dst.ple_hist, lease.host_ptr + lease.ple_off, lease.ple_bytes,
                                                    cudaMemcpyHostToDevice, cs);
             if (ce != cudaSuccess) {
@@ -2237,8 +2380,11 @@ bool shared_kv_tier0_attach_stage(const SharedKvTier0StageAnchor& anchor, Sessio
         }
         // Track this sibling's in-flight H2D on restore stream so the slot cannot be overwritten until H2D completes.
         if (!Tier0PinnedPool::instance().record_h2d_on_lease(lease, cs, err)) {
+            if (h2d_queued) (void) cudaStreamSynchronize(cs);
+            h2d_recorded = true;
             return false;
         }
+        h2d_recorded = true;
         return true;
     }
 #endif
@@ -2376,6 +2522,28 @@ SharedKvTier0PinnedStats shared_kv_tier0_pinned_stats(int device) {
     (void) device;
     return SharedKvTier0PinnedStats{};
 #endif
+}
+
+size_t shared_kv_tier0_pinned_free_slots(int device) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    return Tier0PinnedPool::instance().free_slots(device);
+#else
+    (void) device;
+    return 0;
+#endif
+}
+
+bool shared_kv_tier0_pinned_slab_full(int device) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    return Tier0PinnedPool::instance().slab_full(device);
+#else
+    (void) device;
+    return false;
+#endif
+}
+
+bool shared_kv_tier0_is_slab_exhausted_error(const std::string& err) {
+    return err.find("tier0 pinned slab exhausted") != std::string::npos;
 }
 
 void shared_kv_tier0_pinned_reset_for_test(int device) {
