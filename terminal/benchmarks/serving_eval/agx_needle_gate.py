@@ -132,7 +132,7 @@ def run_needle_gate(
             api_key=api_key,
             ca_cert_path=ca_cert_path,
             insecure_tls=insecure_tls,
-            max_tokens=40,
+            max_tokens=4096,
             stall_timeout_s=300.0,
             total_timeout_s=600.0,
         )

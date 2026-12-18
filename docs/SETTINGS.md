@@ -1343,7 +1343,7 @@ The engine flags named here are provisional until the engine's own list is final
 | `--lora FILE[:SCALE] (engine)` | Single-pass (passes=1) PEFT Safetensors LoRA loader for dense projections (GDN, QSA, shared expert, router gate) on q4_lite CUDA builds; compatible with --batch, CUDA graphs, --pipeline-windows, and MTP (default off). | engine-flag | opt-in |
 
 
-## Serve-side scheduling, session, vision & NVMe switches (Terminal) (45)
+## Serve-side scheduling, session, vision & NVMe switches (Terminal) (53)
 
 Environment variables read by the Python serving frontend (`terminal/serve/`). All opt-in switches stay off unless enabled.
 
@@ -1394,4 +1394,12 @@ Environment variables read by the Python serving frontend (`terminal/serve/`). A
 | `STRATA_LINEAGE_MEM_MAX_MIB` | Maximum in-memory byte cap in MiB for the ResponseLineageStore response cache (default 64). | env | opt-in |
 | `STRATA_LINEAGE_TTL_SEC` | Maximum age in seconds before response_lineage.sqlite rows expire under the background reaper (default inherits STRATA_NVME_TTL_SEC = 604800 = 7 days). | env | opt-in |
 | `STRATA_LINEAGE_MAX_ROWS` | Maximum retained rows per table in response_lineage.sqlite enforced by the background reaper (default 50000). | env | opt-in |
+| `STRATA_BADMIT_THINK_REWIND` | Enable `<think>`-aware turn-checkpoint (`turn_k`) prefix matching inside batch admission (`BADMIT`) so stripped multi-turn prompts join cohorts cleanly (default 0). | env | opt-in |
+| `STRATA_BADMIT_ZERO_WAIT_BYPASS` | Bypass the `BADMIT` coalescing wait (`0 ms`) for over-delta leaders and idle single-request arrivals when no cohort can form (default 0). | env | opt-in |
+| `STRATA_FAST_BINARY_PREFIX` | Use zero-copy `memoryview(array('i'))` `O(log N)` binary-search prefix matching in scheduler and slot admission (default 0). | env | opt-in |
+| `STRATA_NVME_SINGLEFLIGHT` | Coalesce concurrent inflight `NVME_HYDRATE_START` and `NVME_CLONE_BASE` IPC requests with single-sibling leader promotion (default 0). | env | opt-in |
+| `STRATA_SINGLEFLIGHT_HIERARCHY` | Deduplicate concurrent `L0 -> L1 -> L2` forked-agent prefix captures via hierarchical singleflight with single-sibling promotion (default 0). | env | opt-in |
+| `STRATA_TAIL_CHUNK_ANCHOR` | Compute 2048-token prompt-tail floor anchors on non-ephemeral requests for prefix-sharing continuity (default 0). | env | opt-in |
+| `STRATA_TAIL_CHUNK_ANCHOR_WIRE` | Emit `tail_anchor=<N>` on engine IPC commands when `STRATA_TAIL_CHUNK_ANCHOR=1` and the engine supports tail-chunk anchor fusion (default 0). | env | opt-in |
+| `STRATA_TURN_K_LINEAGE` | Register pre-`<think>` `turn_k` prefix aliases in `session_router` so evicted multi-turn sessions rehydrate cleanly to their parked checkpoint (default 0). | env | opt-in |
 

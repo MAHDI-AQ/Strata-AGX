@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import array
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows CI has no fcntl
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import io
 import json
@@ -152,6 +155,7 @@ class TestNvmeReaper(unittest.TestCase):
             self.assertFalse(os.path.exists(session_path(tmp, k1)))
             self.assertTrue(os.path.exists(session_path(tmp, k2)))
 
+    @unittest.skipIf(fcntl is None, "fcntl unavailable on Windows")
     def test_noatime_mtime_touch_throttled_and_flock_inode_race_safety(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             reaper = NvmeReaper(

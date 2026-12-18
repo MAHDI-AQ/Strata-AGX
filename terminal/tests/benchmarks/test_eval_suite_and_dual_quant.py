@@ -515,7 +515,7 @@ class TestDualQuantRecipesAndEvalSuite(unittest.TestCase):
             )
         self.assertEqual(rec["verdict"], "PASS")
         self.assertEqual(len(captured_bodies), 1)
-        self.assertEqual(captured_bodies[0]["max_tokens"], 40)
+        self.assertEqual(captured_bodies[0]["max_tokens"], 4096)
 
     def test_profile_plan_propagates_api_key_file_and_ca_cert_into_execute_tier_run(self) -> None:
         with tempfile.TemporaryDirectory() as td:
