@@ -1009,12 +1009,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     bool rs_vram_only = false;
     const bool ring_sink_active =
         strata::core::mtp_ring_get_fields(st_, &rs_ring_tok, &rs_sink_tok, nullptr, nullptr, &rs_vram_only, nullptr);
+    constexpr size_t kMtpFloorBytes = 256;   // 64 x int32_t: [0] scalar floor, [4..63] per-slot batch floors (M <= 32)
     if ((floor_on_ || ring_sink_active) && h_floor_ == nullptr) {
-        if (!mapped(64, (void**) &h_floor_, (void**) &m_floor_)) {
+        if (!mapped(kMtpFloorBytes, (void**) &h_floor_, (void**) &m_floor_)) {
             err = "mtp: the window floor does not fit";
             return false;
         }
-        std::memset(h_floor_, 0, 64);
+        std::memset(h_floor_, 0, kMtpFloorBytes);
     }
     if (ring_sink_active) {
         strata::core::mtp_ring_bind_floor_ptr(st_, h_floor_, cell_floor_);
@@ -1026,6 +1027,21 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                          (long long) rs_sink_tok, (long long) (rs_sink_tok / s.page_size),
                          (long long) (rs_ring_tok - rs_sink_tok),
                          rs_vram_only ? "0 MiB" : "host-backed");
+            const char* split_env = std::getenv("STRATA_SPLIT_MTP_BATCH");
+            const bool split_mtp_batch_on =
+                split_env != nullptr && split_env[0] != '\0' && std::atoi(split_env) != 0;
+            const char* batch_ring_env = std::getenv("STRATA_MTP_BATCH_RING");
+            const bool batch_ring_on = batch_ring_env == nullptr || batch_ring_env[0] != '0';
+            if ((split_mtp_batch_on && rs_sink_tok > 0) || batch_ring_on) {
+                std::fprintf(stderr,
+                             "strata mtp: WARNING: Prefill::draft_kv batch prefill (STRATA_MTP_BATCH_RING=%s, "
+                             "STRATA_SPLIT_MTP_BATCH=%s) is not yet ring/sink-aware; sink pages [0..%lld) and "
+                             "valid_floor may be skipped on long prompts until prefill.cpp integration lands "
+                             "(set STRATA_MTP_BATCH_RING=0 to force the drafter's own ring/sink-aware pass)\n",
+                             batch_ring_env ? batch_ring_env : "<default:1>",
+                             split_env ? split_env : "<unset>",
+                             (long long) rs_sink_tok);
+            }
         }
     }
 #else
@@ -3328,7 +3344,7 @@ void MtpDrafter::kv_restore(int64_t upto) {
     const bool rs_on =
         strata::core::mtp_ring_get_fields(st_, &rs_ring_tok, &rs_sink_tok, nullptr, nullptr, &rs_vram_only, nullptr);
     if (rs_on && (rs_vram_only || !st_.host.present())) {
-        // VRAM-only ring (Carbon Invariant #2): never touch null st_.host; clamp valid_floor_ so deep rewinds
+        // VRAM-only ring (truncate_to floor invariant): never touch null st_.host; clamp valid_floor_ so deep rewinds
         // below valid_floor_ attend cleanly ONLY to [0..min(n_kv, S)) U [valid_floor_..n_kv).
         strata::core::mtp_ring_truncate_to(st_, upto, cell_floor_);
         return;
@@ -5297,7 +5313,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
 #ifdef STRATA_Q4_OPT
         int64_t rs_sink_tok = 0;
         const bool rs_on = strata::core::mtp_ring_get_fields(st_, nullptr, &rs_sink_tok, nullptr, nullptr, nullptr, nullptr);
-        if (rs_on && m_floor_ != nullptr && window_ > 0) {
+        if (rs_on && m_floor_ != nullptr && window_ > 0 && T <= 60) {
             window_ids_ring_sink_batch(step_d, T, (int) window_, floor_on_ ? 0 : (int) rs_sink_tok, ident_, cap_,
                                        m_floor_ + 4, cs);
         } else if (window_ > 0) {
@@ -5782,7 +5798,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                     const int a = it.keep - 1;
                     h_bm_tok_[M + i] = it.tokens[a];
                     put_step(M + i, it.pos0 + a);
-                    if (h_floor_ != nullptr && i < 8) {
+                    if (h_floor_ != nullptr && i < 60) {
                         const int64_t fl = strata::core::mtp_ring_pre_launch_floor(
                             it.slot->st_, it.pos0 + it.keep, it.slot->cell_floor_);
                         ((volatile int32_t*) h_floor_)[4 + i] = (int32_t) std::min<int64_t>(fl, 0x7fffffff);
@@ -5790,7 +5806,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 } else {
                     h_bm_tok_[M + i] = 0;
                     put_step(M + i, 0);
-                    if (h_floor_ != nullptr && i < 8) ((volatile int32_t*) h_floor_)[4 + i] = 0;
+                    if (h_floor_ != nullptr && i < 60) ((volatile int32_t*) h_floor_)[4 + i] = 0;
                 }
             }
 
@@ -5868,7 +5884,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             h_bm_tok_[M + i] = it.tokens[a];
             put_step(M + i, it.pos0 + a);
 #ifdef STRATA_Q4_OPT
-            if (h_floor_ != nullptr && i < 8) {
+            if (h_floor_ != nullptr && i < 60) {
                 const int64_t fl = strata::core::mtp_ring_pre_launch_floor(
                     it.slot->st_, it.pos0 + it.keep, it.slot->cell_floor_);
                 ((volatile int32_t*) h_floor_)[4 + i] = (int32_t) std::min<int64_t>(fl, 0x7fffffff);

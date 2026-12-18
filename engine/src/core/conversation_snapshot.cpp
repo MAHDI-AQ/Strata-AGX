@@ -2022,12 +2022,21 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
             error = "conversation snapshot: incompatible compact MTP ring extent";
             return false;
         }
+        if ((meta.sink_tokens % l.page_size) != 0) {
+            error = "conversation snapshot: compact MTP ring sink_tokens not page-aligned";
+            return false;
+        }
         const int64_t total_pages = upto > 0 ? ((upto + l.page_size - 1) / l.page_size) : 0;
         const int64_t saved_pages = image.cells / image.page_size;
         const int64_t meta_sink_pages = meta.sink_tokens / l.page_size;
         const int64_t saved_sink_pages = std::min<int64_t>(total_pages, meta_sink_pages);
-        if (saved_sink_pages + meta.roll_pages != saved_pages ||
+        if (saved_pages > total_pages ||
+            meta.roll_pages > total_pages ||
+            meta.roll_begin_page > total_pages ||
+            meta.roll_pages > total_pages - saved_sink_pages ||
+            saved_sink_pages + meta.roll_pages != saved_pages ||
             (meta.roll_pages > 0 && (meta.roll_begin_page < saved_sink_pages ||
+                                     meta.roll_begin_page > total_pages - meta.roll_pages ||
                                      meta.roll_begin_page + meta.roll_pages != total_pages))) {
             error = "conversation snapshot: inconsistent compact MTP ring page ranges";
             return false;
@@ -2405,7 +2414,7 @@ namespace {
 // Restore either a compact MTP ring snapshot (kFormatCompactMtpRing) OR a legacy v1 full linear
 // snapshot into a VRAM-only MTP ring (or a compact snapshot into a host-backed state).
 // Applies exact non-power-of-two sink-pinned modulo mapping and persists/restores valid_floor_
-// with Carbon Invariant #2 on prefix rewind below valid_floor_.
+// with the truncate_to floor invariant on prefix rewind below valid_floor_.
 bool restore_mtp_ring_snapshot(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                int64_t captured, int64_t upto, std::string& error) {
     const auto shapes = strata::kernels::qsa_real_shapes();
@@ -2509,7 +2518,7 @@ bool restore_mtp_ring_snapshot(const ConversationKv& image, const QsaState& st, 
 
         if (!dst_vram_ring && !refresh_residency(st, g, upto, error)) return false;
 
-        // 3. Reconstruct exact valid_floor_ with Carbon Invariant #2 on deep prefix rewinds.
+        // 3. Reconstruct exact valid_floor_ with the truncate_to floor invariant on deep prefix rewinds.
         int64_t vf = meta.valid_floor;
         if (meta.roll_pages == 0) {
             if (src_sink_pages < end_page) vf = std::max<int64_t>(vf, std::max<int64_t>(target_sink_tok, src_sink_pages * P));
@@ -2972,6 +2981,10 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
             error = "conversation swap: shared prefix image";
             return false;
         }
+        if (is_compact_mtp_ring_image(image) || is_vram_only_mtp_ring(st)) {
+            error = "conversation swap: compact or VRAM-only MTP ring not supported";
+            return false;
+        }
 #endif
         if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
             image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
@@ -3118,6 +3131,12 @@ void conversation_kv_swap_publish(ConversationSwapPlan& plan, SavedConversation&
 
 bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, std::string& error) {
+#ifdef STRATA_Q4_OPT
+    if (is_vram_only_mtp_ring(st)) {
+        error = "conversation snapshot: VRAM-only MTP ring does not support linear K/V source";
+        return false;
+    }
+#endif
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     SessionKvSource s;
@@ -4021,6 +4040,10 @@ bool conversation_stream_hydrate_v2_to_sessions(
             auto validate_kv_layer = [&](const stream_hydrate_detail::StageMetaDesc::KvMeta& km,
                                          const QsaState& qst, bool index,
                                          std::array<size_t, 5>& out_sizes) -> bool {
+                if (is_vram_only_mtp_ring(qst) || (km.format & kFormatCompactMtpRing) != 0) {
+                    err = "stream hydrate gpu: VRAM-only/compact MTP ring requires standard fallback";
+                    return false;
+                }
                 Layout lay{};
                 if (!layout(qst, g, seq_upto, index, lay, err)) return false;
                 if (!valid(qst, lay, seq_upto, err)) return false;
@@ -4300,6 +4323,10 @@ bool conversation_stream_hydrate_v2_to_sessions(
         }
 
         // Non-SharedKvArena layer (contiguous VRAM or host-mapped MTP draft)
+        if (is_vram_only_mtp_ring(*qst)) {
+            err = "stream hydrate gpu: VRAM-only MTP ring cannot stream linearly";
+            return false;
+        }
         if (part >= 5u) {
             err = "stream hydrate gpu: invalid K/V part index";
             return false;
