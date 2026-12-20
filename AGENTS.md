@@ -135,3 +135,14 @@ All fork optimizations below are **opt-in** (`terminal/data/settings-register.js
   - `STRATA_ATTN_NOSPLIT_MIN_CHUNKS=64` (`engine/src/kernels/cuda/qsa_decode_attn.cu`): sets `SPLIT_HEAD=false` for `!rot_q && n_chunks >= min` (`24/24` bitwise parity `0` bit diffs, `-10.7%` on `32k` `Q4_0`, `SD_r262k_c4 +12.98%`, `b196 agg_decode +30.40%`).
   - Verified on `4× RTX 4090` (`sm_89`, `8×512k @ 294,912`, `--layer-split 14,27,39 --split-device 3,2,1 --prefill 4096 --ple-io direct --ple-row-cache 16777216`): `SD_r262144_c8 = 716.39 tok/s`, `SD_r32768_c8 = 769.46`, `MPD_a65536 = 372.06`, `burst65 = 259.95 tpm` (`228.09 agg_dec`), `burst196 = 254.33 tpm` (`180.95 agg_dec`), isolated `400k` cold+warm exact (`950 MiB` min free VRAM), `2× 20×65k` fleet rotations (`20/20`, `0` leaks), `100/0/100` smokes, `0` disallowed spills, and `3/3` CI green.
 - **Rejected / Disabled (`KEEP 0` / `OFF`):** `STRATA_SLOT_READ`, `STRATA_KV_COPY_RESIDENT`, `STRATA_TOPK_SPLIT`, `STRATA_PREFILL_HELP`, `STRATA_ATTN_NOSPLIT_DEEP`, `--mtp-window 8192`, `STRATA_GU_SWIGLU`, `STRATA_PIPED_SUFFIX`, `STRATA_PF_W8_CACHE_MIB=256`.
+
+## Privacy & Cloud-Egress Guard (MANDATORY)
+
+Applies to **all** repositories (public **and** private), commits, PRs, gists, issues, and CI logs.
+
+1. **No personal identifiers in code, docs, tests, or logs:** Never commit real names, surnames, personal emails, phone numbers, cities/addresses, family names, private domains/URLs, or internal org/lab names. Always use synthetic placeholders (`<user>`, `user@example.com`, `example.com`).
+2. **No workstation or network fingerprints:** Never commit OS user paths (`C:\Users\<name>`, `/home/<name>`, `/mnt/c/Users/...`), hostnames, LAN/Tailscale IPs, SSH aliases, or private ports. Use environment variables (`$HOME`, `$env:USERPROFILE`, `tmp_path`).
+3. **No real AI/session dumps as fixtures:** Never commit serialized system prompts, assistant memories, chat transcripts, `.env` files, API payloads, or runtime databases as test fixtures, examples, or debug artifacts. Build minimal synthetic fixtures from scratch.
+4. **No self-leaking denylists:** Never hardcode real names, emails, hostnames, IPs, or private project names inside tracked privacy scanners, test regexes, `AGENTS.md`, `GEMINI.md`, or CI YAML. Keep private patterns strictly outside git in `~/.config/privacy-guard/denylist.txt` (or an encrypted CI secret).
+5. **Commit identity & timezone:** Always commit with the globally configured handle and GitHub noreply email (never override `user.name` or `user.email` with personal details in local `.git/config`), and use UTC timestamps (`TZ=UTC`) when committing.
+6. **Never bypass the guard:** Do not use `--no-verify` to skip the global `~/.config/privacy-guard/hooks` checks. On any block or historical leak, stop, fix the flagged line/filename, and notify the user before pushing.
