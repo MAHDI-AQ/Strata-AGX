@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 
 from aiohttp import web
 
@@ -22,20 +24,31 @@ if str(_TERMINAL_ROOT) not in sys.path:
 
 from benchmarks.eval_harness.teamwork import (
     AsyncOpenAIChatClient,
+    NonRetryableHTTPError,
     SHARED_SYSTEM_PROMPT,
     TeamworkCase,
     TeamworkCaseRecord,
     TeamworkConfig,
     build_shared_problem_prefix,
+    canonicalize_code,
+    extract_final_answer,
     load_completed_records,
+    load_completed_records_by_key,
     peer_teamwork_solver,
     render_markdown_report,
+    run_adversarial_test_matrix,
     run_benchmark_teamwork,
+    select_consensus,
     solve_case_teamwork,
     summarize_jsonl_file,
     summarize_records,
     verify_code_candidate,
     verify_math_script,
+)
+from benchmarks.eval_harness.teamwork.sandbox import (
+    VerificationOutcome,
+    deduplicate_peer_tests,
+    math_script_substantiates_answer,
 )
 from benchmarks.eval_harness.teamwork.summarize_teamwork import main as summarize_cli_main
 
@@ -717,6 +730,408 @@ class TestTeamworkProtocol(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(out_md.is_file())
             parsed_json = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(parsed_json["recommendation"], "RECOMMENDED")
+
+    async def test_p0_4_sandbox_env_scrub_output_cap_and_matrix_limits(self) -> None:
+        from tools.eval_core.sandbox_exec import run_python_snippet, run_sandboxed_command
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "OPENAI_API_KEY": "sk-secret-must-not-leak",
+                "HF_TOKEN": "hf-secret-must-not-leak",
+                "STRATA_AUTH_SECRET": "top-secret",
+            },
+            clear=False,
+        ):
+            res = await asyncio.to_thread(
+                run_python_snippet,
+                "import os\n"
+                "assert 'OPENAI_API_KEY' not in os.environ\n"
+                "assert 'HF_TOKEN' not in os.environ\n"
+                "assert 'STRATA_AUTH_SECRET' not in os.environ\n"
+                "print('CLEAN_ENV_OK')\n",
+                "",
+                timeout_s=5.0,
+            )
+            self.assertTrue(res.exit_code == 0, res.stderr)
+            self.assertIn("CLEAN_ENV_OK", res.stdout)
+
+        # Fail-closed when caller attempts to inject sensitive extra_env
+        with self.assertRaises(ValueError):
+            run_sandboxed_command(
+                [sys.executable, "-c", "pass"],
+                extra_env={"MY_API_KEY": "leak"},
+                timeout_s=5.0,
+            )
+
+        # Bounded stdout streaming read caps memory strictly to max_output_bytes
+        flood = await asyncio.to_thread(
+            run_sandboxed_command,
+            [sys.executable, "-I", "-c", "import sys; sys.stdout.write('A' * 600000)"],
+            timeout_s=5.0,
+            max_output_bytes=262_144,
+        )
+        self.assertEqual(flood.exit_code, 0)
+        self.assertEqual(len(flood.stdout.encode("utf-8")), 262_144)
+
+        # Optional isolation fails closed if requested binary is missing
+        with mock.patch("tools.eval_core.sandbox_exec.shutil.which", return_value=None):
+            with self.assertRaises(RuntimeError):
+                run_sandboxed_command([sys.executable, "-c", "pass"], isolation="bwrap", timeout_s=5.0)
+            with self.assertRaises(RuntimeError):
+                run_sandboxed_command([sys.executable, "-c", "pass"], isolation="docker", timeout_s=5.0)
+
+        # Round 2 test block cap: 20 blocks/peer -> capped at max_tests_per_peer=5
+        peer_tests = {
+            0: [f"assert add(1, {i}) == {1 + i}" for i in range(20)],
+            1: [f"assert add(2, {i}) == {2 + i}" for i in range(20)],
+        }
+        deduped = deduplicate_peer_tests(peer_tests, max_tests_per_peer=5)
+        self.assertEqual(len(deduped), 10)
+        self.assertEqual(sum(1 for a, _ in deduped if a == 0), 5)
+        self.assertEqual(sum(1 for a, _ in deduped if a == 1), 5)
+
+        # Matrix wall-clock budget exhaustion halts gracefully with exact counters
+        slow_scores = await asyncio.to_thread(
+            run_adversarial_test_matrix,
+            ["def add(a, b):\n    import time; time.sleep(2.0); return a + b\n", "def add(a, b):\n    return a + b\n"],
+            {0: ["assert add(1, 2) == 3"]},
+            timeout_s=0.3,
+            max_total_wall_s=0.5,
+        )
+        self.assertEqual(len(slow_scores), 2)
+        self.assertGreaterEqual(slow_scores[0].executions_run, 1)
+        self.assertGreaterEqual(slow_scores[0].executions_timed_out, 1)
+        self.assertTrue(any(s.budget_exhausted for s in slow_scores))
+
+    async def test_p0_6_code_domain_final_answer_does_not_collapse(self) -> None:
+        impl0 = "def solve(xs):\n    return xs[0]\n"
+        impl1 = "def solve(xs):\n    return max(xs) if xs else 0\n"
+        impl2 = "def solve(xs):\n    return sum(xs)\n"
+
+        # extract_final_answer must prefer the code block over FINAL_ANSWER: solve
+        txt0 = f"```python\n{impl0}```\nFINAL_ANSWER: solve"
+        txt1 = f"```python\n{impl1}```\nFINAL_ANSWER: solve"
+        txt2 = f"```python\n{impl2}```\nFINAL_ANSWER: solve"
+        self.assertIn("return xs[0]", extract_final_answer(txt0, domain="code"))
+        self.assertNotEqual(canonicalize_code(impl0), canonicalize_code(impl1))
+        # Comments/whitespace differences canonicalize identically
+        self.assertEqual(
+            canonicalize_code("def f(x):\n    return x + 1\n"),
+            canonicalize_code("def f(x): # comment\n\n    return   x+1\n"),
+        )
+
+        # Three distinct implementations ALL emitting `FINAL_ANSWER: solve` must NOT
+        # trigger early_exit_unanimous, must NOT report 3-0, and must NOT collapse majvote.
+        def responder(_payload: dict[str, Any], _hdrs: dict[str, str], round_num: int, peer_idx: int) -> dict[str, Any]:
+            impl = (impl0, impl1, impl2)[peer_idx]
+            if round_num == 2:
+                return _make_chat_json("```python\nassert solve([]) == 0\n```")
+            return _make_chat_json(f"```python\n{impl}```\nFINAL_ANSWER: solve")
+
+        def grader(_case: TeamworkCase, _ans: str, code: str) -> bool:
+            return "max(xs) if xs else 0" in code
+
+        async with _MockOpenAIServer(responder) as srv:
+            cfg = TeamworkConfig(
+                model="Qwen4-35B-A3B",
+                base_url=srv.base_url,
+                early_exit_unanimous=True,
+                enable_sandbox_verification=True,
+                sandbox_timeout_s=5.0,
+            )
+            case = TeamworkCase(
+                case_id="code-collapse-1",
+                prompt="Implement solve(xs).",
+                domain="code",
+                public_smoke_test="assert solve([3]) == 3\n",
+            )
+            async with AsyncOpenAIChatClient(base_url=cfg.base_url, model=cfg.model) as client:
+                rec = await solve_case_teamwork(case, client, cfg, evaluator=grader)
+
+            self.assertFalse(rec.early_exited)
+            self.assertEqual(rec.agreement_pattern, "1-1-1")
+            self.assertEqual(rec.phase1_agreement_pattern, "1-1-1")
+            self.assertEqual(rec.selected_peer_index, 1)
+            self.assertFalse(rec.single_agent_peer1_correct)
+            self.assertFalse(rec.majvote_3peer_correct)
+            self.assertTrue(rec.teamwork_3peer_correct)
+            self.assertEqual(len(srv.requests), 9)
+
+        # Three AST-identical implementations (differing only in comments) DO early-exit 3-0.
+        def same_responder(_payload: dict[str, Any], _hdrs: dict[str, str], _round_num: int, peer_idx: int) -> dict[str, Any]:
+            return _make_chat_json(f"```python\n# peer {peer_idx}\ndef solve(xs):\n    return max(xs) if xs else 0\n```\nFINAL_ANSWER: solve")
+
+        async with _MockOpenAIServer(same_responder) as srv_same:
+            cfg_same = TeamworkConfig(
+                model="Qwen4-35B-A3B",
+                base_url=srv_same.base_url,
+                early_exit_unanimous=True,
+                enable_sandbox_verification=True,
+                sandbox_timeout_s=5.0,
+            )
+            case_same = TeamworkCase(
+                case_id="code-same-1",
+                prompt="Implement solve(xs).",
+                domain="code",
+                public_smoke_test="assert solve([3]) == 3\n",
+            )
+            async with AsyncOpenAIChatClient(base_url=cfg_same.base_url, model=cfg_same.model) as client:
+                rec_same = await solve_case_teamwork(case_same, client, cfg_same, evaluator=grader)
+            self.assertTrue(rec_same.early_exited)
+            self.assertEqual(rec_same.agreement_pattern, "3-0")
+            self.assertEqual(len(srv_same.requests), 3)
+
+    async def test_p1_10_round3_label_mapping_math_override_guard_and_exact_counters(self) -> None:
+        # 1) Direct check: math_script_substantiates_answer rejects trivial `print("ok")`
+        ok_trivial = VerificationOutcome(True, 0, False, 1.0, "ok\n", "", kind="math")
+        self.assertFalse(math_script_substantiates_answer("print('ok')", ok_trivial, "42"))
+        self.assertTrue(math_script_substantiates_answer("assert 6 * 7 == 42", ok_trivial, "42"))
+        ok_marker_mismatch = VerificationOutcome(True, 0, False, 1.0, "VERIFIED_ANSWER: 99\n", "", kind="math")
+        self.assertFalse(math_script_substantiates_answer("print('VERIFIED_ANSWER: 99')", ok_marker_mismatch, "42"))
+        ok_marker_match = VerificationOutcome(True, 0, False, 1.0, "VERIFIED_ANSWER: 42\n", "", kind="math")
+        self.assertTrue(math_script_substantiates_answer("print('VERIFIED_ANSWER: 42')", ok_marker_match, "42"))
+
+        # 2) Direct check: self-authored math verification cannot override 2-1 majority by default
+        res_no_override = select_consensus(
+            domain="math",
+            round1_answers=["10", "10", "99"],
+            round3_answers=["10", "10", "99"],
+            math_verifications={
+                0: VerificationOutcome(False, 1, False, 1.0, "", "err", kind="math"),
+                1: VerificationOutcome(False, 1, False, 1.0, "", "err", kind="math"),
+                2: VerificationOutcome(True, 0, False, 1.0, "ok", "", kind="math"),
+            },
+            allow_math_majority_override=False,
+        )
+        self.assertEqual(res_no_override.selection_method, "majority_2_1")
+        self.assertEqual(res_no_override.selected_answer, "10")
+
+        # 3) End-to-end Round 3 label mapping + math override block + no literal "TIMEOUT" false positive
+        def responder(_payload: dict[str, Any], _hdrs: dict[str, str], round_num: int, peer_idx: int) -> dict[str, Any]:
+            if round_num == 1:
+                ans = "99" if peer_idx == 2 else "42"
+                return _make_chat_json(f"DRAFT_{peer_idx}\nFINAL_ANSWER: {ans}")
+            if round_num == 2:
+                return _make_chat_json(f"CRITIQUE_{peer_idx}: check Candidate X and Candidate Y")
+            if peer_idx == 2:
+                # Minority peer emits vacuous exit-0 script; must NOT override 2-1 majority
+                return _make_chat_json(
+                    "DECISION: KEPT\nJUSTIFICATION: ok\n```python\nprint('ok')\n```\nFINAL_ANSWER: 99"
+                )
+            return _make_chat_json(
+                "DECISION: KEPT\nJUSTIFICATION: verified\n```python\nassert 1 == 2\n```\nFINAL_ANSWER: 42"
+            )
+
+        async with _MockOpenAIServer(responder) as srv:
+            cfg = TeamworkConfig(
+                model="Qwen4-35B-A3B",
+                base_url=srv.base_url,
+                enable_sandbox_verification=True,
+                sandbox_timeout_s=5.0,
+            )
+            case = TeamworkCase(case_id="lbl-1", prompt="What is 6*7?", domain="math", target="42")
+            async with AsyncOpenAIChatClient(base_url=cfg.base_url, model=cfg.model) as client:
+                rec = await solve_case_teamwork(case, client, cfg)
+
+            self.assertEqual(rec.agreement_pattern, "2-1")
+            self.assertEqual(rec.selection_method, "majority_2_1")
+            self.assertEqual(rec.selected_answer, "42")
+            self.assertTrue(rec.teamwork_3peer_correct)
+            self.assertEqual(rec.sandbox_timeouts, 0)
+
+            for req in [r for r in srv.requests if r["round"] == 3]:
+                user_msg = req["payload"]["messages"][-1]["content"]
+                self.assertIn("your Round 1 draft was labeled Candidate ", user_msg)
+
+        # Literal word "TIMEOUT" in ValueError text must NOT increment sandbox_timeouts
+        def timeout_text_responder(_payload: dict[str, Any], _hdrs: dict[str, str], round_num: int, peer_idx: int) -> dict[str, Any]:
+            if round_num == 2:
+                return _make_chat_json("```python\nassert f(1) == 2\n```")
+            return _make_chat_json(
+                "```python\ndef f(x):\n    raise ValueError('TIMEOUT_CONFIG_MISSING')\n```\nFINAL_ANSWER: f"
+            )
+
+        async with _MockOpenAIServer(timeout_text_responder) as srv_t:
+            cfg_t = TeamworkConfig(
+                model="Qwen4-35B-A3B",
+                base_url=srv_t.base_url,
+                enable_sandbox_verification=True,
+                sandbox_timeout_s=5.0,
+            )
+            case_t = TeamworkCase(
+                case_id="lit-timeout-1",
+                prompt="Implement f(x).",
+                domain="code",
+                public_smoke_test="assert f(1) == 2\n",
+            )
+            async with AsyncOpenAIChatClient(base_url=cfg_t.base_url, model=cfg_t.model) as client:
+                rec_t = await solve_case_teamwork(case_t, client, cfg_t)
+            self.assertEqual(rec_t.sandbox_timeouts, 0)
+            self.assertGreaterEqual(rec_t.sandbox_verifications_run, 6)
+
+    async def test_p1_11_resume_keys_by_model_mode_and_client_http_retries(self) -> None:
+        def responder(_payload: dict[str, Any], _hdrs: dict[str, str], round_num: int, _peer_idx: int) -> dict[str, Any]:
+            if round_num == 2:
+                return _make_chat_json("check.")
+            return _make_chat_json("DECISION: KEPT\nJUSTIFICATION: ok\nFINAL_ANSWER: 7")
+
+        cases = [TeamworkCase(case_id="rk1", prompt="3+4?", domain="math", target="7")]
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "resume.jsonl"
+            async with _MockOpenAIServer(responder) as srv:
+                cfg_a = TeamworkConfig(
+                    model="Model-A",
+                    mode="majvote",
+                    base_url=srv.base_url,
+                    enable_sandbox_verification=False,
+                )
+                await run_benchmark_teamwork(cases, cfg_a, output_jsonl=ckpt)
+                self.assertEqual(len(srv.requests), 3)
+
+                # Different mode must NOT falsely skip rk1
+                srv.requests.clear()
+                cfg_b = TeamworkConfig(
+                    model="Model-A",
+                    mode="anti_sycophancy",
+                    base_url=srv.base_url,
+                    enable_sandbox_verification=False,
+                )
+                await run_benchmark_teamwork(cases, cfg_b, output_jsonl=ckpt)
+                self.assertEqual(len(srv.requests), 9)
+
+                # Different model must NOT falsely skip rk1
+                srv.requests.clear()
+                cfg_c = TeamworkConfig(
+                    model="Model-B",
+                    mode="majvote",
+                    base_url=srv.base_url,
+                    enable_sandbox_verification=False,
+                )
+                await run_benchmark_teamwork(cases, cfg_c, output_jsonl=ckpt)
+                self.assertEqual(len(srv.requests), 3)
+
+                by_key, had_corrupt = load_completed_records_by_key(ckpt)
+                self.assertFalse(had_corrupt)
+                self.assertEqual(len(by_key), 3)
+                self.assertIn(("rk1", "Model-A", "majvote"), by_key)
+                self.assertIn(("rk1", "Model-A", "anti_sycophancy"), by_key)
+                self.assertIn(("rk1", "Model-B", "majvote"), by_key)
+
+        # HTTP client retry discipline: 400/401/403/404 MUST fail immediately without retrying; 429/503 DO retry.
+        counts = {"400": 0, "401": 0, "404": 0, "429": 0, "503": 0}
+
+        async def _make_app(mode: str) -> tuple[web.AppRunner, str]:
+            app = web.Application()
+
+            async def _handler(_req: web.Request) -> web.Response:
+                counts[mode] += 1
+                if mode in ("429", "503") and counts[mode] >= 2:
+                    return web.json_response(_make_chat_json("recovered"))
+                return web.Response(status=int(mode), text=f"err {mode}")
+
+            app.router.add_post("/v1/chat/completions", _handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+            return runner, f"http://127.0.0.1:{port}/v1"
+
+        for bad_code in ("400", "401", "404"):
+            runner, url = await _make_app(bad_code)
+            try:
+                async with AsyncOpenAIChatClient(base_url=url, model="Model-X", max_retries=3, retry_backoff_s=0.05) as client:
+                    with self.assertRaises(NonRetryableHTTPError) as ctx:
+                        await client.chat_completion([{"role": "user", "content": "hi"}])
+                    self.assertEqual(ctx.exception.status, int(bad_code))
+                self.assertEqual(counts[bad_code], 1)
+            finally:
+                await runner.cleanup()
+
+        for transient_code in ("429", "503"):
+            runner, url = await _make_app(transient_code)
+            try:
+                async with AsyncOpenAIChatClient(base_url=url, model="Model-X", max_retries=2, retry_backoff_s=0.05) as client:
+                    resp = await client.chat_completion([{"role": "user", "content": "hi"}])
+                    self.assertEqual(resp.content, "recovered")
+                self.assertEqual(counts[transient_code], 2)
+            finally:
+                await runner.cleanup()
+
+    async def test_p2_3_single_mode_and_summarize_honesty(self) -> None:
+        def responder(_payload: dict[str, Any], _hdrs: dict[str, str], _round_num: int, _peer_idx: int) -> dict[str, Any]:
+            return _make_chat_json("FINAL_ANSWER: 99")
+
+        async with _MockOpenAIServer(responder) as srv:
+            cfg = TeamworkConfig(
+                model="Qwen4-35B-A3B",
+                base_url=srv.base_url,
+                mode="single",
+                enable_sandbox_verification=False,
+            )
+            case = TeamworkCase(case_id="s-1", prompt="x?", domain="math", target="99")
+            async with AsyncOpenAIChatClient(base_url=cfg.base_url, model=cfg.model) as client:
+                rec = await solve_case_teamwork(case, client, cfg)
+            self.assertEqual(rec.agreement_pattern, "single")
+            self.assertEqual(rec.phase1_agreement_pattern, "single")
+            self.assertIsNone(rec.majvote_3peer_correct)
+
+        # Missing majvote_3peer_correct must NOT be silently replaced by single_agent_peer1_correct
+        single_summary = summarize_records([rec], benchmark_name="SingleOnly")
+        self.assertEqual(single_summary["n_majvote_graded"], 0)
+        self.assertEqual(single_summary["majvote_3x"]["total"], 0)
+        self.assertIsNone(single_summary["delta_vs_majvote_pp"])
+        self.assertIsNone(single_summary["mcnemar_teamwork_vs_majvote"])
+        md_single = render_markdown_report([single_summary])
+        self.assertIn("n/a", md_single)
+        self.assertNotIn("—", md_single)
+
+        # Accuracy regression with zero flips must NOT claim "sycophancy regression"
+        reg_no_flip = TeamworkCaseRecord(
+            case_id="rf1",
+            domain="math",
+            mode="anti_sycophancy",
+            model="Qwen4-35B-A3B",
+            run_id="r",
+            single_agent_peer1_correct=True,
+            majvote_3peer_correct=False,
+            teamwork_3peer_correct=False,
+            prompt_tokens=100,
+            cached_tokens=0,
+            completion_tokens=10,
+            reasoning_tokens=0,
+            prefill_cache_hit_rate=0.0,
+            prompt_tokens_1x=100,
+            cached_tokens_1x=0,
+            completion_tokens_1x=10,
+            reasoning_tokens_1x=0,
+            token_multiplier_vs_1x=1.0,
+            total_token_multiplier_vs_1x=1.0,
+            wall_ms_1x=10.0,
+            wall_ms_3x=10.0,
+            wall_multiplier_vs_1x=1.0,
+            agreement_pattern="2-1",
+            phase1_agreement_pattern="2-1",
+            selection_method="majority_2_1",
+            selected_peer_index=1,
+            selected_answer="wrong",
+            selected_code="",
+            early_exited=False,
+            phase1_answers=["right", "wrong", "wrong"],
+            phase3_answers=["right", "wrong", "wrong"],
+            phase3_decisions=["KEPT", "KEPT", "KEPT"],
+            flip_right_to_wrong=0,
+            flip_wrong_to_right=0,
+            consensus_rescued_peer1=False,
+            consensus_regressed_peer1=True,
+            sandbox_verifications_run=0,
+            sandbox_timeouts=0,
+            peer_lenses=["a", "b", "c"],
+            timestamp_utc="2026-12-21T00:00:00+00:00",
+        )
+        rf_sum = summarize_records([reg_no_flip], benchmark_name="NoFlipReg")
+        self.assertEqual(rf_sum["recommendation"], "NOT RECOMMENDED (accuracy regression vs 1x)")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ Prompt prefix discipline (maximizing prompt-cache reuse):
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import random
 import re
@@ -130,20 +131,44 @@ def normalize_answer(answer: str) -> str:
     return cleaned
 
 
+def canonicalize_code(code: str) -> str:
+    """Return a deterministic AST/source digest immune to comments and whitespace."""
+    cleaned = strip_thinking(code).strip()
+    if not cleaned:
+        return ""
+    try:
+        tree = ast.parse(cleaned)
+        canonical_repr = ast.dump(tree, annotate_fields=True, include_attributes=False)
+        digest = hashlib.sha256(canonical_repr.encode("utf-8")).hexdigest()
+        return f"ast_sha256:{digest}"
+    except SyntaxError:
+        collapsed = "\n".join(
+            re.sub(r"\s+", " ", ln).strip()
+            for ln in cleaned.splitlines()
+            if ln.strip()
+        )
+        digest = hashlib.sha256(collapsed.encode("utf-8")).hexdigest()
+        return f"raw_sha256:{digest}"
+
+
 def extract_final_answer(text: str, *, domain: str = "general") -> str:
-    """Extract the peer's final answer cleanly across code, math, and general domains."""
+    """Extract the peer's final answer cleanly across code, math, and general domains.
+
+    For `domain == "code"`, extracts the fenced Python code block FIRST so trivial
+    `FINAL_ANSWER: solve` markers never collapse distinct implementations.
+    """
     visible = strip_thinking(text)
     if not visible:
         return ""
-
-    matches = _FINAL_ANSWER_RE.findall(visible)
-    if matches:
-        return matches[-1].strip()
 
     if domain == "code":
         code = extract_primary_python_code(visible)
         if code:
             return code
+
+    matches = _FINAL_ANSWER_RE.findall(visible)
+    if matches:
+        return matches[-1].strip()
 
     boxed = _extract_last_boxed(visible)
     if boxed:
@@ -270,15 +295,19 @@ def build_round3_messages(
     domain: str,
     own_round1_draft: str,
     peer_critiques: Sequence[str],
+    peer_critique_labels: Sequence[str] | None = None,
     sandbox_feedback: str = "",
     public_smoke_test: str = "",
 ) -> list[dict[str, str]]:
     """Build Round 3 blind final revision messages with anti-sycophancy gate."""
     shared_prefix = build_shared_problem_prefix(problem_prompt, public_smoke_test=public_smoke_test)
-    critique_blocks = "\n\n".join(
-        f"[Anonymous Critique {i + 1}]\n{strip_thinking(c)}"
-        for i, c in enumerate(peer_critiques)
-    )
+    rendered_critiques: list[str] = []
+    for i, c in enumerate(peer_critiques):
+        label_note = ""
+        if peer_critique_labels and i < len(peer_critique_labels) and peer_critique_labels[i]:
+            label_note = f" — your Round 1 draft was labeled {peer_critique_labels[i]}"
+        rendered_critiques.append(f"[Anonymous Critique {i + 1}{label_note}]\n{strip_thinking(c)}")
+    critique_blocks = "\n\n".join(rendered_critiques)
     sandbox_section = (
         f"\n\n[Bounded Sandbox Verification Results]\n{sandbox_feedback.strip()}"
         if (sandbox_feedback or "").strip()
@@ -290,8 +319,8 @@ def build_round3_messages(
             "Output:\n"
             "DECISION: KEPT or FLIPPED\n"
             "JUSTIFICATION: <specific bug or test result>\n"
-            "```python\n<final verified solution>\n```\n"
-            "FINAL_ANSWER: <short answer or function name>"
+            "```python\n<complete final verified solution>\n```\n"
+            "(Do not summarize with only a function name; provide the complete runnable code block.)"
         )
     else:
         output_contract = (

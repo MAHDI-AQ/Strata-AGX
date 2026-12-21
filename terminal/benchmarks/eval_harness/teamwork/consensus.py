@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
-from benchmarks.eval_harness.teamwork.prompts import normalize_answer
+from benchmarks.eval_harness.teamwork.prompts import canonicalize_code, normalize_answer
 from benchmarks.eval_harness.teamwork.sandbox import CandidateMatrixScore, VerificationOutcome
 
 
@@ -61,13 +61,35 @@ def classify_agreement_pattern(normalized_answers: Sequence[str]) -> tuple[str, 
     return pattern, dict(counts)
 
 
+def _canonical_vote_key(
+    answer: str,
+    code: str = "",
+    *,
+    domain: str = "general",
+    pass_signature: Sequence[bool] | None = None,
+) -> str:
+    if domain == "code":
+        code_src = code if (code or "").strip() else answer
+        ast_key = canonicalize_code(code_src)
+        if pass_signature is not None:
+            sig = "".join("1" if ok else "0" for ok in pass_signature)
+            return f"{ast_key}|sig={sig}"
+        return ast_key
+    return normalize_answer(answer if (answer or "").strip() else code)
+
+
 def select_phase1_majority(
     round1_answers: Sequence[str],
     *,
     round1_codes: Sequence[str] | None = None,
+    domain: str = "general",
 ) -> tuple[str, str, int]:
     """Compute the independent `3x MajVote` ablation winner from Round 1 answers alone."""
-    norm = [normalize_answer(a) for a in round1_answers]
+    codes = list(round1_codes) if round1_codes else [""] * len(round1_answers)
+    norm = [
+        _canonical_vote_key(round1_answers[i], codes[i], domain=domain)
+        for i in range(len(round1_answers))
+    ]
     pattern, counts = classify_agreement_pattern(norm)
     if pattern in ("3-0", "2-1"):
         winner_norm = max(counts.items(), key=lambda kv: (kv[1], -norm.index(kv[0])))[0]
@@ -75,9 +97,12 @@ def select_phase1_majority(
     else:
         # 1-1-1 split in pure majority voting falls back deterministically to low-temp Peer 0
         winner_idx = 0
-    winner_answer = round1_answers[winner_idx]
-    if round1_codes and not winner_answer.strip():
-        winner_answer = round1_codes[winner_idx]
+    if domain == "code" and codes[winner_idx].strip():
+        winner_answer = codes[winner_idx]
+    else:
+        winner_answer = round1_answers[winner_idx]
+        if codes[winner_idx].strip() and not winner_answer.strip():
+            winner_answer = codes[winner_idx]
     return winner_answer, pattern, winner_idx
 
 
@@ -90,20 +115,44 @@ def select_consensus(
     round3_codes: Sequence[str] = ("", "", ""),
     code_matrix_scores: Sequence[CandidateMatrixScore] | None = None,
     math_verifications: Mapping[int, VerificationOutcome] | None = None,
+    allow_math_majority_override: bool = False,
     early_exited: bool = False,
 ) -> ConsensusResult:
     """Deterministically pick the winning peer answer and code across all 3 peers."""
     if len(round1_answers) != 3 or len(round3_answers) != 3:
         raise ValueError("select_consensus requires exactly 3 peer answers per round")
 
-    p1_maj_ans, p1_pattern, _ = select_phase1_majority(round1_answers, round1_codes=round1_codes)
+    p1_maj_ans, p1_pattern, _ = select_phase1_majority(
+        round1_answers,
+        round1_codes=round1_codes,
+        domain=domain,
+    )
 
-    # For code tasks without explicit FINAL_ANSWER text, canonicalize via stripped code.
-    effective_r3_answers = [
-        (round3_answers[i] if round3_answers[i].strip() else round3_codes[i])
-        for i in range(3)
-    ]
-    norm_r3 = [normalize_answer(a) for a in effective_r3_answers]
+    if domain == "code":
+        effective_r3_answers = [
+            (round3_codes[i] if round3_codes[i].strip() else round3_answers[i])
+            for i in range(3)
+        ]
+        norm_r3 = [
+            _canonical_vote_key(
+                effective_r3_answers[i],
+                round3_codes[i],
+                domain="code",
+                pass_signature=(
+                    code_matrix_scores[i].test_pass_signature
+                    if code_matrix_scores and len(code_matrix_scores) == 3 and code_matrix_scores[i].test_pass_signature
+                    else None
+                ),
+            )
+            for i in range(3)
+        ]
+    else:
+        effective_r3_answers = [
+            (round3_answers[i] if round3_answers[i].strip() else round3_codes[i])
+            for i in range(3)
+        ]
+        norm_r3 = [normalize_answer(a) for a in effective_r3_answers]
+
     pattern, vote_counts = classify_agreement_pattern(norm_r3)
 
     if early_exited:
@@ -163,14 +212,16 @@ def select_consensus(
             phase1_agreement_pattern=p1_pattern,
         )
 
-    # 2-1 majority agreement (with optional evidence-weighted override if math sandbox
-    # explicitly proves the minority candidate and disproves the majority).
+    # 2-1 majority agreement.
+    # A self-authored exit-0 math script MUST NOT override a 2-1 peer majority;
+    # override is permitted only when `allow_math_majority_override=True`
+    # (independent/cross-peer verification).
     if pattern == "2-1":
         majority_norm = max(vote_counts.items(), key=lambda kv: kv[1])[0]
         majority_indices = [i for i, a in enumerate(norm_r3) if a == majority_norm]
         minority_idx = next(i for i in range(3) if i not in majority_indices)
 
-        if math_verifications:
+        if allow_math_majority_override and math_verifications:
             min_v = math_verifications.get(minority_idx)
             maj_vs = [math_verifications.get(i) for i in majority_indices]
             if (
@@ -202,7 +253,7 @@ def select_consensus(
         )
 
     # 1-1-1 three-way split:
-    # 1) Evidence-weighted sandbox verification tie-break (sole or highest passing peer).
+    # 1) Evidence-weighted sandbox verification tie-break (sole passing peer).
     if math_verifications:
         passing = [
             idx
@@ -223,7 +274,10 @@ def select_consensus(
             )
 
     # 2) Cross-round self-consistency across all 6 answers (Round 1 + Round 3).
-    norm_r1 = [normalize_answer(a) for a in round1_answers]
+    norm_r1 = [
+        _canonical_vote_key(round1_answers[i], round1_codes[i], domain=domain)
+        for i in range(3)
+    ]
     six_vote_counts = Counter(norm_r1 + norm_r3)
     scored_r3 = [(six_vote_counts[norm_r3[i]], -i, i) for i in range(3)]
     scored_r3.sort(reverse=True)

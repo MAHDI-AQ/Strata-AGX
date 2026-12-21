@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import re
 import ssl
 import sys
@@ -246,6 +247,15 @@ def _parse_chat_payload(
     )
 
 
+class NonRetryableHTTPError(RuntimeError):
+    """Raised on deterministic non-retryable HTTP 4xx responses (excluding 429)."""
+
+    def __init__(self, status: int, body: str = "") -> None:
+        self.status = int(status)
+        self.body = body
+        super().__init__(f"Chat completion HTTP {self.status}: {body}")
+
+
 class AsyncOpenAIChatClient:
     """Async OpenAI-compatible client built for high-concurrency parallel peer pools."""
 
@@ -352,6 +362,14 @@ class AsyncOpenAIChatClient:
 
         headers = self._build_headers(session_id)
         last_exc: Exception | None = None
+        retryable_excs: tuple[type[BaseException], ...] = (
+            (TimeoutError, asyncio.TimeoutError, OSError, aiohttp.ClientError)
+            if AIOHTTP_AVAILABLE and aiohttp is not None
+            else (TimeoutError, asyncio.TimeoutError, OSError)
+        )
+
+        def _jittered_delay(attempt_idx: int) -> float:
+            return self.retry_backoff_s * (2**attempt_idx) * random.uniform(0.75, 1.25)
 
         for attempt in range(self.max_retries + 1):
             t0 = time.perf_counter()
@@ -366,11 +384,13 @@ class AsyncOpenAIChatClient:
                     status, text = await asyncio.to_thread(self._urllib_post, body_bytes, headers)
 
                 wall_ms = (time.perf_counter() - t0) * 1000.0
-                if status in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                    await asyncio.sleep(self.retry_backoff_s * (2**attempt))
-                    continue
-                if status < 200 or status >= 300:
+                if status in (429, 500, 502, 503, 504):
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(_jittered_delay(attempt))
+                        continue
                     raise RuntimeError(f"Chat completion HTTP {status}: {text[:400]}")
+                if status < 200 or status >= 300:
+                    raise NonRetryableHTTPError(status, text[:400])
                 data = json.loads(text)
                 if not isinstance(data, Mapping):
                     raise ValueError("Chat completion response JSON must be an object")
@@ -380,10 +400,12 @@ class AsyncOpenAIChatClient:
                     session_id=session_id,
                     fallback_model=self.model,
                 )
-            except (TimeoutError, asyncio.TimeoutError, OSError, RuntimeError, ValueError) as exc:
+            except NonRetryableHTTPError:
+                raise
+            except retryable_excs as exc:
                 last_exc = exc
-                if attempt < self.max_retries and not isinstance(exc, ValueError):
-                    await asyncio.sleep(self.retry_backoff_s * (2**attempt))
+                if attempt < self.max_retries:
+                    await asyncio.sleep(_jittered_delay(attempt))
                     continue
                 raise
 

@@ -30,6 +30,7 @@ from benchmarks.eval_harness.dataset_loader import (
 from benchmarks.eval_harness.frontier_2026_runner import (
     build_frontier_2026_plan,
     collect_and_report,
+    collect_frontier_telemetry,
 )
 from benchmarks.eval_harness.harbor_runner import (
     HARBOR_SUITE_SPECS,
@@ -37,12 +38,17 @@ from benchmarks.eval_harness.harbor_runner import (
     parse_harbor_job_results_with_telemetry,
 )
 from benchmarks.eval_harness.inspect_tasks import (
+    CORRECT,
     FRONTIER_2026_SUITE_SPECS,
+    INCORRECT,
+    NOANSWER,
     TRACK4_SUITE_SPECS,
+    Target,
     agx_aider_polyglot_full_task,
     agx_aime2026_task,
     agx_livecodebench_fresh_task,
     agx_tier3_locodiff_task,
+    deterministic_polyglot_exec_scorer,
 )
 from benchmarks.eval_harness.run_tier import (
     build_profile_execution_plan,
@@ -67,6 +73,7 @@ from benchmarks.eval_harness.token_telemetry import (
 )
 from benchmarks.eval_harness.trackio_logger import (
     TrackioArmLogger,
+    _load_metrics_arg,
     is_trackio_available,
     query_metrics_sqlite,
     resolve_trackio_dir,
@@ -600,6 +607,246 @@ class TestFrontier2026Runner(unittest.TestCase):
             self.assertEqual(bundle["scout_audit"]["mode"], "offline_regex_fallback")
             self.assertEqual(bundle["trackio"]["backend"], "sqlite_fallback")
             self.assertTrue(Path(bundle["trackio"]["db_path"]).is_file())
+
+    def test_p1_9_harbor_no_double_counting_and_openai_cached_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td) / "work"
+            job_dir = work_dir / "harbor_tb2"
+            trial_dir = job_dir / "task_alpha"
+            (trial_dir / "agent").mkdir(parents=True)
+            # Job-level summary result.json (must be ignored by collect_frontier_telemetry)
+            (job_dir / "result.json").write_text(
+                json.dumps({"stats": {"n_trials": 1, "n_errors": 0}}),
+                encoding="utf-8",
+            )
+            # Trial-level result.json with OpenAI-style trajectory usage (cached_tokens is subset of prompt_tokens)
+            (trial_dir / "result.json").write_text(
+                json.dumps({"task_name": "task_alpha", "reward": 1.0, "duration_sec": 12.0}),
+                encoding="utf-8",
+            )
+            (trial_dir / "agent" / "trajectory.json").write_text(
+                json.dumps(
+                    {
+                        "steps": [
+                            {
+                                "source": "agent",
+                                "usage": {
+                                    "prompt_tokens": 1000,
+                                    "cached_tokens": 800,
+                                    "completion_tokens": 120,
+                                },
+                            },
+                            {
+                                "source": "agent",
+                                "usage": {
+                                    "prompt_tokens": 500,
+                                    "prompt_tokens_details": {"cached_tokens": 200},
+                                    "completion_tokens": 80,
+                                },
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tel = collect_frontier_telemetry(work_dir)
+            self.assertEqual(tel["n_suites"], 1)
+            self.assertEqual(tel["n_cases"], 1)
+            self.assertIn("harbor_tb2", tel["suite_summaries"])
+            self.assertNotIn("work", tel["suite_summaries"])
+            case0 = tel["cases"][0]
+            self.assertEqual(case0["prompt_tokens"], 1500)
+            self.assertEqual(case0["cached_tokens"], 1000)
+            self.assertEqual(case0["completion_tokens"], 200)
+
+        # Inspect-style (no prompt_tokens): input_tokens + cache_write + cache_read
+        h_tel = extract_from_harbor_trial(
+            {"task_name": "t_inspect_style", "reward": 1.0},
+            trajectory_data={
+                "steps": [
+                    {
+                        "source": "agent",
+                        "usage": {
+                            "input_tokens": 200,
+                            "input_tokens_cache_write": 300,
+                            "input_tokens_cache_read": 500,
+                            "output_tokens": 50,
+                        },
+                    }
+                ]
+            },
+        )
+        self.assertEqual(h_tel.prompt_tokens, 1000)
+        self.assertEqual(h_tel.cached_tokens, 500)
+
+    def test_p1_12_trackio_uri_with_special_chars_and_long_inline_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            special_dir = Path(td) / "trackio #1 dir"
+            with mock.patch("benchmarks.eval_harness.trackio_logger.is_trackio_available", return_value=False):
+                with TrackioArmLogger(project="proj_uri", run_name="r1", trackio_dir=special_dir) as logger:
+                    logger.log({"score": 0.91})
+            rows = query_metrics_sqlite("proj_uri", "SELECT metrics_json FROM metrics", trackio_dir=special_dir)
+            self.assertEqual(len(rows), 1)
+            self.assertAlmostEqual(json.loads(rows[0]["metrics_json"])["score"], 0.91)
+
+        # Inline JSON > 400 chars must never trigger OSError in Path.is_file()
+        long_payload = json.dumps({f"metric_{i:03d}": i for i in range(40)})
+        self.assertGreater(len(long_payload), 400)
+        parsed = _load_metrics_arg(long_payload)
+        self.assertEqual(parsed["metric_039"], 39)
+
+    def test_p0_5_polyglot_all_6_languages_dispatch_and_missing_toolchain_skip(self) -> None:
+        import asyncio
+        import shutil
+        from types import SimpleNamespace
+
+        sc = deterministic_polyglot_exec_scorer()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def _score_case(lang: str, ex_dir: Path, stubs: list[str], tests: list[str], completion: str):
+                return asyncio.run(
+                    sc(
+                        SimpleNamespace(
+                            output=SimpleNamespace(completion=completion),
+                            metadata={
+                                "language": lang,
+                                "slug": ex_dir.name,
+                                "exercise_dir": str(ex_dir),
+                                "stub_files": stubs,
+                                "test_files": tests,
+                            },
+                        ),
+                        Target("polyglot_pass"),
+                    )
+                )
+
+            # 1) Python real execution (pass + fail)
+            py_dir = root / "py_add"
+            py_dir.mkdir()
+            (py_dir / "add.py").write_text("def add(a, b): raise NotImplementedError\n", encoding="utf-8")
+            (py_dir / "add_test.py").write_text("from add import add\ndef test_add(): assert add(2, 3) == 5\n", encoding="utf-8")
+            self.assertEqual(_score_case("python", py_dir, ["add.py"], ["add_test.py"], "```python\ndef add(a, b): return a + b\n```").value, CORRECT)
+            self.assertEqual(_score_case("python", py_dir, ["add.py"], ["add_test.py"], "```python\ndef add(a, b): return a - b\n```").value, INCORRECT)
+
+            # 2) JavaScript real execution (when node present) + missing-tool skip
+            js_dir = root / "js_add"
+            js_dir.mkdir()
+            (js_dir / "add.js").write_text("exports.add = () => 0;\n", encoding="utf-8")
+            (js_dir / "add.spec.js").write_text(
+                "const test = require('node:test');\nconst assert = require('node:assert');\n"
+                "const { add } = require('./add.js');\ntest('add', () => assert.strictEqual(add(2, 3), 5));\n",
+                encoding="utf-8",
+            )
+            if shutil.which("node"):
+                self.assertEqual(_score_case("javascript", js_dir, ["add.js"], ["add.spec.js"], "```javascript\nexports.add = (a, b) => a + b;\n```").value, CORRECT)
+                self.assertEqual(_score_case("javascript", js_dir, ["add.js"], ["add.spec.js"], "```javascript\nexports.add = (a, b) => a - b;\n```").value, INCORRECT)
+            with mock.patch("benchmarks.eval_harness.inspect_tasks.shutil.which", return_value=None):
+                res_js_skip = _score_case("javascript", js_dir, ["add.js"], ["add.spec.js"], "```javascript\nexports.add = (a, b) => a + b;\n```")
+                self.assertEqual(res_js_skip.value, NOANSWER)
+                self.assertEqual(res_js_skip.metadata["status"], "skipped_tool_missing")
+                self.assertEqual(res_js_skip.metadata["missing_tool"], "node")
+
+            # 3) Go real execution (when go present) + missing-tool skip
+            go_dir = root / "go_add"
+            go_dir.mkdir()
+            (go_dir / "go.mod").write_text("module example.com/add\n\ngo 1.21\n", encoding="utf-8")
+            (go_dir / "add.go").write_text("package add\nfunc Add(a, b int) int { return 0 }\n", encoding="utf-8")
+            (go_dir / "add_test.go").write_text(
+                "package add\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(2, 3) != 5 { t.Fatal(\"bad\") } }\n",
+                encoding="utf-8",
+            )
+            if shutil.which("go"):
+                self.assertEqual(_score_case("go", go_dir, ["add.go"], ["add_test.go"], "```go\npackage add\nfunc Add(a, b int) int { return a + b }\n```").value, CORRECT)
+                self.assertEqual(_score_case("go", go_dir, ["add.go"], ["add_test.go"], "```go\npackage add\nfunc Add(a, b int) int { return a - b }\n```").value, INCORRECT)
+            with mock.patch("benchmarks.eval_harness.inspect_tasks.shutil.which", return_value=None):
+                res_go_skip = _score_case("go", go_dir, ["add.go"], ["add_test.go"], "```go\npackage add\nfunc Add(a, b int) int { return a + b }\n```")
+                self.assertEqual(res_go_skip.value, NOANSWER)
+                self.assertEqual(res_go_skip.metadata["status"], "skipped_tool_missing")
+                self.assertEqual(res_go_skip.metadata["missing_tool"], "go")
+
+            # 4) Rust dispatch (basename stub resolved to src/lib.rs) + missing-tool skip
+            rs_dir = root / "rs_add"
+            (rs_dir / "src").mkdir(parents=True)
+            (rs_dir / "tests").mkdir(parents=True)
+            (rs_dir / "src" / "lib.rs").write_text("pub fn add(a: i32, b: i32) -> i32 { 0 }\n", encoding="utf-8")
+            (rs_dir / "tests" / "add_test.rs").write_text("#[test] fn test_add() { assert_eq!(add(2, 3), 5); }\n", encoding="utf-8")
+            if shutil.which("rustc"):
+                rs_res = _score_case("rust", rs_dir, ["lib.rs"], ["add_test.rs"], "```rust\npub fn add(a: i32, b: i32) -> i32 { a + b }\n```")
+                if rs_res.value == NOANSWER and rs_res.metadata.get("missing_tool") == "link.exe":
+                    # Host has rustc (MSVC) without link.exe; verify explicit skip rather than silent INCORRECT,
+                    # and also verify pass/fail dispatch via mocked cargo test --offline.
+                    self.assertEqual(rs_res.metadata["status"], "skipped_tool_missing")
+                else:
+                    self.assertEqual(rs_res.value, CORRECT)
+                    self.assertEqual(_score_case("rust", rs_dir, ["lib.rs"], ["add_test.rs"], "```rust\npub fn add(a: i32, b: i32) -> i32 { a - b }\n```").value, INCORRECT)
+            fake_rs_ok = SimpleNamespace(exit_code=0, timed_out=False, duration_ms=1.0, stdout="ok", stderr="")
+            (rs_dir / "Cargo.toml").write_text('[package]\nname = "rs_add"\nversion = "0.1.0"\nedition = "2021"\n', encoding="utf-8")
+            with mock.patch("benchmarks.eval_harness.inspect_tasks.shutil.which", return_value="/usr/bin/cargo"), mock.patch(
+                "benchmarks.eval_harness.inspect_tasks.run_sandboxed_command", return_value=fake_rs_ok
+            ) as mock_rs:
+                res_rs_cargo = _score_case("rust", rs_dir, ["lib.rs"], ["add_test.rs"], "```rust\npub fn add(a: i32, b: i32) -> i32 { a + b }\n```")
+                self.assertEqual(res_rs_cargo.value, CORRECT)
+                self.assertEqual(mock_rs.call_args[0][0], ["/usr/bin/cargo", "test", "--offline"])
+            with mock.patch("benchmarks.eval_harness.inspect_tasks.shutil.which", return_value=None):
+                res_rs_skip = _score_case("rust", rs_dir, ["lib.rs"], ["add_test.rs"], "```rust\npub fn add(a: i32, b: i32) -> i32 { a + b }\n```")
+                self.assertEqual(res_rs_skip.value, NOANSWER)
+                self.assertEqual(res_rs_skip.metadata["status"], "skipped_tool_missing")
+
+            # 5) Java dispatch (basename stub resolved to src/main/java/Add.java) + missing-tool skip
+            java_dir = root / "java_add"
+            (java_dir / "src" / "main" / "java").mkdir(parents=True)
+            (java_dir / "src" / "test" / "java").mkdir(parents=True)
+            (java_dir / "src" / "main" / "java" / "Add.java").write_text("public class Add { public static int add(int a, int b) { return 0; } }\n", encoding="utf-8")
+            (java_dir / "src" / "test" / "java" / "AddTest.java").write_text(
+                "public class AddTest { public static void main(String[] args) { if (Add.add(2, 3) != 5) throw new AssertionError(); } }\n",
+                encoding="utf-8",
+            )
+            if shutil.which("javac") and shutil.which("java"):
+                self.assertEqual(_score_case("java", java_dir, ["Add.java"], ["AddTest.java"], "```java\npublic class Add { public static int add(int a, int b) { return a + b; } }\n```").value, CORRECT)
+                self.assertEqual(_score_case("java", java_dir, ["Add.java"], ["AddTest.java"], "```java\npublic class Add { public static int add(int a, int b) { return a - b; } }\n```").value, INCORRECT)
+            with mock.patch("benchmarks.eval_harness.inspect_tasks.shutil.which", return_value=None):
+                res_java_skip = _score_case("java", java_dir, ["Add.java"], ["AddTest.java"], "```java\npublic class Add { public static int add(int a, int b) { return a + b; } }\n```")
+                self.assertEqual(res_java_skip.value, NOANSWER)
+                self.assertEqual(res_java_skip.metadata["status"], "skipped_tool_missing")
+
+            # 6) C++ dispatch missing-tool skip + mocked g++ execution path
+            cpp_dir = root / "cpp_add"
+            (cpp_dir / "test").mkdir(parents=True)
+            (cpp_dir / "add.h").write_text("int add(int a, int b);\n", encoding="utf-8")
+            (cpp_dir / "add.cpp").write_text('#include "add.h"\nint add(int a, int b) { return 0; }\n', encoding="utf-8")
+            (cpp_dir / "add_test.cpp").write_text('#include "add.h"\nint main() { return add(2, 3) == 5 ? 0 : 1; }\n', encoding="utf-8")
+            with mock.patch("benchmarks.eval_harness.inspect_tasks.shutil.which", return_value=None):
+                res_cpp_skip = _score_case(
+                    "cpp",
+                    cpp_dir,
+                    ["add.h", "add.cpp"],
+                    ["add_test.cpp"],
+                    '```cpp\nint add(int a, int b);\n```\n```cpp\n#include "add.h"\nint add(int a, int b) { return a + b; }\n```',
+                )
+                self.assertEqual(res_cpp_skip.value, NOANSWER)
+                self.assertEqual(res_cpp_skip.metadata["status"], "skipped_tool_missing")
+                self.assertEqual(res_cpp_skip.metadata["missing_tool"], "g++")
+
+            fake_ok = SimpleNamespace(exit_code=0, timed_out=False, duration_ms=1.0, stdout="ok", stderr="")
+            with mock.patch("benchmarks.eval_harness.inspect_tasks.shutil.which", return_value="/usr/bin/g++"), mock.patch(
+                "benchmarks.eval_harness.inspect_tasks.run_sandboxed_command", return_value=fake_ok
+            ) as mock_run:
+                res_cpp_mock = _score_case(
+                    "cpp",
+                    cpp_dir,
+                    ["add.h", "add.cpp"],
+                    ["add_test.cpp"],
+                    '```cpp\nint add(int a, int b);\n```\n```cpp\n#include "add.h"\nint add(int a, int b) { return a + b; }\n```',
+                )
+                self.assertEqual(res_cpp_mock.value, CORRECT)
+                self.assertEqual(mock_run.call_count, 2)
+
+            # Unknown language must also return explicit skipped status, never silent INCORRECT
+            res_unk = _score_case("haskell", py_dir, ["add.hs"], ["add_test.hs"], "```haskell\nadd a b = a + b\n```")
+            self.assertEqual(res_unk.value, NOANSWER)
+            self.assertEqual(res_unk.metadata["status"], "skipped_unsupported_language")
 
 
 if __name__ == "__main__":

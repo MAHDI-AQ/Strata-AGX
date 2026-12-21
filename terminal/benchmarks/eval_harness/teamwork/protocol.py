@@ -27,7 +27,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from benchmarks.eval_harness.teamwork.client import AsyncOpenAIChatClient, ChatResponse, TokenUsage
-from benchmarks.eval_harness.teamwork.consensus import ConsensusResult, select_consensus
+from benchmarks.eval_harness.teamwork.consensus import (
+    ConsensusResult,
+    select_consensus,
+    select_phase1_majority,
+)
 from benchmarks.eval_harness.teamwork.prompts import (
     DEFAULT_PEER_LENSES,
     PeerLens,
@@ -35,6 +39,7 @@ from benchmarks.eval_harness.teamwork.prompts import (
     build_round1_messages,
     build_round2_messages,
     build_round3_messages,
+    canonicalize_code,
     extract_critique_verification_blocks,
     extract_final_answer,
     extract_revision_decision,
@@ -45,6 +50,7 @@ from benchmarks.eval_harness.teamwork.sandbox import (
     CandidateMatrixScore,
     VerificationOutcome,
     extract_primary_python_code,
+    math_script_substantiates_answer,
     run_adversarial_test_matrix,
     verify_code_candidate,
     verify_math_script,
@@ -323,8 +329,13 @@ async def solve_case_teamwork(
     # Check optional unanimous fast-path early exit (never touches hidden target).
     early_exited = False
     if config.mode == "anti_sycophancy" and config.early_exit_unanimous:
-        norm_r1 = [normalize_answer(a or c) for a, c in zip(r1_answers, r1_codes)]
-        if len(set(norm_r1)) == 1 and norm_r1[0]:
+        if case.domain == "code":
+            norm_r1 = [canonicalize_code(c) for c in r1_codes]
+            all_same = len(set(norm_r1)) == 1 and bool(norm_r1[0])
+        else:
+            norm_r1 = [normalize_answer(a or c) for a, c in zip(r1_answers, r1_codes)]
+            all_same = len(set(norm_r1)) == 1 and bool(norm_r1[0])
+        if all_same:
             if case.domain == "code" and config.enable_sandbox_verification and r1_codes[0]:
                 smoke_res = await asyncio.to_thread(
                     verify_code_candidate,
@@ -394,10 +405,9 @@ async def solve_case_teamwork(
                 public_smoke_test=case.public_smoke_test,
                 timeout_s=config.sandbox_timeout_s,
             )
-            sandbox_verifications_run += len(r1_matrix)
             for row in r1_matrix:
-                if any("TIMEOUT" in f for f in row.failure_summaries):
-                    sandbox_timeouts += 1
+                sandbox_verifications_run += row.executions_run
+                sandbox_timeouts += row.executions_timed_out
             r1_code_matrix_dicts = [row.to_dict() for row in r1_matrix]
 
         elif config.enable_sandbox_verification and case.domain == "math":
@@ -419,10 +429,19 @@ async def solve_case_teamwork(
         # --- Round 3: Blind final revision (parallel) ---
         r3_coros = []
         for lens in config.peer_lenses:
-            # Each peer receives ONLY the 2 anonymous critiques produced by the OTHER 2 peers.
-            critiques_from_others = [
-                r2_texts[other_idx] for other_idx in range(3) if other_idx != lens.index
-            ]
+            # Each peer receives ONLY the 2 anonymous critiques produced by the OTHER 2 peers,
+            # along with the anonymized label that reviewer assigned to THIS peer's Round 1 draft.
+            critiques_from_others: list[str] = []
+            critique_label_notes: list[str] = []
+            for other_idx in range(3):
+                if other_idx == lens.index:
+                    continue
+                critiques_from_others.append(r2_texts[other_idx])
+                my_label = next(
+                    (lbl for lbl, src_idx, _draft in r2_maps[other_idx] if src_idx == lens.index),
+                    "",
+                )
+                critique_label_notes.append(my_label)
             sbx_feedback = summarize_peer_sandbox_feedback(
                 lens.index,
                 matrix_scores=r1_code_matrix_dicts if r1_code_matrix_dicts else None,
@@ -433,6 +452,7 @@ async def solve_case_teamwork(
                 domain=case.domain,
                 own_round1_draft=r1_texts[lens.index],
                 peer_critiques=critiques_from_others,
+                peer_critique_labels=critique_label_notes,
                 sandbox_feedback=sbx_feedback,
                 public_smoke_test=case.public_smoke_test,
             )
@@ -469,10 +489,9 @@ async def solve_case_teamwork(
                 public_smoke_test=case.public_smoke_test,
                 timeout_s=config.sandbox_timeout_s,
             )
-            sandbox_verifications_run += len(r3_code_matrix)
             for row in r3_code_matrix:
-                if any("TIMEOUT" in f for f in row.failure_summaries):
-                    sandbox_timeouts += 1
+                sandbox_verifications_run += row.executions_run
+                sandbox_timeouts += row.executions_timed_out
         elif config.enable_sandbox_verification and case.domain == "math":
             for idx, txt in enumerate(r3_texts):
                 blocks = extract_critique_verification_blocks(txt)
@@ -485,19 +504,57 @@ async def solve_case_teamwork(
                     sandbox_verifications_run += 1
                     if outcome.timed_out:
                         sandbox_timeouts += 1
+                    # Require substantive check matching the peer's own FINAL_ANSWER;
+                    # still never allowed to override a 2-1 peer majority (self-authored).
+                    substantiated = math_script_substantiates_answer(
+                        blocks[-1],
+                        outcome,
+                        r3_answers[idx],
+                    )
+                    if outcome.passed and not substantiated:
+                        outcome = VerificationOutcome(
+                            passed=False,
+                            exit_code=outcome.exit_code,
+                            timed_out=False,
+                            duration_ms=outcome.duration_ms,
+                            stdout=outcome.stdout,
+                            stderr=outcome.stderr,
+                            kind=outcome.kind,
+                            error_summary="Self-authored math script did not verify FINAL_ANSWER",
+                        )
                     r3_math_verifications[idx] = outcome
 
     # --- Deterministic consensus selection ---
-    consensus: ConsensusResult = select_consensus(
-        domain=case.domain,
-        round1_answers=r1_answers,
-        round3_answers=r3_answers,
-        round1_codes=r1_codes,
-        round3_codes=r3_codes,
-        code_matrix_scores=r3_code_matrix,
-        math_verifications=r3_math_verifications if r3_math_verifications else None,
-        early_exited=early_exited,
-    )
+    if config.mode == "single":
+        single_ans = r1_answers[0] if r1_answers[0].strip() else r1_codes[0]
+        consensus = ConsensusResult(
+            selected_answer=single_ans,
+            selected_code=r1_codes[0],
+            selected_peer_index=0,
+            agreement_pattern="single",
+            selection_method="single_agent_1x",
+            vote_counts={canonicalize_code(single_ans) if case.domain == "code" else normalize_answer(single_ans): 1},
+            phase1_majority_answer=single_ans,
+            phase1_agreement_pattern="single",
+        )
+        p1_winner_idx = 0
+    else:
+        _p1_ans, _p1_pat, p1_winner_idx = select_phase1_majority(
+            r1_answers,
+            round1_codes=r1_codes,
+            domain=case.domain,
+        )
+        consensus = select_consensus(
+            domain=case.domain,
+            round1_answers=r1_answers,
+            round3_answers=r3_answers,
+            round1_codes=r1_codes,
+            round3_codes=r3_codes,
+            code_matrix_scores=r3_code_matrix,
+            math_verifications=r3_math_verifications if r3_math_verifications else None,
+            allow_math_majority_override=False,
+            early_exited=early_exited,
+        )
 
     wall_ms_3x = max(wall_ms_1x, (time.perf_counter() - t_case_start) * 1000.0)
     if config.mode == "single":
@@ -527,23 +584,19 @@ async def solve_case_teamwork(
         r3_evals = [bool(eff_evaluator(case, r3_answers[i], r3_codes[i])) for i in range(3)]
 
         peer1_correct = r1_evals[0]
-        # Find code corresponding to Phase 1 majority winner if domain is code
-        p1_maj_code = ""
-        if case.domain == "code":
-            for i in range(3):
-                if normalize_answer(r1_answers[i] or r1_codes[i]) == normalize_answer(
-                    consensus.phase1_majority_answer
-                ):
-                    p1_maj_code = r1_codes[i]
-                    break
-        majvote_correct = bool(eff_evaluator(case, consensus.phase1_majority_answer, p1_maj_code))
+        if config.mode == "single":
+            majvote_correct = None
+        else:
+            p1_maj_code = r1_codes[p1_winner_idx] if case.domain == "code" else ""
+            majvote_correct = bool(eff_evaluator(case, consensus.phase1_majority_answer, p1_maj_code))
         teamwork_correct = bool(eff_evaluator(case, consensus.selected_answer, consensus.selected_code))
 
-        for i in range(3):
-            if r1_evals[i] and not r3_evals[i]:
-                flip_r2w += 1
-            elif (not r1_evals[i]) and r3_evals[i]:
-                flip_w2r += 1
+        if config.mode != "single":
+            for i in range(3):
+                if r1_evals[i] and not r3_evals[i]:
+                    flip_r2w += 1
+                elif (not r1_evals[i]) and r3_evals[i]:
+                    flip_w2r += 1
 
         rescued_peer1 = (not peer1_correct) and teamwork_correct
         regressed_peer1 = peer1_correct and (not teamwork_correct)
@@ -592,16 +645,23 @@ async def solve_case_teamwork(
     )
 
 
-def load_completed_records(jsonl_path: str | Path) -> dict[str, TeamworkCaseRecord]:
-    """Load valid completed case records from a checkpoint JSONL file.
+def _record_resume_key(rec: TeamworkCaseRecord) -> tuple[str, str, str]:
+    return (rec.case_id, rec.model, rec.mode)
 
-    Tolerates a truncated trailing line after an interrupted process so
-    resumable benchmark runs never corrupt or lose completed cases.
+
+def load_completed_records_by_key(
+    jsonl_path: str | Path,
+) -> tuple[dict[tuple[str, str, str], TeamworkCaseRecord], bool]:
+    """Load completed case records keyed by `(case_id, model, mode)`.
+
+    Returns `(records_by_key, had_corrupt_or_truncated_line)`. Tolerates a truncated
+    trailing line after an interrupted process so resumable runs never lose work.
     """
     path = Path(jsonl_path)
-    completed: dict[str, TeamworkCaseRecord] = {}
+    completed: dict[tuple[str, str, str], TeamworkCaseRecord] = {}
+    had_corrupt = False
     if not path.is_file():
-        return completed
+        return completed, False
     raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     for line in raw_lines:
         stripped = line.strip()
@@ -611,23 +671,52 @@ def load_completed_records(jsonl_path: str | Path) -> dict[str, TeamworkCaseReco
             payload = json.loads(stripped)
             if isinstance(payload, Mapping) and payload.get("case_id"):
                 rec = TeamworkCaseRecord.from_dict(payload)
-                completed[rec.case_id] = rec
+                completed[_record_resume_key(rec)] = rec
+            else:
+                had_corrupt = True
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-            # Ignore truncated or partial trailing record cleanly.
+            had_corrupt = True
             continue
+    return completed, had_corrupt
+
+
+def load_completed_records(jsonl_path: str | Path) -> dict[str, TeamworkCaseRecord]:
+    """Load valid completed case records from a checkpoint JSONL file keyed by `case_id`."""
+    by_key, _ = load_completed_records_by_key(jsonl_path)
+    completed: dict[str, TeamworkCaseRecord] = {}
+    for (_cid, _model, _mode), rec in by_key.items():
+        completed[rec.case_id] = rec
     return completed
 
 
-def _rewrite_clean_checkpoint(path: Path, records: Mapping[str, TeamworkCaseRecord]) -> None:
-    """Rewrite a checkpoint file cleanly (removing any partial trailing garbage before appending)."""
+def _rewrite_clean_checkpoint(
+    path: Path,
+    records: Mapping[Any, TeamworkCaseRecord],
+) -> None:
+    """Atomically rewrite a checkpoint file via unique temp filename + fsync + replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8", newline="\n") as fh:
-        for rec in records.values():
-            fh.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            for rec in records.values():
+                fh.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _append_record_line_sync(path: Path, line: str) -> None:
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(line)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
 
 
 async def run_benchmark_teamwork(
@@ -638,17 +727,23 @@ async def run_benchmark_teamwork(
     evaluator: EvaluatorFn | None = None,
     client: AsyncOpenAIChatClient | None = None,
 ) -> list[TeamworkCaseRecord]:
-    """Run 3-peer teamwork across a batch of cases with concurrency bounds and JSONL resume."""
-    completed_by_id: dict[str, TeamworkCaseRecord] = {}
+    """Run 3-peer teamwork across a batch of cases with concurrency bounds and JSONL resume.
+
+    Resume matching keys strictly on `(case_id, model, mode)` so incompatible runs
+    never mix or falsely skip unfinished cases.
+    """
+    completed_by_key: dict[tuple[str, str, str], TeamworkCaseRecord] = {}
     out_path: Path | None = Path(output_jsonl) if output_jsonl is not None else None
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if out_path.is_file():
-            completed_by_id = load_completed_records(out_path)
-            # Clean any truncated partial trailing line before appending new JSONL lines.
-            _rewrite_clean_checkpoint(out_path, completed_by_id)
+            completed_by_key, had_corrupt = await asyncio.to_thread(load_completed_records_by_key, out_path)
+            if had_corrupt:
+                await asyncio.to_thread(_rewrite_clean_checkpoint, out_path, completed_by_key)
 
-    pending_cases = [c for c in cases if c.case_id not in completed_by_id]
+    pending_cases = [
+        c for c in cases if (c.case_id, config.model, config.mode) not in completed_by_key
+    ]
     owns_client = client is None
     active_client = client or AsyncOpenAIChatClient(
         base_url=config.base_url,
@@ -668,21 +763,32 @@ async def run_benchmark_teamwork(
             if out_path is not None:
                 line = json.dumps(rec.to_dict(), ensure_ascii=False) + "\n"
                 async with write_lock:
-                    with out_path.open("a", encoding="utf-8", newline="\n") as fh:
-                        fh.write(line)
-                        fh.flush()
-                        os.fsync(fh.fileno())
-            completed_by_id[case.case_id] = rec
+                    await asyncio.to_thread(_append_record_line_sync, out_path, line)
+            completed_by_key[_record_resume_key(rec)] = rec
             return rec
 
+    errors: list[BaseException] = []
     try:
         if pending_cases:
-            await asyncio.gather(*(_run_one(c) for c in pending_cases))
+            results = await asyncio.gather(
+                *(_run_one(c) for c in pending_cases),
+                return_exceptions=True,
+            )
+            for res in results:
+                if isinstance(res, BaseException):
+                    errors.append(res)
     finally:
         if owns_client:
             await active_client.close()
 
-    return [completed_by_id[c.case_id] for c in cases if c.case_id in completed_by_id]
+    if errors:
+        raise errors[0]
+
+    return [
+        completed_by_key[(c.case_id, config.model, config.mode)]
+        for c in cases
+        if (c.case_id, config.model, config.mode) in completed_by_key
+    ]
 
 
 # ---------------------------------------------------------------------------

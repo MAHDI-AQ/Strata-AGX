@@ -209,12 +209,31 @@ def collect_frontier_telemetry(work_dir: Path) -> dict[str, Any]:
         for r in recs:
             by_suite.setdefault(r.suite or eval_path.parent.name, []).append(r)
 
-    harbor_dirs: set[Path] = set()
+    work_root = work_dir.resolve()
+    candidate_harbor_dirs: set[Path] = set()
     for rf in sorted(work_dir.rglob("result.json")):
-        harbor_dirs.add(rf.parent.parent)
-    for jdir in sorted(harbor_dirs):
+        rf_resolved = rf.resolve()
+        if rf_resolved.parent == work_root:
+            continue
         try:
-            # Verify at least one real trial result exists before calling parser
+            payload = json.loads(rf_resolved.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        # Skip Harbor job-level summary files (`stats` without trial_name/task_name).
+        if not payload.get("trial_name") and not payload.get("task_name") and "stats" in payload:
+            continue
+        candidate_harbor_dirs.add(rf_resolved.parent.parent)
+
+    # Deduplicate so no ancestor directory is parsed alongside a nested job directory.
+    harbor_dirs = sorted(
+        d
+        for d in candidate_harbor_dirs
+        if not any(other != d and other.is_relative_to(d) for other in candidate_harbor_dirs)
+    )
+    for jdir in harbor_dirs:
+        try:
             results = parse_harbor_job_results_with_telemetry(jdir)
         except Exception:
             continue

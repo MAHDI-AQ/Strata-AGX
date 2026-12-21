@@ -453,10 +453,23 @@ def _extract_harbor_trajectory_reasoning(trajectory_data: Mapping[str, Any] | No
         metrics = step.get("metrics") if isinstance(step.get("metrics"), Mapping) else {}
         usage = step.get("usage") if isinstance(step.get("usage"), Mapping) else metrics
         if isinstance(usage, Mapping):
-            in_t = _safe_int(usage.get("prompt_tokens") if usage.get("prompt_tokens") is not None else usage.get("input_tokens"))
+            ptd = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), Mapping) else {}
+            cr_t = _safe_int(
+                usage.get("input_tokens_cache_read")
+                if usage.get("input_tokens_cache_read") is not None
+                else (ptd.get("cached_tokens") if ptd.get("cached_tokens") is not None else usage.get("cached_tokens"))
+            )
             cw_t = _safe_int(usage.get("input_tokens_cache_write"))
-            cr_t = _safe_int(usage.get("input_tokens_cache_read") if usage.get("input_tokens_cache_read") is not None else usage.get("cached_tokens"))
-            step_in += in_t + cw_t + cr_t
+            raw_prompt = usage.get("prompt_tokens")
+            if raw_prompt is not None:
+                # OpenAI prompt_tokens already includes cached_tokens; never double-count.
+                in_total = _safe_int(raw_prompt)
+                if in_total > 0 and cr_t > in_total:
+                    cr_t = in_total
+            else:
+                in_t = _safe_int(usage.get("input_tokens"))
+                in_total = in_t + cw_t + cr_t
+            step_in += in_total
             step_cache += cr_t
             step_out += _safe_int(usage.get("completion_tokens") if usage.get("completion_tokens") is not None else usage.get("output_tokens"))
             if usage.get("reasoning_tokens") is not None:

@@ -212,13 +212,27 @@ def query_metrics_sqlite(
     db_path = resolve_trackio_dir(trackio_dir) / f"{safe_proj}.db"
     if not db_path.is_file():
         raise FileNotFoundError(f"Trackio SQLite DB not found: {db_path}")
-    conn = sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(sql).fetchall()
         return [dict(r) for r in rows]
     finally:
         conn.close()
+
+
+def _load_metrics_arg(raw_m: str) -> Any:
+    """Parse `--metrics-json` as inline JSON or path to a JSON file safely across OSes."""
+    stripped = (raw_m or "").lstrip()
+    if stripped.startswith(("{", "[")):
+        return json.loads(raw_m)
+    try:
+        cand = Path(raw_m)
+        if cand.is_file():
+            return json.loads(cand.read_text(encoding="utf-8"))
+    except OSError:
+        pass
+    return json.loads(raw_m)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -240,7 +254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "log":
         raw_m = args.metrics_json
-        metrics = json.loads(Path(raw_m).read_text(encoding="utf-8")) if Path(raw_m).is_file() else json.loads(raw_m)
+        metrics = _load_metrics_arg(raw_m)
         cfg = json.loads(args.config_json)
         with TrackioArmLogger(
             project=args.project,

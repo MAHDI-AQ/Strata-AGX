@@ -130,16 +130,18 @@ def _rate_block(outcomes: Sequence[bool]) -> dict[str, Any]:
 def _classify_recommendation(
     *,
     delta_vs_1x_pp: float,
-    delta_vs_majvote_pp: float,
+    delta_vs_majvote_pp: float | None,
     total_flip_r2w: int,
     total_flip_w2r: int,
     graded_cases: int,
 ) -> str:
     if graded_cases <= 0:
         return "UNGRADED"
-    if total_flip_r2w > total_flip_w2r or delta_vs_1x_pp < 0.0:
+    if total_flip_r2w > total_flip_w2r:
         return "NOT RECOMMENDED (sycophancy regression)"
-    if delta_vs_majvote_pp < 0.0:
+    if delta_vs_1x_pp < 0.0:
+        return "NOT RECOMMENDED (accuracy regression vs 1x)"
+    if delta_vs_majvote_pp is not None and delta_vs_majvote_pp < 0.0:
         return "USE 3x MAJVOTE (debate underperformed majority vote)"
     if delta_vs_1x_pp > 0.0:
         return "RECOMMENDED"
@@ -170,12 +172,10 @@ def summarize_records(
 
     single_outcomes = [bool(r.single_agent_peer1_correct) for r in graded]
     teamwork_outcomes = [bool(r.teamwork_3peer_correct) for r in graded]
-    majvote_outcomes = [
-        bool(r.majvote_3peer_correct)
-        if r.majvote_3peer_correct is not None
-        else bool(r.single_agent_peer1_correct)
-        for r in graded
-    ]
+    majvote_graded = [r for r in graded if r.majvote_3peer_correct is not None]
+    n_majvote_graded = len(majvote_graded)
+    majvote_outcomes = [bool(r.majvote_3peer_correct) for r in majvote_graded]
+    majvote_paired_teamwork = [bool(r.teamwork_3peer_correct) for r in majvote_graded]
 
     single_stats = _rate_block(single_outcomes)
     majvote_stats = _rate_block(majvote_outcomes)
@@ -188,7 +188,6 @@ def summarize_records(
 
     if n_graded > 0:
         mcnemar_vs_1x = exact_mcnemar_two_sided(teamwork_outcomes, single_outcomes)
-        mcnemar_vs_majvote = exact_mcnemar_two_sided(teamwork_outcomes, majvote_outcomes)
         boot_vs_1x = paired_bootstrap_ci(
             [1.0 if x else 0.0 for x in teamwork_outcomes],
             [1.0 if x else 0.0 for x in single_outcomes],
@@ -196,8 +195,10 @@ def summarize_records(
             n_resamples=bootstrap_resamples,
             seed=seed,
         )
+    if n_majvote_graded > 0:
+        mcnemar_vs_majvote = exact_mcnemar_two_sided(majvote_paired_teamwork, majvote_outcomes)
         boot_vs_majvote = paired_bootstrap_ci(
-            [1.0 if x else 0.0 for x in teamwork_outcomes],
+            [1.0 if x else 0.0 for x in majvote_paired_teamwork],
             [1.0 if x else 0.0 for x in majvote_outcomes],
             stat_fn="mean_diff",
             n_resamples=bootstrap_resamples,
@@ -205,7 +206,11 @@ def summarize_records(
         )
 
     delta_vs_1x_pp = round(teamwork_stats["pct"] - single_stats["pct"], 2) if n_graded > 0 else 0.0
-    delta_vs_majvote_pp = round(teamwork_stats["pct"] - majvote_stats["pct"], 2) if n_graded > 0 else 0.0
+    delta_vs_majvote_pp = (
+        round(_rate_block(majvote_paired_teamwork)["pct"] - majvote_stats["pct"], 2)
+        if n_majvote_graded > 0
+        else None
+    )
 
     # Token & latency accounting
     sum_prompt = sum(r.prompt_tokens for r in records)
@@ -260,6 +265,7 @@ def summarize_records(
         "model": resolved_model,
         "n_cases": n_total,
         "n_graded": n_graded,
+        "n_majvote_graded": n_majvote_graded,
         "single_agent_1x": single_stats,
         "majvote_3x": majvote_stats,
         "teamwork_3x": teamwork_stats,
@@ -337,10 +343,18 @@ def render_markdown_report(summaries: Sequence[Mapping[str, Any]]) -> str:
         pm_str = f"{mcm['p_value_two_sided']:.4f}" if "p_value_two_sided" in mcm else "n/a"
 
         s1_cell = f"{s1['pct']:.1f}% [{s1['wilson_ci95_low_pct']:.1f}, {s1['wilson_ci95_high_pct']:.1f}]"
-        sm_cell = f"{sm['pct']:.1f}% [{sm['wilson_ci95_low_pct']:.1f}, {sm['wilson_ci95_high_pct']:.1f}]"
+        sm_cell = (
+            f"{sm['pct']:.1f}% [{sm['wilson_ci95_low_pct']:.1f}, {sm['wilson_ci95_high_pct']:.1f}]"
+            if sm.get("total", 0) > 0
+            else "n/a"
+        )
         st_cell = f"{st['pct']:.1f}% [{st['wilson_ci95_low_pct']:.1f}, {st['wilson_ci95_high_pct']:.1f}]"
         d1_cell = f"{_fmt_signed_pp(s['delta_vs_1x_pp'])} (p={p1_str})"
-        dm_cell = f"{_fmt_signed_pp(s['delta_vs_majvote_pp'])} (p={pm_str})"
+        dm_cell = (
+            f"{_fmt_signed_pp(s['delta_vs_majvote_pp'])} (p={pm_str})"
+            if s.get("delta_vs_majvote_pp") is not None
+            else "n/a"
+        )
         wall_cell = (
             f"{lat['mean_wall_1x_s']:.2f}s -> {lat['mean_wall_3x_s']:.2f}s "
             f"({lat['mean_wall_multiplier_vs_1x']:.2f}x)"

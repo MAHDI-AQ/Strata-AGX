@@ -9,6 +9,7 @@ accuracy telemetry.
 from benchmarks.eval_harness.teamwork.client import (
     AsyncOpenAIChatClient,
     ChatResponse,
+    NonRetryableHTTPError,
     TokenUsage,
 )
 from benchmarks.eval_harness.teamwork.consensus import (
@@ -26,6 +27,7 @@ from benchmarks.eval_harness.teamwork.prompts import (
     build_round2_messages,
     build_round3_messages,
     build_shared_problem_prefix,
+    canonicalize_code,
     extract_final_answer,
     normalize_answer,
 )
@@ -36,6 +38,7 @@ from benchmarks.eval_harness.teamwork.protocol import (
     TeamworkConfig,
     default_exact_evaluator,
     load_completed_records,
+    load_completed_records_by_key,
     peer_teamwork_solver,
     run_benchmark_teamwork,
     solve_case_teamwork,
@@ -60,6 +63,7 @@ __all__ = [
     "ConsensusResult",
     "DEFAULT_PEER_LENSES",
     "INSPECT_AI_AVAILABLE",
+    "NonRetryableHTTPError",
     "PeerLens",
     "SHARED_SYSTEM_PROMPT",
     "TeamworkCase",
@@ -72,10 +76,12 @@ __all__ = [
     "build_round2_messages",
     "build_round3_messages",
     "build_shared_problem_prefix",
+    "canonicalize_code",
     "classify_agreement_pattern",
     "default_exact_evaluator",
     "extract_final_answer",
     "load_completed_records",
+    "load_completed_records_by_key",
     "normalize_answer",
     "peer_teamwork_solver",
     "render_markdown_report",

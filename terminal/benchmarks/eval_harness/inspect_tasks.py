@@ -63,14 +63,14 @@ from benchmarks.eval_harness.scorecard_stats import (
     extract_thinking_tokens_and_body,
     validate_strict_json_or_tool_call,
 )
-from tools.eval_core.sandbox_exec import run_python_snippet
+from tools.eval_core.sandbox_exec import run_python_snippet, run_sandboxed_command
 from benchmarks.serving_eval.agx_stateful_goodput_sweep import validate_gateway_base_url
 
 try:
     from inspect_ai import Task, task
     from inspect_ai.dataset import MemoryDataset, Sample
     from inspect_ai.model import ChatMessageAssistant, ChatMessageUser, ContentImage, ContentText
-    from inspect_ai.scorer import CORRECT, INCORRECT, Score, Target, accuracy, metric, scorer
+    from inspect_ai.scorer import CORRECT, INCORRECT, NOANSWER, Score, Target, accuracy, metric, scorer
     from inspect_ai.solver import generate, system_message
 
     INSPECT_AI_AVAILABLE = True
@@ -130,6 +130,7 @@ except ImportError:  # pragma: no cover - host fallback when inspect_ai lives on
 
     CORRECT = "C"
     INCORRECT = "I"
+    NOANSWER = "N"
 
 
 
@@ -501,9 +502,106 @@ def _extract_code_blocks_with_lang(text: str) -> list[tuple[str, str]]:
     ]
 
 
+def _resolve_polyglot_stub_path(work_ex: Path, stub_name: str, search_root: Path) -> Path:
+    """Locate a stub file inside `work_ex`, handling basename-only metadata for Rust/Java."""
+    direct = (work_ex / stub_name).resolve()
+    work_root = work_ex.resolve()
+    if direct.is_relative_to(work_root) and direct.is_file():
+        return direct
+    target_name = Path(stub_name).name
+    if search_root.is_dir():
+        matches = sorted(search_root.rglob(target_name))
+        if matches:
+            return matches[0]
+    fallback_matches = sorted(work_ex.rglob(target_name))
+    if fallback_matches:
+        return fallback_matches[0]
+    dest = (search_root / target_name).resolve()
+    if not dest.is_relative_to(work_root):
+        raise ValueError(f"Stub path escapes exercise dir: {stub_name!r}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
+def _tool_missing_score(lang: str, tool_name: str) -> Score:
+    return Score(
+        value=NOANSWER,
+        answer=f"SKIPPED_TOOL_MISSING:{tool_name}",
+        metadata={
+            "status": "skipped_tool_missing",
+            "skipped": True,
+            "language": lang,
+            "missing_tool": tool_name,
+        },
+    )
+
+
+def _select_polyglot_block(
+    blocks: list[tuple[str, str]],
+    accepted_langs: tuple[str, ...],
+) -> str:
+    for lg, code in blocks:
+        if lg in accepted_langs:
+            return code
+    return blocks[-1][1]
+
+
+def _java_public_class_name(source: str) -> str:
+    m = re.search(r"\bpublic\s+(?:final\s+|abstract\s+)?(?:class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)", source)
+    return m.group(1) if m else ""
+
+
+def _java_fqcn_for_file(java_file: Path, source: str) -> str:
+    m = re.search(r"(?m)^\s*package\s+([A-Za-z0-9_.]+)\s*;", source)
+    cls = java_file.stem
+    return f"{m.group(1)}.{cls}" if m else cls
+
+
+def _find_local_junit_jar(work_ex: Path) -> Path | None:
+    env_jar = os.environ.get("JUNIT_STANDALONE_JAR", "").strip()
+    if env_jar and Path(env_jar).is_file():
+        return Path(env_jar)
+    for root_dir in (work_ex / "lib", work_ex):
+        if root_dir.is_dir():
+            for jar in sorted(root_dir.rglob("*junit*standalone*.jar")):
+                if jar.is_file():
+                    return jar
+    return None
+
+
+def _build_polyglot_extra_env(work_ex: Path, tmp_work: Path, lang: str) -> dict[str, str]:
+    extra: dict[str, str] = {}
+    if lang == "go":
+        gocache = tmp_work / ".gocache"
+        gocache.mkdir(parents=True, exist_ok=True)
+        extra["GOCACHE"] = str(gocache)
+        for k in ("GOROOT", "GOPATH", "GOMODCACHE"):
+            if os.environ.get(k):
+                extra[k] = os.environ[k]
+        if not (work_ex / "go.mod").is_file():
+            extra["GO111MODULE"] = "off"
+    elif lang == "rust":
+        for k in ("CARGO_HOME", "RUSTUP_HOME"):
+            val = os.environ.get(k)
+            if val:
+                extra[k] = val
+            else:
+                default_dir = Path.home() / (".cargo" if k == "CARGO_HOME" else ".rustup")
+                if default_dir.is_dir():
+                    extra[k] = str(default_dir)
+        extra["CARGO_TARGET_DIR"] = str(tmp_work / ".cargo_target")
+    return extra
+
+
 @scorer(metrics=[accuracy()])
 def deterministic_polyglot_exec_scorer():
-    """Execute real pytest (Python) or g++ Catch2 (C++) tests for Aider Polyglot exercises."""
+    """Execute deterministic tests for all 6 Aider Polyglot languages.
+
+    Supports `python`, `cpp`, `go`, `java`, `javascript`, and `rust`. When a
+    required language toolchain is absent, returns `Score(value=NOANSWER, ...)`
+    with `metadata["status"] == "skipped_tool_missing"` instead of silently
+    mis-scoring valid solutions as `INCORRECT`.
+    """
     async def _score(state: Any, _target: Target) -> Score:
         raw_out = state.output.completion if hasattr(state, "output") and state.output else ""
         _, body, collapsed = extract_thinking_tokens_and_body(raw_out)
@@ -522,14 +620,29 @@ def deterministic_polyglot_exec_scorer():
         try:
             shutil.copytree(Path(str(ex_dir_str)), tmp_work / "ex", dirs_exist_ok=True)
             work_ex = tmp_work / "ex"
+
             if lang == "python":
                 target_stub = stub_files[0] if stub_files else f"{meta.get('slug', 'solution')}.py"
-                py_code = next((c for lg, c in blocks if lg in ("python", "py", "")), blocks[-1][1])
-                (work_ex / target_stub).write_text(py_code, encoding="utf-8")
+                py_code = _select_polyglot_block(blocks, ("python", "py", ""))
+                stub_path = _resolve_polyglot_stub_path(work_ex, target_stub, work_ex)
+                stub_path.write_text(py_code, encoding="utf-8")
                 test_target = test_files[0] if test_files else "."
-                p = subprocess.run([sys.executable, "-m", "pytest", "-q", test_target], cwd=str(work_ex), capture_output=True, text=True, timeout=15)
-                return Score(value=CORRECT if p.returncode == 0 else INCORRECT, answer=py_code[:200])
+                p = run_sandboxed_command(
+                    [sys.executable, "-m", "pytest", "-q", test_target],
+                    cwd=work_ex,
+                    timeout_s=15.0,
+                    strict_rlimits=False,
+                )
+                if p.timed_out:
+                    return Score(value=INCORRECT, answer="TIMEOUT")
+                if p.exit_code != 0 and "No module named pytest" in (p.stderr or ""):
+                    return _tool_missing_score(lang, "pytest")
+                return Score(value=CORRECT if p.exit_code == 0 else INCORRECT, answer=py_code[:200])
+
             if lang == "cpp":
+                cxx = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+                if not cxx:
+                    return _tool_missing_score(lang, "g++")
                 cpp_stubs = [s for s in stub_files if s.endswith(".cpp")]
                 h_stubs = [s for s in stub_files if s.endswith(".h") or s.endswith(".hpp")]
                 if h_stubs and len(blocks) >= 2:
@@ -538,29 +651,240 @@ def deterministic_polyglot_exec_scorer():
                         h_code, cpp_code = b1, b0
                     else:
                         h_code, cpp_code = b0, b1
-                    (work_ex / h_stubs[0]).write_text(h_code, encoding="utf-8")
+                    _resolve_polyglot_stub_path(work_ex, h_stubs[0], work_ex).write_text(h_code, encoding="utf-8")
                     if cpp_stubs:
-                        (work_ex / cpp_stubs[0]).write_text(cpp_code, encoding="utf-8")
+                        _resolve_polyglot_stub_path(work_ex, cpp_stubs[0], work_ex).write_text(cpp_code, encoding="utf-8")
                 elif h_stubs and len(blocks) == 1:
-                    (work_ex / h_stubs[0]).write_text(blocks[0][1], encoding="utf-8")
+                    _resolve_polyglot_stub_path(work_ex, h_stubs[0], work_ex).write_text(blocks[0][1], encoding="utf-8")
                     if cpp_stubs:
-                        (work_ex / cpp_stubs[0]).write_text(f'#include "{h_stubs[0]}"\n', encoding="utf-8")
+                        _resolve_polyglot_stub_path(work_ex, cpp_stubs[0], work_ex).write_text(f'#include "{h_stubs[0]}"\n', encoding="utf-8")
                 elif cpp_stubs:
-                    (work_ex / cpp_stubs[0]).write_text(blocks[-1][1], encoding="utf-8")
-                cpp_sources = [f for f in stub_files if f.endswith(".cpp")] + list(test_files) + ["test/tests-main.cpp"]
-                bin_path = work_ex / "test_bin"
-                c_proc = subprocess.run(
-                    ["g++", "-std=c++17", "-O0", "-DEXERCISM_RUN_ALL_TESTS", "-I.", *cpp_sources, "-o", str(bin_path)],
-                    cwd=str(work_ex),
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
+                    _resolve_polyglot_stub_path(work_ex, cpp_stubs[0], work_ex).write_text(blocks[-1][1], encoding="utf-8")
+                cpp_sources = [f for f in stub_files if f.endswith(".cpp")] + list(test_files)
+                if (work_ex / "test" / "tests-main.cpp").is_file():
+                    cpp_sources.append("test/tests-main.cpp")
+                bin_name = "test_bin.exe" if os.name == "nt" else "test_bin"
+                bin_path = work_ex / bin_name
+                c_proc = run_sandboxed_command(
+                    [cxx, "-std=c++17", "-O0", "-DEXERCISM_RUN_ALL_TESTS", "-I.", *cpp_sources, "-o", str(bin_path)],
+                    cwd=work_ex,
+                    timeout_s=20.0,
+                    strict_rlimits=False,
                 )
-                if c_proc.returncode != 0:
-                    return Score(value=INCORRECT, answer=(c_proc.stderr or "")[:200])
-                r_proc = subprocess.run([str(bin_path)], cwd=str(work_ex), capture_output=True, text=True, timeout=10)
-                return Score(value=CORRECT if r_proc.returncode == 0 else INCORRECT, answer=(r_proc.stdout or "")[:200])
-            return Score(value=INCORRECT, answer="")
+                if c_proc.timed_out or c_proc.exit_code != 0:
+                    return Score(value=INCORRECT, answer=(c_proc.stderr or "TIMEOUT")[:200])
+                r_proc = run_sandboxed_command([str(bin_path)], cwd=work_ex, timeout_s=10.0, strict_rlimits=False)
+                return Score(value=CORRECT if (not r_proc.timed_out and r_proc.exit_code == 0) else INCORRECT, answer=(r_proc.stdout or "")[:200])
+
+            if lang == "go":
+                go_bin = shutil.which("go")
+                if not go_bin:
+                    return _tool_missing_score(lang, "go")
+                target_stub = stub_files[0] if stub_files else f"{meta.get('slug', 'solution')}.go"
+                go_code = _select_polyglot_block(blocks, ("go", "golang", ""))
+                _resolve_polyglot_stub_path(work_ex, target_stub, work_ex).write_text(go_code, encoding="utf-8")
+                extra_env = _build_polyglot_extra_env(work_ex, tmp_work, "go")
+                if (work_ex / "go.mod").is_file():
+                    cmd = [go_bin, "test", "./..."]
+                else:
+                    go_files = sorted(p.name for p in work_ex.glob("*.go"))
+                    cmd = [go_bin, "test", *go_files] if go_files else [go_bin, "test", "."]
+                p = run_sandboxed_command(
+                    cmd,
+                    cwd=work_ex,
+                    extra_env=extra_env,
+                    timeout_s=30.0,
+                    strict_rlimits=False,
+                )
+                detail = (p.stderr or p.stdout or ("TIMEOUT" if p.timed_out else ""))[:200]
+                return Score(value=CORRECT if (not p.timed_out and p.exit_code == 0) else INCORRECT, answer=detail)
+
+            if lang == "javascript":
+                node_bin = shutil.which("node")
+                if not node_bin:
+                    return _tool_missing_score(lang, "node")
+                target_stub = stub_files[0] if stub_files else f"{meta.get('slug', 'solution')}.js"
+                js_code = _select_polyglot_block(blocks, ("javascript", "js", "mjs", "cjs", "node", ""))
+                _resolve_polyglot_stub_path(work_ex, target_stub, work_ex).write_text(js_code, encoding="utf-8")
+                test_targets = [
+                    str(_resolve_polyglot_stub_path(work_ex, tf, work_ex).relative_to(work_ex))
+                    for tf in test_files
+                ] if test_files else sorted(p.name for p in work_ex.glob("*.spec.js"))
+                pkg_json = work_ex / "package.json"
+                has_node_modules = (work_ex / "node_modules").is_dir()
+                npm_bin = shutil.which("npm")
+                use_npm = False
+                if pkg_json.is_file():
+                    try:
+                        pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+                    except Exception:
+                        pkg = {}
+                    test_script = str((pkg.get("scripts") or {}).get("test") or "")
+                    if any(tok in test_script for tok in ("jest", "mocha", "vitest")):
+                        if not has_node_modules or not npm_bin:
+                            return _tool_missing_score(lang, "jest/npm" if not has_node_modules else "npm")
+                        use_npm = True
+                if use_npm and npm_bin:
+                    cmd = [npm_bin, "test", "--", "--runInBand"]
+                else:
+                    cmd = [node_bin, "--test", *test_targets] if test_targets else [node_bin, "--test"]
+                p = run_sandboxed_command(
+                    cmd,
+                    cwd=work_ex,
+                    timeout_s=30.0,
+                    strict_rlimits=False,
+                )
+                detail = (p.stderr or p.stdout or ("TIMEOUT" if p.timed_out else ""))[:200]
+                return Score(value=CORRECT if (not p.timed_out and p.exit_code == 0) else INCORRECT, answer=detail)
+
+            if lang == "rust":
+                cargo_bin = shutil.which("cargo")
+                rustc_bin = shutil.which("rustc")
+                has_cargo_toml = (work_ex / "Cargo.toml").is_file()
+                if has_cargo_toml and not cargo_bin:
+                    return _tool_missing_score(lang, "cargo")
+                if not has_cargo_toml and not rustc_bin:
+                    return _tool_missing_score(lang, "rustc")
+                target_stub = stub_files[0] if stub_files else "src/lib.rs"
+                rs_code = _select_polyglot_block(blocks, ("rust", "rs", ""))
+                stub_path = _resolve_polyglot_stub_path(work_ex, target_stub, work_ex / "src")
+                stub_path.write_text(rs_code, encoding="utf-8")
+                extra_env = _build_polyglot_extra_env(work_ex, tmp_work, "rust")
+                if has_cargo_toml and cargo_bin:
+                    p = run_sandboxed_command(
+                        [cargo_bin, "test", "--offline"],
+                        cwd=work_ex,
+                        extra_env=extra_env,
+                        timeout_s=60.0,
+                        strict_rlimits=False,
+                    )
+                    if p.exit_code != 0 and "linker `link.exe` not found" in (p.stderr or ""):
+                        return _tool_missing_score(lang, "link.exe")
+                    detail = (p.stderr or p.stdout or ("TIMEOUT" if p.timed_out else ""))[:200]
+                    return Score(value=CORRECT if (not p.timed_out and p.exit_code == 0) else INCORRECT, answer=detail)
+                # Standalone rustc --test fallback when no Cargo.toml exists
+                assert rustc_bin is not None
+                test_bin = tmp_work / ("rs_test.exe" if os.name == "nt" else "rs_test")
+                test_src = stub_path
+                if test_files:
+                    cand_test = _resolve_polyglot_stub_path(work_ex, test_files[0], work_ex / "tests")
+                    if cand_test.is_file():
+                        merged = tmp_work / "merged_test.rs"
+                        merged.write_text(
+                            rs_code + "\n\n" + cand_test.read_text(encoding="utf-8"),
+                            encoding="utf-8",
+                        )
+                        test_src = merged
+                c_proc = run_sandboxed_command(
+                    [rustc_bin, "--edition=2021", "--test", str(test_src), "-o", str(test_bin)],
+                    cwd=work_ex,
+                    extra_env=extra_env,
+                    timeout_s=30.0,
+                    strict_rlimits=False,
+                )
+                if c_proc.exit_code != 0 and "linker `link.exe` not found" in (c_proc.stderr or ""):
+                    return _tool_missing_score(lang, "link.exe")
+                if c_proc.timed_out or c_proc.exit_code != 0:
+                    return Score(value=INCORRECT, answer=(c_proc.stderr or "TIMEOUT")[:200])
+                r_proc = run_sandboxed_command([str(test_bin)], cwd=work_ex, extra_env=extra_env, timeout_s=15.0, strict_rlimits=False)
+                return Score(value=CORRECT if (not r_proc.timed_out and r_proc.exit_code == 0) else INCORRECT, answer=(r_proc.stdout or r_proc.stderr or "")[:200])
+
+            if lang == "java":
+                java_blocks = [code for lg, code in blocks if lg in ("java", "")]
+                if not java_blocks:
+                    java_blocks = [blocks[-1][1]]
+                search_root = (work_ex / "src" / "main") if (work_ex / "src" / "main").is_dir() else work_ex
+                if len(stub_files) == 1:
+                    _resolve_polyglot_stub_path(work_ex, stub_files[0], search_root).write_text(java_blocks[-1], encoding="utf-8")
+                else:
+                    matched_any = False
+                    for j_code in java_blocks:
+                        pub_cls = _java_public_class_name(j_code)
+                        if pub_cls:
+                            target = next((s for s in stub_files if Path(s).stem == pub_cls), f"{pub_cls}.java")
+                            _resolve_polyglot_stub_path(work_ex, target, search_root).write_text(j_code, encoding="utf-8")
+                            matched_any = True
+                    if not matched_any and stub_files:
+                        _resolve_polyglot_stub_path(work_ex, stub_files[0], search_root).write_text(java_blocks[-1], encoding="utf-8")
+
+                has_gradle = any(
+                    (work_ex / name).is_file()
+                    for name in ("gradlew", "gradlew.bat", "build.gradle", "build.gradle.kts")
+                )
+                if has_gradle:
+                    wrapper = work_ex / ("gradlew.bat" if os.name == "nt" else "gradlew")
+                    gradle_cmd = str(wrapper) if wrapper.is_file() else shutil.which("gradle")
+                    if not gradle_cmd:
+                        return _tool_missing_score(lang, "gradle")
+                    p = run_sandboxed_command(
+                        [gradle_cmd, "test", "--offline", "--no-daemon"],
+                        cwd=work_ex,
+                        timeout_s=90.0,
+                        strict_rlimits=False,
+                    )
+                    detail = (p.stderr or p.stdout or ("TIMEOUT" if p.timed_out else ""))[:200]
+                    return Score(value=CORRECT if (not p.timed_out and p.exit_code == 0) else INCORRECT, answer=detail)
+
+                javac_bin = shutil.which("javac")
+                if not javac_bin:
+                    return _tool_missing_score(lang, "javac")
+                java_bin = shutil.which("java")
+                if not java_bin:
+                    return _tool_missing_score(lang, "java")
+                java_sources = sorted(str(p) for p in work_ex.rglob("*.java"))
+                if not java_sources:
+                    return Score(value=INCORRECT, answer="No Java source files found")
+                classes_dir = tmp_work / "classes"
+                classes_dir.mkdir(parents=True, exist_ok=True)
+                junit_jar = _find_local_junit_jar(work_ex)
+                javac_cmd = [javac_bin, "-d", str(classes_dir)]
+                if junit_jar is not None:
+                    javac_cmd.extend(["-cp", str(junit_jar)])
+                javac_cmd.extend(java_sources)
+                c_proc = run_sandboxed_command(javac_cmd, cwd=work_ex, timeout_s=30.0, strict_rlimits=False)
+                if c_proc.timed_out or c_proc.exit_code != 0:
+                    return Score(value=INCORRECT, answer=(c_proc.stderr or "TIMEOUT")[:200])
+                if junit_jar is not None:
+                    r_proc = run_sandboxed_command(
+                        [java_bin, "-jar", str(junit_jar), "execute", "--class-path", str(classes_dir), "--scan-class-path"],
+                        cwd=work_ex,
+                        timeout_s=30.0,
+                        strict_rlimits=False,
+                    )
+                    return Score(value=CORRECT if (not r_proc.timed_out and r_proc.exit_code == 0) else INCORRECT, answer=(r_proc.stdout or r_proc.stderr or "")[:200])
+                main_class = ""
+                for tf in test_files:
+                    tf_path = _resolve_polyglot_stub_path(work_ex, tf, work_ex / "src" / "test")
+                    if tf_path.is_file():
+                        src = tf_path.read_text(encoding="utf-8", errors="replace")
+                        if re.search(r"public\s+static\s+void\s+main\s*\(", src):
+                            main_class = _java_fqcn_for_file(tf_path, src)
+                            break
+                if not main_class:
+                    for jf in sorted(work_ex.rglob("*.java")):
+                        src = jf.read_text(encoding="utf-8", errors="replace")
+                        if re.search(r"public\s+static\s+void\s+main\s*\(", src):
+                            main_class = _java_fqcn_for_file(jf, src)
+                            break
+                if not main_class:
+                    return _tool_missing_score(lang, "junit")
+                r_proc = run_sandboxed_command(
+                    [java_bin, "-cp", str(classes_dir), main_class],
+                    cwd=work_ex,
+                    timeout_s=20.0,
+                    strict_rlimits=False,
+                )
+                return Score(value=CORRECT if (not r_proc.timed_out and r_proc.exit_code == 0) else INCORRECT, answer=(r_proc.stdout or r_proc.stderr or "")[:200])
+
+            return Score(
+                value=NOANSWER,
+                answer=f"SKIPPED_UNSUPPORTED_LANG:{lang}",
+                metadata={
+                    "status": "skipped_unsupported_language",
+                    "skipped": True,
+                    "language": lang,
+                },
+            )
         except Exception as exc:
             return Score(value=INCORRECT, answer=str(exc)[:200])
         finally:
