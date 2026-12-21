@@ -670,6 +670,35 @@ inline uint64_t nvme_flush_min_delta_tokens() noexcept {
     return n > 0 ? static_cast<uint64_t>(n) : 0;
 }
 
+/// Opt-in idle-dirty shadow sync (STRATA_IDLE_SHADOW_SYNC=1, default 0): writes dirty Tier-2 RAM
+/// sessions once after idle threshold + min delta growth while keeping them hot in RAM.
+inline bool nvme_idle_shadow_sync_enabled() noexcept {
+    const char* v = std::getenv("STRATA_IDLE_SHADOW_SYNC");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+inline uint64_t nvme_shadow_idle_ms() noexcept {
+    const char* v = std::getenv("STRATA_NVME_SHADOW_IDLE_SEC");
+    if (!v || v[0] == '\0') return 1500ULL * 1000ULL; // 25 minutes default
+    const long long s = std::atoll(v);
+    return s >= 0 ? static_cast<uint64_t>(s) * 1000ULL : (1500ULL * 1000ULL);
+}
+
+inline uint64_t nvme_shadow_min_delta_tokens() noexcept {
+    const char* v = std::getenv("STRATA_NVME_SHADOW_MIN_DELTA_TOKENS");
+    if (!v || v[0] == '\0') return 16384ULL;
+    const long long n = std::atoll(v);
+    return n > 0 ? static_cast<uint64_t>(n) : 16384ULL;
+}
+
+inline int nvme_shutdown_flush_timeout_s() noexcept {
+    const char* v = std::getenv("STRATA_NVME_SHUTDOWN_FLUSH_TIMEOUT_S");
+    if (!v || v[0] == '\0') return 90;
+    const int s = std::atoi(v);
+    if (s <= 0) return 90;
+    return std::min(s, 110);
+}
+
 /// Select which intermediate checkpoints to keep when parking under STRATA_CONV_PARK_KEEP_CKPTS=N.
 /// N <= 0: keep all. N == 1: live only (0 unpinned checkpoints; explicit pinned checkpoints preserved).
 /// N >= 2: live + root (earliest unpinned) + up to (N-2) deepest unpinned checkpoints + any pinned checkpoints.
@@ -739,6 +768,84 @@ inline int64_t badmit_find_slot_rewind_ckpt(const std::vector<ConversationCheckp
     return best;
 }
 #endif
+
+/// Checkpoint restore precondition audit & graceful MISS fallback policy.
+/// Compiles identically with and without STRATA_Q4_OPT so host tests cover both builds.
+struct CheckpointRestorePrecheck {
+    bool ok = false;
+    std::string reason;
+};
+
+inline CheckpointRestorePrecheck validate_checkpoint_restore_preconditions(
+    const ConversationCheckpoint* ckpt,
+    int64_t resume_tokens,
+    size_t expected_stage_parts,
+    bool cvec_matched,
+    bool loop_matched = true,
+    size_t available_checks = 0) {
+    if (!cvec_matched) {
+        return {false, "cvec mode mismatch invalidated checkpoints (resume=" + std::to_string(resume_tokens) + ")"};
+    }
+    if (!loop_matched) {
+        return {false, "loop/LoRA mode mismatch invalidated checkpoints (resume=" + std::to_string(resume_tokens) + ")"};
+    }
+    if (ckpt == nullptr) {
+        return {false, "null checkpoint for resume=" + std::to_string(resume_tokens) +
+                           " (checks=" + std::to_string(available_checks) + ")"};
+    }
+#ifdef STRATA_Q4_OPT
+    const auto& c_ids = ckpt->ids_view();
+#else
+    const auto& c_ids = ckpt->ids;
+#endif
+    if (static_cast<int64_t>(c_ids.size()) != resume_tokens) {
+        return {false, "checkpoint ids length mismatch: got=" + std::to_string(c_ids.size()) +
+                           " want=" + std::to_string(resume_tokens)};
+    }
+    if (ckpt->stage_parts.size() != expected_stage_parts) {
+        return {false, "checkpoint stage_parts mismatch: got=" + std::to_string(ckpt->stage_parts.size()) +
+                           " want=" + std::to_string(expected_stage_parts)};
+    }
+    for (size_t i = 0; i < expected_stage_parts; ++i) {
+#ifdef STRATA_Q4_OPT
+        const auto& p_ids = ckpt->stage_parts[i].ids_view();
+#else
+        const auto& p_ids = ckpt->stage_parts[i].ids;
+#endif
+        if (!p_ids.empty() && static_cast<int64_t>(p_ids.size()) != resume_tokens) {
+            return {false, "checkpoint stage_part[" + std::to_string(i) + "] ids length mismatch: got=" +
+                               std::to_string(p_ids.size()) + " want=" + std::to_string(resume_tokens)};
+        }
+    }
+    return {true, {}};
+}
+
+/// True when a failed checkpoint restore can safely degrade to cold prefill (cache MISS)
+/// rather than terminating the server process (false ONLY on sticky fatal GPU fault).
+inline bool checkpoint_restore_can_fallback_to_miss(bool gpu_healthy) noexcept {
+    return gpu_healthy;
+}
+
+/// Validate a checkpoint retained across BADMIT prefix reuse so empty or off-prefix checkpoints
+/// can never poison a slot's checkpoint list.
+template <typename TokenT>
+inline bool badmit_kept_checkpoint_matches_prefix(const ConversationCheckpoint& c,
+                                                  int64_t pfx_tokens,
+                                                  const std::vector<TokenT>& prompt_ids) noexcept {
+    if (pfx_tokens <= 0) return false;
+#ifdef STRATA_Q4_OPT
+    const auto& c_ids = c.ids_view();
+#else
+    const auto& c_ids = c.ids;
+#endif
+    if (c_ids.empty()) return false;
+    if (static_cast<int64_t>(c_ids.size()) > pfx_tokens) return false;
+    if (c_ids.size() > prompt_ids.size()) return false;
+    for (size_t i = 0; i < c_ids.size(); ++i) {
+        if (c_ids[i] != static_cast<int32_t>(prompt_ids[i])) return false;
+    }
+    return true;
+}
 
 struct SavedConversation {
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
@@ -1209,12 +1316,14 @@ public:
             for (const auto& c : e.checkpoints) consider(c, false);
         }
 #ifdef STRATA_Q4_OPT
-        if (best.tokens > 0 && best.index < entries_.size() && gdsf_active()) {
+        if (best.tokens > 0 && best.index < entries_.size()) {
             const auto& hit_e = *entries_[best.index];
-            const uint32_t est = cms_touch_entry(hit_e);
-            if (est > hit_e.gdsf_hits) hit_e.gdsf_hits = est;
-            else if (hit_e.gdsf_hits < UINT32_MAX) ++hit_e.gdsf_hits;
             hit_e.last_active_ms = SavedConversation::steady_ms_now();
+            if (gdsf_active()) {
+                const uint32_t est = cms_touch_entry(hit_e);
+                if (est > hit_e.gdsf_hits) hit_e.gdsf_hits = est;
+                else if (hit_e.gdsf_hits < UINT32_MAX) ++hit_e.gdsf_hits;
+            }
         }
 #endif
         return best;
@@ -1321,12 +1430,15 @@ public:
         const size_t i = index_of_nvme_key(key);
         return i == SIZE_MAX ? nullptr : entries_[i];
     }
-    std::vector<std::shared_ptr<SavedConversation>> dirty_nvme_entries(size_t min_tokens = 512) const {
+    std::vector<std::shared_ptr<SavedConversation>> dirty_nvme_entries(size_t min_tokens = 512,
+                                                                     bool ignore_shadow_gates = false) const {
         std::vector<std::shared_ptr<SavedConversation>> out;
 #ifdef STRATA_Q4_OPT
-        const uint64_t min_delta = nvme_flush_min_delta_tokens();
+        const uint64_t min_delta = ignore_shadow_gates ? 0 : nvme_flush_min_delta_tokens();
         const uint64_t now_ms = min_delta > 0 ? SavedConversation::steady_ms_now() : 0;
         constexpr uint64_t kMaxIdleDirtyAgeMs = 300000ULL;
+#else
+        (void) ignore_shadow_gates;
 #endif
         for (const auto& ep : entries_) {
             if (!ep || ep->is_immutable_base || ep->nvme_key.empty() || ep->live.ids.size() < min_tokens) continue;
@@ -1347,6 +1459,36 @@ public:
         }
         return out;
     }
+#ifdef STRATA_Q4_OPT
+    /// Return dirty Tier-2 RAM entries eligible for idle shadow sync (oldest-idle first),
+    /// leaving entries hot in RAM after write completion.
+    std::vector<std::shared_ptr<SavedConversation>> dirty_nvme_entries_for_shadow(
+        size_t min_tokens = 512,
+        uint64_t override_idle_ms = UINT64_MAX,
+        uint64_t override_min_delta = UINT64_MAX,
+        uint64_t now_ms = 0) const {
+        std::vector<std::shared_ptr<SavedConversation>> out;
+        if (now_ms == 0) now_ms = SavedConversation::steady_ms_now();
+        const uint64_t min_idle_ms = (override_idle_ms == UINT64_MAX) ? nvme_shadow_idle_ms() : override_idle_ms;
+        const uint64_t min_delta = (override_min_delta == UINT64_MAX) ? nvme_shadow_min_delta_tokens() : override_min_delta;
+        for (const auto& ep : entries_) {
+            if (!ep || ep->is_immutable_base || ep->nvme_key.empty()) continue;
+            if (ep->has_any_pending_dma() || ep->has_any_active_io()) continue;
+            const uint64_t seq = ep->live.ids.size();
+            if (seq < min_tokens) continue;
+            const uint64_t clean = ep->io_guard
+                ? ep->io_guard->nvme_clean_seq.load(std::memory_order_acquire) : 0;
+            if (seq <= clean || (seq - clean) < min_delta) continue;
+            if (ep->last_active_ms == 0 || now_ms < ep->last_active_ms) continue;
+            if ((now_ms - ep->last_active_ms) < min_idle_ms) continue;
+            out.push_back(ep);
+        }
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+            return a->last_active_ms < b->last_active_ms;
+        });
+        return out;
+    }
+#endif
     void pin_admission(uint64_t serial, uint64_t duration_ms = 30000) {
         const size_t i = index_of(serial);
         if (i == SIZE_MAX) return;
@@ -1659,11 +1801,21 @@ public:
         return longest;
     }
     size_t parked_covered_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+#ifdef STRATA_WITH_LOOP
+                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                                 uint64_t loop_key = 0) const {
+        size_t longest = parked_prefix_tokens(ids, images, checkpoints, cvec, loop_key);
+#else
                                  const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
         size_t longest = parked_prefix_tokens(ids, images, checkpoints, cvec);
+#endif
         for (const auto& ep : entries_) {
             const auto& e = *ep;
+#ifdef STRATA_WITH_LOOP
+            if (e.cvec != cvec || e.loop_key != loop_key || e.live.ids.empty() || e.live.ids.size() > ids.size()) continue;
+#else
             if (e.cvec != cvec || e.live.ids.empty() || e.live.ids.size() > ids.size()) continue;
+#endif
             if (!std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin())) continue;
             if (e.live.imgs.size() > images.size()) continue;
             if (!std::equal(e.live.imgs.begin(), e.live.imgs.end(), images.begin())) continue;
@@ -1704,12 +1856,19 @@ public:
         const std::vector<int32_t>& ids,
         bool cvec,
         size_t expected_stage_images,
-        const std::string& parent_base_key = {}) const {
+        const std::string& parent_base_key = {}
+#ifdef STRATA_WITH_LOOP
+        , uint64_t loop_key = 0
+#endif
+        ) const {
         if (ids.empty()) return nullptr;
         if (!parent_base_key.empty()) {
             for (size_t i = entries_.size(); i-- > 0;) {
                 const auto& ep = entries_[i];
                 if (!ep || !ep->is_immutable_base || ep->has_any_pending_dma() || ep->has_any_active_io()) continue;
+#ifdef STRATA_WITH_LOOP
+                if (ep->loop_key != loop_key) continue;
+#endif
                 if (ep->nvme_key == parent_base_key && ep->cvec == cvec &&
                     ep->stage_images.size() == expected_stage_images &&
                     !ep->live.ids.empty() && ep->live.ids.size() <= ids.size() &&
@@ -1723,6 +1882,9 @@ public:
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& ep = entries_[i];
             if (!ep || !ep->is_immutable_base || ep->has_any_pending_dma() || ep->has_any_active_io()) continue;
+#ifdef STRATA_WITH_LOOP
+            if (ep->loop_key != loop_key) continue;
+#endif
             const size_t btok = ep->live.ids.size();
             if (btok <= best_len || btok > ids.size()) continue;
             if (ep->cvec != cvec || ep->stage_images.size() != expected_stage_images) continue;
@@ -1856,11 +2018,11 @@ public:
 #endif
         }
         if (!can_admit_beside_fixed(n, held, image.is_immutable_base, one_hit_giant)) return false;
+        image.last_active_ms = SavedConversation::steady_ms_now();
+        image.evicted_from_ram = false;
         if (gdsf_active()) {
             const uint32_t recorded = cms_touch_entry(image);
             image.gdsf_hits = std::max<uint32_t>(image.gdsf_hits, recorded);
-            image.last_active_ms = SavedConversation::steady_ms_now();
-            image.evicted_from_ram = false;
         }
         auto ptr = std::make_shared<SavedConversation>(std::move(image));
         try {
@@ -1899,11 +2061,11 @@ public:
 #endif
         }
         if (!can_admit_beside_fixed(n, held, ptr->is_immutable_base, one_hit_giant)) return false;
+        ptr->last_active_ms = SavedConversation::steady_ms_now();
+        ptr->evicted_from_ram = false;
         if (gdsf_active()) {
             const uint32_t recorded = cms_touch_entry(*ptr);
             ptr->gdsf_hits = std::max<uint32_t>(ptr->gdsf_hits, recorded);
-            ptr->last_active_ms = SavedConversation::steady_ms_now();
-            ptr->evicted_from_ram = false;
         }
         const bool is_base = ptr->is_immutable_base;
         return commit_shared_transactional(std::move(ptr), n, held, serial_out, /*already_dropped=*/true,

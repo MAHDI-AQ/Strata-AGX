@@ -81,8 +81,23 @@ struct SessionConfig {
     uint64_t cvec = 0;
     // the arithmetic switches that change the computed state (name, value), in a fixed order
     std::vector<std::pair<std::string, int64_t>> switches;
+    // Extended Class A topology/wire fields for cache_compat_key (0/empty = omitted by legacy session_config_fingerprint)
+    std::vector<int64_t> layer_split;          // resolved --layer-split boundaries (empty on single-GPU)
+    uint32_t snapshot_format_version = 0;      // 0 = legacy v1/v2; >= 2 decouples wire compat from engine_version string
+    int64_t gdn_state_dtype = 0;               // 0 = FP32 canonical
+    int64_t head_dim = 0;                      // QSA head_dim (from ModelGeometry)
+    int64_t n_layers = 0;                      // total layers (from ModelGeometry)
+    bool qsa_idx_fp16 = false;                 // STRATA_QSA_IDX_FP16
+    std::vector<std::pair<std::string, uint32_t>> lora_stack; // canonical (sha256_hex, scale_f32_bits)
 };
 uint64_t session_config_fingerprint(const SessionConfig& config);
+/// Compute deterministic 64-bit compatibility config fingerprint over Class A fields only
+/// (excludes engine_version string when snapshot_format_version > 0).
+uint64_t session_compat_config_fingerprint(const SessionConfig& config);
+/// Compute deterministic lowercase 16-hex compatibility namespace key matching terminal/serve/nvme_reaper.py.
+std::string session_cache_compat_key_hex16(uint64_t model_fp, uint64_t compat_config_fp);
+/// Opt-in (STRATA_CACHE_COMPAT_NS=1, default 0): enable non-destructive <nvme_dir>/<compat_key_16hex>/ namespaces.
+bool session_cache_compat_ns_enabled() noexcept;
 
 // One model input the engine loaded and the role it plays ("native shard 1", "expert blk.3.ffn_up", ...).  The role,
 // not the path, enters the fingerprint, so a moved model folder still matches.  Every (role, file) pair counts: one

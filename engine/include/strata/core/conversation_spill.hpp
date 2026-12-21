@@ -826,6 +826,14 @@ private:
 ///   - Soft  (150..300 GB/d): base floor >= 4,096 tok; leaf floor >= 32,768 tok + hits >= 3 + pace <= 1.74 MB/s.
 ///   - Hard  (>= 300 GB/d):   freeze mutable leaf NVMe writes (0 B); base trickle (16 GB/d for unseen >= 8K bases);
 ///                            all NVMe reads remain 100% unrestricted.
+enum class NvmeWriteReason : uint8_t {
+    Auto = 0,
+    IdleShadow = 1,
+    Base = 2,
+    Eviction = 3,
+    Shutdown = 4,
+};
+
 class TbwWriteGovernor {
 public:
     enum class Regime : uint8_t { Green = 0, Soft = 1, Hard = 2 };
@@ -842,6 +850,7 @@ public:
         uint16_t leaf_min_hits_soft = 3;
         uint64_t soft_leaf_pace_bps = 1740000ULL;  // 1.74 MB/s
 #ifdef STRATA_Q4_OPT
+        uint64_t daily_budget_bytes = 0ULL;        // STRATA_NVME_DAILY_BUDGET_GIB (0 = use soft/hard defaults)
         static Config from_env() noexcept {
             Config c{};
             c.hard_bytes_per_day = 200ULL * 1000ULL * 1000ULL * 1000ULL;  // 200 GB/day graceful RAM-only fallback
@@ -854,6 +863,14 @@ public:
                 const long long gb = std::atoll(hv);
                 if (gb > 0) c.hard_bytes_per_day = static_cast<uint64_t>(gb) * 1000ULL * 1000ULL * 1000ULL;
             }
+            if (const char* db = std::getenv("STRATA_NVME_DAILY_BUDGET_GIB"); db != nullptr && db[0] != '\0') {
+                const long long gib = std::atoll(db);
+                if (gib > 0) {
+                    c.daily_budget_bytes = static_cast<uint64_t>(gib) << 30;
+                    c.hard_bytes_per_day = c.daily_budget_bytes;
+                    c.soft_bytes_per_day = (c.daily_budget_bytes * 85ULL) / 100ULL;
+                }
+            }
             if (c.hard_bytes_per_day < c.soft_bytes_per_day) c.hard_bytes_per_day = c.soft_bytes_per_day;
             return c;
         }
@@ -865,6 +882,87 @@ public:
 
 #ifdef STRATA_Q4_OPT
     const Config& config() const noexcept { return cfg_; }
+    uint64_t effective_daily_budget() const noexcept {
+        return cfg_.daily_budget_bytes > 0 ? cfg_.daily_budget_bytes : cfg_.hard_bytes_per_day;
+    }
+    uint64_t reserved_bytes() const noexcept { return reserved_bytes_; }
+    uint64_t paused_count() const noexcept { return paused_count_; }
+    static bool shutdown_respects_force_ram_only() noexcept {
+        const char* v = std::getenv("STRATA_NVME_SHUTDOWN_RESPECT_FORCE_RAM_ONLY");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }
+    bool try_reserve(NvmeWriteReason reason, uint64_t est_bytes, uint64_t tokens, uint16_t hits,
+                     bool delta_v2_on, bool speculative_base, uint64_t now_s = 0) noexcept {
+        if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
+        const bool force_ram = force_ram_only_active();
+        if (reason == NvmeWriteReason::Shutdown) {
+            if (force_ram && shutdown_respects_force_ram_only()) {
+                ++paused_count_;
+                return false;
+            }
+            reserved_bytes_ += est_bytes;
+            return true;
+        }
+        const Regime gov_reg = regime(now_s);
+        maybe_log_regime_transition(gov_reg, now_s);
+        if (force_ram) {
+            ++paused_count_;
+            return false;
+        }
+        const bool is_base = (reason == NvmeWriteReason::Base);
+        const bool evicting = (reason == NvmeWriteReason::Eviction);
+        // Atomic daily token-bucket budget when STRATA_NVME_DAILY_BUDGET_GIB > 0:
+        // - IdleShadow / Base pause cleanly if rolling_24h + reserved + est > budget.
+        // - Eviction bypasses the daily budget pause (never drops evicted sessions) while debiting actual bytes.
+        if (cfg_.daily_budget_bytes > 0) {
+            if (evicting) {
+                reserved_bytes_ += est_bytes;
+                return true;
+            }
+            const uint64_t used_plus_res = rolling_24h_bytes(now_s) + reserved_bytes_;
+            if (used_plus_res > cfg_.daily_budget_bytes || est_bytes > (cfg_.daily_budget_bytes - used_plus_res)) {
+                ++paused_count_;
+                return false;
+            }
+            if (reason == NvmeWriteReason::IdleShadow && used_plus_res >= cfg_.soft_bytes_per_day) {
+                ++paused_count_;
+                return false;
+            }
+            if (delta_v2_on || (is_base && speculative_base)) {
+                if (!allow_write(is_base, tokens, hits, est_bytes, now_s)) {
+                    ++paused_count_;
+                    return false;
+                }
+            }
+            reserved_bytes_ += est_bytes;
+            return true;
+        }
+        if (gov_reg == Regime::Hard) {
+            if (!is_base) { ++paused_count_; return false; }
+            if (!allow_write(true, tokens, hits, est_bytes, now_s)) { ++paused_count_; return false; }
+        } else if (gov_reg == Regime::Soft) {
+            if (!is_base && !evicting) { ++paused_count_; return false; }
+            if (!allow_write(is_base, tokens, hits, est_bytes, now_s)) { ++paused_count_; return false; }
+        } else {
+            if (delta_v2_on) {
+                if (!allow_write(is_base, tokens, hits, est_bytes, now_s)) { ++paused_count_; return false; }
+            } else if (is_base && speculative_base) {
+                if (!allow_write(true, tokens, hits, est_bytes, now_s)) { ++paused_count_; return false; }
+            }
+        }
+        reserved_bytes_ += est_bytes;
+        return true;
+    }
+    void release_reservation(uint64_t reserved_est) noexcept {
+        reserved_bytes_ = reserved_bytes_ >= reserved_est ? (reserved_bytes_ - reserved_est) : 0ULL;
+    }
+    void restore_reservation(uint64_t reserved_est) noexcept {
+        reserved_bytes_ += reserved_est;
+    }
+    void commit_reservation(uint64_t reserved_est, uint64_t actual_written, bool is_base, uint64_t now_s = 0) noexcept {
+        release_reservation(reserved_est);
+        if (actual_written > 0) record_write(actual_written, is_base, now_s);
+    }
     void set_state_path(std::string path) { state_path_ = std::move(path); }
     void set_force_ram_only_path(std::string path) { force_ram_only_path_ = std::move(path); }
     bool force_ram_only_active() const noexcept {
@@ -888,6 +986,9 @@ public:
     }
     bool save_state_file(const std::string& path, uint64_t now_s = 0) const noexcept {
         if (path.empty()) return false;
+#if !defined(_WIN32)
+        delta_v2_detail::ScopedShardLock state_lk(path + ".lock", false);
+#endif
         if (now_s == 0) now_s = FlatCacheRingTable::steady_seconds_now();
         const uint64_t cur_hr = now_s / 3600ULL;
         const uint64_t now_unix_s = static_cast<uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
@@ -900,14 +1001,17 @@ public:
         );
         std::FILE* fp = std::fopen(tmp.c_str(), "wb");
         if (!fp) return false;
-        std::fprintf(fp, "{\"version\":1,\"updated_unix_s\":%llu,\"buckets\":[",
-                     static_cast<unsigned long long>(now_unix_s));
+        // Emit atomic C++ TBW state ("buckets":[...]) for cross-restart persistence and read-only Python inspection.
+        std::fprintf(fp, "{\"version\":1,\"updated_unix_s\":%llu,\"daily_budget_bytes\":%llu,\"paused_count\":%llu,\"buckets\":[",
+                     static_cast<unsigned long long>(now_unix_s),
+                     static_cast<unsigned long long>(effective_daily_budget()),
+                     static_cast<unsigned long long>(paused_count_));
         bool first = true;
+        const uint64_t cur_unix_hr = now_unix_s / 3600ULL;
         for (size_t i = 0; i < 24; ++i) {
             const auto& b = buckets_[i];
             if (b.hour != UINT64_MAX && cur_hr >= b.hour && (cur_hr - b.hour) < 24ULL && b.bytes > 0) {
                 const uint64_t age = cur_hr - b.hour;
-                const uint64_t cur_unix_hr = now_unix_s / 3600ULL;
                 const uint64_t uh = b.unix_hour > 0 ? b.unix_hour : (cur_unix_hr >= age ? cur_unix_hr - age : 0);
                 std::fprintf(fp, "%s{\"unix_hour\":%llu,\"bytes\":%llu,\"hard_base_bytes\":%llu}",
                              first ? "" : ",",
@@ -929,6 +1033,9 @@ public:
     }
     bool load_state_file(const std::string& path, uint64_t now_s = 0) noexcept {
         if (path.empty()) return false;
+#if !defined(_WIN32)
+        delta_v2_detail::ScopedShardLock state_lk(path + ".lock", true);
+#endif
         std::FILE* fp = std::fopen(path.c_str(), "rb");
         if (!fp) return false;
         std::string text;
@@ -944,24 +1051,7 @@ public:
         const uint64_t cur_unix_hr = static_cast<uint64_t>(std::max<std::time_t>(0, std::time(nullptr))) / 3600ULL;
         size_t pos = 0;
         bool loaded_any = false;
-        auto parse_u64_after = [&](const char* key, size_t from, uint64_t& val, size_t& next_pos) -> bool {
-            const size_t k = text.find(key, from);
-            if (k == std::string::npos) return false;
-            size_t p2 = k + std::strlen(key);
-            while (p2 < text.size() && (text[p2] == ' ' || text[p2] == ':' || text[p2] == '\t')) ++p2;
-            char* endp = nullptr;
-            val = std::strtoull(text.c_str() + p2, &endp, 10);
-            if (endp == text.c_str() + p2) return false;
-            next_pos = static_cast<size_t>(endp - text.c_str());
-            return true;
-        };
-        while (pos < text.size()) {
-            uint64_t uh = 0, by = 0, hb = 0;
-            size_t p1 = 0, p2 = 0, p3 = 0;
-            if (!parse_u64_after("\"unix_hour\"", pos, uh, p1)) break;
-            if (!parse_u64_after("\"bytes\"", p1, by, p2)) break;
-            if (!parse_u64_after("\"hard_base_bytes\"", p2, hb, p3)) break;
-            pos = p3;
+        auto add_bucket = [&](uint64_t uh, uint64_t by, uint64_t hb) {
             if (cur_unix_hr >= uh && (cur_unix_hr - uh) < 24ULL && by > 0) {
                 const uint64_t age = cur_unix_hr - uh;
                 if (cur_hr >= age) {
@@ -976,6 +1066,56 @@ public:
                     b.bytes += by;
                     b.hard_base_bytes += hb;
                     loaded_any = true;
+                }
+            }
+        };
+        auto parse_u64_after = [&](const char* key, size_t from, uint64_t& val, size_t& next_pos) -> bool {
+            const size_t k = text.find(key, from);
+            if (k == std::string::npos) return false;
+            size_t p2 = k + std::strlen(key);
+            while (p2 < text.size() && (text[p2] == ' ' || text[p2] == ':' || text[p2] == '\t')) ++p2;
+            char* endp = nullptr;
+            val = std::strtoull(text.c_str() + p2, &endp, 10);
+            if (endp == text.c_str() + p2) return false;
+            next_pos = static_cast<size_t>(endp - text.c_str());
+            return true;
+        };
+        // 1. Parse detailed C++ bucket objects ("engine_buckets" or legacy "buckets":[...])
+        while (pos < text.size()) {
+            uint64_t uh = 0, by = 0, hb = 0;
+            size_t p1 = 0, p2 = 0, p3 = 0;
+            if (!parse_u64_after("\"unix_hour\"", pos, uh, p1)) break;
+            if (!parse_u64_after("\"bytes\"", p1, by, p2)) break;
+            if (!parse_u64_after("\"hard_base_bytes\"", p2, hb, p3)) break;
+            pos = p3;
+            add_bucket(uh, by, hb);
+        }
+        // 2. Fallback: parse Python DailyTbwBudget dict format ("buckets":{"<unix_hour>":<bytes>,...})
+        if (!loaded_any) {
+            const size_t bk = text.find("\"buckets\"");
+            if (bk != std::string::npos) {
+                const size_t ob = text.find('{', bk + 9);
+                const size_t cb = (ob != std::string::npos) ? text.find('}', ob + 1) : std::string::npos;
+                if (ob != std::string::npos && cb != std::string::npos && cb > ob) {
+                    size_t p = ob + 1;
+                    while (p < cb) {
+                        const size_t q1 = text.find('"', p);
+                        if (q1 == std::string::npos || q1 >= cb) break;
+                        const size_t q2 = text.find('"', q1 + 1);
+                        if (q2 == std::string::npos || q2 >= cb) break;
+                        char* endk = nullptr;
+                        const uint64_t uh = std::strtoull(text.c_str() + q1 + 1, &endk, 10);
+                        const size_t col = text.find(':', q2 + 1);
+                        if (col == std::string::npos || col >= cb) break;
+                        size_t vp = col + 1;
+                        while (vp < cb && (text[vp] == ' ' || text[vp] == '\t')) ++vp;
+                        char* endv = nullptr;
+                        const uint64_t by = std::strtoull(text.c_str() + vp, &endv, 10);
+                        if (endk != text.c_str() + q1 + 1 && endv != text.c_str() + vp) {
+                            add_bucket(uh, by, 0ULL);
+                        }
+                        p = (endv != nullptr) ? static_cast<size_t>(endv - text.c_str()) : (col + 1);
+                    }
                 }
             }
         }
@@ -1084,6 +1224,8 @@ private:
     std::string force_ram_only_path_ = "/run/nvme-tbw-watchdog/force_ram_only";
     mutable Regime last_logged_regime_ = Regime::Green;
     mutable uint64_t last_persist_s_ = 0;
+    uint64_t reserved_bytes_ = 0;
+    uint64_t paused_count_ = 0;
 #endif
 };
 
@@ -1234,28 +1376,79 @@ public:
         return session_sha256_hex(raw.data(), raw.size());
     }
 
-    bool open(const std::filesystem::path& root, std::string& error, size_t* cleaned_tmp = nullptr) {
+    static bool is_hex16(const std::string& s) {
+        if (s.size() != 16) return false;
+        for (unsigned char c : s) {
+            if (!std::isxdigit(c)) return false;
+        }
+        return true;
+    }
+
+    static std::string normalize_compat_key(const std::string& raw) {
+        if (!is_hex16(raw)) return {};
+        std::string s = raw;
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    }
+
+    bool open(const std::filesystem::path& root, std::string& error, size_t* cleaned_tmp = nullptr,
+              const std::string& compat_key = {}, uint64_t model_fp = 0, uint64_t config_fp = 0) {
         if (cleaned_tmp) *cleaned_tmp = 0;
         if (root.empty()) { error = "empty NVMe persist directory"; return false; }
+        const std::string ns = normalize_compat_key(compat_key);
+        const std::filesystem::path eff_root = ns.empty() ? root : (root / ns);
         std::error_code ec;
-        std::filesystem::create_directories(root / "sessions", ec);
+        std::filesystem::create_directories(eff_root / "sessions", ec);
         if (ec) { error = "cannot create sessions dir: " + ec.message(); return false; }
-        std::filesystem::create_directories(root / "bases", ec);
+        std::filesystem::create_directories(eff_root / "bases", ec);
         if (ec) { error = "cannot create bases dir: " + ec.message(); return false; }
-        std::filesystem::create_directories(root / "tmp", ec);
+        std::filesystem::create_directories(eff_root / "tmp", ec);
         if (ec) { error = "cannot create tmp dir: " + ec.message(); return false; }
 
-        // Sweep ONLY tmp/*.tmp orphans on startup; NEVER touch sessions/ or bases/.
+        // Sweep ONLY active namespace's tmp/*.tmp orphans on startup; NEVER touch sessions/, bases/, or sibling namespaces.
         size_t swept = 0;
-        for (std::filesystem::directory_iterator it(root / "tmp", ec), end; !ec && it != end; it.increment(ec)) {
+        for (std::filesystem::directory_iterator it(eff_root / "tmp", ec), end; !ec && it != end; it.increment(ec)) {
             if (it->is_regular_file(ec) && it->path().extension() == ".tmp") {
                 std::error_code rec;
                 if (std::filesystem::remove(it->path(), rec)) ++swept;
             }
         }
         if (cleaned_tmp) *cleaned_tmp = swept;
-        root_ = root;
+        base_root_ = root;
+        compat_key_ = ns;
+        root_ = eff_root;
         open_ = true;
+
+        if (!ns.empty()) {
+            const std::filesystem::path meta_p = eff_root / "compat_meta.json";
+            const std::filesystem::path tmp_p = eff_root / "tmp" / ("compat_meta_" + std::to_string(
+#if defined(_WIN32)
+                0
+#else
+                static_cast<long>(::getpid())
+#endif
+            ) + ".tmp");
+            if (std::FILE* fp = std::fopen(tmp_p.string().c_str(), "wb")) {
+                const uint64_t now_unix = static_cast<uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
+                std::fprintf(fp,
+                             "{\"version\":1,\"compat_key\":\"%s\",\"model_fp\":\"0x%016llx\","
+                             "\"config_fp\":\"0x%016llx\",\"updated_unix_s\":%llu}\n",
+                             ns.c_str(),
+                             static_cast<unsigned long long>(model_fp),
+                             static_cast<unsigned long long>(config_fp),
+                             static_cast<unsigned long long>(now_unix));
+                const bool ok = (std::fflush(fp) == 0);
+                std::fclose(fp);
+                if (ok) {
+                    std::error_code ren_ec;
+                    std::filesystem::rename(tmp_p, meta_p, ren_ec);
+                    if (ren_ec) { std::error_code rm_ec; std::filesystem::remove(tmp_p, rm_ec); }
+                } else {
+                    std::error_code rm_ec;
+                    std::filesystem::remove(tmp_p, rm_ec);
+                }
+            }
+        }
         return true;
     }
 
@@ -1263,6 +1456,8 @@ public:
     void close() { open_ = false; }
     bool is_open() const { return open_; }
     const std::filesystem::path& root() const { return root_; }
+    const std::filesystem::path& base_root() const { return base_root_.empty() ? root_ : base_root_; }
+    const std::string& compat_key() const { return compat_key_; }
     std::filesystem::path tmp_dir() const { return root_ / "tmp"; }
     std::filesystem::path sessions_dir() const { return root_ / "sessions"; }
     std::filesystem::path bases_dir() const { return root_ / "bases"; }
@@ -1305,7 +1500,9 @@ public:
     }
 
 private:
+    std::filesystem::path base_root_;
     std::filesystem::path root_;
+    std::string compat_key_;
     bool open_ = false;
 };
 
@@ -1519,7 +1716,57 @@ struct DeltaSessionState {
     uint32_t qsa_crc32c = 0;
     uint64_t prefix64_hash64 = 0;
     uint64_t slot_bytes = 0;
+    uint32_t v3_flags = 0;
+    bool is_v3 = false;
 };
+
+/// Select checkpoints retained inside Delta V3 .gdn.slots:
+/// keep_unpinned_deepest <= 0: keep all.
+/// keep_unpinned_deepest > 0: keep ALL pinned/turn_k_preserved checkpoints plus the N deepest unpinned checkpoints.
+inline std::vector<size_t> select_delta_v3_checkpoint_indices(
+    const std::vector<ConversationCheckpoint>& cps, int keep_unpinned_deepest) {
+    std::vector<size_t> out;
+    if (cps.empty()) return out;
+    if (keep_unpinned_deepest <= 0) {
+        out.resize(cps.size());
+        for (size_t i = 0; i < cps.size(); ++i) out[i] = i;
+        return out;
+    }
+    std::vector<uint8_t> keep(cps.size(), 0);
+    std::vector<size_t> unpinned;
+    unpinned.reserve(cps.size());
+    for (size_t i = 0; i < cps.size(); ++i) {
+        if (cps[i].pinned || cps[i].turn_k_preserved) keep[i] = 1;
+        else unpinned.push_back(i);
+    }
+    std::sort(unpinned.begin(), unpinned.end(), [&](size_t a, size_t b) {
+        const size_t sa = cps[a].ids_view().size();
+        const size_t sb = cps[b].ids_view().size();
+        if (sa != sb) return sa > sb;
+        return a > b;
+    });
+    const size_t lim = std::min<size_t>(unpinned.size(), static_cast<size_t>(keep_unpinned_deepest));
+    for (size_t k = 0; k < lim; ++k) keep[unpinned[k]] = 1;
+    for (size_t i = 0; i < cps.size(); ++i) {
+        if (keep[i]) out.push_back(i);
+    }
+    return out;
+}
+
+inline uint32_t infer_pooled_idx_block(uint64_t total_toks, int64_t pooled_rows, size_t pooled_bytes) noexcept {
+    if (total_toks < kDeltaV2QsaChunkTokens || pooled_rows <= 0 || pooled_bytes == 0) return 0u;
+    if ((pooled_bytes % static_cast<size_t>(pooled_rows)) != 0) return 0u;
+    constexpr std::array<uint32_t, 7> kCandidates = {4u, 8u, 16u, 32u, 64u, 2u, 1u};
+    // Exact snapshot layout (conversation_snapshot.cpp: pooled_rows == total_toks / idx_block + 1)
+    for (uint32_t b : kCandidates) {
+        if (static_cast<int64_t>(total_toks / b + 1ULL) == pooled_rows) return b;
+    }
+    // Synthetic fixture fallback (pooled_rows == total_toks / idx_block without trailing spare row)
+    for (uint32_t b : kCandidates) {
+        if (static_cast<int64_t>(total_toks / b) == pooled_rows) return b;
+    }
+    return 0u;
+}
 
 inline void serialize_checkpoint_meta_and_state(const ConversationCheckpoint& c, bool include_gdn, std::vector<uint8_t>& out) {
 #ifdef STRATA_Q4_OPT
@@ -1592,22 +1839,11 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
                                         size_t& bytes_written,
                                         std::string& err) {
     bytes_written = 0;
-    // On delta_sessions_ miss (e.g. after server restart), probe on-disk .gdn.slots so next_seq is
-    // strictly > max on-disk commit_seq (preventing stale-slot resurrection) and slot_bytes stays fixed.
-    if (st.commit_seq == 0 || st.slot_bytes == 0) {
-        PingPongGdnSlotHeader disk_hdr{};
-        std::string probe_err;
-        if (nvme_delta_v2_probe(base_prefix, 0, 0, nullptr, disk_hdr, probe_err,
-                                kDeltaV2PingPongSlotDef, shard_lock_path)) {
-            if (disk_hdr.commit_seq > st.commit_seq) st.commit_seq = disk_hdr.commit_seq;
-            if (st.slot_bytes == 0 && disk_hdr.slot_bytes >= kDeltaV2SlotHeaderBytes * 2) {
-                st.slot_bytes = disk_hdr.slot_bytes;
-            }
-        }
-    }
+    const bool use_v3 = nvme_delta_v3_enabled();
     const uint64_t total_toks = img.live.ids.size();
     const uint64_t full_chunks = total_toks / kDeltaV2QsaChunkTokens;
     const uint64_t p64 = tokens_prefix64_hash(img.live.ids);
+    const auto skey32 = key_to_bytes32(session_key);
 
     // Collect all stage pointers: [0] = img, [1..N] = img.stage_images
     std::vector<const SavedConversation*> stages;
@@ -1615,11 +1851,13 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
     stages.push_back(&img);
     for (const auto& s : img.stage_images) stages.push_back(&s);
 
-    // Compute per-64-token QSA chunk stride across all stages and KV layers
+    // Compute per-64-token QSA (+ chunked pooled indexer in V3) stride across all stages and KV layers
     size_t raw_chunk_bytes = 0;
+    uint32_t inferred_idx_block = 0;
+    bool any_pooled_chunked = false;
     struct KvStride {
-        size_t k_per64 = 0, v_per64 = 0, ks_per64 = 0, vs_per64 = 0;
-        size_t k_tot = 0, v_tot = 0, ks_tot = 0, vs_tot = 0;
+        size_t k_per64 = 0, v_per64 = 0, ks_per64 = 0, vs_per64 = 0, pooled_per64 = 0;
+        size_t k_tot = 0, v_tot = 0, ks_tot = 0, vs_tot = 0, pooled_tot = 0;
     };
     std::vector<std::vector<KvStride>> strides(stages.size());
     for (size_t si = 0; si < stages.size(); ++si) {
@@ -1629,52 +1867,95 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
             KvStride& ks = strides[si][li];
             ks.k_tot = kv.k.size(); ks.v_tot = kv.v.size();
             ks.ks_tot = kv.k_scale.size(); ks.vs_tot = kv.v_scale.size();
+            ks.pooled_tot = kv.pooled.size();
             if (kv.cells > 0 && full_chunks > 0 && static_cast<uint64_t>(kv.cells) >= full_chunks * kDeltaV2QsaChunkTokens) {
                 ks.k_per64  = (ks.k_tot  / static_cast<size_t>(kv.cells)) * kDeltaV2QsaChunkTokens;
                 ks.v_per64  = (ks.v_tot  / static_cast<size_t>(kv.cells)) * kDeltaV2QsaChunkTokens;
                 ks.ks_per64 = (ks.ks_tot / static_cast<size_t>(kv.cells)) * kDeltaV2QsaChunkTokens;
                 ks.vs_per64 = (ks.vs_tot / static_cast<size_t>(kv.cells)) * kDeltaV2QsaChunkTokens;
             }
-            raw_chunk_bytes += ks.k_per64 + ks.v_per64 + ks.ks_per64 + ks.vs_per64;
+            if (use_v3 && full_chunks > 0 && kv.pooled_rows > 0 && ks.pooled_tot > 0) {
+                const uint32_t ib = infer_pooled_idx_block(total_toks, kv.pooled_rows, ks.pooled_tot);
+                if (ib > 0) {
+                    const size_t rows_per64 = static_cast<size_t>(kDeltaV2QsaChunkTokens / ib);
+                    const size_t row_bytes = ks.pooled_tot / static_cast<size_t>(kv.pooled_rows);
+                    if (full_chunks * rows_per64 <= static_cast<uint64_t>(kv.pooled_rows)) {
+                        ks.pooled_per64 = rows_per64 * row_bytes;
+                        if (inferred_idx_block == 0) inferred_idx_block = ib;
+                        any_pooled_chunked = true;
+                    }
+                }
+            }
+            raw_chunk_bytes += ks.k_per64 + ks.v_per64 + ks.ks_per64 + ks.vs_per64 + ks.pooled_per64;
         }
     }
     const uint64_t aligned_chunk_bytes =
         raw_chunk_bytes > 0 ? delta_v2_detail::align_up_4k(raw_chunk_bytes) : kDeltaV2AlignBytes;
+    const uint32_t qsa_flags = (use_v3 && any_pooled_chunked) ? kQsaDeltaFlagIncludesPooled : 0u;
 
-    // Reset delta baseline if geometry/prefix/rewind changed
+    // On delta_sessions_ miss (e.g. after server restart), probe on-disk .gdn.slots so next_seq is
+    // strictly > max on-disk commit_seq (preventing stale-slot resurrection), slot_bytes stays fixed,
+    // and under Delta V3 we recover committed_chunks + qsa_crc32c for zero-rewrite append continuation!
+    if (st.commit_seq == 0 || st.slot_bytes == 0) {
+        PingPongGdnSlotHeader disk_hdr{};
+        std::string probe_err;
+        if (nvme_delta_v2_probe(base_prefix, 0, 0, nullptr, disk_hdr, probe_err,
+                                nvme_delta_slot_bytes_default(), shard_lock_path)) {
+            if (disk_hdr.commit_seq > st.commit_seq) st.commit_seq = disk_hdr.commit_seq;
+            if (st.slot_bytes == 0 && disk_hdr.slot_bytes >= kDeltaV2SlotHeaderBytes * 2) {
+                st.slot_bytes = disk_hdr.slot_bytes;
+            }
+            if (use_v3 && disk_hdr.version == 3u &&
+                disk_hdr.model_fp == id.model && disk_hdr.config_fp == id.config &&
+                disk_hdr.session_key == skey32 &&
+                disk_hdr.prefix64_hash64 != 0 && disk_hdr.prefix64_hash64 == p64 &&
+                disk_hdr.qsa_chunk_bytes == aligned_chunk_bytes &&
+                disk_hdr.v3_flags == qsa_flags &&
+                disk_hdr.committed_qsa_chunks <= full_chunks) {
+                st.committed_chunks = disk_hdr.committed_qsa_chunks;
+                st.qsa_chunk_bytes = disk_hdr.qsa_chunk_bytes;
+                st.qsa_crc32c = disk_hdr.qsa_crc32c;
+                st.prefix64_hash64 = disk_hdr.prefix64_hash64;
+                st.v3_flags = disk_hdr.v3_flags;
+                st.is_v3 = true;
+            }
+        }
+    }
+
+    // Reset delta baseline if format, geometry, pooled flags, prefix, or rewind changed
     if (st.committed_chunks > full_chunks || st.qsa_chunk_bytes != aligned_chunk_bytes ||
-        (st.prefix64_hash64 != 0 && p64 != st.prefix64_hash64)) {
+        (st.prefix64_hash64 != 0 && p64 != st.prefix64_hash64) ||
+        st.is_v3 != use_v3 || st.v3_flags != qsa_flags) {
         st.committed_chunks = 0;
         st.qsa_crc32c = 0;
     }
 
-    // Build ONLY new 64-tok QSA delta chunks [st.committed_chunks .. full_chunks)
-    std::vector<std::vector<uint8_t>> owned_chunks;
-    std::vector<const uint8_t*> chunk_ptrs;
-    if (raw_chunk_bytes > 0 && full_chunks > st.committed_chunks) {
-        const size_t n_new = static_cast<size_t>(full_chunks - st.committed_chunks);
-        owned_chunks.resize(n_new);
-        chunk_ptrs.reserve(n_new);
-        for (size_t i = 0; i < n_new; ++i) {
-            const uint64_t ci = st.committed_chunks + i;
-            owned_chunks[i].assign(static_cast<size_t>(aligned_chunk_bytes), 0);
-            uint8_t* dst = owned_chunks[i].data();
-            size_t at = 0;
-            for (size_t si = 0; si < stages.size(); ++si) {
-                for (size_t li = 0; li < stages[si]->kv.size(); ++li) {
-                    const ConversationKv& kv = stages[si]->kv[li];
-                    const KvStride& ks = strides[si][li];
-                    copy_buf_slice(kv.k,       static_cast<size_t>(ci) * ks.k_per64,  ks.k_per64,  dst + at); at += ks.k_per64;
-                    copy_buf_slice(kv.v,       static_cast<size_t>(ci) * ks.v_per64,  ks.v_per64,  dst + at); at += ks.v_per64;
-                    copy_buf_slice(kv.k_scale, static_cast<size_t>(ci) * ks.ks_per64, ks.ks_per64, dst + at); at += ks.ks_per64;
-                    copy_buf_slice(kv.v_scale, static_cast<size_t>(ci) * ks.vs_per64, ks.vs_per64, dst + at); at += ks.vs_per64;
+    // Streaming 4 MiB chunk packer callback: packs ONLY new 64-tok QSA (+ pooled in V3) chunks
+    // [st.committed_chunks .. full_chunks) directly into O_DIRECT batch buffers (0 GiB flat copy!).
+    const uint64_t n_new_chunks = (raw_chunk_bytes > 0 && full_chunks > st.committed_chunks)
+        ? (full_chunks - st.committed_chunks) : 0ULL;
+    auto pack_chunk = [&](uint64_t ci, uint8_t* dst, size_t chunk_bytes) -> bool {
+        size_t at = 0;
+        for (size_t si = 0; si < stages.size(); ++si) {
+            for (size_t li = 0; li < stages[si]->kv.size(); ++li) {
+                const ConversationKv& kv = stages[si]->kv[li];
+                const KvStride& ks = strides[si][li];
+                const size_t need = ks.k_per64 + ks.v_per64 + ks.ks_per64 + ks.vs_per64 + ks.pooled_per64;
+                if (at + need > chunk_bytes) return false;
+                copy_buf_slice(kv.k,       static_cast<size_t>(ci) * ks.k_per64,      ks.k_per64,      dst + at); at += ks.k_per64;
+                copy_buf_slice(kv.v,       static_cast<size_t>(ci) * ks.v_per64,      ks.v_per64,      dst + at); at += ks.v_per64;
+                copy_buf_slice(kv.k_scale, static_cast<size_t>(ci) * ks.ks_per64,     ks.ks_per64,     dst + at); at += ks.ks_per64;
+                copy_buf_slice(kv.v_scale, static_cast<size_t>(ci) * ks.vs_per64,     ks.vs_per64,     dst + at); at += ks.vs_per64;
+                if (ks.pooled_per64 > 0) {
+                    copy_buf_slice(kv.pooled, static_cast<size_t>(ci) * ks.pooled_per64, ks.pooled_per64, dst + at);
+                    at += ks.pooled_per64;
                 }
             }
-            chunk_ptrs.push_back(owned_chunks[i].data());
         }
-    }
+        return true;
+    };
 
-    // Pack <64-tok QSA remainder tail across all stages & layers
+    // Pack <64-tok QSA (+ <16-row pooled in V3) remainder tail across all stages & layers
     std::vector<uint8_t> qsa_tail;
     for (size_t si = 0; si < stages.size(); ++si) {
         for (size_t li = 0; li < stages[si]->kv.size(); ++li) {
@@ -1694,13 +1975,8 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
             append_tail(kv.v, ks.v_per64);
             append_tail(kv.k_scale, ks.ks_per64);
             append_tail(kv.v_scale, ks.vs_per64);
-            // Pooled indexer rows always travel in qsa_tail
-            append_u64(qsa_tail, kv.pooled.size());
-            if (kv.pooled.size()) {
-                const size_t at = qsa_tail.size();
-                qsa_tail.resize(at + kv.pooled.size());
-                copy_buf_slice(kv.pooled, 0, kv.pooled.size(), qsa_tail.data() + at);
-            }
+            // Under V3, pooled_per64 > 0 moves immutable pooled rows into .qsa.delta and leaves only the tail!
+            append_tail(kv.pooled, use_v3 ? ks.pooled_per64 : 0u);
         }
     }
 
@@ -1727,11 +2003,12 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
         if (gdn_layout_for(*stages[si], stages[si]->live.gdn.size(), nl, sf, cf)) layer_off += static_cast<uint32_t>(nl);
     }
 
-    // Serialize per-stage metadata, idx tails, checkpoints, and KV headers into idx_tail
+    // Serialize per-stage metadata, idx tails, pruned checkpoints, and KV headers into idx_tail
     std::vector<uint8_t> idx_tail;
-    append_u32(idx_tail, 1u);  // schema version
+    append_u32(idx_tail, use_v3 ? 2u : 1u);  // schema version (1=V2, 2=V3 chunked pooled)
     append_u32(idx_tail, static_cast<uint32_t>(stages.size()));
     append_u64(idx_tail, p64);
+    const int keep_ckpts = use_v3 ? nvme_delta_keep_ckpts() : 0;
     for (size_t si = 0; si < stages.size(); ++si) {
         const SavedConversation& sc = *stages[si];
         for (int64_t gv : sc.geometry) append_i64(idx_tail, gv);
@@ -1739,8 +2016,10 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
         append_i64(idx_tail, sc.layer_hi);
         append_u32(idx_tail, sc.cvec ? 1u : 0u);
         serialize_checkpoint_meta_and_state(sc.live, false, idx_tail);
-        append_u32(idx_tail, static_cast<uint32_t>(sc.checkpoints.size()));
-        for (const auto& cp : sc.checkpoints) {
+        const std::vector<size_t> kept_cps = select_delta_v3_checkpoint_indices(sc.checkpoints, keep_ckpts);
+        append_u32(idx_tail, static_cast<uint32_t>(kept_cps.size()));
+        for (size_t cpi : kept_cps) {
+            const auto& cp = sc.checkpoints[cpi];
             // Compress checkpoint GDN too when enabled
 #ifdef STRATA_Q4_OPT
             if (cp.is_shared()) {
@@ -1795,12 +2074,16 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
             append_u64(idx_tail, ks.v_per64);
             append_u64(idx_tail, ks.ks_per64);
             append_u64(idx_tail, ks.vs_per64);
+            if (use_v3) {
+                append_u64(idx_tail, ks.pooled_tot);
+                append_u64(idx_tail, ks.pooled_per64);
+            }
         }
     }
 
     const size_t total_slot_payload =
         gdn_payload.size() + idx_tail.size() + qsa_tail.size() + img.live.ids.size() * sizeof(int32_t);
-    uint64_t slot_bytes = (st.slot_bytes >= kDeltaV2SlotHeaderBytes * 2) ? st.slot_bytes : kDeltaV2PingPongSlotDef;
+    uint64_t slot_bytes = (st.slot_bytes >= kDeltaV2SlotHeaderBytes * 2) ? st.slot_bytes : nvme_delta_slot_bytes_default();
     if (kDeltaV2SlotHeaderBytes + total_slot_payload > slot_bytes) {
         slot_bytes = delta_v2_detail::align_up_4k(kDeltaV2SlotHeaderBytes + total_slot_payload + (size_t(1) << 20));
     }
@@ -1815,10 +2098,16 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
     req.slot_bytes = slot_bytes;
     req.model_fp = id.model;
     req.config_fp = id.config;
-    req.session_key = key_to_bytes32(session_key);
+    req.session_key = skey32;
     if (!parent_base_key.empty()) req.parent_base_key = key_to_bytes32(parent_base_key);
     req.gdn_mode = eff_mode;
-    req.delta_qsa_chunks = chunk_ptrs.empty() ? nullptr : &chunk_ptrs;
+    req.use_v3 = use_v3;
+    req.qsa_flags = qsa_flags;
+    req.prefix64_hash64 = p64;
+    req.idx_block = inferred_idx_block;
+    req.v3_flags = qsa_flags;
+    req.delta_chunk_count = n_new_chunks;
+    if (n_new_chunks > 0) req.pack_delta_chunk = pack_chunk;
     req.gdn_payload = gdn_payload.data();
     req.gdn_payload_bytes = gdn_payload.size();
     req.idx_tail = idx_tail.data();
@@ -1844,6 +2133,8 @@ inline bool write_conversation_delta_v2(const std::string& base_prefix,
     st.qsa_crc32c = cres.qsa_crc32c;
     st.prefix64_hash64 = p64;
     st.slot_bytes = cres.slot_bytes_used ? cres.slot_bytes_used : slot_bytes;
+    st.v3_flags = qsa_flags;
+    st.is_v3 = use_v3;
     bytes_written = static_cast<size_t>(cres.bytes_written_qsa + cres.bytes_written_gdn);
     return true;
 }
@@ -1856,141 +2147,162 @@ inline bool read_conversation_delta_v2(const std::string& base_prefix,
                                        SavedConversation& out,
                                        size_t& bytes_read,
                                        std::string& err,
-                                       DeltaSessionState* out_state = nullptr) {
+                                       DeltaSessionState* out_state = nullptr,
+                                       bool* out_compat_mismatch = nullptr) {
     bytes_read = 0;
+    if (out_compat_mismatch) *out_compat_mismatch = false;
     const auto skey32 = key_to_bytes32(session_key);
-    DeltaV2RestoreResult r = nvme_delta_v2_restore(
-        base_prefix, id.model, id.config, &skey32, kDeltaV2PingPongSlotDef, ro.cancel, shard_lock_path);
-    if (!r.ok) {
-        err = r.error;
-        return false;
-    }
-    bytes_read = static_cast<size_t>(r.bytes_read);
-    if (ro.expect_seq >= 0 && static_cast<int64_t>(r.t_leaf) != ro.expect_seq) {
-        err = "nvme_delta_v2_restore: expect_seq mismatch";
-        return false;
-    }
 
-    // Parse idx_tail
-    const uint8_t* ip = r.idx_tail.data();
-    const size_t in = r.idx_tail.size();
-    size_t ioff = 0;
+    struct KvSpec {
+        size_t k_tot = 0, v_tot = 0, ks_tot = 0, vs_tot = 0, pooled_tot = 0;
+        size_t k_per64 = 0, v_per64 = 0, ks_per64 = 0, vs_per64 = 0, pooled_per64 = 0;
+    };
     uint32_t schema = 0, n_stages = 0;
     uint64_t p64 = 0;
-    if (!read_u32(ip, in, ioff, schema) || schema != 1u ||
-        !read_u32(ip, in, ioff, n_stages) || n_stages == 0 ||
-        !read_u64(ip, in, ioff, p64)) {
-        err = "nvme_delta_v2_restore: corrupt idx_tail header";
-        return false;
-    }
-    if (ro.expect_prefix_hash64 != 0 && p64 != 0 && p64 != ro.expect_prefix_hash64) {
-        err = "nvme_delta_v2_restore: prefix64 mismatch";
-        return false;
-    }
+    std::vector<std::vector<KvSpec>> specs;
+    std::string cb_err;
 
-    // Parse gdn_payload header
-    const uint8_t* gp = r.gdn_payload.data();
-    const size_t gn = r.gdn_payload.size();
-    size_t goff = 0;
-    uint32_t g_stages = 0;
-    if (!read_u32(gp, gn, goff, g_stages) || g_stages != n_stages) {
-        err = "nvme_delta_v2_restore: gdn_payload stage count mismatch";
-        return false;
-    }
+    auto on_meta_ready = [&](const DeltaV2RestoreResult& r) -> bool {
+        if (ro.expect_seq >= 0 && static_cast<int64_t>(r.t_leaf) != ro.expect_seq) {
+            cb_err = "nvme_delta_v2_restore: expect_seq mismatch";
+            return false;
+        }
+        const uint8_t* ip = r.idx_tail.data();
+        const size_t in = r.idx_tail.size();
+        size_t ioff = 0;
+        if (!read_u32(ip, in, ioff, schema) || (schema != 1u && schema != 2u) ||
+            !read_u32(ip, in, ioff, n_stages) || n_stages == 0 ||
+            !read_u64(ip, in, ioff, p64)) {
+            cb_err = "nvme_delta_v2_restore: corrupt idx_tail header";
+            return false;
+        }
+        if (ro.expect_prefix_hash64 != 0 && p64 != 0 && p64 != ro.expect_prefix_hash64) {
+            cb_err = "nvme_delta_v2_restore: prefix64 mismatch";
+            return false;
+        }
+        const uint8_t* gp = r.gdn_payload.data();
+        const size_t gn = r.gdn_payload.size();
+        size_t goff = 0;
+        uint32_t g_stages = 0;
+        if (!read_u32(gp, gn, goff, g_stages) || g_stages != n_stages) {
+            cb_err = "nvme_delta_v2_restore: gdn_payload stage count mismatch";
+            return false;
+        }
 
-    const uint8_t* qp = r.qsa_tail.data();
-    const size_t qn = r.qsa_tail.size();
-    size_t qoff = 0;
+        out = SavedConversation{};
+        out.stage_images.resize(n_stages - 1);
+        specs.assign(n_stages, {});
 
-    out = SavedConversation{};
-    out.stage_images.resize(n_stages - 1);
-    struct KvSpec {
-        size_t k_tot = 0, v_tot = 0, ks_tot = 0, vs_tot = 0;
-        size_t k_per64 = 0, v_per64 = 0, ks_per64 = 0, vs_per64 = 0;
+        for (uint32_t si = 0; si < n_stages; ++si) {
+            SavedConversation& sc = (si == 0) ? out : out.stage_images[si - 1];
+            for (int64_t& gv : sc.geometry) {
+                if (!read_i64(ip, in, ioff, gv)) { cb_err = "corrupt geometry"; return false; }
+            }
+            uint32_t cvec_u = 0;
+            if (!read_i64(ip, in, ioff, sc.layer_lo) || !read_i64(ip, in, ioff, sc.layer_hi) ||
+                !read_u32(ip, in, ioff, cvec_u)) {
+                cb_err = "corrupt stage header";
+                return false;
+            }
+            sc.cvec = (cvec_u != 0);
+            if (!deserialize_checkpoint_meta_and_state(ip, in, ioff, sc.live)) {
+                cb_err = "corrupt live checkpoint";
+                return false;
+            }
+            if (!read_vec_u8(gp, gn, goff, sc.live.gdn) || !decompress_gdn_inplace(sc, sc.live.gdn, cb_err)) {
+                return false;
+            }
+            uint32_t ncp = 0;
+            if (!read_u32(ip, in, ioff, ncp)) { cb_err = "corrupt checkpoint count"; return false; }
+            sc.checkpoints.resize(ncp);
+            for (uint32_t ci = 0; ci < ncp; ++ci) {
+                if (!deserialize_checkpoint_meta_and_state(ip, in, ioff, sc.checkpoints[ci]) ||
+                    !decompress_gdn_inplace(sc, sc.checkpoints[ci].gdn, cb_err)) {
+                    return false;
+                }
+            }
+            uint32_t nkv = 0;
+            if (!read_u32(ip, in, ioff, nkv)) { cb_err = "corrupt kv count"; return false; }
+            sc.kv.resize(nkv);
+            specs[si].resize(nkv);
+            for (uint32_t li = 0; li < nkv; ++li) {
+                ConversationKv& kv = sc.kv[li];
+                KvSpec& sp = specs[si][li];
+                int64_t fmt = 0;
+                uint64_t kt = 0, vt = 0, kst = 0, vst = 0, kp = 0, vp = 0, ksp = 0, vsp = 0;
+                uint64_t pt = 0, pp = 0;
+                if (!read_i64(ip, in, ioff, fmt) || !read_i64(ip, in, ioff, kv.cells) ||
+                    !read_i64(ip, in, ioff, kv.heads) || !read_i64(ip, in, ioff, kv.head_dim) ||
+                    !read_i64(ip, in, ioff, kv.page_size) || !read_i64(ip, in, ioff, kv.pooled_rows) ||
+                    !read_i64(ip, in, ioff, kv.idx_dim) ||
+                    !read_u64(ip, in, ioff, kt) || !read_u64(ip, in, ioff, vt) ||
+                    !read_u64(ip, in, ioff, kst) || !read_u64(ip, in, ioff, vst) ||
+                    !read_u64(ip, in, ioff, kp) || !read_u64(ip, in, ioff, vp) ||
+                    !read_u64(ip, in, ioff, ksp) || !read_u64(ip, in, ioff, vsp)) {
+                    cb_err = "corrupt kv header";
+                    return false;
+                }
+                if (schema == 2u) {
+                    if (!read_u64(ip, in, ioff, pt) || !read_u64(ip, in, ioff, pp)) {
+                        cb_err = "corrupt v3 pooled kv header";
+                        return false;
+                    }
+                }
+                kv.format = static_cast<int>(fmt);
+                sp = {static_cast<size_t>(kt), static_cast<size_t>(vt), static_cast<size_t>(kst),
+                      static_cast<size_t>(vst), static_cast<size_t>(pt),
+                      static_cast<size_t>(kp), static_cast<size_t>(vp), static_cast<size_t>(ksp),
+                      static_cast<size_t>(vsp), static_cast<size_t>(pp)};
+                kv.k.resize_for_overwrite(sp.k_tot);
+                kv.v.resize_for_overwrite(sp.v_tot);
+                kv.k_scale.resize_for_overwrite(sp.ks_tot);
+                kv.v_scale.resize_for_overwrite(sp.vs_tot);
+                if (schema == 2u) kv.pooled.resize_for_overwrite(sp.pooled_tot);
+            }
+        }
+        return true;
     };
-    std::vector<std::vector<KvSpec>> specs(n_stages);
 
-    for (uint32_t si = 0; si < n_stages; ++si) {
-        SavedConversation& sc = (si == 0) ? out : out.stage_images[si - 1];
-        for (int64_t& gv : sc.geometry) {
-            if (!read_i64(ip, in, ioff, gv)) { err = "corrupt geometry"; return false; }
-        }
-        uint32_t cvec_u = 0;
-        if (!read_i64(ip, in, ioff, sc.layer_lo) || !read_i64(ip, in, ioff, sc.layer_hi) ||
-            !read_u32(ip, in, ioff, cvec_u)) {
-            err = "corrupt stage header";
-            return false;
-        }
-        sc.cvec = (cvec_u != 0);
-        if (!deserialize_checkpoint_meta_and_state(ip, in, ioff, sc.live)) {
-            err = "corrupt live checkpoint";
-            return false;
-        }
-        // Decompress stage live GDN
-        if (!read_vec_u8(gp, gn, goff, sc.live.gdn) || !decompress_gdn_inplace(sc, sc.live.gdn, err)) {
-            return false;
-        }
-        uint32_t ncp = 0;
-        if (!read_u32(ip, in, ioff, ncp)) { err = "corrupt checkpoint count"; return false; }
-        sc.checkpoints.resize(ncp);
-        for (uint32_t ci = 0; ci < ncp; ++ci) {
-            if (!deserialize_checkpoint_meta_and_state(ip, in, ioff, sc.checkpoints[ci]) ||
-                !decompress_gdn_inplace(sc, sc.checkpoints[ci].gdn, err)) {
-                return false;
-            }
-        }
-        uint32_t nkv = 0;
-        if (!read_u32(ip, in, ioff, nkv)) { err = "corrupt kv count"; return false; }
-        sc.kv.resize(nkv);
-        specs[si].resize(nkv);
-        for (uint32_t li = 0; li < nkv; ++li) {
-            ConversationKv& kv = sc.kv[li];
-            KvSpec& sp = specs[si][li];
-            int64_t fmt = 0;
-            uint64_t kt = 0, vt = 0, kst = 0, vst = 0, kp = 0, vp = 0, ksp = 0, vsp = 0;
-            if (!read_i64(ip, in, ioff, fmt) || !read_i64(ip, in, ioff, kv.cells) ||
-                !read_i64(ip, in, ioff, kv.heads) || !read_i64(ip, in, ioff, kv.head_dim) ||
-                !read_i64(ip, in, ioff, kv.page_size) || !read_i64(ip, in, ioff, kv.pooled_rows) ||
-                !read_i64(ip, in, ioff, kv.idx_dim) ||
-                !read_u64(ip, in, ioff, kt) || !read_u64(ip, in, ioff, vt) ||
-                !read_u64(ip, in, ioff, kst) || !read_u64(ip, in, ioff, vst) ||
-                !read_u64(ip, in, ioff, kp) || !read_u64(ip, in, ioff, vp) ||
-                !read_u64(ip, in, ioff, ksp) || !read_u64(ip, in, ioff, vsp)) {
-                err = "corrupt kv header";
-                return false;
-            }
-            kv.format = static_cast<int>(fmt);
-            sp = {static_cast<size_t>(kt), static_cast<size_t>(vt), static_cast<size_t>(kst), static_cast<size_t>(vst),
-                  static_cast<size_t>(kp), static_cast<size_t>(vp), static_cast<size_t>(ksp), static_cast<size_t>(vsp)};
-            kv.k.resize_for_overwrite(sp.k_tot);
-            kv.v.resize_for_overwrite(sp.v_tot);
-            kv.k_scale.resize_for_overwrite(sp.ks_tot);
-            kv.v_scale.resize_for_overwrite(sp.vs_tot);
-        }
-    }
-
-    // Unpack committed 64-tok chunks from qsa_chunks_flat into ConversationKv buffers
-    for (uint64_t ci = 0; ci < r.committed_qsa_chunks; ++ci) {
-        const uint8_t* src = r.qsa_chunks_flat.data() + static_cast<size_t>(ci * r.qsa_chunk_bytes);
+    auto on_qsa_chunk = [&](uint64_t ci, const uint8_t* src, size_t chunk_bytes) -> bool {
         size_t at = 0;
         for (uint32_t si = 0; si < n_stages; ++si) {
             SavedConversation& sc = (si == 0) ? out : out.stage_images[si - 1];
             for (size_t li = 0; li < sc.kv.size(); ++li) {
                 const KvSpec& sp = specs[si][li];
                 ConversationKv& kv = sc.kv[li];
-                if (at + sp.k_per64 + sp.v_per64 + sp.ks_per64 + sp.vs_per64 > r.qsa_chunk_bytes) {
-                    err = "corrupt qsa chunk stride";
+                const size_t need = sp.k_per64 + sp.v_per64 + sp.ks_per64 + sp.vs_per64 + sp.pooled_per64;
+                if (at + need > chunk_bytes) {
+                    cb_err = "corrupt qsa chunk stride";
                     return false;
                 }
-                write_buf_slice(kv.k,       static_cast<size_t>(ci) * sp.k_per64,  sp.k_per64,  src + at); at += sp.k_per64;
-                write_buf_slice(kv.v,       static_cast<size_t>(ci) * sp.v_per64,  sp.v_per64,  src + at); at += sp.v_per64;
-                write_buf_slice(kv.k_scale, static_cast<size_t>(ci) * sp.ks_per64, sp.ks_per64, src + at); at += sp.ks_per64;
-                write_buf_slice(kv.v_scale, static_cast<size_t>(ci) * sp.vs_per64, sp.vs_per64, src + at); at += sp.vs_per64;
+                write_buf_slice(kv.k,       static_cast<size_t>(ci) * sp.k_per64,      sp.k_per64,      src + at); at += sp.k_per64;
+                write_buf_slice(kv.v,       static_cast<size_t>(ci) * sp.v_per64,      sp.v_per64,      src + at); at += sp.v_per64;
+                write_buf_slice(kv.k_scale, static_cast<size_t>(ci) * sp.ks_per64,     sp.ks_per64,     src + at); at += sp.ks_per64;
+                write_buf_slice(kv.v_scale, static_cast<size_t>(ci) * sp.vs_per64,     sp.vs_per64,     src + at); at += sp.vs_per64;
+                if (sp.pooled_per64 > 0) {
+                    write_buf_slice(kv.pooled, static_cast<size_t>(ci) * sp.pooled_per64, sp.pooled_per64, src + at);
+                    at += sp.pooled_per64;
+                }
             }
         }
-    }
+        return true;
+    };
 
-    // Unpack <64-tok QSA remainder tail + pooled rows
+    DeltaV2RestoreResult r = nvme_delta_v2_restore(
+        base_prefix, id.model, id.config, &skey32, nvme_delta_slot_bytes_default(),
+        ro.cancel, shard_lock_path, on_meta_ready, on_qsa_chunk);
+    if (!r.ok) {
+        out = SavedConversation{};
+        if (out_compat_mismatch) *out_compat_mismatch = r.compat_mismatch;
+        err = !cb_err.empty() ? cb_err : r.error;
+        return false;
+    }
+    bytes_read = static_cast<size_t>(r.bytes_read);
+
+    // Unpack <64-tok QSA remainder tail + pooled remainder rows
+    const uint8_t* qp = r.qsa_tail.data();
+    const size_t qn = r.qsa_tail.size();
+    size_t qoff = 0;
     for (uint32_t si = 0; si < n_stages; ++si) {
         SavedConversation& sc = (si == 0) ? out : out.stage_images[si - 1];
         for (size_t li = 0; li < sc.kv.size(); ++li) {
@@ -2007,14 +2319,27 @@ inline bool read_conversation_delta_v2(const std::string& base_prefix,
             };
             if (!read_tail(kv.k, sp.k_per64) || !read_tail(kv.v, sp.v_per64) ||
                 !read_tail(kv.k_scale, sp.ks_per64) || !read_tail(kv.v_scale, sp.vs_per64)) {
+                out = SavedConversation{};
                 err = "corrupt qsa_tail";
                 return false;
             }
-            uint64_t plen = 0;
-            if (!read_u64(qp, qn, qoff, plen) || qoff + plen > qn) { err = "corrupt pooled tail"; return false; }
-            kv.pooled.resize_for_overwrite(static_cast<size_t>(plen));
-            write_buf_slice(kv.pooled, 0, static_cast<size_t>(plen), qp + qoff);
-            qoff += static_cast<size_t>(plen);
+            if (schema == 2u) {
+                if (!read_tail(kv.pooled, sp.pooled_per64)) {
+                    out = SavedConversation{};
+                    err = "corrupt v3 pooled tail";
+                    return false;
+                }
+            } else {
+                uint64_t plen = 0;
+                if (!read_u64(qp, qn, qoff, plen) || qoff + plen > qn) {
+                    out = SavedConversation{};
+                    err = "corrupt pooled tail";
+                    return false;
+                }
+                kv.pooled.resize_for_overwrite(static_cast<size_t>(plen));
+                write_buf_slice(kv.pooled, 0, static_cast<size_t>(plen), qp + qoff);
+                qoff += static_cast<size_t>(plen);
+            }
         }
     }
     if (out_state != nullptr) {
@@ -2024,6 +2349,8 @@ inline bool read_conversation_delta_v2(const std::string& base_prefix,
         out_state->qsa_crc32c = r.qsa_crc32c;
         out_state->prefix64_hash64 = p64;
         out_state->slot_bytes = r.slot_bytes;
+        out_state->v3_flags = r.v3_flags;
+        out_state->is_v3 = (r.format_version >= 3u);
     }
     return true;
 }
@@ -3008,9 +3335,10 @@ public:
 
     bool start(const std::filesystem::path& root, const SessionFileIdentity& id,
                std::array<int64_t, 4> layer_split, uint64_t min_free_bytes,
-               std::string& error, size_t* cleaned_tmp = nullptr) {
+               std::string& error, size_t* cleaned_tmp = nullptr,
+               const std::string& compat_key = {}) {
         shutdown();
-        if (!store_.open(root, error, cleaned_tmp)) return false;
+        if (!store_.open(root, error, cleaned_tmp, compat_key, id.model, id.config)) return false;
         id_ = id;
         layer_split_ = layer_split;
         min_free_bytes_ = min_free_bytes;
@@ -3033,7 +3361,7 @@ public:
         write_queue_max_bytes_atomic_.store(write_queue_max_bytes_, std::memory_order_release);
         spill_dropped_queue_full_.store(0, std::memory_order_release);
         tbw_gov_ = TbwWriteGovernor(TbwWriteGovernor::Config::from_env());
-        const std::string gov_state_path = (store_.root() / "tbw_governor_state.json").string();
+        const std::string gov_state_path = (store_.base_root() / "tbw_governor_state.json").string();
         tbw_gov_.set_state_path(gov_state_path);
         (void) tbw_gov_.load_state_file(gov_state_path);
 #endif
@@ -3098,9 +3426,21 @@ public:
         uint64_t spill_cancelled = 0;
 #ifdef STRATA_Q4_OPT
         uint64_t spill_dropped_queue_full = 0;
+        uint64_t tbw_used_bytes = 0;
+        uint64_t tbw_budget_bytes = 0;
+        uint64_t tbw_paused = 0;
 #endif
     };
     Telemetry telemetry() const {
+#ifdef STRATA_Q4_OPT
+        uint64_t tbw_used = 0, tbw_budget = 0, tbw_paused = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            tbw_used = tbw_gov_.rolling_24h_bytes();
+            tbw_budget = tbw_gov_.effective_daily_budget();
+            tbw_paused = tbw_gov_.paused_count();
+        }
+#endif
         return Telemetry{
             evict_spills_.load(std::memory_order_relaxed),
             idle_flushes_.load(std::memory_order_relaxed),
@@ -3114,6 +3454,9 @@ public:
             spill_cancelled_.load(std::memory_order_relaxed),
 #ifdef STRATA_Q4_OPT
             spill_dropped_queue_full_.load(std::memory_order_relaxed),
+            tbw_used,
+            tbw_budget,
+            tbw_paused,
 #endif
         };
     }
@@ -3202,7 +3545,7 @@ public:
 
     void set_tbw_config_for_test(const TbwWriteGovernor::Config& cfg) {
         std::lock_guard<std::mutex> lk(mu_);
-        const std::string sp = store_.is_open() ? (store_.root() / "tbw_governor_state.json").string() : std::string();
+        const std::string sp = store_.is_open() ? (store_.base_root() / "tbw_governor_state.json").string() : std::string();
         tbw_gov_ = TbwWriteGovernor(cfg);
         if (!sp.empty()) tbw_gov_.set_state_path(sp);
     }
@@ -3210,6 +3553,18 @@ public:
     uint64_t tbw_rolling_24h_bytes() const {
         std::lock_guard<std::mutex> lk(mu_);
         return tbw_gov_.rolling_24h_bytes();
+    }
+
+    uint64_t tbw_reserved_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return tbw_gov_.reserved_bytes();
+    }
+
+    void persist_tbw_state() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (store_.is_open()) {
+            (void) tbw_gov_.save_state_file((store_.base_root() / "tbw_governor_state.json").string());
+        }
     }
 
     bool host_memory_allows_base(uint64_t est_bytes) const noexcept {
@@ -3287,6 +3642,9 @@ public:
                     const uint64_t b = it->bytes;
                     const uint64_t cur = queued_write_bytes_.load(std::memory_order_acquire);
                     queued_write_bytes_.store(cur >= b ? cur - b : 0, std::memory_order_release);
+#ifdef STRATA_Q4_OPT
+                    tbw_gov_.release_reservation(it->reserved_tbw_bytes);
+#endif
                     if (it->image) it->image->ensure_io_guard().io_cancel.store(true, std::memory_order_release);
                     it = write_queue_.erase(it);
                     cancelled = true;
@@ -3517,7 +3875,8 @@ public:
 #ifdef STRATA_Q4_OPT
     bool enqueue_write(std::shared_ptr<SavedConversation> img, const std::string& raw_key,
                        bool is_base = false, const std::string& parent_base_key = {},
-                       bool speculative_base = false, bool is_eviction = false) {
+                       bool speculative_base = false, bool is_eviction = false,
+                       NvmeWriteReason reason_override = NvmeWriteReason::Auto) {
         if (!active() || !img || cancel_writes_.load(std::memory_order_acquire)) return false;
         const std::string k = NvmePersistStore::normalize_key(raw_key);
         if (k.empty()) return false;
@@ -3525,7 +3884,12 @@ public:
         img->wait_all_pending();
         const uint64_t seq = img->live.ids.size();
         const uint64_t img_bytes = img->bytes();
-        const bool evicting = is_eviction || img->evicted_from_ram;
+        const NvmeWriteReason reason = (reason_override != NvmeWriteReason::Auto)
+            ? reason_override
+            : (is_base ? NvmeWriteReason::Base
+                       : ((is_eviction || img->evicted_from_ram) ? NvmeWriteReason::Eviction : NvmeWriteReason::IdleShadow));
+        const bool is_shutdown = (reason == NvmeWriteReason::Shutdown);
+        const bool evicting = (reason == NvmeWriteReason::Eviction) || is_eviction || img->evicted_from_ram;
         std::lock_guard<std::mutex> lk(mu_);
         if (stop_.load(std::memory_order_acquire)) return false;
         if (is_base && store_.file_exists(store_.base_path(k))) {
@@ -3534,50 +3898,35 @@ public:
             }
             return true; // write-once immutable base already persisted
         }
-        // Always-on non-stalling TbwWriteGovernor (runs EVEN WHEN STRATA_NVME_DELTA_V2=0!):
-        //   - force_ram_only (/run/nvme-tbw-watchdog/force_ram_only): 0 B ALL NVMe writes (BOTH leaves AND bases), full-speed NVMe reads.
-        //   - Hard (>= 200 GB/day): Graceful RAM-Only Fallback (0 B leaf writes; base trickle <= 16 GB/day), full-speed NVMe reads.
-        //   - Soft (150..200 GB/day): eviction-only leaf flush (>= 32K tok, hits >= 3, 0 ms sleep).
-        //   - Green (< 150 GB/day): full governor on DELTA_V2=1 or speculative bases; min-delta debounce on non-eviction leaves.
-        const bool force_ram_only = tbw_gov_.force_ram_only_active();
-        const TbwWriteGovernor::Regime gov_reg = tbw_gov_.regime();
-        tbw_gov_.maybe_log_regime_transition(gov_reg);
-        if (force_ram_only) return false; // Watchdog force_ram_only: block 100% of NVMe writes (leaves AND bases, 0 B)
-        const uint64_t kh = FlatCacheRingTable::hash_key(k);
-        const uint16_t hits = flat_ring_.touch(kh, static_cast<uint32_t>(seq),
-                                               static_cast<uint32_t>(std::max<uint64_t>(1, img_bytes >> 10)), is_base);
-        if (gov_reg == TbwWriteGovernor::Regime::Hard) {
-            if (!is_base) return false; // Graceful RAM-Only Fallback: 0 B leaf writes
-            if (!tbw_gov_.allow_write(true, seq, hits, img_bytes)) return false;
-        } else if (gov_reg == TbwWriteGovernor::Regime::Soft) {
-            if (!is_base && !evicting) return false; // Soft regime: eviction-only flush, 0 ms sleep
-            if (!tbw_gov_.allow_write(is_base, seq, hits, img_bytes)) return false;
-        } else {
-            if (nvme_delta_v2_enabled()) {
-                if (!tbw_gov_.allow_write(is_base, seq, hits, img_bytes)) return false;
-            } else if (is_base && speculative_base) {
-                if (!tbw_gov_.allow_write(true, seq, hits, img_bytes)) return false;
-            }
-        }
         if (!is_base) {
             auto it = committed_seq_.find(k);
             if (it != committed_seq_.end()) {
                 if (it->second >= seq) return true;
                 const uint64_t min_delta = nvme_flush_min_delta_tokens();
-                if (!evicting && min_delta > 0 && it->second > 0 && (seq - it->second) < min_delta) {
+                if (!evicting && !is_shutdown && min_delta > 0 && it->second > 0 && (seq - it->second) < min_delta) {
                     return false;
                 }
             }
         }
+        const uint64_t kh = FlatCacheRingTable::hash_key(k);
+        const uint16_t hits = flat_ring_.touch(kh, static_cast<uint32_t>(seq),
+                                               static_cast<uint32_t>(std::max<uint64_t>(1, img_bytes >> 10)), is_base);
         const uint64_t cap = write_queue_cap_for(is_base);
         for (auto& q : write_queue_) {
             if (q.key == k && q.is_base == is_base) {
                 if (q.image->live.ids.size() <= seq) {
                     const uint64_t cur = queued_write_bytes_.load(std::memory_order_acquire);
                     const uint64_t base_cur = cur >= q.bytes ? cur - q.bytes : 0;
-                    if (img_bytes > cap || base_cur > cap - img_bytes ||
-                        (is_base && !host_memory_allows_base(img_bytes))) {
+                    if (!is_shutdown &&
+                        (img_bytes > cap || base_cur > cap - img_bytes ||
+                         (is_base && !host_memory_allows_base(img_bytes)))) {
                         spill_dropped_queue_full_.fetch_add(1, std::memory_order_relaxed);
+                        return false;
+                    }
+                    const uint64_t old_res = q.reserved_tbw_bytes;
+                    tbw_gov_.release_reservation(old_res);
+                    if (!tbw_gov_.try_reserve(reason, img_bytes, seq, hits, nvme_delta_v2_enabled(), speculative_base)) {
+                        tbw_gov_.restore_reservation(old_res);
                         return false;
                     }
                     if (is_base && base_clone_cache_on_.load(std::memory_order_relaxed)) {
@@ -3592,15 +3941,21 @@ public:
                     q.image = std::move(img);
                     q.parent_base_key = parent_base_key;
                     q.bytes = img_bytes;
+                    q.reason = reason;
+                    q.reserved_tbw_bytes = img_bytes;
                     refresh_bypass_preempt();
                 }
                 return true;
             }
         }
         const uint64_t cur = queued_write_bytes_.load(std::memory_order_acquire);
-        if (img_bytes > cap || cur > cap - img_bytes ||
-            (is_base && !host_memory_allows_base(img_bytes))) {
+        if (!is_shutdown &&
+            (img_bytes > cap || cur > cap - img_bytes ||
+             (is_base && !host_memory_allows_base(img_bytes)))) {
             spill_dropped_queue_full_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (!tbw_gov_.try_reserve(reason, img_bytes, seq, hits, nvme_delta_v2_enabled(), speculative_base)) {
             return false;
         }
         if (is_base && base_clone_cache_on_.load(std::memory_order_relaxed)) {
@@ -3612,9 +3967,170 @@ public:
             }
         }
         queued_write_bytes_.fetch_add(img_bytes, std::memory_order_acq_rel);
-        write_queue_.push_back(WriteJob{std::move(img), k, parent_base_key, is_base, img_bytes});
+        write_queue_.push_back(WriteJob{std::move(img), k, parent_base_key, is_base, img_bytes, reason, img_bytes});
         refresh_bypass_preempt();
         cv_write_.notify_one();
+        return true;
+    }
+
+    /// Synchronous 1-at-a-time shutdown flush for NVME_FLUSH_ALL / graceful QUIT:
+    /// bypasses 4 GiB write_queue_max_bytes_ and TBW Soft/Hard pauses (still debits actual bytes written),
+    /// skips already-clean entries idempotently, and respects `deadline`.
+    bool flush_entry_blocking_shutdown(
+        const std::shared_ptr<SavedConversation>& img,
+        const std::string& raw_key,
+        const std::string& parent_base_key,
+        std::chrono::steady_clock::time_point deadline,
+        size_t* bytes_written_out = nullptr,
+        bool* skipped_clean_out = nullptr,
+        std::string* err_out = nullptr) {
+        if (bytes_written_out) *bytes_written_out = 0;
+        if (skipped_clean_out) *skipped_clean_out = false;
+        if (err_out) err_out->clear();
+        if (!active() || !img || stop_.load(std::memory_order_acquire)) {
+            if (err_out) *err_out = "nvme manager inactive";
+            return false;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (err_out) *err_out = "shutdown flush deadline exceeded";
+            return false;
+        }
+        const std::string k = NvmePersistStore::normalize_key(raw_key);
+        if (k.empty()) {
+            if (err_out) *err_out = "invalid session key";
+            return false;
+        }
+        img->wait_all_pending();
+        const uint64_t seq = img->live.ids.size();
+        if (seq == 0) {
+            if (skipped_clean_out) *skipped_clean_out = true;
+            return true;
+        }
+
+        SessionFileIdentity id;
+        spill_v2_detail::DeltaSessionState dst_state{};
+        const bool use_delta = nvme_delta_v2_enabled();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_.load(std::memory_order_acquire)) {
+                if (err_out) *err_out = "stopped";
+                return false;
+            }
+            if (tbw_gov_.force_ram_only_active() && TbwWriteGovernor::shutdown_respects_force_ram_only()) {
+                if (err_out) *err_out = "force_ram_only active";
+                return false;
+            }
+            const uint64_t clean_seq = img->io_guard
+                ? img->io_guard->nvme_clean_seq.load(std::memory_order_acquire) : 0ULL;
+            auto cit = committed_seq_.find(k);
+            const uint64_t comm_seq = (cit != committed_seq_.end()) ? cit->second : 0ULL;
+            if (clean_seq >= seq || comm_seq >= seq) {
+                if (skipped_clean_out) *skipped_clean_out = true;
+                return true;
+            }
+            id = id_;
+            if (use_delta) {
+                auto dit = delta_sessions_.find(k);
+                if (dit != delta_sessions_.end()) dst_state = dit->second;
+            }
+        }
+
+        SavedConversation::IoPin pin(*img);
+        img->wait_all_pending();
+
+        std::string err;
+        const std::filesystem::path dst = store_.session_path(k);
+        const std::filesystem::path lock_p = store_.session_shard_lock(k);
+        if (dst.empty() || !store_.ensure_session_shard(k, err)) {
+            if (err_out) *err_out = err.empty() ? "ensure_session_shard failed" : err;
+            return false;
+        }
+
+        std::vector<SegmentPool::IoExtentPin> ext_pins;
+        if (SegmentPool* sp = segment_pool(); sp != nullptr) {
+            auto pin_buf = [&](const ConversationBuffer& buf) {
+                buf.visit_all_backing_allocations([&](const uint8_t* ptr, size_t cap, size_t) {
+                    if (ptr && cap && sp->contains(ptr)) ext_pins.emplace_back(sp, ptr, cap);
+                    return true;
+                });
+            };
+            auto pin_conv = [&](const SavedConversation& sc) {
+                for (const auto& kv : sc.kv) {
+                    pin_buf(kv.k); pin_buf(kv.v); pin_buf(kv.k_scale); pin_buf(kv.v_scale); pin_buf(kv.pooled);
+                }
+            };
+            pin_conv(*img);
+            for (const auto& stg : img->stage_images) pin_conv(stg);
+        }
+
+        size_t written = 0;
+        bool write_ok = false;
+        if (use_delta) {
+            write_ok = spill_v2_detail::write_conversation_delta_v2(
+                dst.string(), lock_p.string(), *img, id, k, parent_base_key,
+                dst_state, &stop_, nullptr, written, err);
+        } else {
+            SessionV2WriteOptions wo;
+            wo.min_free_bytes = min_free_bytes_;
+            wo.durable = true;
+            wo.sync_parent_dir = false;
+            wo.is_immutable_base = false;
+            wo.session_key = k;
+            wo.parent_base_key = parent_base_key;
+            wo.layer_split = layer_split_;
+            wo.tmp_dir = store_.tmp_dir().string();
+            wo.shard_lock_path = lock_p.string();
+            wo.cancel = &stop_;
+            wo.cancel2 = nullptr;
+            wo.preempt_readers = nullptr;
+            wo.bypass_preempt = nullptr;
+            wo.is_background = false;
+            if (gdn_park_compress_mode() != GdnCompressMode::None) {
+                const GdnCompressMode gmode = gdn_park_compress_mode();
+                const uint64_t shash = FlatCacheRingTable::hash_key(k);
+                const size_t n_stages = 1 + img->stage_images.size();
+                std::vector<std::vector<uint8_t>> gdn_overrides(n_stages);
+                auto compress_one = [&](const SavedConversation& sc, size_t sidx, uint32_t loff) {
+                    if (!sc.live.gdn.empty()) {
+                        std::vector<uint8_t> cblob;
+                        GdnCompressMode amode = GdnCompressMode::None;
+                        std::string cerr;
+                        if (spill_v2_detail::compress_gdn_bytes(
+                                sc, sc.live.gdn, gmode, false, shash, seq, loff, 0, cblob, amode, cerr) &&
+                            cblob.size() < sc.live.gdn.size()) {
+                            gdn_overrides[sidx] = std::move(cblob);
+                        }
+                    }
+                };
+                compress_one(*img, 0, 0);
+                for (size_t si = 0; si < img->stage_images.size(); ++si) {
+                    compress_one(img->stage_images[si], si + 1, static_cast<uint32_t>((si + 1) * 16));
+                }
+                wo.stage_live_gdn_overrides = &gdn_overrides;
+                write_ok = session_file_write_v2(dst.string(), *img, id, written, err, wo);
+                wo.stage_live_gdn_overrides = nullptr;
+            } else {
+                write_ok = session_file_write_v2(dst.string(), *img, id, written, err, wo);
+            }
+        }
+        ext_pins.clear();
+
+        if (!write_ok) {
+            if (err_out) *err_out = err;
+            return false;
+        }
+        img->ensure_io_guard().nvme_clean_seq.store(seq, std::memory_order_release);
+        spill_write_bytes_leaf_.fetch_add(written, std::memory_order_relaxed);
+        shutdown_flushes_.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            dirty_dirs_.insert(dst.parent_path().string());
+            tbw_gov_.record_write(written, false);
+            auto& prev = committed_seq_[k];
+            if (seq > prev) prev = seq;
+            if (use_delta) delta_sessions_[k] = dst_state;
+        }
+        if (bytes_written_out) *bytes_written_out = written;
         return true;
     }
 #else
@@ -3815,8 +4331,15 @@ public:
             const auto skey32 = spill_v2_detail::key_to_bytes32(k);
             SessionFileIdentity cur_id;
             { std::lock_guard<std::mutex> lk(mu_); cur_id = id_; }
+            bool compat_mismatch = false;
             if (!nvme_delta_v2_probe(target.string(), cur_id.model, cur_id.config, &skey32, dhdr, perr,
-                                     kDeltaV2PingPongSlotDef, delta_lock_path)) {
+                                     nvme_delta_slot_bytes_default(), delta_lock_path, &compat_mismatch)) {
+                if (!compat_mismatch &&
+                    (perr.find("no valid slot header") != std::string::npos ||
+                     perr.find("too small") != std::string::npos)) {
+                    quarantine_corrupt_path(std::filesystem::path(target.string() + ".gdn.slots"), delta_lock_path);
+                    quarantine_corrupt_path(std::filesystem::path(target.string() + ".qsa.delta"), delta_lock_path);
+                }
                 hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
                 return "MISS";
             }
@@ -3824,12 +4347,75 @@ public:
                 hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
                 return "MISS";
             }
+            if (expect_prefix_hash64 != 0 && dhdr.version >= 3u && dhdr.prefix64_hash64 != 0 &&
+                dhdr.prefix64_hash64 != expect_prefix_hash64) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
             if (prompt_len >= 0 && prompt_len < 64) {
                 hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
                 return "MISS";
             }
-        } else
-#endif
+        } else {
+            // Fast fail-closed 12 KiB header check: verifies integrity + model_fp/config_fp provenance
+            // before allocating SegmentPool slabs or queueing I/O. Compat mismatches leave files untouched -> MISS;
+            // genuine header/size corruption is quarantined into <ns>/tmp/corrupt_* -> MISS.
+            if (!got_hinfo) {
+                std::string perr;
+                if (!session_file_probe_v2(target.string(), hinfo, perr)) {
+                    const bool is_corrupt =
+                        perr.find("invalid v2 file size") != std::string::npos ||
+                        perr.find("not STRSESS v2") != std::string::npos ||
+                        perr.find("header checksum mismatch") != std::string::npos ||
+                        perr.find("unsupported v2 header") != std::string::npos ||
+                        (perr.empty() && hinfo.total_file_bytes != 0);
+                    if (is_corrupt) {
+                        const std::string lock_p = strict_base
+                            ? store_.base_shard_lock().string()
+                            : store_.session_shard_lock(k).string();
+                        quarantine_corrupt_path(target, lock_p);
+                    }
+                    hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                    return "MISS";
+                }
+                got_hinfo = true;
+            }
+            SessionFileIdentity cur_id;
+            { std::lock_guard<std::mutex> lk(mu_); cur_id = id_; }
+            if ((cur_id.model != 0 && hinfo.model_fp != cur_id.model) ||
+                (cur_id.config != 0 && hinfo.config_fp != cur_id.config)) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+            if (expect_seq >= 0 && static_cast<int64_t>(hinfo.seq_len) != expect_seq) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+            if (expect_prefix_hash64 != 0 && hinfo.prefix64_hash64 != 0 &&
+                hinfo.prefix64_hash64 != expect_prefix_hash64) {
+                hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                return "MISS";
+            }
+            if (strict_base) {
+                if (prompt_len >= 0 && static_cast<int64_t>(hinfo.seq_len) > prompt_len) {
+                    hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                    return "MISS";
+                }
+                if (expect_hash64 != 0 && hinfo.token_hash64 != 0 &&
+                    hinfo.token_hash64 != expect_hash64) {
+                    hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                    return "MISS";
+                }
+            } else {
+                // H2: non-base session hydrate gates on prefix64_hash64 + minimum prompt tokens,
+                // allowing <think>-stripped Turn-2 prompts (where seq_len > prompt_len) to rewind via checkpoints.
+                if (prompt_len >= 0 && prompt_len < 64) {
+                    hydrate_skips_.fetch_add(1, std::memory_order_relaxed);
+                    return "MISS";
+                }
+            }
+        }
+#else
         // Fast fail-closed 12 KiB header check before allocating SegmentPool slabs or queueing I/O.
         if (prompt_len >= 0 || expect_seq >= 0 || expect_prefix_hash64 != 0 || expect_hash64 != 0) {
             if (!got_hinfo) {
@@ -3868,6 +4454,7 @@ public:
                 }
             }
         }
+#endif
 
         auto task = std::make_shared<HydrateTask>();
         task->req_id = req_id;
@@ -3972,6 +4559,9 @@ public:
         cancel_writes_.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(mu_);
+#ifdef STRATA_Q4_OPT
+            for (const auto& q : write_queue_) tbw_gov_.release_reservation(q.reserved_tbw_bytes);
+#endif
             write_queue_.clear();
             in_flight_writes_.clear();
             queued_write_bytes_.store(0, std::memory_order_release);
@@ -3986,6 +4576,9 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_.store(true, std::memory_order_release);
+#ifdef STRATA_Q4_OPT
+            for (const auto& q : write_queue_) tbw_gov_.release_reservation(q.reserved_tbw_bytes);
+#endif
             write_queue_.clear();
             in_flight_writes_.clear();
             hydrate_queue_.clear();
@@ -4012,7 +4605,7 @@ public:
         if (write_thread_.joinable()) write_thread_.join();
 #ifdef STRATA_Q4_OPT
         if (store_.is_open()) {
-            (void) tbw_gov_.save_state_file((store_.root() / "tbw_governor_state.json").string());
+            (void) tbw_gov_.save_state_file((store_.base_root() / "tbw_governor_state.json").string());
         }
 #endif
         flush_dirty_dirs();
@@ -4024,12 +4617,33 @@ private:
     static constexpr size_t kMaxBaseCacheEntries = 2;
     static constexpr uint64_t kMaxBaseCacheBytes = uint64_t(2048) << 20;
 
+#ifdef STRATA_Q4_OPT
+    void quarantine_corrupt_path(const std::filesystem::path& p, const std::string& lock_path) const noexcept {
+        if (p.empty() || !store_.is_open()) return;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(p, ec)) return;
+#if !defined(_WIN32)
+        delta_v2_detail::ScopedShardLock shard_lk(lock_path, false);
+#else
+        (void) lock_path;
+#endif
+        const uint64_t ts = static_cast<uint64_t>(std::max<std::time_t>(0, std::time(nullptr)));
+        const std::filesystem::path dst = store_.tmp_dir() /
+            ("corrupt_" + p.filename().string() + "_" + std::to_string(ts));
+        std::filesystem::rename(p, dst, ec);
+    }
+#endif
+
     struct WriteJob {
         std::shared_ptr<SavedConversation> image;
         std::string key;
         std::string parent_base_key;
         bool is_base = false;
         uint64_t bytes = 0;
+#ifdef STRATA_Q4_OPT
+        NvmeWriteReason reason = NvmeWriteReason::Eviction;
+        uint64_t reserved_tbw_bytes = 0;
+#endif
     };
 
     struct HydrateTask {
@@ -4327,10 +4941,13 @@ private:
             }
 
 #ifdef STRATA_Q4_OPT
+            bool committed_tbw_res = false;
             bool force_ram_now = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                force_ram_now = tbw_gov_.force_ram_only_active();
+                force_ram_now = tbw_gov_.force_ram_only_active() &&
+                                (job.reason != NvmeWriteReason::Shutdown ||
+                                 TbwWriteGovernor::shutdown_respects_force_ram_only());
             }
             if (!stop_.load(std::memory_order_acquire) && !cancel_writes_.load(std::memory_order_acquire) &&
                 !force_ram_now && job.image) {
@@ -4447,12 +5064,14 @@ private:
                         {
                             std::lock_guard<std::mutex> lk(mu_);
                             dirty_dirs_.insert(dst.parent_path().string());
-                            tbw_gov_.record_write(written, job.is_base);
 #ifdef STRATA_Q4_OPT
+                            tbw_gov_.commit_reservation(job.reserved_tbw_bytes, written, job.is_base);
+                            committed_tbw_res = true;
                             tbw_gov_.maybe_persist_state();
                             tbw_gov_.maybe_log_regime_transition(tbw_gov_.regime());
                             pace_ms = tbw_gov_.soft_pace_delay_ms(job.is_base, written);
 #else
+                            tbw_gov_.record_write(written, job.is_base);
                             if (nvme_delta_v2_enabled()) pace_ms = tbw_gov_.soft_pace_delay_ms(job.is_base, written);
 #endif
                             if (!job.is_base) {
@@ -4476,6 +5095,9 @@ private:
             bool queue_drained = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+#ifdef STRATA_Q4_OPT
+                if (!committed_tbw_res) tbw_gov_.release_reservation(job.reserved_tbw_bytes);
+#endif
                 if (!job.is_base) {
                     auto ifit = in_flight_writes_.find(job.key);
                     if (ifit != in_flight_writes_.end() && ifit->second == job.image) {

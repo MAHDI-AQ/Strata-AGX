@@ -201,6 +201,13 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   target_link_libraries(ssd_stream_test PRIVATE Threads::Threads)
   target_compile_features(ssd_stream_test PRIVATE cxx_std_20)
   add_test(NAME ssd_stream_test COMMAND ssd_stream_test)
+  # Tiered conversation cache core: checkpoint restore prechecks & MISS fallback, compat_key namespaces,
+  # NVME_FLUSH_ALL shutdown drain idempotency, idle shadow sync, daily TBW budget, and Delta V3 append-only round-trip
+  add_executable(tiered_cache_core_test tests/core/tiered_cache_core_test.cpp src/core/conversation_file.cpp src/core/conversation_memory.cpp)
+  target_include_directories(tiered_cache_core_test PRIVATE include)
+  target_link_libraries(tiered_cache_core_test PRIVATE Threads::Threads)
+  target_compile_features(tiered_cache_core_test PRIVATE cxx_std_20)
+  add_test(NAME tiered_cache_core_test COMMAND tiered_cache_core_test)
   # the first-request VRAM note: said only when the free memory fell since the start-up line or is under 512 MiB (item 17, 0.1.63; header-only, CPU)
   add_executable(vram_request_notice_test tests/core/vram_request_notice_test.cpp)
   target_include_directories(vram_request_notice_test PRIVATE include)

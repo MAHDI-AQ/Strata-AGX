@@ -2086,6 +2086,102 @@ std::string session_sha256_hex(const void* data, size_t n) {
     return hex_encode(d.data(), d.size());
 }
 
+bool session_cache_compat_ns_enabled() noexcept {
+#ifdef STRATA_Q4_OPT
+    const char* v = std::getenv("STRATA_CACHE_COMPAT_NS");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+#else
+    return false;
+#endif
+}
+
+uint64_t session_compat_config_fingerprint(const SessionConfig& c) {
+    Sha256 h;
+    const char domain[8] = {'C', 'O', 'M', 'P', 'A', 'T', '0', '1'};
+    h.update(domain, sizeof(domain));
+    auto put_u64 = [&](uint64_t v) {
+        uint8_t le[8];
+        for (int i = 0; i < 8; ++i) le[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        h.update(le, sizeof(le));
+    };
+    auto put_f64 = [&](double d) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &d, sizeof(bits));
+        put_u64(bits);
+    };
+    auto put_str = [&](const std::string& s) {
+        put_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) h.update(s.data(), s.size());
+    };
+    put_u64(static_cast<uint64_t>(c.snapshot_format_version));
+    if (c.snapshot_format_version == 0) {
+        // Legacy decoupling disabled: preserve version binding when format version is unspecified.
+        put_str(c.engine_version);
+    }
+    put_str(c.backend);
+    put_str(c.kv);
+    put_u64(static_cast<uint64_t>(c.max_context));
+    put_u64(static_cast<uint64_t>(c.kv_resident));
+    put_u64(static_cast<uint64_t>(c.mtp_window));
+    put_u64(c.kv_rot ? 1ULL : 0ULL);
+    put_u64(c.qsa_idx_fp16 ? 1ULL : 0ULL);
+    put_u64(static_cast<uint64_t>(c.gdn_state_dtype));
+    put_u64(static_cast<uint64_t>(c.head_dim));
+    put_u64(static_cast<uint64_t>(c.n_layers));
+    // Canonical exact-bit RoPE geometry (immune to locale/decimal rounding).
+    put_u64(static_cast<uint64_t>(c.rope.type));
+    put_f64(c.rope.freq_base);
+    put_f64(c.rope.factor);
+    put_f64(c.rope.freq_scale);
+    put_f64(c.rope.orig_ctx);
+    put_f64(c.rope.ext_factor);
+    put_f64(c.rope.attn_factor);
+    put_f64(c.rope.beta_fast);
+    put_f64(c.rope.beta_slow);
+    put_u64(c.cvec);
+    put_u64(static_cast<uint64_t>(c.layer_split.size()));
+    for (int64_t ls : c.layer_split) put_u64(static_cast<uint64_t>(ls));
+    // Canonicalize switches lexicographically so insertion order never perturbs the compat key.
+    std::vector<std::pair<std::string, int64_t>> sorted_sw = c.switches;
+    std::sort(sorted_sw.begin(), sorted_sw.end());
+    put_u64(static_cast<uint64_t>(sorted_sw.size()));
+    for (const auto& [sk, sv] : sorted_sw) {
+        put_str(sk);
+        put_u64(static_cast<uint64_t>(sv));
+    }
+    // Canonicalize multi-LoRA stack lexicographically by (lowercase_sha256_hex, scale_f32_bits).
+    std::vector<std::pair<std::string, uint32_t>> sorted_lora;
+    sorted_lora.reserve(c.lora_stack.size());
+    for (const auto& [sha, bits] : c.lora_stack) {
+        std::string lo = sha;
+        for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        sorted_lora.emplace_back(std::move(lo), bits);
+    }
+    std::sort(sorted_lora.begin(), sorted_lora.end());
+    put_u64(static_cast<uint64_t>(sorted_lora.size()));
+    for (const auto& [lsha, lbits] : sorted_lora) {
+        put_str(lsha);
+        put_u64(static_cast<uint64_t>(lbits));
+    }
+    const auto digest = h.digest();
+    uint64_t out = 0;
+    for (int i = 0; i < 8; ++i) out |= (static_cast<uint64_t>(digest[static_cast<size_t>(i)]) << (i * 8));
+    return out;
+}
+
+std::string session_cache_compat_key_hex16(uint64_t model_fp, uint64_t compat_config_fp) {
+    // Byte-for-byte identical to terminal/serve/nvme_reaper.py:compute_cache_compat_key_hex16:
+    // SHA-256("strata-compat-v1\0" || LE64(model_fp) || LE64(compat_config_fp))[:16]
+    uint8_t payload[17 + 8 + 8];
+    static constexpr char kDomain[17] = "strata-compat-v1"; // includes trailing NUL byte
+    std::memcpy(payload, kDomain, 17);
+    for (int i = 0; i < 8; ++i) {
+        payload[17 + i] = static_cast<uint8_t>((model_fp >> (i * 8)) & 0xFFu);
+        payload[25 + i] = static_cast<uint8_t>((compat_config_fp >> (i * 8)) & 0xFFu);
+    }
+    return session_sha256_hex(payload, sizeof(payload)).substr(0, 16);
+}
+
 std::array<uint8_t, 32> session_tokens_sha256(const std::vector<int32_t>& ids) {
     return session_sha256_bytes(ids.data(), ids.size() * sizeof(int32_t));
 }
