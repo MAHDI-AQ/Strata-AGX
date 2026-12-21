@@ -2169,8 +2169,12 @@ gdn_tc_scan_8c_vec128_kernel(float* __restrict__ state, const float* __restrict_
             const int tw = 16 * mt + gid + (odd_t ? 8 : 0);
             if (tw < n) {
                 if constexpr (Y_F16) {
-                    const __half2 h01 = __floats2half2_rn(v4.x, v4.y);
-                    const __half2 h23 = __floats2half2_rn(v4.z, v4.w);
+                    const float cx = (v4.x > 65504.0f) ? 65504.0f : ((v4.x < -65504.0f) ? -65504.0f : v4.x);
+                    const float cy = (v4.y > 65504.0f) ? 65504.0f : ((v4.y < -65504.0f) ? -65504.0f : v4.y);
+                    const float cz = (v4.z > 65504.0f) ? 65504.0f : ((v4.z < -65504.0f) ? -65504.0f : v4.z);
+                    const float cw = (v4.w > 65504.0f) ? 65504.0f : ((v4.w < -65504.0f) ? -65504.0f : v4.w);
+                    const __half2 h01 = __floats2half2_rn(cx, cy);
+                    const __half2 h23 = __floats2half2_rn(cz, cw);
                     uint16_t* const oc16 = reinterpret_cast<uint16_t*>(oc_out);
                     *reinterpret_cast<uint2*>(oc16 + (c_t0 + tw) * rs + col_vec_off) =
                         make_uint2(*reinterpret_cast<const uint32_t*>(&h01),

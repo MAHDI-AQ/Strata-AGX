@@ -473,6 +473,18 @@ MtpDrafter::~MtpDrafter() {
     if (h_mtp_qsa_ring_) strata::core::PinnedPool::global().free_or_cuda_free(h_mtp_qsa_ring_);
     if (bm_sentinel_arena_) cudaFree(bm_sentinel_arena_);
     if (owns_weights_ && hc_q8_buf_) cudaFree(hc_q8_buf_);
+    if (bounce_d2h_dev_ >= 0 && (bounce_d2h_stream_ != nullptr || bounce_d2h_ev_ != nullptr)) {
+        const OnDevice on_src(bounce_d2h_dev_);
+        if (bounce_d2h_stream_) (void) cudaStreamSynchronize(bounce_d2h_stream_);
+        if (bounce_d2h_ev_) { cudaEventDestroy(bounce_d2h_ev_); bounce_d2h_ev_ = nullptr; }
+        if (bounce_d2h_stream_) { cudaStreamDestroy(bounce_d2h_stream_); bounce_d2h_stream_ = nullptr; }
+        bounce_d2h_dev_ = -1;
+    }
+    if (h_bounce_pin_) {
+        strata::core::PinnedPool::global().free_or_cuda_free(h_bounce_pin_);
+        h_bounce_pin_ = nullptr;
+        h_bounce_pin_bytes_ = 0;
+    }
 #endif
     for (auto& kv : bm_graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
     bm_graphs_.clear();
@@ -1228,7 +1240,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             h_qsa_floor_ = (int32_t*) hqf;
             m_qsa_floor_ = (int32_t*) mqf;
             *h_qsa_floor_ = 0;
+#ifdef STRATA_Q4_OPT
+            if (cs_ != nullptr) (void) cudaMemsetAsync(d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_);
+            else cudaMemset(d_qsa_sel_, 0, 2064 * sizeof(int32_t));
+#else
             cudaMemset(d_qsa_sel_, 0, 2064 * sizeof(int32_t));
+#endif
             mtp_sparse_kv_on_ = true;
             if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_SPARSE_K"); e && e[0]) mtp_sparse_k_ = std::clamp(std::atoi(e), 32, 1024);
             if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_LOCAL_WIN"); e && e[0]) mtp_local_win_ = std::clamp(std::atoi(e), 64, 2048);
@@ -3527,15 +3544,30 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     if (!pf_ring_.reserve((size_t) (n * per_row) * sizeof(int32_t)))
         std::fprintf(stderr, "strata mtp: the prompt records' pinned upload slots could not be reserved (they grow at "
                              "first use)\n");
-    if (pf_cap_ >= n * per_row) return true;
-    if (pf_dev_) cudaFree(pf_dev_);
-    pf_dev_ = nullptr;
-    pf_cap_ = 0;
-    if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
-        err = "mtp prefill: the input records do not fit";
-        return false;
+    if (pf_cap_ < n * per_row) {
+        if (pf_dev_) cudaFree(pf_dev_);
+        pf_dev_ = nullptr;
+        pf_cap_ = 0;
+        if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
+            err = "mtp prefill: the input records do not fit";
+            return false;
+        }
+        pf_cap_ = n * per_row;
     }
-    pf_cap_ = n * per_row;
+#ifdef STRATA_Q4_OPT
+    if (strata::core::qwen4_group_distributed_mtp_enabled() && h_bounce_pin_ == nullptr && g_ != nullptr) {
+        constexpr int64_t kBounceChunkRows = 256;
+        const size_t req_bytes = (size_t) kBounceChunkRows * (size_t) (g_->hc * g_->n_embd) * sizeof(float);
+        float* new_pin = nullptr;
+        if (strata::core::PinnedPool::global().alloc(
+                (void**) &new_pin, req_bytes, cudaHostAllocPortable) == cudaSuccess && new_pin != nullptr) {
+            h_bounce_pin_ = new_pin;
+            h_bounce_pin_bytes_ = req_bytes;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     return true;
 }
 
@@ -3587,24 +3619,67 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         }
     }
     if (r_host_bounce) {
-        // X570-safe cross-device prefill bounce: D2H on r_src_dev -> pinned host -> H2D on device_.
+        // X570-safe cross-device prefill bounce: async D2H on dedicated non-blocking r_src_dev stream
+        // -> persistent portable pinned host buffer -> event handoff -> async H2D on device_ cs_.
         constexpr int64_t kBounceChunkRows = 256;
         const int64_t chunk_cap = std::min<int64_t>(n, kBounceChunkRows);
-        const size_t bounce_bytes = (size_t) chunk_cap * (size_t) HCN * sizeof(float);
-        float* h_bounce_pin = nullptr;
+        const size_t alloc_bytes = (size_t) kBounceChunkRows * (size_t) HCN * sizeof(float);
+        const size_t need_bytes = (size_t) chunk_cap * (size_t) HCN * sizeof(float);
         std::vector<float> h_bounce_vec;
-        const bool pinned_ok = strata::core::PinnedPool::global().alloc(
-            (void**) &h_bounce_pin, bounce_bytes, cudaHostAllocPortable) == cudaSuccess;
-        if (!pinned_ok) {
-            (void) cudaGetLastError();
-            h_bounce_pin = nullptr;
-            h_bounce_vec.resize((size_t) chunk_cap * (size_t) HCN);
+        if (h_bounce_pin_ == nullptr || h_bounce_pin_bytes_ < need_bytes) {
+            if (h_bounce_pin_ != nullptr) {
+                if (cs_) (void) cudaStreamSynchronize(cs_);
+                if (bounce_d2h_stream_ != nullptr && bounce_d2h_dev_ >= 0) {
+                    const OnDevice on_old(bounce_d2h_dev_);
+                    (void) cudaStreamSynchronize(bounce_d2h_stream_);
+                }
+                strata::core::PinnedPool::global().free_or_cuda_free(h_bounce_pin_);
+                h_bounce_pin_ = nullptr;
+                h_bounce_pin_bytes_ = 0;
+            }
+            const size_t req_bytes = std::max(alloc_bytes, need_bytes);
+            float* new_pin = nullptr;
+            if (strata::core::PinnedPool::global().alloc(
+                    (void**) &new_pin, req_bytes, cudaHostAllocPortable) == cudaSuccess && new_pin != nullptr) {
+                h_bounce_pin_ = new_pin;
+                h_bounce_pin_bytes_ = req_bytes;
+            } else {
+                (void) cudaGetLastError();
+                h_bounce_vec.resize((size_t) chunk_cap * (size_t) HCN);
+            }
         }
-        struct PinFree {
-            float* p;
-            ~PinFree() { if (p) strata::core::PinnedPool::global().free_or_cuda_free(p); }
-        } pin_guard{h_bounce_pin};
-        float* const h_bounce = h_bounce_pin ? h_bounce_pin : h_bounce_vec.data();
+        float* const h_bounce = h_bounce_pin_ ? h_bounce_pin_ : h_bounce_vec.data();
+
+        // Ensure dedicated non-blocking D2H copy stream + event on r_src_dev (never legacy stream 0).
+        if (bounce_d2h_dev_ != r_src_dev && (bounce_d2h_stream_ != nullptr || bounce_d2h_ev_ != nullptr)) {
+            if (bounce_d2h_dev_ >= 0) {
+                const OnDevice on_old(bounce_d2h_dev_);
+                if (bounce_d2h_stream_) (void) cudaStreamSynchronize(bounce_d2h_stream_);
+                if (bounce_d2h_ev_) { cudaEventDestroy(bounce_d2h_ev_); bounce_d2h_ev_ = nullptr; }
+                if (bounce_d2h_stream_) { cudaStreamDestroy(bounce_d2h_stream_); bounce_d2h_stream_ = nullptr; }
+            }
+            bounce_d2h_dev_ = -1;
+        }
+        if (bounce_d2h_stream_ == nullptr || bounce_d2h_ev_ == nullptr) {
+            const OnDevice on_src(r_src_dev);
+            if ((bounce_d2h_stream_ == nullptr &&
+                 cudaStreamCreateWithFlags(&bounce_d2h_stream_, cudaStreamNonBlocking) != cudaSuccess) ||
+                (bounce_d2h_ev_ == nullptr &&
+                 cudaEventCreateWithFlags(&bounce_d2h_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+                const cudaError_t ce = cudaGetLastError();
+                if (bounce_d2h_ev_) { cudaEventDestroy(bounce_d2h_ev_); bounce_d2h_ev_ = nullptr; }
+                if (bounce_d2h_stream_) { cudaStreamDestroy(bounce_d2h_stream_); bounce_d2h_stream_ = nullptr; }
+                err = std::string("mtp prefill (host bounce stream): ") + cudaGetErrorString(ce);
+                return false;
+            }
+            bounce_d2h_dev_ = r_src_dev;
+        }
+
+        // Capture any needed prefill_dev graphs BEFORE enqueuing cross-device cudaStreamWaitEvent on cs_.
+        const int max_launch_t = (int) std::min<int64_t>(max_t_, n);
+        for (int T = 1; T <= max_launch_t; ++T) {
+            if (!prefill_dev_exec_[T] && !capture_prefill_dev(T, err)) return false;
+        }
 
         const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
         if (pf_cap_ < n * per_row) {
@@ -3652,11 +3727,20 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             }
             {
                 const OnDevice on_src(r_src_dev);
-                if (cudaMemcpy(h_bounce, R_rows + (size_t) c0 * HCN, (size_t) chunk_n * (size_t) HCN * sizeof(float),
-                               cudaMemcpyDeviceToHost) != cudaSuccess) {
+                if (cudaMemcpyAsync(h_bounce, R_rows + (size_t) c0 * HCN, (size_t) chunk_n * (size_t) HCN * sizeof(float),
+                                    cudaMemcpyDeviceToHost, bounce_d2h_stream_) != cudaSuccess ||
+                    cudaEventRecord(bounce_d2h_ev_, bounce_d2h_stream_) != cudaSuccess) {
                     err = std::string("mtp prefill (host bounce D2H): ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
+                if (h_bounce_pin_ == nullptr && cudaEventSynchronize(bounce_d2h_ev_) != cudaSuccess) {
+                    err = std::string("mtp prefill (host bounce D2H sync): ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            if (h_bounce_pin_ != nullptr && cudaStreamWaitEvent(cs_, bounce_d2h_ev_, 0) != cudaSuccess) {
+                err = std::string("mtp prefill (host bounce wait): ") + cudaGetErrorString(cudaGetLastError());
+                return false;
             }
             for (int64_t off = 0; off < chunk_n; off += max_t_) {
                 const int64_t c = c0 + off;
@@ -3673,7 +3757,6 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                         continue;
                     }
                 }
-                if (!capture_prefill_dev(T, err)) return false;
                 if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                     cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                     cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
@@ -4545,7 +4628,11 @@ bool MtpDrafter::chain_kv_catchup_launch(int T, const int32_t* tokens, int64_t p
 #endif
 
 bool MtpDrafter::chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, int64_t p0, int a0,
-                                   int T1, const int32_t* tok1, int64_t p1, int a1, int n_out, std::string& err) {
+                                   int T1, const int32_t* tok1, int64_t p1, int a1, int n_out, std::string& err
+#ifdef STRATA_Q4_OPT
+                                   , cudaEvent_t wait_ev0, cudaEvent_t wait_ev1
+#endif
+) {
     const OnDevice on_device(device_);
     if (!decode_ready(err) || !d1.decode_ready(err)) return false;
     if ((!mtp_pair_t2_on() && !mtp_pair_t2_coupled_on()) || !can_pair_chain_with(d1) ||
@@ -4692,6 +4779,16 @@ bool MtpDrafter::chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, 
     (void) strata::core::mtp_ring_pre_launch_floor(d1.st_, p1 + lT1, d1.cell_floor_);
 #endif
     std::atomic_thread_fence(std::memory_order_seq_cst);
+#ifdef STRATA_Q4_OPT
+    if (wait_ev0 != nullptr && cudaStreamWaitEvent(cs_, wait_ev0, 0) != cudaSuccess) {
+        err = std::string("mtp pair: wait_ev0 failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (wait_ev1 != nullptr && wait_ev1 != wait_ev0 && cudaStreamWaitEvent(cs_, wait_ev1, 0) != cudaSuccess) {
+        err = std::string("mtp pair: wait_ev1 failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+#endif
     if (p8_fused) {
         const size_t HCN = (size_t) g_->hc * (size_t) g_->n_embd;
         const float* src0 = (src_R_ != nullptr) ? src_R_ : window_R_;
@@ -4989,7 +5086,17 @@ bool MtpDrafter::ensure_pair8_front_buffers(std::string& err) {
         err = "mtp pair8: device staging arena does not fit";
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    if (cudaMemsetAsync(p8_arena_, 0, count.used, cs_) != cudaSuccess ||
+        cudaStreamSynchronize(cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cleanup();
+        err = "mtp pair8: device staging arena zero-init failed";
+        return false;
+    }
+#else
     cudaMemset(p8_arena_, 0, count.used);
+#endif
     Bump real;
     real.base = (uint8_t*) p8_arena_;
     carve(real);
@@ -5291,7 +5398,16 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
         err = "mtp batch: staging buffers do not fit";
         return false;
     }
+#ifdef STRATA_Q4_OPT
+    if (cudaMemsetAsync(bm_arena_, 0, count.used, cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cleanup();
+        err = "mtp batch: staging buffers zero-init failed";
+        return false;
+    }
+#else
     cudaMemset(bm_arena_, 0, count.used);
+#endif
     Bump real;
     real.base = (uint8_t*) bm_arena_;
     carve(real);
@@ -5349,7 +5465,12 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
             err = "mtp batch: sentinel page allocation failed";
             return false;
         }
-        cudaMemset(bm_sentinel_arena_, 0, sc.used);
+        if (cudaMemsetAsync(bm_sentinel_arena_, 0, sc.used, cs_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cleanup();
+            err = "mtp batch: sentinel page zero-init failed";
+            return false;
+        }
         Bump sr;
         sr.base = (uint8_t*) bm_sentinel_arena_;
         carve_sent(sr);
@@ -5361,6 +5482,12 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
         bm_sentinel_qsa_.max_cells = sent_st.max_cells;
         bm_sentinel_qsa_.kv_mode = sent_st.kv_mode;
         bm_indirect_ready_ = true;
+    }
+    if (cs_ != nullptr && cudaStreamSynchronize(cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cleanup();
+        err = "mtp batch: staging zero-init sync failed";
+        return false;
     }
 #endif
     bm_ready_ = true;
@@ -6406,7 +6533,14 @@ bool MtpDrafter::ensure_quad_buffers(std::string& err) {
         err = "mtp quad: device arena allocation failed";
         return false;
     }
-    cudaMemset(q4_quad_arena_, 0, count.used);
+    if (cudaMemsetAsync(q4_quad_arena_, 0, count.used, cs_) != cudaSuccess ||
+        cudaMemsetAsync(d_quad_ctrl_, 0, sizeof(strata::kernels::QuadChainCtrl), cs_) != cudaSuccess ||
+        cudaStreamSynchronize(cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cleanup();
+        err = "mtp quad: device arena zero-init failed";
+        return false;
+    }
     Bump real;
     real.base = (uint8_t*) q4_quad_arena_;
     carve(real);
@@ -6870,7 +7004,8 @@ bool MtpDrafter::capture_quad_chain(int front_tier, int attn_tier, int64_t activ
 bool MtpDrafter::chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d3,
                                    const int T_in[4], const int32_t* const toks[4], const int64_t p_in[4],
                                    const int a_in[4], int n_out, std::string& err,
-                                   const float* group_R, const int* src_row_off) {
+                                   const float* group_R, const int* src_row_off,
+                                   cudaEvent_t wait_ev, const cudaEvent_t* slot_wait_evs) {
     const OnDevice on_device(device_);
     MtpDrafter* ds[4] = {this, &d1, &d2, &d3};
     for (int s = 0; s < 4; ++s) {
@@ -6968,6 +7103,20 @@ bool MtpDrafter::chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d
         (void) strata::core::mtp_ring_pre_launch_floor(ds[s]->st_, p_in[s] + lT[s], ds[s]->cell_floor_);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+
+    if (wait_ev != nullptr) {
+        if (cudaStreamWaitEvent(cs_, wait_ev, 0) != cudaSuccess) {
+            err = std::string("mtp quad: wait_ev failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    } else if (slot_wait_evs != nullptr) {
+        for (int s = 0; s < 4; ++s) {
+            if (slot_wait_evs[s] != nullptr && cudaStreamWaitEvent(cs_, slot_wait_evs[s], 0) != cudaSuccess) {
+                err = std::string("mtp quad: slot wait_ev failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+    }
 
     const bool packed_mode = strata::core::qwen4_group_distributed_mtp_enabled();
     const int rslot = quad_ctrl_ring_idx_;
@@ -7203,7 +7352,13 @@ bool MtpDrafter::ensure_wide_buffers(std::string& err) {
         err = "mtp wide: device arena allocation failed";
         return false;
     }
-    cudaMemset(q4_wide_arena_, 0, count.used);
+    if (cudaMemsetAsync(q4_wide_arena_, 0, count.used, cs_) != cudaSuccess ||
+        cudaStreamSynchronize(cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cleanup();
+        err = "mtp wide: device arena zero-init failed";
+        return false;
+    }
     Bump real;
     real.base = (uint8_t*) q4_wide_arena_;
     carve(real);
@@ -7719,7 +7874,8 @@ bool MtpDrafter::capture_wide_chain(int n_slots, int front_tier, int attn_tier, 
 bool MtpDrafter::chain_wide_launch(MtpDrafter* const* ds, int n_slots,
                                    const int* T_in, const int32_t* const* toks, const int64_t* p_in,
                                    const int* a_in, int n_out, std::string& err,
-                                   const float* group_R, const int* src_row_off) {
+                                   const float* group_R, const int* src_row_off,
+                                   cudaEvent_t wait_ev, const cudaEvent_t* slot_wait_evs) {
     const OnDevice on_device(device_);
     if (!ds || ds[0] != this || n_slots < 5 || n_slots > kMtpWideMaxSlots || !T_in || !toks || !p_in || !a_in) {
         err = "mtp wide: invalid arguments";
@@ -7854,6 +8010,20 @@ bool MtpDrafter::chain_wide_launch(MtpDrafter* const* ds, int n_slots,
     }
     pack_wide_launch_bundle(bundle, n_slots, T_total, T_front_cap, off, lT, slot_views, coupled_active_, src_row_off);
     std::atomic_thread_fence(std::memory_order_seq_cst);
+
+    if (wait_ev != nullptr) {
+        if (cudaStreamWaitEvent(cs_, wait_ev, 0) != cudaSuccess) {
+            err = std::string("mtp wide: wait_ev failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    } else if (slot_wait_evs != nullptr) {
+        for (int s = 0; s < n_slots; ++s) {
+            if (slot_wait_evs[s] != nullptr && cudaStreamWaitEvent(cs_, slot_wait_evs[s], 0) != cudaSuccess) {
+                err = std::string("mtp wide: slot wait_ev failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+    }
 
     if (packed_mode) {
         // Upload the entire packed control bundle (front_meta, step_meta, qsa_table, coupled_desc,

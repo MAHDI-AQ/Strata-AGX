@@ -2782,6 +2782,9 @@ int e4m3_async_dm16_part(bool do_timing, const char* only, bool racecheck_smoke,
                 const std::vector<uint16_t> got_dm16 = run_dm16(false);
                 const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows);
 
+                auto fp16_ordered = [](uint16_t h) -> int32_t {
+                    return (h & 0x8000u) ? -static_cast<int32_t>(h & 0x7fffu) : static_cast<int32_t>(h & 0x7fffu);
+                };
                 double dnum = 0.0, dden = 0.0;
                 int nans = 0, zero_bad = 0, ulp_bad = 0;
                 for (int64_t i = 0; i < rows; ++i) {
@@ -2789,13 +2792,15 @@ int e4m3_async_dm16_part(bool do_timing, const char* only, bool racecheck_smoke,
                     const size_t r = (size_t) slot[(size_t) i];
                     for (int o = 0; o < N; ++o) {
                         const size_t idx = r * (size_t) N + (size_t) o;
-                        const float v16 = ggml_fp16_to_fp32(got_dm16[idx]);
+                        const uint16_t got_u = got_dm16[idx];
+                        const float v16 = ggml_fp16_to_fp32(got_u);
                         const float vf = got_f32[idx];
                         if (!std::isfinite(v16) || !std::isfinite(vf)) { ++nans; continue; }
                         if (tok == zero_tok && v16 != 0.0f) ++zero_bad;
                         const float clamped = std::fmin(std::fmax(vf, -65504.0f), 65504.0f);
-                        const float expect = ggml_fp16_to_fp32(ggml_fp32_to_fp16(clamped));
-                        if (std::fabs(v16 - expect) > 1e-4f * std::fmax(1.0f, std::fabs(expect))) ++ulp_bad;
+                        const uint16_t exp_u = ggml_fp32_to_fp16(clamped);
+                        const int32_t ulp_diff = std::abs(fp16_ordered(got_u) - fp16_ordered(exp_u));
+                        if (ulp_diff > 1) ++ulp_bad;
                         const double diff = (double) v16 - (double) vf;
                         dnum += diff * diff;
                         dden += (double) vf * (double) vf;
@@ -2816,12 +2821,13 @@ int e4m3_async_dm16_part(bool do_timing, const char* only, bool racecheck_smoke,
                     }
                 }
                 const double rel_vs_ref = rden > 0.0 ? std::sqrt(rnum / rden) : std::sqrt(rnum);
-                std::printf("  [PASS] E4M3_ASYNC_DM16 %-18s T=%-4d rel_vs_f32=%.4e rel_vs_ref=%.4e nans=%d zero_bad=%d\n",
-                            pr.name, T, rel_vs_f32, rel_vs_ref, nans, zero_bad);
+                std::printf("  [PASS] E4M3_ASYNC_DM16 %-18s T=%-4d rel_vs_f32=%.4e rel_vs_ref=%.4e nans=%d zero_bad=%d ulp_bad=%d\n",
+                            pr.name, T, rel_vs_f32, rel_vs_ref, nans, zero_bad, ulp_bad);
                 if (nans != 0 || zero_bad != 0 || ulp_bad != 0 || dden == 0.0 || rel_vs_f32 > 1e-3 || rel_vs_ref > 1.2e-1) {
                     throw std::runtime_error(std::string(pr.name) + " T=" + std::to_string(T) +
                                              ": E4M3_ASYNC DM16 parity fail (rel_f32=" + std::to_string(rel_vs_f32) +
-                                             " rel_ref=" + std::to_string(rel_vs_ref) + ")");
+                                             " rel_ref=" + std::to_string(rel_vs_ref) +
+                                             " ulp_bad=" + std::to_string(ulp_bad) + ")");
                 }
                 if (T == 257) {
                     const std::vector<uint16_t> got_batch = run_dm16(true);

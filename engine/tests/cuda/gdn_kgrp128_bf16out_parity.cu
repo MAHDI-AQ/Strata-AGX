@@ -694,6 +694,150 @@ int test_gdn_bf16out_pipeline(cudaStream_t stream) {
         }
     }
 
+    // 4b. T < 256 gate verification: with GDN_BF16OUT=1 + GDN_TC_NP=2, T=65 stays off fused TC (returns false)
+    //     and T=128 runs bit-exact FP32 NP=3 (no Y_F16, no NP=2 drop).
+    {
+        auto set_env_local = [](const char* k, const char* v) {
+#ifdef _WIN32
+            _putenv_s(k, v);
+#else
+            setenv(k, v, 1);
+#endif
+        };
+        set_env_local("STRATA_QWEN4_PF_GDN_FUSE", "1");
+        set_env_local("STRATA_GDN_TC", "1");
+        set_env_local("STRATA_GDN_TC_VEC128", "1");
+        set_env_local("STRATA_GDN_TC_TILES", "4");
+        set_env_local("STRATA_GDN_TC_NP", "2");
+        set_env_local("STRATA_QWEN4_PF_GDN_BF16OUT", "1");
+
+        auto check_fused_t = [&](int64_t T, bool expect_fused, bool expect_bit_exact_fp32_np3) {
+            std::vector<float> h_hist0(static_cast<size_t>(kC * 3));
+            std::vector<float> h_qkv(static_cast<size_t>(T * kC));
+            std::vector<float> h_cw(static_cast<size_t>(kC * 4));
+            std::vector<float> h_st0(static_cast<size_t>(kS * kHV * kS));
+            std::vector<float> h_gate(static_cast<size_t>(T * kHV));
+            std::vector<float> h_beta(static_cast<size_t>(T * kHV));
+            std::vector<float> h_z(static_cast<size_t>(T * kZV));
+            std::vector<float> h_gamma(static_cast<size_t>(kS));
+            for (auto& v : h_hist0) v = ud(rng);
+            for (auto& v : h_qkv) v = ud(rng);
+            for (auto& v : h_cw) v = ud(rng);
+            for (auto& v : h_st0) v = ud(rng) * 0.2f;
+            for (auto& v : h_gate) v = gdist(rng);
+            for (auto& v : h_beta) v = bdist(rng);
+            for (auto& v : h_z) v = ud(rng) * 2.0f;
+            for (auto& v : h_gamma) v = 0.8f + 0.4f * ud(rng);
+
+            GuardedBuf<float> d_hist_r, d_hist_g, d_qkv, d_cw, d_hbuf, d_st_r, d_st_g, d_gate, d_beta, d_z, d_gamma, d_y_r, d_y_g;
+            GuardedBuf<uint16_t> d_y16_r, d_y16_g;
+            d_hist_r.alloc(h_hist0.size()); d_hist_g.alloc(h_hist0.size());
+            d_hist_r.upload(h_hist0); d_hist_g.upload(h_hist0);
+            d_qkv.alloc(h_qkv.size()); d_qkv.upload(h_qkv);
+            d_cw.alloc(h_cw.size()); d_cw.upload(h_cw);
+            d_hbuf.alloc(static_cast<size_t>(T * kC)); d_hbuf.zero();
+            d_st_r.alloc(h_st0.size()); d_st_g.alloc(h_st0.size());
+            d_st_r.upload(h_st0); d_st_g.upload(h_st0);
+            d_gate.alloc(h_gate.size()); d_gate.upload(h_gate);
+            d_beta.alloc(h_beta.size()); d_beta.upload(h_beta);
+            d_z.alloc(h_z.size()); d_z.upload(h_z);
+            d_gamma.alloc(h_gamma.size()); d_gamma.upload(h_gamma);
+            d_y_r.alloc(static_cast<size_t>(T * kZV)); d_y_r.zero();
+            d_y_g.alloc(static_cast<size_t>(T * kZV)); d_y_g.zero();
+            d_y16_r.alloc(static_cast<size_t>(T * kZV)); d_y16_r.zero();
+            d_y16_g.alloc(static_cast<size_t>(T * kZV)); d_y16_g.zero();
+
+            const bool fused = strata::prefill::gdn_conv_recurrence_fused(
+                d_hist_g.ptr, d_qkv.ptr, d_cw.ptr, d_hbuf.ptr, d_st_g.ptr, d_gate.ptr, d_beta.ptr,
+                d_z.ptr, d_gamma.ptr, 1e-6f, 1e-6f, d_y_g.ptr, d_y16_g.ptr, T, stream, kZV,
+                nullptr, 0, 0, false, false);
+            CK(cudaStreamSynchronize(stream));
+            if (fused != expect_fused) {
+                std::fprintf(stderr, "FAIL gdn_conv_recurrence_fused T=%lld: fused=%d expected=%d\n",
+                             (long long) T, int(fused), int(expect_fused));
+                ++bad;
+                return;
+            }
+            if (!expect_fused) {
+                std::printf("  gdn_fused_gate T=%3lld: fused=0 (stays FP32 non-TC) PASS\n", (long long) T);
+                return;
+            }
+            if (expect_bit_exact_fp32_np3) {
+                d_hbuf.zero();
+                if (!strata::prefill::gdn_bf16out_direct_test(
+                        d_hist_r.ptr, d_qkv.ptr, d_cw.ptr, d_hbuf.ptr, d_st_r.ptr, d_gate.ptr, d_beta.ptr,
+                        d_z.ptr, d_gamma.ptr, 1e-6f, 1e-6f, d_y_r.ptr, d_y16_r.ptr, T, kZV, 3, false, false, false, stream)) {
+                    ++bad;
+                    return;
+                }
+                CK(cudaStreamSynchronize(stream));
+                std::vector<float> st_r, st_g, y_r, y_g;
+                std::vector<uint16_t> y16_r, y16_g;
+                d_st_r.download(st_r); d_st_g.download(st_g);
+                d_y_r.download(y_r); d_y_g.download(y_g);
+                d_y16_r.download(y16_r); d_y16_g.download(y16_g);
+                const bool exact = (st_r == st_g && y_r == y_g && y16_r == y16_g);
+                std::printf("  gdn_fused_gate T=%3lld (BF16OUT=1,TC_NP=2): bit_exact_vs_fp32_np3=%d %s\n",
+                            (long long) T, int(exact), exact ? "PASS" : "FAIL");
+                if (!exact) ++bad;
+            }
+        };
+        check_fused_t(65, false, false);
+        check_fused_t(128, true, true);
+    }
+
+    // 4c. Outlier FP16 clamp check at T=257 (|y| > 65504 -> clamped to +-65504, 0 Infs / 0 NaNs)
+    {
+        const int64_t T = 257;
+        std::vector<float> h_hist0(static_cast<size_t>(kC * 3), 0.5f);
+        std::vector<uint16_t> h_qkv_bf16(static_cast<size_t>(T * kC));
+        std::vector<float> h_cw(static_cast<size_t>(kC * 4), 0.5f);
+        std::vector<float> h_st0(static_cast<size_t>(kS * kHV * kS));
+        std::vector<float> h_gate(static_cast<size_t>(T * kHV), -0.01f);
+        std::vector<float> h_beta(static_cast<size_t>(T * kHV), 0.5f);
+        std::vector<uint16_t> h_z_bf16(static_cast<size_t>(T * kZV), f32_to_bf16_rne(1.0f));
+        std::vector<float> h_gamma(static_cast<size_t>(kS), 1.0f);
+        for (size_t i = 0; i < h_qkv_bf16.size(); ++i) h_qkv_bf16[i] = f32_to_bf16_rne(4.0f);
+        for (size_t i = 0; i < h_st0.size(); ++i) h_st0[i] = ((i / kS) & 1) ? -2.0e5f : 2.0e5f;
+
+        GuardedBuf<float> d_hist, d_cw, d_hbuf, d_st, d_gate, d_beta, d_gamma, d_y;
+        GuardedBuf<uint16_t> d_qkv_bf, d_z_bf, d_y16;
+        d_hist.alloc(h_hist0.size()); d_hist.upload(h_hist0);
+        d_qkv_bf.alloc(h_qkv_bf16.size()); d_qkv_bf.upload(h_qkv_bf16);
+        d_cw.alloc(h_cw.size()); d_cw.upload(h_cw);
+        d_hbuf.alloc(static_cast<size_t>(T * kC)); d_hbuf.zero();
+        d_st.alloc(h_st0.size()); d_st.upload(h_st0);
+        d_gate.alloc(h_gate.size()); d_gate.upload(h_gate);
+        d_beta.alloc(h_beta.size()); d_beta.upload(h_beta);
+        d_z_bf.alloc(h_z_bf16.size()); d_z_bf.upload(h_z_bf16);
+        d_gamma.alloc(h_gamma.size()); d_gamma.upload(h_gamma);
+        d_y.alloc(static_cast<size_t>(T * kZV)); d_y.zero();
+        d_y16.alloc(static_cast<size_t>(T * kZV)); d_y16.zero();
+
+        if (!strata::prefill::gdn_bf16out_direct_test(
+                d_hist.ptr, reinterpret_cast<const float*>(d_qkv_bf.ptr), d_cw.ptr, d_hbuf.ptr, d_st.ptr,
+                d_gate.ptr, d_beta.ptr, reinterpret_cast<const float*>(d_z_bf.ptr), d_gamma.ptr, 1e-6f, 1e-6f,
+                d_y.ptr, d_y16.ptr, T, kZV, 2, true, true, true, stream)) {
+            ++bad;
+        } else {
+            CK(cudaStreamSynchronize(stream));
+            std::vector<float> y_raw;
+            d_y.download(y_raw);
+            std::vector<uint16_t> y_f16(static_cast<size_t>(T * kZV));
+            std::memcpy(y_f16.data(), y_raw.data(), y_f16.size() * sizeof(uint16_t));
+            int nonfinite = 0, clamped_hits = 0;
+            for (uint16_t u : y_f16) {
+                const float fv = f16_to_f32(u);
+                if (!std::isfinite(fv)) ++nonfinite;
+                if (u == 0x7bffu || u == 0xfbffu) ++clamped_hits;
+            }
+            const bool ok = (nonfinite == 0 && clamped_hits > 0 && d_y.check_canaries("gdn_clamp_y"));
+            std::printf("  gdn_y_f16_clamp T=257 (outlier 2e5): nonfinite=%d clamped_65504=%d %s\n",
+                        nonfinite, clamped_hits, ok ? "PASS" : "FAIL");
+            if (!ok) ++bad;
+        }
+    }
+
     // Quick cold-L2-free steady-state microbench at T=2048 (single GDN chunk)
     {
         const int64_t T = 2048;

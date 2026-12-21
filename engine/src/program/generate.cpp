@@ -27240,19 +27240,18 @@ int main(int argc, char** argv) {
                                 else if (a_max < 0.50f) wide_n_out = std::min(2, eff_pm_nout);
                             }
                         }
-                        bool wait_ok = true;
                         int src_off_w[strata::core::MtpDrafter::kMtpWideMaxSlots] = {};
+                        cudaEvent_t wait_evs_w[strata::core::MtpDrafter::kMtpWideMaxSlots] = {};
                         if (use_grp_buf) {
-                            wait_ok = cudaStreamWaitEvent(dw[0]->stream(), grp_ev, 0) == cudaSuccess;
                             for (int s = 0; s < n_wide; ++s) src_off_w[s] = bw[s]->f;
                         } else {
-                            for (int s = 0; s < n_wide && wait_ok; ++s)
-                                wait_ok = cudaStreamWaitEvent(dw[0]->stream(), pm_copied[(size_t) bw[s]->b], 0) == cudaSuccess;
+                            for (int s = 0; s < n_wide; ++s) wait_evs_w[s] = pm_copied[(size_t) bw[s]->b];
                         }
-                        if (!wait_ok ||
-                            !dw[0]->chain_wide_launch(dw, n_wide, T_in, toks_w, p_in, a_in, wide_n_out, err,
+                        if (!dw[0]->chain_wide_launch(dw, n_wide, T_in, toks_w, p_in, a_in, wide_n_out, err,
                                                       use_grp_buf ? grp_R_ptr : nullptr,
-                                                      use_grp_buf ? src_off_w : nullptr)) {
+                                                      use_grp_buf ? src_off_w : nullptr,
+                                                      use_grp_buf ? grp_ev : nullptr,
+                                                      use_grp_buf ? nullptr : wait_evs_w)) {
                             serve_printf("ERR batch MTP wide (%d slots): %s\n", n_wide,
                                          err.empty() ? "the wide proposal chain did not start" : err.c_str());
                             return false;
@@ -27320,19 +27319,18 @@ int main(int argc, char** argv) {
                                 else if (a_max < 0.50f) quad_n_out = std::min(2, eff_pm_nout);
                             }
                         }
-                        bool wait_ok = true;
                         int src_off_q[4] = {};
+                        cudaEvent_t wait_evs_q[4] = {};
                         if (use_grp_buf) {
-                            wait_ok = cudaStreamWaitEvent(dq[0]->stream(), grp_ev, 0) == cudaSuccess;
                             for (int s = 0; s < 4; ++s) src_off_q[s] = bq[s]->f;
                         } else {
-                            for (int s = 0; s < 4 && wait_ok; ++s)
-                                wait_ok = cudaStreamWaitEvent(dq[0]->stream(), pm_copied[(size_t) bq[s]->b], 0) == cudaSuccess;
+                            for (int s = 0; s < 4; ++s) wait_evs_q[s] = pm_copied[(size_t) bq[s]->b];
                         }
-                        if (!wait_ok ||
-                            !dq[0]->chain_quad_launch(*dq[1], *dq[2], *dq[3], T_in, toks_q, p_in, a_in, quad_n_out, err,
+                        if (!dq[0]->chain_quad_launch(*dq[1], *dq[2], *dq[3], T_in, toks_q, p_in, a_in, quad_n_out, err,
                                                       use_grp_buf ? grp_R_ptr : nullptr,
-                                                      use_grp_buf ? src_off_q : nullptr)) {
+                                                      use_grp_buf ? src_off_q : nullptr,
+                                                      use_grp_buf ? grp_ev : nullptr,
+                                                      use_grp_buf ? nullptr : wait_evs_q)) {
                             serve_printf("ERR batch MTP quad slots %d+%d+%d+%d: %s\n",
                                          bq[0]->b, bq[1]->b, bq[2]->b, bq[3]->b,
                                          err.empty() ? "the quad proposal chain did not start" : err.c_str());
@@ -27406,18 +27404,15 @@ int main(int argc, char** argv) {
                     }
 #endif
 #ifdef STRATA_Q4_OPT
-                    bool pair_wait_ok = false;
                     if (use_grp_buf) {
-                        pair_wait_ok = cudaStreamWaitEvent(d0.stream(), grp_ev, 0) == cudaSuccess;
                         d0.set_source_R(grp_R_ptr + (size_t) blk0.f * stride);
                         d1.set_source_R(grp_R_ptr + (size_t) blk1.f * stride);
-                    } else {
-                        pair_wait_ok = cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk0.b], 0) == cudaSuccess &&
-                                       cudaStreamWaitEvent(d0.stream(), pm_copied[(size_t) blk1.b], 0) == cudaSuccess;
                     }
-                    const bool pair_ok = pair_wait_ok &&
+                    const bool pair_ok =
                         d0.chain_pair_launch(d1, blk0.n, toks0, G.pos[blk0.f], blk0.keep - 1,
-                                             blk1.n, toks1, G.pos[blk1.f], blk1.keep - 1, pair_n_out, err);
+                                             blk1.n, toks1, G.pos[blk1.f], blk1.keep - 1, pair_n_out, err,
+                                             use_grp_buf ? grp_ev : pm_copied[(size_t) blk0.b],
+                                             use_grp_buf ? nullptr : pm_copied[(size_t) blk1.b]);
                     if (use_grp_buf) {
                         d0.set_source_R(nullptr);
                         d1.set_source_R(nullptr);

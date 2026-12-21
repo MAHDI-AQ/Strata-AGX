@@ -281,7 +281,11 @@ public:
                st_.kv_hybrid == d1.st_.kv_hybrid;
     }
     bool chain_pair_launch(MtpDrafter& d1, int T0, const int32_t* tok0, int64_t p0, int a0,
-                           int T1, const int32_t* tok1, int64_t p1, int a1, int n_out, std::string& err);
+                           int T1, const int32_t* tok1, int64_t p1, int a1, int n_out, std::string& err
+#ifdef STRATA_Q4_OPT
+                           , cudaEvent_t wait_ev0 = nullptr, cudaEvent_t wait_ev1 = nullptr
+#endif
+    );
 #ifdef STRATA_Q4_OPT
     /// STRATA_QWEN4_MTP_QUAD_FAST=1: 1x 4-slot quad-chain replacing 2x 2-slot pair-chains on the same GPU.
     bool can_quad_chain_with(const MtpDrafter& d1, const MtpDrafter& d2, const MtpDrafter& d3) const {
@@ -292,7 +296,9 @@ public:
     bool chain_quad_launch(MtpDrafter& d1, MtpDrafter& d2, MtpDrafter& d3,
                            const int T_in[4], const int32_t* const toks[4], const int64_t p_in[4],
                            const int a_in[4], int n_out, std::string& err,
-                           const float* group_R = nullptr, const int* src_row_off = nullptr);
+                           const float* group_R = nullptr, const int* src_row_off = nullptr,
+                           cudaEvent_t wait_ev = nullptr,
+                           const cudaEvent_t* slot_wait_evs = nullptr);
     /// STRATA_MTP_CHAIN_WIDE=1: single-pass 5..8-slot wide MTP chain (sum_lT <= kFusedGrWideT, up to 16 on WT16).
     static constexpr int kMtpWideMaxSlots = 8;
     static constexpr int kMtpWideMaxFrontT = 16;
@@ -313,7 +319,9 @@ public:
     bool chain_wide_launch(MtpDrafter* const* ds, int n_slots,
                            const int* T_in, const int32_t* const* toks, const int64_t* p_in,
                            const int* a_in, int n_out, std::string& err,
-                           const float* group_R = nullptr, const int* src_row_off = nullptr);
+                           const float* group_R = nullptr, const int* src_row_off = nullptr,
+                           cudaEvent_t wait_ev = nullptr,
+                           const cudaEvent_t* slot_wait_evs = nullptr);
 #endif
     /// More outputs of the last chain, up to `n_out` in all: its next steps queued behind the ones already launched (a
     /// step is a graph of its own and every step's cell was staged by chain_launch), each with its event.  The chain
@@ -374,6 +382,13 @@ public:
                 return false;
             }
             chain_poll_ev_ = nullptr;
+        }
+        if (bounce_d2h_stream_ != nullptr && bounce_d2h_dev_ >= 0) {
+            const OnDevice on_src(bounce_d2h_dev_);
+            if (cudaStreamSynchronize(bounce_d2h_stream_) != cudaSuccess) {
+                err = "mtp: host bounce D2H stream sync failed";
+                return false;
+            }
         }
 #endif
         if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
@@ -801,6 +816,13 @@ private:
     void* bm_sentinel_arena_ = nullptr;
     strata::kernels::SlotQsaPtrs bm_sentinel_qsa_{};
     bool bm_indirect_ready_ = false;
+    // Persistent cross-device prefill host-bounce staging (eliminates live cudaHostAlloc/cudaFreeHost VA unmaps
+    // and legacy stream-0 D2H stalls during concurrent BADMIT under STRATA_GROUP_DISTRIBUTED_MTP=1).
+    float* h_bounce_pin_ = nullptr;
+    size_t h_bounce_pin_bytes_ = 0;
+    int bounce_d2h_dev_ = -1;
+    cudaStream_t bounce_d2h_stream_ = nullptr;
+    cudaEvent_t bounce_d2h_ev_ = nullptr;
 #endif
 };
 

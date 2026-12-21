@@ -9540,12 +9540,14 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
     const cudaStream_t cs = (cudaStream_t) stream;
     static const bool tc_fuse = [] { const char* v = std::getenv("STRATA_GDN_TC_FUSE"); return v == nullptr || std::atoi(v) != 0; }();
     static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
+    const int eff_np = (T >= 256) ? tc_np : 3;
+    const bool gdn_bf16out_t = (T >= 256) && strata::core::qwen4_pf_gdn_bf16out_enabled();
     const int tcl = gdn_tc_tiles();
     const GdnTcNorm tcn = {z, gamma, eps, y16, ld16};
-    const GdnTcNorm* tcnp = (!z_bf16 && !qkv_bf16 && !strata::core::qwen4_pf_gdn_bf16out_enabled() &&
+    const GdnTcNorm* tcnp = (!z_bf16 && !qkv_bf16 && !gdn_bf16out_t &&
                              z != nullptr && gamma != nullptr && y16 != nullptr && tc_fuse && tcl == 1) ? &tcn : nullptr;
     const GdnTcConv tcc = {history, qkv, conv_w, l2eps, qkv_bf16};
-    const bool want_y_f16 = strata::core::qwen4_pf_gdn_bf16out_enabled() && tcnp == nullptr &&
+    const bool want_y_f16 = gdn_bf16out_t && tcnp == nullptr &&
                             z != nullptr && gamma != nullptr && y16 != nullptr;
     // 1. V-only conv4 + SiLU (value heads into hbuf; Q/K skipped)
     const unsigned gy = (unsigned) ((T + 4 * CONVW_V_TOK - 1) / (4 * CONVW_V_TOK));
@@ -9554,11 +9556,11 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
     // 2. Fused Q/K conv+L2+prep + TC scan (reads history before hist update below)
     bool normed = false;
     bool y_is_f16 = false;
-    cudaError_t e = (!want_y_f16 && tc_np == 3 && tcl == 1)
+    cudaError_t e = (!want_y_f16 && eff_np == 3 && tcl == 1)
         ? gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, false, 3, nullptr, 1, &tcc, false, &y_is_f16)
         : cudaErrorNotSupported;
     if (e != cudaSuccess) {
-        e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, true, tc_np, tcnp, tcl, &tcc, want_y_f16, &y_is_f16);
+        e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, true, eff_np, tcnp, tcl, &tcc, want_y_f16, &y_is_f16);
         if (e != cudaSuccess) return false;
         normed = (tcnp != nullptr);
     }
