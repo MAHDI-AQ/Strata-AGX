@@ -565,6 +565,7 @@ def build_tier_execution_plan(
                     for v_fn, v_sub, _ in _vision_frontier_specs:
                         tier3_tasks.append((v_fn, f"tier3_{v_sub}"))
             for task_fn, subdir in tier3_tasks:
+                t3_max_tokens = 8192 if task_fn == "agx_tier3_locodiff_task" else 4096
                 commands.append(
                     build_inspect_docker_command(
                         task_target=f"terminal/benchmarks/eval_harness/inspect_tasks.py@{task_fn}",
@@ -573,6 +574,7 @@ def build_tier_execution_plan(
                         cache_dir=resolved_cache,
                         log_dir=work_dir / subdir,
                         max_connections=2,
+                        max_tokens=t3_max_tokens,
                         context_tokens=400000,
                         limit=limit,
                         ca_cert_path=ca_cert_path,
@@ -1338,7 +1340,7 @@ def build_profile_execution_plan(
         )
         _add_inspect(
             "coding", "locodiff", "agx_tier3_locodiff_task", "abanteai/locodiff-bench",
-            epochs=1, temperature=0.0, max_tokens=4096, max_connections=2, timeout_s=300,
+            epochs=1, temperature=0.0, max_tokens=8192, max_connections=2, timeout_s=300,
             context_tokens=256000, default_limit=60,
         )
         # Category 5: Agentic / Tool Use (BFCL schema + multiturn + Hermes recovery n=120 + Harbor TB2)

@@ -33,6 +33,7 @@ from benchmarks.eval_harness.inspect_tasks import (
     resolve_gateway_ca_cert,
     run_docker_command_bounded,
 )
+from benchmarks.eval_harness.token_telemetry import extract_from_harbor_trial
 from benchmarks.serving_eval.agx_stateful_goodput_sweep import validate_gateway_base_url
 
 DEFAULT_OFFBOX_IMAGE = "mf-agx-eval-offbox:py312"
@@ -139,8 +140,17 @@ def build_harbor_docker_command(
     return cmd
 
 
-def parse_harbor_job_results(job_dir: Path) -> list[dict[str, Any]]:
-    """Parse Harbor trial `result.json` trajectories into paired deterministic `pass@1` & wall-time rows."""
+def parse_harbor_job_results(
+    job_dir: Path,
+    *,
+    include_telemetry: bool = False,
+) -> list[dict[str, Any]]:
+    """Parse Harbor trial `result.json` trajectories into paired deterministic `pass@1` & wall-time rows.
+
+    When `include_telemetry=True`, includes the full 9-field canonical token telemetry contract
+    (`prompt_tokens`, `cached_tokens`, `completion_tokens`, `reasoning_tokens`, `visible_tokens`,
+    `finish_reason`, `truncated`, `wall_ms`, `episodes`).
+    """
     result_files = sorted(job_dir.rglob("result.json"))
     if not result_files:
         raise FileNotFoundError(f"No Harbor trial result.json files found under {job_dir}")
@@ -181,14 +191,45 @@ def parse_harbor_job_results(job_dir: Path) -> list[dict[str, Any]]:
                 wall_s = 1.0
         else:
             wall_s = 1.0
-        parsed.append({
+        eff_wall_s = max(1e-3, wall_s)
+        row: dict[str, Any] = {
             "task_id": task_id,
             "passed": passed,
-            "wall_s": max(1e-3, wall_s),
-        })
+            "wall_s": eff_wall_s,
+        }
+        if include_telemetry:
+            traj_data: Mapping[str, Any] | None = None
+            traj_path = rf.parent / "agent" / "trajectory.json"
+            if traj_path.is_file():
+                try:
+                    loaded_traj = json.loads(traj_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_traj, Mapping):
+                        traj_data = loaded_traj
+                except Exception:
+                    traj_data = None
+            tel = extract_from_harbor_trial(data, trajectory_data=traj_data, suite=job_dir.name)
+            row.update(
+                {
+                    "prompt_tokens": tel.prompt_tokens,
+                    "cached_tokens": tel.cached_tokens,
+                    "completion_tokens": tel.completion_tokens,
+                    "reasoning_tokens": tel.reasoning_tokens,
+                    "visible_tokens": tel.visible_tokens,
+                    "finish_reason": tel.finish_reason,
+                    "truncated": tel.truncated,
+                    "wall_ms": round(eff_wall_s * 1000.0, 3) if tel.wall_ms <= 0.0 else tel.wall_ms,
+                    "episodes": tel.episodes,
+                }
+            )
+        parsed.append(row)
     if not parsed:
         raise ValueError(f"Harbor job directory {job_dir} contained zero valid trial results")
     return parsed
+
+
+def parse_harbor_job_results_with_telemetry(job_dir: Path) -> list[dict[str, Any]]:
+    """Parse Harbor trial `result.json` (+ sibling `agent/trajectory.json`) with full token telemetry."""
+    return parse_harbor_job_results(job_dir, include_telemetry=True)
 
 
 def run_harbor_suite(
@@ -281,6 +322,30 @@ HARBOR_SUITE_SPECS: dict[str, dict[str, Any]] = {
         "attempt_timeout_s": 300,
         "max_tokens": 4096,
         "wave": "3B",
+    },
+    "swe_bench_verified_full": {
+        "dataset_or_path": "princeton-nlp/SWE-bench_Verified",
+        "n_tasks": 500,
+        "concurrency": 4,
+        "timeout_s": 300,
+        "attempt_timeout_s": 600,
+        "max_tokens": 8192,
+    },
+    "swe_bench_live": {
+        "dataset_or_path": "SWE-bench-Live/SWE-bench-Live",
+        "n_tasks": 50,
+        "concurrency": 4,
+        "timeout_s": 300,
+        "attempt_timeout_s": 600,
+        "max_tokens": 8192,
+    },
+    "swe_bench_live_full": {
+        "dataset_or_path": "SWE-bench-Live/SWE-bench-Live",
+        "n_tasks": 300,
+        "concurrency": 4,
+        "timeout_s": 300,
+        "attempt_timeout_s": 600,
+        "max_tokens": 8192,
     },
 }
 

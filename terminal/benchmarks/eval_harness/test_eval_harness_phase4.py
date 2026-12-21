@@ -39,16 +39,29 @@ class TestEvalHarnessPhase4(unittest.TestCase):
     def test_load_aime2025_samples_offline_cache(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cache = Path(td)
-            ds_dir = cache / "math-ai__aime25"
+            manifest = json.loads(MANIFEST_LOCK_PATH.read_text(encoding="utf-8"))
+            entry = manifest["datasets"]["math-ai/aime25"]
+            rev = entry["revision"]
+            ds_dir = cache / "math-ai___aime25" / rev
             ds_dir.mkdir(parents=True, exist_ok=True)
+            (ds_dir / "manifest_pin.json").write_text(
+                json.dumps(
+                    {
+                        "repo_id": entry["repo_id"],
+                        "revision": rev,
+                        "source_type": entry["source_type"],
+                    }
+                ),
+                encoding="utf-8",
+            )
             (ds_dir / "test.jsonl").write_text(
                 json.dumps({"id": "0", "problem": "What is 2+2?", "answer": 4}) + "\n",
                 encoding="utf-8",
             )
             rows = load_aime2025_samples(cache_root=cache)
-            self.assertIn(len(rows), (1, 30))
+            self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["task_id"], "aime2025_0")
-            self.assertIn(rows[0]["answer"], ("4", "70"))
+            self.assertEqual(rows[0]["answer"], "4")
             self.assertIn("\\boxed{", rows[0]["prompt"])
 
 

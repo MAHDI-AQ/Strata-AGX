@@ -38,7 +38,9 @@ from benchmarks.eval_harness.dataset_loader import (
     load_gpqa_diamond_samples,
     load_ifeval_samples,
     load_livecodebench_samples,
+    load_livecodebench_fresh_samples,
     load_aime2025_samples,
+    load_aime2026_samples,
     load_hmmt_feb_2025_samples,
     load_math500_samples,
     load_mbppplus_samples,
@@ -1159,7 +1161,7 @@ def agx_tier3_ruler_task(cache_dir: str | None = None, limit: int | None = None)
 
 
 @task
-def agx_tier3_locodiff_task(cache_dir: str | None = None) -> Task:
+def agx_tier3_locodiff_task(cache_dir: str | None = None, max_tokens: int = 8192) -> Task:
     """Inspect AI Tier 3 Multi-File Git History Reconstruction (`AbanteAI/LoCoDiff-bench`) Task."""
     root = Path(cache_dir) if cache_dir else None
     loco_rows = load_pinned_task_rows("abanteai/locodiff-bench", cache_root=root)
@@ -1174,9 +1176,9 @@ def agx_tier3_locodiff_task(cache_dir: str | None = None) -> Task:
     ]
     return Task(
         dataset=MemoryDataset(samples, name="tier3_locodiff_bench"),
-        solver=[generate()],
+        solver=[generate(max_tokens=int(max_tokens))],
         scorer=deterministic_locodiff_scorer(),
-        metadata={"tier": 3, "pillar": 2, "dataset": "abanteai/locodiff-bench"},
+        metadata={"tier": 3, "pillar": 2, "dataset": "abanteai/locodiff-bench", "max_tokens": int(max_tokens)},
     )
 
 
@@ -2133,6 +2135,112 @@ def agx_aime2025_task(cache_dir: str | None = None) -> Task:
 
 
 @task
+def agx_aime2026_task(cache_dir: str | None = None, dataset_key: str = "math-ai/aime26", max_tokens: int = 16384) -> Task:
+    """AIME 2026 (`math-ai/aime26` or `matharena/aime_2026`, n=30) post-cutoff olympiad math task."""
+    root = Path(cache_dir) if cache_dir else None
+    rows = load_aime2026_samples(cache_root=root, dataset_key=dataset_key)
+    samples = [
+        Sample(
+            id=r["task_id"],
+            input=r["prompt"],
+            target=r["answer"],
+        )
+        for r in rows
+    ]
+    return Task(
+        dataset=MemoryDataset(samples, name="agx_aime2026"),
+        solver=[generate(max_tokens=int(max_tokens))],
+        scorer=deterministic_math500_scorer(),
+        metadata={"tier": 2, "pillar": 3, "dataset": dataset_key, "max_tokens": int(max_tokens)},
+    )
+
+
+@task
+def agx_livecodebench_fresh_task(
+    cache_dir: str | None = None,
+    max_tokens: int = 16384,
+    min_contest_date: str = "2025-05-01",
+    limit: int | None = None,
+) -> Task:
+    """Post-cutoff LiveCodeBench competitive programming split (`contest_date >= min_contest_date`)."""
+    root = Path(cache_dir) if cache_dir else None
+    rows = load_livecodebench_fresh_samples(
+        cache_root=root,
+        min_contest_date=min_contest_date,
+        limit=limit,
+    )
+    samples = [
+        Sample(
+            id=r["task_id"],
+            input=f"{str(r['prompt']).strip()}\n\nRespond ONLY with a complete Python 3 solution inside a ```python ... ``` code block reading from sys.stdin (no prose).",
+            target="lcb_pass_all",
+            metadata={
+                "test_cases": r["test_cases"],
+                "contest_date": r.get("contest_date", ""),
+                "platform": r.get("platform", ""),
+                "difficulty": r.get("difficulty", ""),
+            },
+        )
+        for r in rows
+    ]
+    return Task(
+        dataset=MemoryDataset(samples, name="agx_livecodebench_fresh"),
+        solver=[
+            system_message(
+                "Respond ONLY with a complete Python 3 solution inside a ```python ... ``` code block reading from sys.stdin (no prose)."
+            ),
+            generate(max_tokens=int(max_tokens)),
+        ],
+        scorer=deterministic_livecodebench_scorer(),
+        metadata={
+            "tier": 2,
+            "pillar": 4,
+            "dataset": "livecodebench/code_generation_lite",
+            "min_contest_date": min_contest_date,
+            "max_tokens": int(max_tokens),
+        },
+    )
+
+
+@task
+def agx_aider_polyglot_full_task(cache_dir: str | None = None, limit: int = 225, max_tokens: int = 8192) -> Task:
+    """Full 6-language Aider Polyglot suite (`python, cpp, go, java, javascript, rust`, up to 225 tasks)."""
+    langs = ("python", "cpp", "go", "java", "javascript", "rust")
+    rows = load_polyglot_exec_samples(
+        cache_root=Path(cache_dir) if cache_dir else None,
+        limit=limit,
+        languages=langs,
+    )
+    samples = [
+        Sample(
+            id=str(r["task_id"]),
+            input=str(r["prompt"]),
+            target="polyglot_pass",
+            metadata={
+                "language": r["language"],
+                "slug": r.get("slug", ""),
+                "exercise_dir": r.get("exercise_dir", ""),
+                "stub_files": r.get("stub_files", []),
+                "test_files": r.get("test_files", []),
+            },
+        )
+        for r in rows
+    ]
+    return Task(
+        dataset=MemoryDataset(samples, name="agx_aider_polyglot_full"),
+        solver=[generate(max_tokens=int(max_tokens))],
+        scorer=deterministic_polyglot_exec_scorer(),
+        metadata={
+            "tier": 2,
+            "dataset": "aider-ai/polyglot-benchmark",
+            "languages": list(langs),
+            "max_tokens": int(max_tokens),
+            "sandbox_network_none": True,
+        },
+    )
+
+
+@task
 def agx_hmmt2025_task(cache_dir: str | None = None) -> Task:
     """HMMT Feb 2025 (`MathArena/hmmt_feb_2025`, n=30) zero-LLM-judge math task (`math-verify` + `sympy`)."""
     root = Path(cache_dir) if cache_dir else None
@@ -2851,4 +2959,118 @@ TRACK4_SUITE_SPECS: dict[str, dict[str, Any]] = {
     "ocrbench_v2": {"task_fn": "agx_vision_ocrbench_v2_task", "dataset": "ling99/ocrbench-v2", "wave": "3B", "tier": 3, "track": "vision", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 32768},
     "hallusionbench": {"task_fn": "agx_vision_hallusionbench_task", "dataset": "lmms-lab/hallusionbench", "wave": "3B", "tier": 3, "track": "vision", "epochs": 1, "temperature": 0.0, "max_tokens": 2048, "max_connections": 4, "timeout_s": 180, "context_tokens": 32768},
     "mm_niah": {"task_fn": "agx_vision_mm_niah_task", "dataset": "opengvlab/mm-niah", "wave": "3B", "tier": 3, "track": "vision", "epochs": 1, "temperature": 0.0, "max_tokens": 1024, "max_connections": 2, "timeout_s": 240, "context_tokens": 131072},
+    "locodiff": {"task_fn": "agx_tier3_locodiff_task", "dataset": "abanteai/locodiff-bench", "wave": "3A", "tier": 3, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 8192, "max_connections": 2, "timeout_s": 300, "context_tokens": 256000, "default_limit": 60},
+    "aime2026": {"task_fn": "agx_aime2026_task", "dataset": "math-ai/aime26", "wave": "3B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 16384, "max_connections": 8, "timeout_s": 300, "context_tokens": 32768},
+    "livecodebench_fresh": {"task_fn": "agx_livecodebench_fresh_task", "dataset": "livecodebench/code_generation_lite", "wave": "3B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 16384, "max_connections": 8, "timeout_s": 300, "context_tokens": 32768, "default_limit": 200},
+    "aider_polyglot_full": {"task_fn": "agx_aider_polyglot_full_task", "dataset": "aider-ai/polyglot-benchmark", "wave": "3B", "tier": 2, "track": "text", "epochs": 1, "temperature": 0.0, "max_tokens": 8192, "max_connections": 4, "timeout_s": 240, "context_tokens": 32768, "default_limit": 225},
+}
+
+FRONTIER_2026_SUITE_SPECS: dict[str, dict[str, Any]] = {
+    "terminal_bench_2_full": {
+        "runner": "harbor",
+        "harbor_suite": "terminal_bench_2_full",
+        "dataset": "terminal-bench@2.0",
+        "n_tasks": 89,
+        "max_tokens": 8192,
+        "concurrency": 4,
+        "timeout_s": 300,
+        "attempt_timeout_s": 600,
+    },
+    "swe_bench_verified": {
+        "runner": "harbor",
+        "harbor_suite": "swe_bench_verified",
+        "dataset": "princeton-nlp/SWE-bench_Verified",
+        "n_tasks": 50,
+        "max_tokens": 8192,
+        "concurrency": 4,
+        "timeout_s": 300,
+        "attempt_timeout_s": 600,
+    },
+    "swe_bench_live": {
+        "runner": "harbor",
+        "harbor_suite": "swe_bench_live",
+        "dataset": "SWE-bench-Live/SWE-bench-Live",
+        "n_tasks": 50,
+        "max_tokens": 8192,
+        "concurrency": 4,
+        "timeout_s": 300,
+        "attempt_timeout_s": 600,
+    },
+    "hle": {
+        "runner": "inspect",
+        "task_target": "terminal/benchmarks/eval_harness/inspect_tasks.py@agx_hle_task",
+        "dataset": "cais/hle",
+        "default_limit": 250,
+        "max_tokens": 8192,
+        "epochs": 1,
+        "temperature": 0.0,
+        "max_connections": 6,
+        "timeout_s": 240,
+        "context_tokens": 32768,
+        "gated": True,
+    },
+    "aime2026": {
+        "runner": "inspect",
+        "task_target": "terminal/benchmarks/eval_harness/inspect_tasks.py@agx_aime2026_task",
+        "dataset": "math-ai/aime26",
+        "default_limit": 30,
+        "max_tokens": 16384,
+        "epochs": 1,
+        "temperature": 0.0,
+        "max_connections": 8,
+        "timeout_s": 300,
+        "context_tokens": 32768,
+    },
+    "tau2_bench": {
+        "runner": "inspect",
+        "builtin_targets": (
+            "inspect_evals/tau2_airline",
+            "inspect_evals/tau2_retail",
+            "inspect_evals/tau2_telecom",
+        ),
+        "dataset": "sierra-research/tau2-bench",
+        "default_limit": 20,
+        "max_tokens": 4096,
+        "epochs": 4,
+        "temperature": 0.6,
+        "max_connections": 4,
+        "timeout_s": 180,
+        "context_tokens": 65536,
+    },
+    "livecodebench_fresh": {
+        "runner": "inspect",
+        "task_target": "terminal/benchmarks/eval_harness/inspect_tasks.py@agx_livecodebench_fresh_task",
+        "dataset": "livecodebench/code_generation_lite",
+        "default_limit": 200,
+        "max_tokens": 16384,
+        "epochs": 1,
+        "temperature": 0.0,
+        "max_connections": 8,
+        "timeout_s": 300,
+        "context_tokens": 32768,
+    },
+    "aider_polyglot_full": {
+        "runner": "inspect",
+        "task_target": "terminal/benchmarks/eval_harness/inspect_tasks.py@agx_aider_polyglot_full_task",
+        "dataset": "aider-ai/polyglot-benchmark",
+        "default_limit": 225,
+        "max_tokens": 8192,
+        "epochs": 1,
+        "temperature": 0.0,
+        "max_connections": 4,
+        "timeout_s": 240,
+        "context_tokens": 32768,
+    },
+    "locodiff": {
+        "runner": "inspect",
+        "task_target": "terminal/benchmarks/eval_harness/inspect_tasks.py@agx_tier3_locodiff_task",
+        "dataset": "abanteai/locodiff-bench",
+        "default_limit": 60,
+        "max_tokens": 8192,
+        "epochs": 1,
+        "temperature": 0.0,
+        "max_connections": 2,
+        "timeout_s": 300,
+        "context_tokens": 256000,
+    },
 }

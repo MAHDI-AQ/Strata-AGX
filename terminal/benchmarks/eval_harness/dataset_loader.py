@@ -734,6 +734,56 @@ def load_aime2025_samples(
     ]
 
 
+def load_aime2026_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    dataset_key: str = "math-ai/aime26",
+) -> list[dict[str, Any]]:
+    """Load pinned AIME 2026 (`math-ai/aime26` or `matharena/aime_2026`) olympiad math rows."""
+    rows = load_pinned_task_rows(dataset_key, cache_root=cache_root, manifest_path=manifest_path)
+    out: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        pid = r.get("id")
+        if pid is None:
+            pid = r.get("problem_idx", idx)
+        out.append(
+            {
+                "task_id": f"aime2026_{pid}",
+                "prompt": f"{str(r['problem']).strip()}\n\nPut your final answer inside \\boxed{{...}}.",
+                "answer": str(r["answer"]).strip(),
+            }
+        )
+    return out
+
+
+def load_swebench_live_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Load pinned `SWE-bench-Live/SWE-bench-Live` metadata rows for Harbor/Inspect execution."""
+    rows = load_pinned_task_rows(
+        "swe-bench-live/swe-bench-live",
+        cache_root=cache_root,
+        manifest_path=manifest_path,
+        max_rows=limit,
+    )
+    return [
+        {
+            "task_id": str(r["instance_id"]),
+            "repo": str(r["repo"]),
+            "problem_statement": str(r["problem_statement"]),
+            "test_patch": str(r["test_patch"]),
+            "created_at": str(r.get("created_at") or ""),
+            "docker_image": str(r.get("docker_image") or ""),
+            "difficulty": str(r.get("difficulty") or ""),
+        }
+        for r in rows
+    ]
+
+
 def load_hmmt_feb_2025_samples(
     *,
     cache_root: Path | None = None,
@@ -852,10 +902,37 @@ def load_livecodebench_samples(
             "task_id": str(r["question_id"]),
             "prompt": prompt,
             "test_cases": cases,
+            "contest_date": str(r.get("contest_date") or ""),
+            "platform": str(r.get("platform") or ""),
+            "difficulty": str(r.get("difficulty") or ""),
         })
     if not out:
         raise ValueError("LiveCodeBench yielded 0 rows with non-empty public_test_cases")
     return out
+
+
+def load_livecodebench_fresh_samples(
+    *,
+    cache_root: Path | None = None,
+    manifest_path: Path = MANIFEST_LOCK_PATH,
+    min_contest_date: str = "2025-05-01",
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Load strictly post-cutoff LiveCodeBench rows (`contest_date >= min_contest_date`)."""
+    all_rows = load_livecodebench_samples(cache_root=cache_root, manifest_path=manifest_path)
+    cutoff = (min_contest_date or "").strip()
+    fresh = [
+        r for r in all_rows
+        if r.get("contest_date") and str(r["contest_date"])[:10] >= cutoff[:10]
+    ]
+    if not fresh:
+        raise ValueError(
+            f"LiveCodeBench fresh split yielded 0 rows with contest_date >= {cutoff!r} "
+            f"(checked {len(all_rows)} rows)"
+        )
+    if limit is not None and int(limit) > 0:
+        fresh = fresh[: int(limit)]
+    return fresh
 
 
 
@@ -2075,13 +2152,16 @@ def load_polyglot_exec_samples(
     cache_root: Path | None = None,
     manifest_path: Path = MANIFEST_LOCK_PATH,
     limit: int = 60,
+    languages: tuple[str, ...] = ("python", "cpp"),
 ) -> list[dict[str, Any]]:
-    """Load Aider Polyglot Python + C++ exercises from offline repo (34 py + 26 cpp = 60)."""
+    """Load Aider Polyglot exercises from offline repo (default py+cpp=60; full 6-lang=225)."""
     root = Path(cache_root) if cache_root else Path(os.environ.get("AGX_DATASET_CACHE_DIR", "~/.cache/strata-eval")).expanduser()
     repo_dir = root / "repos" / "polyglot-benchmark"
+    lang_order = tuple(str(lg).lower() for lg in languages)
+    lang_set = set(lang_order)
     out: list[dict[str, Any]] = []
     if repo_dir.is_dir():
-        for lang in ("python", "cpp"):
+        for lang in lang_order:
             practice_dir = repo_dir / lang / "exercises" / "practice"
             if not practice_dir.is_dir():
                 continue
@@ -2096,13 +2176,27 @@ def load_polyglot_exec_samples(
                 if lang == "python":
                     stubs = [p for p in sorted(ex_dir.glob("*.py")) if not p.name.endswith("_test.py")]
                     tests = sorted(ex_dir.glob("*_test.py"))
-                else:
+                elif lang == "cpp":
                     stubs = [p for p in sorted(ex_dir.glob("*.h")) + sorted(ex_dir.glob("*.cpp")) if not p.name.endswith("_test.cpp")]
                     tests = sorted(ex_dir.glob("*_test.cpp"))
+                elif lang == "go":
+                    stubs = [p for p in sorted(ex_dir.glob("*.go")) if not p.name.endswith("_test.go")]
+                    tests = sorted(ex_dir.glob("*_test.go"))
+                elif lang == "javascript":
+                    stubs = [p for p in sorted(ex_dir.glob("*.js")) if not p.name.endswith(".spec.js")]
+                    tests = sorted(ex_dir.glob("*.spec.js"))
+                elif lang == "rust":
+                    stubs = sorted((ex_dir / "src").glob("*.rs"))
+                    tests = sorted((ex_dir / "tests").glob("*.rs"))
+                elif lang == "java":
+                    stubs = sorted((ex_dir / "src" / "main").rglob("*.java"))
+                    tests = sorted((ex_dir / "src" / "test").rglob("*.java"))
+                else:
+                    continue
                 if not stubs or not tests:
                     continue
                 stub_blobs = {p.name: p.read_text(encoding="utf-8", errors="replace") for p in stubs}
-                fence = "python" if lang == "python" else "cpp"
+                fence = "javascript" if lang == "javascript" else lang
                 stub_txt = "\n\n".join(f"File `{name}`:\n```{fence}\n{code}\n```" for name, code in stub_blobs.items())
                 ref_test_txt = ""
                 if lang == "cpp" and tests:
@@ -2131,5 +2225,5 @@ def load_polyglot_exec_samples(
             return out
 
     rows = load_deep_context_samples("aider-ai/polyglot-benchmark", cache_root=root, manifest_path=manifest_path, limit=max(limit * 4, 240))
-    filtered = [r for r in rows if str(r.get("language", "")).lower() in ("python", "cpp")]
+    filtered = [r for r in rows if str(r.get("language", "")).lower() in lang_set]
     return filtered[:limit] if limit > 0 else filtered

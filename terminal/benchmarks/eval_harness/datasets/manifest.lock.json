@@ -680,6 +680,49 @@
         "problem",
         "answer"
       ]
+    },
+    "swe-bench-live/swe-bench-live": {
+      "source_type": "huggingface",
+      "repo_id": "SWE-bench-Live/SWE-bench-Live",
+      "hf_repo_id": "SWE-bench-Live/SWE-bench-Live",
+      "revision": "dab87cb04e8200db52ed385e6cb91af853a29595",
+      "split": "verified",
+      "pillar": 4,
+      "tier": 3,
+      "required_fields": [
+        "instance_id",
+        "repo",
+        "problem_statement",
+        "test_patch"
+      ]
+    },
+    "math-ai/aime26": {
+      "source_type": "huggingface",
+      "repo_id": "math-ai/aime26",
+      "hf_repo_id": "math-ai/aime26",
+      "revision": "79037aebdb6580008fb960d17cb21fd3099083e3",
+      "split": "test",
+      "pillar": 3,
+      "tier": 2,
+      "required_fields": [
+        "problem",
+        "answer",
+        "id"
+      ]
+    },
+    "matharena/aime_2026": {
+      "source_type": "huggingface",
+      "repo_id": "MathArena/aime_2026",
+      "hf_repo_id": "MathArena/aime_2026",
+      "revision": "d61f486805306e6e6b5913504c07763a99e1b112",
+      "split": "train",
+      "pillar": 3,
+      "tier": 2,
+      "required_fields": [
+        "problem",
+        "answer",
+        "problem_idx"
+      ]
     }
   }
 }
