@@ -80523,6 +80523,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PLE_POSTOPS_FAST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 1004,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "Parallel H x n_runs coalesced-history Stage-0 PLE postops kernel (0-ULP exact) and BF16 Tensor Core bf16_gemm_tc_kernel<1> at n_tok >= 4 (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PMTP_LAUNCH_FIRST",
    "backends": [
     "cuda-hip"
@@ -91499,6 +91532,39 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "CUDA opt-in (default 0, #ifdef STRATA_Q4_OPT): 1 enables aligned 128-bit LDG.128 + branchless __funnelshift_r sh9 decode loads with restored SMEM sgrid LUT staging, 8-token DOWN hq reuse (T<=16), warp-uniform LDS.U16, and fast aligned Q8_0 shared-expert staging on Q3_K, IQ3_XXS, and IQ3_S (+ Q8_0 sh9); 2 enables all 6 supported formats (Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS + Q8_0 shared expert) with 0-ULP bit-exact parity.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SHARED_KV_BATCH_PREP",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 992,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "Batch per-window SharedKvPool page-table prepare under one arena lock with fused shared_kv_zero_pages_kernel, skip redundant empty upload_ingraph_zero_desc, and fast-guard PleVramCache::maybe_install_promoted (default 0, 0-ULP exact).",
    "retire_after": "",
    "retired_in": ""
   },

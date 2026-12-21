@@ -915,6 +915,7 @@ private:
     uint32_t* d_zero_epoch_ = nullptr;
     int zero_ring_idx_ = 0;
     uint32_t zero_epoch_seq_ = 0;
+    bool zero_desc_nonempty_ = false;
     int gdn_inline_commit_mode(bool keep_rows_fwd = false) const noexcept {
         if (gdn_pingpong_active_) return 3;
         if (d_gdn_t2_alt_pool_ != nullptr && d_gdn_t2_parity_pool_ != nullptr) return 2;

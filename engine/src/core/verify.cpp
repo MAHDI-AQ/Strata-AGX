@@ -2828,7 +2828,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-            } else if (batch_meta_collapsed_ && ple_batch_kv && strata::core::qwen4_ple_batch_gather_enabled()) {
+            } else if (batch_meta_collapsed_ && ple_batch_kv &&
+                       (strata::core::qwen4_ple_batch_gather_enabled() || strata::core::qwen4_ple_postops_fast_enabled())) {
                 if (pending && !multi_write) {
                     for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                 }
@@ -6823,10 +6824,11 @@ static void frontier_cleanse_session_reject(SessionState& ss, const ModelGeometr
 
 bool Verifier::upload_ingraph_zero_desc(const strata::kernels::InGraphZeroDesc& desc, std::string& err) {
     if (d_zero_desc_ == nullptr || h_zero_desc_ring_ == nullptr) return true;
+    const uint32_t n = std::min<uint32_t>(desc.n_ranges, (uint32_t) strata::kernels::kInGraphZeroMaxRanges);
+    if (n == 0u && !zero_desc_nonempty_ && strata::core::shared_kv_batch_prep_enabled()) return true;
     const int zslot = zero_ring_idx_;
     zero_ring_idx_ = (zero_ring_idx_ + 1) % strata::kernels::kMetaRingSlots;
     strata::kernels::InGraphZeroDesc& slot_d = h_zero_desc_ring_[zslot];
-    const uint32_t n = std::min<uint32_t>(desc.n_ranges, (uint32_t) strata::kernels::kInGraphZeroMaxRanges);
     slot_d.n_ranges = n;
     slot_d.epoch = n > 0u ? (++zero_epoch_seq_ == 0u ? ++zero_epoch_seq_ : zero_epoch_seq_) : 0u;
     slot_d._pad[0] = 0u;
@@ -6835,9 +6837,11 @@ bool Verifier::upload_ingraph_zero_desc(const strata::kernels::InGraphZeroDesc& 
     const size_t copy_bytes = sizeof(uint32_t) * 4u + (size_t) n * sizeof(strata::kernels::InGraphZeroRange);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (cudaMemcpyAsync(d_zero_desc_, &slot_d, copy_bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        zero_desc_nonempty_ = true;
         err = "verify: ingraph zero descriptor H2D failed";
         return false;
     }
+    zero_desc_nonempty_ = (n > 0u);
     return true;
 }
 
@@ -9164,6 +9168,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             std::memset((void*) h_zero_desc_ring_, 0, zring_bytes);
             zero_ring_idx_ = 0;
             zero_epoch_seq_ = 0;
+            zero_desc_nonempty_ = false;
         } else {
             (void) cudaGetLastError();
             if (d_zero_desc_) { cudaFree(d_zero_desc_); d_zero_desc_ = nullptr; }
@@ -11471,6 +11476,31 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     batch_ple_pending_ = false;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
+#ifdef STRATA_Q4_OPT
+    if (strata::core::shared_kv_batch_prep_enabled()) {
+        for (int t = 0; t < S; ++t) {
+            SessionState& sx = *slots_[(size_t) rows[t]];
+            if (pos[t] < 0 || pos[t] + 1 > sx.max_cells) {
+                err = "verify: slot " + std::to_string(rows[t]) + " runs past its context";
+                return false;
+            }
+        }
+        SharedKvBatchWriteItem kv_items[kVerifyMaxT];
+        int n_kv_items = 0;
+        for (int t = 0; t < S;) {
+            const int first = t;
+            while (t < S && rows[t] == rows[first]) ++t;
+            SessionState& sx = *slots_[(size_t) rows[first]];
+            if (sx.shared_kv) {
+                kv_items[n_kv_items].binding = sx.shared_kv.get();
+                kv_items[n_kv_items].pos0 = pos[first];
+                kv_items[n_kv_items].n_tokens = (int64_t) (t - first);
+                ++n_kv_items;
+            }
+        }
+        if (n_kv_items > 0 && !shared_kv_prepare_write_batch(kv_items, n_kv_items, (void*) cs_, err)) return false;
+    } else
+#endif
     for (int t = 0; t < S; ++t) {
         SessionState& sx = *slots_[(size_t) rows[t]];
         if (pos[t] < 0 || pos[t] + 1 > sx.max_cells) {

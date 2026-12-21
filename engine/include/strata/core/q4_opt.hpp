@@ -980,6 +980,31 @@ inline bool qwen4_ple_batch_gather_enabled() {
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }
+
+/// Opt-in (STRATA_SHARED_KV_BATCH_PREP=1, default 0): batch per-window SharedKvPool page-table
+/// prepare_write under one arena lock, zero fresh pages and scatter page-table updates via a single
+/// fused CUDA kernel (`shared_kv_zero_pages_kernel`), skip redundant empty `upload_ingraph_zero_desc`,
+/// and fast-guard `PleVramCache::maybe_install_promoted` before `cudaStreamIsCapturing` (0-ULP exact).
+inline bool shared_kv_batch_prep_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_SHARED_KV_BATCH_PREP");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_PLE_POSTOPS_FAST=1, default 0): upgrade Stage-0 batched PLE postops to a
+/// parallel H x n_runs (24-CTA at BG=4) coalesced-history register-resident kernel (0-ULP exact)
+/// and enable BF16 Tensor Core `bf16_gemm_tc_kernel<1>` at n_tok >= 4 (unlocks c=16 T=8 TC path).
+inline bool qwen4_ple_postops_fast_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_PLE_POSTOPS_FAST");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
 #endif
 
 }  // namespace strata::core

@@ -2030,6 +2030,79 @@ __global__ void __launch_bounds__(256) k_ingraph_zero_ranges_u4(
     if (tid == 0u && epoch_done != nullptr && ep != 0u) *epoch_done = ep;
 }
 
+// STRATA_SHARED_KV_BATCH_PREP=1: single fused kernel zeroing newly allocated SharedKvArena physical
+// page runs across all active (layer, array) planes and optionally scattering up to 8 scalar int32
+// page-table updates on the same stream. All inline run/PT params are scalar so ptxas emits
+// STACK:0 LOCAL:0 on sm_86 and sm_89 with zero extra cudaMemcpyAsync or staging buffers.
+__global__ void __launch_bounds__(128) shared_kv_zero_pages_kernel(
+    const uint64_t* __restrict__ plane_bases,
+    const uint32_t* __restrict__ plane_pbytes,
+    uint32_t n_planes_grid,
+    uint32_t n_runs,
+    int32_t r0p, int32_t r0c, int32_t r1p, int32_t r1c,
+    int32_t r2p, int32_t r2c, int32_t r3p, int32_t r3c,
+    int32_t r4p, int32_t r4c, int32_t r5p, int32_t r5c,
+    int32_t r6p, int32_t r6c, int32_t r7p, int32_t r7c,
+    uint32_t n_pt,
+    int32_t* pt0, int32_t pv0, int32_t* pt1, int32_t pv1,
+    int32_t* pt2, int32_t pv2, int32_t* pt3, int32_t pv3,
+    int32_t* pt4, int32_t pv4, int32_t* pt5, int32_t pv5,
+    int32_t* pt6, int32_t pv6, int32_t* pt7, int32_t pv7) {
+    const uint32_t py = (uint32_t) blockIdx.y;
+    const uint32_t rx = (uint32_t) blockIdx.x;
+    if (py == n_planes_grid) {
+        if (rx == 0u && threadIdx.x == 0u) {
+            if (n_pt > 0u && pt0 != nullptr) *pt0 = pv0;
+            if (n_pt > 1u && pt1 != nullptr) *pt1 = pv1;
+            if (n_pt > 2u && pt2 != nullptr) *pt2 = pv2;
+            if (n_pt > 3u && pt3 != nullptr) *pt3 = pv3;
+            if (n_pt > 4u && pt4 != nullptr) *pt4 = pv4;
+            if (n_pt > 5u && pt5 != nullptr) *pt5 = pv5;
+            if (n_pt > 6u && pt6 != nullptr) *pt6 = pv6;
+            if (n_pt > 7u && pt7 != nullptr) *pt7 = pv7;
+        }
+        return;
+    }
+    if (py > n_planes_grid || rx >= n_runs || plane_bases == nullptr || plane_pbytes == nullptr) return;
+    int32_t phys = -1;
+    int32_t cnt = 0;
+    switch (rx) {
+        case 0u: phys = r0p; cnt = r0c; break;
+        case 1u: phys = r1p; cnt = r1c; break;
+        case 2u: phys = r2p; cnt = r2c; break;
+        case 3u: phys = r3p; cnt = r3c; break;
+        case 4u: phys = r4p; cnt = r4c; break;
+        case 5u: phys = r5p; cnt = r5c; break;
+        case 6u: phys = r6p; cnt = r6c; break;
+        case 7u: phys = r7p; cnt = r7c; break;
+        default: return;
+    }
+    if (phys < 0 || cnt <= 0) return;
+    const uint64_t base = plane_bases[py];
+    const uint32_t pb = plane_pbytes[py];
+    if (base == 0ull || pb == 0u) return;
+    const uint64_t addr = base + (uint64_t) (uint32_t) phys * (uint64_t) pb;
+    const uint64_t len = (uint64_t) (uint32_t) cnt * (uint64_t) pb;
+    const uint32_t tid = (uint32_t) threadIdx.x;
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    uint8_t* dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(addr));
+    if (((addr | len) & 15ull) == 0ull) {
+        const uint64_t n16 = len >> 4;
+        uint4* dst4 = reinterpret_cast<uint4*>(dst);
+        for (uint64_t i = (uint64_t) tid; i < n16; i += 128ull) dst4[i] = z4;
+    } else {
+        const uint32_t head = (uint32_t) ((16ull - (addr & 15ull)) & 15ull);
+        const uint64_t head_clamped = (uint64_t) head < len ? (uint64_t) head : len;
+        for (uint64_t i = (uint64_t) tid; i < head_clamped; i += 128ull) dst[i] = 0u;
+        const uint64_t rem = len - head_clamped;
+        const uint64_t n16 = rem >> 4;
+        uint4* dst4 = reinterpret_cast<uint4*>(dst + head_clamped);
+        for (uint64_t i = (uint64_t) tid; i < n16; i += 128ull) dst4[i] = z4;
+        const uint64_t tail_off = head_clamped + (n16 << 4);
+        for (uint64_t i = tail_off + (uint64_t) tid; i < len; i += 128ull) dst[i] = 0u;
+    }
+}
+
 #endif
 
 #if !defined(__HIPCC__)
@@ -8343,6 +8416,42 @@ void ingraph_zero_ranges(const InGraphZeroDesc* d_desc, uint32_t* d_epoch_done, 
     if (!d_desc) return;
     k_ingraph_zero_ranges_u4<<<1, 256, 0, (cudaStream_t) stream>>>(d_desc, d_epoch_done);
     check("ingraph_zero_ranges");
+}
+
+bool shared_kv_zero_pages(const uint64_t* dev_plane_bases, const uint32_t* dev_plane_pbytes, uint32_t n_planes,
+                          const SharedKvZeroRun* runs, int n_runs,
+                          const SharedKvPtUpdate* pt_updates, int n_pt_updates, void* stream) {
+    const bool have_runs = (runs != nullptr && n_runs > 0 && dev_plane_bases != nullptr &&
+                            dev_plane_pbytes != nullptr && n_planes > 0u);
+    const bool have_pts = (pt_updates != nullptr && n_pt_updates > 0);
+    if (!have_runs && !have_pts) return true;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int eff_runs = have_runs ? n_runs : 0;
+    const int eff_pts = have_pts ? n_pt_updates : 0;
+    int r_off = 0;
+    int p_off = 0;
+    while (r_off < eff_runs || p_off < eff_pts) {
+        const int rc = (eff_runs - r_off) > 8 ? 8 : (eff_runs - r_off);
+        const bool is_last_run_chunk = (r_off + rc >= eff_runs);
+        const int pc = is_last_run_chunk ? ((eff_pts - p_off) > 8 ? 8 : (eff_pts - p_off)) : 0;
+        const auto rp = [&](int k) -> int32_t { return k < rc ? runs[r_off + k].phys_start : -1; };
+        const auto rn = [&](int k) -> int32_t { return k < rc ? runs[r_off + k].count : 0; };
+        const auto pp = [&](int k) -> int32_t* { return k < pc ? pt_updates[p_off + k].dev_entry : nullptr; };
+        const auto pv = [&](int k) -> int32_t { return k < pc ? pt_updates[p_off + k].phys_page : -1; };
+        const uint32_t n_planes_grid = rc > 0 ? n_planes : 0u;
+        const dim3 grid(rc > 0 ? (unsigned) rc : 1u, n_planes_grid + (pc > 0 ? 1u : 0u), 1u);
+        shared_kv_zero_pages_kernel<<<grid, 128, 0, st>>>(
+            dev_plane_bases, dev_plane_pbytes, n_planes_grid, (uint32_t) rc,
+            rp(0), rn(0), rp(1), rn(1), rp(2), rn(2), rp(3), rn(3),
+            rp(4), rn(4), rp(5), rn(5), rp(6), rn(6), rp(7), rn(7),
+            (uint32_t) pc,
+            pp(0), pv(0), pp(1), pv(1), pp(2), pv(2), pp(3), pv(3),
+            pp(4), pv(4), pp(5), pv(5), pp(6), pv(6), pp(7), pv(7));
+        if (cudaGetLastError() != cudaSuccess) return false;
+        r_off += rc;
+        p_off += pc;
+    }
+    return true;
 }
 #endif
 

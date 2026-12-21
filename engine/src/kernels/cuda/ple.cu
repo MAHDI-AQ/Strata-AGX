@@ -35,6 +35,7 @@
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #include "strata/core/cuda_capture_guard.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/q4_opt.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1228,6 +1229,16 @@ const PleVramCacheDev& PleVramCache::dev() const noexcept {
 
 void PleVramCache::maybe_install_promoted(void* stream) {
     if (!active() || stream == nullptr) return;
+    if (strata::core::shared_kv_batch_prep_enabled()) {
+        const bool has_pending =
+            impl_->ready_buf.load(std::memory_order_relaxed) >= 0 ||
+            impl_->buf_state[0].load(std::memory_order_relaxed) == Impl::kBufInFlight ||
+            impl_->buf_state[1].load(std::memory_order_relaxed) == Impl::kBufInFlight;
+        if (!has_pending && (impl_->step_counter & 7u) != 0u) {
+            ++impl_->step_counter;
+            return;
+        }
+    }
     cudaStream_t cs = (cudaStream_t) stream;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(cs, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {

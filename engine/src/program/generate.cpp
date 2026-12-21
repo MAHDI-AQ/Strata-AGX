@@ -26928,11 +26928,12 @@ int main(int argc, char** argv) {
                 // the last stage: the group's picks
                 const int32_t* outb = deferred ? done_out.data() : vk.batch_out();
 #ifdef STRATA_Q4_OPT
+                const strata::program::PipeProbe::VerdictScope p4_verdict(p4);
                 if (pmtp && !pmtp_verdict(G, vk, outb, deferred && done_pmtp_fast)) return false;
 #else
                 if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
-#endif
                 const strata::program::PipeProbe::VerdictScope p4_verdict(p4);
+#endif
                 for (int t = 0; t < G.S && !pmtp; ++t) {
                     const int b = G.rows[t];
                     BSlot& sl = bs[(size_t) b];

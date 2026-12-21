@@ -469,6 +469,20 @@ void gdn_pingpong_unregister_slot(const float* state_alt_base);
 /// STRATA_QWEN4_INGRAPH_ZERO_EPOCH=1: 1 single-CTA uint4 zeroing kernel node inside captured CUDA graphs.
 void ingraph_zero_ranges(const InGraphZeroDesc* d_desc, uint32_t* d_epoch_done, void* stream);
 
+/// STRATA_SHARED_KV_BATCH_PREP=1: single fused kernel zeroing newly allocated SharedKvArena physical page runs
+/// across all active (layer, array) planes and optionally scattering scalar int32 page-table updates on `stream`.
+struct SharedKvZeroRun {
+    int32_t phys_start = 0;
+    int32_t count = 0;
+};
+struct SharedKvPtUpdate {
+    int32_t* dev_entry = nullptr;
+    int32_t phys_page = -1;
+};
+bool shared_kv_zero_pages(const uint64_t* dev_plane_bases, const uint32_t* dev_plane_pbytes, uint32_t n_planes,
+                          const SharedKvZeroRun* runs, int n_runs,
+                          const SharedKvPtUpdate* pt_updates, int n_pt_updates, void* stream);
+
 /// STRATA_QWEN4_DEC_HANDOFF_BF16=1 (mode 1, 2.00x shrink, exact pow2-scaled FP16 e5m10 — 160x lower MSE than BF16) /
 /// STRATA_QWEN4_DEC_HANDOFF_Q8=1 (mode 2, 3.55x shrink, SoA Block-32 Q8_0 with exact FP32 scales):
 /// Row-major 16-byte-aligned compressed inter-stage decode handoff (R + bo compressed, inj2 kept exact 0-ULP FP32).
