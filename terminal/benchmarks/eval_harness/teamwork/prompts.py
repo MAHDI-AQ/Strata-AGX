@@ -85,9 +85,41 @@ DEFAULT_PEER_LENSES: tuple[PeerLens, PeerLens, PeerLens] = (
 )
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_FINAL_ANSWER_RE = re.compile(r"(?im)^\s*(?:\*\*)?FINAL_ANSWER(?:\*\*)?\s*:\s*(.+?)\s*$")
+_FINAL_ANSWER_RE = re.compile(
+    r"(?im)^\s*(?:(?:#{1,6}|[>\-*+])\s+)*"
+    r"(?:\*{1,3}|_{1,2}|`)?FINAL_ANSWER(?:\*{1,3}|_{1,2}|`)?\s*:(?:\*{1,3}|_{1,2}|`)?\s*(.+?)\s*$"
+)
 _DECISION_RE = re.compile(r"(?im)^\s*(?:\*\*)?DECISION(?:\*\*)?\s*:\s*(KEPT|FLIPPED)\b")
 _JUSTIFICATION_RE = re.compile(r"(?im)^\s*(?:\*\*)?JUSTIFICATION(?:\*\*)?\s*:\s*(.+?)\s*$")
+
+
+def _strip_markdown_emphasis(value: str) -> str:
+    """Strip surrounding markdown emphasis (`*`, `_`, `` ` ``) while preserving math expressions."""
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return ""
+    while True:
+        prev = cleaned
+        for delim in ("***", "**", "__", "```", "`", "*", "_"):
+            dlen = len(delim)
+            if len(cleaned) >= 2 * dlen and cleaned.startswith(delim) and cleaned.endswith(delim):
+                inner = cleaned[dlen:-dlen].strip()
+                if inner and delim not in inner:
+                    cleaned = inner
+                    break
+        if cleaned != prev:
+            continue
+        for delim in ("***", "**", "__", "```", "`"):
+            dlen = len(delim)
+            if cleaned.endswith(delim) and len(cleaned) > dlen:
+                cleaned = cleaned[:-dlen].strip()
+                break
+            if cleaned.startswith(delim) and len(cleaned) > dlen:
+                cleaned = cleaned[dlen:].strip()
+                break
+        if cleaned == prev:
+            break
+    return cleaned
 
 
 def strip_thinking(text: str) -> str:
@@ -118,13 +150,13 @@ def _extract_last_boxed(text: str) -> str:
 
 def normalize_answer(answer: str) -> str:
     """Canonicalize an extracted answer for deterministic vote comparison."""
-    cleaned = strip_thinking(answer).strip()
+    cleaned = _strip_markdown_emphasis(strip_thinking(answer).strip())
     if cleaned.startswith("$") and cleaned.endswith("$") and len(cleaned) >= 2:
         cleaned = cleaned[1:-1].strip()
-    if cleaned.startswith("`") and cleaned.endswith("`") and len(cleaned) >= 2:
-        cleaned = cleaned[1:-1].strip()
+    cleaned = _strip_markdown_emphasis(cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     cleaned = cleaned.rstrip(".")
+    cleaned = _strip_markdown_emphasis(cleaned)
     # Normalize simple numeric representations like "42.0" -> "42"
     if re.fullmatch(r"[+-]?\d+\.0+", cleaned):
         cleaned = cleaned.split(".", 1)[0]
@@ -168,7 +200,7 @@ def extract_final_answer(text: str, *, domain: str = "general") -> str:
 
     matches = _FINAL_ANSWER_RE.findall(visible)
     if matches:
-        return matches[-1].strip()
+        return _strip_markdown_emphasis(matches[-1])
 
     boxed = _extract_last_boxed(visible)
     if boxed:

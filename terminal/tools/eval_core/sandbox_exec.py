@@ -363,6 +363,7 @@ def _wrap_command_for_isolation(
     docker_image: str,
     rlimit_as_bytes: int,
     rlimit_nproc: int,
+    interactive_stdin: bool = False,
 ) -> tuple[list[str], bool]:
     """Return `(wrapped_cmd, is_isolated_container)` for optional docker/bwrap isolation."""
     if isolation == "process":
@@ -376,6 +377,7 @@ def _wrap_command_for_isolation(
         wrapped = [
             docker_bin,
             "run",
+            *(["-i"] if interactive_stdin else []),
             "--rm",
             "--network=none",
             "--read-only",
@@ -462,6 +464,7 @@ def run_sandboxed_command(
     rlimit_nproc: int = 64,
     rlimit_fsize_bytes: int = 16 * 1024 * 1024,
     fail_closed_on_secret_env: bool = True,
+    stdin_data: bytes | str | None = None,
 ) -> SandboxResult:
     """Execute `cmd` inside an isolated temporary directory with bounded output and hard wall timeout."""
     if timeout_s <= 0.0 or timeout_s > 600.0:
@@ -470,6 +473,13 @@ def run_sandboxed_command(
     eff_isolation = (isolation or os.environ.get("STRATA_SANDBOX_ISOLATION") or "process").strip().lower()
     if eff_isolation not in _VALID_ISOLATIONS:
         raise ValueError(f"Unsupported sandbox isolation mode: {eff_isolation!r}")
+    stdin_bytes: bytes | None
+    if stdin_data is None:
+        stdin_bytes = None
+    elif isinstance(stdin_data, bytes):
+        stdin_bytes = stdin_data
+    else:
+        stdin_bytes = str(stdin_data).encode("utf-8")
 
     with tempfile.TemporaryDirectory(prefix="strata_eval_sbx_") as tmpdir:
         run_dir = str(Path(cwd).resolve()) if cwd is not None else tmpdir
@@ -498,6 +508,7 @@ def run_sandboxed_command(
             docker_image=docker_image,
             rlimit_as_bytes=rlimit_as_bytes,
             rlimit_nproc=rlimit_nproc,
+            interactive_stdin=stdin_bytes is not None,
         )
 
         popen_kwargs: dict[str, Any] = {"close_fds": True}
@@ -527,6 +538,7 @@ def run_sandboxed_command(
         proc: subprocess.Popen[bytes] | None = None
         out_reader: _BoundedPipeReader | None = None
         err_reader: _BoundedPipeReader | None = None
+        stdin_writer: threading.Thread | None = None
         timed_out = False
         job_closed = False
         try:
@@ -534,7 +546,7 @@ def run_sandboxed_command(
                 launch_cmd,
                 cwd=run_dir,
                 env=clean_env,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 **popen_kwargs,
@@ -545,6 +557,25 @@ def run_sandboxed_command(
                     job_handle = None
             out_reader = _BoundedPipeReader(proc.stdout, eff_max_out)
             err_reader = _BoundedPipeReader(proc.stderr, eff_max_out)
+            if stdin_bytes is not None and proc.stdin is not None:
+                stdin_pipe = proc.stdin
+                payload = stdin_bytes
+
+                def _feed_stdin() -> None:
+                    try:
+                        if payload:
+                            stdin_pipe.write(payload)
+                        stdin_pipe.flush()
+                    except (BrokenPipeError, OSError, ValueError):
+                        pass
+                    finally:
+                        try:
+                            stdin_pipe.close()
+                        except Exception:
+                            pass
+
+                stdin_writer = threading.Thread(target=_feed_stdin, daemon=True)
+                stdin_writer.start()
             try:
                 proc.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
@@ -560,6 +591,8 @@ def run_sandboxed_command(
             join_wait = 0.25 if timed_out else 1.0
             out_b = out_reader.join_and_get(timeout_s=join_wait)
             err_b = err_reader.join_and_get(timeout_s=join_wait)
+            if stdin_writer is not None:
+                stdin_writer.join(timeout=0.25)
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             exit_code = None if timed_out else proc.returncode
         finally:
@@ -578,6 +611,8 @@ def run_sandboxed_command(
                 out_reader.join_and_get(timeout_s=0.1)
             if err_reader is not None:
                 err_reader.join_and_get(timeout_s=0.1)
+            if stdin_writer is not None:
+                stdin_writer.join(timeout=0.1)
 
         return SandboxResult(
             exit_code=exit_code,
@@ -598,6 +633,7 @@ def run_python_snippet(
     isolation: str | None = None,
     extra_env: Mapping[str, str] | None = None,
     strict_rlimits: bool = True,
+    stdin_data: bytes | str | None = None,
 ) -> SandboxResult:
     """Execute a Python solution + assertion suite inside an isolated sandbox."""
     combined = solution_code if not test_code else f"{solution_code}\n\n{test_code}\n"
@@ -615,6 +651,7 @@ def run_python_snippet(
         isolation=eff_isolation,
         extra_env=extra_env,
         strict_rlimits=strict_rlimits,
+        stdin_data=stdin_data,
     )
 
 

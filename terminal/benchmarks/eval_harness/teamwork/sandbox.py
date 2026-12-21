@@ -197,11 +197,19 @@ except ImportError:  # pragma: no cover - standalone fallback
         isolation: str | None = None,
         extra_env: Mapping[str, str] | None = None,
         strict_rlimits: bool = True,
+        stdin_data: bytes | str | None = None,
     ) -> SandboxResult:
         del isolation, strict_rlimits
         if timeout_s <= 0.0 or timeout_s > 600.0:
             raise ValueError(f"timeout_s must be in (0, 600], got {timeout_s}")
         eff_max = max(1, int(max_output_bytes))
+        stdin_bytes: bytes | None
+        if stdin_data is None:
+            stdin_bytes = None
+        elif isinstance(stdin_data, bytes):
+            stdin_bytes = stdin_data
+        else:
+            stdin_bytes = str(stdin_data).encode("utf-8")
         combined = solution_code if not test_code else f"{solution_code}\n\n{test_code}\n"
         exe = python_exe or sys.executable
         with tempfile.TemporaryDirectory(prefix="teamwork_sbx_") as tmpdir:
@@ -218,19 +226,39 @@ except ImportError:  # pragma: no cover - standalone fallback
             proc: subprocess.Popen[bytes] | None = None
             out_r: _BoundedPipeReaderFallback | None = None
             err_r: _BoundedPipeReaderFallback | None = None
+            stdin_writer: threading.Thread | None = None
             timed_out = False
             try:
                 proc = subprocess.Popen(
                     [exe, "-I", str(script)],
                     cwd=tmpdir,
                     env=clean_env,
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     **popen_kwargs,
                 )
                 out_r = _BoundedPipeReaderFallback(proc.stdout, eff_max)
                 err_r = _BoundedPipeReaderFallback(proc.stderr, eff_max)
+                if stdin_bytes is not None and proc.stdin is not None:
+                    stdin_pipe = proc.stdin
+                    payload = stdin_bytes
+
+                    def _feed_stdin() -> None:
+                        try:
+                            if payload:
+                                stdin_pipe.write(payload)
+                            stdin_pipe.flush()
+                        except (BrokenPipeError, OSError, ValueError):
+                            pass
+                        finally:
+                            try:
+                                stdin_pipe.close()
+                            except Exception:
+                                pass
+
+                    stdin_writer = threading.Thread(target=_feed_stdin, daemon=True)
+                    stdin_writer.start()
                 try:
                     proc.wait(timeout=timeout_s)
                 except subprocess.TimeoutExpired:
@@ -243,6 +271,8 @@ except ImportError:  # pragma: no cover - standalone fallback
                 join_wait = 0.25 if timed_out else 1.0
                 out_b = out_r.join_and_get(timeout_s=join_wait)
                 err_b = err_r.join_and_get(timeout_s=join_wait)
+                if stdin_writer is not None:
+                    stdin_writer.join(timeout=0.25)
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
                 exit_code = None if timed_out else proc.returncode
             finally:
@@ -263,6 +293,8 @@ except ImportError:  # pragma: no cover - standalone fallback
                     out_r.join_and_get(timeout_s=0.1)
                 if err_r is not None:
                     err_r.join_and_get(timeout_s=0.1)
+                if stdin_writer is not None:
+                    stdin_writer.join(timeout=0.1)
             return SandboxResult(
                 exit_code=exit_code,
                 timed_out=timed_out,
@@ -389,6 +421,58 @@ def _summarize_error(res: SandboxResult) -> str:
     return f"Non-zero exit code ({res.exit_code})"
 
 
+_LCB_FUNC_HARNESS_MARKER = "# --- LiveCodeBench functional test harness ---"
+_LCB_PREAMBLE_FOR_SANDBOX = (
+    "import sys\n"
+    "sys.setrecursionlimit(10**6)\n"
+    "from typing import *\n"
+    "import collections\n"
+    "from collections import Counter, defaultdict, deque, OrderedDict\n"
+    "import math\n"
+    "from math import gcd, lcm, sqrt, inf, ceil, floor, comb, perm, factorial\n"
+    "import itertools\n"
+    "from itertools import accumulate, combinations, permutations, product, groupby\n"
+    "import heapq\n"
+    "from heapq import heappush, heappop, heapify\n"
+    "import bisect\n"
+    "from bisect import bisect_left, bisect_right, insort\n"
+    "import functools\n"
+    "from functools import lru_cache, cache, reduce, cmp_to_key\n"
+    "import re\n"
+    "import string\n"
+    "from string import ascii_lowercase, ascii_uppercase\n"
+)
+_FUTURE_IMPORT_LINE_RE = re.compile(r"^\s*from\s+__future__\s+import\b")
+
+
+def _prepend_preamble_preserving_future(code: str, preamble: str) -> str:
+    """Prepend `preamble` while keeping any `from __future__ import ...` lines at the top."""
+    src = code or ""
+    if not src.strip():
+        return preamble
+    future_lines: list[str] = []
+    body_lines: list[str] = []
+    in_future_parens = False
+    for line in src.splitlines():
+        if in_future_parens:
+            future_lines.append(line)
+            if ")" in line:
+                in_future_parens = False
+            continue
+        if _FUTURE_IMPORT_LINE_RE.match(line):
+            future_lines.append(line)
+            if "(" in line and ")" not in line:
+                in_future_parens = True
+            continue
+        body_lines.append(line)
+    parts: list[str] = []
+    if future_lines:
+        parts.append("\n".join(future_lines))
+    parts.append(preamble.rstrip("\n"))
+    parts.append("\n".join(body_lines))
+    return "\n".join(parts) + "\n"
+
+
 def verify_code_candidate(
     solution_code: str,
     test_code: str = "",
@@ -398,6 +482,7 @@ def verify_code_candidate(
     max_output_bytes: int = _DEFAULT_MAX_OUTPUT_BYTES,
     isolation: str | None = None,
     kind: str = "code",
+    stdin_data: bytes | str | None = None,
 ) -> VerificationOutcome:
     """Execute `solution_code` + optional `test_code` in an isolated bounded Python sandbox."""
     if not (solution_code or "").strip() and not (test_code or "").strip():
@@ -411,12 +496,16 @@ def verify_code_candidate(
             kind=kind,
             error_summary="Empty code snippet",
         )
+    eff_solution = solution_code
+    if _LCB_FUNC_HARNESS_MARKER in (test_code or "") and "sys.setrecursionlimit(10**6)" not in (eff_solution or ""):
+        eff_solution = _prepend_preamble_preserving_future(eff_solution, _LCB_PREAMBLE_FOR_SANDBOX)
     res = run_python_snippet(
-        solution_code=solution_code,
+        solution_code=eff_solution,
         test_code=test_code,
         timeout_s=timeout_s,
         max_output_bytes=max_output_bytes,
         isolation=isolation,
+        stdin_data=stdin_data,
     )
     passed = (not res.timed_out) and (res.exit_code == 0)
     return VerificationOutcome(

@@ -328,6 +328,11 @@ int main() {
         skipped = true;   // admitted during backoff
         check(collect(4) && !skipped && d.resets == 2, "df2: skipped admission recovers at the threshold");
     }
+    check(bg::batch_mtp_extra_rows(true, true) == 1 &&
+          bg::batch_mtp_extra_rows(true, false) == 0 &&
+          bg::batch_mtp_extra_rows(false, true) == 0 &&
+          bg::batch_mtp_extra_rows(false, false) == 0,
+          "non-piped batch_mtp skips draft row until draft_ready (e.g. first BADMIT window)");
     check(bg::df2_canonical_slot_order(true, false, true, 8, 8) &&
           bg::df2_canonical_slot_order(true, true, false, 4, 64) &&
           !bg::df2_canonical_slot_order(true, false, true, 16, 8) &&

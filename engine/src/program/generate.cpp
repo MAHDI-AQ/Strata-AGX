@@ -25233,11 +25233,11 @@ int main(int argc, char** argv) {
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
+                BSlot& q = bs[(size_t) b];
                 const int extra = skv_no_drafts ? 0
                     : batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0)
-                    : batch_mtp ? 1 : 0;
+                    : strata::program::batch_groups::batch_mtp_extra_rows(batch_mtp, q.draft_ready);
                 if (S + 1 + extra > win_cap) break;
-                BSlot& q = bs[(size_t) b];
                 if (extra && batch_mtp && !q.draft_ready && !batch_df2) {
                     err = "batch MTP: a live slot has no draft";
                     return false;
