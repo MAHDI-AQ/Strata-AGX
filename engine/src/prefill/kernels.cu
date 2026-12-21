@@ -7305,6 +7305,32 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 #endif
 }
 #ifdef STRATA_Q4_OPT
+bool gr_upmix_cuda_supported(int dev) {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    (void) dev;
+    return false;
+#else
+    if (dev < 0 || dev >= 64) return false;
+    static std::atomic<int> cached[64]{};
+    int v = cached[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
+        int major = 0;
+        cudaFuncAttributes fa0{}, fa1{};
+        const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          strata::cc_major_of(major) >= 8 &&
+                          cudaFuncGetAttributes(&fa0, gr_upmix_cuda_kernel<false>) == cudaSuccess &&
+                          cudaFuncGetAttributes(&fa1, gr_upmix_cuda_kernel<true>) == cudaSuccess &&
+                          fa0.binaryVersion >= 80 && fa1.binaryVersion >= 80;
+        (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
+        v = good ? 1 : -1;
+        cached[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+#endif
+}
 int qwen4_pf_combine_gr_fuse_mode() {
 #if defined(__HIPCC__)
     return 0;

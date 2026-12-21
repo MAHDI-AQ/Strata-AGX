@@ -6221,8 +6221,14 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             }
         }
     }
-    const bool w8i_kgrp_on = strata::core::qwen4_pf_w8i8_kgrp_enabled();
-    const bool shexp_imma_on = strata::core::qwen4_pf_shexp_imma_enabled();
+    const int eff_dev_k32 = (dev_ >= 0) ? dev_ : [] {
+        int cur = -1;
+        if (cudaGetDevice(&cur) != cudaSuccess) { (void) cudaGetLastError(); cur = -1; }
+        return cur;
+    }();
+    const bool dev_kgrp32_ok = device_supports_sm80_i8_kgrp32(eff_dev_k32);
+    const bool w8i_kgrp_on = dev_kgrp32_ok && strata::core::qwen4_pf_w8i8_kgrp_enabled();
+    const bool shexp_imma_on = dev_kgrp32_ok && strata::core::qwen4_pf_shexp_imma_enabled();
     const int64_t eff_w8i_min_weight_bytes = strata::prefill::gemm_w8i_effective_min_weight_bytes(
         w8_min_weight_bytes, shexp_imma_on, ggml_type, w8_safe_mode, N, K);
     const bool use_kgrp32 = strata::prefill::gemm_w8i_kgrp_eligible(w8i_kgrp_on, N, K);

@@ -13031,21 +13031,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // L2-strip-mined FP32 producer-consumer fusion keeping cuBLAS Split-K bf16 gr_down + gr_silu
                                 // so T <= 1024 is 0-ULP bit-exact to baseline (zero K=8192 linear-accum BF16 midpoint flips,
                                 // zero small-T SM starvation) while keeping R_s + xn_s + lo + lo16 L2-resident on 72 MiB L2.
+                                extern bool gr_upmix_cuda_supported(int dev);
                                 static std::atomic<int> bf16_strip_dev[64]{};
                                 int cur_dev = -1;
                                 int strip_t = -1;
                                 if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
                                     strip_t = bf16_strip_dev[cur_dev].load(std::memory_order_acquire);
                                     if (strip_t == 0) {
-                                        int maj = 0, l2 = 0;
-                                        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, cur_dev) == cudaSuccess &&
-                                            strata::cc_major_of(maj) >= 8) {
+                                        int l2 = 0;
+                                        if (gr_upmix_cuda_supported(cur_dev)) {
+                                            cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+                                            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&cap_mode) == cudaSuccess);
                                             (void) cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, cur_dev);
+                                            (void) cudaGetLastError();
+                                            if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&cap_mode);
                                             strip_t = (l2 >= (32 << 20)) ? 1024 : 2048;
                                         } else {
                                             strip_t = -1;
                                         }
-                                        (void) cudaGetLastError();
                                         bf16_strip_dev[cur_dev].store(strip_t, std::memory_order_release);
                                     }
                                 }
@@ -13057,7 +13060,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     ? reinterpret_cast<const uint16_t*>(wun->data)
                                     : core::NativeDense::hc_bf16_view(*wun, m.cs, 1, 0);
                                 const bool align_ok = strip_t > 0 && wdn_bf != nullptr && wun_bf != nullptr &&
-                                    m.lo != nullptr && m.lo16 != nullptr && (ldx & 7) == 0 &&
+                                    m.R != nullptr && wnn->data != nullptr && inj_cur != nullptr &&
+                                    m.grs != nullptr && m.xn16 != nullptr &&
+                                    m.lo != nullptr && m.lo16 != nullptr && (!win || next_inj_out != nullptr) &&
+                                    (fc ? (m.Dm != nullptr && m.slot_dev != nullptr && m.w != nullptr &&
+                                           m.shared != nullptr && m.sg != nullptr)
+                                        : (m.bo != nullptr)) &&
+                                    (ldx & 7) == 0 &&
                                     (((uintptr_t) m.R | (uintptr_t) wnn->data | (uintptr_t) wdn_bf | (uintptr_t) wun_bf |
                                       (uintptr_t) m.grs | (uintptr_t) m.xn16 | (uintptr_t) m.lo | (uintptr_t) m.lo16 |
                                       (uintptr_t) next_mixed_out | (uintptr_t) m.mixed_bf | (uintptr_t) next_mixed_h_out) & 15u) == 0 &&
@@ -13065,6 +13074,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         : ((((uintptr_t) m.bo) & 15u) == 0)) &&
                                     (!win || (((uintptr_t) win->data) & 15u) == 0);
                                 if (align_ok) {
+                                    const size_t gated_strip_sz = (size_t) std::min<int64_t>(T, (int64_t) strip_t) * (size_t) D * sizeof(float);
+                                    const bool gated_disjoint_live = m.gated != nullptr &&
+                                        !ovl(m.gated, gated_strip_sz, m.R, r_sz) &&
+                                        !ovl(m.gated, gated_strip_sz, m.grs, grs_sz) &&
+                                        !ovl(m.gated, gated_strip_sz, m.lo16, lo_sz) &&
+                                        !ovl(m.gated, gated_strip_sz, next_inj_out, inj_sz) &&
+                                        !ovl(m.gated, gated_strip_sz, next_mixed_out, mx_sz) &&
+                                        !ovl(m.gated, gated_strip_sz, m.mixed_bf, m16_sz) &&
+                                        !ovl(m.gated, gated_strip_sz, next_mixed_h_out, m16_sz);
+                                    const bool gated_disjoint_inputs = (T <= (int64_t) strip_t) || (
+                                        !ovl(m.gated, gated_strip_sz, inj_cur, inj_sz) &&
+                                        !ovl(m.gated, gated_strip_sz, m.xn16, xn_sz) &&
+                                        (fc ? (!ovl(m.gated, gated_strip_sz, m.Dm, (size_t) T * K * N * (moe_combine_dm16 ? sizeof(uint16_t) : sizeof(float))) &&
+                                               !ovl(m.gated, gated_strip_sz, m.slot_dev, (size_t) T * K * sizeof(int32_t)) &&
+                                               !ovl(m.gated, gated_strip_sz, m.w, (size_t) T * K * sizeof(float)) &&
+                                               !ovl(m.gated, gated_strip_sz, m.shared, (size_t) T * N * sizeof(float)) &&
+                                               !ovl(m.gated, gated_strip_sz, m.sg, (size_t) T * sizeof(float)))
+                                            : !ovl(m.gated, gated_strip_sz, m.bo, (size_t) T * N * sizeof(float))));
+                                    const bool gated_fallback_ok = gated_disjoint_live && gated_disjoint_inputs;
                                     const bool write_full_xn = (win == nullptr);
                                     const float* const wn_f = reinterpret_cast<const float*>(wnn->data);
                                     const uint16_t* const wi_u16 = win ? reinterpret_cast<const uint16_t*>(win->data) : nullptr;
@@ -13120,6 +13148,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 
                                         // Phase 3: Exact FP32 vec128 gr_upmix reading L2-resident R_s + lo16.
                                         if (!gr_upmix(m.lo16, wun_bf, R_s, rs_s, wn_f, mix_s, mix16_s, mixh_s, len, m.cs)) {
+                                            if (!gated_fallback_ok) { all_ok = false; break; }
                                             if (deq_next) m.gemm.set_bf16_nocache(true);
                                             m.gemm.bf16(m.lo16, wun_bf, m.gated, len, D, LR);
                                             if (deq_next) m.gemm.set_bf16_nocache(false);

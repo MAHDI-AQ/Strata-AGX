@@ -8056,8 +8056,15 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
         }
     }
 #ifdef STRATA_Q4_OPT
-    const char* pf_fuse_gate_env = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
-    const bool pf_fuse_gate = pf_fuse_gate_env != nullptr && pf_fuse_gate_env[0] == '1' && pf_fuse_gate_env[1] == '\0';
+    static const bool pf_fuse_gate_static = [] {
+        const char* v = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    bool pf_fuse_gate = pf_fuse_gate_static;
+    if (!pf_fuse_gate && q4_pa_imma_v4_enabled()) {
+        const char* v = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
+        pf_fuse_gate = (v != nullptr && v[0] == '1' && v[1] == '\0');
+    }
 #else
     static const bool pf_fuse_gate = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
