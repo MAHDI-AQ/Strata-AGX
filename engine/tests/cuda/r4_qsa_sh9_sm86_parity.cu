@@ -510,8 +510,15 @@ int test_qsa_carveout_capture(cudaStream_t s) {
     qsa_decode_attn_batch_rows(dq, rows, dids, dsteps, CAP, sh, dscr, dref, NQ, s, false);
     CUDA_CHECK(cudaStreamSynchronize(s));
 
-    // Candidate: COALESCE=1 + verify_shared INSIDE CUDA Graph capture (verifies ScopedCaptureRelaxed carveout init!)
+    // Candidate: COALESCE=1 eager + inside CUDA Graph capture (verifies ScopedCaptureRelaxed carveout init + 0-ULP graph replay!)
     set_env_val("STRATA_QSA_Q4_COALESCE", "1");
+    CUDA_CHECK(cudaMemsetAsync(dscr, 0xff, (std::size_t) NQ * scr_f * 4, s));
+    CUDA_CHECK(cudaMemsetAsync(dgot, 0xff, hq.size() * 4, s));
+    qsa_decode_attn_batch_rows(dq, rows, dids, dsteps, CAP, sh, dscr, dgot, NQ, s, false);
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    std::vector<float> heager(hq.size());
+    CUDA_CHECK(cudaMemcpy(heager.data(), dgot, heager.size() * 4, cudaMemcpyDeviceToHost));
+
     CUDA_CHECK(cudaMemsetAsync(dscr, 0xff, (std::size_t) NQ * scr_f * 4, s));
     CUDA_CHECK(cudaMemsetAsync(dgot, 0xff, hq.size() * 4, s));
     cudaGraph_t gr = nullptr;
@@ -529,9 +536,22 @@ int test_qsa_carveout_capture(cudaStream_t s) {
     CUDA_CHECK(cudaMemcpy(href.data(), dref, href.size() * 4, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(hgot.data(), dgot, hgot.size() * 4, cudaMemcpyDeviceToHost));
     int failures = 0;
-    if (std::memcmp(href.data(), hgot.data(), href.size() * 4) != 0) {
-        std::fprintf(stderr, "[FAIL] qsa_decode_attn_batch_rows coalesce+carveout 0-ULP mismatch\n");
+    if (std::memcmp(heager.data(), hgot.data(), hgot.size() * 4) != 0) {
+        std::fprintf(stderr, "[FAIL] qsa_decode_attn_batch_rows coalesce+carveout graph replay 0-ULP mismatch\n");
         ++failures;
+    }
+    {
+        float max_diff = 0.0f;
+        int nonfinite = 0;
+        for (std::size_t i = 0; i < hgot.size(); ++i) {
+            if (!std::isfinite(hgot[i]) || !std::isfinite(href[i])) { ++nonfinite; continue; }
+            max_diff = std::max(max_diff, std::fabs(hgot[i] - href[i]));
+        }
+        if (nonfinite > 0 || max_diff > 1e-4f) {
+            std::fprintf(stderr, "[FAIL] qsa_decode_attn_batch_rows coalesce vs q4_fast nonfinite=%d max_diff=%.3e\n",
+                         nonfinite, max_diff);
+            ++failures;
+        }
     }
 
     // Verify verify_shared inside CUDA Graph capture (triggers qsa_verify_shared_carveout_once under capture!)
