@@ -923,6 +923,7 @@ int test_mixed_iq2s_iq3xxs_sh9(cudaStream_t s) {
         }
         // Also verify routed-only native_expert_grouped on mixed (IQ2_S, IQ3_XXS) under SH9_IQ3S+VEC128=1
         {
+            native_expert_set_mode(8, 0);
             set_env_val("STRATA_IQ3_SH9", "0");
             set_env_val("STRATA_SH9_IQ3S", "1");
             set_env_val("STRATA_SH9_VEC128", "1");
