@@ -289,6 +289,10 @@ def validate_unsafe_guards(
     args: list[str],
     arch: str,
     guards: list[dict[str, Any]],
+    *,
+    ram_tier: str | None = None,
+    gpu_count: int | None = None,
+    batch: int | None = None,
 ) -> tuple[dict[str, str], list[str], list[str]]:
     """Validate and optionally coerce env+args against unsafe_guards.
 
@@ -298,6 +302,15 @@ def validate_unsafe_guards(
     warnings: list[str] = []
     errors: list[str] = []
 
+    eff_batch = batch
+    if eff_batch is None and "--batch" in args:
+        idx = args.index("--batch") + 1
+        if idx < len(args):
+            try:
+                eff_batch = int(args[idx])
+            except ValueError:
+                eff_batch = None
+
     def _matches(cond: dict[str, Any]) -> bool:
         for key, expected in cond.items():
             if key == "cli_has":
@@ -306,6 +319,23 @@ def validate_unsafe_guards(
             elif key == "arch":
                 if arch != expected:
                     return False
+            elif key == "ram_tier":
+                if ram_tier != expected:
+                    return False
+            elif key == "gpu_count":
+                if gpu_count != expected:
+                    return False
+            elif key == "batch_gt":
+                if eff_batch is None or eff_batch <= int(expected):
+                    return False
+            elif key == "env_gt":
+                for ek, thresh in dict(expected).items():
+                    try:
+                        val = float(out_env.get(ek, "0"))
+                    except ValueError:
+                        return False
+                    if val <= float(thresh):
+                        return False
             elif key.endswith("_NEQ"):
                 real_key = key[: -len("_NEQ")]
                 if real_key in out_env and str(out_env[real_key]) != str(expected):
@@ -356,11 +386,10 @@ def build_cmake_command(topo: dict[str, Any], gcc_cxx: str = "g++-13") -> str:
 
 
 def build_docker_command(topo_id: str, ram_tier_id: str, port: int = 8080) -> str:
-    suffix = {"low-ram-32g": "32g", "mid-ram-64g": "64g", "full-ram-96g": "96g"}[ram_tier_id]
     compose_path = f"recipes/community/{topo_id}/docker-compose.yml"
     return (
-        f"STRATA_CONFIG=config-{suffix}.json STRATA_PORT={port} "
-        f"docker compose -f {compose_path} up -d"
+        f"STRATA_COMMIT=$(git rev-parse HEAD) STRATA_PORT={port} "
+        f"docker compose -f {compose_path} up -d --build"
     )
 
 
@@ -397,7 +426,7 @@ def compose_config(
     env.update({k: str(v) for k, v in quant["env_by_arch"][arch].items()})
     env.update({k: str(v) for k, v in ram_tier["env"].items()})
 
-    # Re-enforce single-GPU and Ampere invariants after ram_tier overlay.
+    # Re-enforce single-GPU, Ampere, and low-RAM safety invariants after ram_tier overlay.
     if gpu_count == 1:
         env["STRATA_QWEN4_DEC_HANDOFF_BF16"] = "0"
         env["STRATA_SPLIT_HEAD_ZERO_DRAM"] = "0"
@@ -405,6 +434,10 @@ def compose_config(
         env["STRATA_QWEN4_PP4_GROUP_BALANCE"] = "0"
         env["STRATA_QWEN4_SPLIT_HEAD_HOST"] = "0"
         env["STRATA_QWEN4_SPLIT_HEAD_GPU0"] = "0"
+        env["STRATA_PIPED_MTP"] = "0"
+        env["STRATA_PIPED_CONCURRENT"] = "0"
+        env["STRATA_PIPED_LOOKUP"] = "0"
+        env["STRATA_PIPED_SUFFIX"] = "0"
         env["STRATA_SHARED_KV_TIER0_MAX_MIB"] = "512"
     if arch == "sm_86":
         env["STRATA_QWEN4_PLE_POSTOPS_FAST"] = "0"
@@ -413,6 +446,19 @@ def compose_config(
         env["STRATA_QWEN4_QSA_IDX_Q32"] = "0"
         env["STRATA_VHEAD_BITPLANE"] = "0"
         env["STRATA_QWEN4_W8_SAFE"] = "0"
+
+    eff_batch = int(topo["batch"])
+    eff_batch_groups = int(topo["batch_groups"])
+    eff_max_ctx = int(topo["max_context"])
+    eff_kv_res = int(topo["kv_resident"])
+    if ram_tier_id == "low-ram-32g":
+        eff_batch = min(eff_batch, 4)
+        eff_batch_groups = min(eff_batch_groups, 2)
+        eff_max_ctx = min(eff_max_ctx, 262144)
+        eff_kv_res = min(eff_kv_res, eff_max_ctx)
+        env["STRATA_BATCH_ADMIT_MAX"] = str(min(int(env.get("STRATA_BATCH_ADMIT_MAX", eff_batch)), eff_batch))
+        env["STRATA_QWEN4_BADMIT_COLD_CAP"] = str(min(int(env.get("STRATA_QWEN4_BADMIT_COLD_CAP", eff_batch)), eff_batch))
+        env["STRATA_PARK_SEGPOOL_MIB"] = str(min(int(env.get("STRATA_PARK_SEGPOOL_MIB", "1024")), 1024))
 
     if visible_gpu_indices is not None and visible_gpu_indices != list(range(gpu_count)):
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in visible_gpu_indices)
@@ -491,17 +537,22 @@ def compose_config(
         "--conversation-cache-min-tokens", "512",
         "--conversation-cache-park-gain", "128",
         "--conversation-cache-min-free-mib", str(ram_tier["conversation_cache_min_free_mib"]),
-        "--batch", str(topo["batch"]),
-        "--batch-groups", str(topo["batch_groups"]),
-        "--max-context", str(topo["max_context"]),
-        "--kv-resident", str(topo["kv_resident"]),
+        "--batch", str(eff_batch),
+        "--batch-groups", str(eff_batch_groups),
+        "--max-context", str(eff_max_ctx),
+        "--kv-resident", str(eff_kv_res),
     ]
 
-    env, warnings, errors = validate_unsafe_guards(env, args, arch, profiles["unsafe_guards"])
+    env, warnings, errors = validate_unsafe_guards(
+        env, args, arch, profiles["unsafe_guards"],
+        ram_tier=ram_tier_id, gpu_count=gpu_count, batch=eff_batch,
+    )
+
+    gpu_list = list(visible_gpu_indices) if visible_gpu_indices is not None else list(range(gpu_count))
 
     cfg: dict[str, Any] = {
-        "$schema": "../../configs/agx-profiles.json",
         "meta": {
+            "profile_source": "configs/agx-profiles.json",
             "topology": topo_id,
             "gpu_model": topo["gpu_model"],
             "gpu_arch": arch,
@@ -510,8 +561,8 @@ def compose_config(
             "ram_tier": ram_tier_id,
             "quant": quant_id,
             "ple": ram_tier["ple"],
-            "batch": topo["batch"],
-            "max_context": topo["max_context"],
+            "batch": eff_batch,
+            "max_context": eff_max_ctx,
             "power_cap_w_per_gpu": topo.get("power_cap_w_per_gpu"),
             "measurement_status": topo["measurement_status"],
             "recommended_build": build_cmake_command(topo),
@@ -519,7 +570,7 @@ def compose_config(
         "exe": f"./{bdir}/strata",
         "cwd": ".",
         "tokenizer": f"{quant['pack']}/tokenizer",
-        "gpu": list(range(gpu_count)),
+        "gpu": gpu_list,
         "host": host,
         "port": port,
         "model_name": quant["model_name"],
@@ -544,12 +595,32 @@ def compose_config(
 def render_docker_compose(topo_id: str, topo: dict[str, Any]) -> str:
     gpu_ids = ",".join(str(i) for i in range(int(topo["gpu_count"])))
     image = topo["docker_image"]
+    cuda_arch = topo["cuda_arch"]
+    ctx_k = f"{int(topo['max_context']) // 1024}k"
+    parallel = str(min(int(topo["batch"]), 8))
+    # Pass arch-verified opt-in switches supported by tools/docker/entrypoint.sh STRATA_SET.
+    strata_set_items = [
+        "STRATA_Q4_OPT=1",
+        f"STRATA_QWEN4_PLE_POSTOPS_FAST={topo['env'].get('STRATA_QWEN4_PLE_POSTOPS_FAST', '0')}",
+        f"STRATA_PF_DM16={topo['env'].get('STRATA_PF_DM16', '0')}",
+    ]
+    if topo["gpu_arch"] == "sm_86":
+        strata_set_items.append("STRATA_RTX30_Q4=1")
+    strata_set = " ".join(strata_set_items)
     return (
         f"# Generated deterministically by tools/agx_wizard.py --render-community-recipes\n"
         f"# Topology: {topo['label']} ({topo['gpu_arch']}, {topo['vram_total_gib']} GiB VRAM)\n"
+        f"# Builds from tools/docker/Dockerfile.src using the real /data + entrypoint.sh contract.\n"
+        f"# Host source-checkout launch: python3 terminal/serve/server.py --engine strata --port 8080 --config recipes/community/{topo_id}/config-64g.json\n"
         f"services:\n"
         f"  strata-agx:\n"
         f"    image: {image}\n"
+        f"    build:\n"
+        f"      context: ../../..\n"
+        f"      dockerfile: tools/docker/Dockerfile.src\n"
+        f"      args:\n"
+        f"        CUDA_ARCHITECTURES: \"{cuda_arch}\"\n"
+        f"        STRATA_COMMIT: ${{STRATA_COMMIT:-local}}\n"
         f"    container_name: strata-agx-{topo_id}\n"
         f"    restart: unless-stopped\n"
         f"    ipc: host\n"
@@ -560,25 +631,22 @@ def render_docker_compose(topo_id: str, topo: dict[str, Any]) -> str:
         f"      stack: 67108864\n"
         f"    environment:\n"
         f"      CUDA_DEVICE_ORDER: PCI_BUS_ID\n"
-        f"      CUDA_VISIBLE_DEVICES: \"{gpu_ids}\"\n"
-        f"      STRATA_CONFIG: ${{STRATA_CONFIG:-config-64g.json}}\n"
-        f"      STRATA_PORT: ${{STRATA_PORT:-8080}}\n"
+        f"      GPUS: \"{gpu_ids}\"\n"
+        f"      FAMILY: qwen4\n"
+        f"      MODEL: ${{STRATA_MODEL:-IQ3_XXS}}\n"
+        f"      MODEL_PATH: /data/models\n"
+        f"      CONTEXT: ${{STRATA_CONTEXT:-{ctx_k}}}\n"
+        f"      PARALLEL: ${{STRATA_PARALLEL:-{parallel}}}\n"
+        f"      KV: {topo['kv']}\n"
+        f"      PORT: \"8080\"\n"
+        f"      PRESET: {topo_id}\n"
+        f"      API_KEY: ${{STRATA_API_KEY:-}}\n"
+        f"      STRATA_SET: \"{strata_set}\"\n"
         f"    ports:\n"
         f"      - \"127.0.0.1:${{STRATA_PORT:-8080}}:8080\"\n"
         f"    volumes:\n"
-        f"      - ./:/config:ro\n"
-        f"      - ../../../models:/app/models:ro\n"
-        f"      - ../../../cache:/app/cache\n"
-        f"      - ../../../logs:/app/logs\n"
-        f"    command:\n"
-        f"      - python3\n"
-        f"      - terminal/serve/server.py\n"
-        f"      - --config\n"
-        f"      - /config/${{STRATA_CONFIG:-config-64g.json}}\n"
-        f"      - --host\n"
-        f"      - 0.0.0.0\n"
-        f"      - --port\n"
-        f"      - \"8080\"\n"
+        f"      - strata-data:/data\n"
+        f"      - ../../../models:/data/models:ro\n"
         f"    deploy:\n"
         f"      resources:\n"
         f"        reservations:\n"
@@ -586,6 +654,8 @@ def render_docker_compose(topo_id: str, topo: dict[str, Any]) -> str:
         f"            - driver: nvidia\n"
         f"              device_ids: [{', '.join(repr(str(i)) for i in range(int(topo['gpu_count'])))}]\n"
         f"              capabilities: [gpu]\n"
+        f"volumes:\n"
+        f"  strata-data:\n"
     )
 
 
@@ -624,9 +694,9 @@ def render_topology_readme(topo_id: str, topo: dict[str, Any], profiles: dict[st
         f"# 1. Build for {topo['gpu_arch']}\n"
         f"{cmake_cmd}\n\n"
         f"# 2. Launch locally (swap config-64g.json for 32g or 96g)\n"
-        f"CUDA_DEVICE_ORDER=PCI_BUS_ID python3 terminal/serve/server.py --config recipes/community/{topo_id}/config-64g.json\n\n"
-        f"# 3. Or launch via Docker Compose\n"
-        f"STRATA_CONFIG=config-64g.json docker compose -f recipes/community/{topo_id}/docker-compose.yml up -d\n\n"
+        f"CUDA_DEVICE_ORDER=PCI_BUS_ID python3 terminal/serve/server.py --engine strata --port 8080 --config recipes/community/{topo_id}/config-64g.json\n\n"
+        f"# 3. Or build & launch via Docker Compose (uses tools/docker/Dockerfile.src + /data volume)\n"
+        f"STRATA_COMMIT=$(git rev-parse HEAD) docker compose -f recipes/community/{topo_id}/docker-compose.yml up -d --build\n\n"
         f"# 4. Verify health + tool calling\n"
         f"python3 tools/agx_wizard.py --verify-server http://127.0.0.1:8080\n"
         f"```\n"
@@ -839,12 +909,14 @@ def main(argv: list[str] | None = None) -> int:
         topo_id, matched_gpus, notes = select_topology(probe.gpus, profiles)
         if args.topology:
             topo_id = args.topology
-        if display_opt is None:
-            use_display = any(g.display_active for g in matched_gpus)
-        else:
-            use_display = display_opt
-        ram_tier_id = args.ram_tier or select_ram_tier(probe.ram_gib, profiles)
         topo = profiles["topologies"][topo_id]
+        if display_opt is not None:
+            use_display = display_opt
+        elif args.topology:
+            use_display = bool(topo.get("default_display", False))
+        else:
+            use_display = any(g.display_active for g in matched_gpus)
+        ram_tier_id = args.ram_tier or select_ram_tier(probe.ram_gib, profiles)
         cfg, warnings, errors = compose_config(
             profiles=profiles,
             topo_id=topo_id,
@@ -866,7 +938,7 @@ def main(argv: list[str] | None = None) -> int:
         cmake_cmd = build_cmake_command(topo, gcc_cxx=probe.gcc_cxx)
         docker_cmd = build_docker_command(topo_id, ram_tier_id, port=args.port)
         serve_cfg = args.write_config.as_posix() if args.write_config else f"recipes/community/{topo_id}/config-{profiles['ram_tiers'][ram_tier_id]['file_suffix']}.json"
-        serve_cmd = f"CUDA_DEVICE_ORDER=PCI_BUS_ID python3 terminal/serve/server.py --config {shlex.quote(serve_cfg)}"
+        serve_cmd = f"CUDA_DEVICE_ORDER=PCI_BUS_ID python3 terminal/serve/server.py --engine strata --port {args.port} --config {shlex.quote(serve_cfg)}"
 
         payload = {
             "probe": asdict(probe),

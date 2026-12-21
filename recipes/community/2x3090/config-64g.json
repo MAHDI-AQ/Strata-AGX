@@ -1,6 +1,6 @@
 {
-  "$schema": "../../configs/agx-profiles.json",
   "meta": {
+    "profile_source": "configs/agx-profiles.json",
     "topology": "2x3090",
     "gpu_model": "RTX 3090",
     "gpu_arch": "sm_86",

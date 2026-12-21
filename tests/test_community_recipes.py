@@ -115,11 +115,17 @@ class TestGeneratedCommunityRecipes(unittest.TestCase):
                             f"{path}: unknown flag {k}",
                         )
 
-                # Zero unsafe_guards errors.
-                _out, _warns, errs = self.wiz.validate_unsafe_guards(env, args, arch, guards)
+                # Zero unsafe_guards errors (including low-RAM & 1-GPU invariants).
+                _out, _warns, errs = self.wiz.validate_unsafe_guards(
+                    env, args, arch, guards,
+                    ram_tier=cfg["meta"]["ram_tier"],
+                    gpu_count=topo["gpu_count"],
+                    batch=cfg["meta"]["batch"],
+                )
                 self.assertEqual(errs, [], f"{path}: unsafe_guards failed: {errs}")
+                self.assertNotIn("$schema", cfg, f"{path}: should not carry a broken relative $schema")
 
-                # Round 5-7b invariants by architecture and topology.
+                # Architecture and topology flag invariants.
                 self.assertEqual(env["CUDA_DEVICE_ORDER"], "PCI_BUS_ID", path)
                 self.assertEqual(env["STRATA_QWEN4_PF_HC_FP8"], "0", path)
                 self.assertEqual(env["STRATA_GROUP_DISTRIBUTED_MTP"], "0", path)
@@ -146,6 +152,10 @@ class TestGeneratedCommunityRecipes(unittest.TestCase):
                     self.assertEqual(args[args.index("--prefill-pipe") + 1], "0", path)
                     self.assertEqual(env["STRATA_QWEN4_DEC_HANDOFF_BF16"], "0", path)
                     self.assertEqual(env["STRATA_SPLIT_HEAD_ZERO_DRAM"], "0", path)
+                    self.assertEqual(env["STRATA_PIPED_MTP"], "0", path)
+                    self.assertEqual(env["STRATA_PIPED_CONCURRENT"], "0", path)
+                    self.assertEqual(env["STRATA_PIPED_LOOKUP"], "0", path)
+                    self.assertEqual(env["STRATA_PIPED_SUFFIX"], "0", path)
                 else:
                     self.assertIn("--layer-split", args, path)
                     self.assertEqual(env["STRATA_QWEN4_DEC_HANDOFF_BF16"], "1", path)
@@ -153,8 +163,12 @@ class TestGeneratedCommunityRecipes(unittest.TestCase):
 
                 if topo_id == "4x4090":
                     self.assertEqual(args[args.index("--layer-split") + 1], "9,21,33", path)
-                    self.assertEqual(args[args.index("--batch") + 1], "24", path)
-                    self.assertEqual(args[args.index("--max-context") + 1], "524288", path)
+                    if fname == "config-32g.json":
+                        self.assertLessEqual(int(args[args.index("--batch") + 1]), 4, path)
+                        self.assertLessEqual(int(env["STRATA_PARK_SEGPOOL_MIB"]), 1024, path)
+                    else:
+                        self.assertEqual(args[args.index("--batch") + 1], "24", path)
+                        self.assertEqual(args[args.index("--max-context") + 1], "524288", path)
 
                 if fname == "config-32g.json":
                     self.assertEqual(args[args.index("--ple-io") + 1], "direct", path)
@@ -162,6 +176,17 @@ class TestGeneratedCommunityRecipes(unittest.TestCase):
                 elif fname == "config-96g.json":
                     self.assertIn("BF16.gguf", args[args.index("--ple-gguf") + 1], path)
                     self.assertEqual(env["STRATA_QWEN4_PLE_COMPACT_Q8"], "0", path)
+
+            # Every generated README and docker-compose must use the real launch/build contract.
+            readme_text = (COMMUNITY_DIR / topo_id / "README.md").read_text(encoding="utf-8")
+            self.assertIn("--engine strata --port 8080", readme_text, topo_id)
+            compose_text = (COMMUNITY_DIR / topo_id / "docker-compose.yml").read_text(encoding="utf-8")
+            self.assertIn("tools/docker/Dockerfile.src", compose_text, topo_id)
+            self.assertIn("strata-agx:local-", compose_text, topo_id)
+            self.assertNotIn("ghcr.io/mahdi-aq/", compose_text, topo_id)
+            self.assertNotIn("/app/models", compose_text, topo_id)
+            self.assertIn("strata-data:/data", compose_text, topo_id)
+            self.assertIn("--engine strata --port 8080", compose_text, topo_id)
 
     def test_public_boundary_cleanliness(self) -> None:
         denylist = _load_external_denylist()

@@ -24,7 +24,7 @@ strata launch --status
 7. **Slow `BF16` PLE boot or high TLB misses on Linux:** Keep `STRATA_THP_DISABLE=0` and `STRATA_PLE_HUGEPAGE_RAM=1` (with `STRATA_CONV_NOHUGEPAGE=1`), and confirm `echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled`.
 8. **Silent swap thrashing (`VmSwap > 0`):** Check `grep VmSwap /proc/$(pgrep -x strata)/status`. If non-zero, drop down one RAM tier (`config-96g.json` → `config-64g.json` → `config-32g.json` with `--ple-io direct`).
 9. **Slow host-to-device transfers (PCIe MaxReadReq too small):** Inspect `sudo lspci -vv -s <gpu_bus_id> | grep MaxReadReq`. Raising MRRS to `4096` bytes (`setpci`) can improve PCIe Gen4 DMA throughput where BIOS/motherboard firmware caps it at `512`.
-10. **Sudden `SIGKILL` (`exit code -9`) from desktop session:** Check `ulimit -R` for a PipeWire real-time CPU cap. Run outside the cap with `systemd-run --user --collect -p LimitRTTIME=infinity -- python3 terminal/serve/server.py --config ...`.
+10. **Sudden `SIGKILL` (`exit code -9`) from desktop session:** Check `ulimit -R` for a PipeWire real-time CPU cap. Run outside the cap with `systemd-run --user --collect -p LimitRTTIME=infinity -- python3 terminal/serve/server.py --engine strata --port 8080 --config ...`.
 
 ## The desktop app and the Terminal
 

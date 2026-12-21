@@ -1,8 +1,16 @@
 # Generated deterministically by tools/agx_wizard.py --render-community-recipes
 # Topology: 2x RTX 4090 (sm_89, 48 GiB VRAM)
+# Builds from tools/docker/Dockerfile.src using the real /data + entrypoint.sh contract.
+# Host source-checkout launch: python3 terminal/serve/server.py --engine strata --port 8080 --config recipes/community/2x4090/config-64g.json
 services:
   strata-agx:
-    image: ghcr.io/mahdi-aq/strata-agx:latest-sm89
+    image: strata-agx:local-sm89
+    build:
+      context: ../../..
+      dockerfile: tools/docker/Dockerfile.src
+      args:
+        CUDA_ARCHITECTURES: "89"
+        STRATA_COMMIT: ${STRATA_COMMIT:-local}
     container_name: strata-agx-2x4090
     restart: unless-stopped
     ipc: host
@@ -13,25 +21,22 @@ services:
       stack: 67108864
     environment:
       CUDA_DEVICE_ORDER: PCI_BUS_ID
-      CUDA_VISIBLE_DEVICES: "0,1"
-      STRATA_CONFIG: ${STRATA_CONFIG:-config-64g.json}
-      STRATA_PORT: ${STRATA_PORT:-8080}
+      GPUS: "0,1"
+      FAMILY: qwen4
+      MODEL: ${STRATA_MODEL:-IQ3_XXS}
+      MODEL_PATH: /data/models
+      CONTEXT: ${STRATA_CONTEXT:-256k}
+      PARALLEL: ${STRATA_PARALLEL:-6}
+      KV: q4_0
+      PORT: "8080"
+      PRESET: 2x4090
+      API_KEY: ${STRATA_API_KEY:-}
+      STRATA_SET: "STRATA_Q4_OPT=1 STRATA_QWEN4_PLE_POSTOPS_FAST=1 STRATA_PF_DM16=1"
     ports:
       - "127.0.0.1:${STRATA_PORT:-8080}:8080"
     volumes:
-      - ./:/config:ro
-      - ../../../models:/app/models:ro
-      - ../../../cache:/app/cache
-      - ../../../logs:/app/logs
-    command:
-      - python3
-      - terminal/serve/server.py
-      - --config
-      - /config/${STRATA_CONFIG:-config-64g.json}
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8080"
+      - strata-data:/data
+      - ../../../models:/data/models:ro
     deploy:
       resources:
         reservations:
@@ -39,3 +44,5 @@ services:
             - driver: nvidia
               device_ids: ['0', '1']
               capabilities: [gpu]
+volumes:
+  strata-data:

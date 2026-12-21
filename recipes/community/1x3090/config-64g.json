@@ -1,6 +1,6 @@
 {
-  "$schema": "../../configs/agx-profiles.json",
   "meta": {
+    "profile_source": "configs/agx-profiles.json",
     "topology": "1x3090",
     "gpu_model": "RTX 3090",
     "gpu_arch": "sm_86",
@@ -99,9 +99,9 @@
     "STRATA_PF_DM16": "0",
     "STRATA_PF_GEMM_FUSED_SCALE_EPILOGUE": "1",
     "STRATA_PF_W8_CACHE": "0",
-    "STRATA_PIPED_CONCURRENT": "1",
-    "STRATA_PIPED_LOOKUP": "1",
-    "STRATA_PIPED_MTP": "1",
+    "STRATA_PIPED_CONCURRENT": "0",
+    "STRATA_PIPED_LOOKUP": "0",
+    "STRATA_PIPED_MTP": "0",
     "STRATA_PIPED_SUFFIX": "0",
     "STRATA_PLE_COMPACT": "1",
     "STRATA_PLE_COPY_STREAM": "1",

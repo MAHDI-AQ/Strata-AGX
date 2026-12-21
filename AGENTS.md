@@ -20,7 +20,7 @@ cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITEC
 cmake --build build-q4lite -j
 
 # 3. Serve on localhost (OpenAI + Anthropic compatible) and verify health + tool calling
-CUDA_DEVICE_ORDER=PCI_BUS_ID python3 terminal/serve/server.py --engine strata --config ./strata-local.json
+CUDA_DEVICE_ORDER=PCI_BUS_ID python3 terminal/serve/server.py --engine strata --port 8080 --config ./strata-local.json
 python3 tools/agx_wizard.py --verify-server http://127.0.0.1:8080
 ```
 

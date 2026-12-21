@@ -22,10 +22,10 @@ Generated deterministically from [`configs/agx-profiles.json`](../../../configs/
 cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="89" -DCMAKE_CXX_COMPILER=g++-13 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_ADA_FP8=ON && cmake --build build-q4lite -j
 
 # 2. Launch locally (swap config-64g.json for 32g or 96g)
-CUDA_DEVICE_ORDER=PCI_BUS_ID python3 terminal/serve/server.py --config recipes/community/2x4090/config-64g.json
+CUDA_DEVICE_ORDER=PCI_BUS_ID python3 terminal/serve/server.py --engine strata --port 8080 --config recipes/community/2x4090/config-64g.json
 
-# 3. Or launch via Docker Compose
-STRATA_CONFIG=config-64g.json docker compose -f recipes/community/2x4090/docker-compose.yml up -d
+# 3. Or build & launch via Docker Compose (uses tools/docker/Dockerfile.src + /data volume)
+STRATA_COMMIT=$(git rev-parse HEAD) docker compose -f recipes/community/2x4090/docker-compose.yml up -d --build
 
 # 4. Verify health + tool calling
 python3 tools/agx_wizard.py --verify-server http://127.0.0.1:8080

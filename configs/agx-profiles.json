@@ -147,6 +147,35 @@
       },
       "action": "warn",
       "reason": "Keep STRATA_GROUP_DISTRIBUTED_MTP=0 unless explicitly benchmarking experimental MTP pooling."
+    },
+    {
+      "id": "high-batch-on-low-ram",
+      "if": {
+        "ram_tier": "low-ram-32g",
+        "batch_gt": 8
+      },
+      "action": "reject",
+      "reason": "High concurrent batch (>8) risks host OOM/swap on 32 GiB RAM; clamp batch <= 4 on low-ram-32g."
+    },
+    {
+      "id": "large-park-segpool-on-low-ram",
+      "if": {
+        "ram_tier": "low-ram-32g",
+        "env_gt": {
+          "STRATA_PARK_SEGPOOL_MIB": 1024
+        }
+      },
+      "action": "reject",
+      "reason": "STRATA_PARK_SEGPOOL_MIB > 1024 risks host OOM/swap on 32 GiB RAM; clamp to <= 1024."
+    },
+    {
+      "id": "single-gpu-piped-flags",
+      "if": {
+        "gpu_count": 1,
+        "STRATA_PIPED_CONCURRENT": "1"
+      },
+      "action": "reject",
+      "reason": "Single-GPU topologies have no pipeline stages; set STRATA_PIPED_CONCURRENT=0."
     }
   ],
   "_base_universal": {
@@ -383,7 +412,7 @@
       "vram_total_gib": 24,
       "build_dir": "build-q4lite-sm86",
       "cmake_ada_fp8": false,
-      "docker_image": "ghcr.io/mahdi-aq/strata-agx:latest-sm86",
+      "docker_image": "strata-agx:local-sm86",
       "power_cap_w_per_gpu": 300,
       "measurement_status": "tbd",
       "default_display": false,
@@ -429,11 +458,14 @@
         "STRATA_QWEN4_PP4_GROUP_BALANCE": "0",
         "STRATA_QWEN4_SPLIT_HEAD_HOST": "0",
         "STRATA_QWEN4_SPLIT_HEAD_GPU0": "0",
+        "STRATA_PIPED_MTP": "0",
+        "STRATA_PIPED_CONCURRENT": "0",
+        "STRATA_PIPED_LOOKUP": "0",
+        "STRATA_PIPED_SUFFIX": "0",
         "STRATA_SHARED_KV_TIER0_MAX_MIB": "512",
         "STRATA_BATCH_ADMIT_MAX": "2",
         "STRATA_QWEN4_BADMIT_COLD_CAP": "2",
         "STRATA_BATCH_FIXED_GRAPH_BUCKETS": "1",
-        "STRATA_PIPED_SUFFIX": "0",
         "STRATA_PARK_SEGPOOL_MIB": "1024",
         "STRATA_NVME_HIGH_GIB": "80",
         "STRATA_NVME_LOW_GIB": "60",
@@ -450,7 +482,7 @@
       "vram_total_gib": 48,
       "build_dir": "build-q4lite-sm86",
       "cmake_ada_fp8": false,
-      "docker_image": "ghcr.io/mahdi-aq/strata-agx:latest-sm86",
+      "docker_image": "strata-agx:local-sm86",
       "power_cap_w_per_gpu": 300,
       "measurement_status": "measured",
       "default_display": true,
@@ -517,7 +549,7 @@
       "vram_total_gib": 24,
       "build_dir": "build-q4lite",
       "cmake_ada_fp8": true,
-      "docker_image": "ghcr.io/mahdi-aq/strata-agx:latest-sm89",
+      "docker_image": "strata-agx:local-sm89",
       "power_cap_w_per_gpu": null,
       "measurement_status": "tbd",
       "default_display": false,
@@ -567,6 +599,10 @@
         "STRATA_QWEN4_PP4_GROUP_BALANCE": "0",
         "STRATA_QWEN4_SPLIT_HEAD_HOST": "0",
         "STRATA_QWEN4_SPLIT_HEAD_GPU0": "0",
+        "STRATA_PIPED_MTP": "0",
+        "STRATA_PIPED_CONCURRENT": "0",
+        "STRATA_PIPED_LOOKUP": "0",
+        "STRATA_PIPED_SUFFIX": "0",
         "STRATA_SHARED_KV_TIER0_MAX_MIB": "512",
         "STRATA_BATCH_ADMIT_MAX": "2",
         "STRATA_QWEN4_BADMIT_COLD_CAP": "2",
@@ -586,7 +622,7 @@
       "vram_total_gib": 48,
       "build_dir": "build-q4lite",
       "cmake_ada_fp8": true,
-      "docker_image": "ghcr.io/mahdi-aq/strata-agx:latest-sm89",
+      "docker_image": "strata-agx:local-sm89",
       "power_cap_w_per_gpu": null,
       "measurement_status": "tbd",
       "default_display": false,
@@ -658,7 +694,7 @@
       "vram_total_gib": 72,
       "build_dir": "build-q4lite",
       "cmake_ada_fp8": true,
-      "docker_image": "ghcr.io/mahdi-aq/strata-agx:latest-sm89",
+      "docker_image": "strata-agx:local-sm89",
       "power_cap_w_per_gpu": null,
       "measurement_status": "tbd",
       "default_display": false,
@@ -730,7 +766,7 @@
       "vram_total_gib": 96,
       "build_dir": "build-q4lite",
       "cmake_ada_fp8": true,
-      "docker_image": "ghcr.io/mahdi-aq/strata-agx:latest-sm89",
+      "docker_image": "strata-agx:local-sm89",
       "power_cap_w_per_gpu": null,
       "measurement_status": "measured",
       "default_display": false,

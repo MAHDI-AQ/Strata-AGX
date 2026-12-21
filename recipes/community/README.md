@@ -1,6 +1,6 @@
 # Strata-AGX Community Multi-GPU Recipes
 
-Drop-in, schema-validated `Qwen4-35B-A3B` serving configs for consumer NVIDIA GPUs (`1×`/`2× RTX 3090` Ampere `sm_86` and `1×`/`2×`/`3×`/`4× RTX 4090` Ada `sm_89`). Every recipe validates against [`schema.json`](schema.json) and includes explicit VRAM/RAM budget math, opt-in acceleration flags, and safety guards.
+Drop-in, validated `Qwen4-35B-A3B` serving configs for consumer NVIDIA GPUs (`1×`/`2× RTX 3090` Ampere `sm_86` and `1×`/`2×`/`3×`/`4× RTX 4090` Ada `sm_89`). The 12 flat goal-based JSON files validate against [`schema.json`](schema.json); the 6 turnkey folders below are generated deterministically from [`configs/agx-profiles.json`](../../configs/agx-profiles.json) (`agx-profiles-v2`) and validated by `tests/test_community_recipes.py`.
 
 See [`docs/COMMUNITY-RECIPES.md`](../../docs/COMMUNITY-RECIPES.md) for the full sizing guide, verified benchmark numbers, and LoRA/benchmarking instructions.
 

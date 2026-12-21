@@ -1,6 +1,6 @@
 {
-  "$schema": "../../configs/agx-profiles.json",
   "meta": {
+    "profile_source": "configs/agx-profiles.json",
     "topology": "2x3090",
     "gpu_model": "RTX 3090",
     "gpu_arch": "sm_86",
@@ -10,7 +10,7 @@
     "quant": "iq3_xxs",
     "ple": "q8",
     "batch": 4,
-    "max_context": 524288,
+    "max_context": 262144,
     "power_cap_w_per_gpu": 300,
     "measurement_status": "measured",
     "recommended_build": "cmake -S engine -B build-q4lite-sm86 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=\"86\" -DCMAKE_CXX_COMPILER=g++-13 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite && cmake --build build-q4lite-sm86 -j"
@@ -97,7 +97,7 @@
     "STRATA_NVME_REAPER": "1",
     "STRATA_NVME_STREAM_HYDRATE": "1",
     "STRATA_NVME_TTL_SEC": "604800",
-    "STRATA_PARK_SEGPOOL_MIB": "2048",
+    "STRATA_PARK_SEGPOOL_MIB": "1024",
     "STRATA_PF_DM16": "0",
     "STRATA_PF_GEMM_FUSED_SCALE_EPILOGUE": "1",
     "STRATA_PF_W8_CACHE": "0",
@@ -256,8 +256,8 @@
     "--batch-groups",
     "2",
     "--max-context",
-    "524288",
+    "262144",
     "--kv-resident",
-    "524288"
+    "262144"
   ]
 }

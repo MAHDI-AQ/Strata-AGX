@@ -158,7 +158,26 @@ class TestAgxWizard(unittest.TestCase):
             self.assertEqual(cfg_1x["args"][cfg_1x["args"].index("--ple-io") + 1], "direct")
             self.assertEqual(cfg_1x["env"]["STRATA_QWEN4_DEC_HANDOFF_BF16"], "0")
             self.assertEqual(cfg_1x["env"]["STRATA_SPLIT_HEAD_ZERO_DRAM"], "0")
+            self.assertEqual(cfg_1x["env"]["STRATA_PIPED_MTP"], "0")
+            self.assertEqual(cfg_1x["env"]["STRATA_PIPED_CONCURRENT"], "0")
+            self.assertEqual(cfg_1x["env"]["STRATA_PIPED_LOOKUP"], "0")
+            self.assertEqual(cfg_1x["env"]["STRATA_PIPED_SUFFIX"], "0")
             self.assertEqual(cfg_1x["env"]["STRATA_PLE_HUGEPAGE_RAM"], "0")
+
+        # Low-RAM 4x4090 must clamp batch, context, and segpool cleanly.
+        cfg_4x_32g, _w, err_4x_32g = self.wiz.compose_config(self.profiles, "4x4090", "low-ram-32g", "iq3_xxs")
+        self.assertEqual(err_4x_32g, [])
+        self.assertLessEqual(int(cfg_4x_32g["args"][cfg_4x_32g["args"].index("--batch") + 1]), 4)
+        self.assertLessEqual(int(cfg_4x_32g["env"]["STRATA_PARK_SEGPOOL_MIB"]), 1024)
+        self.assertNotIn("$schema", cfg_4x_32g)
+
+        # Heterogeneous GPU indices must match cfg["gpu"] and CUDA_VISIBLE_DEVICES.
+        cfg_h, _w, err_h = self.wiz.compose_config(
+            self.profiles, "2x4090", "mid-ram-64g", "iq3_xxs", visible_gpu_indices=[1, 2]
+        )
+        self.assertEqual(err_h, [])
+        self.assertEqual(cfg_h["gpu"], [1, 2])
+        self.assertEqual(cfg_h["env"]["CUDA_VISIBLE_DEVICES"], "1,2")
 
     def test_unsafe_guards_reject_coerce_and_warn(self) -> None:
         guards = self.profiles["unsafe_guards"]
@@ -180,13 +199,25 @@ class TestAgxWizard(unittest.TestCase):
         self.assertEqual(errs, [])
         self.assertEqual(out["STRATA_QSA_IDX_FP16"], "0")
         self.assertTrue(any("qsa-idx-fp8-supersedes-fp16" in w for w in warns))
-        # Warn: Ampere DM16 / PLE_POSTOPS_FAST
+        # Reject: Ampere DM16 / PLE_POSTOPS_FAST warnings
         _out, warns, errs = self.wiz.validate_unsafe_guards(
             {"STRATA_PF_DM16": "1", "STRATA_QWEN4_PLE_POSTOPS_FAST": "1"}, [], "sm_86", guards
         )
         self.assertEqual(errs, [])
         self.assertTrue(any("pf-dm16-sm86" in w for w in warns))
         self.assertTrue(any("ple-postops-fast-sm86" in w for w in warns))
+        # Reject: low-RAM OOM guards
+        _out, _w, errs = self.wiz.validate_unsafe_guards(
+            {"STRATA_PARK_SEGPOOL_MIB": "4608"}, ["--batch", "24"], "sm_89", guards,
+            ram_tier="low-ram-32g", gpu_count=4, batch=24,
+        )
+        self.assertTrue(any("high-batch-on-low-ram" in e for e in errs))
+        self.assertTrue(any("large-park-segpool-on-low-ram" in e for e in errs))
+        # Reject: single-GPU piped concurrent
+        _out, _w, errs = self.wiz.validate_unsafe_guards(
+            {"STRATA_PIPED_CONCURRENT": "1"}, [], "sm_86", guards, gpu_count=1
+        )
+        self.assertTrue(any("single-gpu-piped-flags" in e for e in errs))
 
     def test_cli_json_and_write_config_and_mock_probe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -214,10 +245,42 @@ class TestAgxWizard(unittest.TestCase):
             self.assertEqual(payload["display_mode"], "display")
             self.assertIn("cmake --build build-q4lite-sm86", payload["cmake_command"])
             self.assertIn("docker compose", payload["docker_command"])
+            self.assertIn("--engine strata --port 8080", payload["serve_command"])
             self.assertTrue(out_cfg.is_file())
             disk = json.loads(out_cfg.read_text(encoding="utf-8"))
             self.assertEqual(disk["meta"]["topology"], "2x3090")
             self.assertEqual(disk["args"][disk["args"].index("--vram-reserve-mib") + 1], "2500")
+
+        # --topology 2x3090 without --display/--headless must respect default_display=True
+        proc_def = subprocess.run(
+            [sys.executable, str(WIZARD_PATH), "--topology", "2x3090", "--ram-gb", "64", "--json"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(proc_def.returncode, 0, proc_def.stderr)
+        pdef = json.loads(proc_def.stdout)
+        self.assertEqual(pdef["display_mode"], "display")
+        self.assertEqual(pdef["config"]["args"][pdef["config"]["args"].index("--layer-split") + 1], "14")
+        self.assertIn("--engine strata --port 8080", pdef["serve_command"])
+
+        # A/B verifier vanilla arm must use safe-minimal with zero leaked AGX flags
+        ab_spec = importlib.util.spec_from_file_location("agx_ab_verify", REPO_ROOT / "tools" / "agx_ab_verify.py")
+        ab_mod = importlib.util.module_from_spec(ab_spec)
+        assert ab_spec.loader is not None
+        ab_spec.loader.exec_module(ab_mod)
+        venv = ab_mod.build_vanilla_env()
+        self.assertEqual(venv["STRATA_Q4_OPT"], "0")
+        self.assertEqual(venv["STRATA_RTX30_Q4"], "0")
+        self.assertEqual(venv["STRATA_DEFAULTS"], "026")
+        for leaked in ("STRATA_PF_DM16", "STRATA_QWEN4_DEC_HANDOFF_BF16", "STRATA_PIPED_MTP", "STRATA_PIPED_CONCURRENT", "STRATA_BATCH_ADMIT"):
+            self.assertNotIn(leaked, venv)
+        ab_dry = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "agx_ab_verify.py"), "--config", str(REPO_ROOT / "recipes" / "community" / "2x3090" / "config-64g.json"), "--dry-run", "--json"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(ab_dry.returncode, 0, ab_dry.stderr)
+        ab_plan = json.loads(ab_dry.stdout)
+        self.assertTrue(ab_plan["arms"][0]["replace_env"])
+        self.assertNotIn("STRATA_PF_DM16", ab_plan["arms"][0]["env"])
 
         # Mock full auto-probe
         mock_gpus = [self.wiz.GpuInfo(0, "NVIDIA GeForce RTX 4090", "sm_89", 24576, "8.9", False)]

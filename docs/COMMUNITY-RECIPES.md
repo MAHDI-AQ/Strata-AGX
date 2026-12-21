@@ -21,7 +21,7 @@ python3 tools/agx_wizard.py --verify-server http://127.0.0.1:8080
 ```
 
 > **Copy-Paste Prompt for Coding Agents:**
-> *"Run `python3 tools/agx_wizard.py --non-interactive --write-config ./strata-local.json --json`, run the printed `cmake_command`, start `terminal/serve/server.py` from the repository root with `./strata-local.json` on `127.0.0.1:8080`, and confirm `python3 tools/agx_wizard.py --verify-server http://127.0.0.1:8080` passes."*
+> *"Run `python3 tools/agx_wizard.py --non-interactive --write-config ./strata-local.json --json`, run the printed `cmake_command`, start `terminal/serve/server.py --engine strata --port 8080 --config ./strata-local.json` from the repository root, and confirm `python3 tools/agx_wizard.py --verify-server http://127.0.0.1:8080` passes."*
 
 Turnkey per-rig folders (each containing `README.md`, `docker-compose.yml`, `config-32g.json`, `config-64g.json`, and `config-96g.json`) are generated deterministically from [`configs/agx-profiles.json`](../configs/agx-profiles.json) (`$schema: agx-profiles-v2`):
 [`1x3090`](../recipes/community/1x3090/) ·

@@ -88,6 +88,20 @@ def _sample_gpu_watts() -> float | None:
         return None
 
 
+VANILLA_SAFE_MINIMAL_ENV: dict[str, str] = {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "STRATA_Q4_OPT": "0",
+    "STRATA_RTX30_Q4": "0",
+    "STRATA_DEFAULTS": "026",
+    "STRATA_CACHE_TELEMETRY": "1",
+}
+
+
+def build_vanilla_env() -> dict[str, str]:
+    """Return a clean safe-minimal environment with zero leaked Strata-AGX flags."""
+    return dict(VANILLA_SAFE_MINIMAL_ENV)
+
+
 def _run_arm(
     base_cfg: dict[str, Any],
     arm_name: str,
@@ -96,6 +110,8 @@ def _run_arm(
     contexts: list[int],
     decode_tokens: int,
     rounds: int,
+    *,
+    replace_env: bool = False,
 ) -> dict[str, Any]:
     prefill_samples: dict[int, list[float]] = {c: [] for c in contexts}
     decode_samples: list[float] = []
@@ -107,18 +123,21 @@ def _run_arm(
         cfg["port"] = port
         cfg["host"] = "127.0.0.1"
         cfg["log"] = str(Path(tmp) / f"ab_{arm_name}.log")
-        cfg_env = dict(cfg.get("env") or {})
-        cfg_env.update(env_override)
+        if replace_env:
+            cfg_env = dict(env_override)
+        else:
+            cfg_env = dict(cfg.get("env") or {})
+            cfg_env.update(env_override)
         cfg["env"] = cfg_env
         cfg_path = Path(tmp) / f"ab_{arm_name}.json"
         cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
-        penv = dict(os.environ)
+        penv = {k: v for k, v in os.environ.items() if not (replace_env and k.startswith("STRATA_"))}
         penv.update(env_override)
         penv["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
         proc = subprocess.Popen(
-            [sys.executable, "terminal/serve/server.py", "--config", str(cfg_path)],
+            [sys.executable, "terminal/serve/server.py", "--engine", "strata", "--port", str(port), "--config", str(cfg_path)],
             env=penv,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -236,26 +255,28 @@ def main(argv: list[str] | None = None) -> int:
             "decode_tokens": args.decode_tokens,
             "rounds": args.rounds,
             "arms": [
-                {"name": "vanilla", "env": {"STRATA_Q4_OPT": "0", "STRATA_RTX30_Q4": "0"}},
-                {"name": "agx", "env": {"STRATA_Q4_OPT": "1"}},
+                {"name": "vanilla", "replace_env": True, "env": build_vanilla_env()},
+                {"name": "agx", "replace_env": False, "env": {"STRATA_Q4_OPT": "1"}},
             ],
         }
         if args.json:
             print(json.dumps(plan, indent=2))
         else:
             print(f"A/B dry-run plan for {args.config}:")
-            print(f"  Arms     : vanilla (STRATA_Q4_OPT=0) vs agx (config env)")
-            print(f"  Contexts : {contexts} | decode={args.decode_tokens} tok | rounds={args.rounds} | port={args.port}")
+            print("  Arms     : vanilla (safe-minimal, zero leaked AGX flags) vs agx (config env)")
+            print(f"  Engine   : --engine strata --port {args.port}")
+            print(f"  Contexts : {contexts} | decode={args.decode_tokens} tok | rounds={args.rounds}")
         return 0
 
     vanilla = _run_arm(
         base_cfg,
         "vanilla",
-        {"STRATA_Q4_OPT": "0", "STRATA_RTX30_Q4": "0"},
+        build_vanilla_env(),
         args.port,
         contexts,
         args.decode_tokens,
         args.rounds,
+        replace_env=True,
     )
     agx = _run_arm(base_cfg, "agx", {}, args.port, contexts, args.decode_tokens, args.rounds)
     if args.json:
