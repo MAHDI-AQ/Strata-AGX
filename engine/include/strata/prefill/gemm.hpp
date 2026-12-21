@@ -142,6 +142,20 @@ public:
     static int active_decodes() noexcept;
     size_t i8_tuned_plan_count_for_test() const;
     size_t i8_plan_count_for_test() const { return lt_i8_plans_.size(); }
+    /// STRATA_QWEN4_PF_HC_FP8=1|2: pre-quantized INT8 hyper-connection weight view (hc_down K_GRP=64, hc_up per-row).
+    struct HcI8View {
+        const int8_t* w_i8 = nullptr;
+        const float* scale_w = nullptr;
+        bool valid() const noexcept { return w_i8 != nullptr && scale_w != nullptr; }
+    };
+    HcI8View hc_i8_lookup(const void* key, int64_t N, int64_t K, int k_grp) const noexcept;
+    HcI8View hc_i8_cache_bf16(const void* key, const uint16_t* w_bf16, int64_t N, int64_t K, int k_grp);
+    bool hc_quantize_x_bf16_kgrp64(const uint16_t* X_bf16, int64_t T, int64_t K, int64_t ldx,
+                                   const int8_t*& out_x_i8, const float*& out_sx_grp);
+    bool hc_i8_frozen() const noexcept { return hc_i8_frozen_; }
+    size_t hc_i8_cache_count() const noexcept { return hc_i8_.size(); }
+    int64_t hc_i8_cache_bytes() const noexcept { return hc_i8_used_; }
+    void set_hc_i8_min_free_for_test(int64_t bytes) noexcept { hc_i8_min_free_bytes_ = bytes; }
 #endif
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
@@ -424,6 +438,20 @@ private:
         }
     };
     std::unordered_map<I8AlgoKey, AlgoCacheVal, I8AlgoKeyHash> lt_i8_plans_;
+    // STRATA_QWEN4_PF_HC_FP8=1|2: per-GPU pre-quantized INT8 cache for tiny hc_down/hc_up matrices.
+    struct HcI8Entry {
+        const void* key;
+        int64_t n, k;
+        int k_grp;
+        int8_t* d;
+        float* scale_w;
+        int64_t total_bytes;
+    };
+    std::vector<HcI8Entry> hc_i8_;
+    int64_t hc_i8_used_ = 0;
+    bool hc_i8_frozen_ = false;
+    int64_t hc_i8_min_free_bytes_ = 768ll << 20;
+    static constexpr int64_t kHcI8MaxBudgetBytes = 96ll << 20;
 #endif
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)

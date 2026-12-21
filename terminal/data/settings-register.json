@@ -79489,6 +79489,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PF_HC_FP8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 1007,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "number",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): pre-quantizes Qwen4 hyper-connection down (K_GRP=64 INT8) and up (per-row K=256 INT8) weights once per GPU with a 768 MiB free-VRAM floor and 96 MiB cache cap, fuses inline K_GRP=64 xn quantization into vec128 gr_write_norm_rs (zero extra activation VRAM), and executes full-rate IMMA.16832 down+SiLU and up+mix kernels (=1 for T>=256; =2 for all T>=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PF_HC_IMMA",
    "backends": [
     "cuda"
@@ -79513,6 +79541,34 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): routes Qwen4 hyper-connection down+SiLU and up+mix projections directly through Q8_0 (AoS or warp-coalesced uint4 SOA128, 0 extra VRAM) or BF16 -> INT8 IMMA.16832 (0 spills), unblocks STRATA_PF_GR_FUSED_UPMIX alongside STRATA_PF_HCDOWN_CUDA=1, and extends L2-strip-mined fused HC transitions to both FP32 R and STRATA_PF_R16=1 scaled-FP16 R16.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_PF_HC_VEC128",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 991,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA, default=0): decouples 128-bit vectorized hyper-connection write+norm+inject (gr_write_norm_rs_tok_vec128_kernel) from STRATA_PF_GR_FUSED_UPMIX=1 so both attention and FFN halves run vectorized even under --prefill-slim-workspace.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -966,6 +966,10 @@ Gemm::~Gemm() {
         if (e.d) (void) cudaFree(e.d);
         if (e.scale_w) (void) cudaFree(e.scale_w);
     }
+    for (HcI8Entry& e : hc_i8_) {
+        if (e.d) (void) cudaFree(e.d);
+        if (e.scale_w) (void) cudaFree(e.scale_w);
+    }
     if (d_x_i8_) (void) cudaFree(d_x_i8_);
     if (d_sx_i8_) (void) cudaFree(d_sx_i8_);
     if (req8_scratch_) { (void) cudaFree(req8_scratch_); req8_scratch_ = nullptr; req8_scratch_cap_ = 0; }
@@ -2768,6 +2772,168 @@ __global__ void __launch_bounds__(256) f16_per_kgrp256_quantize_i8_kernel(
         grp_out[base + 5] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f5 * inv))));
         grp_out[base + 6] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f6 * inv))));
         grp_out[base + 7] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f7 * inv))));
+    }
+}
+
+__device__ __forceinline__ uint2 pack8_bf16_to_i8(uint4 v, float inv) {
+    const int q0 = max(-127, min(127, __float2int_rn(__uint_as_float(v.x << 16) * inv)));
+    const int q1 = max(-127, min(127, __float2int_rn(__uint_as_float(v.x & 0xffff0000u) * inv)));
+    const int q2 = max(-127, min(127, __float2int_rn(__uint_as_float(v.y << 16) * inv)));
+    const int q3 = max(-127, min(127, __float2int_rn(__uint_as_float(v.y & 0xffff0000u) * inv)));
+    const int q4 = max(-127, min(127, __float2int_rn(__uint_as_float(v.z << 16) * inv)));
+    const int q5 = max(-127, min(127, __float2int_rn(__uint_as_float(v.z & 0xffff0000u) * inv)));
+    const int q6 = max(-127, min(127, __float2int_rn(__uint_as_float(v.w << 16) * inv)));
+    const int q7 = max(-127, min(127, __float2int_rn(__uint_as_float(v.w & 0xffff0000u) * inv)));
+    const uint32_t lo = (static_cast<uint32_t>(q0) & 0xffu) |
+                        ((static_cast<uint32_t>(q1) & 0xffu) << 8) |
+                        ((static_cast<uint32_t>(q2) & 0xffu) << 16) |
+                        ((static_cast<uint32_t>(q3) & 0xffu) << 24);
+    const uint32_t hi = (static_cast<uint32_t>(q4) & 0xffu) |
+                        ((static_cast<uint32_t>(q5) & 0xffu) << 8) |
+                        ((static_cast<uint32_t>(q6) & 0xffu) << 16) |
+                        ((static_cast<uint32_t>(q7) & 0xffu) << 24);
+    return make_uint2(lo, hi);
+}
+
+// Per-K_GRP=64 symmetric INT8 quantizer for BF16 HC weights (hc_down) and activations (xn16 fallback).
+// 8 lanes (1/4 warp) per 64-elem group (32 groups/block), group-major d_scale[g * eff_sld + r], 0 SMEM, 0 spills.
+__global__ void __launch_bounds__(256) bf16_per_kgrp64_quantize_i8_kernel(
+    const uint16_t* __restrict__ src, int8_t* __restrict__ dst, float* __restrict__ d_scale,
+    int64_t R, int64_t K, int64_t ld, int64_t scale_ld = 0) {
+    const int64_t n_grp = K >> 6;
+    const int64_t eff_sld = (scale_ld > 0) ? scale_ld : R;
+    const int64_t sg = (static_cast<int64_t>(blockIdx.x) << 5) + static_cast<int64_t>(threadIdx.x >> 3);
+    if (sg >= R * n_grp) return;
+
+    const int slane = threadIdx.x & 7;
+    const int64_t r = sg / n_grp;
+    const int64_t g = sg - r * n_grp;
+    const uint16_t* grp_in = src + r * ld + (g << 6);
+    int8_t* grp_out = dst + r * K + (g << 6);
+
+    const bool can_vec = ((reinterpret_cast<uintptr_t>(grp_in) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(grp_out) & 7u) == 0);
+    if (can_vec) {
+        const uint4 v = reinterpret_cast<const uint4*>(grp_in)[slane];
+        float gmax = fmaxf(
+            fmaxf(fmaxf(fabsf(__uint_as_float(v.x << 16)), fabsf(__uint_as_float(v.x & 0xffff0000u))),
+                  fmaxf(fabsf(__uint_as_float(v.y << 16)), fabsf(__uint_as_float(v.y & 0xffff0000u)))),
+            fmaxf(fmaxf(fabsf(__uint_as_float(v.z << 16)), fabsf(__uint_as_float(v.z & 0xffff0000u))),
+                  fmaxf(fabsf(__uint_as_float(v.w << 16)), fabsf(__uint_as_float(v.w & 0xffff0000u)))));
+        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 4));
+        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 2));
+        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 1));
+        const float inv = (gmax > 1e-30f) ? (127.0f / gmax) : 0.0f;
+        if (slane == 0) d_scale[g * eff_sld + r] = gmax * (1.0f / 127.0f);
+        reinterpret_cast<uint2*>(grp_out)[slane] = pack8_bf16_to_i8(v, inv);
+    } else {
+        const int base = slane << 3;
+        const float f0 = __uint_as_float(static_cast<uint32_t>(grp_in[base + 0]) << 16);
+        const float f1 = __uint_as_float(static_cast<uint32_t>(grp_in[base + 1]) << 16);
+        const float f2 = __uint_as_float(static_cast<uint32_t>(grp_in[base + 2]) << 16);
+        const float f3 = __uint_as_float(static_cast<uint32_t>(grp_in[base + 3]) << 16);
+        const float f4 = __uint_as_float(static_cast<uint32_t>(grp_in[base + 4]) << 16);
+        const float f5 = __uint_as_float(static_cast<uint32_t>(grp_in[base + 5]) << 16);
+        const float f6 = __uint_as_float(static_cast<uint32_t>(grp_in[base + 6]) << 16);
+        const float f7 = __uint_as_float(static_cast<uint32_t>(grp_in[base + 7]) << 16);
+        float gmax = fmaxf(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))),
+                           fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
+        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 4));
+        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 2));
+        gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 1));
+        const float inv = (gmax > 1e-30f) ? (127.0f / gmax) : 0.0f;
+        if (slane == 0) d_scale[g * eff_sld + r] = gmax * (1.0f / 127.0f);
+        grp_out[base + 0] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f0 * inv))));
+        grp_out[base + 1] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f1 * inv))));
+        grp_out[base + 2] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f2 * inv))));
+        grp_out[base + 3] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f3 * inv))));
+        grp_out[base + 4] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f4 * inv))));
+        grp_out[base + 5] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f5 * inv))));
+        grp_out[base + 6] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f6 * inv))));
+        grp_out[base + 7] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f7 * inv))));
+    }
+}
+
+// Fast 1-warp-per-row symmetric INT8 quantizer for K=256 BF16 hc_up weights [R, 256], 0 SMEM, 0 spills.
+__global__ void __launch_bounds__(256) bf16_per_row256_quantize_i8_kernel(
+    const uint16_t* __restrict__ src, int8_t* __restrict__ dst, float* __restrict__ d_scale, int64_t R) {
+    const int64_t r = (static_cast<int64_t>(blockIdx.x) << 3) + static_cast<int64_t>(threadIdx.x >> 5);
+    if (r >= R) return;
+    const int lane = threadIdx.x & 31;
+    const uint16_t* row_in = src + r * 256;
+    int8_t* row_out = dst + r * 256;
+    const bool can_vec = ((reinterpret_cast<uintptr_t>(row_in) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(row_out) & 7u) == 0);
+    if (can_vec) {
+        const uint4 v = reinterpret_cast<const uint4*>(row_in)[lane];
+        float local_max = fmaxf(
+            fmaxf(fmaxf(fabsf(__uint_as_float(v.x << 16)), fabsf(__uint_as_float(v.x & 0xffff0000u))),
+                  fmaxf(fabsf(__uint_as_float(v.y << 16)), fabsf(__uint_as_float(v.y & 0xffff0000u)))),
+            fmaxf(fmaxf(fabsf(__uint_as_float(v.z << 16)), fabsf(__uint_as_float(v.z & 0xffff0000u))),
+                  fmaxf(fabsf(__uint_as_float(v.w << 16)), fabsf(__uint_as_float(v.w & 0xffff0000u)))));
+        const float rmax = warpReduceMax(local_max);
+        const float inv = (rmax > 1e-30f) ? (127.0f / rmax) : 0.0f;
+        if (lane == 0) d_scale[r] = rmax * (1.0f / 127.0f);
+        reinterpret_cast<uint2*>(row_out)[lane] = pack8_bf16_to_i8(v, inv);
+    } else {
+        const int base = lane << 3;
+        const float f0 = __uint_as_float(static_cast<uint32_t>(row_in[base + 0]) << 16);
+        const float f1 = __uint_as_float(static_cast<uint32_t>(row_in[base + 1]) << 16);
+        const float f2 = __uint_as_float(static_cast<uint32_t>(row_in[base + 2]) << 16);
+        const float f3 = __uint_as_float(static_cast<uint32_t>(row_in[base + 3]) << 16);
+        const float f4 = __uint_as_float(static_cast<uint32_t>(row_in[base + 4]) << 16);
+        const float f5 = __uint_as_float(static_cast<uint32_t>(row_in[base + 5]) << 16);
+        const float f6 = __uint_as_float(static_cast<uint32_t>(row_in[base + 6]) << 16);
+        const float f7 = __uint_as_float(static_cast<uint32_t>(row_in[base + 7]) << 16);
+        float local_max = fmaxf(fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3))),
+                                fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7))));
+        const float rmax = warpReduceMax(local_max);
+        const float inv = (rmax > 1e-30f) ? (127.0f / rmax) : 0.0f;
+        if (lane == 0) d_scale[r] = rmax * (1.0f / 127.0f);
+        row_out[base + 0] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f0 * inv))));
+        row_out[base + 1] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f1 * inv))));
+        row_out[base + 2] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f2 * inv))));
+        row_out[base + 3] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f3 * inv))));
+        row_out[base + 4] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f4 * inv))));
+        row_out[base + 5] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f5 * inv))));
+        row_out[base + 6] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f6 * inv))));
+        row_out[base + 7] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f7 * inv))));
+    }
+}
+
+// General per-row symmetric INT8 quantizer for BF16 weights [R, K].
+__global__ void __launch_bounds__(256) bf16_per_row_quantize_i8_kernel(
+    const uint16_t* __restrict__ src, int8_t* __restrict__ dst, float* __restrict__ d_scale,
+    int64_t R, int64_t K, int64_t ld) {
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    if (r >= R) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const uint16_t* row_in = src + r * ld;
+    int8_t* row_out = dst + r * K;
+    float local_max = 0.0f;
+    for (int64_t k = tid; k < K; k += blockDim.x) {
+        local_max = fmaxf(local_max, fabsf(__uint_as_float(static_cast<uint32_t>(row_in[k]) << 16)));
+    }
+    local_max = warpReduceMax(local_max);
+    __shared__ float s_warp_max[8];
+    __shared__ float s_inv;
+    if (lane == 0) s_warp_max[wid] = local_max;
+    __syncthreads();
+    if (wid == 0) {
+        float row_max = (lane < 8) ? s_warp_max[lane] : 0.0f;
+        row_max = warpReduceMax(row_max);
+        if (lane == 0) {
+            d_scale[r] = row_max * (1.0f / 127.0f);
+            s_inv = (row_max > 1e-30f) ? (127.0f / row_max) : 0.0f;
+        }
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    for (int64_t k = tid; k < K; k += blockDim.x) {
+        const float f = __uint_as_float(static_cast<uint32_t>(row_in[k]) << 16);
+        row_out[k] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f * inv))));
     }
 }
 
@@ -5829,7 +5995,177 @@ void Gemm::log_cache_summary_once() {
 #endif
         (long long) w16_used_, (long long) (fb >> 20),
         (long long) (pc >> 20), (long long) ((fb + pc) >> 20));
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (hc_i8_used_ > 0) {
+        std::fprintf(stderr,
+            "[HC-I8-CACHE] dev=%d hc_i8_bytes=%lld hc_i8_n=%zu frozen=%d\n",
+            dev_, (long long) hc_i8_used_, hc_i8_.size(), hc_i8_frozen_ ? 1 : 0);
+    }
+#endif
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+Gemm::HcI8View Gemm::hc_i8_lookup(const void* key, int64_t N, int64_t K, int k_grp) const noexcept {
+    if (!key) return {};
+    for (const HcI8Entry& e : hc_i8_) {
+        if (e.key == key && e.n == N && e.k == K && e.k_grp == k_grp) {
+            return HcI8View{e.d, e.scale_w};
+        }
+    }
+    return {};
+}
+
+Gemm::HcI8View Gemm::hc_i8_cache_bf16(const void* key, const uint16_t* w_bf16, int64_t N, int64_t K, int k_grp) {
+    if (!key || !w_bf16 || N <= 0 || K <= 0) return {};
+    if (const HcI8View existing = hc_i8_lookup(key, N, K, k_grp); existing.valid()) return existing;
+    if (hc_i8_frozen_ || stream_capturing(stream_)) return {};
+    if (k_grp != 0 && !(k_grp == 64 && (K & 63) == 0)) return {};
+    const int cc = current_cc();
+    if (cc < 80) return {};
+    if (dev_ >= 0) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev_) {
+            (void) cudaGetLastError();
+            return {};
+        }
+    }
+    const int64_t q_bytes = N * K;
+    const int64_t n_scales = (k_grp == 64) ? ((K >> 6) * N) : N;
+    const int64_t s_bytes = n_scales * static_cast<int64_t>(sizeof(float));
+    const int64_t total_bytes = q_bytes + s_bytes;
+    if (hc_i8_used_ + total_bytes > kHcI8MaxBudgetBytes) {
+        hc_i8_frozen_ = true;
+        return {};
+    }
+    size_t fb = 0, tb = 0;
+    if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+        (void) cudaGetLastError();
+        hc_i8_frozen_ = true;
+        return {};
+    }
+    if (static_cast<int64_t>(fb) < total_bytes + hc_i8_min_free_bytes_) {
+        hc_i8_frozen_ = true;
+        return {};
+    }
+    int8_t* d_q = nullptr;
+    float* d_s = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&d_q), static_cast<size_t>(q_bytes)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        hc_i8_frozen_ = true;
+        return {};
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&d_s), static_cast<size_t>(s_bytes)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaFree(d_q);
+        hc_i8_frozen_ = true;
+        return {};
+    }
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    if (k_grp == 64) {
+        const unsigned blocks = static_cast<unsigned>((N * (K >> 6) + 31) / 32);
+        bf16_per_kgrp64_quantize_i8_kernel<<<blocks, 256, 0, st>>>(w_bf16, d_q, d_s, N, K, K, N);
+    } else if (K == 256) {
+        const unsigned blocks = static_cast<unsigned>((N + 7) / 8);
+        bf16_per_row256_quantize_i8_kernel<<<blocks, 256, 0, st>>>(w_bf16, d_q, d_s, N);
+    } else {
+        bf16_per_row_quantize_i8_kernel<<<static_cast<unsigned>(N), 256, 0, st>>>(w_bf16, d_q, d_s, N, K, K);
+    }
+    if (cudaGetLastError() != cudaSuccess) {
+        (void) cudaFree(d_q);
+        (void) cudaFree(d_s);
+        hc_i8_frozen_ = true;
+        return {};
+    }
+    hc_i8_.push_back(HcI8Entry{key, N, K, k_grp, d_q, d_s, total_bytes});
+    hc_i8_used_ += total_bytes;
+    return HcI8View{d_q, d_s};
+}
+
+bool Gemm::hc_quantize_x_bf16_kgrp64(const uint16_t* X_bf16, int64_t T, int64_t K, int64_t ldx,
+                                     const int8_t*& out_x_i8, const float*& out_sx_grp) {
+    out_x_i8 = nullptr;
+    out_sx_grp = nullptr;
+    if (!X_bf16 || T <= 0 || K < 64 || (K & 63) != 0) return false;
+    if (ldx <= 0) ldx = K;
+    if (dev_ >= 0) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != dev_) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    static constexpr int64_t kXI8TailGuardBytes = 64ll << 10;
+    const bool pool_barriers = pf_pool_barriers_enabled();
+    const int64_t want_bytes = T * K;
+    if (d_x_i8_bytes_ < want_bytes) {
+        if (stream_capturing(stream_)) return false;
+        if (d_x_i8_) retire_or_free_(d_x_i8_, pool_barriers);
+        d_x_i8_ = nullptr;
+        d_x_i8_bytes_ = 0;
+        x_i8_padded_ = false;
+        ++x_i8_gen_;
+        int64_t alloc_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+        if (pool_barriers && T >= 1024) {
+            alloc_bytes = std::max<int64_t>(alloc_bytes, T * 8192ll);
+        }
+        if (cudaMalloc(reinterpret_cast<void**>(&d_x_i8_), static_cast<size_t>(alloc_bytes + kXI8TailGuardBytes)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d_x_i8_ = nullptr;
+            const int64_t fallback_bytes = std::max<int64_t>(want_bytes, 4ll << 20);
+            if (alloc_bytes > fallback_bytes &&
+                cudaMalloc(reinterpret_cast<void**>(&d_x_i8_), static_cast<size_t>(fallback_bytes + kXI8TailGuardBytes)) == cudaSuccess) {
+                alloc_bytes = fallback_bytes;
+            } else {
+                (void) cudaGetLastError();
+                d_x_i8_ = nullptr;
+                if (pool_barriers && !retired_ptrs_.empty()) {
+                    flush_retired_();
+                    alloc_bytes = fallback_bytes;
+                    if (cudaMalloc(reinterpret_cast<void**>(&d_x_i8_), static_cast<size_t>(alloc_bytes + kXI8TailGuardBytes)) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        d_x_i8_ = nullptr;
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+        (void) cudaMemsetAsync(d_x_i8_ + alloc_bytes, 0, static_cast<size_t>(kXI8TailGuardBytes), static_cast<cudaStream_t>(stream_));
+        d_x_i8_bytes_ = alloc_bytes;
+    }
+    const int64_t n_grp = K >> 6;
+    const size_t want_scales = static_cast<size_t>(T) * static_cast<size_t>(n_grp);
+    if (d_sx_i8_cap_ < want_scales) {
+        if (stream_capturing(stream_)) return false;
+        if (d_sx_i8_) retire_or_free_(d_sx_i8_, pool_barriers);
+        d_sx_i8_ = nullptr;
+        d_sx_i8_cap_ = 0;
+        x_i8_padded_ = false;
+        ++x_i8_gen_;
+        static constexpr size_t kScaleGuardBytes = 4096u;
+        const size_t alloc_elems = std::max<size_t>(want_scales, 4096u);
+        const size_t usable_bytes = alloc_elems * sizeof(float);
+        if (cudaMalloc(reinterpret_cast<void**>(&d_sx_i8_), usable_bytes + kScaleGuardBytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            d_sx_i8_ = nullptr;
+            return false;
+        }
+        (void) cudaMemsetAsync(reinterpret_cast<uint8_t*>(d_sx_i8_) + usable_bytes, 0,
+                               kScaleGuardBytes, static_cast<cudaStream_t>(stream_));
+        d_sx_i8_cap_ = alloc_elems;
+    }
+    ++x_i8_gen_;
+    x_i8_padded_ = false;
+    const unsigned q_blocks = static_cast<unsigned>((T * n_grp + 31) / 32);
+    bf16_per_kgrp64_quantize_i8_kernel<<<q_blocks, 256, 0, static_cast<cudaStream_t>(stream_)>>>(
+        X_bf16, d_x_i8_, d_sx_i8_, T, K, ldx, T);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    out_x_i8 = d_x_i8_;
+    out_sx_grp = d_sx_i8_;
+    return true;
+}
+#endif
 #endif
 
 #if defined(__HIPCC__)

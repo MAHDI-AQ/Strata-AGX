@@ -980,6 +980,42 @@ inline bool qwen4_ple_batch_gather_enabled() {
     return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
 #endif
 }
+
+/// Opt-in (STRATA_QWEN4_PF_HC_VEC128=1, default 0): decouple 128-bit vectorized HC write+norm+inject
+/// (gr_write_norm_rs_tok_vec128_kernel) from STRATA_PF_GR_FUSED_UPMIX=1 so both half==0 and half==1
+/// use uint4 Dm16/xn16/w_inj transfers and L2 next-stream prefetch even under --prefill-slim-workspace.
+inline bool qwen4_pf_hc_vec128_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_PF_HC_VEC128");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
+/// Opt-in (STRATA_QWEN4_PF_HC_FP8=1|2, default 0): pre-quantize Qwen4 hyper-connection down (K_GRP=64 INT8)
+/// and up (per-row K=256 INT8) weights once per GPU (with >= 768 MiB free VRAM headroom guard and <= 96 MiB
+/// cap), fuse inline K_GRP=64 xn quantization into gr_write_norm_rs (zero-VRAM aliased onto m.xn16, both
+/// FP32 R vec128 and R16), and execute full-rate IMMA.16832 (660.6 TOPS sm_89 / 284.7 TOPS sm_86) fused
+/// down+SiLU and up+mix kernels without per-half hc_bf16_view dequantization.
+/// =1 activates for T >= 256; =2 forces all T >= 1 for odd-tail parity.
+inline int qwen4_pf_hc_fp8_mode() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return 0;
+#else
+    if (!q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_QWEN4_PF_HC_FP8");
+    if (v == nullptr || v[0] == '\0' || v[1] != '\0') return 0;
+    if (v[0] == '1') return 1;
+    if (v[0] == '2') return 2;
+    return 0;
+#endif
+}
+
+inline bool qwen4_pf_hc_fp8_enabled(int64_t T = 256) {
+    const int mode = qwen4_pf_hc_fp8_mode();
+    return mode == 2 || (mode == 1 && T >= 256);
+}
 #endif
 
 }  // namespace strata::core
