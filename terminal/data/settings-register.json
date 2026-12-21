@@ -51704,6 +51704,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_CHAIN_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 26480,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): single-pass 5..8-slot wide MTP chain (sum_lT <= 16 under WT16, 0-ULP).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_COND_GRAPH",
    "backends": [
     "cuda"
@@ -76994,6 +77022,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_SMEM_CARVEOUT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 2678,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "Rollback switch (default=1 under STRATA_Q4_OPT): sets cudaSharedmemCarveoutMaxShared (100 KiB) on all 43 QSA decode attention specializations (2->4 CTAs/SM, 0-ULP); set 0 to disable for A/B.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_SPLIT_ATTN",
    "backends": [
     "cuda-hip"
@@ -78090,6 +78146,118 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0, CUDA sm_80+): extends double-buffered BM=64 cp.async.cg INT8 Tensor Core decode kernels (T=1..16, n_out >= 8192) to Q5_K and IQ4_XS and routes Q5_K/IQ4_XS decode projections (T=4..16, or T=3..16 for n_out >= 16384) through dense_i8_tc_mmvq with 0 stack spills on sm_89 and sm_86.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_DEC_HANDOFF_BF16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 843,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): 2.00x BF16 inter-stage decode handoff (R+bo BF16, inj2 exact FP32, fused d_seq doorbell).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_DEC_HANDOFF_Q8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 841,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): 3.76x Block-32 Q8_0 inter-stage decode handoff (R+bo Q8_0, inj2 exact FP32, takes precedence over BF16).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_DEC_T16_FUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 823,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): lifts lfuse_on, sh9_want, and router_gemv_and_plan_256x8 from n<=8 to n<=16 under WT16 (0-ULP).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_DEC_T8_BATCH_FUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 831,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): enables dense Q8_0 QKVZ/QKV multi-proj batch fusion under batch_rec_ at n<=8 (0-ULP).",
    "retire_after": "",
    "retired_in": ""
   },
