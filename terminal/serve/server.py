@@ -33,6 +33,7 @@ if sys.platform == "win32":
 
 import argparse
 import array
+import weakref
 import zlib
 import logging
 logger = logging.getLogger("strata.serve")
@@ -101,12 +102,58 @@ def _pack_ids_i32(ids) -> array.array | None:
 
 
 def _select_bin_ids(prompt, cancel):
+    if isinstance(prompt, array.array) and prompt.typecode == "i":
+        return prompt
     if not _bin_token_ipc_enabled():
         return prompt
     pre = getattr(cancel, "_strata_prompt_arr", None)
     if pre is not None and isinstance(pre, array.array) and pre.typecode == "i" and len(pre) == len(prompt):
         return pre
     return prompt
+
+
+def _zero_copy_ids_enabled() -> bool:
+    return (
+        array.array("i").itemsize == 4
+        and (os.environ.get("STRATA_BINARY_IPC", "0") == "1" or _bin_token_ipc_enabled())
+    )
+
+
+def _append_tokens(seq, *tails):
+    if isinstance(seq, array.array) and seq.typecode == "i":
+        out = array.array("i", seq)
+        for tail in tails:
+            if tail:
+                out.extend(tail)
+        return out
+    out = list(seq)
+    for tail in tails:
+        if tail:
+            out.extend(tail)
+    return out
+
+
+def _concat_i32_prefix(prefix, cut_n: int, suffix):
+    if isinstance(prefix, array.array) and prefix.typecode == "i":
+        out = prefix[:cut_n]
+        if suffix:
+            out.extend(suffix)
+        return out
+    if isinstance(suffix, array.array) and suffix.typecode == "i" and array.array("i").itemsize == 4:
+        arr = _to_i32_array(prefix[:cut_n])
+        if arr is not None:
+            if suffix:
+                arr.extend(suffix)
+            return arr
+    return list(prefix[:cut_n]) + list(suffix)
+
+
+def _encode_marked_i32(tok, text, **kwargs):
+    if hasattr(tok, "encode_marked_array"):
+        return tok.encode_marked_array(text, **kwargs)
+    ids, marks = tok.encode_marked(text, **kwargs)
+    arr = _to_i32_array(ids)
+    return (arr if arr is not None else ids), marks
 
 
 _TOK_WORKER_INST = None
@@ -121,7 +168,7 @@ def _tok_worker_init(tpath_str: str):
     global _TOK_WORKER_INST
     try:
         os.sched_setaffinity(0, set(range(8, 16)) | set(range(24, 32)))
-    except OSError:
+    except (OSError, AttributeError):
         pass
     if _PREFORK_TOK is not None:
         _TOK_WORKER_INST = _PREFORK_TOK
@@ -222,6 +269,26 @@ class _OffloadTokenizerProxy:
                 with self._inflight_lock:
                     self._inflight = max(0, self._inflight - 1)
         return self._tok.encode(text, *args, **kwargs)
+
+    def encode_marked_array(self, text, *args, **kwargs):
+        """Return (array('i'), marks) without a .tolist() roundtrip when offloaded."""
+        if self._pool is not None and isinstance(text, str) and len(text) >= self._min_chars:
+            with self._inflight_lock:
+                self._inflight += 1
+            try:
+                ids, marks = self._pool.submit(_tok_worker_encode_marked, text, args, kwargs).result()
+                if isinstance(ids, array.array) and ids.typecode == "i":
+                    return ids, marks
+                arr = _to_i32_array(ids)
+                return (arr if arr is not None else ids), marks
+            except Exception:
+                pass
+            finally:
+                with self._inflight_lock:
+                    self._inflight = max(0, self._inflight - 1)
+        ids, marks = self._tok.encode_marked(text, *args, **kwargs)
+        arr = _to_i32_array(ids)
+        return (arr if arr is not None else ids), marks
 
     def encode_marked(self, text, *args, **kwargs):
         if self._pool is not None and isinstance(text, str) and len(text) >= self._min_chars:
@@ -2871,7 +2938,12 @@ class AdmitTicket:
         self.cancel = cancel
         self.prompt = prompt
         _pa = getattr(cancel, "_strata_prompt_arr", None) if cancel is not None else None
-        self.prompt_arr = _pa if (isinstance(_pa, array.array) and _pa.typecode == "i" and len(_pa) == len(prompt)) else None
+        if isinstance(_pa, array.array) and _pa.typecode == "i" and len(_pa) == len(prompt):
+            self.prompt_arr = _pa
+        elif isinstance(prompt, array.array) and prompt.typecode == "i":
+            self.prompt_arr = prompt
+        else:
+            self.prompt_arr = None
         self.plen = plen
         self.opts = opts
         self.session_id = session_id
@@ -3978,18 +4050,27 @@ class StrataEngine:
     def _send_bin(self, head: str, ids):
         btrace("send_bin>", head[:60])
         try:
-            arr = ids if (isinstance(ids, array.array) and ids.typecode == "i") else array.array("i", ids)
-            hdr = f"{head} bin={len(arr)}\n".encode("utf-8")
+            if isinstance(ids, memoryview) and ids.format == "i" and ids.c_contiguous and ids.ndim == 1:
+                mv = ids
+                n_ids = len(mv)
+            elif isinstance(ids, array.array) and ids.typecode == "i":
+                mv = memoryview(ids)
+                n_ids = len(ids)
+            else:
+                arr = array.array("i", ids)
+                mv = memoryview(arr)
+                n_ids = len(arr)
+            hdr = f"{head} bin={n_ids}\n".encode("utf-8")
             with self.wlock:
                 if self.log:
                     try:
-                        self.log.write(f"[strata engine cmd] {head} bin={len(ids)}\n")
+                        self.log.write(f"[strata engine cmd] {head} bin={n_ids}\n")
                         self.log.flush()
                     except Exception:
                         pass
                 self.proc.stdin.flush()
                 self.proc.stdin.buffer.write(hdr)
-                self.proc.stdin.buffer.write(memoryview(arr))
+                self.proc.stdin.buffer.write(mv)
                 self.proc.stdin.buffer.flush()
         except (OSError, AttributeError):
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -4775,11 +4856,19 @@ class StrataEngine:
         each frame's header is one text line followed by its int32 array; the whole batch is one
         write so no other request can interleave a frame between the BADMIT and its payloads."""
         try:
-            parts = [(int(slot), str(head), array.array("i", ids)) for slot, head, ids in records]
+            parts = []
+            for slot, head, ids in records:
+                if isinstance(ids, memoryview) and ids.format == "i" and ids.c_contiguous and ids.ndim == 1:
+                    mv = ids
+                elif isinstance(ids, array.array) and ids.typecode == "i":
+                    mv = memoryview(ids)
+                else:
+                    mv = memoryview(array.array("i", ids))
+                parts.append((int(slot), str(head), mv))
             chunks = [(f"BADMIT {len(parts)} " + " ".join(str(s) for s, _, _ in parts) + "\n").encode("utf-8")]
-            for _slot, head, arr in parts:
-                chunks.append((f"{head} bin={len(arr)}\n").encode("utf-8"))
-                chunks.append(memoryview(arr))
+            for _slot, head, mv in parts:
+                chunks.append((f"{head} bin={len(mv)}\n").encode("utf-8"))
+                chunks.append(mv)
             with self.wlock:
                 if self.log:
                     try:
@@ -5242,13 +5331,13 @@ class StrataEngine:
                                 0 < hlen <= len(t.prompt)
                                 and (hlen < 64 or _tokens_prefix64_hash64(t.prompt) == meta_s[1])
                                 and t.prompt[hlen - 1] == h_ref[hlen - 1]
-                                and (_prefix_eq_zero_copy(t.prompt, h_ref, hlen, mv_a=mv_p, mv_b=mv_h) if fast_bin_pfx_on else (t.prompt[:hlen] == h_ref))
+                                and _prefix_eq_zero_copy(t.prompt, h_ref, hlen, mv_a=mv_p, mv_b=mv_h)
                             ):
                                 pfx = hlen
                                 pfx_crc = meta_s[2]
                         else:
                             hlen = len(h_ref)
-                            if hlen <= len(t.prompt) and (_prefix_eq_zero_copy(t.prompt, h_ref, hlen, mv_a=mv_p, mv_b=mv_h) if fast_bin_pfx_on else (t.prompt[:hlen] == list(h_ref))):
+                            if hlen <= len(t.prompt) and _prefix_eq_zero_copy(t.prompt, h_ref, hlen, mv_a=mv_p, mv_b=mv_h):
                                 pfx = hlen
                                 pfx_crc = self._get_slot_held_crc(slot, h_ref)
                         # Opt-in <think>-aware BADMIT prefix rewind: match pre-<think> turn_k checkpoint
@@ -5260,7 +5349,7 @@ class StrataEngine:
                             if (
                                 0 < turn_k < len(t.prompt)
                                 and t.prompt[turn_k - 1] == h_ref[turn_k - 1]
-                                and (_prefix_eq_zero_copy(t.prompt, h_ref, turn_k, mv_a=mv_p, mv_b=mv_h) if fast_bin_pfx_on else (t.prompt[:turn_k] == h_ref[:turn_k]))
+                                and _prefix_eq_zero_copy(t.prompt, h_ref, turn_k, mv_a=mv_p, mv_b=mv_h)
                             ):
                                 cand_tk = turn_k
                             elif turn_id >= 0:
@@ -5470,7 +5559,13 @@ class StrataEngine:
                 nvme_opts = self._nvme_ipc_opts(t.cancel, is_badmit=True, include_base_save=(t.pfx == 0))
                 head = f"BGBD {t.slot} {t.max_new}{t.opts}{nvme_opts}"
                 head += f" pfx={t.pfx} pfx_hash={t.held_crc:08x}"
-                ids = t.prompt[t.pfx:] if t.pfx else t.prompt
+                src_arr = t.prompt_arr if t.prompt_arr is not None else (
+                    t.prompt if (isinstance(t.prompt, array.array) and t.prompt.typecode == "i") else None
+                )
+                if src_arr is not None:
+                    ids = memoryview(src_arr)[t.pfx:] if t.pfx else memoryview(src_arr)
+                else:
+                    ids = t.prompt[t.pfx:] if t.pfx else t.prompt
                 records.append((t.slot, head, ids))
                 self._admit_tickets.remove(t)
                 t.state = "sent"
@@ -6534,7 +6629,7 @@ class StrataEngine:
             if k <= 0 or k >= plen:
                 return False
             if k < 64:
-                return prompt[:k] == h[:k]
+                return _prefix_eq_zero_copy(prompt, h, k)
             if prompt_p64 != h_p64:
                 return False
             return (
@@ -6563,10 +6658,10 @@ class StrataEngine:
                         if branch_min <= ek <= lcp and ek < plen:
                             return ek
                 return 0
-            if len(h) < plen and prompt[:len(h)] == h:
+            if len(h) < plen and _prefix_eq_zero_copy(prompt, h, len(h)):
                 return len(h)
             k = len(h) - 1 - h[::-1].index(self.TURN_ID) if self.TURN_ID in h else 0
-            if 0 < k < plen and prompt[:k] == h[:k]:
+            if 0 < k < plen and _prefix_eq_zero_copy(prompt, h, k):
                 return k
             if _badmit_think_rewind_on() and getattr(self, "TURN_ID", -1) >= 0:
                 mv_h = self._get_slot_held_mv(b, h) if _fast_binary_prefix_on() else None
@@ -7163,21 +7258,21 @@ class StrataEngine:
                         len_h <= plen
                         and (len_h < 64 or p64_cur == h_p64)
                         and prompt[len_h - 1] == held[len_h - 1]
-                        and prompt[:len_h] == held
+                        and _prefix_eq_zero_copy(prompt, held, len_h)
                     )
                     if (
                         not vram_match
                         and 0 < turn_k < plen
                         and (turn_k < 64 or p64_cur == h_p64)
                         and prompt[turn_k - 1] == held[turn_k - 1]
-                        and prompt[:turn_k] == held[:turn_k]
+                        and _prefix_eq_zero_copy(prompt, held, turn_k)
                     ):
                         vram_match = True
                 else:
-                    vram_match = bool(held and len(held) <= plen and prompt[:len(held)] == held)
+                    vram_match = bool(held and len(held) <= plen and _prefix_eq_zero_copy(prompt, held, len(held)))
                     if not vram_match and held and self.TURN_ID in held:
                         turn_k = len(held) - 1 - held[::-1].index(self.TURN_ID)
-                        if 0 < turn_k < plen and prompt[:turn_k] == held[:turn_k]:
+                        if 0 < turn_k < plen and _prefix_eq_zero_copy(prompt, held, turn_k):
                             vram_match = True
                 if vram_match:
                     if reaper is not None and session_key:
@@ -7589,7 +7684,7 @@ class StrataEngine:
                         self._set_slot_held(0, [])
                         self.slot_used[0] = time.time()
                         sp0 = self._ensure_slot_prompt(0)
-                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(sp0[0])] == sp0[0]):
+                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and _prefix_eq_zero_copy(prompt, sp0[0], len(sp0[0]))):
                             sp0[0] = list(prompt)
                         solo_leg = (list(prompt), len(out), self.gen)
                     pf = self.pen_from_key(orig_len, len(prompt))
@@ -7778,7 +7873,7 @@ class StrataEngine:
                             and array.array("i").itemsize == 4
                             and len(held_snap) > 0
                             and len(prompt) > len(held_snap)
-                            and prompt[:len(held_snap)] == held_snap
+                            and _prefix_eq_zero_copy(prompt, held_snap, len(held_snap))
                         )
                         delta_prev_len = 0
                         delta_prev_crc = None
@@ -7788,7 +7883,9 @@ class StrataEngine:
                             delta_prev_crc = h
                             nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=False, include_base_clone=False)
                             dhead = head.replace("BGEN ", "BGEND ", 1) + nvme_opts + f" pfx={len(held_snap)} pfx_hash={h:08x}"
-                            self._send_bin(dhead, prompt[len(held_snap):])
+                            _dsrc = _select_bin_ids(prompt, cancel)
+                            _delta_ids = memoryview(_dsrc)[len(held_snap):] if (isinstance(_dsrc, array.array) and _dsrc.typecode == "i") else prompt[len(held_snap):]
+                            self._send_bin(dhead, _delta_ids)
                         elif not embeddings and (os.environ.get("STRATA_BINARY_IPC", "0") == "1" or _bin_token_ipc_enabled()) and array.array("i").itemsize == 4:
                             nvme_opts = self._nvme_ipc_opts(cancel, is_badmit=False, include_base_save=True)
                             self._send_bin(head.replace("BGEN ", "BGENB ", 1) + nvme_opts, _select_bin_ids(prompt, cancel))
@@ -7816,7 +7913,7 @@ class StrataEngine:
                             )
                         self._set_slot_held(slot, [])           # the admission overwrites what the slot held
                         sp_s = self._ensure_slot_prompt(slot)
-                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(sp_s[slot])] == sp_s[slot]):
+                        if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and _prefix_eq_zero_copy(prompt, sp_s[slot], len(sp_s[slot]))):
                             sp_s[slot] = list(prompt)
                         adm_from = len(out)                     # (the admission's own token comes after these)
                         admission_pending, admission_before = True, self.last
@@ -8175,7 +8272,7 @@ class StrataEngine:
         tokens); `agreed` keeps the answers of one decision."""
         if b not in agreed:
             h = self.slot_held[b]
-            if _fast_binary_prefix_on():
+            if _fast_binary_prefix_on() or (isinstance(prompt, array.array) and prompt.typecode == "i"):
                 mv_h = self._get_slot_held_mv(b, h)
                 agreed[b] = _lcp_len_zero_copy(h, prompt, mv_a=mv_h)
             else:
@@ -8199,7 +8296,7 @@ class StrataEngine:
         h = self.slot_held[b]
         if not h:
             return 0
-        if len(h) < len(prompt) and prompt[:len(h)] == h:
+        if len(h) < len(prompt) and _prefix_eq_zero_copy(prompt, h, len(h)):
             return len(h)
         if getattr(self, "inkling_engine", False):
             # the engine's prompt-end checkpoint (ink_serve.h prompt_ckpt_prefix): the previous prompt but its last token, or, with
@@ -8207,7 +8304,7 @@ class StrataEngine:
             # token in front of that turn (#7241): the next request keeps the history, not the old level turn
             ck = self.slot_prompt[b]
             n = inkling_dialect.ckpt_position(ck, getattr(self, "tail_role_token", -1))
-            if n >= 1 and len(prompt) > n and prompt[:n] == ck[:n]:
+            if n >= 1 and len(prompt) > n and _prefix_eq_zero_copy(prompt, ck, n):
                 return n
             return 0
         if self.TURN_ID not in h:
@@ -8250,7 +8347,7 @@ class StrataEngine:
             if sps is not None:
                 for b in range(min(self.batch, len(sps))):
                     sp = sps[b]
-                    if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
+                    if self.slot_busy[b] and sp and len(prompt) > len(sp) and _prefix_eq_zero_copy(prompt, sp, len(sp)):
                         return None
         if hasattr(self, "session_leases"):
             if self.session_leases.cleanup_expired() and _sched_fair_max_cold_on():
@@ -10416,6 +10513,7 @@ class Service:
         self.effort_end = False
         self._msg_prefix_cache = collections.OrderedDict()
         self._dummy_prefix_cache = {}
+        self._gen_tail_cache = {}
         self._msg_prefix_lock = threading.Lock()
         self._active_responses: dict[str, tuple[threading.Event, Any, list[dict]]] = {}
         self._active_responses_lock = threading.Lock()
@@ -11924,7 +12022,7 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
-    def _encode_prompt_msg_cache(self, messages, tools, kwargs, store: bool) -> list[int] | None:
+    def _encode_prompt_msg_cache(self, messages, tools, kwargs, store: bool, *, as_array: bool = False):
         keep_empty = os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1"
         filtered = [
             m for i, m in enumerate(messages)
@@ -11992,8 +12090,12 @@ class Service:
             return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
         h = hashlib.blake2b(digest_size=16)
-        h.update(f"{id(self.template)}:{int(use_effort_end)}:{int(keep_empty)}:{effort_key!r}:{extra_kw!r}:".encode("utf-8"))
-        h.update(_fast_dumps_bytes(tools or []))
+        _tpl_src_h = getattr(self.template, "source", None)
+        _tpl_tag = hash(_tpl_src_h) if isinstance(_tpl_src_h, str) else 0
+        h.update(f"{id(self.template)}:{_tpl_tag}:{int(use_effort_end)}:{int(keep_empty)}:{effort_key!r}:{extra_kw!r}:".encode("utf-8"))
+        tools_bytes = _fast_dumps_bytes(tools or [])
+        tools_fp = hashlib.blake2b(tools_bytes, digest_size=12).digest() if tools else b""
+        h.update(tools_bytes)
         cum_hashes = [h.digest()]
         for m in filtered:
             h.update(b"\x00")
@@ -12021,6 +12123,60 @@ class Service:
             isinstance(filtered[-1], dict) and filtered[-1].get("role") == "tool"
         )
 
+        _UNSET = object()
+        last_msg = filtered[-1] if filtered and isinstance(filtered[-1], dict) else None
+        last_role = last_msg.get("role") if last_msg is not None else None
+        last_has_complex = bool(
+            last_msg is not None and (
+                last_msg.get("tool_calls")
+                or not isinstance(last_msg.get("content", ""), str)
+            )
+        )
+        add_gen = (kwargs or {}).get("add_generation_prompt", True) is not False
+
+        def _resolve_gen_tail(role: str | None, probe_tools=None, probe_tools_fp: bytes = b"") -> str | None:
+            if use_effort_end or not add_gen or last_has_complex or role not in ("user", "assistant", "system", "developer"):
+                return None
+            tpl_obj = self.template
+            tpl_src = getattr(tpl_obj, "source", None)
+            tpl_src_key = tpl_src if isinstance(tpl_src, str) else None
+            try:
+                tpl_wref = weakref.ref(tpl_obj)
+            except TypeError:
+                tpl_wref = None
+            if tpl_wref is None and tpl_src_key is None:
+                return None
+            gt_cache = getattr(self, "_gen_tail_cache", None)
+            if gt_cache is None:
+                gt_cache = {}
+                self._gen_tail_cache = gt_cache
+            rp_id = id(getattr(self.render_prompt, "__func__", self.render_prompt))
+            gt_key = (id(tpl_obj), tpl_src_key, rp_id, role, add_gen, effort_key, extra_kw, probe_tools_fp)
+            with self._msg_prefix_lock:
+                cached_entry = gt_cache.pop(gt_key, _UNSET)
+                if cached_entry is not _UNSET:
+                    c_tail, c_wref = cached_entry
+                    if c_wref is None or c_wref() is tpl_obj:
+                        gt_cache[gt_key] = cached_entry
+                        return c_tail
+            if role == "assistant":
+                probe_msgs = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]
+            else:
+                probe_msgs = [{"role": role, "content": "x"}]
+            try:
+                p_hist = tpl_obj.render(probe_msgs, tools=probe_tools, add_generation_prompt=False, **base_kw)
+                p_full = self.render_prompt(probe_msgs, probe_tools, kwargs)
+            except Exception:
+                tail_val = None
+            else:
+                tail_val = p_full[len(p_hist):] if (p_full.startswith(p_hist) and len(p_full) > len(p_hist)) else None
+            with self._msg_prefix_lock:
+                gt_cache.pop(gt_key, None)
+                if len(gt_cache) >= 128:
+                    gt_cache.pop(next(iter(gt_cache)))
+                gt_cache[gt_key] = (tail_val, tpl_wref)
+            return tail_val
+
         if hit_val is not None:
             prefix_ids, cut_char, cut_tok, prefix_tail_str = hit_val[:4]
             prefix_hint = hit_val[4] if len(hit_val) >= 5 else None
@@ -12042,8 +12198,18 @@ class Service:
                         self._dummy_prefix_cache[dp_key] = dummy_prefix
             else:
                 dummy_prefix = self.template.render([dummy], tools=None, add_generation_prompt=False, **base_kw)
-            hist_both = self.template.render([dummy] + marked_suffix, tools=None, add_generation_prompt=False, **base_kw)
-            full_both = self.render_prompt([dummy] + marked_suffix, None, kwargs)
+            cached_tail = _resolve_gen_tail(last_role) if fast_v2 else None
+            hit_single_pass = False
+            if cached_tail:
+                full_both = self.render_prompt([dummy] + marked_suffix, None, kwargs)
+                if full_both.endswith(cached_tail):
+                    hist_both = full_both[:-len(cached_tail)]
+                    hit_single_pass = True
+                else:
+                    hist_both = self.template.render([dummy] + marked_suffix, tools=None, add_generation_prompt=False, **base_kw)
+            else:
+                hist_both = self.template.render([dummy] + marked_suffix, tools=None, add_generation_prompt=False, **base_kw)
+                full_both = self.render_prompt([dummy] + marked_suffix, None, kwargs)
             if hist_both.startswith(dummy_prefix) and full_both.startswith(dummy_prefix):
                 hist_suffix = hist_both[len(dummy_prefix):]
                 full_suffix = full_both[len(dummy_prefix):]
@@ -12051,16 +12217,19 @@ class Service:
                 if suffix_changed:
                     hist_suffix, hist_plain_list = unmark_think_literals(hist_suffix, self.literals)
                     hist_plain = tuple(hist_plain_list)
-                    full_suffix, _ = unmark_think_literals(full_suffix, self.literals)
+                    if hit_single_pass:
+                        full_suffix = hist_suffix + cached_tail
+                    else:
+                        full_suffix, _ = unmark_think_literals(full_suffix, self.literals)
                 if full_suffix.startswith(hist_suffix):
                     gen_tail = full_suffix[len(hist_suffix):]
                     tail_in = prefix_tail_str + hist_suffix
                     off_c = len(prefix_tail_str)
                     tail_plain = tuple((s_i + off_c, e_i + off_c) for s_i, e_i in hist_plain)
-                    delta_ids, delta_marks = self.tok.encode_marked(tail_in, parse_special=True, plain=tail_plain)
+                    delta_ids, delta_marks = _encode_marked_i32(self.tok, tail_in, parse_special=True, plain=tail_plain)
                     if delta_marks:
                         d_c, d_n = delta_marks[-1]
-                        new_hist_ids = prefix_ids[:cut_tok] + delta_ids
+                        new_hist_ids = _concat_i32_prefix(prefix_ids, cut_tok, delta_ids)
                         new_cut_tok = cut_tok + d_n
                         new_tail = tail_in[d_c:]
                         new_hint = None
@@ -12081,26 +12250,41 @@ class Service:
                                 self._msg_prefix_cache.move_to_end(cum_hashes[len(filtered)])
                                 while len(self._msg_prefix_cache) > 64:
                                     self._msg_prefix_cache.popitem(last=False)
-                        gen_ids, _ = self.tok.encode_marked(new_tail + gen_tail, parse_special=True)
-                        out_ids = new_hist_ids[:new_cut_tok] + gen_ids
+                        gen_ids, _ = _encode_marked_i32(self.tok, new_tail + gen_tail, parse_special=True)
+                        out_ids = _concat_i32_prefix(new_hist_ids, new_cut_tok, gen_ids)
                         if new_hint is not None and hasattr(self, "_prep_hint_tls"):
                             self._prep_hint_tls.hint = (new_hint[0], new_hint[1], new_hint[2], len(out_ids))
-                        return out_ids
+                        if as_array:
+                            return out_ids
+                        return out_ids.tolist() if isinstance(out_ids, array.array) else out_ids
 
         if not can_store_end:
             return None
 
         marked, marked_tools, changed = mark_think_literals(filtered, tools, self.literals)
-        hist_str = self.template.render(marked, tools=marked_tools, add_generation_prompt=False, **base_kw)
-        full_str = self.render_prompt(marked, marked_tools, kwargs)
+        cached_tail = _resolve_gen_tail(last_role, tools, tools_fp) if fast_v2 else None
+        miss_single_pass = False
+        if cached_tail:
+            full_str = self.render_prompt(marked, marked_tools, kwargs)
+            if full_str.endswith(cached_tail):
+                hist_str = full_str[:-len(cached_tail)]
+                miss_single_pass = True
+            else:
+                hist_str = self.template.render(marked, tools=marked_tools, add_generation_prompt=False, **base_kw)
+        else:
+            hist_str = self.template.render(marked, tools=marked_tools, add_generation_prompt=False, **base_kw)
+            full_str = self.render_prompt(marked, marked_tools, kwargs)
         hist_plain = ()
         if changed:
             hist_str, hist_plain_list = unmark_think_literals(hist_str, self.literals)
             hist_plain = tuple(hist_plain_list)
-            full_str, _ = unmark_think_literals(full_str, self.literals)
+            if miss_single_pass:
+                full_str = hist_str + cached_tail
+            else:
+                full_str, _ = unmark_think_literals(full_str, self.literals)
         if not full_str.startswith(hist_str):
             return None
-        hist_ids, hist_marks = self.tok.encode_marked(hist_str, parse_special=True, plain=hist_plain)
+        hist_ids, hist_marks = _encode_marked_i32(self.tok, hist_str, parse_special=True, plain=hist_plain)
         if not hist_marks:
             return None
         c_c, c_n = hist_marks[-1]
@@ -12113,13 +12297,15 @@ class Service:
             while len(self._msg_prefix_cache) > 64:
                 self._msg_prefix_cache.popitem(last=False)
         gen_tail = full_str[len(hist_str):]
-        gen_ids, _ = self.tok.encode_marked(tail_str + gen_tail, parse_special=True)
-        out_ids = hist_ids[:c_n] + gen_ids
+        gen_ids, _ = _encode_marked_i32(self.tok, tail_str + gen_tail, parse_special=True)
+        out_ids = _concat_i32_prefix(hist_ids, c_n, gen_ids)
         if _fast_prompt_prep_enabled() and hasattr(self, "_prep_hint_tls"):
             self._prep_hint_tls.hint = (hist_str, hist_plain, h_marks_tup, len(out_ids))
-        return out_ids
+        if as_array:
+            return out_ids
+        return out_ids.tolist() if isinstance(out_ids, array.array) else out_ids
 
-    def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, store: bool = True, *, as_array: bool = False):
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
@@ -12131,7 +12317,7 @@ class Service:
                 and messages and kwargs.get("preserve_thinking") is not False
                 and not kwargs.get("add_vision_id")
                 and not getattr(self, "inkling", False)):
-            cached_ids = self._encode_prompt_msg_cache(messages, tools, kwargs, store)
+            cached_ids = self._encode_prompt_msg_cache(messages, tools, kwargs, store, as_array=as_array)
             if cached_ids is not None:
                 return cached_ids
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
@@ -12148,9 +12334,21 @@ class Service:
                     if ent[0] == prompt and ent[1] == plain_sorted and len(ent[2]) == len(ids):
                         self._prep_hint_tls.hint = (prompt, plain_sorted, tuple(zip(ent[3], ent[4])), len(ids))
                         break
+            if as_array:
+                arr = _to_i32_array(ids)
+                if arr is not None:
+                    return arr
             return ids
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+        if as_array and hasattr(self.tok, "encode_array"):
+            return self.tok.encode_array(prompt, parse_special=True, plain=plain) if plain else \
+                self.tok.encode_array(prompt, parse_special=True)
+        ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
+        if as_array:
+            arr = _to_i32_array(ids)
+            if arr is not None:
+                return arr
+        return ids
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -12209,10 +12407,12 @@ class Service:
 
     def forget_prompt(self, ids):
         if self.prompts is not None:
+            if isinstance(ids, array.array):
+                ids = ids.tolist()
             self.prompts.forget(ids)
 
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None, *, as_array: bool = False):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
@@ -12245,9 +12445,9 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, as_array=as_array)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
-            ids = ids + self.tok.encode(force, parse_special=True)
+            ids = _append_tokens(ids, self.tok.encode(force, parse_special=True))
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
@@ -12314,7 +12514,12 @@ class Service:
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
             if isinstance(self.vision, Hy4FlashPictures):
-                ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
+                ids_list = ids.tolist() if isinstance(ids, array.array) else ids
+                ids, self.embeddings.path = self.vision.build(ids_list, [Vision.load(src) if isinstance(src, str) else src for src in images])
+                if as_array:
+                    arr = _to_i32_array(ids)
+                    if arr is not None:
+                        ids = arr
                 images = []
                 gguf_images = True
         if images:
@@ -12359,7 +12564,7 @@ class Service:
                         out.append(t)
                 if k != len(encoded):
                     raise ValueError("the prompt and its images do not match")
-                ids = out
+                ids = (_to_i32_array(out) or out) if as_array else out
             ctx = self.engine.max_context
             if ctx <= 0:
                 if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
@@ -13174,7 +13379,7 @@ class Service:
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
-                                prompt = prompt + seg + extra
+                                prompt = _append_tokens(prompt, seg, extra)
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
@@ -13196,7 +13401,7 @@ class Service:
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
-                                prompt = prompt + seg + extra
+                                prompt = _append_tokens(prompt, seg, extra)
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -13204,7 +13409,7 @@ class Service:
                                 and len(segments) > segments_before):
                             # the engine stopped at the hold but the cut is not clean yet (a character split across
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
-                            prompt = prompt + seg
+                            prompt = _append_tokens(prompt, seg)
                             continue
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
                                 and not cancel.is_set() and not repeated and not looped
@@ -13250,7 +13455,7 @@ class Service:
                                           "the reply's end again once (STRATA_TOOL_MARKUP_RETRY=0 turns this off)",
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
-                                    prompt = prompt + seg + extra
+                                    prompt = _append_tokens(prompt, seg, extra)
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
@@ -13307,7 +13512,7 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
-                        prompt = prompt + seg + extra
+                        prompt = _append_tokens(prompt, seg, extra)
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -13669,7 +13874,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
         try:
             with svc.admit_preparing(cancel):
-                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel, as_array=_zero_copy_ids_enabled())
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
             break
@@ -15734,7 +15939,7 @@ def make_handler(svc: Service):
                     eng_spec.nvme_maybe_speculative_hydrate(cancel, sid, sres.session_key, getattr(svc, "nvme_reaper", None))
                 try:
                     with svc.admit_preparing(cancel):
-                        ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
+                        ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel, as_array=_zero_copy_ids_enabled())
                 except BaseException:
                     if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
                         eng_spec.nvme_cleanup_speculative_hydrate(cancel)
@@ -16222,7 +16427,7 @@ def make_handler(svc: Service):
                 self._watch_client(cancel)
                 warm_guard = svc.begin_admission_prep(cancel)
                 with svc.admit_preparing(cancel):
-                    ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, 1, force=None, req=warm_req, cancel=cancel)
+                    ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, 1, force=None, req=warm_req, cancel=cancel, as_array=_zero_copy_ids_enabled())
                 if sid:
                     _snapshot_pre_cache_state(svc, sid, cancel, session_key=(sres.session_key if sres is not None else ""))
 
@@ -16775,7 +16980,7 @@ def make_handler(svc: Service):
                 with svc.admit_preparing(cancel):
                     try:
                         def _prepare_once(_msgs, _shown):
-                            return svc.prepare(_msgs, _shown, kw, req_max_out, force=force, req=req, cancel=cancel)
+                            return svc.prepare(_msgs, _shown, kw, req_max_out, force=force, req=req, cancel=cancel, as_array=_zero_copy_ids_enabled())
                         try:
                             ids, thinking, max_new = _prepare_once(messages, shown)
                         except ValueError as first_err:
@@ -16960,7 +17165,7 @@ def make_handler(svc: Service):
                     )
                 try:
                     with svc.admit_preparing(cancel):
-                        ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel)
+                        ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, max_new, force=force, req=req, cancel=cancel, as_array=_zero_copy_ids_enabled())
                 except ContextOverflow as e:
                     if hasattr(eng_spec, "nvme_cleanup_speculative_hydrate"):
                         eng_spec.nvme_cleanup_speculative_hydrate(cancel)

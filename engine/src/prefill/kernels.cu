@@ -2418,9 +2418,11 @@ __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict
 }
 
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-// STRATA_QWEN4_PF_GDN_FUSE=1: V-only conv4 + SiLU (48 value heads only; Q/K fused into gdn_tc_prep_conv_kernel).
+// STRATA_QWEN4_PF_GDN_FUSE=1: V-only conv4 + SiLU (48/32 value heads only; Q/K fused into gdn_tc_prep_conv_kernel).
 // CONVW_V_TOK=64 halves halo re-reads (3/64 = 4.7% vs 3/32 = 9.4%) and uses float4 conv_w loads (0-ULP with gdn_conv_w_kernel).
+// QKV_BF16=true (STRATA_QWEN4_PF_GDN_BF16OUT=1) reads 8-byte uint2 BF16 qkv and widens to FP32 before conv4+SiLU.
 constexpr int CONVW_V_TOK = 64;
+template <bool QKV_BF16 = false>
 __global__ void __launch_bounds__(128) gdn_conv_v_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                          const float* __restrict__ w, float* __restrict__ h, int64_t T) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -2435,15 +2437,25 @@ __global__ void __launch_bounds__(128) gdn_conv_v_kernel(const float* __restrict
         const float4 w4 = *reinterpret_cast<const float4*>(w + (c0 + i) * 4);
         wr[i][0] = w4.x; wr[i][1] = w4.y; wr[i][2] = w4.z; wr[i][3] = w4.w;
     }
+    const uint16_t* qkv_bf = reinterpret_cast<const uint16_t*>(qkv);
+    auto load_qkv4 = [&](int64_t t) -> float4 {
+        if constexpr (QKV_BF16) {
+            const uint2 v = *reinterpret_cast<const uint2*>(qkv_bf + t * C + c0);
+            return make_float4(__uint_as_float((v.x & 0xFFFFu) << 16), __uint_as_float((v.x >> 16) << 16),
+                               __uint_as_float((v.y & 0xFFFFu) << 16), __uint_as_float((v.y >> 16) << 16));
+        } else {
+            return *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        }
+    };
     auto input = [&](int64_t t) -> float4 {
-        if (t >= 0) return *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        if (t >= 0) return load_qkv4(t);
         return make_float4(hist[(c0 + 0) * 3 + (int) (t + 3)], hist[(c0 + 1) * 3 + (int) (t + 3)],
                            hist[(c0 + 2) * 3 + (int) (t + 3)], hist[(c0 + 3) * 3 + (int) (t + 3)]);
     };
     float4 p0 = input(tb - 3), p1 = input(tb - 2), p2 = input(tb - 1);
 #pragma unroll 4
     for (int64_t t = tb; t < te; ++t) {
-        const float4 x = *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        const float4 x = load_qkv4(t);
         const float s0 = p0.x * wr[0][0] + p1.x * wr[0][1] + p2.x * wr[0][2] + x.x * wr[0][3];
         const float s1 = p0.y * wr[1][0] + p1.y * wr[1][1] + p2.y * wr[1][2] + x.y * wr[1][3];
         const float s2 = p0.z * wr[2][0] + p1.z * wr[2][1] + p2.z * wr[2][2] + x.z * wr[2][3];
@@ -2453,6 +2465,16 @@ __global__ void __launch_bounds__(128) gdn_conv_v_kernel(const float* __restrict
             s2 / (1.0f + __expf(-s2)), s3 / (1.0f + __expf(-s3)));
         p0 = p1; p1 = p2; p2 = x;
     }
+}
+__global__ void gdn_conv_hist_bf16_kernel(float* __restrict__ hist, const uint16_t* __restrict__ qkv_bf, int64_t T, int64_t qkv_ld = C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float v[3];
+    for (int k = 0; k < 3; ++k) {
+        const int64_t t = T - 3 + k;
+        v[k] = t >= 0 ? __uint_as_float(static_cast<uint32_t>(qkv_bf[t * qkv_ld + c]) << 16) : hist[c * 3 + (int) (t + 3)];
+    }
+    hist[c * 3] = v[0]; hist[c * 3 + 1] = v[1]; hist[c * 3 + 2] = v[2];
 }
 #endif
 // the history after the chunk: its last three inputs (the older history where the chunk is shorter than 3)
@@ -3578,6 +3600,7 @@ struct GdnTcConv {
     const float* qkv;
     const float* conv_w;
     float l2eps;
+    bool qkv_bf16 = false;
 };
 static bool q4_pf_gdn_fuse_enabled() {
     if (!strata::core::q4_opt_enabled()) return false;
@@ -3597,7 +3620,8 @@ static bool gdn_tc_vec128_enabled() {
 #ifdef STRATA_Q4_OPT
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                        cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1,
-                       const GdnTcConv* cv = nullptr) {
+                       const GdnTcConv* cv = nullptr, bool want_y_f16 = false, bool* y_is_f16_out = nullptr) {
+    if (y_is_f16_out) *y_is_f16_out = false;
 #else
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                        cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1) {
@@ -3661,12 +3685,18 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
                 cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<8, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
 #ifdef STRATA_Q4_OPT
-                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<4, 3>, kTcScan8cSmem<4, 3>);
-                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<4, 2>, kTcScan8cSmem<4, 2>);
-                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<4, 1>, kTcScan8cSmem<4, 1>);
-                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<8, 1>, kTcScan8cSmem<8, 1>);
-                cudaFuncSetAttribute(gdn_tc_scan_8c_vec128_kernel<4, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(gdn_tc_scan_8c_vec128_kernel<8, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<4, 3, false>, kTcScan8cSmem<4, 3>);
+                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<4, 2, false>, kTcScan8cSmem<4, 2>);
+                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<4, 1, false>, kTcScan8cSmem<4, 1>);
+                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<8, 1, false>, kTcScan8cSmem<8, 1>);
+                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<4, 3, true>, kTcScan8cSmem<4, 3>);
+                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<4, 2, true>, kTcScan8cSmem<4, 2>);
+                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<4, 1, true>, kTcScan8cSmem<4, 1>);
+                set_smem((const void*) gdn_tc_scan_8c_vec128_kernel<8, 1, true>, kTcScan8cSmem<8, 1>);
+                cudaFuncSetAttribute(gdn_tc_scan_8c_vec128_kernel<4, 1, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(gdn_tc_scan_8c_vec128_kernel<8, 1, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(gdn_tc_scan_8c_vec128_kernel<4, 1, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(gdn_tc_scan_8c_vec128_kernel<8, 1, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
 #endif
             }
             if (ai == 2) {
@@ -3689,7 +3719,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     const bool use_8c8 = tiles == 8 && np == 1 && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     const bool use_8c4 = (tiles == 4 || (tiles == 8 && !use_8c8)) && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
 #ifdef STRATA_Q4_OPT
-    const bool use_vec128 = gdn_tc_vec128_enabled() && (((HV * S) & 3) == 0) &&
+    const bool use_vec128 = (gdn_tc_vec128_enabled() || want_y_f16) && (((HV * S) & 3) == 0) &&
                             (((reinterpret_cast<uintptr_t>(state) | reinterpret_cast<uintptr_t>(y) |
                                reinterpret_cast<uintptr_t>(sc.ti) | reinterpret_cast<uintptr_t>(sc.pi) |
                                reinterpret_cast<uintptr_t>(sc.kq) | reinterpret_cast<uintptr_t>(sc.sc)) & 15u) == 0);
@@ -3698,12 +3728,27 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
 #ifdef STRATA_Q4_OPT
         if (cv != nullptr) {
-            if (use_vec128)
-                gdn_tc_prep_conv_vec128_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(
-                    cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
-            else
-                gdn_tc_prep_conv_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(
-                    cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+            if (use_vec128) {
+                if (cv->qkv_bf16) {
+                    if (np == 1) gdn_tc_prep_conv_vec128_kernel<1, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                    else if (np == 2) gdn_tc_prep_conv_vec128_kernel<2, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                    else gdn_tc_prep_conv_vec128_kernel<3, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                } else {
+                    if (np == 1) gdn_tc_prep_conv_vec128_kernel<1, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                    else if (np == 2) gdn_tc_prep_conv_vec128_kernel<2, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                    else gdn_tc_prep_conv_vec128_kernel<3, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                }
+            } else {
+                if (cv->qkv_bf16) {
+                    if (np == 1) gdn_tc_prep_conv_kernel<1, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                    else if (np == 2) gdn_tc_prep_conv_kernel<2, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                    else gdn_tc_prep_conv_kernel<3, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                } else {
+                    if (np == 1) gdn_tc_prep_conv_kernel<1, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                    else if (np == 2) gdn_tc_prep_conv_kernel<2, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                    else gdn_tc_prep_conv_kernel<3, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(cv->hist, cv->qkv, cv->conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, cv->l2eps);
+                }
+            }
         } else
 #endif
         {
@@ -3713,17 +3758,29 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         }
         if (use_8c8) {   // 8 x HV blocks of 2 warps (64 threads, 2 blocks/SM in compact 44 KiB SMEM -> all 170 SMs busy in 1 wave)
 #ifdef STRATA_Q4_OPT
-            if (use_vec128)
-                gdn_tc_scan_8c_vec128_kernel<8, 1><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
-            else
+            if (use_vec128) {
+                if (want_y_f16) {
+                    gdn_tc_scan_8c_vec128_kernel<8, 1, true><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                    if (y_is_f16_out) *y_is_f16_out = true;
+                } else {
+                    gdn_tc_scan_8c_vec128_kernel<8, 1, false><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                }
+            } else
 #endif
             gdn_tc_scan_8c_kernel<8, 1><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (use_8c4) {   // 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads, 8 cols/warp): 512 active TC pipes on 128 SMs
 #ifdef STRATA_Q4_OPT
             if (use_vec128) {
-                if (np == 2) gdn_tc_scan_8c_vec128_kernel<4, 2><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
-                else if (np == 1) gdn_tc_scan_8c_vec128_kernel<4, 1><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
-                else gdn_tc_scan_8c_vec128_kernel<4, 3><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                if (want_y_f16) {
+                    if (np == 2) gdn_tc_scan_8c_vec128_kernel<4, 2, true><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                    else if (np == 1) gdn_tc_scan_8c_vec128_kernel<4, 1, true><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                    else gdn_tc_scan_8c_vec128_kernel<4, 3, true><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                    if (y_is_f16_out) *y_is_f16_out = true;
+                } else {
+                    if (np == 2) gdn_tc_scan_8c_vec128_kernel<4, 2, false><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                    else if (np == 1) gdn_tc_scan_8c_vec128_kernel<4, 1, false><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                    else gdn_tc_scan_8c_vec128_kernel<4, 3, false><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                }
             } else
 #endif
             if (np == 2) gdn_tc_scan_8c_kernel<4, 2><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
@@ -4716,8 +4773,10 @@ static bool gdn_norm_warp_ok() {
 #ifdef STRATA_Q4_OPT
 // STRATA_QWEN4_PF_GDN_FUSE=1: vectorized multi-token GDN output norm (4 warps/block, MT=4 tokens/warp):
 // - Keeps gamma[128] in 4 registers across MT tokens (4x fewer blocks & gamma loads)
-// - Full 128-byte coalesced float4 LDG.128 on y & z, single warp_sum (5 shuffles vs 20), and uint2 STG.64 on y16
+// - Full 128-byte coalesced float4 LDG.128 (or uint2 LDG.64 for FP16 y / BF16 z under STRATA_QWEN4_PF_GDN_BF16OUT=1),
+//   single warp_sum (5 shuffles vs 20), and uint2 STG.64 on y16
 constexpr int GDN_NORM_MT = 4;
+template <bool Y_F16 = false, bool Z_BF16 = false>
 __global__ void __launch_bounds__(S) gdn_out_norm_vec4_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                               float eps, const float* __restrict__ y,
                                                               uint16_t* __restrict__ y16, int64_t T, int64_t ld16) {
@@ -4727,10 +4786,27 @@ __global__ void __launch_bounds__(S) gdn_out_norm_vec4_kernel(const float* __res
     const int lane = threadIdx.x & 31;
     const float4 gm = reinterpret_cast<const float4*>(gamma)[lane];
     const int64_t te = t0 + GDN_NORM_MT < T ? t0 + GDN_NORM_MT : T;
+    const uint16_t* const y_f16_p = reinterpret_cast<const uint16_t*>(y);
+    const uint16_t* const z_bf_p = reinterpret_cast<const uint16_t*>(z);
     for (int64_t t = t0; t < te; ++t) {
         const size_t base = (size_t) t * HV * S + (size_t) head * S + (size_t) lane * 4;
-        const float4 ov = *reinterpret_cast<const float4*>(y + base);
-        const float4 zv = *reinterpret_cast<const float4*>(z + base);
+        float4 ov;
+        if constexpr (Y_F16) {
+            const uint2 v = *reinterpret_cast<const uint2*>(y_f16_p + base);
+            const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+            const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+            ov = make_float4(f01.x, f01.y, f23.x, f23.y);
+        } else {
+            ov = *reinterpret_cast<const float4*>(y + base);
+        }
+        float4 zv;
+        if constexpr (Z_BF16) {
+            const uint2 v = *reinterpret_cast<const uint2*>(z_bf_p + base);
+            zv = make_float4(__uint_as_float((v.x & 0xFFFFu) << 16), __uint_as_float((v.x >> 16) << 16),
+                             __uint_as_float((v.y & 0xFFFFu) << 16), __uint_as_float((v.y >> 16) << 16));
+        } else {
+            zv = *reinterpret_cast<const float4*>(z + base);
+        }
         // Exact 0-ULP bitwise match to gdn_out_norm_warp4_kernel's 4-quarter warp_sum order:
         // lane l holds [4l..4l+3]; quarter q = l>>3 reduces across l^4, l^2, l^1 (strides 16, 8, 4), then (x+z)+(y+w) (strides 2, 1).
         float s0 = ov.x * ov.x, s1 = ov.y * ov.y, s2 = ov.z * ov.z, s3 = ov.w * ov.w;
@@ -4756,13 +4832,41 @@ __global__ void __launch_bounds__(S) gdn_out_norm_vec4_kernel(const float* __res
                                                           *reinterpret_cast<const uint32_t*>(&h23));
     }
 }
+template <bool Y_F16, bool Z_BF16>
+__global__ void gdn_out_norm_typed_fallback_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
+                                                   float eps, const float* __restrict__ y,
+                                                   uint16_t* __restrict__ y16, int64_t ld16) {
+    const int64_t t = blockIdx.x;
+    const int head = blockIdx.y;
+    const int c = threadIdx.x;
+    const size_t base = (size_t) t * HV * S + (size_t) head * S + (size_t) c;
+    const float ov = Y_F16 ? __half2float(__ushort_as_half(reinterpret_cast<const uint16_t*>(y)[base])) : y[base];
+    const float zv = Z_BF16 ? __uint_as_float(static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(z)[base]) << 16) : z[base];
+    __shared__ float part[4];
+    const float sq = warp_sum(ov * ov);
+    if ((c & 31) == 0) part[c >> 5] = sq;
+    __syncthreads();
+    const float ss = (part[0] + part[1]) + (part[2] + part[3]);
+    const float rn = rsqrtf(ss / (float) S + eps);
+    y16[(size_t) t * ld16 + (size_t) head * S + (size_t) c] = __half_as_ushort(__float2half_rn(ov * rn * gamma[c] * sigm(zv)));
+}
 static inline void launch_gdn_out_norm_q4(const float* z, const float* gamma, float eps, const float* y,
-                                          uint16_t* y16, int64_t T, int64_t ld16, cudaStream_t cs) {
-    const bool aligned = ((((uintptr_t) y | (uintptr_t) z | (uintptr_t) gamma) & 15u) == 0) &&
-                         (((uintptr_t) y16 & 7u) == 0) && ((ld16 & 3) == 0);
+                                          uint16_t* y16, int64_t T, int64_t ld16, cudaStream_t cs,
+                                          bool y_f16 = false, bool z_bf16 = false) {
+    const uintptr_t y_mask = y_f16 ? 7u : 15u;
+    const uintptr_t z_mask = z_bf16 ? 7u : 15u;
+    const bool aligned = (((uintptr_t) y & y_mask) == 0) && (((uintptr_t) z & z_mask) == 0) &&
+                         (((uintptr_t) gamma & 15u) == 0) && (((uintptr_t) y16 & 7u) == 0) && ((ld16 & 3) == 0);
     if (aligned) {
         const unsigned gx = (unsigned) ((T + GDN_NORM_MT - 1) / GDN_NORM_MT);
-        gdn_out_norm_vec4_kernel<<<dim3(gx, HV / 4), S, 0, cs>>>(z, gamma, eps, y, y16, T, ld16);
+        if (y_f16 && z_bf16) gdn_out_norm_vec4_kernel<true, true><<<dim3(gx, HV / 4), S, 0, cs>>>(z, gamma, eps, y, y16, T, ld16);
+        else if (y_f16) gdn_out_norm_vec4_kernel<true, false><<<dim3(gx, HV / 4), S, 0, cs>>>(z, gamma, eps, y, y16, T, ld16);
+        else if (z_bf16) gdn_out_norm_vec4_kernel<false, true><<<dim3(gx, HV / 4), S, 0, cs>>>(z, gamma, eps, y, y16, T, ld16);
+        else gdn_out_norm_vec4_kernel<false, false><<<dim3(gx, HV / 4), S, 0, cs>>>(z, gamma, eps, y, y16, T, ld16);
+    } else if (y_f16 || z_bf16) {
+        if (y_f16 && z_bf16) gdn_out_norm_typed_fallback_kernel<true, true><<<dim3((unsigned) T, HV), S, 0, cs>>>(z, gamma, eps, y, y16, ld16);
+        else if (y_f16) gdn_out_norm_typed_fallback_kernel<true, false><<<dim3((unsigned) T, HV), S, 0, cs>>>(z, gamma, eps, y, y16, ld16);
+        else gdn_out_norm_typed_fallback_kernel<false, true><<<dim3((unsigned) T, HV), S, 0, cs>>>(z, gamma, eps, y, y16, ld16);
     } else {
         gdn_out_norm_warp4_kernel<<<dim3((unsigned) T, HV / 4), S, 0, cs>>>(z, gamma, eps, y, y16, ld16);
     }
@@ -9379,6 +9483,45 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 /// KVA: the same recurrence, bit for bit, without the output normalisation (its readers - the output projection
 /// and the gated residual write - have no consumer when only the state advances).  `y` is still the scratch the
 /// recurrence kernels write; `z`/`gamma` are not read.
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+bool gdn_conv_recurrence_fused_bf16_ready(const void* qkv, const void* conv_w, const void* hbuf,
+                                          const void* state, const void* y, int64_t T) {
+    if (!q4_pf_gdn_fuse_enabled() || T < kGdnTcMin || !qkv || !conv_w || !hbuf || !state || !y || qkv == hbuf)
+        return false;
+    static const bool tc = [] { const char* v = std::getenv("STRATA_GDN_TC"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    static const bool conv_serial = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;
+    if (!tc || serial || conv_serial || gdn_probe_get() != nullptr) return false;
+    if ((((uintptr_t) qkv | (uintptr_t) conv_w | (uintptr_t) hbuf | (uintptr_t) state | (uintptr_t) y) & 15u) != 0)
+        return false;
+    int dev = -1, major = 0, sms = 0, smem = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static const bool any_sms_env = [] {
+        const char* v = std::getenv("STRATA_GDN_TC_ANY_SMS");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (strata::cc_major_of(major) < 8 || (!any_sms_env && sms < HV) ||
+        (size_t) strata::smem_optin_of(smem) < kTcScanSmemSplit)
+        return false;
+    static std::atomic<int> bin80_ready[64]{};
+    int ok80 = bin80_ready[dev].load(std::memory_order_acquire);
+    if (ok80 == 0) {
+        cudaFuncAttributes fa{};
+        if (cudaFuncGetAttributes(&fa, gdn_tc_scan_8c_kernel<4>) == cudaSuccess &&
+            fa.binaryVersion >= 80 && fa.ptxVersion >= 80) ok80 = 1;
+        else { (void) cudaGetLastError(); ok80 = -1; }
+        bin80_ready[dev].store(ok80, std::memory_order_release);
+    }
+    if (ok80 < 0) return false;
+    return gdn_tc_scratch().ti != nullptr;
+}
+#endif
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16, bool* out_bf16, int64_t qkv_ld, int64_t z_ld, bool qkv_bf16, bool z_bf16) {
@@ -9386,7 +9529,7 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
     return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, out_bf16, qkv_ld, z_ld, qkv_bf16, z_bf16);
 #elif defined(STRATA_Q4_OPT)
     if (out_bf16) *out_bf16 = false;
-    if (qkv_bf16 || z_bf16 || (qkv_ld > 0 && qkv_ld != C) || (z_ld > 0 && z_ld != (int64_t) HV * S)) return false;
+    if ((qkv_ld > 0 && qkv_ld != C) || (z_ld > 0 && z_ld != (int64_t) HV * S)) return false;
     if (!q4_pf_gdn_fuse_enabled() || T < kGdnTcMin || qkv == hbuf) return false;
     static const bool tc = [] { const char* v = std::getenv("STRATA_GDN_TC"); return v != nullptr && std::atoi(v) != 0; }();
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
@@ -9399,24 +9542,32 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
     static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
     const int tcl = gdn_tc_tiles();
     const GdnTcNorm tcn = {z, gamma, eps, y16, ld16};
-    const GdnTcNorm* tcnp = (z != nullptr && gamma != nullptr && y16 != nullptr && tc_fuse && tcl == 1) ? &tcn : nullptr;
-    const GdnTcConv tcc = {history, qkv, conv_w, l2eps};
-    // 1. V-only conv4 + SiLU (48 value heads into hbuf; Q/K skipped)
+    const GdnTcNorm* tcnp = (!z_bf16 && !qkv_bf16 && !strata::core::qwen4_pf_gdn_bf16out_enabled() &&
+                             z != nullptr && gamma != nullptr && y16 != nullptr && tc_fuse && tcl == 1) ? &tcn : nullptr;
+    const GdnTcConv tcc = {history, qkv, conv_w, l2eps, qkv_bf16};
+    const bool want_y_f16 = strata::core::qwen4_pf_gdn_bf16out_enabled() && tcnp == nullptr &&
+                            z != nullptr && gamma != nullptr && y16 != nullptr;
+    // 1. V-only conv4 + SiLU (value heads into hbuf; Q/K skipped)
     const unsigned gy = (unsigned) ((T + 4 * CONVW_V_TOK - 1) / (4 * CONVW_V_TOK));
-    gdn_conv_v_kernel<<<dim3(HV, gy), 128, 0, cs>>>(history, qkv, conv_w, hbuf, T);
+    if (qkv_bf16) gdn_conv_v_kernel<true><<<dim3(HV, gy), 128, 0, cs>>>(history, qkv, conv_w, hbuf, T);
+    else gdn_conv_v_kernel<false><<<dim3(HV, gy), 128, 0, cs>>>(history, qkv, conv_w, hbuf, T);
     // 2. Fused Q/K conv+L2+prep + TC scan (reads history before hist update below)
     bool normed = false;
-    cudaError_t e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, false, 3, nullptr, 1, &tcc);
+    bool y_is_f16 = false;
+    cudaError_t e = (!want_y_f16 && tc_np == 3 && tcl == 1)
+        ? gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, false, 3, nullptr, 1, &tcc, false, &y_is_f16)
+        : cudaErrorNotSupported;
     if (e != cudaSuccess) {
-        e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, true, tc_np, tcnp, tcl, &tcc);
+        e = gdn_rec_tc(state, hbuf, gate, beta, y, T, cs, true, tc_np, tcnp, tcl, &tcc, want_y_f16, &y_is_f16);
         if (e != cudaSuccess) return false;
         normed = (tcnp != nullptr);
     }
     // 3. Update conv history for all C channels (after all t0==0 reads of history finished)
-    gdn_conv_hist_kernel<<<C / 128, 128, 0, cs>>>(history, qkv, T);
+    if (qkv_bf16) gdn_conv_hist_bf16_kernel<<<C / 128, 128, 0, cs>>>(history, reinterpret_cast<const uint16_t*>(qkv), T);
+    else gdn_conv_hist_kernel<<<C / 128, 128, 0, cs>>>(history, qkv, T);
     // 4. Vectorized output norm if scan did not fuse it
     if (z != nullptr && gamma != nullptr && y16 != nullptr && !normed) {
-        launch_gdn_out_norm_q4(z, gamma, eps, y, y16, T, ld16, cs);
+        launch_gdn_out_norm_q4(z, gamma, eps, y, y16, T, ld16, cs, y_is_f16, z_bf16);
     }
     check("gdn_conv_recurrence_fused (q4)");
     return true;
@@ -10682,28 +10833,34 @@ bool gdn_tc_vec128_direct_test(float* state, const float* h, const float* hist, 
     set_sm((const void*) gdn_tc_scan_8c_kernel<4, 2>, kTcScan8cSmem<4, 2>);
     set_sm((const void*) gdn_tc_scan_8c_kernel<4, 1>, kTcScan8cSmem<4, 1>);
     set_sm((const void*) gdn_tc_scan_8c_kernel<8, 1>, kTcScan8cSmem<8, 1>);
-    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 3>, kTcScan8cSmem<4, 3>);
-    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 2>, kTcScan8cSmem<4, 2>);
-    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 1>, kTcScan8cSmem<4, 1>);
-    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<8, 1>, kTcScan8cSmem<8, 1>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 3, false>, kTcScan8cSmem<4, 3>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 2, false>, kTcScan8cSmem<4, 2>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 1, false>, kTcScan8cSmem<4, 1>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<8, 1, false>, kTcScan8cSmem<8, 1>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 3, true>, kTcScan8cSmem<4, 3>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 2, true>, kTcScan8cSmem<4, 2>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 1, true>, kTcScan8cSmem<4, 1>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<8, 1, true>, kTcScan8cSmem<8, 1>);
     cudaGetLastError();
 
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
         if (use_vec128) {
-            gdn_tc_prep_conv_vec128_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(
-                hist, qkv, conv_w, gate, beta, ti, te, sc, kq, pi, t0, T, l2eps);
+            if (np == 1) gdn_tc_prep_conv_vec128_kernel<1, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(hist, qkv, conv_w, gate, beta, ti, te, sc, kq, pi, t0, T, l2eps);
+            else if (np == 2) gdn_tc_prep_conv_vec128_kernel<2, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(hist, qkv, conv_w, gate, beta, ti, te, sc, kq, pi, t0, T, l2eps);
+            else gdn_tc_prep_conv_vec128_kernel<3, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(hist, qkv, conv_w, gate, beta, ti, te, sc, kq, pi, t0, T, l2eps);
             if (ntl == 8 && np == 1)
-                gdn_tc_scan_8c_vec128_kernel<8, 1><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, st>>>(state, h, ti, te, sc, kq, pi, y, t0, nch, T);
+                gdn_tc_scan_8c_vec128_kernel<8, 1, false><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, st>>>(state, h, ti, te, sc, kq, pi, y, t0, nch, T);
             else if (np == 2)
-                gdn_tc_scan_8c_vec128_kernel<4, 2><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, st>>>(state, h, ti, te, sc, kq, pi, y, t0, nch, T);
+                gdn_tc_scan_8c_vec128_kernel<4, 2, false><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, st>>>(state, h, ti, te, sc, kq, pi, y, t0, nch, T);
             else if (np == 1)
-                gdn_tc_scan_8c_vec128_kernel<4, 1><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, st>>>(state, h, ti, te, sc, kq, pi, y, t0, nch, T);
+                gdn_tc_scan_8c_vec128_kernel<4, 1, false><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, st>>>(state, h, ti, te, sc, kq, pi, y, t0, nch, T);
             else
-                gdn_tc_scan_8c_vec128_kernel<4, 3><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, st>>>(state, h, ti, te, sc, kq, pi, y, t0, nch, T);
+                gdn_tc_scan_8c_vec128_kernel<4, 3, false><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, st>>>(state, h, ti, te, sc, kq, pi, y, t0, nch, T);
         } else {
-            gdn_tc_prep_conv_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(
-                hist, qkv, conv_w, gate, beta, ti, te, sc, kq, pi, t0, T, l2eps);
+            if (np == 1) gdn_tc_prep_conv_kernel<1, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(hist, qkv, conv_w, gate, beta, ti, te, sc, kq, pi, t0, T, l2eps);
+            else if (np == 2) gdn_tc_prep_conv_kernel<2, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(hist, qkv, conv_w, gate, beta, ti, te, sc, kq, pi, t0, T, l2eps);
+            else gdn_tc_prep_conv_kernel<3, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(hist, qkv, conv_w, gate, beta, ti, te, sc, kq, pi, t0, T, l2eps);
             if (ntl == 8 && np == 1)
                 gdn_tc_scan_8c_kernel<8, 1><<<HV * 8, (GTC_CW8 / 8) * 32, kTcScan8cSmem<8, 1>, st>>>(state, h, ti, te, sc, kq, pi, y, t0, nch, T);
             else if (np == 2)
@@ -10714,6 +10871,59 @@ bool gdn_tc_vec128_direct_test(float* state, const float* h, const float* hist, 
                 gdn_tc_scan_8c_kernel<4, 3><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, st>>>(state, h, ti, te, sc, kq, pi, y, t0, nch, T);
         }
     }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Standalone unit-test entry point exercising full BF16 qkv/z + FP16 y + prep_conv_vec128<NP> GDN pipeline.
+bool gdn_bf16out_direct_test(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state,
+                             const float* gate, const float* beta, const float* z, const float* gamma,
+                             float eps, float l2eps, float* y, uint16_t* y16, int64_t T, int64_t ld16,
+                             int np, bool qkv_bf16, bool z_bf16, bool y_f16, void* stream) {
+    if (T <= 0) return true;
+    if (ld16 <= 0) ld16 = (int64_t) HV * S;
+    cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const GtcScratch sc = gdn_tc_scratch();
+    if (sc.ti == nullptr) return false;
+    auto set_sm = [](const void* fn, size_t sz) {
+        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sz);
+        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    };
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 3, false>, kTcScan8cSmem<4, 3>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 2, false>, kTcScan8cSmem<4, 2>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 1, false>, kTcScan8cSmem<4, 1>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 3, true>, kTcScan8cSmem<4, 3>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 2, true>, kTcScan8cSmem<4, 2>);
+    set_sm((const void*) gdn_tc_scan_8c_vec128_kernel<4, 1, true>, kTcScan8cSmem<4, 1>);
+    cudaGetLastError();
+
+    const unsigned gy = (unsigned) ((T + 4 * CONVW_V_TOK - 1) / (4 * CONVW_V_TOK));
+    if (qkv_bf16) gdn_conv_v_kernel<true><<<dim3(HV, gy), 128, 0, st>>>(history, qkv, conv_w, hbuf, T);
+    else gdn_conv_v_kernel<false><<<dim3(HV, gy), 128, 0, st>>>(history, qkv, conv_w, hbuf, T);
+
+    for (int64_t t0 = 0; t0 < T; t0 += GSB) {
+        const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+        if (qkv_bf16) {
+            if (np == 1) gdn_tc_prep_conv_vec128_kernel<1, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(history, qkv, conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, l2eps);
+            else if (np == 2) gdn_tc_prep_conv_vec128_kernel<2, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(history, qkv, conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, l2eps);
+            else gdn_tc_prep_conv_vec128_kernel<3, true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(history, qkv, conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, l2eps);
+        } else {
+            if (np == 1) gdn_tc_prep_conv_vec128_kernel<1, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(history, qkv, conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, l2eps);
+            else if (np == 2) gdn_tc_prep_conv_vec128_kernel<2, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(history, qkv, conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, l2eps);
+            else gdn_tc_prep_conv_vec128_kernel<3, false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, st>>>(history, qkv, conv_w, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T, l2eps);
+        }
+        if (y_f16) {
+            if (np == 2) gdn_tc_scan_8c_vec128_kernel<4, 2, true><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, st>>>(state, hbuf, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            else if (np == 1) gdn_tc_scan_8c_vec128_kernel<4, 1, true><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, st>>>(state, hbuf, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            else gdn_tc_scan_8c_vec128_kernel<4, 3, true><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, st>>>(state, hbuf, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+        } else {
+            if (np == 2) gdn_tc_scan_8c_vec128_kernel<4, 2, false><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 2>, st>>>(state, hbuf, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            else if (np == 1) gdn_tc_scan_8c_vec128_kernel<4, 1, false><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 1>, st>>>(state, hbuf, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            else gdn_tc_scan_8c_vec128_kernel<4, 3, false><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmem<4, 3>, st>>>(state, hbuf, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+        }
+    }
+    if (qkv_bf16) gdn_conv_hist_bf16_kernel<<<C / 128, 128, 0, st>>>(history, reinterpret_cast<const uint16_t*>(qkv), T);
+    else gdn_conv_hist_kernel<<<C / 128, 128, 0, st>>>(history, qkv, T);
+    launch_gdn_out_norm_q4(z, gamma, eps, y, y16, T, ld16, st, y_f16, z_bf16);
     return cudaGetLastError() == cudaSuccess;
 }
 #endif

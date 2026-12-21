@@ -651,6 +651,8 @@ class PromptEncoder:
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""
+        if not isinstance(ids, list):
+            ids = list(ids)
         with self.lock:
             self.entries = [e for e in self.entries if e[2] != ids]
 

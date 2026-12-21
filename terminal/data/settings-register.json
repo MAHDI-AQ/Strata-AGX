@@ -79482,6 +79482,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PF_GDN_BF16OUT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 962,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): emits BF16 qkv/z from INT8 TC GDN input projections (and BF16-out online LoRA B add when active) and FP16 recurrence output y into gdn_out_norm, cutting GDN intermediate DRAM traffic while keeping all three recurrent state-path products (K.S, T.Y, S+) in FP32.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PF_GDN_FUSE",
    "backends": [
     "cuda-hip"
@@ -80474,7 +80502,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/q4_opt.hpp",
-     "line": 927,
+     "line": 942,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -80490,7 +80518,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): enables per-K_GRP=32 fine-grained INT8 IMMA.16832 (f16_per_kgrp32_quantize_i8_kernel + i8_gemm_kgrp32_fused_scale_epilogue_kernel, 0 spills on sm_86 and sm_89) for un-normalized K>=N dense output projections (ssm_out, attn_output), matching native Q8_0 32-element block granularity while keeping STRATA_QWEN4_W8_SAFE N>K protection intact when off.",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): enables per-K_GRP fine-grained INT8 IMMA.16832 (0 spills on sm_86 and sm_89) for un-normalized K>=N dense output projections (ssm_out, attn_output) while keeping STRATA_QWEN4_W8_SAFE N>K protection intact when off. =1 uses K_GRP=32 (native Q8_0 32-element granularity); =2 or =128 uses K_GRP=128 (exact 1 GDN head S=128 / half QSA head, 4x fewer rescales than K_GRP=32).",
    "retire_after": "",
    "retired_in": ""
   },

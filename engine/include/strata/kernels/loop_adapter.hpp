@@ -421,6 +421,14 @@ bool loop_lora_a_pair_precompute(const float* x, int x_ld, int pass, int64_t lay
 /// Apply B_eff^T from precomputed scratch slot (0 or 1) into y: y += Tmp[slot] @ B_eff^T.
 void loop_lora_b_from_tmp(float* y, int y_ld, int pass, int64_t layer,
                           LoopTarget target, int slot, int n_tok, void* stream);
+
+/// STRATA_QWEN4_PF_GDN_BF16OUT=1: online LoRA add directly into BF16 output buffer(s) y_bf16 (FP32 accum RMW).
+void loop_lora_add_bf16_out(const float* x, int x_ld, uint16_t* y_bf16, int y_ld, int pass, int64_t layer,
+                            LoopTarget target, int n_tok, void* stream);
+void loop_lora_add_pair_bf16_out(const float* x, int x_ld,
+                                 uint16_t* y0_bf16, int y0_ld, uint16_t* y1_bf16, int y1_ld,
+                                 int pass, int64_t layer, LoopTarget t0, LoopTarget t1,
+                                 int n_tok, void* stream);
 #endif
 
 }  // namespace strata::kernels
