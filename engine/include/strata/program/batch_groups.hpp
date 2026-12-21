@@ -34,6 +34,13 @@ inline int wide_batch_rows(bool df2, int spec, int slots, int wide) {
     return df2 ? wide : std::min(std::max(spec, 2 * slots), wide);
 }
 
+/// Extra speculative rows for a live slot in non-piped batch_step() under --batch-mtp.
+/// A slot newly admitted via BADMIT (or cleared on a shared-KV retry) has draft_ready == false
+/// until its first window produces its first proposal (matching pump() and RTX30 fairness).
+inline int batch_mtp_extra_rows(bool batch_mtp, bool draft_ready) noexcept {
+    return (batch_mtp && draft_ready) ? 1 : 0;
+}
+
 /// Limit each slot to proposals the drafter actually generated and to its remaining budgets.
 inline int df2_extra_rows(int spare, int active, int ordinal, int max_drafts, int configured_drafts,
                           int64_t remaining_output, int64_t remaining_context, int requested_cap) {

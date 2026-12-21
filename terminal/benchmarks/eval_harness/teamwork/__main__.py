@@ -107,7 +107,62 @@ SUITE_DISPLAY_NAMES: dict[str, str] = {
 _MCQ_OPTION_LINE_RE = re.compile(r"(?m)^\s*[Aa][\)\.]\s+")
 _SINGLE_LETTER_MCQ_RE = re.compile(r"^[A-Ja-j]$")
 _DEF_NAME_RE = re.compile(r"(?m)^\s*(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_FUTURE_IMPORT_LINE_RE = re.compile(r"^\s*from\s+__future__\s+import\b")
 _LCB_MAX_SMOKE_CASES = 6
+_LCB_STDIN_HARNESS_MARKER = "# --- LiveCodeBench stdin/stdout test harness ---"
+
+LCB_OFFICIAL_PREAMBLE = (
+    "import sys\n"
+    "sys.setrecursionlimit(10**6)\n"
+    "from typing import *\n"
+    "import collections\n"
+    "from collections import Counter, defaultdict, deque, OrderedDict\n"
+    "import math\n"
+    "from math import gcd, lcm, sqrt, inf, ceil, floor, comb, perm, factorial\n"
+    "import itertools\n"
+    "from itertools import accumulate, combinations, permutations, product, groupby\n"
+    "import heapq\n"
+    "from heapq import heappush, heappop, heapify\n"
+    "import bisect\n"
+    "from bisect import bisect_left, bisect_right, insort\n"
+    "import functools\n"
+    "from functools import lru_cache, cache, reduce, cmp_to_key\n"
+    "import re\n"
+    "import string\n"
+    "from string import ascii_lowercase, ascii_uppercase\n"
+)
+
+
+def prepend_lcb_preamble(code: str) -> str:
+    """Prepend the official LiveCodeBench typing/stdlib preamble while keeping `__future__` imports first."""
+    src = code or ""
+    if not src.strip():
+        return LCB_OFFICIAL_PREAMBLE
+    future_lines: list[str] = []
+    body_lines: list[str] = []
+    in_future_parens = False
+    for line in src.splitlines():
+        if in_future_parens:
+            future_lines.append(line)
+            if ")" in line:
+                in_future_parens = False
+            continue
+        if _FUTURE_IMPORT_LINE_RE.match(line):
+            future_lines.append(line)
+            if "(" in line and ")" not in line:
+                in_future_parens = True
+            continue
+        body_lines.append(line)
+    parts: list[str] = []
+    if future_lines:
+        parts.append("\n".join(future_lines))
+    parts.append(LCB_OFFICIAL_PREAMBLE.rstrip("\n"))
+    parts.append("\n".join(body_lines))
+    return "\n".join(parts) + "\n"
+
+
+def _normalize_lcb_stdout(text: str) -> str:
+    return "\n".join(ln.rstrip() for ln in (text or "").strip().splitlines())
 
 
 def load_env_file(env_file: str | Path) -> dict[str, str]:
@@ -286,11 +341,8 @@ def build_lcb_smoke_test_script(
             "    assert _got == _exp, f'Case {_i} mismatch: got {_got!r}, expected {_exp!r}'\n"
         )
 
-    # Pure stdin/stdout mode: replay candidate's top-level stdin reading safely in-process.
-    # For code that already ran at import/exec time above, we capture stdout by executing
-    # the candidate's file? Instead, sandbox runs solution_code first, so wrap via compile
-    # check against `sys.stdin` patching only when a `solve()`/`main()` function exists, or
-    # execute the candidate source isolated via runpy/exec inside the evaluator path.
+    # Pure stdin/stdout mode: execute the candidate script in a real subprocess with
+    # `input=tc_in.encode("utf-8")` (`stdin=PIPE`) so `sys.stdin.buffer.read()` works natively.
     encoded = json.dumps(
         [
             {
@@ -302,25 +354,66 @@ def build_lcb_smoke_test_script(
         ensure_ascii=True,
     )
     return (
-        "\n# --- LiveCodeBench stdin/stdout test harness ---\n"
-        "import io as _agx_io, json as _agx_json, sys as _agx_sys, contextlib as _agx_ctx\n"
+        f"\n{_LCB_STDIN_HARNESS_MARKER}\n"
+        "import io as _agx_io, json as _agx_json, os as _agx_os, subprocess as _agx_sp, sys as _agx_sys, tempfile as _agx_tf, contextlib as _agx_ctx\n"
         f"_AGX_CASES = _agx_json.loads({encoded!r})\n"
+        f"_AGX_MARKER = {_LCB_STDIN_HARNESS_MARKER!r}\n"
         "def _agx_norm_out(_s):\n"
         "    return '\\n'.join(_ln.rstrip() for _ln in _s.strip().splitlines())\n"
-        "_agx_entry = globals().get('main') or globals().get('solve')\n"
-        "if callable(_agx_entry):\n"
-        "    for _i, _tc in enumerate(_AGX_CASES):\n"
-        "        _old_in = _agx_sys.stdin\n"
-        "        _buf = _agx_io.StringIO()\n"
-        "        try:\n"
-        "            _agx_sys.stdin = _agx_io.StringIO(_tc['input'])\n"
-        "            with _agx_ctx.redirect_stdout(_buf):\n"
-        "                _agx_entry()\n"
-        "        finally:\n"
-        "            _agx_sys.stdin = _old_in\n"
-        "        _got = _agx_norm_out(_buf.getvalue())\n"
-        "        _exp = _agx_norm_out(_tc['output'])\n"
-        "        assert _got == _exp, f'Case {_i} mismatch: got {_got!r}, expected {_exp!r}'\n"
+        "_agx_cand_src = ''\n"
+        "_agx_file = globals().get('__file__')\n"
+        "if isinstance(_agx_file, str) and _agx_os.path.isfile(_agx_file):\n"
+        "    with open(_agx_file, 'r', encoding='utf-8') as _fh:\n"
+        "        _agx_full = _fh.read()\n"
+        "    if _AGX_MARKER in _agx_full:\n"
+        "        _agx_cand_src = _agx_full.split(_AGX_MARKER, 1)[0]\n"
+        "if _agx_cand_src.strip():\n"
+        "    with _agx_tf.TemporaryDirectory(prefix='agx_lcb_smoke_') as _agx_td:\n"
+        "        _agx_cand = _agx_os.path.join(_agx_td, 'cand.py')\n"
+        "        with open(_agx_cand, 'w', encoding='utf-8') as _fh:\n"
+        "            _fh.write(_agx_cand_src)\n"
+        "        for _i, _tc in enumerate(_AGX_CASES):\n"
+        "            _in_b = _tc['input'].encode('utf-8')\n"
+        "            _exp = _agx_norm_out(_tc['output'])\n"
+        "            try:\n"
+        "                _p = _agx_sp.run([_agx_sys.executable, '-I', _agx_cand], input=_in_b, stdout=_agx_sp.PIPE, stderr=_agx_sp.PIPE, timeout=5.0)\n"
+        "                _err_s = _p.stderr.decode('utf-8', errors='replace')[-240:]\n"
+        "                assert _p.returncode == 0, f'Case {_i} exited {_p.returncode}: {_err_s}'\n"
+        "                _got = _agx_norm_out(_p.stdout.decode('utf-8', errors='replace'))\n"
+        "                if not _got and _exp:\n"
+        "                    _p2 = _agx_sp.run([_agx_sys.executable, '-I', '-c', \"import runpy, sys; ns = runpy.run_path(sys.argv[1], run_name='__main__'); fn = ns.get('main') or ns.get('solve'); fn() if callable(fn) else None\", _agx_cand], input=_in_b, stdout=_agx_sp.PIPE, stderr=_agx_sp.PIPE, timeout=5.0)\n"
+        "                    _err_s2 = _p2.stderr.decode('utf-8', errors='replace')[-240:]\n"
+        "                    assert _p2.returncode == 0, f'Case {_i} exited {_p2.returncode}: {_err_s2}'\n"
+        "                    _got = _agx_norm_out(_p2.stdout.decode('utf-8', errors='replace'))\n"
+        "            except OSError:\n"
+        "                _agx_entry = globals().get('main') or globals().get('solve')\n"
+        "                if not callable(_agx_entry):\n"
+        "                    raise\n"
+        "                _old_in = _agx_sys.stdin\n"
+        "                _buf = _agx_io.StringIO()\n"
+        "                try:\n"
+        "                    _agx_sys.stdin = _agx_io.TextIOWrapper(_agx_io.BytesIO(_in_b), encoding='utf-8')\n"
+        "                    with _agx_ctx.redirect_stdout(_buf):\n"
+        "                        _agx_entry()\n"
+        "                finally:\n"
+        "                    _agx_sys.stdin = _old_in\n"
+        "                _got = _agx_norm_out(_buf.getvalue())\n"
+        "            assert _got == _exp, f'Case {_i} mismatch: got {_got!r}, expected {_exp!r}'\n"
+        "else:\n"
+        "    _agx_entry = globals().get('main') or globals().get('solve')\n"
+        "    if callable(_agx_entry):\n"
+        "        for _i, _tc in enumerate(_AGX_CASES):\n"
+        "            _old_in = _agx_sys.stdin\n"
+        "            _buf = _agx_io.StringIO()\n"
+        "            try:\n"
+        "                _agx_sys.stdin = _agx_io.TextIOWrapper(_agx_io.BytesIO(_tc['input'].encode('utf-8')), encoding='utf-8')\n"
+        "                with _agx_ctx.redirect_stdout(_buf):\n"
+        "                    _agx_entry()\n"
+        "            finally:\n"
+        "                _agx_sys.stdin = _old_in\n"
+        "            _got = _agx_norm_out(_buf.getvalue())\n"
+        "            _exp = _agx_norm_out(_tc['output'])\n"
+        "            assert _got == _exp, f'Case {_i} mismatch: got {_got!r}, expected {_exp!r}'\n"
     )
 
 
@@ -331,11 +424,12 @@ def _build_lcb_evaluator_script(
     starter_code: str = "",
     metadata: Mapping[str, Any] | None = None,
 ) -> str:
-    """Build a standalone grading script that tests top-level stdin code cleanly."""
+    """Build a standalone grading script with official LCB preamble and real subprocess stdin."""
     cases = list(test_cases)
+    prepared_code = prepend_lcb_preamble(code)
     has_functional = any(str(c.get("testtype") or "stdin").lower() == "functional" for c in cases)
     if has_functional:
-        return code + "\n\n" + build_lcb_smoke_test_script(
+        return prepared_code + "\n\n" + build_lcb_smoke_test_script(
             cases,
             starter_code=starter_code,
             metadata=metadata,
@@ -346,27 +440,28 @@ def _build_lcb_evaluator_script(
         ensure_ascii=True,
     )
     return (
-        "import contextlib, io, json, sys\n"
-        f"_SRC = {code!r}\n"
+        "import json, os, subprocess, sys, tempfile\n"
+        f"_SRC = {prepared_code!r}\n"
         f"_CASES = json.loads({encoded_cases!r})\n"
         "def _norm(s):\n"
         "    return '\\n'.join(ln.rstrip() for ln in s.strip().splitlines())\n"
-        "for _i, _tc in enumerate(_CASES):\n"
-        "    _old_in = sys.stdin\n"
-        "    _buf = io.StringIO()\n"
-        "    _ns = {'__name__': '__main__'}\n"
-        "    try:\n"
-        "        sys.stdin = io.StringIO(_tc['input'])\n"
-        "        with contextlib.redirect_stdout(_buf):\n"
-        "            exec(compile(_SRC, '<candidate>', 'exec'), _ns)\n"
-        "            _fn = _ns.get('main') or _ns.get('solve')\n"
-        "            if not _buf.getvalue().strip() and callable(_fn):\n"
-        "                _fn()\n"
-        "    finally:\n"
-        "        sys.stdin = _old_in\n"
-        "    _got = _norm(_buf.getvalue())\n"
-        "    _exp = _norm(_tc['output'])\n"
-        "    assert _got == _exp, f'Case {_i} mismatch: got {_got!r}, expected {_exp!r}'\n"
+        "with tempfile.TemporaryDirectory(prefix='agx_lcb_eval_') as _td:\n"
+        "    _cand = os.path.join(_td, 'cand.py')\n"
+        "    with open(_cand, 'w', encoding='utf-8') as _fh:\n"
+        "        _fh.write(_SRC)\n"
+        "    for _i, _tc in enumerate(_CASES):\n"
+        "        _in_b = _tc['input'].encode('utf-8')\n"
+        "        _exp = _norm(_tc['output'])\n"
+        "        _p = subprocess.run([sys.executable, '-I', _cand], input=_in_b, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5.0)\n"
+        "        _err_s = _p.stderr.decode('utf-8', errors='replace')[-240:]\n"
+        "        assert _p.returncode == 0, f'Case {_i} exited {_p.returncode}: {_err_s}'\n"
+        "        _got = _norm(_p.stdout.decode('utf-8', errors='replace'))\n"
+        "        if not _got and _exp:\n"
+        "            _p2 = subprocess.run([sys.executable, '-I', '-c', \"import runpy, sys; ns = runpy.run_path(sys.argv[1], run_name='__main__'); fn = ns.get('main') or ns.get('solve'); fn() if callable(fn) else None\", _cand], input=_in_b, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5.0)\n"
+        "            _err_s2 = _p2.stderr.decode('utf-8', errors='replace')[-240:]\n"
+        "            assert _p2.returncode == 0, f'Case {_i} exited {_p2.returncode}: {_err_s2}'\n"
+        "            _got = _norm(_p2.stdout.decode('utf-8', errors='replace'))\n"
+        "        assert _got == _exp, f'Case {_i} mismatch: got {_got!r}, expected {_exp!r}'\n"
     )
 
 
@@ -385,6 +480,7 @@ def evaluate_lcb_case(
     if not isinstance(test_cases, list) or not test_cases:
         return False
     starter = str(case.metadata.get("starter_code") or "")
+    prepared_code = prepend_lcb_preamble(candidate_code)
     has_functional = any(str(c.get("testtype") or "stdin").lower() == "functional" for c in test_cases)
     if has_functional:
         smoke = build_lcb_smoke_test_script(
@@ -393,16 +489,42 @@ def evaluate_lcb_case(
             metadata=case.metadata,
             max_cases=len(test_cases),
         )
-        res = verify_code_candidate(candidate_code, smoke, timeout_s=timeout_s, kind="lcb_eval")
+        res = verify_code_candidate(prepared_code, smoke, timeout_s=timeout_s, kind="lcb_eval")
         return bool(res.passed)
-    harness = _build_lcb_evaluator_script(
-        candidate_code,
-        test_cases,
-        starter_code=starter,
-        metadata=case.metadata,
+    # Stdin/stdout mode: run each case directly in an isolated sandbox subprocess with real
+    # `stdin=PIPE` bytes so `sys.stdin.buffer.read()` works natively without nested forks.
+    auto_entry_footer = (
+        "\n_agx_fn = globals().get('main') or globals().get('solve')\n"
+        "if callable(_agx_fn):\n"
+        "    _agx_fn()\n"
     )
-    res = verify_code_candidate(harness, "", timeout_s=timeout_s, kind="lcb_eval")
-    return bool(res.passed)
+    for tc in test_cases:
+        tc_in = str(tc.get("input", ""))
+        tc_out = _normalize_lcb_stdout(str(tc.get("output", "")))
+        res = verify_code_candidate(
+            prepared_code,
+            "",
+            timeout_s=timeout_s,
+            kind="lcb_eval",
+            stdin_data=tc_in.encode("utf-8"),
+        )
+        if not res.passed:
+            return False
+        got = _normalize_lcb_stdout(res.stdout)
+        if not got and tc_out:
+            res2 = verify_code_candidate(
+                prepared_code,
+                auto_entry_footer,
+                timeout_s=timeout_s,
+                kind="lcb_eval",
+                stdin_data=tc_in.encode("utf-8"),
+            )
+            if not res2.passed:
+                return False
+            got = _normalize_lcb_stdout(res2.stdout)
+        if got != tc_out:
+            return False
+    return True
 
 
 def build_default_evaluator(*, sandbox_timeout_s: float = 6.0) -> EvaluatorFn:

@@ -1694,6 +1694,116 @@ class TestTeamworkProtocol(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ev(c_dna, "d", ""))
         self.assertFalse(ev(c_dna, "a", ""))
 
+    def test_lcb_stdin_buffer_functional_preamble_and_final_answer_markdown_strip(self) -> None:
+        from benchmarks.eval_harness.teamwork.__main__ import (
+            _build_lcb_evaluator_script,
+            build_lcb_smoke_test_script,
+            evaluate_lcb_case,
+            row_to_teamwork_case,
+        )
+        from benchmarks.eval_harness.teamwork.prompts import normalize_answer
+
+        # (a) LCB stdin solution using `sys.stdin.buffer.read()` + `sys.exit(0)` must PASS via real subprocess stdin
+        stdin_cases = [
+            {"input": "10 25\n", "output": "35\n", "testtype": "stdin"},
+            {"input": "100 234\n", "output": "334\n", "testtype": "stdin"},
+        ]
+        stdin_row = {
+            "question_id": "lcb-stdin-buffer-1",
+            "question_content": "Read two integers from binary stdin and print their sum.",
+            "public_test_cases": json.dumps(stdin_cases),
+            "contest_date": "2025-06-20",
+            "starter_code": "",
+        }
+        c_stdin = row_to_teamwork_case(stdin_row, index=0, default_domain="code")
+        buf_solution = (
+            "import sys\n"
+            "data = sys.stdin.buffer.read().split()\n"
+            "print(int(data[0]) + int(data[1]))\n"
+            "sys.exit(0)\n"
+        )
+        buf_solution_wrong = (
+            "import sys\n"
+            "data = sys.stdin.buffer.read().split()\n"
+            "print(int(data[0]) - int(data[1]))\n"
+        )
+        self.assertTrue(evaluate_lcb_case(c_stdin, "", buf_solution))
+        self.assertFalse(evaluate_lcb_case(c_stdin, "", buf_solution_wrong))
+        # Standalone evaluator script and smoke harness must also avoid io.StringIO(stdin)
+        eval_script = _build_lcb_evaluator_script(buf_solution, stdin_cases)
+        self.assertNotIn("io.StringIO(_tc['input'])", eval_script)
+        self.assertTrue(verify_code_candidate(eval_script, "", timeout_s=6.0).passed)
+        # Smoke harness with `def solve()` reading `sys.stdin.buffer.read()` must PASS
+        solve_buf_solution = (
+            "import sys\n"
+            "def solve():\n"
+            "    data = sys.stdin.buffer.read().split()\n"
+            "    print(int(data[0]) + int(data[1]))\n"
+        )
+        smoke_stdin = build_lcb_smoke_test_script(stdin_cases)
+        self.assertNotIn("StringIO(_tc['input'])", smoke_stdin)
+        self.assertTrue(verify_code_candidate(solve_buf_solution, smoke_stdin, timeout_s=6.0).passed)
+        self.assertTrue(evaluate_lcb_case(c_stdin, "", solve_buf_solution))
+
+        # (b) LCB functional/LeetCode solution using `List[int]`, `Optional[int]`, `defaultdict` without imports must PASS
+        func_cases = [
+            {"input": "[2, 7, 11, 15]\n9\n", "output": "[0, 1]", "testtype": "functional"},
+            {"input": "[3, 2, 4]\n6\n", "output": "[1, 2]", "testtype": "functional"},
+        ]
+        func_row = {
+            "question_id": "lcb-func-typing-1",
+            "question_content": "Return indices of two numbers adding to target.",
+            "starter_code": "class Solution:\n    def twoSum(self, nums: List[int], target: int) -> List[int]:\n        pass\n",
+            "public_test_cases": json.dumps(func_cases),
+            "contest_date": "2025-06-21",
+        }
+        c_func = row_to_teamwork_case(func_row, index=1, default_domain="code")
+        typing_solution = (
+            "class Solution:\n"
+            "    def twoSum(self, nums: List[int], target: int) -> Optional[List[int]]:\n"
+            "        seen: Dict[int, int] = defaultdict(lambda: -1)\n"
+            "        for idx, val in enumerate(nums):\n"
+            "            if seen[target - val] != -1:\n"
+            "                return [seen[target - val], idx]\n"
+            "            seen[val] = idx\n"
+            "        return None\n"
+        )
+        typing_solution_wrong = (
+            "class Solution:\n"
+            "    def twoSum(self, nums: List[int], target: int) -> List[int]:\n"
+            "        return [0, 0]\n"
+        )
+        future_typing_solution = "from __future__ import annotations\n" + typing_solution
+        self.assertTrue(evaluate_lcb_case(c_func, "", typing_solution))
+        self.assertTrue(evaluate_lcb_case(c_func, "", future_typing_solution))
+        self.assertFalse(evaluate_lcb_case(c_func, "", typing_solution_wrong))
+        # Public smoke test execution via sandbox.verify_code_candidate must also pass with List[int]
+        self.assertTrue(verify_code_candidate(typing_solution, c_func.public_smoke_test, timeout_s=6.0).passed)
+
+        # (c) FINAL_ANSWER markdown emphasis stripping while preserving math expressions
+        for raw_reply in (
+            "Derivation complete.\nFINAL_ANSWER: 669**",
+            "Derivation complete.\nFINAL_ANSWER: **669**",
+            "Derivation complete.\n**FINAL_ANSWER**: **669**",
+            "Derivation complete.\n**FINAL_ANSWER:** **669**",
+            "Derivation complete.\n**FINAL_ANSWER: 669**",
+            "Derivation complete.\n## FINAL_ANSWER: **669**",
+            "Derivation complete.\n- **FINAL_ANSWER:** `669`",
+            "Derivation complete.\nFINAL_ANSWER: _669_",
+            "Derivation complete.\nFINAL_ANSWER: ***669***",
+        ):
+            self.assertEqual(extract_final_answer(raw_reply, domain="math"), "669", msg=raw_reply)
+        self.assertEqual(normalize_answer("**669**."), "669")
+        self.assertEqual(normalize_answer("**$669$**"), "669")
+
+        # Math expressions must remain intact
+        self.assertEqual(extract_final_answer("FINAL_ANSWER: 2**10", domain="math"), "2**10")
+        self.assertEqual(extract_final_answer("FINAL_ANSWER: **2**10**", domain="math"), "2**10")
+        self.assertEqual(extract_final_answer("FINAL_ANSWER: 2*3 + 1", domain="math"), "2*3 + 1")
+        self.assertEqual(extract_final_answer("FINAL_ANSWER: x_1 + y_2", domain="math"), "x_1 + y_2")
+        self.assertEqual(extract_final_answer("FINAL_ANSWER: A*", domain="math"), "A*")
+        self.assertEqual(extract_final_answer(r"FINAL_ANSWER: **\frac{3}{4}**", domain="math"), r"\frac{3}{4}")
+
 
 if __name__ == "__main__":
     unittest.main()
