@@ -1138,7 +1138,11 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         const int bv = SPLIT ? 0 : b;
         if (parts & 1) {
             const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S;
+#ifdef STRATA_Q4_OPT
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int m = 0; m < 4 * GCH * S / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
                 uint16_t* dst = (im == 0 ? kh : im == 1 ? kl : im == 2 ? qh : ql) + (b * GCH + t) * GTC_KP + r;
@@ -1148,14 +1152,22 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
             if (tid == 0) gdn_cp4(ste + b, teg + (int64_t) ch * HV + vh);
         }
         if (parts & 2) {
+#ifdef STRATA_Q4_OPT
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int m = 0; m < GCH * (S / NTL) / 4 / NT; ++m) {
                 const int p = tid + NT * m, t = p / (S / NTL / 4), r = (p % (S / NTL / 4)) * 4;
                 float* dst = sv + (bv * GCH + t) * VP + r;
                 if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C + 2 * HK * S + vh * S + cb + r);
                 else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
+#ifdef STRATA_Q4_OPT
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
                 const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
                 const int64_t src = ((((int64_t) ch * HV + vh) * 2 + im) * GCH + t) * GCH + i;

@@ -1379,11 +1379,24 @@ std::vector<uint8_t> synth_quant_blocks(int ggml_type, int in_dim, int out_dim, 
     return buf;
 }
 
-void run_native_mmvq_sliced(int ggml_type, const void* d_w, const void* d_xq, float* d_y,
-                            int n_in, int n_out, int T, cudaStream_t stream) {
+void run_native_quantize_q8_1_sliced(const float* d_x, void* d_xq, int n_in, int T, cudaStream_t stream) {
+    // Slice <= 8 columns per launch so both WT8 (MAX_NCOLS=8) and WT16 builds accept T=16 (0-ULP identical).
+    const size_t xq_col_bytes = strata::kernels::native_q8_1_bytes(n_in, 1);
     for (int t0 = 0; t0 < T; t0 += 8) {
         const int nc = std::min(8, T - t0);
-        const auto* xq_off = static_cast<const uint8_t*>(d_xq) + strata::kernels::native_q8_1_bytes(n_in, t0);
+        const float* x_off = d_x + (size_t) t0 * (size_t) n_in;
+        auto* xq_off = static_cast<uint8_t*>(d_xq) + (size_t) t0 * xq_col_bytes;
+        strata::kernels::native_quantize_q8_1(x_off, xq_off, n_in, nc, stream);
+    }
+}
+
+void run_native_mmvq_sliced(int ggml_type, const void* d_w, const void* d_xq, float* d_y,
+                            int n_in, int n_out, int T, cudaStream_t stream) {
+    // Avoid native_q8_1_bytes(n_in, 0) (validate_shape requires ncols >= 1) and keep nc <= 8 for WT8/WT16 safety.
+    const size_t xq_col_bytes = strata::kernels::native_q8_1_bytes(n_in, 1);
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int nc = std::min(8, T - t0);
+        const auto* xq_off = static_cast<const uint8_t*>(d_xq) + (size_t) t0 * xq_col_bytes;
         float* y_off = d_y + (size_t) t0 * (size_t) n_out;
         switch (ggml_type) {
         case 8:  strata::kernels::native_q8_0_mmvq(d_w, xq_off, y_off, n_in, n_out, nc, stream); break;
@@ -1510,7 +1523,7 @@ void test_static_merge_promote_q8_parity(const std::filesystem::path& tmp_root) 
     float *d_x = nullptr, *d_y_ref = nullptr, *d_y_mmvq = nullptr, *d_y_tc = nullptr;
     void* d_xq = nullptr;
     CHECK_CUDA(cudaMalloc(&d_x, (size_t) max_T * (size_t) max_in * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&d_xq, strata::kernels::native_q8_1_bytes(max_in, max_T)));
+    CHECK_CUDA(cudaMalloc(&d_xq, (size_t) max_T * strata::kernels::native_q8_1_bytes(max_in, 1)));
     CHECK_CUDA(cudaMalloc(&d_y_ref, (size_t) max_T * (size_t) max_out * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&d_y_mmvq, (size_t) max_T * (size_t) max_out * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&d_y_tc, (size_t) max_T * (size_t) max_out * sizeof(float)));
@@ -1523,7 +1536,7 @@ void test_static_merge_promote_q8_parity(const std::filesystem::path& tmp_root) 
         for (int T : T_list) {
             const auto h_x = rand_vec((size_t) T * (size_t) cs.in_dim, rng, 1.0f);
             CHECK_CUDA(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-            strata::kernels::native_quantize_q8_1(d_x, d_xq, cs.in_dim, T, stream);
+            run_native_quantize_q8_1_sliced(d_x, d_xq, cs.in_dim, T, stream);
 
             // Reference: native_mmvq(orig_type) + online loop_lora_add
             run_native_mmvq_sliced(cs.ggml_type, d_orig[ci], d_xq, d_y_ref, cs.in_dim, cs.out_dim, T, stream);
@@ -1571,7 +1584,7 @@ void test_static_merge_promote_q8_parity(const std::filesystem::path& tmp_root) 
                 cudaGraph_t graph = nullptr;
                 cudaGraphExec_t exec = nullptr;
                 CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-                strata::kernels::native_quantize_q8_1(d_x, d_xq, cs.in_dim, T, stream);
+                run_native_quantize_q8_1_sliced(d_x, d_xq, cs.in_dim, T, stream);
                 CHECK(strata::kernels::dense_i8_tc_mmvq(8, d_q8[ci], d_xq, d_y_tc, cs.in_dim, cs.out_dim, T, stream),
                       "graph-captured dense_i8_tc_mmvq(Q8_0) failed");
                 CHECK_CUDA(cudaStreamEndCapture(stream, &graph));

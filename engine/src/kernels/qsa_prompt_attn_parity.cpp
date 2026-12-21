@@ -40,6 +40,34 @@ template <typename T> T* up(const std::vector<T>& h) {
 }
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
+#ifdef STRATA_Q4_OPT
+struct ScopedEnvOverride {
+    const char* name = nullptr;
+    bool had_prev = false;
+    char prev[64] = {};
+    static void set_var(const char* k, const char* v) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    }
+    ScopedEnvOverride(const char* k, const char* v) : name(k) {
+        const char* cur = std::getenv(k);
+        if (cur != nullptr) {
+            had_prev = true;
+            std::strncpy(prev, cur, sizeof(prev) - 1);
+        }
+        set_var(k, v);
+    }
+    ~ScopedEnvOverride() {
+        if (name != nullptr) set_var(name, had_prev ? prev : nullptr);
+    }
+    ScopedEnvOverride(const ScopedEnvOverride&) = delete;
+    ScopedEnvOverride& operator=(const ScopedEnvOverride&) = delete;
+};
+#endif
 
 int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
@@ -211,7 +239,15 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             k::qsa_decode_attn_batch(d_q + t0 * NH * HD, pl, d_ids + t0 * cap, d_steps + t0 * k::kStepCount, cap, s,
                                      scratch, d_old + t0 * NH * HD, std::min(batch, nq - t0), nullptr);
     };
-    // int8 KV: v2 here, and the opt-in INT8-MMA kernel (STRATA_PROMPT_ATTN_IMMA) checked and timed below beside it
+    // int8 KV: v2 here, and the opt-in INT8-MMA kernel (STRATA_PROMPT_ATTN_IMMA) checked and timed below beside it.
+    // q4_0 KV: isolate STRATA_QWEN4_QSA_PA_IMMA=0 during baseline/q4v3 comparison so running the binary with
+    // STRATA_QWEN4_QSA_PA_IMMA=1 does not hijack `new_run` (baseline launch<4>) into Q4-IMMA-v4 while `imma_run`
+    // runs legacy q4v3 (which previously inverted both the error check and the ms speedup readout).
+#ifdef STRATA_Q4_OPT
+    const char* q4v4_env_init = (fmt == 2) ? std::getenv("STRATA_QWEN4_QSA_PA_IMMA") : nullptr;
+    const bool q4v4_requested = (fmt == 2) && (q4v4_env_init != nullptr && q4v4_env_init[0] == '1' && q4v4_env_init[1] == '\0');
+    ScopedEnvOverride q4v4_guard("STRATA_QWEN4_QSA_PA_IMMA", fmt == 2 ? "0" : q4v4_env_init);
+#endif
     if (fmt == 1) k::qsa_prompt_attn_set_imma(0); else if (fmt == 2) k::qsa_prompt_attn_set_q4_imma(0);
     auto new_run = [&]() {
         if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)) {
@@ -310,9 +346,18 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     cudaEventElapsedTime(&ms_new, e0, e1);
     bool ok_im = true;
     if (fmt == 1 || fmt == 2) {   // the INT8/Q4_0 MMA kernel: the FP32 path's bounds, vs FP64 and vs the FP32 path
+#ifdef STRATA_Q4_OPT
+        // For q4_0, compare IMMA (q4v3) against exact FP32 decode `o` rather than `nw` so opt-in lower-precision
+        // baseline modes (e.g. STRATA_QWEN4_PA_F16TC_FAST=1) cannot falsely fail the tighter IMMA kernel.
+        const std::vector<float>& im_ref = (fmt == 2) ? o : nw;
+        const char* im_ref_label = (fmt == 2) ? "FP32" : "baseline";
+#else
+        const std::vector<float>& im_ref = nw;
+        const char* im_ref_label = "baseline";
+#endif
         double d_iv = 0;
         for (size_t i = 0; i < o.size(); ++i) {
-            const double e = (double) std::fabs(im[i] - nw[i]);
+            const double e = (double) std::fabs(im[i] - im_ref[i]);
             d_iv = std::max(d_iv, e);
             if (fmt == 2) {
                 const int bi = (int) ((i % (size_t) HD) / 32);
@@ -335,7 +380,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         const double bound_fp = std::max(4.0 * err_old, 1e-6 * ref_scale), bound_base = 1e-4 * scale;
         bool blocks_ok = true;
         if (fmt == 2) {
-            std::printf("q4_0 per-32-dim-block max error (b0..b7, vs FP64 / vs baseline):");
+            std::printf("q4_0 per-32-dim-block max error (b0..b7, vs FP64 / vs %s):", im_ref_label);
             for (int b = 0; b < 8; ++b) {
                 std::printf(" b%d %.3g/%.3g", b, blk_fp64[b], blk_base[b]);
                 if (blk_fp64[b] > bound_fp || blk_base[b] > bound_base) blocks_ok = false;
@@ -343,10 +388,53 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             std::printf("\n");
         }
         ok_im = err_im <= bound_fp && d_iv <= bound_base && blocks_ok;
-        std::printf("%s %s IMMA ctx %lld, %lld queries: vs FP64 %.3g (%s %.3g, FP32 %.3g); IMMA vs baseline %.3g (%.2g of scale); "
+        std::printf("%s %s IMMA ctx %lld, %lld queries: vs FP64 %.3g (%s %.3g, FP32 %.3g); IMMA vs %s %.3g (%.2g of scale); "
                     "baseline %.3f -> IMMA %.3f ms per chunk (%.2fx)\n", ok_im ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : "int8",
-                    (long long) ctx, (long long) nq, err_im, fmt == 2 ? "q4_0" : "v2", err_new, err_old, d_iv, d_iv / scale,
+                    (long long) ctx, (long long) nq, err_im, fmt == 2 ? "q4_0" : "v2", err_new, err_old,
+                    im_ref_label, d_iv, d_iv / scale,
                     ms_v2 / reps, ms_im / reps, ms_v2 / ms_im);
+#ifdef STRATA_Q4_OPT
+        if (q4v4_requested) {
+            // Measure and verify Q4-IMMA-v4 directly against exact FP32 `o` and baseline `launch<4>` (`ms_v2`).
+            ScopedEnvOverride enable_v4("STRATA_QWEN4_QSA_PA_IMMA", "1");
+            k::qsa_prompt_attn_set_q4_imma(0);
+            auto v4_run = [&]() {
+                if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_im, nq, nullptr)) {
+                    std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools (q4_imma_v4)\n");
+                    std::exit(2);
+                }
+            };
+            v4_run();
+            ck(cudaDeviceSynchronize(), "q4_imma_v4 run");
+            std::vector<float> v4_out(o.size());
+            ck(cudaMemcpy(v4_out.data(), d_im, v4_out.size() * 4, cudaMemcpyDeviceToHost), "down q4_imma_v4");
+            long long v4_nan = 0;
+            double v4_max = 0.0, v4_e2 = 0.0, v4_r2 = 0.0;
+            for (size_t i = 0; i < o.size(); ++i) {
+                if (!std::isfinite(v4_out[i])) { ++v4_nan; continue; }
+                const double d = std::fabs((double) v4_out[i] - (double) o[i]);
+                v4_max = std::max(v4_max, d);
+                v4_e2 += d * d;
+                v4_r2 += (double) o[i] * (double) o[i];
+            }
+            const double v4_rel_rms = std::sqrt(v4_e2 / std::max(v4_r2, 1e-30));
+            float ms_v4 = 0.0f;
+            for (int round = 0; round < 2; ++round) {
+                cudaEventRecord(e0);
+                for (int r = 0; r < reps; ++r) v4_run();
+                cudaEventRecord(e1);
+                ck(cudaEventSynchronize(e1), "time q4_imma_v4");
+                cudaEventElapsedTime(&ms_v4, e0, e1);
+            }
+            const bool ok_v4 = v4_nan == 0 && v4_max <= std::max(2e-4 * scale, 1e-6) && v4_rel_rms <= 1e-4;
+            ok_im = ok_im && ok_v4;
+            std::printf("%s q4_0 IMMA-v4 ctx %lld, %lld queries: vs FP32 max_abs=%.3g (%.2g of scale) rel_rms=%.3g nan=%lld; "
+                        "baseline %.3f -> IMMA-v4 %.3f ms per chunk (%.2fx)\n",
+                        ok_v4 ? "PASS" : "FAIL", (long long) ctx, (long long) nq, v4_max,
+                        scale > 0.0 ? v4_max / scale : 0.0, v4_rel_rms, (long long) v4_nan,
+                        ms_v2 / reps, ms_v4 / reps, ms_v4 > 0.0f ? (ms_v2 / ms_v4) : 0.0f);
+        }
+#endif
     }
     k::qsa_prompt_attn_set_imma(-1);
     k::qsa_prompt_attn_set_q4_imma(-1);
@@ -610,6 +698,9 @@ int run_fp16_edges() {
 }
 #ifdef STRATA_Q4_OPT
 int run_q4_edges() {
+    // Isolate Q4-IMMA-v4 here so q4_0 edges verifies the baseline / FP16-TC path at 1e-4;
+    // run_q4_imma_v4_parity() immediately after verifies Q4-IMMA-v4 edges, holes, gated, and graph capture.
+    ScopedEnvOverride q4v4_guard("STRATA_QWEN4_QSA_PA_IMMA", "0");
     int dev = 0, major = 0;
     ck(cudaGetDevice(&dev), "device");
     ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");

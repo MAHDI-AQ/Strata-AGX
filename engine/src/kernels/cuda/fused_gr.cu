@@ -7725,13 +7725,26 @@ struct WideGrScratch {
     float* down_part = nullptr; // kWideDownKS * kFusedGrWideT * LR
     uint32_t* bar = nullptr;    // 64 uint32s (4 cache-line-isolated monotonic barrier counters)
     bool attempted = false;
+#ifdef STRATA_Q4_OPT
+    std::atomic<bool> ready{false};
+#endif
 };
 WideGrScratch g_wide_gr_scr[64];
+#ifdef STRATA_Q4_OPT
+std::mutex g_wide_gr_scr_mu;
+#endif
 
 static void wide_gr_ensure_scratch(int dev) {
     if (dev < 0 || dev >= 64) return;
+#ifdef STRATA_Q4_OPT
+    WideGrScratch& s = g_wide_gr_scr[dev];
+    if (s.ready.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_wide_gr_scr_mu);
+    if (s.ready.load(std::memory_order_relaxed) || s.attempted) return;
+#else
     WideGrScratch& s = g_wide_gr_scr[dev];
     if (s.xn_q8 != nullptr || s.attempted) return;
+#endif
     s.attempted = true;
     const size_t b_xn = (size_t) kFusedGrWideT * (size_t) (D / 32) * 36u;
     const size_t b_lo = (size_t) kFusedGrWideT * (size_t) (LR / 32) * 36u;
@@ -7751,6 +7764,9 @@ static void wide_gr_ensure_scratch(int dev) {
         (void) cudaGetLastError();
     } else {
         (void) cudaMemset(s.bar, 0, 64u * sizeof(uint32_t));
+#ifdef STRATA_Q4_OPT
+        s.ready.store(true, std::memory_order_release);
+#endif
     }
 }
 
@@ -8851,6 +8867,42 @@ static int hc_wide_fused_mode() {
     const char* v = std::getenv("STRATA_HC_WIDE_FUSED");
     const int env = (v == nullptr || v[0] == '\0') ? -1 : std::atoi(v);
     if (env == 0) return 0;
+#ifdef STRATA_Q4_OPT
+    // Per-device capture-safe capability probe: opt-in STRATA_HC_WIDE_FUSED=1|2 fuses cleanly on any sm_80+
+    // GPU (sm_86, sm_89, sm_90, sm_120) without requiring sm_120 && nv8211; unset keeps default=0 on sm_86/sm_89.
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
+    static std::atomic<int> sm80_bin_ok[64]{};
+    int b_ok = sm80_bin_ok[dev].load(std::memory_order_acquire);
+    if (b_ok == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
+        int ma = 0;
+        cudaFuncAttributes fa16{}, fa32{}, fadn{};
+        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        strata::cc_major_of(ma) >= 8 &&
+                        cudaFuncGetAttributes(&fa16, gr_wide_up_mix_q8_pdl_16_kernel) == cudaSuccess && fa16.binaryVersion >= 80 &&
+                        cudaFuncGetAttributes(&fa32, gr_wide_up_mix_q8_pdl_32_kernel) == cudaSuccess && fa32.binaryVersion >= 80 &&
+                        cudaFuncGetAttributes(&fadn, gr_wide_down_inj_q8_pdl_kernel<8, 1, 2, 8>) == cudaSuccess && fadn.binaryVersion >= 80;
+        if (!ok) (void) cudaGetLastError();
+        b_ok = ok ? 1 : -1;
+        sm80_bin_ok[dev].store(b_ok, std::memory_order_release);
+    }
+    if (b_ok <= 0) return 0;
+    if (env > 0) return env;
+    static std::atomic<int> dev_ok[64]{};
+    int d_ok = dev_ok[dev].load(std::memory_order_acquire);
+    if (d_ok == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
+        int ma = 0, mi = 0;
+        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        strata::is_sm120(ma, mi) && !strata::qwen_defaults_026() && strata::nv8211_device(dev);
+        if (!ok) (void) cudaGetLastError();
+        d_ok = ok ? 1 : -1;
+        dev_ok[dev].store(d_ok, std::memory_order_release);
+    }
+    return d_ok > 0 ? 1 : 0;
+#else
     static const bool bin_ok = [] {
         strata::core::ScopedCaptureRelaxed capture_guard;
         cudaFuncAttributes fa{};
@@ -8873,6 +8925,7 @@ static int hc_wide_fused_mode() {
         dev_ok[dev] = ok ? 1 : -1;
     }
     return dev_ok[dev] > 0 ? 1 : 0;
+#endif
 }
 #endif  // STRATA_VERIFY_MAX_T >= 16
 
@@ -8912,12 +8965,26 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
                       a[t].bo_prev != a[0].bo_prev + (size_t) t * N ||
                       a[t].inj_prev != a[0].inj_prev + (size_t) t * HC)) return false;
         if (has_inj && a[t].inject_out != a[0].inject_out + (size_t) t * HC) return false;
+#ifdef STRATA_Q4_OPT
+        if (has_inj && (a[t].q8_inject != a[0].q8_inject || a[t].w_inject != a[0].w_inject)) return false;
+        if (!has_inj && a[t].inject_out != nullptr) return false;
+#endif
         if (want_q8 && a[t].q8_mixed != a[0].q8_mixed + (size_t) t * kQ8RowBytes) return false;
         if (!want_q8 && a[t].q8_mixed != nullptr) return false;
     }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     cudaStream_t st = (cudaStream_t) stream;
+#ifdef STRATA_Q4_OPT
+    if (!g_wide_gr_scr[dev].ready.load(std::memory_order_acquire)) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
+            wide_gr_ensure_scratch(dev);
+    }
+    WideGrScratch& scr = g_wide_gr_scr[dev];
+    if (!scr.ready.load(std::memory_order_acquire) ||
+        scr.xn_q8 == nullptr || scr.lo_q8 == nullptr || scr.u_buf == nullptr) return false;
+#else
     if (g_wide_gr_scr[dev].xn_q8 == nullptr) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
@@ -8925,6 +8992,7 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
     }
     WideGrScratch& scr = g_wide_gr_scr[dev];
     if (scr.xn_q8 == nullptr || scr.lo_q8 == nullptr || scr.u_buf == nullptr) return false;
+#endif
     if (cudaPeekAtLastError() != cudaSuccess) return false;
 
     static const int down_ks_env = [] {
@@ -8934,6 +9002,24 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
 #if defined(__HIPCC__)
     (void) down_ks_env;
     const bool use_down_ks = false;
+#elif defined(STRATA_Q4_OPT)
+    static std::atomic<int> down_ks_dev_ok[64]{};
+    int ks_ok = down_ks_dev_ok[dev].load(std::memory_order_acquire);
+    if (ks_ok == 0) {
+        strata::core::ScopedCaptureRelaxed capture_guard;
+        int dev_cc_maj = 0;
+        cudaFuncAttributes fa{};
+        const bool ok = cudaDeviceGetAttribute(&dev_cc_maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        strata::cc_major_of(dev_cc_maj) >= 8 &&
+                        cudaFuncGetAttributes(&fa, gr_wide_down_q8_ksplit_kernel<8, 1, 2>) == cudaSuccess &&
+                        fa.binaryVersion >= 80;
+        if (!ok) (void) cudaGetLastError();
+        ks_ok = ok ? 1 : -1;
+        down_ks_dev_ok[dev].store(ks_ok, std::memory_order_release);
+    }
+    const bool use_down_ks = down_ks_env != 0 && ks_ok > 0 && scr.down_part != nullptr &&
+                             (((uintptr_t) a[0].q8_down & 15u) == 0) &&
+                             ((D / 32) % (kWideDownKS * 8) == 0);
 #else
     static const bool down_ks_sm80_bin = [] {
         strata::core::ScopedCaptureRelaxed capture_guard;
@@ -8958,7 +9044,15 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
             (a[0].q8_inject != nullptr ? (((uintptr_t) a[0].q8_inject & 15u) == 0)
                                        : (((uintptr_t) a[0].w_inject & 15u) == 0));
         const bool up_align_ok = (((uintptr_t) a[0].q8_up & 15u) == 0);
+#ifdef STRATA_Q4_OPT
+        const bool norm_align_ok = (((uintptr_t) a[0].R & 15u) == 0) &&
+                                   (((uintptr_t) a[0].w_norm & 15u) == 0) &&
+                                   (!apply || ((((uintptr_t) a[0].R_out & 15u) == 0) &&
+                                               (((uintptr_t) a[0].bo_prev & 15u) == 0)));
+        const int fused_mode = (use_down_ks && inj_align_ok && up_align_ok && norm_align_ok) ? hc_wide_fused_mode() : 0;
+#else
         const int fused_mode = (use_down_ks && inj_align_ok && up_align_ok) ? hc_wide_fused_mode() : 0;
+#endif
         if (fused_mode > 0) {
             gr_wide_norm_q8_smem_kernel<<<dim3(HC, (unsigned) n_tok), 256, 0, st>>>(
                 a[0].R, a[0].R_out, a[0].bo_prev, a[0].inj_prev, apply, a[0].w_norm, a[0].eps,
