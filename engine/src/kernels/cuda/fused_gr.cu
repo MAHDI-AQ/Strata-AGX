@@ -3019,7 +3019,18 @@ gr_down_q8_lowreg_wide_kernel(STRATA_GR_GRID_CONSTANT GrDownWide16 m, float* __r
                                 r.x = fmaf(b.x, gwk[j], r.x); r.y = fmaf(b.y, gwk[j], r.y);
                                 r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
                             }
-                            if (rg == 0) ssp2[j] = gr_ssp4_locked(r);
+                            if (rg == 0) {
+#if STRATA_GR_FAST_SSP_LOCKED
+                                ssp2[j] = gr_ssp4_locked(r);
+#else
+                                if constexpr (T == 9) {
+                                    if (k == 8) ssp2[j] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, __fmul_rn(r.x, r.x))));
+                                    else ssp2[j] = gr_ssp4_locked(r);
+                                } else {
+                                    ssp2[j] = gr_ssp4_locked(r);
+                                }
+#endif
+                            }
                             *reinterpret_cast<float4*>(&xs[k][4 * t_loc]) =
                                 make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
                         }

@@ -264,7 +264,7 @@ int test_gr_down_lowreg(cudaStream_t s, bool sanitizer_mode) {
         {"up_tc+q8_cnt",             "0", "0", true,  true},
         {"up_fast2(mid)+q8_cnt",     "2", "0", true,  true},
         {"up_3cta+q8_cnt",           "0", "1", true,  true},
-        {"up_3cta+q32_no_cnt",       "0", "1", false, true},
+        {"up_3cta+null_cnt_safe_off","0", "1", false, false},
         {"up_tc+null_cnt_safe_off",  "0", "0", false, false},
     };
     const std::vector<int> wide_ts = sanitizer_mode ? std::vector<int>{9, 16} : std::vector<int>{9, 12, 16};
