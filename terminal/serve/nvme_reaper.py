@@ -33,6 +33,7 @@ import struct
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Callable, Iterable, Sequence
 
@@ -43,9 +44,11 @@ _HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 _HEX2_RE = re.compile(r"^[0-9a-fA-F]{2}$")
 _GIB = 1024 ** 3
 _COMPAT_KEY_DOMAIN = b"strata-compat-v1\x00"
-_TBW_STATE_FILENAME = "tbw_governor_state.json"
+_TBW_STATE_FILENAME = "tbw_governor_state.json"  # C++ writer (Python reads read-only)
+_TBW_PY_STATE_FILENAME = "tbw_governor_py.json"  # Python writer (atomic replace, no C++ clobber)
 _TBW_WINDOW_SEC = 86400.0
 _TBW_BUCKET_SEC = 3600.0
+_GB_DEC = 1_000_000_000
 
 _SH_P1 = 0x9E3779B185EBCA87
 _SH_P2 = 0xC2B2AE3D27D4EB4F
@@ -342,67 +345,135 @@ def normalize_compat_key(raw: str | None) -> str:
     return s.lower() if _HEX16_RE.match(s) else ""
 
 
+_ROPE_TYPE_MAP = {"none": 0, "linear": 1, "yarn": 2}
+_ROPE_FLOAT_FIELDS = (
+    "freq_base",
+    "factor",
+    "freq_scale",
+    "orig_ctx",
+    "ext_factor",
+    "attn_factor",
+    "beta_fast",
+    "beta_slow",
+)
+
+
+def _normalize_rope_tuple(rope: dict | Sequence[object] | None) -> tuple[int, float, float, float, float, float, float, float, float]:
+    if rope is None:
+        return (0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    if isinstance(rope, dict):
+        raw_t = rope.get("type", 0)
+        if isinstance(raw_t, str):
+            ts = raw_t.strip().lower()
+            if ts in _ROPE_TYPE_MAP:
+                r_type = _ROPE_TYPE_MAP[ts]
+            else:
+                r_type = int(ts, 0) if ts else 0
+        else:
+            r_type = int(raw_t)
+        vals = []
+        for field in _ROPE_FLOAT_FIELDS:
+            if field in rope:
+                vals.append(float(rope[field]))
+            elif field == "factor" and "scale" in rope:
+                vals.append(float(rope["scale"]))
+            else:
+                vals.append(0.0)
+        return (r_type, vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7])
+    seq = tuple(rope)
+    if len(seq) != 9:
+        raise ValueError(f"rope sequence must have 9 items (type + 8 f64 fields), got {len(seq)}")
+    return (
+        int(seq[0]),
+        float(seq[1]),
+        float(seq[2]),
+        float(seq[3]),
+        float(seq[4]),
+        float(seq[5]),
+        float(seq[6]),
+        float(seq[7]),
+        float(seq[8]),
+    )
+
+
 def compute_compat_config_fingerprint(
     *,
     snapshot_format_version: int = 3,
+    engine_version: str = "",
     backend: str = "cuda",
     kv: str = "",
     max_context: int = 0,
     kv_resident: int = 0,
     mtp_window: int = 0,
-    kv_rot: int = 0,
+    kv_rot: int | bool = 0,
     qsa_idx_fp16: bool = False,
     gdn_state_dtype: int = 0,
     head_dim: int = 0,
     n_layers: int = 0,
-    rope: dict | None = None,
-    cvec: str = "",
+    rope: dict | Sequence[object] | None = None,
+    cvec: int | str = 0,
     layer_split: Sequence[int] = (),
     switches: dict[str, object] | Sequence[tuple[str, object]] = (),
     lora_stack: Sequence[tuple[str, int]] = (),
 ) -> int:
-    """Compute Class-A-only 64-bit compatibility config fingerprint.
+    """Compute Class-A-only 64-bit compatibility config fingerprint matching C++ COMPAT01.
 
     Strictly excludes Class B runtime knobs (TTLs, budgets, batch sizes, sampling,
-    power limits, logging) and decouples from engine_version string whenever
-    snapshot_format_version > 0.
+    power limits, logging) and includes engine_version only when snapshot_format_version == 0.
     """
     h = hashlib.sha256()
     h.update(b"COMPAT01")
+
     def _u64(v: int) -> None:
         h.update(struct.pack("<Q", int(v) & _U64))
+
+    def _f64(v: float) -> None:
+        h.update(struct.pack("<d", float(v)))
+
     def _str(s: str) -> None:
         b = str(s).encode("utf-8")
         _u64(len(b))
-        h.update(b)
-    _u64(snapshot_format_version)
+        if b:
+            h.update(b)
+
+    ver = int(snapshot_format_version)
+    _u64(ver)
+    if ver == 0:
+        _str(engine_version)
     _str(backend)
     _str(kv)
     _u64(max_context)
     _u64(kv_resident)
     _u64(mtp_window)
-    _u64(kv_rot)
+    _u64(1 if kv_rot else 0)
     _u64(1 if qsa_idx_fp16 else 0)
     _u64(gdn_state_dtype)
     _u64(head_dim)
     _u64(n_layers)
-    rope_items = sorted((str(k), str(v)) for k, v in (rope or {}).items())
-    _u64(len(rope_items))
-    for rk, rv in rope_items:
-        _str(rk)
-        _str(rv)
-    _str(cvec)
+
+    rope_t = _normalize_rope_tuple(rope)
+    _u64(rope_t[0])
+    for rv in rope_t[1:]:
+        _f64(rv)
+
+    if isinstance(cvec, str):
+        cs = cvec.strip()
+        cvec_u64 = int(cs, 0) if cs else 0
+    else:
+        cvec_u64 = int(cvec)
+    _u64(cvec_u64)
+
     _u64(len(layer_split))
     for ls in layer_split:
         _u64(int(ls))
-    if isinstance(switches, dict):
-        sw_items = sorted((str(k), str(v)) for k, v in switches.items())
-    else:
-        sw_items = sorted((str(k), str(v)) for k, v in switches)
+
+    raw_sw = switches.items() if isinstance(switches, dict) else switches
+    sw_items = sorted((str(k), int(v)) for k, v in raw_sw)
     _u64(len(sw_items))
     for sk, sv in sw_items:
         _str(sk)
-        _str(sv)
+        _u64(sv)
+
     # Canonicalize multi-LoRA stack lexicographically by (sha256_hex, scale_f32_bits).
     lora_items = sorted((str(sha).lower(), int(bits) & 0xFFFFFFFF) for sha, bits in lora_stack)
     _u64(len(lora_items))
@@ -479,8 +550,10 @@ class NvmeCatalogEntry:
 
 
 class DailyTbwBudget:
-    """Atomic rolling-24h NVMe TBW token bucket persisted at <base_root>/tbw_governor_state.json.
+    """Atomic rolling-24h NVMe TBW token bucket persisted at <base_root>/tbw_governor_py.json.
 
+    Reads C++ TbwGovernor's <base_root>/tbw_governor_state.json read-only (list-of-objects
+    schema) and sums both ledgers so Python never clobbers C++ state or under-counts writes.
     Background writes ('idle_shadow', 'base') pause cleanly once rolling 24h bytes plus
     in-flight reservations would exceed the daily budget. Urgent writes ('eviction',
     'shutdown') always bypass the pause gate and still debit actual written bytes.
@@ -492,99 +565,178 @@ class DailyTbwBudget:
         *,
         daily_budget_gib: int | None = None,
         state_path: str | None = None,
+        cpp_state_path: str | None = None,
     ) -> None:
         self.base_root = base_root
-        self.state_path = state_path or os.path.join(base_root, _TBW_STATE_FILENAME)
+        self.state_path = state_path or os.path.join(base_root, _TBW_PY_STATE_FILENAME)
+        if cpp_state_path is not None:
+            self.cpp_state_path = cpp_state_path
+        elif os.path.basename(self.state_path) != _TBW_STATE_FILENAME:
+            self.cpp_state_path = os.path.join(os.path.dirname(self.state_path) or base_root, _TBW_STATE_FILENAME)
+        else:
+            self.cpp_state_path = ""
         if daily_budget_gib is None:
             raw_gib = os.environ.get("STRATA_NVME_DAILY_BUDGET_GIB", "").strip()
-            gib = int(raw_gib) if raw_gib.isdigit() else 0
+            raw_soft_gb = os.environ.get("STRATA_TBW_SOFT_GB_DAY", "").strip()
+            if raw_gib.isdigit() and int(raw_gib) > 0:
+                self.daily_budget_bytes = int(raw_gib) * _GIB
+            elif raw_gib == "0":
+                self.daily_budget_bytes = 0
+            elif raw_soft_gb.isdigit() and int(raw_soft_gb) > 0:
+                self.daily_budget_bytes = int(raw_soft_gb) * _GB_DEC
+            else:
+                self.daily_budget_bytes = 0
         else:
-            gib = max(0, int(daily_budget_gib))
-        self.daily_budget_bytes = gib * _GIB
+            self.daily_budget_bytes = max(0, int(daily_budget_gib)) * _GIB
         self._lock = threading.Lock()
+        self._persist_lock = threading.Lock()
         self._buckets: dict[int, int] = {}
+        self._cpp_buckets: dict[int, int] = {}
+        self._cpp_stat_sig: tuple[int, int, int] | None = None
         self._reserved_bytes: int = 0
         self._paused_count: int = 0
         self._base_written_bytes: int = 0
         self.load_state()
 
-    def _prune_locked(self, now_s: float) -> None:
+    @staticmethod
+    def _prune_map(buckets: dict[int, int], now_s: float) -> None:
         cur_bucket = int(now_s // _TBW_BUCKET_SEC)
         min_bucket = cur_bucket - int(_TBW_WINDOW_SEC // _TBW_BUCKET_SEC) + 1
-        stale = [b for b in self._buckets if b < min_bucket]
+        stale = [b for b in buckets if b < min_bucket]
         for b in stale:
-            self._buckets.pop(b, None)
+            buckets.pop(b, None)
 
-    def load_state(self) -> None:
-        if not self.state_path or not os.path.isfile(self.state_path):
+    def _prune_locked(self, now_s: float) -> None:
+        self._prune_map(self._buckets, now_s)
+        self._prune_map(self._cpp_buckets, now_s)
+
+    @staticmethod
+    def _parse_cpp_buckets(data: object) -> dict[int, int]:
+        loaded: dict[int, int] = {}
+        if not isinstance(data, dict):
+            return loaded
+        raw_buckets = data.get("buckets")
+        if isinstance(raw_buckets, list):
+            for item in raw_buckets:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    uh = int(item.get("unix_hour", -1))
+                    by = int(item.get("bytes", 0) or 0)
+                    if uh >= 0 and by > 0:
+                        loaded[uh] = loaded.get(uh, 0) + by
+                except (TypeError, ValueError):
+                    continue
+        return loaded
+
+    def _refresh_cpp_state(self, *, force: bool = False) -> None:
+        if not self.cpp_state_path:
             return
         try:
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                return
-            raw_buckets = data.get("buckets")
-            loaded: dict[int, int] = {}
-            if isinstance(raw_buckets, dict):
-                for bk, bv in raw_buckets.items():
-                    try:
-                        bki = int(bk)
-                        bvi = int(bv)
-                        if bvi > 0:
-                            loaded[bki] = bvi
-                    except (TypeError, ValueError):
-                        continue
+            st = os.stat(self.cpp_state_path)
+            sig = (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+        except OSError:
             with self._lock:
-                self._buckets = loaded
-                self._paused_count = max(0, int(data.get("paused_count", 0) or 0))
-                self._base_written_bytes = max(0, int(data.get("base_written_bytes", 0) or 0))
-        except Exception:
-            # Corrupt or unreadable ledger never blocks startup or writes.
+                self._cpp_stat_sig = None
+                self._cpp_buckets = {}
             return
+        with self._lock:
+            if not force and self._cpp_stat_sig == sig:
+                return
+        try:
+            with open(self.cpp_state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            parsed = self._parse_cpp_buckets(data)
+        except Exception:
+            with self._lock:
+                self._cpp_stat_sig = sig
+                self._cpp_buckets = {}
+            return
+        with self._lock:
+            self._cpp_stat_sig = sig
+            self._cpp_buckets = parsed
+
+    def load_state(self) -> None:
+        if self.state_path and os.path.isfile(self.state_path):
+            try:
+                with open(self.state_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    raw_buckets = data.get("buckets")
+                    loaded: dict[int, int] = {}
+                    if isinstance(raw_buckets, dict):
+                        for bk, bv in raw_buckets.items():
+                            try:
+                                bki = int(bk)
+                                bvi = int(bv)
+                                if bvi > 0:
+                                    loaded[bki] = bvi
+                            except (TypeError, ValueError):
+                                continue
+                    elif isinstance(raw_buckets, list):
+                        loaded = self._parse_cpp_buckets(data)
+                    with self._lock:
+                        self._buckets = loaded
+                        self._paused_count = max(0, int(data.get("paused_count", 0) or 0))
+                        self._base_written_bytes = max(0, int(data.get("base_written_bytes", 0) or 0))
+            except Exception:
+                # Corrupt or unreadable ledger never blocks startup or writes.
+                pass
+        self._refresh_cpp_state(force=True)
 
     def save_state(self) -> bool:
         if not self.state_path:
             return False
-        with self._lock:
-            payload = {
-                "version": 1,
-                "daily_budget_bytes": self.daily_budget_bytes,
-                "buckets": {str(k): v for k, v in sorted(self._buckets.items())},
-                "paused_count": self._paused_count,
-                "base_written_bytes": self._base_written_bytes,
-            }
-        try:
-            parent = os.path.dirname(self.state_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            tmp_path = f"{self.state_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, sort_keys=True)
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except OSError:
-                    pass
-            os.replace(tmp_path, self.state_path)
-            return True
-        except OSError:
-            return False
+        tmp_path = ""
+        with self._persist_lock:
+            with self._lock:
+                payload = {
+                    "version": 1,
+                    "daily_budget_bytes": self.daily_budget_bytes,
+                    "buckets": {str(k): v for k, v in sorted(self._buckets.items())},
+                    "paused_count": self._paused_count,
+                    "base_written_bytes": self._base_written_bytes,
+                }
+            try:
+                parent = os.path.dirname(self.state_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                tmp_path = f"{self.state_path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, sort_keys=True)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp_path, self.state_path)
+                tmp_path = ""
+                return True
+            except OSError:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                return False
 
     def rolling_used_bytes(self, now_s: float | None = None) -> int:
         cur = time.time() if now_s is None else float(now_s)
+        self._refresh_cpp_state()
         with self._lock:
             self._prune_locked(cur)
-            return sum(self._buckets.values())
+            return sum(self._buckets.values()) + sum(self._cpp_buckets.values())
 
     def try_reserve(self, reason: str, est_bytes: int, now_s: float | None = None) -> bool:
         cur = time.time() if now_s is None else float(now_s)
         est = max(0, int(est_bytes))
         r = str(reason or "").strip().lower()
         bypass = r in ("eviction", "shutdown")
+        self._refresh_cpp_state()
         with self._lock:
             self._prune_locked(cur)
             if not bypass and self.daily_budget_bytes > 0:
-                used = sum(self._buckets.values())
+                used = sum(self._buckets.values()) + sum(self._cpp_buckets.values())
                 if used + self._reserved_bytes + est > self.daily_budget_bytes:
                     self._paused_count += 1
                     return False
@@ -616,14 +768,19 @@ class DailyTbwBudget:
 
     def status(self, now_s: float | None = None) -> dict:
         cur = time.time() if now_s is None else float(now_s)
+        self._refresh_cpp_state()
         with self._lock:
             self._prune_locked(cur)
-            used = sum(self._buckets.values())
+            py_used = sum(self._buckets.values())
+            cpp_used = sum(self._cpp_buckets.values())
+            used = py_used + cpp_used
             reserved = self._reserved_bytes
             budget = self.daily_budget_bytes
             paused = self._paused_count
         return {
             "used_bytes": used,
+            "py_used_bytes": py_used,
+            "cpp_used_bytes": cpp_used,
             "reserved_bytes": reserved,
             "budget_bytes": budget,
             "paused_count": paused,
@@ -929,6 +1086,7 @@ class NvmeReaper:
         compat_key: str = "",
         inactive_ns_ttl_sec: float | None = None,
         daily_budget_gib: int | None = None,
+        tbw_budget: DailyTbwBudget | None = None,
     ) -> None:
         self.root_dir = root_dir or resolve_nvme_v2_dir()
         self.active_compat_key = normalize_compat_key(compat_key)
@@ -938,7 +1096,11 @@ class NvmeReaper:
             if inactive_ns_ttl_sec is not None
             else float(env_int("STRATA_NVME_INACTIVE_NS_TTL_SEC", 2592000))
         )
-        self.tbw_budget = DailyTbwBudget(self.root_dir, daily_budget_gib=daily_budget_gib)
+        self.tbw_budget = (
+            tbw_budget
+            if tbw_budget is not None
+            else DailyTbwBudget(self.root_dir, daily_budget_gib=daily_budget_gib)
+        )
         self.ttl_sec = float(ttl_sec) if ttl_sec is not None else float(env_int("STRATA_NVME_TTL_SEC", 604800))
         _p1_watermarks = (
             os.environ.get("STRATA_NVME_DELTA_V2", "0").strip() == "1"
@@ -1246,8 +1408,9 @@ class NvmeReaper:
     def _prune_empty_inactive_namespace(self, compat_key: str) -> bool:
         """Remove an inactive <16hex>/ directory only after all its sessions/bases aged out."""
         ck = normalize_compat_key(compat_key)
-        if not ck or ck == self.active_compat_key:
-            return False
+        with self._hdr_lock:
+            if not ck or ck == self.active_compat_key:
+                return False
         ns_dir = os.path.join(self.root_dir, ck)
         if not os.path.isdir(ns_dir):
             return False
@@ -1301,13 +1464,25 @@ class NvmeReaper:
                     os.rmdir(tmp_dir)
             except OSError:
                 pass
+        prunable_meta = {
+            "compat_meta.json",
+            "response_lineage.sqlite",
+            "response_lineage.sqlite-wal",
+            "response_lineage.sqlite-shm",
+        }
         try:
-            remaining = set(os.listdir(ns_dir))
-            if remaining <= {"compat_meta.json"}:
-                if "compat_meta.json" in remaining:
-                    os.unlink(os.path.join(ns_dir, "compat_meta.json"))
-                os.rmdir(ns_dir)
-                return True
+            with self._hdr_lock:
+                if ck == self.active_compat_key:
+                    return False
+                remaining = set(os.listdir(ns_dir))
+                if remaining <= prunable_meta:
+                    for mf in remaining:
+                        try:
+                            os.unlink(os.path.join(ns_dir, mf))
+                        except FileNotFoundError:
+                            pass
+                    os.rmdir(ns_dir)
+                    return True
         except OSError:
             pass
         return False

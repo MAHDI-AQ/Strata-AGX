@@ -116,7 +116,33 @@ class TestCommunityRecipes(unittest.TestCase):
             self.assertIn(meta["gpu_arch"], ("sm_86", "sm_89"))
             self.assertIn(meta["goal"], ("quality", "concurrency"))
             self.assertIn(meta["measurement_status"], ("measured", "tbd"))
+            self.assertEqual(data["cwd"], ".", f"{name}: cwd must be repo root '.'")
+            resolved_exe = os.path.normpath(os.path.join(data["cwd"], data["exe"])).replace("\\", "/")
+            self.assertTrue(
+                resolved_exe.startswith("build-"),
+                f"{name}: cwd+exe resolved to {resolved_exe!r}, expected build-*",
+            )
+            self.assertFalse(
+                resolved_exe.startswith("terminal/"),
+                f"{name}: cwd+exe must not resolve under terminal/",
+            )
+            vis = data.get("vision") or {}
+            if vis.get("exe"):
+                resolved_vexe = os.path.normpath(os.path.join(data["cwd"], vis["exe"])).replace("\\", "/")
+                self.assertTrue(resolved_vexe.startswith("build-"), f"{name}: vision.exe resolved to {resolved_vexe!r}")
+            self.assertNotEqual(str(vis.get("cuda_device", "")).lower(), "auto", f"{name}: literal auto in vision.cuda_device")
+            self.assertNotEqual(
+                str((vis.get("env") or {}).get("CUDA_VISIBLE_DEVICES", "")).lower(),
+                "auto",
+                f"{name}: literal auto in vision.env.CUDA_VISIBLE_DEVICES",
+            )
+            self.assertIn("cmake --build", meta["recommended_build"], f"{name}: recommended_build missing cmake --build")
             self.assertLessEqual(meta["min_ram_gb"], meta["recommended_ram_gb"])
+            self.assertLessEqual(
+                meta["budget_math"]["ram_total_estimated_gib"],
+                meta["min_ram_gb"],
+                f"{name}: ram_total_estimated_gib exceeds min_ram_gb",
+            )
 
     def test_safety_bans_opt_in_and_arch_flags(self) -> None:
         for name, data in self.recipes.items():
@@ -212,6 +238,9 @@ class TestCommunityRecipes(unittest.TestCase):
                             self.assertEqual(rec["headroom"]["ram_status"], "WARN_DIRECT_PLE")
                             self.assertIn("--ple-io", rec["headroom"]["cli_overrides"])
                             self.assertEqual(rec["headroom"]["env_overrides"].get("STRATA_PLE_HUGEPAGE_RAM"), "0")
+                            self.assertIn("--override-args", rec["server_command"])
+                            self.assertIn("--ple-io direct", rec["server_command"])
+                            self.assertIn("--conversation-cache-mib 2048", rec["server_command"])
                             self.assertEqual(rec["strata_serve_command"].count("--ple-io "), 1)
                             self.assertIn("--ple-io direct", rec["strata_serve_command"])
                             self.assertEqual(rec["strata_serve_command"].count("--conversation-cache-mib "), 1)
@@ -219,6 +248,9 @@ class TestCommunityRecipes(unittest.TestCase):
                             self.assertEqual(rec["headroom"]["ram_status"], "PASS")
                         if count > max_supported:
                             self.assertTrue(any("capping" in n for n in rec["notes"]))
+                            self.assertEqual(rec["gpu_count"], max_supported)
+                            self.assertEqual(rec["detected_gpu_count"], count)
+                            self.assertIn("CUDA_VISIBLE_DEVICES=", rec["server_command"])
 
     def test_recommender_cli_json_and_mocked_nvidia_smi(self) -> None:
         proc = subprocess.run(
@@ -270,6 +302,68 @@ class TestCommunityRecipes(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(bad.returncode, 0)
+
+    def test_recommender_display_gpu0_single_gpu_quoting_and_heterogeneous(self) -> None:
+        rec_1x = self.rec_mod.build_recommendation(
+            gpu_model="RTX 3090",
+            gpu_count=1,
+            ram_gb=64.0,
+            goal="concurrency",
+            display_gpu0=True,
+            recipes_dir=RECIPES_DIR,
+        )
+        self.assertIn("--vram-reserve-mib", rec_1x["headroom"]["cli_overrides"])
+        self.assertIn("--vram-reserve-mib 2500", rec_1x["server_command"])
+        self.assertIn("--vram-reserve-mib 2500", rec_1x["strata_serve_command"])
+        self.assertIn("--vram-reserve-mib", rec_1x["server_command_powershell"])
+
+        # Equals-form --flag=val replacement avoids duplicates.
+        replaced = self.rec_mod.apply_cli_overrides(
+            ["--vram-reserve-mib=1280", "--kv", "q4_0"],
+            ["--vram-reserve-mib", "2500"],
+        )
+        self.assertEqual(replaced, ["--vram-reserve-mib", "2500", "--kv", "q4_0"])
+
+        # Custom path with shell metacharacters is safely quoted.
+        import shutil
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            weird_dir = Path(tmp) / "my recipes;echo"
+            weird_dir.mkdir()
+            src_recipe = RECIPES_DIR / "1x3090-24gb-concurrency.json"
+            shutil.copy2(src_recipe, weird_dir / src_recipe.name)
+            rec_q = self.rec_mod.build_recommendation(
+                gpu_model="RTX 3090",
+                gpu_count=1,
+                ram_gb=32.0,
+                goal="concurrency",
+                display_gpu0=False,
+                recipes_dir=weird_dir,
+            )
+            self.assertIn("'"+str((weird_dir / src_recipe.name).as_posix())+"'", rec_q["server_command"])
+            self.assertIn("$env:STRATA_PLE_HUGEPAGE_RAM='0'", rec_q["server_command_powershell"])
+
+        # Heterogeneous GPU detection warns and isolates matching devices.
+        mixed = self.rec_mod.parse_nvidia_smi_csv(
+            "0, NVIDIA GeForce RTX 3090, 24576, 8.6\n"
+            "1, NVIDIA GeForce RTX 4090, 24576, 8.9\n"
+            "2, NVIDIA GeForce RTX 4090, 24576, 8.9\n"
+        )
+        with (
+            mock.patch.object(self.rec_mod, "detect_gpus_via_nvidia_smi", return_value=mixed),
+            mock.patch.object(self.rec_mod, "detect_system_ram_gb", return_value=96.0),
+        ):
+            rec_h = self.rec_mod.build_recommendation(
+                gpu_model=None,
+                gpu_count=None,
+                ram_gb=None,
+                goal="balanced",
+                display_gpu0=False,
+                recipes_dir=RECIPES_DIR,
+            )
+            self.assertEqual(rec_h["recipe_id"], "2x4090-48gb-concurrency")
+            self.assertEqual(rec_h["headroom"]["env_overrides"].get("CUDA_VISIBLE_DEVICES"), "1,2")
+            self.assertTrue(any("Heterogeneous" in n for n in rec_h["notes"]))
 
     def test_docs_honesty_and_verified_numbers(self) -> None:
         text = DOC_PATH.read_text(encoding="utf-8")

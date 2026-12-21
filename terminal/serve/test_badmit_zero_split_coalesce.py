@@ -108,6 +108,7 @@ class BadmitZeroSplitCoalesceTest(unittest.TestCase):
             k: os.environ.get(k)
             for k in (
                 "STRATA_BATCH_ADMIT",
+                "STRATA_ADMIT_FIFO",
                 "STRATA_BATCH_ADMIT_WAKE",
                 "STRATA_BATCH_ADMIT_WINDOW_MS",
                 "STRATA_BATCH_ADMIT_MAX",
@@ -466,6 +467,192 @@ class BadmitZeroSplitCoalesceTest(unittest.TestCase):
         self.assertEqual(results, [True, True])
         self.assertEqual(sent_waves, [2], f"expected single n=2 wave, got {sent_waves}")
         self.assertEqual(eng._idle_coalesce_waiters, 0)
+
+    def test_fifo_enqueue_happens_under_slot_cv(self) -> None:
+        eng = _make_batch_engine(batch=4)
+        with mock.patch.dict(os.environ, {"STRATA_ADMIT_FIFO": "1", "STRATA_BATCH_ADMIT": "0"}):
+            server._refresh_env_settings()
+            eng.ctl.acquire()
+            observed_under_lock: list[bool] = []
+            orig_cv = eng.slot_cv
+
+            class _CheckingDeque(collections.deque):
+                def append(self, item):
+                    observed_under_lock.append(orig_cv._is_owned())
+                    super().append(item)
+
+            eng._ctl_fifo_q = _CheckingDeque()
+            cancel = threading.Event()
+            gen = eng._take_control(cancel, 32, new=True, prompt=[1] * 32)
+            t = threading.Thread(target=lambda: _exhaust_gen(gen), daemon=True)
+            t.start()
+            time.sleep(0.03)
+            cancel.set()
+            with eng.slot_cv:
+                eng.slot_cv.notify_all()
+            eng.ctl.release()
+            t.join(timeout=2.0)
+            self.assertEqual(observed_under_lock, [True])
+
+    def test_idle_coalesce_skips_sleep_when_ctl_locked_and_notifies_on_cancel(self) -> None:
+        eng = _make_batch_engine(batch=16)
+        os.environ.update({
+            "STRATA_BATCH_ADMIT": "1",
+            "STRATA_BATCH_ADMIT_WAKE": "1",
+            "STRATA_BATCH_ADMIT_WINDOW_MS": "12",
+            "STRATA_BATCH_ADMIT_MAX": "16",
+            "STRATA_BADMIT_ZERO_WAIT_BYPASS": "1",
+            "STRATA_BADMIT_IDLE_COALESCE_MS": "20",
+        })
+        server._refresh_env_settings()
+        # Hold ctl so _wait_idle_coalesce_locked must NOT sleep for 20ms.
+        eng.ctl.acquire()
+        cancel = threading.Event()
+        t0 = time.monotonic()
+        gen = eng._take_control(cancel, 64, new=True, prompt=[1] * 64)
+        th = threading.Thread(target=lambda: _exhaust_gen(gen), daemon=True)
+        th.start()
+        deadline = time.monotonic() + 0.015
+        while eng.waiting == 0 and time.monotonic() < deadline:
+            time.sleep(0.0005)
+        enq_ms = (time.monotonic() - t0) * 1000.0
+        self.assertEqual(eng.waiting, 1)
+        self.assertLess(enq_ms, 15.0)
+        cancel.set()
+        with eng.slot_cv:
+            eng.slot_cv.notify_all()
+        eng.ctl.release()
+        th.join(timeout=2.0)
+
+        # Cancel inside _wait_idle_coalesce_locked must wake a waiter on slot_cv via notify_all().
+        woke = threading.Event()
+
+        def _waiter():
+            with eng.slot_cv:
+                if eng.slot_cv.wait(timeout=0.5):
+                    woke.set()
+
+        wt = threading.Thread(target=_waiter, daemon=True)
+        wt.start()
+        time.sleep(0.01)
+        c2 = threading.Event()
+        th2 = threading.Thread(
+            target=lambda: _exhaust_gen(eng._take_control(c2, 64, new=True, prompt=[2] * 64)),
+            daemon=True,
+        )
+        th2.start()
+        time.sleep(0.003)
+        c2.set()
+        with eng.slot_cv:
+            eng.slot_cv.notify_all()
+        th2.join(timeout=2.0)
+        wt.join(timeout=1.0)
+        self.assertTrue(woke.is_set())
+        self.assertEqual(eng._idle_coalesce_waiters, 0)
+
+    def test_prep_ms_does_not_shadow_slide_max_ms_for_light_turns(self) -> None:
+        eng = _make_batch_engine(batch=16)
+        os.environ.update({
+            "STRATA_BATCH_ADMIT": "1",
+            "STRATA_BATCH_ADMIT_WAKE": "1",
+            "STRATA_BATCH_ADMIT_WINDOW_MS": "2",
+            "STRATA_BATCH_ADMIT_MAX": "16",
+            "STRATA_BATCH_ADMIT_MAX_DELTA": "2048",
+            "STRATA_BATCH_ADMIT_PREP_WINDOW_MS": "4",
+            "STRATA_BADMIT_PREP_SLIDE_MAX_MS": "24",
+            "STRATA_BADMIT_ZERO_WAIT_BYPASS": "1",
+            "STRATA_QWEN4_BADMIT_CONC_PREFILL": "0",
+        })
+        server._refresh_env_settings()
+        svc = Service.__new__(Service)
+        svc.engine = eng
+        sent_waves: list[int] = []
+        eng._send_batch_admit = lambda recs: sent_waves.append(len(recs))  # type: ignore[method-assign]
+
+        def fake_drain(chosen, born, lines_q, ownership=None):
+            for t in chosen:
+                eng._set_admit_outcome(t, "cohort")
+            if False:
+                yield None
+
+        eng._drain_admit_outcomes = fake_drain  # type: ignore[method-assign]
+        # Hold one guard active so pre_admit > 0 throughout the sliding window.
+        g_hold = svc.begin_admission_prep(threading.Event())
+        try:
+            # First request arrives alone; second arrives at 8ms (past prep_ms=4ms, inside slide_max_ms=24ms!).
+            c0, c1 = threading.Event(), threading.Event()
+            res: list[bool] = []
+            t_start = time.monotonic()
+            th0 = threading.Thread(
+                target=lambda: res.append(_exhaust_gen(eng._take_control(c0, 64, new=True, prompt=[1] * 64))),
+                daemon=True,
+            )
+            th0.start()
+            # Also seed an arrival so th0 joins cohort instead of idle bypass.
+            with eng.slot_cv:
+                eng.arrivals.append(time.monotonic())
+            time.sleep(0.008)
+            th1 = threading.Thread(
+                target=lambda: res.append(_exhaust_gen(eng._take_control(c1, 64, new=True, prompt=[2] * 64))),
+                daemon=True,
+            )
+            th1.start()
+            th0.join(timeout=2.0)
+            th1.join(timeout=2.0)
+            elapsed_ms = (time.monotonic() - t_start) * 1000.0
+            self.assertEqual(res, [True, True])
+            self.assertGreaterEqual(elapsed_ms, 8.0)
+            self.assertEqual(sent_waves, [2], f"expected sliding prep to coalesce despite prep_ms=4, got {sent_waves}")
+        finally:
+            g_hold.release()
+
+    def test_cold_conc_zero_hold_waits_for_active_idle_coalesce_waiter(self) -> None:
+        eng = _make_batch_engine(batch=16)
+        eng.slot_busy[0] = True
+        with mock.patch.dict(os.environ, {
+            "STRATA_BATCH_ADMIT": "1",
+            "STRATA_BATCH_ADMIT_WAKE": "1",
+            "STRATA_BATCH_ADMIT_WINDOW_MS": "0",
+            "STRATA_BATCH_ADMIT_MAX": "16",
+            "STRATA_BATCH_ADMIT_MAX_DELTA": "2048",
+            "STRATA_BADMIT_ZERO_WAIT_BYPASS": "1",
+            "STRATA_BADMIT_IDLE_COALESCE_MS": "15",
+            "STRATA_QWEN4_BADMIT_CONC_PREFILL": "1",
+            "STRATA_QWEN4_BADMIT_COLD_CAP": "4",
+            "STRATA_QWEN4_BADMIT_COLD_MAX_DELTA": "262144",
+        }):
+            server._refresh_env_settings()
+            sent_waves: list[int] = []
+            eng._send_batch_admit = lambda recs: sent_waves.append(len(recs))  # type: ignore[method-assign]
+
+            def fake_drain(chosen, born, lines_q, ownership=None):
+                for t in chosen:
+                    eng._set_admit_outcome(t, "cohort")
+                if False:
+                    yield None
+
+            eng._drain_admit_outcomes = fake_drain  # type: ignore[method-assign]
+            eng.ctl.acquire()
+            c_lead = threading.Event()
+            lead_tk = server.AdmitTicket([4096, time.monotonic(), True, [1] * 4096, c_lead, None], c_lead, [1] * 4096, 4096, "", None, 1, eng.gen)
+            with eng.slot_cv:
+                eng._admit_tickets.append(lead_tk)
+                eng._idle_coalesce_waiters = 1
+
+            def clear_waiter():
+                time.sleep(0.01)
+                with eng.slot_cv:
+                    eng._idle_coalesce_waiters = 0
+                    eng.slot_cv.notify_all()
+
+            cw = threading.Thread(target=clear_waiter, daemon=True)
+            cw.start()
+            t0 = time.monotonic()
+            _exhaust_gen(eng._admit_cohort(lead_tk, eng.gen, eng.lines, {"handed": False}))
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            eng.ctl.release()
+            cw.join(timeout=1.0)
+            self.assertGreaterEqual(elapsed_ms, 8.0)
 
 
 if __name__ == "__main__":

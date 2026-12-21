@@ -14,6 +14,7 @@ import ctypes
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -203,15 +204,29 @@ def evaluate_headroom(
             f"Detected VRAM ({vram_per_gpu_mib} MiB/GPU) is below the recipe requirement ({expected_per_gpu_mib} MiB/GPU)."
         )
 
-    if display_gpu0 and meta["gpu_count"] >= 2:
+    if display_gpu0:
         args = recipe.get("args", [])
+        existing_reserve: int | None = None
         if "--vram-reserve-mib" in args:
             res_idx = args.index("--vram-reserve-mib") + 1
-            if res_idx < len(args) and int(args[res_idx]) < 2000:
-                cli_overrides += ["--vram-reserve-mib", "2500"]
-                warnings.append(
-                    "GPU 0 drives a display (--display-gpu0): override --vram-reserve-mib to 2500 MiB to prevent desktop OOM."
-                )
+            if res_idx < len(args):
+                try:
+                    existing_reserve = int(args[res_idx])
+                except ValueError:
+                    existing_reserve = None
+        else:
+            for item in args:
+                if isinstance(item, str) and item.startswith("--vram-reserve-mib="):
+                    try:
+                        existing_reserve = int(item.split("=", 1)[1])
+                    except ValueError:
+                        existing_reserve = None
+                    break
+        if existing_reserve is None or existing_reserve < 2000:
+            cli_overrides += ["--vram-reserve-mib", "2500"]
+            warnings.append(
+                "GPU 0 drives a display (--display-gpu0): override --vram-reserve-mib to 2500 MiB to prevent desktop OOM."
+            )
 
     min_ram = float(meta["min_ram_gb"])
     rec_ram = float(meta["recommended_ram_gb"])
@@ -271,6 +286,7 @@ def evaluate_headroom(
 def format_env_exports(env_map: dict[str, str]) -> list[str]:
     keys = [
         "CUDA_DEVICE_ORDER",
+        "CUDA_VISIBLE_DEVICES",
         "STRATA_Q4_OPT",
         "STRATA_LORA_STATIC_MERGE_Q8",
         "STRATA_LORA_FAST_BF16",
@@ -298,12 +314,25 @@ def format_env_exports(env_map: dict[str, str]) -> list[str]:
     return out
 
 
+def _ps_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _format_posix_env_prefix(env_map: dict[str, str]) -> str:
+    return " ".join(f"{k}={shlex.quote(str(v))}" for k, v in sorted(env_map.items()))
+
+
+def _format_powershell_env_prefix(env_map: dict[str, str]) -> str:
+    return "; ".join(f"$env:{k}={_ps_quote(str(v))}" for k, v in sorted(env_map.items()))
+
+
 def apply_cli_overrides(args: list[str], overrides: list[str]) -> list[str]:
-    """Replace matching --flag <value> entries in-place, appending any flags not already present."""
+    """Replace matching --flag <value> or --flag=<value> entries in-place, appending missing flags."""
     result = list(args)
     i = 0
     while i < len(overrides):
         flag = overrides[i]
+        eq_prefix = f"{flag}="
         if i + 1 < len(overrides) and not overrides[i + 1].startswith("--"):
             val = overrides[i + 1]
             if flag in result:
@@ -313,10 +342,15 @@ def apply_cli_overrides(args: list[str], overrides: list[str]) -> list[str]:
                 else:
                     result.insert(pos + 1, val)
             else:
-                result.extend([flag, val])
+                eq_idx = next((idx for idx, item in enumerate(result) if isinstance(item, str) and item.startswith(eq_prefix)), None)
+                if eq_idx is not None:
+                    result[eq_idx] = flag
+                    result.insert(eq_idx + 1, val)
+                else:
+                    result.extend([flag, val])
             i += 2
         else:
-            if flag not in result:
+            if flag not in result and not any(isinstance(item, str) and item.startswith(eq_prefix) for item in result):
                 result.append(flag)
             i += 1
     return result
@@ -332,13 +366,51 @@ def build_recommendation(
 ) -> dict[str, Any]:
     detection_source = "cli"
     detected_gpus: list[DetectedGpu] = []
+    hetero_notes: list[str] = []
+    matched_gpus: list[DetectedGpu] = []
 
     if gpu_model is None or gpu_count is None:
         detected_gpus = detect_gpus_via_nvidia_smi()
         detection_source = "nvidia-smi"
-        gpu_model = gpu_model or detected_gpus[0].name
-        gpu_count = gpu_count if gpu_count is not None else len(detected_gpus)
-        vram_per_gpu_mib = min(g.memory_mib for g in detected_gpus[:gpu_count])
+        model_groups: dict[str, list[DetectedGpu]] = {}
+        for g in detected_gpus:
+            try:
+                canon_g = normalize_gpu_model(g.name)[0]
+            except ValueError:
+                canon_g = g.name
+            model_groups.setdefault(canon_g, []).append(g)
+        if gpu_model is None:
+            if len(model_groups) > 1:
+                summary = ", ".join(f"{len(gs)}x {m}" for m, gs in model_groups.items())
+                # Prefer the first supported GPU group with the largest count.
+                supported_groups = [
+                    (m, gs) for m, gs in model_groups.items()
+                    if m in ("RTX 3090", "RTX 4090")
+                ]
+                if supported_groups:
+                    supported_groups.sort(key=lambda item: (-len(item[1]), item[1][0].index))
+                    gpu_model, matched_gpus = supported_groups[0]
+                    hetero_notes.append(
+                        f"Heterogeneous GPUs detected ({summary}); targeting {len(matched_gpus)}x {gpu_model} "
+                        f"via CUDA_VISIBLE_DEVICES={','.join(str(g.index) for g in matched_gpus)}."
+                    )
+                else:
+                    gpu_model = detected_gpus[0].name
+                    matched_gpus = detected_gpus
+            else:
+                gpu_model = detected_gpus[0].name
+                matched_gpus = detected_gpus
+        else:
+            target_canon = normalize_gpu_model(gpu_model)[0]
+            matched_gpus = model_groups.get(target_canon, detected_gpus)
+            if len(model_groups) > 1:
+                summary = ", ".join(f"{len(gs)}x {m}" for m, gs in model_groups.items())
+                hetero_notes.append(
+                    f"Heterogeneous GPUs detected ({summary}); filtering to {target_canon}."
+                )
+        gpu_count = gpu_count if gpu_count is not None else len(matched_gpus)
+        selected_slice = matched_gpus[:gpu_count] if matched_gpus else detected_gpus[:gpu_count]
+        vram_per_gpu_mib = min(g.memory_mib for g in selected_slice)
     else:
         canonical, _arch, min_vram_gib, _max_c, _pcap = normalize_gpu_model(gpu_model)
         gpu_model = canonical
@@ -351,18 +423,27 @@ def build_recommendation(
 
     canonical_model, arch, _vram_gib, _max_c, power_cap = normalize_gpu_model(gpu_model)
     recipe_id, select_notes = choose_recipe_id(canonical_model, gpu_count, ram_gb, goal)
+    select_notes = hetero_notes + select_notes
     recipe_path = recipes_dir / f"{recipe_id}.json"
     if not recipe_path.is_file():
         raise FileNotFoundError(f"Recommended recipe file not found: {recipe_path}")
 
     recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
+    effective_gpu_count = int(recipe["recipe"]["gpu_count"])
     headroom = evaluate_headroom(
         recipe=recipe,
-        gpu_count=int(recipe["recipe"]["gpu_count"]),
+        gpu_count=effective_gpu_count,
         ram_gb=ram_gb,
         vram_per_gpu_mib=vram_per_gpu_mib,
         display_gpu0=display_gpu0,
     )
+
+    if effective_gpu_count < gpu_count or (hetero_notes and matched_gpus):
+        if matched_gpus:
+            vis_ids = ",".join(str(g.index) for g in matched_gpus[:effective_gpu_count])
+        else:
+            vis_ids = ",".join(str(i) for i in range(effective_gpu_count))
+        headroom["env_overrides"]["CUDA_VISIBLE_DEVICES"] = vis_ids
 
     merged_env = dict(recipe.get("env", {}))
     merged_env.update(headroom["env_overrides"])
@@ -373,26 +454,38 @@ def build_recommendation(
     except ValueError:
         pass
 
-    env_prefix = " ".join(f"{k}={v}" for k, v in sorted(headroom["env_overrides"].items()))
-    base_cmd = f"CUDA_DEVICE_ORDER=PCI_BUS_ID python3 terminal/serve/server.py --config {rel_recipe}"
-    if env_prefix:
-        serve_cmd = f"CUDA_DEVICE_ORDER=PCI_BUS_ID {env_prefix} python3 terminal/serve/server.py --config {rel_recipe}"
-    else:
-        serve_cmd = base_cmd
+    cli_overrides = headroom["cli_overrides"]
+    cmd_env = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", **headroom["env_overrides"]}
+    posix_env_prefix = _format_posix_env_prefix(cmd_env)
+    ps_env_prefix = _format_powershell_env_prefix(cmd_env)
+
+    override_str = shlex.join(cli_overrides) if cli_overrides else ""
+    serve_args_posix = f"python3 terminal/serve/server.py --config {shlex.quote(rel_recipe)}"
+    serve_args_ps = f"python terminal/serve/server.py --config {_ps_quote(rel_recipe)}"
+    if override_str:
+        serve_args_posix += f" --override-args {shlex.quote(override_str)}"
+        serve_args_ps += f" --override-args {_ps_quote(override_str)}"
+    serve_cmd = f"{posix_env_prefix} {serve_args_posix}"
+    serve_cmd_ps = f"{ps_env_prefix}; {serve_args_ps}"
 
     native_args = list(recipe.get("args", []))
-    cli_overrides = headroom["cli_overrides"]
     final_args = apply_cli_overrides(native_args, cli_overrides)
+    exe_str = str(recipe["exe"])
     strata_serve_cmd = (
-        f"CUDA_DEVICE_ORDER=PCI_BUS_ID {recipe['exe']} serve "
-        + " ".join(final_args)
+        f"{posix_env_prefix} {shlex.quote(exe_str)} serve "
+        + " ".join(shlex.quote(str(a)) for a in final_args)
+    )
+    strata_serve_cmd_ps = (
+        f"{ps_env_prefix}; & {_ps_quote(exe_str)} serve "
+        + " ".join(_ps_quote(str(a)) for a in final_args)
     )
 
     return {
         "detection_source": detection_source,
         "gpu_model": canonical_model,
         "gpu_arch": arch,
-        "gpu_count": gpu_count,
+        "gpu_count": effective_gpu_count,
+        "detected_gpu_count": gpu_count,
         "ram_gb": round(ram_gb, 1),
         "goal": goal,
         "recipe_id": recipe_id,
@@ -409,7 +502,9 @@ def build_recommendation(
         "notes": select_notes,
         "key_env_vars": format_env_exports(merged_env),
         "server_command": serve_cmd,
+        "server_command_powershell": serve_cmd_ps,
         "strata_serve_command": strata_serve_cmd,
+        "strata_serve_command_powershell": strata_serve_cmd_ps,
     }
 
 
@@ -439,22 +534,38 @@ def render_human(rec: dict[str, Any]) -> str:
         "-" * 64,
         f"  {rec['recommended_build']}",
         "",
-        "Key Environment Variables",
+        "Key Environment Variables (Linux/WSL2 bash)",
         "-" * 64,
     ]
     for item in rec["key_env_vars"]:
-        lines.append(f"  export {item}")
+        k, _, v = item.partition("=")
+        lines.append(f"  export {k}={shlex.quote(v)}")
 
     lines += [
         "",
-        "Ready-to-Run Server Command (OpenAI + Anthropic API)",
+        "Ready-to-Run Server Command (Linux/WSL2 bash)",
         "-" * 64,
         f"  {rec['server_command']}",
         "",
-        "Direct Engine Command",
+        "Direct Engine Command (Linux/WSL2 bash)",
         "-" * 64,
         f"  {rec['strata_serve_command']}",
     ]
+    if os.name == "nt":
+        lines += [
+            "",
+            "PowerShell (Windows)",
+            "-" * 64,
+            f"  {rec['server_command_powershell']}",
+            f"  {rec['strata_serve_command_powershell']}",
+        ]
+    else:
+        lines += [
+            "",
+            "PowerShell Note (Windows)",
+            "-" * 64,
+            f"  {rec['server_command_powershell']}",
+        ]
     if hr["cli_overrides"]:
         lines += [
             "",
@@ -481,7 +592,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--display-gpu0",
         action="store_true",
-        help="Flag that GPU 0 drives a desktop display (checks >= 2500 MiB reserve on multi-GPU rigs).",
+        help="Flag that GPU 0 drives a desktop display (ensures >= 2500 MiB reserve).",
     )
     p.add_argument(
         "--recipes-dir",

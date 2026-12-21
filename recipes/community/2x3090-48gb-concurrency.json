@@ -18,7 +18,7 @@
     "power_cap_w_per_gpu": 300,
     "measurement_status": "measured",
     "measurement_basis": "M-I1",
-    "recommended_build": "cmake -S engine -B build-q4lite-sm86 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=\"86\" -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite",
+    "recommended_build": "cmake -S engine -B build-q4lite-sm86 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=\"86\" -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite && cmake --build build-q4lite-sm86 -j",
     "budget_math": {
       "vram_total_mib": 49152,
       "vram_weights_and_runtime_mib": 31800,
@@ -50,7 +50,7 @@
     }
   },
   "exe": "./build-q4lite-sm86/strata",
-  "cwd": "./terminal",
+  "cwd": ".",
   "tokenizer": "./models/qwen4-35b-a3b-iq3xxs/pack-trunk40/tokenizer",
   "gpu": [
     0,

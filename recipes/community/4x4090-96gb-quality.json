@@ -13,12 +13,12 @@
     "ple": "BF16",
     "batch": 2,
     "max_context": 524288,
-    "min_ram_gb": 64,
+    "min_ram_gb": 96,
     "recommended_ram_gb": 96,
     "power_cap_w_per_gpu": null,
     "measurement_status": "measured",
     "measurement_basis": "A-Q3",
-    "recommended_build": "cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=\"89\" -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_ADA_FP8=ON",
+    "recommended_build": "cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=\"89\" -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_ADA_FP8=ON && cmake --build build-q4lite -j",
     "budget_math": {
       "vram_total_mib": 98304,
       "vram_weights_and_runtime_mib": 61200,
@@ -49,7 +49,7 @@
     }
   },
   "exe": "./build-q4lite/strata",
-  "cwd": "./terminal",
+  "cwd": ".",
   "tokenizer": "./models/qwen4-35b-a3b-q3kxxs/pack-trunk40/tokenizer",
   "gpu": [
     0,
@@ -81,7 +81,6 @@
     "mmproj": "./models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf",
     "model": "./models/qwen4-35b-a3b-q3kxxs/qwen4-35b-a3b-q3kxxs-trunk40.gguf",
     "gpu": true,
-    "cuda_device": "auto",
     "elastic": true,
     "elastic_idle_s": 300,
     "max_tokens": 1024,

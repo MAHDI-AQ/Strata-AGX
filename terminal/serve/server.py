@@ -1721,7 +1721,13 @@ class SessionLeaseRegistry:
     Tier 2: Warm Host RAM (Displaced or expired VRAM leases stay cached in 32 GiB RAM)
     Tier 3: Cold Persistent NVMe (<cache_dir>/<session_id>.bin via direct O_DIRECT IO)
     """
-    def __init__(self, default_ttl: float = 600.0, cache_dir: str | None = None, compat_key: str = ""):
+    def __init__(
+        self,
+        default_ttl: float = 600.0,
+        cache_dir: str | None = None,
+        compat_key: str = "",
+        tbw_budget: DailyTbwBudget | None = None,
+    ):
         if cache_dir is None:
             cache_dir = os.environ.get("STRATA_CONVERSATION_CACHE_DIR") or os.path.join(
                 os.path.expanduser("~"), ".cache", "strata", "conversation_cache"
@@ -1735,7 +1741,7 @@ class SessionLeaseRegistry:
         self.leases: dict[str, dict] = {}
         self._key_to_sid: dict[str, str] = {}
         self._hydrating_keys: set[str] = set()
-        self.tbw_budget = DailyTbwBudget(cache_dir)
+        self.tbw_budget = tbw_budget if tbw_budget is not None else DailyTbwBudget(cache_dir)
         try:
             os.makedirs(self.cache_dir, exist_ok=True)
         except Exception:
@@ -1744,6 +1750,10 @@ class SessionLeaseRegistry:
     def set_compat_key(self, compat_key: str) -> None:
         ck = _normalize_compat_key(compat_key)
         with self.lock:
+            if ck != self.compat_key and self.compat_key != "":
+                self.leases.clear()
+                self._key_to_sid.clear()
+                self._hydrating_keys.clear()
             self.compat_key = ck
 
     def record_shadow_activity(self, session_id: str, seq_len: int, *, now: float | None = None) -> None:
@@ -1803,16 +1813,22 @@ class SessionLeaseRegistry:
         actual_written: int = 0,
         now: float | None = None,
     ) -> bool:
-        """Record completed shadow sync while keeping the session HOT in Tier-2 RAM."""
-        with self.lock:
-            lease = self.leases.get(session_id)
-            if lease is None:
-                return False
-            lease["nvme_clean_seq"] = max(int(lease.get("nvme_clean_seq", 0) or 0), int(synced_seq))
-            lease["clean_on_nvme"] = True
-            # Explicitly remain in RAM tier (never demote on shadow sync!).
-        self.tbw_budget.commit_reservation(reserved_est, actual_written, now_s=now)
-        return True
+        """Record completed shadow sync while keeping the session HOT in Tier-2 RAM.
+
+        Always settles the TBW reservation even if the lease was evicted mid-sync.
+        """
+        updated = False
+        try:
+            with self.lock:
+                lease = self.leases.get(session_id)
+                if lease is not None:
+                    lease["nvme_clean_seq"] = max(int(lease.get("nvme_clean_seq", 0) or 0), int(synced_seq))
+                    lease["clean_on_nvme"] = True
+                    # Explicitly remain in RAM tier (never demote on shadow sync!).
+                    updated = True
+        finally:
+            self.tbw_budget.commit_reservation(reserved_est, actual_written, now_s=now)
+        return updated
 
     def mark_hydrating(self, session_key: str, active: bool) -> None:
         k = _normalize_nvme_key(session_key)
@@ -2111,6 +2127,13 @@ class SessionLeaseRegistry:
                 if nvme_session_streamer.has_session(session_id):
                     meta = nvme_session_streamer.get_session_metadata(session_id)
                     if meta is not None:
+                        if _nvme_env_flag("STRATA_CACHE_COMPAT_NS", "0") and (
+                            not isinstance(meta, dict)
+                            or not self.compat_key
+                            or meta.get("compat_key") != self.compat_key
+                            or meta.get("has_real_kv_state") is not True
+                        ):
+                            return "not_cached", None
                         return "nvme", meta
         except Exception:
             pass
@@ -5081,12 +5104,14 @@ class StrataEngine:
                         cold_hold_active = eff_deadline > started
                     else:
                         eff_deadline = started      # 0 ms hold when active_decode > 0, full, over-delta, or init=0
-                elif prep_ms > 0 and pre_admit > 0:
-                    eff_deadline = prep_deadline
+                    if idle_waiters_now > 0 and idle_coalesce_ms > 0.0:
+                        eff_deadline = max(eff_deadline, started + idle_coalesce_ms / 1000.0)
                 elif (slide_max_ms > 0.0 and pre_admit > 0 and cand
                       and all(t.plen <= BATCH_ADMIT_MAX_DELTA and not _is_heavy_turn(t, t.plen) for t in cand)):
                     slide_deadline = min(slide_cap_deadline, last_enqueue + slide_gap_s)
-                    eff_deadline = max(deadline, slide_deadline)
+                    eff_deadline = max(deadline, prep_deadline if prep_ms > 0 else deadline, slide_deadline)
+                elif prep_ms > 0 and pre_admit > 0:
+                    eff_deadline = prep_deadline
                 elif heavy_prep_ms > 0 and pre_admit > 0 and cand:
                     has_heavy = any(_is_heavy_turn(t, t.plen) for t in cand)
                     has_short = any(not _is_heavy_turn(t, t.plen) for t in cand)
@@ -5519,6 +5544,9 @@ class StrataEngine:
             self.waiting += 1
             self.wait_lens.append(entry)
             self.arrivals.append(entry[1])
+            if use_fifo:
+                fifo_q = self.__dict__.setdefault("_ctl_fifo_q", collections.deque())
+                fifo_q.append(entry)
             if fair_o1:
                 my_ev = self._sched_entry_meta(entry)["ev"]
             if (BATCH_ADMIT and not ADMIT_FIFO and new and not bypass_ticket_create
@@ -5546,8 +5574,11 @@ class StrataEngine:
                 _enqueue_entry_locked(time.monotonic())
                 self.slot_cv.notify_all()
                 return False, False
+            if self.ctl.locked():
+                return idle_ok, False
             my_ic_gen = int(getattr(self, "_idle_coalesce_gen", 0) or 0)
             self._idle_coalesce_waiters = other_waiters + 1
+            ic_clean_bypass = False
             try:
                 ic_deadline = time.monotonic() + idle_coalesce_ms / 1000.0
                 while True:
@@ -5583,9 +5614,13 @@ class StrataEngine:
                     )
                 if not idle_ok:
                     _enqueue_entry_locked(time.monotonic())
+                ic_clean_bypass = bool(idle_ok)
                 return idle_ok, False
             finally:
-                self._idle_coalesce_waiters = max(0, int(getattr(self, "_idle_coalesce_waiters", 0) or 0) - 1)
+                rem_w = max(0, int(getattr(self, "_idle_coalesce_waiters", 0) or 0) - 1)
+                self._idle_coalesce_waiters = rem_w
+                if rem_w == 0 and not ic_clean_bypass:
+                    self.slot_cv.notify_all()
 
         if (BATCH_ADMIT and not ADMIT_FIFO and new
                 and prompt is not None and lines_q is not None):
@@ -5684,10 +5719,6 @@ class StrataEngine:
         if not enqueued_early:
             with self.slot_cv:
                 _enqueue_entry_locked(time.monotonic())
-
-            if use_fifo:
-                fifo_q = self.__dict__.setdefault("_ctl_fifo_q", collections.deque())
-                fifo_q.append(entry)
         beat = time.monotonic()
         try:
             while True:
@@ -8832,12 +8863,33 @@ class StrataEngine:
                 continue
             raise out_of_step(line)
 
-    def close(self):
+    def close(self, deadline: float | None = None):
         """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can take
         a while; ENGINE_QUIT_WAIT_S), then terminate (ENGINE_TERM_WAIT_S), then kill (ENGINE_KILL_WAIT_S).  Raises
         EngineStuck when it still runs after all three."""
         if self.proc is None:
             return
+        eff_deadline = deadline if deadline is not None else (time.monotonic() + 105.0)
+        wlock = getattr(self, "wlock", None)
+
+        def _stdin_send(payload: str | None, *, close_stdin: bool = False) -> None:
+            stdin_obj = getattr(self.proc, "stdin", None)
+            if stdin_obj is None:
+                return
+            if wlock is not None:
+                with wlock:
+                    if payload is not None:
+                        stdin_obj.write(payload)
+                        stdin_obj.flush()
+                    if close_stdin:
+                        stdin_obj.close()
+            else:
+                if payload is not None:
+                    stdin_obj.write(payload)
+                    stdin_obj.flush()
+                if close_stdin:
+                    stdin_obj.close()
+
         try:
             if self.proc.poll() is None:
                 try:
@@ -8846,41 +8898,6 @@ class StrataEngine:
                     # #6055: marked first, so that request fails (EngineClosing) instead of ending as a reply
                     self.closing = True
                     pump = getattr(self, "pump", None)
-                    can_flush_nvme = (
-                        _nvme_env_flag("STRATA_NVME_PERSIST", "0")
-                        and getattr(self, "nvme_lines", None) is not None
-                        and not getattr(self, "ended", False)
-                        and ((pump is not None and pump.is_alive()) or "_send" in getattr(self, "__dict__", {}))
-                    )
-                    if can_flush_nvme:
-                        stdin_obj = getattr(self.proc, "stdin", None)
-                        if stdin_obj is not None:
-                            try:
-                                wlock = getattr(self, "wlock", None)
-                                if wlock is not None:
-                                    with wlock:
-                                        stdin_obj.write("STOP\n")
-                                        stdin_obj.flush()
-                                else:
-                                    stdin_obj.write("STOP\n")
-                                    stdin_obj.flush()
-                            except (OSError, AttributeError, ValueError):
-                                pass
-                        try:
-                            # Phase 2: Pure host-RAM sequential NVMe flush bounded inside TimeoutStopSec=120.
-                            flush_timeout = min(
-                                100.0,
-                                max(1.0, float(_nvme_env_int("STRATA_NVME_SHUTDOWN_FLUSH_TIMEOUT_S", 90))),
-                            )
-                            self._nvme_ipc("NVME_FLUSH_ALL", timeout=flush_timeout)
-                        except Exception:
-                            pass
-                        self.proc.stdin.write("QUIT\n")
-                    else:
-                        self.proc.stdin.write("STOP\nQUIT\n")
-                    self.proc.stdin.flush()
-                    self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                    # Phase 3: PID wait only (never poll NVML/nvidia-smi while multi-GPU CUDA exits).
                     quit_env = os.environ.get("STRATA_ENGINE_QUIT_WAIT_S", "").strip()
                     if quit_env.isdigit():
                         quit_wait = max(1, int(quit_env))
@@ -8888,10 +8905,39 @@ class StrataEngine:
                         quit_wait = 30
                     else:
                         quit_wait = ENGINE_QUIT_WAIT_S
-                    self.proc.wait(timeout=quit_wait)
+                    term_reserve = float(ENGINE_TERM_WAIT_S)
+                    quit_reserve = min(float(quit_wait), 30.0)
+                    can_flush_nvme = (
+                        _nvme_env_flag("STRATA_NVME_PERSIST", "0")
+                        and getattr(self, "nvme_lines", None) is not None
+                        and not getattr(self, "ended", False)
+                        and ((pump is not None and pump.is_alive()) or "_send" in getattr(self, "__dict__", {}))
+                    )
+                    if can_flush_nvme:
+                        try:
+                            _stdin_send("STOP\n")
+                        except (OSError, AttributeError, ValueError):
+                            pass
+                        try:
+                            # Phase 2: Pure host-RAM sequential NVMe flush bounded inside TimeoutStopSec=120
+                            # (reserving >= quit_wait + ENGINE_TERM_WAIT_S inside the shared 105s shutdown budget).
+                            rem_for_flush = max(1.0, (eff_deadline - time.monotonic()) - quit_reserve - term_reserve)
+                            cfg_flush = max(1.0, float(_nvme_env_int("STRATA_NVME_SHUTDOWN_FLUSH_TIMEOUT_S", 90)))
+                            flush_timeout = min(100.0, cfg_flush, rem_for_flush)
+                            self._nvme_ipc("NVME_FLUSH_ALL", timeout=flush_timeout)
+                        except Exception:
+                            pass
+                        _stdin_send("QUIT\n", close_stdin=True)
+                    else:
+                        _stdin_send("STOP\nQUIT\n", close_stdin=True)
+                    # Phase 3: PID wait only (never poll NVML/nvidia-smi while multi-GPU CUDA exits).
+                    rem_for_quit = max(1.0, (eff_deadline - time.monotonic()) - term_reserve)
+                    eff_quit_wait = min(float(quit_wait), rem_for_quit)
+                    self.proc.wait(timeout=eff_quit_wait)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()
-                    self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
+                    rem_for_term = max(1.0, eff_deadline - time.monotonic())
+                    self.proc.wait(timeout=min(float(ENGINE_TERM_WAIT_S), rem_for_term))
         except subprocess.TimeoutExpired:
             self.proc.kill()
             try:
@@ -9453,6 +9499,10 @@ class Vision:
             if pipe is not None:
                 pipe.close()
         self.stopped = True
+
+    def cleanup_dir(self):
+        """Remove the encoder's temp directory after the engine has closed and stopped reading .sve files."""
+        shutil.rmtree(self.dir, ignore_errors=True)
 
     def shutdown(self):
         """#914: close() for good: the server ends, so the encoder's directory (one ~10 MB .sve per image, on a tmpfs
@@ -10192,13 +10242,27 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
     if dev is None and not own:
         return env
     env = dict(env)
+    vis_key = "HIP_VISIBLE_DEVICES" if cfg.get("backend") == "hip" else "CUDA_VISIBLE_DEVICES"
     if dev is not None:
-        if cfg.get("backend") == "hip":
-            env["HIP_VISIBLE_DEVICES"] = str(dev)
+        if isinstance(dev, str) and dev.strip().lower() in ("auto", "max_free"):
+            resolved = _resolve_vision_gpu_dev(dev, visible_raw=env.get("CUDA_VISIBLE_DEVICES"))
+            dev = resolved
+        if dev is not None:
+            if cfg.get("backend") != "hip":
+                env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            env[vis_key] = str(dev)
+    for k, v in own.items():
+        ks, vs = str(k), str(v)
+        if ks in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES") and vs.strip().lower() in ("auto", "max_free"):
+            resolved = _resolve_vision_gpu_dev(vs, visible_raw=env.get("CUDA_VISIBLE_DEVICES"))
+            if resolved is not None:
+                if ks == "CUDA_VISIBLE_DEVICES":
+                    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                env[ks] = str(resolved)
+            else:
+                env.pop(ks, None)
         else:
-            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-            env["CUDA_VISIBLE_DEVICES"] = str(dev)
-    env.update({str(k): str(v) for k, v in own.items()})
+            env[ks] = vs
     return env
 
 
@@ -10263,8 +10327,19 @@ class Service:
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
-        self.session_leases = getattr(self.engine, "session_leases", None) or SessionLeaseRegistry(default_ttl=180.0)
-        self.nvme_reaper = NvmeReaper(active_keys_fn=self.session_leases.active_nvme_keys)
+        existing_leases = getattr(self.engine, "session_leases", None)
+        self.nvme_reaper = NvmeReaper(active_keys_fn=None)
+        if existing_leases is not None:
+            self.session_leases = existing_leases
+            # Share ONE DailyTbwBudget instance across lease registry and reaper.
+            self.session_leases.tbw_budget = self.nvme_reaper.tbw_budget
+        else:
+            self.session_leases = SessionLeaseRegistry(
+                default_ttl=180.0,
+                cache_dir=self.nvme_reaper.root_dir,
+                tbw_budget=self.nvme_reaper.tbw_budget,
+            )
+        self.nvme_reaper._active_keys_fn = self.session_leases.active_nvme_keys
         self.lineage_store = ResponseLineageStore(root_dir=self.nvme_reaper.root_dir)
         self.base_singleflight = BasePrefixSingleflight()
         if self.engine is not None:
@@ -17599,11 +17674,17 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
     gpu_dev = _resolve_vision_gpu_dev(_vis_env("STRATA_VISION_GPU_DEV"), visible_raw=visible_raw)
     n_gpus = None
     if _vis_env("STRATA_VISION_LAZY") != "1":
-        if gpu_dev is not None and isinstance(cfg.get("vision"), dict) and cfg["vision"].get("gpu") is True:
-            n_gpus = _detect_visible_gpu_count(cfg, visible_raw)
-            if n_gpus is not None and n_gpus > 0 and gpu_dev >= n_gpus:
-                gpu_dev = 0
-            cfg["vision"] = {**cfg["vision"], "cuda_device": gpu_dev}
+        if isinstance(cfg.get("vision"), dict) and cfg["vision"].get("gpu") is True:
+            nv_off = dict(cfg["vision"])
+            if gpu_dev is not None:
+                n_gpus = _detect_visible_gpu_count(cfg, visible_raw)
+                if n_gpus is not None and n_gpus > 0 and gpu_dev >= n_gpus:
+                    gpu_dev = 0
+                nv_off["cuda_device"] = gpu_dev
+                cfg["vision"] = nv_off
+            elif isinstance(nv_off.get("cuda_device"), str) and nv_off["cuda_device"].strip().lower() in ("auto", "max_free"):
+                nv_off.pop("cuda_device", None)
+                cfg["vision"] = nv_off
         return cfg
     try:
         idle = float(_vis_env("STRATA_VISION_IDLE_S", "300.0"))
@@ -17619,6 +17700,11 @@ def apply_vision_lazy_env(cfg: dict) -> dict:
             nv["cuda_device"] = gpu_dev
         elif "cuda_device" not in nv or nv["cuda_device"] is None:
             nv["cuda_device"] = 0 if (n_gpus is not None and n_gpus <= 2) else 2
+        elif isinstance(nv["cuda_device"], str) and nv["cuda_device"].strip().lower() in ("auto", "max_free"):
+            if n_gpus is not None and n_gpus > 0:
+                nv["cuda_device"] = 0 if n_gpus <= 2 else 2
+            else:
+                nv.pop("cuda_device", None)
         elif n_gpus is not None and n_gpus > 0:
             try:
                 if int(nv["cuda_device"]) >= n_gpus:
@@ -17874,6 +17960,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="request this many simultaneous engine slots without changing the saved config")
     ap.add_argument("--batch-groups", default=None,
                     help="pipeline groups: auto or a positive integer, without changing the saved config")
+    ap.add_argument("--override-args", default=None,
+                    help="space-separated engine flag overrides applied to config args (e.g. '--ple-io direct')")
     ap.add_argument("--max-queue", type=int, default=None,
                     help="maximum inference calls waiting beyond effective engine slots; 0 refuses overload")
     ap.add_argument("--queue-timeout", type=float, default=None,
@@ -18013,6 +18101,40 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if "--batch-groups" in cfg["args"]:
             ap.error("--batch-groups conflicts with the saved engine args")
         cfg["args"] = [*cfg["args"], "--batch-groups", a.batch_groups]
+    if a.override_args:
+        import shlex
+        if not cfg or "args" not in cfg:
+            ap.error("--override-args needs an engine config")
+        try:
+            ov_tokens = shlex.split(a.override_args)
+        except ValueError as e:
+            ap.error(f"--override-args could not be parsed: {e}")
+        merged_args = list(cfg["args"])
+        oi = 0
+        while oi < len(ov_tokens):
+            fl = ov_tokens[oi]
+            eq_pfx = f"{fl}="
+            if oi + 1 < len(ov_tokens) and not ov_tokens[oi + 1].startswith("--"):
+                val = ov_tokens[oi + 1]
+                if fl in merged_args:
+                    pos = merged_args.index(fl)
+                    if pos + 1 < len(merged_args) and not merged_args[pos + 1].startswith("--"):
+                        merged_args[pos + 1] = val
+                    else:
+                        merged_args.insert(pos + 1, val)
+                else:
+                    eq_idx = next((idx for idx, item in enumerate(merged_args) if isinstance(item, str) and item.startswith(eq_pfx)), None)
+                    if eq_idx is not None:
+                        merged_args[eq_idx] = fl
+                        merged_args.insert(eq_idx + 1, val)
+                    else:
+                        merged_args.extend([fl, val])
+                oi += 2
+            else:
+                if fl not in merged_args and not any(isinstance(item, str) and item.startswith(eq_pfx) for item in merged_args):
+                    merged_args.append(fl)
+                oi += 1
+        cfg["args"] = merged_args
     lift_reasoning_effort_arg(cfg)
     if a.replicas is not None:
         cfg["replicas"] = a.replicas
@@ -18555,6 +18677,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         notify_lifecycle("stopping", {"reason": termination, "instance_id": svc.instance_id})
         print("\n[strata] stopping (Ctrl+C again to end the engine at once) ...", flush=True)
     finally:
+        shutdown_deadline = time.monotonic() + 105.0
         cancelled = 0
         if a.shutdown_timeout is not None:
             pending = svc.begin_drain()
@@ -18570,16 +18693,25 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 print(f"[strata] drain deadline expired; cancelling {cancelled} owned request(s) ...", flush=True)
                 svc.wait_for_drain(5)
                 drained = False
+            shutdown_deadline = time.monotonic() + 105.0
         else:
-            # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
-            # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
-            svc.begin_drain()
+            # #6055: without --shutdown-timeout, stop accepting new calls and allow a brief <= 5s drain
+            # so active requests finish reading .sve files before vision teardown.
+            pending = svc.begin_drain()
+            if pending:
+                svc.wait_for_drain(min(5.0, max(0.0, shutdown_deadline - time.monotonic() - 95.0)))
+        close_engine = (
+            (lambda: engine.close(deadline=shutdown_deadline))
+            if isinstance(engine, StrataEngine)
+            else getattr(engine, "close", None)
+        )
         closers = [
             httpd.shutdown,
             getattr(getattr(svc, "nvme_reaper", None), "stop", None),
             getattr(getattr(svc, "lineage_store", None), "close", None),
-            vision.shutdown if vision else None,  # stop GPU vision reader BEFORE multi-GPU engine teardown (Anti-Xid)
-            getattr(engine, "close", None),
+            vision.close if vision else None,        # stop GPU vision process BEFORE multi-GPU engine teardown (Anti-Xid)
+            close_engine,
+            vision.cleanup_dir if vision else None,  # delete .sve dir ONLY AFTER engine.close() finishes active requests
             hub.close if hub is not None else None,
         ]
         try:

@@ -20,7 +20,7 @@ python3 scripts/recommend_recipe.py --gpu-model "RTX 4090" --gpu-count 4 --ram-g
 ```
 
 > **Copy-Paste Prompt for Coding Agents:**
-> *"Inspect my GPUs and RAM with `python3 scripts/recommend_recipe.py --goal balanced --json`, build the printed `recommended_build` target, start `terminal/serve/server.py` with the recommended `recipes/community/*.json` config on `127.0.0.1:8080`, and confirm `/health` plus a streaming chat completion."*
+> *"Inspect my GPUs and RAM with `python3 scripts/recommend_recipe.py --goal balanced --json`, run the printed `recommended_build` command (configure + `cmake --build`), start `terminal/serve/server.py` from the repository root (`cwd: "."`) with the recommended `recipes/community/*.json` config (and any emitted `--override-args`) on `127.0.0.1:8080`, and confirm `/health` plus a streaming chat completion."*
 
 ---
 
@@ -30,9 +30,9 @@ Only `2× RTX 3090` (`sm_86`, `300 W`/GPU cap) and `4× RTX 4090` (`sm_89`) are 
 
 | Topology | Arch / VRAM | Single-Agent Quality (`Q3_K_XXS`) | Multi-Agent Concurrency (`IQ3_XXS`) | Layer Split / Devices | Target Slots × Max Context | Est. Peak RAM (`Q8_0` / `BF16` PLE) | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`1× RTX 3090`** | `sm_86` (`24 GiB`, `300 W`) | [`1x3090-24gb-quality.json`](../recipes/community/1x3090-24gb-quality.json) | [`1x3090-24gb-concurrency.json`](../recipes/community/1x3090-24gb-concurrency.json) | *(single GPU)* | `1–2 × 128K` | `32.9 GiB` (`Q8_0`, direct on `32 GB`) | **TBD (pending multi-GPU sweep)** |
+| **`1× RTX 3090`** | `sm_86` (`24 GiB`, `300 W`) | [`1x3090-24gb-quality.json`](../recipes/community/1x3090-24gb-quality.json) | [`1x3090-24gb-concurrency.json`](../recipes/community/1x3090-24gb-concurrency.json) | *(single GPU)* | `1–2 × 128K` | `32.9 GiB` (`Q8_0`; `48 GB` min RAM or `--ple-io direct` on `32 GB`) | **TBD (pending multi-GPU sweep)** |
 | **`2× RTX 3090`** | `sm_86` (`48 GiB`, `300 W`/GPU) | [`2x3090-48gb-quality.json`](../recipes/community/2x3090-48gb-quality.json) | [`2x3090-48gb-concurrency.json`](../recipes/community/2x3090-48gb-concurrency.json) | `12` (`Q3_K`) / `14` (`IQ3`) · dev `1` | `2–4 × 512K` | `36.9 GiB` / `54.8 GiB` | **Verified** (`M-I1` / `M-Q3`) |
-| **`1× RTX 4090`** | `sm_89` (`24 GiB`) | [`1x4090-24gb-quality.json`](../recipes/community/1x4090-24gb-quality.json) | [`1x4090-24gb-concurrency.json`](../recipes/community/1x4090-24gb-concurrency.json) | *(single GPU)* | `1 × 256K` / `2 × 128K` | `32.9 GiB` (`Q8_0`, direct on `32 GB`) | **TBD (pending multi-GPU sweep)** |
+| **`1× RTX 4090`** | `sm_89` (`24 GiB`) | [`1x4090-24gb-quality.json`](../recipes/community/1x4090-24gb-quality.json) | [`1x4090-24gb-concurrency.json`](../recipes/community/1x4090-24gb-concurrency.json) | *(single GPU)* | `1 × 256K` / `2 × 128K` | `32.9 GiB` (`Q8_0`; `48 GB` min RAM or `--ple-io direct` on `32 GB`) | **TBD (pending multi-GPU sweep)** |
 | **`2× RTX 4090`** | `sm_89` (`48 GiB`) | [`2x4090-48gb-quality.json`](../recipes/community/2x4090-48gb-quality.json) | [`2x4090-48gb-concurrency.json`](../recipes/community/2x4090-48gb-concurrency.json) | `20` · dev `1` | `2 × 512K` / `6 × 256K` | `38.9 GiB` / `56.8 GiB` | **TBD (pending multi-GPU sweep)** |
 | **`3× RTX 4090`** | `sm_89` (`72 GiB`) | [`3x4090-72gb-quality.json`](../recipes/community/3x4090-72gb-quality.json) | [`3x4090-72gb-concurrency.json`](../recipes/community/3x4090-72gb-concurrency.json) | `14,27` · dev `2,1` | `2–12 × 512K` | `42.9 GiB` / `60.8 GiB` | **TBD (pending multi-GPU sweep)** |
 | **`4× RTX 4090`** | `sm_89` (`96 GiB`) | [`4x4090-96gb-quality.json`](../recipes/community/4x4090-96gb-quality.json) | [`4x4090-96gb-concurrency.json`](../recipes/community/4x4090-96gb-concurrency.json) | `11,22,32` · dev `3,2,1` | `2–16 × 512K` | `52.9 GiB` / `70.8 GiB` | **Verified** (`A-I1` / `A-Q3`) |
@@ -85,7 +85,8 @@ export STRATA_KV_HOST_LAZY=1
 export STRATA_CONV_NO_MLOCK=1
 export STRATA_CONV_MADV_DONTNEED=1
 export STRATA_DROP_GGUF_PAGECACHE=1
-# CLI overrides: --ple-io direct --conversation-cache-mib 2048 --conversation-cache-min-free-mib 4096
+# CLI overrides (passed via server.py --override-args):
+# --ple-io direct --conversation-cache-mib 2048 --conversation-cache-min-free-mib 4096
 ```
 
 ---
@@ -100,7 +101,7 @@ All community recipes enable the core opt-in switches while keeping every lossy 
 | `STRATA_LORA_STATIC_MERGE_Q8` | `1` | Statically merges active LoRA weights into Q8 paths to remove per-token decode overhead. |
 | `STRATA_LORA_FAST_BF16` | `1` | Enables fast BF16 LoRA projection path when dynamic/unfused adapter scaling is active. |
 | `STRATA_CACHE_COMPAT_NS` | `1` | Namespaces persisted NVMe sessions by model + config fingerprint; returns clean `MISS` on mismatch. |
-| `STRATA_VISION_GPU_DEV` | `0` (`1–2` GPU) / `auto` (`3–4` GPU) | Pins lazy `strata-vision` sidecar to GPU 0 on 1–2 GPU rigs (or max-free GPU on 3–4 GPU rigs); unloads after `STRATA_VISION_IDLE_S=300` s. |
+| `STRATA_VISION_GPU_DEV` | `0` (`1–2` GPU) / `auto` (`3–4` GPU) | Pins lazy `strata-vision` sidecar to GPU 0 on 1–2 GPU rigs (or resolves the max-free-VRAM GPU at launch on 3–4 GPU rigs, never writing literal `"auto"` into `CUDA_VISIBLE_DEVICES`); unloads after `STRATA_VISION_IDLE_S=300` s. |
 | `STRATA_QWEN4_W8_SAFE` | `3` | Ada (`sm_89`) FP8 dense prefill cache safety guard. |
 | `STRATA_RTX30_Q4` + `STRATA_RTX30_Q4_PF_DENSE_MODE` | `1` / `i8` | Ampere (`sm_86`) master switch + INT8 Tensor Core dense prefill (`STRATA_AMPERE_SM86_STAGE=8`, `STRATA_Q8_BM64_DEC=1`). |
 

@@ -13,12 +13,12 @@
     "ple": "Q8_0",
     "batch": 2,
     "max_context": 131072,
-    "min_ram_gb": 32,
+    "min_ram_gb": 48,
     "recommended_ram_gb": 64,
     "power_cap_w_per_gpu": null,
     "measurement_status": "tbd",
     "measurement_basis": null,
-    "recommended_build": "cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=\"89\" -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_ADA_FP8=ON",
+    "recommended_build": "cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=\"89\" -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_ADA_FP8=ON && cmake --build build-q4lite -j",
     "budget_math": {
       "vram_total_mib": 24576,
       "vram_weights_and_runtime_mib": 16800,
@@ -48,7 +48,7 @@
     }
   },
   "exe": "./build-q4lite/strata",
-  "cwd": "./terminal",
+  "cwd": ".",
   "tokenizer": "./models/qwen4-35b-a3b-iq3xxs/pack-trunk40/tokenizer",
   "gpu": [
     0
