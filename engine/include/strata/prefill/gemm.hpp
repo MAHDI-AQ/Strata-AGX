@@ -36,6 +36,7 @@ struct PrefillFp8Activation {
     int64_t i8_K = 0;
     int64_t i8_ldx = 0;
     uint64_t x_i8_gen = 0;
+    int i8_kgrp = 0;
     bool i8_valid = false;
 #endif
 
@@ -51,8 +52,10 @@ struct PrefillFp8Activation {
                act_amax == amax && per_token == pt && x8_gen == gen;
     }
 #ifdef STRATA_Q4_OPT
-    bool matches_i8(const uint16_t* x, int64_t t, int64_t k, int64_t ld, uint64_t gen) const noexcept {
-        return i8_valid && i8_X == x && i8_T == t && i8_K == k && i8_ldx == ld && x_i8_gen == gen;
+    bool matches_i8(const uint16_t* x, int64_t t, int64_t k, int64_t ld, uint64_t gen,
+                    int kgrp = 0) const noexcept {
+        return i8_valid && i8_X == x && i8_T == t && i8_K == k && i8_ldx == ld &&
+               x_i8_gen == gen && i8_kgrp == kgrp;
     }
 #endif
 };
@@ -112,8 +115,19 @@ public:
     bool int8_per_row(const uint16_t* X, const int8_t* W8I, const float* d_scale_w, float* Y,
                       int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f,
                       int64_t ldx = 0, PrefillFp8Activation* act_ticket = nullptr);
+    /// STRATA_QWEN4_PF_W8I8_KGRP=1: Y = X . W^T with per-K_GRP=256 head-grouped INT8 IMMA.16832
+    /// and fused FP32 rescale epilogue (W8I[N, K], d_scale_w_grp[K/256, N], X quantized per K_GRP=256).
+    bool int8_kgrp256(const uint16_t* X, const int8_t* W8I, const float* d_scale_w_grp, float* Y,
+                      int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f,
+                      int64_t ldx = 0, PrefillFp8Activation* act_ticket = nullptr);
+    /// STRATA_QWEN4_PF_SHEXP_IMMA=1: fused gate+up (W1[N1, K] || W2[N2, K]) INT8 IMMA.16832 GEMM
+    /// with fused y_i32_to_f32 scale epilogue, writing contiguous Y[T, N1+N2] and reusing act_ticket.
+    bool native_i8_cat2(const uint16_t* X, int t1, const void* W1, int t2, const void* W2, float* Y,
+                        int64_t T, int64_t N1, int64_t N2, int64_t K,
+                        PrefillFp8Activation* act_ticket = nullptr);
     void set_w8i8_ignore_zone2_for_test(bool on) { w8i_ignore_zone2_ = on; }
     size_t w8i_cache_count() const { return w8i_.size(); }
+    size_t wcat_i8_cache_count() const { return wcat_i8_.size(); }
     size_t w16_cache_count() const { return w16_.size(); }
     /// STRATA_QWEN4_BOOT_WARMUP: run tiny T=64/128 dummy BF16, FP16, FP8 E4M3, and INT8 cuBLAS/cuBLASLt matmuls
     /// using a temporary zeroed buffer (0 persistent VRAM delta) so lazy cuLibraryLoadData completes at boot.
@@ -352,8 +366,20 @@ private:
         int8_t* d;
         float* scale_w;
         int64_t total_bytes;
+        int k_grp = 0;  // 0: per-row full-K scale [N]; 256: per-K_GRP=256 group scale [K/256, N]
     };
     std::vector<W8IEntry> w8i_;
+    struct WCatI8Entry {
+        const void* p1;
+        const void* p2;
+        int t1, t2;
+        int64_t n1, n2, k;
+        int8_t* d;
+        float* scale_w;
+        int64_t total_bytes;
+    };
+    std::vector<WCatI8Entry> wcat_i8_;
+    int64_t wcat_i8_used_ = 0;
     int64_t w8i_used_ = 0;
     int w8i_mode_ = -1; // -1: unread, 0: off, 1: hybrid (N>K W8I8 + K>=N W16), 2: all W8I8
     int w8i_g3_mode_ = -1; // -1: unread, 0: off, 1: STRATA_QWEN4_PF_W8I8_G3 (GPU 3 all-W8I8 mode=2)

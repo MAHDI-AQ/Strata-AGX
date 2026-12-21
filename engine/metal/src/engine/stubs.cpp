@@ -218,6 +218,7 @@ namespace strata::kernels { void fused_gr_quantize_q8_0(const uint16_t * p0, uin
 namespace strata::kernels { bool fused_gr_hc_soa128_enabled() { return false; } }
 namespace strata::kernels { bool fused_gr_hc_soa128_repack_inplace(uint8_t*, int64_t, int64_t, bool, void*) { return false; } }
 namespace strata::kernels { void fused_gr_hc_soa128_unregister(const void*) {} }
+namespace strata::kernels { int fused_gr_hc_soa128_kind(const void*) { return 0; } }
 namespace strata::kernels { void fused_gr_read(const FusedGrArgs & p0, void * p1) { strata::metal_engine::missing("strata::kernels::fused_gr_read"); } }
 namespace strata::kernels { bool fused_gr_read_multi(const FusedGrArgs * p0, int p1, float * p2, void * p3, unsigned long long * p4, int p5) { strata::metal_engine::missing("strata::kernels::fused_gr_read_multi"); return {}; } }
 namespace strata::kernels { bool fused_gr_supported(int64_t p0, int64_t p1, int64_t p2) { strata::metal_engine::missing("strata::kernels::fused_gr_supported"); return {}; } }

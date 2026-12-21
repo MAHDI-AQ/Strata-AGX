@@ -11417,6 +11417,15 @@ void fused_gr_hc_soa128_unregister(const void* q8_dev) {
 #endif
 }
 
+int fused_gr_hc_soa128_kind(const void* q8_dev) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    return hc_soa128_lookup(q8_dev);
+#else
+    (void) q8_dev;
+    return 0;
+#endif
+}
+
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream) {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     const int kind = hc_soa128_lookup(q8);

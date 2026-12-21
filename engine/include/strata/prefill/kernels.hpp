@@ -342,6 +342,34 @@ bool gr_write_norm_rs_fused_upmix(
     uint16_t* lo16_scratch, float* inj_next_out,
     float* mixed, uint16_t* mixed16, uint16_t* mixed_h,
     int64_t T, void* stream, bool write_full_xn16);
+
+/// Opt-in (STRATA_QWEN4_PF_HC_IMMA=1, default 0): direct Q8_0 (AoS or SOA128, 0 extra VRAM) or BF16
+/// -> INT8 IMMA.16832 hyper-connection down + SiLU(x/HC) -> lo16.
+bool gr_down_silu_imma(const uint16_t* xn16, int64_t ldx, const void* w_down, bool is_q8,
+                       uint16_t* lo16, int64_t T, void* stream);
+
+/// Opt-in (STRATA_QWEN4_PF_HC_IMMA=1, default 0): direct Q8_0 (AoS or SOA128, 0 extra VRAM) or BF16
+/// -> INT8 IMMA.16832 hyper-connection up + mix over FP32 R (r16=false) or scaled-FP16 R16 (r16=true).
+bool gr_upmix_imma(const uint16_t* lo16, const void* w_up, bool is_q8,
+                   const void* R_or_R16, bool r16, const float* rs, const float* w_norm,
+                   float* mixed, uint16_t* mixed16, uint16_t* mixed_h,
+                   int64_t T, void* stream);
+
+/// Opt-in (STRATA_QWEN4_PF_HC_IMMA=1, default 0): L2-strip-mined fused HC transition using direct
+/// Q8_0/BF16 -> IMMA.16832 down+SiLU and upmix, supporting both FP32 R (r16=false) and STRATA_PF_R16=1
+/// scaled-FP16 R16 (r16=true) as well as STRATA_PF_HCDOWN_CUDA=1 padded ldx.
+bool gr_write_norm_rs_fused_upmix_imma(
+    void* R_or_R16, bool r16, const float* bo,
+    const void* Dm, const int32_t* slot, const float* moe_w, const float* shared, const float* sg,
+    bool fuse_combine, bool dm16,
+    const float* inj, int64_t inj_ld,
+    const float* w_norm_next, const uint16_t* w_inj_next,
+    const void* w_down_next, bool wd_is_q8,
+    const void* w_up_next, bool wu_is_q8,
+    float eps, float* rs, uint16_t* xn16_scratch, int64_t ldx,
+    uint16_t* lo16_scratch, float* inj_next_out,
+    float* mixed, uint16_t* mixed16, uint16_t* mixed_h,
+    int64_t T, void* stream, bool write_full_xn16);
 #endif
 
 }  // namespace strata::prefill

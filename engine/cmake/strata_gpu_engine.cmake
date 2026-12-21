@@ -1069,6 +1069,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME prefill_combine_w8i8_hcdown_parity COMMAND prefill_combine_w8i8_hcdown_parity)
     set_tests_properties(prefill_combine_w8i8_hcdown_parity PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(pf1_dense_hc_imma_parity tests/cuda/pf1_dense_hc_imma_parity.cu)
+    target_link_libraries(pf1_dense_hc_imma_parity PRIVATE strata_prefill strata_kernels CUDA::cublasLt)
+    add_test(NAME pf1_dense_hc_imma_parity COMMAND pf1_dense_hc_imma_parity)
+    set_tests_properties(pf1_dense_hc_imma_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+
     add_executable(prefill_gemm_topk_parity tests/cuda/prefill_gemm_topk_parity.cu)
     target_link_libraries(prefill_gemm_topk_parity PRIVATE strata_prefill strata_kernels CUDA::cublasLt)
     add_test(NAME prefill_gemm_topk_parity COMMAND prefill_gemm_topk_parity)

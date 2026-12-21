@@ -68,6 +68,8 @@ void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks
 bool fused_gr_hc_soa128_enabled();
 bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1, bool is_up, void* stream);
 void fused_gr_hc_soa128_unregister(const void* q8_dev);
+/// Return 0 if q8_dev is AoS Q8_0, 1 if repacked as SOA128 hc_down, 2 if repacked as SOA128 hc_up4.
+int fused_gr_hc_soa128_kind(const void* q8_dev);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
