@@ -350,25 +350,27 @@ void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out
 
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 /// Opt-in Zero-Tax LoRA switches (default 0 = byte-identical legacy path):
-///   STRATA_LORA_STATIC_MERGE_Q8=1 : in-place post-load GPU merge into Q8_0 weights (0% tax on merged hooks)
-///   STRATA_LORA_FAST_BF16=1       : stage-sharded BF16 online LoRA (untransposed B[out,r], coalesced/MMA)
+///   STRATA_LORA_STATIC_MERGE_Q8=1 : in-place post-load GPU merge into Q8_0 (incl. separate packed Q8_0) & pure-BF16
+///                                   dense weights (ssm_alpha/ssm_beta/ffn_gate_inp; 0% tax on merged hooks)
+///   STRATA_LORA_FAST_BF16=1       : stage-sharded BF16 online LoRA (untransposed B[out,r], fast r=8/16/32 + MMA)
 bool loop_lora_static_merge_q8_enabled();
 bool loop_lora_fast_bf16_enabled();
 
-/// Per-hook weight descriptor for post-load in-place GPU Q8_0 static merge.
+/// Per-hook weight descriptor for post-load in-place GPU static merge (Q8_0 or pure-BF16).
 struct LoraWeightTargetDesc {
     int64_t layer = -1;
     LoopTarget target = LoopTarget::kCount;
-    void* native_q8_data = nullptr;   ///< mutable device pointer to GGUF Q8_0 blocks (native_type == 8)
-    uint64_t native_bytes = 0;        ///< payload size in bytes
-    const void* bf16_data = nullptr;  ///< optional exact BF16 source in VRAM (zero double-quant for attn_k/v)
-    void* bf16_mut_data = nullptr;    ///< optional mutable BF16 copy to update alongside Q8_0 if non-null
+    void* native_q8_data = nullptr;   ///< mutable device pointer to GGUF Q8_0 blocks (native_type == 8), or nullptr for pure-BF16
+    uint64_t native_bytes = 0;        ///< payload size in bytes (Q8_0 bytes, or BF16 bytes when native_q8_data == nullptr)
+    const void* bf16_data = nullptr;  ///< optional exact BF16 source in VRAM (zero double-quant for attn_k/v, or pure-BF16)
+    void* bf16_mut_data = nullptr;    ///< optional mutable BF16 copy (updated alongside Q8_0, or in-place pure-BF16 target)
     int in_dim = 0;
     int out_dim = 0;
 };
 
 /// Prepare single-pass LoRA store for the current CUDA device's stage [layer_lo, layer_hi):
-///  - Static-merges eligible Q8_0 weights in-place on GPU when STRATA_LORA_STATIC_MERGE_Q8=1 (idempotent).
+///  - Static-merges eligible Q8_0 (incl. separate packed copy) & pure-BF16 weights in-place on GPU when
+///    STRATA_LORA_STATIC_MERGE_Q8=1 (idempotent, BootCrc-verified and refreshed).
 ///  - Stage-shards remaining unmerged hooks strictly to [layer_lo, layer_hi) (BF16 when STRATA_LORA_FAST_BF16=1).
 ///  - No-op returning true when both switches are off.
 bool loop_lora_prepare_stage(int64_t layer_lo, int64_t layer_hi,
@@ -378,12 +380,25 @@ bool loop_lora_prepare_stage(int64_t layer_lo, int64_t layer_hi,
 /// True if the current CUDA device has any remaining unmerged online LoRA hook in [layer_lo, layer_hi).
 bool loop_lora_stage_has_online_hooks(int64_t layer_lo, int64_t layer_hi);
 
+/// True if any prepared CUDA stage currently holds remaining unmerged online LoRA hooks.
+bool loop_lora_any_online_hooks();
+
+/// Same as `loop_lora_add_f16`, reading IEEE BF16 (`uint16_t`) activations `x_bf16` (used when prefill keeps BF16).
+void loop_lora_add_bf16(const uint16_t* x_bf16, int x_ld, float* y, int y_ld, int pass, int64_t layer,
+                        LoopTarget target, int n_tok, void* stream);
+
 /// Fused 2-target online LoRA sharing input X (`y0 += (X @ A0^T) @ B0^T`, `y1 += (X @ A1^T) @ B1^T`).
 /// Runs 2 graph-captured kernels total (fused A -> L2 Tmp, fused B add) reading X once.
 void loop_lora_add_pair(const float* x, int x_ld,
                         float* y0, int y0_ld, float* y1, int y1_ld,
                         int pass, int64_t layer, LoopTarget t0, LoopTarget t1,
                         int n_tok, void* stream);
+
+/// Same as `loop_lora_add_pair`, reading IEEE FP16 (`uint16_t`) activations `x_f16`.
+void loop_lora_add_pair_f16(const uint16_t* x_f16, int x_ld,
+                            float* y0, int y0_ld, float* y1, int y1_ld,
+                            int pass, int64_t layer, LoopTarget t0, LoopTarget t1,
+                            int n_tok, void* stream);
 
 /// Split-deferred fused A for 2 targets sharing X (e.g. GDN qkv + z with side_proj overlap):
 /// Computes Tmp[0] = X @ A0^T and Tmp[1] = X @ A1^T in ONE kernel when n_tok <= 256 and both hooks exist.

@@ -86,6 +86,9 @@ bool nv8211_batch_wide() {
 #include "strata/core/halo_q4.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/router_top10.hpp"
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#include "strata/core/lora_stage_prepare.hpp"
+#endif
 #endif
 #include "strata/kernels/native_moe.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
@@ -1488,50 +1491,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
 #if defined(STRATA_Q4_OPT) && defined(STRATA_WITH_LOOP) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-    if (strata::kernels::loop_adapter().has_single_pass_lora() &&
-        (strata::kernels::loop_lora_static_merge_q8_enabled() || strata::kernels::loop_lora_fast_bf16_enabled())) {
-        using LT = strata::kernels::LoopTarget;
-        struct TargetNameSpec { LT tgt; const char* suffix; };
-        static const TargetNameSpec kQ8Targets[] = {
-            {LT::kGdnQkv, ".attn_qkv.weight"},
-            {LT::kGdnZ,   ".attn_gate.weight"},
-            {LT::kGdnOut, ".ssm_out.weight"},
-            {LT::kQsaQ,   ".attn_q.weight"},
-            {LT::kQsaK,   ".attn_k.weight"},
-            {LT::kQsaV,   ".attn_v.weight"},
-            {LT::kQsaO,   ".attn_output.weight"},
-            {LT::kShGate, ".ffn_gate_shexp.weight"},
-            {LT::kShUp,   ".ffn_up_shexp.weight"},
-            {LT::kShDown, ".ffn_down_shexp.weight"},
-        };
-        std::vector<strata::kernels::LoraWeightTargetDesc> descs;
-        if (strata::kernels::loop_lora_static_merge_q8_enabled()) {
-            descs.reserve((size_t) (le_ - lb_) * 8);
-            for (int64_t l = lb_; l < le_; ++l) {
-                const std::string pfx = "blk." + std::to_string(l);
-                for (const auto& ts : kQ8Targets) {
-                    const WeightRef* w = wt.find(pfx + ts.suffix);
-                    if (w == nullptr || w->native_data == nullptr || w->native_type != 8) continue;
-                    strata::kernels::LoraWeightTargetDesc d;
-                    d.layer = l;
-                    d.target = ts.tgt;
-                    d.native_q8_data = const_cast<void*>(w->native_data);
-                    d.native_bytes = w->native_bytes;
-                    d.in_dim = (int) w->ne0;
-                    d.out_dim = (int) w->ne1;
-                    // Zero double-quant for BF16-in-file projections served as Q8_0 (attn_k / attn_v, #4741)
-                    if (!w->quantized() && w->kind == WeightKind::Bf16InF32 && w->resident &&
-                        w->data != nullptr && w->q8_scale == nullptr) {
-                        d.bf16_data = w->data;
-                        d.bf16_mut_data = const_cast<void*>(w->data);
-                    }
-                    descs.push_back(d);
-                }
-            }
-        }
-        if (!strata::kernels::loop_lora_prepare_stage(lb_, le_, descs.data(), descs.size(), err)) {
-            return false;
-        }
+    if (!strata::core::prepare_stage_single_pass_lora(wt, lb_, le_, err)) {
+        return false;
     }
 #endif
 #ifdef STRATA_WITH_LOOP
@@ -2234,7 +2195,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (STRATA_SIDE_MIXER=1; 0 / unset = in line)
 #ifdef STRATA_WITH_LOOP
     const bool loop_on = loop_adapter().loaded() && !bypass_loaded_;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    const bool lora_opt_on = strata::kernels::loop_lora_fast_bf16_enabled() ||
+                             strata::kernels::loop_lora_static_merge_q8_enabled();
+    const bool lora_on = loop_on ||
+                         (loop_adapter().has_single_pass_lora() &&
+                          (!lora_opt_on || strata::kernels::loop_lora_stage_has_online_hooks(lb_, le_)));
+#else
     const bool lora_on = loop_on || loop_adapter().has_single_pass_lora();
+#endif
     const int side_mixer_mode = loop_on ? 0 : g_side_mixer();
 #else
     const int side_mixer_mode = g_side_mixer();
@@ -2244,8 +2213,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool batch_side = batch_rec_ && batch_side_mixer_on();
 #ifdef STRATA_WITH_LOOP
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-    const bool lora_opt_on = strata::kernels::loop_lora_fast_bf16_enabled() ||
-                             strata::kernels::loop_lora_static_merge_q8_enabled();
     const bool side_proj_lora_ok = !lora_on ||
                                    (!loop_on && lora_opt_on &&
                                     (strata::kernels::loop_lora_fast_bf16_enabled() ||
@@ -3407,6 +3374,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                const bool has_qsa_q_l = lora_on && loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ);
                 const bool has_qsa_kv_l = lora_on && loop_adapter().has_kv_lora(pass, l);
                 const bool has_qsa_o_l = lora_on && loop_adapter().has_lora(pass, l, LoopTarget::kQsaO);
                 // When K/V are static-merged (has_qsa_kv_l==false), cs runs 0 LoRA kernels while side2_ runs q_chain
@@ -4025,7 +3993,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                          (int) (NH * 2 * HD), n, ns);
                     }
 #ifdef STRATA_WITH_LOOP
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                    if (has_qsa_q_l)
+#else
                     if (has_qsa_l)
+#endif
                         loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
                                       LoopTarget::kQsaQ, n, ns);
 #endif
@@ -4278,7 +4250,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!STRATA_QSA_SIDE_PROJ) {
                         if (qsa_qkv_fused) {
 #ifdef STRATA_WITH_LOOP
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                            if (has_qsa_q_l)
+#else
                             if (has_qsa_l)
+#endif
                                 loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
                                               LoopTarget::kQsaQ, n, cs);
 #endif
@@ -4947,7 +4923,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!qsa_gated_q8_done && !qsa_fused_gq) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
 #ifdef STRATA_WITH_LOOP
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                if (has_qsa_o_l)
+#else
                 if (has_qsa_l)
+#endif
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                   pass, l, LoopTarget::kQsaO, n, cs);
 #endif

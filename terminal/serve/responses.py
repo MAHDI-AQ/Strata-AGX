@@ -622,7 +622,8 @@ def text_format(req: dict):
 def check_request(req: dict) -> None:
     """What this stateless server cannot do, refused before anything runs."""
     unified = os.environ.get("STRATA_UNIFIED_SESSION_LEASE", "0").strip() == "1"
-    if req.get("previous_response_id") and not unified:
+    store_on = _responses_store_on()
+    if req.get("previous_response_id") and not (unified or store_on):
         raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
                              "instead of previous_response_id", "previous_response_id", "unsupported_parameter")
     if req.get("conversation") and not unified:
@@ -664,6 +665,10 @@ def _cache_telemetry_on() -> bool:
     return os.environ.get("STRATA_CACHE_TELEMETRY", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _responses_store_on() -> bool:
+    return os.environ.get("STRATA_RESPONSES_STORE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 # ------------------------------------------------------------------------------------------------ output
 class Assembler:
     """One response: its output items and its typed events, built from Service.run's events.  The non-streaming
@@ -689,9 +694,9 @@ class Assembler:
             "background": False, "error": None, "incomplete_details": None,
             "instructions": req.get("instructions"), "max_output_tokens": req.get("max_output_tokens"),
             "model": model, "output": [], "parallel_tool_calls": req.get("parallel_tool_calls", True),
-            "previous_response_id": req.get("previous_response_id") if os.environ.get("STRATA_UNIFIED_SESSION_LEASE", "0").strip() == "1" else None,
+            "previous_response_id": req.get("previous_response_id") if (os.environ.get("STRATA_UNIFIED_SESSION_LEASE", "0").strip() == "1" or _responses_store_on()) else None,
             "reasoning": {"effort": reasoning.get("effort"), "summary": reasoning.get("summary")},
-            "store": False, "temperature": req.get("temperature"),
+            "store": (req.get("store") is True) if _responses_store_on() else False, "temperature": req.get("temperature"),
             "text": req.get("text") if isinstance(req.get("text"), dict) else {"format": {"type": "text"}},
             "tool_choice": req.get("tool_choice", "auto"), "tools": req.get("tools") or [],
             "top_p": req.get("top_p"), "truncation": trunc, "usage": None, "user": None,

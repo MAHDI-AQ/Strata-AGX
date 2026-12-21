@@ -2091,6 +2091,11 @@ def _cache_telemetry_on() -> bool:
     return os.environ.get("STRATA_CACHE_TELEMETRY", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _responses_store_on() -> bool:
+    """Opt-in /v1/responses object persistence and lifecycle routes (default 0)."""
+    return os.environ.get("STRATA_RESPONSES_STORE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 _CACHE_TTL_MIN_S = 60.0
 _CACHE_TTL_MAX_S = 604800.0  # 7 days
 
@@ -2170,23 +2175,16 @@ def _parse_cache_ttl(raw) -> tuple[str | None, float | None]:
     return None, None
 
 
-def _extract_anthropic_cache_control_ttl(req: dict) -> tuple[str | None, float | None]:
-    """Scan Anthropic system/messages/tools blocks for cache_control.ttl ('5m' | '1h'), picking the longest."""
-    best_label: str | None = None
-    best_sec: float | None = None
-
-    def _consider(cc):
-        nonlocal best_label, best_sec
-        if isinstance(cc, dict) and cc.get("ttl") is not None:
-            lbl, sec = _parse_cache_ttl(cc.get("ttl"))
-            if sec is not None and (best_sec is None or sec > best_sec):
-                best_label, best_sec = lbl, sec
-
+def _iter_anthropic_cache_control_dicts(req: dict):
+    """Yield every dict cache_control marker across top-level, system, messages (incl. tool_result.content[]), and tools."""
+    top_cc = req.get("cache_control")
+    if isinstance(top_cc, dict):
+        yield top_cc
     sys_val = req.get("system")
     if isinstance(sys_val, list):
         for blk in sys_val:
-            if isinstance(blk, dict):
-                _consider(blk.get("cache_control"))
+            if isinstance(blk, dict) and isinstance(blk.get("cache_control"), dict):
+                yield blk["cache_control"]
     msgs_val = req.get("messages")
     if isinstance(msgs_val, list):
         for msg in msgs_val:
@@ -2195,13 +2193,43 @@ def _extract_anthropic_cache_control_ttl(req: dict) -> tuple[str | None, float |
             content = msg.get("content")
             if isinstance(content, list):
                 for blk in content:
-                    if isinstance(blk, dict):
-                        _consider(blk.get("cache_control"))
+                    if not isinstance(blk, dict):
+                        continue
+                    if isinstance(blk.get("cache_control"), dict):
+                        yield blk["cache_control"]
+                    if blk.get("type") == "tool_result":
+                        nested = blk.get("content")
+                        if isinstance(nested, list):
+                            for nb in nested:
+                                if isinstance(nb, dict) and isinstance(nb.get("cache_control"), dict):
+                                    yield nb["cache_control"]
     tools_val = req.get("tools")
     if isinstance(tools_val, list):
         for tool in tools_val:
-            if isinstance(tool, dict):
-                _consider(tool.get("cache_control"))
+            if isinstance(tool, dict) and isinstance(tool.get("cache_control"), dict):
+                yield tool["cache_control"]
+
+
+def _has_anthropic_cache_control(req: dict) -> bool:
+    """Return True if an Anthropic request supplies any explicit cache_control block (incl. top-level or nested tool_result)."""
+    if not isinstance(req, dict):
+        return False
+    for _ in _iter_anthropic_cache_control_dicts(req):
+        return True
+    return False
+
+
+def _extract_anthropic_cache_control_ttl(req: dict) -> tuple[str | None, float | None]:
+    """Scan Anthropic top-level/system/messages (incl. nested tool_result)/tools for cache_control.ttl ('5m' | '1h'), picking the longest."""
+    best_label: str | None = None
+    best_sec: float | None = None
+    if not isinstance(req, dict):
+        return None, None
+    for cc in _iter_anthropic_cache_control_dicts(req):
+        if cc.get("ttl") is not None:
+            lbl, sec = _parse_cache_ttl(cc.get("ttl"))
+            if sec is not None and (best_sec is None or sec > best_sec):
+                best_label, best_sec = lbl, sec
     return best_label, best_sec
 
 
@@ -2214,6 +2242,7 @@ def _parse_cache_control_options(req: dict | None, api: str = "openai") -> dict:
         "mode": None,
         "prewarm": False,
         "anthropic_ttl_label": None,
+        "has_explicit_cc": False,
     }
     if not isinstance(req, dict):
         return out
@@ -2237,6 +2266,7 @@ def _parse_cache_control_options(req: dict | None, api: str = "openai") -> dict:
                 out["ttl_label"] = lbl
                 out["ttl_seconds"] = sec
     if api == "anthropic":
+        out["has_explicit_cc"] = _has_anthropic_cache_control(req)
         albl, asec = _extract_anthropic_cache_control_ttl(req)
         if asec is not None:
             out["anthropic_ttl_label"] = albl
@@ -2510,9 +2540,11 @@ def _build_cache_headers(strata_cache: dict, timings: dict | None = None) -> dic
                 pass
     st_parts.append(f'cache;desc="{status}:{tier}"')
 
+    cached_toks = int(strata_cache.get("cached_tokens") or 0)
     hdrs = {
         "X-Strata-Cache-Status": status,
         "X-Strata-Cache-Tier": tier,
+        "X-Strata-Cache-Cached-Tokens": str(cached_toks),
         "X-Strata-Cache-TTL-Seconds": str(ttl_s),
         "X-Strata-Cache-Expires-At": str(exp_at),
         "X-Cache": x_cache,
@@ -9966,6 +9998,8 @@ class Service:
         self._msg_prefix_cache = collections.OrderedDict()
         self._dummy_prefix_cache = {}
         self._msg_prefix_lock = threading.Lock()
+        self._active_responses: dict[str, tuple[threading.Event, Any, list[dict]]] = {}
+        self._active_responses_lock = threading.Lock()
         # Opt-in (--loop-direct-t1 / "loop_direct_t1": true): when a looped adapter (--loop-passes N >= 2) is loaded,
         # automatically route non-thinking requests (enable_thinking=false) to stock single-pass (loop_passes=1)
         # unless the request explicitly sets loop_passes.
@@ -11485,9 +11519,39 @@ class Service:
         effort_key = None if use_effort_end else (norm_kw.get("enable_thinking"), norm_kw.get("reasoning_effort"))
         extra_kw = tuple(sorted((k, repr(v)) for k, v in base_kw.items()))
         fast_v2 = os.environ.get("STRATA_MSG_PREFIX_CACHE") == "2"
+
+        def _strip_cache_control(obj):
+            if isinstance(obj, dict):
+                if "cache_control" in obj:
+                    return {k: _strip_cache_control(v) for k, v in obj.items() if k != "cache_control"}
+                needs = False
+                for v in obj.values():
+                    if isinstance(v, (dict, list)):
+                        sv = _strip_cache_control(v)
+                        if sv is not v:
+                            needs = True
+                            break
+                if not needs:
+                    return obj
+                return {k: _strip_cache_control(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                out_list = None
+                for idx_l, elem in enumerate(obj):
+                    se = _strip_cache_control(elem)
+                    if se is not elem:
+                        if out_list is None:
+                            out_list = list(obj)
+                        out_list[idx_l] = se
+                return out_list if out_list is not None else obj
+            return obj
+
         def _fast_dumps_bytes(obj) -> bytes:
+            obj = _strip_cache_control(obj)
             if fast_v2 and _orjson is not None:
-                return _orjson.dumps(obj, option=_orjson.OPT_SORT_KEYS)
+                try:
+                    return _orjson.dumps(obj, option=_orjson.OPT_SORT_KEYS)
+                except TypeError:
+                    pass
             return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
         h = hashlib.blake2b(digest_size=16)
@@ -11505,7 +11569,9 @@ class Service:
         if len(filtered) > min_k:
             with self._msg_prefix_lock:
                 for k in range(len(filtered) - 1, min_k - 1, -1):
-                    if isinstance(filtered[k - 1], dict) and filtered[k - 1].get("role") == "tool":
+                    if (isinstance(filtered[k - 1], dict) and filtered[k - 1].get("role") == "tool") or (
+                        isinstance(filtered[k], dict) and filtered[k].get("role") == "tool"
+                    ):
                         continue
                     val = self._msg_prefix_cache.get(cum_hashes[k])
                     if val is not None:
@@ -11519,18 +11585,24 @@ class Service:
         )
 
         if hit_val is not None:
-            prefix_ids, _cut_char, cut_tok, prefix_tail_str = hit_val
+            prefix_ids, cut_char, cut_tok, prefix_tail_str = hit_val[:4]
+            prefix_hint = hit_val[4] if len(hit_val) >= 5 else None
             suffix = filtered[hit_k:]
             marked_suffix, _, suffix_changed = mark_think_literals(suffix, None, self.literals)
             dummy = {"role": "user", "content": "x"}
             if fast_v2:
                 dp_key = (id(self.template), extra_kw)
-                dummy_prefix = self._dummy_prefix_cache.pop(dp_key, None)
+                with self._msg_prefix_lock:
+                    dummy_prefix = self._dummy_prefix_cache.pop(dp_key, None)
+                    if dummy_prefix is not None:
+                        self._dummy_prefix_cache[dp_key] = dummy_prefix
                 if dummy_prefix is None:
                     dummy_prefix = self.template.render([dummy], tools=None, add_generation_prompt=False, **base_kw)
-                    if len(self._dummy_prefix_cache) >= 128:
-                        self._dummy_prefix_cache.pop(next(iter(self._dummy_prefix_cache)))
-                self._dummy_prefix_cache[dp_key] = dummy_prefix
+                    with self._msg_prefix_lock:
+                        self._dummy_prefix_cache.pop(dp_key, None)
+                        if len(self._dummy_prefix_cache) >= 128:
+                            self._dummy_prefix_cache.pop(next(iter(self._dummy_prefix_cache)))
+                        self._dummy_prefix_cache[dp_key] = dummy_prefix
             else:
                 dummy_prefix = self.template.render([dummy], tools=None, add_generation_prompt=False, **base_kw)
             hist_both = self.template.render([dummy] + marked_suffix, tools=None, add_generation_prompt=False, **base_kw)
@@ -11554,14 +11626,29 @@ class Service:
                         new_hist_ids = prefix_ids[:cut_tok] + delta_ids
                         new_cut_tok = cut_tok + d_n
                         new_tail = tail_in[d_c:]
+                        new_hint = None
+                        new_cut_char = cut_char + d_c
+                        if prefix_hint is not None and _fast_prompt_prep_enabled():
+                            p_str, p_plain, p_marks = prefix_hint
+                            new_h_str = p_str[:cut_char] + tail_in
+                            p_len = len(p_str)
+                            new_h_plain = tuple(p_plain) + tuple((s_i + p_len, e_i + p_len) for s_i, e_i in hist_plain)
+                            new_h_marks = tuple(
+                                m for m in p_marks if m[1] < cut_tok
+                            ) + tuple((cut_char + dm_c, cut_tok + dm_n) for dm_c, dm_n in delta_marks)
+                            new_hint = (new_h_str, new_h_plain, new_h_marks)
                         if can_store_end:
+                            cache_entry = (new_hist_ids, new_cut_char, new_cut_tok, new_tail, new_hint) if new_hint is not None else (new_hist_ids, d_c, new_cut_tok, new_tail)
                             with self._msg_prefix_lock:
-                                self._msg_prefix_cache[cum_hashes[len(filtered)]] = (new_hist_ids, d_c, new_cut_tok, new_tail)
+                                self._msg_prefix_cache[cum_hashes[len(filtered)]] = cache_entry
                                 self._msg_prefix_cache.move_to_end(cum_hashes[len(filtered)])
                                 while len(self._msg_prefix_cache) > 64:
                                     self._msg_prefix_cache.popitem(last=False)
                         gen_ids, _ = self.tok.encode_marked(new_tail + gen_tail, parse_special=True)
-                        return new_hist_ids[:new_cut_tok] + gen_ids
+                        out_ids = new_hist_ids[:new_cut_tok] + gen_ids
+                        if new_hint is not None and hasattr(self, "_prep_hint_tls"):
+                            self._prep_hint_tls.hint = (new_hint[0], new_hint[1], new_hint[2], len(out_ids))
+                        return out_ids
 
         if not can_store_end:
             return None
@@ -11581,8 +11668,10 @@ class Service:
             return None
         c_c, c_n = hist_marks[-1]
         tail_str = hist_str[c_c:]
+        h_marks_tup = tuple(hist_marks)
+        miss_entry = (hist_ids, c_c, c_n, tail_str, (hist_str, hist_plain, h_marks_tup)) if _fast_prompt_prep_enabled() else (hist_ids, c_c, c_n, tail_str)
         with self._msg_prefix_lock:
-            self._msg_prefix_cache[cum_hashes[len(filtered)]] = (hist_ids, c_c, c_n, tail_str)
+            self._msg_prefix_cache[cum_hashes[len(filtered)]] = miss_entry
             self._msg_prefix_cache.move_to_end(cum_hashes[len(filtered)])
             while len(self._msg_prefix_cache) > 64:
                 self._msg_prefix_cache.popitem(last=False)
@@ -11590,7 +11679,7 @@ class Service:
         gen_ids, _ = self.tok.encode_marked(tail_str + gen_tail, parse_special=True)
         out_ids = hist_ids[:c_n] + gen_ids
         if _fast_prompt_prep_enabled() and hasattr(self, "_prep_hint_tls"):
-            self._prep_hint_tls.hint = (hist_str, hist_plain, tuple(hist_marks), len(out_ids))
+            self._prep_hint_tls.hint = (hist_str, hist_plain, h_marks_tup, len(out_ids))
         return out_ids
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
@@ -13725,7 +13814,7 @@ def make_handler(svc: Service):
             else:
                 return
             self.send_header("Access-Control-Allow-Origin", allow)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS" if (_responses_store_on() or _cache_telemetry_on()) else "GET, POST, OPTIONS")
             # the headers the preflight asks for (SDKs add their own; "*" does not cover Authorization)
             asked = self.headers.get("Access-Control-Request-Headers")
             self.send_header("Access-Control-Allow-Headers",
@@ -13733,8 +13822,8 @@ def make_handler(svc: Service):
             if _cache_telemetry_on():
                 self.send_header(
                     "Access-Control-Expose-Headers",
-                    "X-Strata-Cache-Status, X-Strata-Cache-Tier, X-Strata-Cache-TTL-Seconds, "
-                    "X-Strata-Cache-Expires-At, X-Strata-Cache-Role, X-Cache, Server-Timing",
+                    "X-Strata-Cache-Status, X-Strata-Cache-Tier, X-Strata-Cache-Cached-Tokens, "
+                    "X-Strata-Cache-TTL-Seconds, X-Strata-Cache-Expires-At, X-Strata-Cache-Role, X-Cache, Server-Timing",
                 )
             self.send_header("Access-Control-Max-Age", "600")
 
@@ -14359,8 +14448,98 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif V1_V1_ALIASES.get(path, path).startswith("/v1/responses/"):
+                if self._authorized():
+                    self._responses_get(V1_V1_ALIASES.get(path, path))
             else:
                 self._json(404, {"error": {"message": "not found"}})
+
+        def do_DELETE(self):
+            if not self._authorized():
+                return
+            path = self.path.split("?")[0].rstrip("/")
+            path = V1_V1_ALIASES.get(path, path)
+            if path.startswith("/v1/") and self._foreign_page(body=False):
+                return
+            if path.startswith("/v1/responses/"):
+                resp_id = path[len("/v1/responses/"):]
+                if not resp_id or "/" in resp_id:
+                    self._json(404, responses_error_body("response not found", "invalid_request_error", code="not_found"))
+                    return
+                with svc._active_responses_lock:
+                    if resp_id in svc._active_responses:
+                        self._json(409, responses_error_body("cannot delete an in-progress response",
+                                                             "invalid_request_error", code="conflict"))
+                        return
+                lstore = getattr(svc, "lineage_store", None)
+                deleted = bool(lstore.delete_response(resp_id)) if (_responses_store_on() and lstore is not None) else False
+                if deleted:
+                    self._json(200, {"id": resp_id, "object": "response.deleted", "deleted": True})
+                else:
+                    self._json(404, responses_error_body("response not found", "invalid_request_error", code="not_found"))
+                return
+            self._json(404, {"error": {"message": "not found"}})
+
+        def _snapshot_active_response(self, asm) -> dict:
+            for _ in range(3):
+                try:
+                    return asm.snapshot()
+                except RuntimeError:
+                    time.sleep(0.001)
+            return dict(asm.response)
+
+        def _responses_get(self, path: str) -> None:
+            rest = path[len("/v1/responses/"):]
+            if not rest:
+                self._json(404, responses_error_body("response not found", "invalid_request_error", code="not_found"))
+                return
+            if rest.endswith("/input_items"):
+                resp_id = rest[:-len("/input_items")]
+                if not resp_id or "/" in resp_id:
+                    self._json(404, responses_error_body("response not found", "invalid_request_error", code="not_found"))
+                    return
+                with svc._active_responses_lock:
+                    active = svc._active_responses.get(resp_id)
+                if active is not None:
+                    _, _, act_msgs = active
+                    from serve.session_router import _messages_to_input_items
+                    items = _messages_to_input_items(act_msgs)
+                    self._json(200, {
+                        "object": "list",
+                        "data": items,
+                        "first_id": items[0]["id"] if items else None,
+                        "last_id": items[-1]["id"] if items else None,
+                        "has_more": False,
+                    })
+                    return
+                lstore = getattr(svc, "lineage_store", None)
+                items = lstore.get_response_input_items(resp_id) if (_responses_store_on() and lstore is not None) else None
+                if items is None:
+                    self._json(404, responses_error_body("response not found", "invalid_request_error", code="not_found"))
+                    return
+                self._json(200, {
+                    "object": "list",
+                    "data": items,
+                    "first_id": items[0]["id"] if items else None,
+                    "last_id": items[-1]["id"] if items else None,
+                    "has_more": False,
+                })
+                return
+            if "/" in rest:
+                self._json(404, responses_error_body("response not found", "invalid_request_error", code="not_found"))
+                return
+            with svc._active_responses_lock:
+                active = svc._active_responses.get(rest)
+            if active is not None:
+                _, asm, _ = active
+                self._json(200, self._snapshot_active_response(asm))
+                return
+            lstore = getattr(svc, "lineage_store", None)
+            obj = lstore.get_response_object(rest) if (_responses_store_on() and lstore is not None) else None
+            if obj is None:
+                self._json(404, responses_error_body("response not found", "invalid_request_error", code="not_found"))
+                return
+            self._json(200, obj)
 
         def do_POST(self):
             try:
@@ -14451,7 +14630,25 @@ def make_handler(svc: Service):
                 req = _json_loads_body(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
-                if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
+                if path.startswith("/v1/responses/"):
+                    if path.endswith("/cancel"):
+                        resp_id = path[len("/v1/responses/"):-len("/cancel")]
+                        if resp_id and "/" not in resp_id:
+                            with svc._active_responses_lock:
+                                active = svc._active_responses.get(resp_id)
+                            if active is not None:
+                                ev, asm, _ = active
+                                ev.set()
+                                snap = self._snapshot_active_response(asm)
+                                snap["status"] = "cancelled"
+                                self._json(200, snap)
+                                return
+                            lstore = getattr(svc, "lineage_store", None)
+                            stored = lstore.get_response_object(resp_id) if (_responses_store_on() and lstore is not None) else None
+                            if stored is not None:
+                                self._json(400, responses_error_body("cannot cancel a completed response",
+                                                                     "invalid_request_error", code="invalid_request_error"))
+                                return
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
                     return
@@ -14496,6 +14693,9 @@ def make_handler(svc: Service):
                         self._json(200, svc.vram(r, d))
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/cache/warm":
+                    self._cache_warm(req)
                     return
                 if path in ("/v1/session/warmup", "/v1/session/prefetch"):
                     session_id = (req.get("session_id") or 
@@ -15393,6 +15593,232 @@ def make_handler(svc: Service):
             except OSError:
                 self._note(outcome="disconnected")
 
+        def _cache_warm(self, req: dict) -> None:
+            """POST /v1/cache/warm: unified session/NVMe touch OR cold prefix prefill warming."""
+            has_prompt = any(req.get(k) not in (None, "", []) for k in ("messages", "system", "input"))
+            sid = (
+                req.get("session_id")
+                or req.get("prompt_cache_key")
+                or req.get("lease_id")
+                or self.headers.get("X-Session-ID")
+                or self.headers.get("session_id")
+                or ""
+            )
+            sid = str(sid).strip()
+
+            # Mode 1: Touch-only (existing VRAM lease or NVMe async prefetch; no GPU slot needed).
+            if not has_prompt:
+                if not sid:
+                    self._json(400, {"error": {"type": "invalid_request_error",
+                                               "message": "provide messages, input, system, or session_id/prompt_cache_key"}})
+                    return
+                touch_req = dict(req)
+                if req.get("ttl") is not None:
+                    _, parsed_ttl = _parse_cache_ttl(req.get("ttl"))
+                    if parsed_ttl is not None:
+                        touch_req["ttl"] = parsed_ttl
+                res = svc.warmup_session(sid, touch_req)
+                w_status = "hit" if res.get("state") == "vram_resident" else ("warm" if res.get("warmed") else "cold")
+                w_tier = "vram" if res.get("state") == "vram_resident" else ("nvme" if res.get("state") == "nvme_cached" else "none")
+                w_ttl = int(round(float(res.get("expires_in") or 0)))
+                w_held = int(res.get("held_tokens") or 0)
+                w_exp = int(time.time()) + w_ttl if w_ttl > 0 else 0
+                hdrs = _build_cache_headers({
+                    "status": w_status,
+                    "tier": w_tier,
+                    "cached_tokens": w_held if res.get("warmed") else 0,
+                    "ttl_seconds": w_ttl,
+                    "expires_at": w_exp,
+                })
+                body = {
+                    "object": "cache.warm",
+                    "status": "warmed" if res.get("warmed") else "not_cached",
+                    "cache_status": w_status,
+                    "tier": w_tier,
+                    "session_id": sid,
+                    "cached_tokens": w_held if res.get("warmed") else 0,
+                    "ttl_seconds": w_ttl,
+                    "expires_at": w_exp,
+                    **{k: v for k, v in res.items() if k not in ("status", "session_id")},
+                }
+                self._json(200, body, headers=hdrs)
+                return
+
+            # Mode 2: Prefix/system-prompt prefill warm (counts under reserve_inference).
+            check_model = getattr(svc, "check_model", None)
+            if callable(check_model):
+                model_err = check_model(req)
+                if model_err is not None:
+                    self._json(404, {"error": model_err})
+                    return
+            reserved_warm = svc.reserve_inference()
+            if reserved_warm is None:
+                self._json(503, {"error": {"type": "server_error", "code": "server_draining",
+                                           "message": "this instance is draining; retry against the next instance"}},
+                           retry_after=1)
+                return
+            if not reserved_warm:
+                self._json(429, {"error": {"type": "rate_limit_error", "code": "admission_full",
+                                           "message": "the inference admission limit is full; retry later"}},
+                           retry_after=1)
+                return
+
+            cancel = threading.Event()
+            warm_guard = None
+            try:
+                api = str(req.get("api") or "").strip().lower()
+                if not api:
+                    if req.get("input") is not None and req.get("messages") is None:
+                        api = "responses"
+                    elif req.get("system") is not None or _has_anthropic_cache_control(req):
+                        api = "anthropic"
+                    else:
+                        api = "openai"
+                if api not in ("openai", "anthropic", "responses"):
+                    raise ValueError(f"unsupported api for /v1/cache/warm: {api!r}")
+
+                warm_req = dict(req)
+                if req.get("ttl") is not None:
+                    lbl, sec = _parse_cache_ttl(req.get("ttl"))
+                    if sec is not None:
+                        pco = dict(warm_req.get("prompt_cache_options") or {}) if isinstance(warm_req.get("prompt_cache_options"), dict) else {}
+                        pco.setdefault("ttl", lbl or int(sec))
+                        warm_req["prompt_cache_options"] = pco
+                if sid:
+                    warm_req.setdefault("prompt_cache_key", sid)
+                    warm_req["_session_id"] = sid
+                warm_req["strata_checkpoint"] = True
+                warm_req["_prio"] = "background"
+
+                if api == "anthropic":
+                    messages, tools, kw = anthropic_to_messages(warm_req, svc.anthropic_think_unasked)
+                elif api == "responses":
+                    responses_api.check_request(warm_req)
+                    messages = responses_api.input_messages(warm_req)
+                    tools, _, _ = responses_api.request_tools(warm_req)
+                    kw = responses_api.template_kwargs(warm_req, {"reasoning_effort": svc.effort_default()})
+                else:
+                    raw_msgs = warm_req.get("messages")
+                    messages = list(raw_msgs) if isinstance(raw_msgs, list) else []
+                    sys_val = warm_req.get("system")
+                    if sys_val not in (None, "") and not (messages and isinstance(messages[0], dict) and messages[0].get("role") in ("system", "developer")):
+                        sys_txt = sys_val if isinstance(sys_val, str) else "\n".join(
+                            str(b.get("text", "")) for b in sys_val if isinstance(b, dict) and b.get("type") == "text"
+                        ) if isinstance(sys_val, list) else str(sys_val)
+                        if sys_txt:
+                            messages.insert(0, {"role": "system", "content": sys_txt})
+                    if not messages:
+                        raise ValueError("messages is required for openai cache warm")
+                    tools = warm_req.get("tools") if isinstance(warm_req.get("tools"), list) else None
+                    kw = {}
+                    eff_def = svc.effort_default()
+                    if eff_def is not None:
+                        kw["reasoning_effort"] = eff_def
+                    if "enable_thinking" in warm_req:
+                        kw["enable_thinking"] = bool(warm_req["enable_thinking"])
+
+                self._no_local_images(messages)
+                svc.load()
+                svc.validate_loop_request(warm_req)
+                eff_tools = _canonicalize_tools(tools) if (tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0")) else tools
+                setattr(cancel, "_strata_api_kind", api)
+                if sid:
+                    setattr(cancel, "_strata_session_id", sid)
+                use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
+                              or _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"))
+                sres = None
+                if use_router:
+                    sres = _resolve_and_acquire_session(
+                        svc, self.headers, warm_req, api,
+                        messages=messages, tools=eff_tools, kwargs=kw,
+                        lineage_store=getattr(svc, "lineage_store", None),
+                        allow_hash_v2=False,
+                    )
+                    if sres.session_id:
+                        sid = sres.session_id
+                        setattr(cancel, "_strata_session_id", sres.session_id)
+                        setattr(cancel, "_strata_nvme_key", sres.session_key)
+                        setattr(cancel, "_strata_expected_seq", sres.expected_seq)
+                        setattr(cancel, "_strata_expected_crc32", sres.expected_crc32)
+                        setattr(cancel, "_strata_is_turn1", bool(sres.is_turn1))
+
+                self._watch_client(cancel)
+                warm_guard = svc.begin_admission_prep(cancel)
+                with svc.admit_preparing(cancel):
+                    ids, thinking, max_new = svc.prepare(messages, eff_tools, kw, 1, force=None, req=warm_req, cancel=cancel)
+                if sid:
+                    _snapshot_pre_cache_state(svc, sid, cancel, session_key=(sres.session_key if sres is not None else ""))
+
+                base_key = ""
+                _prep_hint = svc.pop_prepared_hint(len(ids)) if (_fast_prompt_prep_enabled() and hasattr(svc, "pop_prepared_hint")) else None
+                if _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0") or _nvme_env_flag("STRATA_MERKLE_CACHE", "0"):
+                    binfo = _extract_base_prefix(svc, warm_req, messages, eff_tools, kw, ids, api, prepared_hint=_prep_hint)
+                    if binfo is not None:
+                        base_key = binfo.base_key
+                        setattr(cancel, "_strata_base_key", binfo.base_key)
+                        setattr(cancel, "_strata_base_len", binfo.root_len)
+                        setattr(cancel, "_strata_base_hash64", binfo.root_hash64)
+                        setattr(cancel, "_strata_base_crc32", binfo.root_crc32)
+                        if binfo.merkle_hashes:
+                            setattr(cancel, "_strata_merkle_hashes", binfo.merkle_hashes)
+                        if binfo.semantic_roots:
+                            setattr(cancel, "_strata_merkle_roots", binfo.semantic_roots)
+
+                done = None
+                t0 = time.perf_counter()
+                try:
+                    for kind, x in svc.run(ids, thinking, eff_tools, max_new, warm_req, cancel, None):
+                        if kind == "done":
+                            done = x
+                finally:
+                    warm_guard.release()
+                    warm_guard = None
+                wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                reused = int((done or {}).get("reused") or getattr(cancel, "_strata_stream_reused", 0) or 0)
+                timings = (done or {}).get("timings") or getattr(cancel, "_strata_last_timings", None) or {}
+                prompt_ms = round(float(timings.get("prompt_ms") if isinstance(timings, dict) and timings.get("prompt_ms") is not None else wall_ms), 2)
+                lease = None
+                if sid:
+                    try:
+                        lease = maybe_acquire_session_lease(svc, sid, cancel, "stop", bool(eff_tools), req=warm_req, api=api)
+                    except Exception:
+                        logger.warning("_cache_warm maybe_acquire_session_lease failed", exc_info=True)
+                ci = _build_cache_telemetry(svc, warm_req, cancel, len(ids), reused, timings=timings, api=api, pre_stream=False)
+                sc = ci["strata_cache"]
+                _refresh_strata_cache_from_lease(sc, lease)
+                hdrs = _build_cache_headers(sc, _timings_for_headers(timings, cancel))
+                body = {
+                    "object": "cache.warm",
+                    "status": "warmed",
+                    "cache_status": sc["status"],
+                    "tier": sc["tier"],
+                    "prompt_tokens": len(ids),
+                    "cached_tokens": reused,
+                    "cache_write_tokens": ci["cache_write_tokens"],
+                    "session_id": sid,
+                    "base_key": base_key,
+                    "ttl_seconds": sc["ttl_seconds"],
+                    "expires_at": sc["expires_at"],
+                    "prefill_ms": prompt_ms,
+                }
+                self._json(200, body, headers=hdrs)
+            except (ResponsesError, ContextOverflow) as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            except ModelBusy as e:
+                self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+            except QueueWaitExpired as e:
+                self._json(429, {"error": {"type": "rate_limit_error", "code": "queue_wait_timeout", "message": str(e)}}, retry_after=1)
+            except (GpuBusy, EngineStarting, EngineStuck, EngineDied, EngineNonFinite) as e:
+                ra = getattr(e, "retry_after", None)
+                self._json(503, {"error": {"type": "server_error", "message": str(e)}},
+                           headers={"Retry-After": int(ra)} if ra else None)
+            finally:
+                if warm_guard is not None:
+                    warm_guard.release()
+                svc.release_inference()
+
         def _responses(self, req):
             """#451: POST /v1/responses - OpenAI's Responses API, stateless (serve/responses.py), on the chat path.
             Errors use the Responses format; once the stream has started they arrive as a response.failed event."""
@@ -15419,6 +15845,11 @@ def make_handler(svc: Service):
                     ra = getattr(e, "retry_after", None)         # #1997: as chat and messages (only GpuBusy carries one)
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"),
                                       headers={"Retry-After": int(ra)} if ra else None)
+                resp_id = str(asm.response.get("id") or "")
+                resp_msgs = list(getattr(cancel, "_strata_resp_messages", None) or [])
+                if resp_id:
+                    with svc._active_responses_lock:
+                        svc._active_responses[resp_id] = (cancel, asm, resp_msgs)
 
                 def check(text, finish):
                     return validated_json(text, validator, finish)
@@ -15462,6 +15893,22 @@ def make_handler(svc: Service):
                                 lease = maybe_acquire_session_lease(svc, fallback_sid, cancel, fr, has_t, req=req, api="responses")
                             except Exception:
                                 logger.warning("_responses maybe_acquire_session_lease failed", exc_info=True)
+                        if _responses_store_on() and isinstance(resp_obj, dict) and resp_obj.get("store") is True and resp_obj.get("status") in ("completed", "incomplete"):
+                            lstore = getattr(svc, "lineage_store", None)
+                            if lstore is not None:
+                                try:
+                                    lstore.put_response(
+                                        str(resp_obj.get("id") or ""),
+                                        f"resp:{resp_obj.get('id')}",
+                                        fallback_sid or f"resp-{str(resp_obj.get('id') or '')[:16]}",
+                                        len(ids) + len(getattr(cancel, "_strata_generated_ids", ()) or ()),
+                                        messages=resp_msgs,
+                                        endpoint="responses",
+                                        store_messages=True,
+                                        response_obj=resp_obj,
+                                    )
+                                except Exception:
+                                    logger.warning("_responses store put_response failed", exc_info=True)
                         return lease
                     r_sres, r_msgs, r_tools, r_kw = rctx
                     eff_sid = r_sres.session_id or (str(getattr(cancel, "_strata_session_id", "") or "") if _cache_telemetry_on() else "")
@@ -15505,6 +15952,7 @@ def make_handler(svc: Service):
                                 lineage_store=getattr(svc, "lineage_store", None),
                                 reaper=getattr(svc, "nvme_reaper", None),
                                 cache_role=getattr(cancel, "_strata_cache_role", "session"),
+                                response_obj=(resp_obj if (_responses_store_on() and resp_obj.get("store") is True) else None),
                             )
                         except Exception:
                             logger.warning("_responses _record_turn_lineage failed", exc_info=True)
@@ -15533,6 +15981,9 @@ def make_handler(svc: Service):
                     except ValueError as e:                      # the engine's ERR line
                         return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
                     lease = _finish_resp_lease(result)
+                    if resp_id:
+                        with svc._active_responses_lock:
+                            svc._active_responses.pop(resp_id, None)
                     resp_headers = None
                     if _cache_telemetry_on() and isinstance(result.get("strata_cache"), dict):
                         _refresh_strata_cache_from_lease(result["strata_cache"], lease)
@@ -15697,8 +16148,15 @@ def make_handler(svc: Service):
                     _release_prep_guard(cancel)
                     if final_resp_obj is not None:
                         _finish_resp_lease(final_resp_obj)
+                    if resp_id:
+                        with svc._active_responses_lock:
+                            svc._active_responses.pop(resp_id, None)
             finally:
                 _release_prep_guard(cancel)
+                _rid_cleanup = locals().get("resp_id", "")
+                if _rid_cleanup:
+                    with svc._active_responses_lock:
+                        svc._active_responses.pop(_rid_cleanup, None)
 
         def _responses_failed(self, asm, message, code, send):
             e = asm.failed(message, code)
@@ -15734,7 +16192,8 @@ def make_handler(svc: Service):
                     if _parse_cache_control_options(req, api="responses").get("mode") == "bypass":
                         setattr(cancel, "_strata_cache_bypass", True)
             use_router = (_nvme_env_flag("STRATA_UNIFIED_SESSION_LEASE", "0") or _nvme_env_flag("STRATA_SESSION_HASH_V2", "0")
-                          or _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0"))
+                          or _nvme_env_flag("STRATA_NVME_PERSIST", "0") or _nvme_env_flag("STRATA_BASE_PREFIX_CLONE", "0")
+                          or _responses_store_on())
             if tools and _nvme_env_flag("STRATA_CANONICAL_TOOLS", "0"):
                 tools = _canonicalize_tools(tools)
                 if cancel is not None and tools is not None:
@@ -15932,6 +16391,8 @@ def make_handler(svc: Service):
                             setattr(cancel, "_strata_tail_anchor_len", int(binfo.tail_anchor_len))
                 asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                               "reasoning.encrypted_content" in include, validator is not None)
+                if cancel is not None:
+                    setattr(cancel, "_strata_resp_messages", list(messages))
                 if cancel is not None and sres is not None:
                     setattr(cancel, "_strata_resp_ctx", (sres, messages, shown, kw))
             except BaseException:

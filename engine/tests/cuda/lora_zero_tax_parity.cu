@@ -441,6 +441,204 @@ void test_static_merge_q8(const std::filesystem::path& tmp_root) {
         std::printf("  CLI lazy-before-prepare static Q8 merge PASS (NMSE=%.3e + boot_crc PASS)\n", cli_es.nmse);
     }
 
+    // Test 1D: Pure BF16 static merge (ssm_alpha / ssm_beta / ffn_gate_inp, r=8 alpha=16) -> 0 online hooks, SQNR >= 55 dB!
+    {
+        const int bf_in = 2048, bf_out = 32, bf_r = 8;
+        const int odd_in = 264, odd_out = 37;
+        const float bf_alpha = 16.0f;
+        const float bf_eff = bf_alpha / (float) bf_r;  // 2.0f (exact jamesarslan profile)
+        // Scale A, B so ||D||/||W|| ~ 0.005 (matching measured ssm_alpha/ssm_beta delta ratio)
+        const auto a_al = rand_vec((size_t) bf_r * bf_in, rng, 0.025f);
+        const auto b_al = rand_vec((size_t) bf_out * bf_r, rng, 0.025f);
+        const auto a_bt = rand_vec((size_t) bf_r * bf_in, rng, 0.025f);
+        const auto b_bt = rand_vec((size_t) bf_out * bf_r, rng, 0.025f);
+        const auto a_mg = rand_vec((size_t) bf_r * odd_in, rng, 0.025f);
+        const auto b_mg = rand_vec((size_t) odd_out * bf_r, rng, 0.025f);
+
+        const auto dir_bf = tmp_root / "lora_static_bf16";
+        write_safetensors_dir(dir_bf, bf_r, bf_alpha, {
+            {"base_model.model.model.layers.0.linear_attn.in_proj_a.lora_A.weight", {bf_r, bf_in}, a_al},
+            {"base_model.model.model.layers.0.linear_attn.in_proj_a.lora_B.weight", {bf_out, bf_r}, b_al},
+            {"base_model.model.model.layers.0.linear_attn.in_proj_b.lora_A.weight", {bf_r, bf_in}, a_bt},
+            {"base_model.model.model.layers.0.linear_attn.in_proj_b.lora_B.weight", {bf_out, bf_r}, b_bt},
+            {"base_model.model.model.layers.0.mlp.gate.lora_A.weight",              {bf_r, odd_in}, a_mg},
+            {"base_model.model.model.layers.0.mlp.gate.lora_B.weight",              {odd_out, bf_r}, b_mg},
+        });
+
+        auto make_bf16 = [&](size_t n, std::vector<uint16_t>& h_u16, std::vector<float>& h_f32) {
+            const auto raw = rand_vec(n, rng, 0.5f);
+            h_u16.resize(n);
+            h_f32.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                h_u16[i] = strata::kernels::bf16_from_f32(raw[i]);
+                h_f32[i] = strata::kernels::f32_from_bf16(h_u16[i]);
+            }
+        };
+        std::vector<uint16_t> h_al_bf16, h_bt_bf16, h_mg_bf16;
+        std::vector<float> h_al_f32, h_bt_f32, h_mg_f32;
+        make_bf16((size_t) bf_out * bf_in, h_al_bf16, h_al_f32);
+        make_bf16((size_t) bf_out * bf_in, h_bt_bf16, h_bt_f32);
+        make_bf16((size_t) odd_out * odd_in, h_mg_bf16, h_mg_f32);
+
+        void *d_al = nullptr, *d_bt = nullptr, *d_mg = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_al, h_al_bf16.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_bt, h_bt_bf16.size() * 2));
+        CHECK_CUDA(cudaMalloc(&d_mg, h_mg_bf16.size() * 2));
+        CHECK_CUDA(cudaMemcpy(d_al, h_al_bf16.data(), h_al_bf16.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_bt, h_bt_bf16.data(), h_bt_bf16.size() * 2, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_mg, h_mg_bf16.data(), h_mg_bf16.size() * 2, cudaMemcpyHostToDevice));
+
+        strata::core::boot_crc_clear_all();
+        strata::core::boot_crc_record(cur_dev, "wt", "blk.0.ssm_alpha.weight", d_al, h_al_bf16.size() * 2, h_al_bf16.data());
+        strata::core::boot_crc_record(cur_dev, "wt", "blk.0.ssm_beta.weight",  d_bt, h_bt_bf16.size() * 2, h_bt_bf16.data());
+        strata::core::boot_crc_record(cur_dev, "wt", "blk.0.ffn_gate_inp.weight", d_mg, h_mg_bf16.size() * 2, h_mg_bf16.data());
+
+        setenv("STRATA_LORA_STATIC_MERGE_Q8", "1", 1);
+        setenv("STRATA_LORA_FAST_BF16", "1", 1);
+        CHECK(strata::kernels::loop_lora_load(dir_bf.string(), geo, sum, err), ("bf16 load failed: " + err).c_str());
+
+        std::vector<strata::kernels::LoraWeightTargetDesc> bdescs(3);
+        bdescs[0] = {0, strata::kernels::LoopTarget::kGdnA,    nullptr, h_al_bf16.size() * 2, d_al, d_al, bf_in, bf_out};
+        bdescs[1] = {0, strata::kernels::LoopTarget::kGdnB,    nullptr, h_bt_bf16.size() * 2, d_bt, d_bt, bf_in, bf_out};
+        bdescs[2] = {0, strata::kernels::LoopTarget::kMoeGate, nullptr, h_mg_bf16.size() * 2, d_mg, d_mg, odd_in, odd_out};
+        CHECK(strata::kernels::loop_lora_prepare_stage(0, 1, bdescs.data(), bdescs.size(), err),
+              ("pure-BF16 prepare_stage failed: " + err).c_str());
+
+        // All 3/3 hooks merged -> 0 online hooks!
+        CHECK(!strata::kernels::loop_adapter().has_lora(0, 0, strata::kernels::LoopTarget::kGdnA), "kGdnA should be merged");
+        CHECK(!strata::kernels::loop_adapter().has_lora(0, 0, strata::kernels::LoopTarget::kGdnB), "kGdnB should be merged");
+        CHECK(!strata::kernels::loop_adapter().has_lora(0, 0, strata::kernels::LoopTarget::kMoeGate), "kMoeGate should be merged");
+        CHECK(!strata::kernels::loop_lora_stage_has_online_hooks(0, 1), "stage [0,1) should have 0 online hooks");
+        CHECK(!strata::kernels::loop_lora_any_online_hooks(), "no online hooks should remain");
+
+        std::string bf_crc_err;
+        CHECK(strata::core::boot_weight_crc_verify_all(bf_crc_err),
+              ("pure-BF16 post-merge boot_crc failed: " + bf_crc_err).c_str());
+        flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_al), 19, 0x04);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK(!strata::core::boot_weight_crc_verify_all(bf_crc_err), "pure-BF16 1-bit flip was not caught!");
+        flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_al), 19, 0x04);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK(strata::core::boot_weight_crc_verify_all(bf_crc_err), "pure-BF16 boot_crc should pass after restore");
+
+        std::vector<uint16_t> al_m1(h_al_bf16.size()), mg_m1(h_mg_bf16.size());
+        CHECK_CUDA(cudaMemcpy(al_m1.data(), d_al, al_m1.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(mg_m1.data(), d_mg, mg_m1.size() * 2, cudaMemcpyDeviceToHost));
+
+        // Idempotency check
+        CHECK(strata::kernels::loop_lora_prepare_stage(0, 1, bdescs.data(), bdescs.size(), err), "repeat BF16 prepare failed");
+        std::vector<uint16_t> al_m2(h_al_bf16.size());
+        CHECK_CUDA(cudaMemcpy(al_m2.data(), d_al, al_m2.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK(al_m1 == al_m2, "pure-BF16 repeat prepare mutated weights!");
+
+        auto check_bf16_sqnr = [&](const char* label, const std::vector<float>& w0, const std::vector<float>& a,
+                                   const std::vector<float>& b, const std::vector<uint16_t>& got_u16,
+                                   int in_d, int out_d) {
+            std::vector<float> ref((size_t) out_d * (size_t) in_d), got(got_u16.size());
+            for (size_t i = 0; i < got_u16.size(); ++i) got[i] = strata::kernels::f32_from_bf16(got_u16[i]);
+            for (int o = 0; o < out_d; ++o) {
+                for (int k = 0; k < in_d; ++k) {
+                    double d = 0.0;
+                    for (int r = 0; r < bf_r; ++r) {
+                        d += (double) b[(size_t) o * bf_r + r] * (double) bf_eff * (double) a[(size_t) r * in_d + k];
+                    }
+                    ref[(size_t) o * in_d + k] = (float) ((double) w0[(size_t) o * in_d + k] + d);
+                }
+            }
+            const auto es = compare_vecs(ref, got, out_d, in_d, in_d);
+            const double sqnr = -10.0 * std::log10(es.nmse + 1e-30);
+            std::printf("  Pure-BF16 merge %-10s: NMSE=%.3e (SQNR=%.1f dB) max_abs=%.3e\n", label, es.nmse, sqnr, es.max_abs);
+            CHECK(sqnr >= 55.0, "Pure-BF16 static merge SQNR < 55 dB!");
+        };
+        check_bf16_sqnr("ssm_alpha", h_al_f32, a_al, b_al, al_m1, bf_in, bf_out);
+        check_bf16_sqnr("moe_gate",  h_mg_f32, a_mg, b_mg, mg_m1, odd_in, odd_out);
+
+        strata::core::boot_crc_clear_all();
+        CHECK_CUDA(cudaFree(d_al));
+        CHECK_CUDA(cudaFree(d_bt));
+        CHECK_CUDA(cudaFree(d_mg));
+        strata::kernels::loop_adapter_free();
+    }
+
+    // Test 1E: Separate packed Q8_0 dual-update (STRATA_Q8_PACKED=1: d_sep_q8 != d_sep_pk) + boot_crc!
+    {
+        const int s_in = 2048, s_out = 2048, s_r = 8;
+        const float s_alpha = 16.0f, s_eff = 2.0f;
+        const auto a_s = rand_vec((size_t) s_r * s_in, rng, 0.04f);
+        const auto b_s = rand_vec((size_t) s_out * s_r, rng, 0.04f);
+        const auto dir_sp = tmp_root / "lora_sep_packed";
+        write_safetensors_dir(dir_sp, s_r, s_alpha, {
+            {"base_model.model.model.layers.0.mlp.shared_expert.down_proj.lora_A.weight", {s_r, s_in}, a_s},
+            {"base_model.model.model.layers.0.mlp.shared_expert.down_proj.lora_B.weight", {s_out, s_r}, b_s},
+        });
+        const auto w_f32 = rand_vec((size_t) s_out * s_in, rng, 0.5f);
+        const auto w_q8_orig = quantize_q8_0_cpu(w_f32);
+        std::vector<uint8_t> w_pk_orig(w_q8_orig.size());
+        strata::kernels::native_q8_0_pack_host(w_q8_orig.data(), w_pk_orig.data(), s_in, s_out);
+
+        void *d_sep_q8 = nullptr, *d_sep_pk = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_sep_q8, w_q8_orig.size()));
+        CHECK_CUDA(cudaMalloc(&d_sep_pk, w_pk_orig.size()));
+        CHECK_CUDA(cudaMemcpy(d_sep_q8, w_q8_orig.data(), w_q8_orig.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_sep_pk, w_pk_orig.data(), w_pk_orig.size(), cudaMemcpyHostToDevice));
+        strata::kernels::native_q8_0_packed_register(d_sep_q8, d_sep_pk, s_in, s_out);
+
+        strata::core::boot_crc_clear_all();
+        strata::core::boot_crc_record(cur_dev, "dense", "blk.0.ffn_down_shexp.weight", d_sep_q8, w_q8_orig.size(), w_q8_orig.data());
+        strata::core::boot_crc_record(cur_dev, "dense", "blk.0.ffn_down_shexp.weight#pk", d_sep_pk, w_pk_orig.size(), w_pk_orig.data());
+
+        setenv("STRATA_LORA_STATIC_MERGE_Q8", "1", 1);
+        setenv("STRATA_LORA_FAST_BF16", "1", 1);
+        CHECK(strata::kernels::loop_lora_load(dir_sp.string(), geo, sum, err), ("sep-packed load failed: " + err).c_str());
+        strata::kernels::LoraWeightTargetDesc d_sp{0, strata::kernels::LoopTarget::kShDown, d_sep_q8, w_q8_orig.size(), nullptr, nullptr, s_in, s_out};
+        CHECK(strata::kernels::loop_lora_prepare_stage(0, 1, &d_sp, 1, err), ("sep-packed prepare failed: " + err).c_str());
+
+        CHECK(!strata::kernels::loop_adapter().has_lora(0, 0, strata::kernels::LoopTarget::kShDown),
+              "separate packed Q8_0 hook should be merged and cleared!");
+        CHECK(!strata::kernels::loop_lora_stage_has_online_hooks(0, 1), "sep-packed stage should have 0 online hooks");
+
+        std::string sp_crc_err;
+        CHECK(strata::core::boot_weight_crc_verify_all(sp_crc_err),
+              ("sep-packed boot_crc failed: " + sp_crc_err).c_str());
+        // Verify 1-bit flip on separate packed copy fails closed!
+        flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_sep_pk), w_pk_orig.size() - 5, 0x20);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK(!strata::core::boot_weight_crc_verify_all(sp_crc_err), "sep-packed 1-bit flip was not caught!");
+        flip_vram_bit_kernel<<<1, 1>>>(static_cast<uint8_t*>(d_sep_pk), w_pk_orig.size() - 5, 0x20);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK(strata::core::boot_weight_crc_verify_all(sp_crc_err), "sep-packed boot_crc should pass after restore");
+
+        // Verify GGUF buffer and packed qs/d planes are BITWISE identical!
+        std::vector<uint8_t> h_q8_after(w_q8_orig.size()), h_pk_after(w_pk_orig.size()), h_repacked(w_pk_orig.size());
+        CHECK_CUDA(cudaMemcpy(h_q8_after.data(), d_sep_q8, h_q8_after.size(), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_pk_after.data(), d_sep_pk, h_pk_after.size(), cudaMemcpyDeviceToHost));
+        strata::kernels::native_q8_0_pack_host(h_q8_after.data(), h_repacked.data(), s_in, s_out);
+        CHECK(h_pk_after == h_repacked, "separate packed Q8_0 dual-update drifted from GGUF blocks!");
+
+        const auto w_deq0 = dequantize_q8_0_cpu(w_q8_orig);
+        const auto w_got = dequantize_q8_0_cpu(h_q8_after);
+        std::vector<float> ref(w_deq0.size());
+        for (int o = 0; o < s_out; ++o) {
+            for (int k = 0; k < s_in; ++k) {
+                double d = 0.0;
+                for (int r = 0; r < s_r; ++r) {
+                    d += (double) b_s[(size_t) o * s_r + r] * (double) s_eff * (double) a_s[(size_t) r * s_in + k];
+                }
+                ref[(size_t) o * s_in + k] = (float) ((double) w_deq0[(size_t) o * s_in + k] + d);
+            }
+        }
+        const auto es_sp = compare_vecs(ref, w_got, s_out, s_in, s_in);
+        const double sqnr_sp = -10.0 * std::log10(es_sp.nmse + 1e-30);
+        std::printf("  Separate packed Q8_0 dual-update PASS (bitwise GGUF==packed, SQNR=%.1f dB, boot_crc PASS)\n", sqnr_sp);
+        CHECK(sqnr_sp >= 42.0, "separate packed Q8_0 merge SQNR < 42 dB!");
+
+        strata::kernels::native_q8_0_packed_unregister(d_sep_q8);
+        strata::core::boot_crc_clear_all();
+        CHECK_CUDA(cudaFree(d_sep_q8));
+        CHECK_CUDA(cudaFree(d_sep_pk));
+        strata::kernels::loop_adapter_free();
+    }
+
     std::printf("  [PASS TEST 1]\n");
 }
 
@@ -873,6 +1071,227 @@ void test_split_same_two_stages(const std::filesystem::path& tmp_root) {
     std::printf("  [PASS TEST 4]\n");
 }
 
+void test_fast_r8_and_r16_online_bf16(const std::filesystem::path& tmp_root) {
+    std::printf("[TEST 5] Fast r=8 & r=16 online BF16 (M={1,3,4,7,8,9,13,16,17,33,48,64,65,256,257,273}) + BF16 act + Pairs + Graphs...\n");
+    std::mt19937 rng(9001);
+    const int in_dim = 512;
+    const int out_qkv = 1024;
+    const int out_z = 512;
+    const int out_odd = 197;
+    const int x_ld = in_dim + 16;
+    const int y_qkv_ld = out_qkv + 8;
+    const int y_z_ld = out_z + 8;
+    const int y_odd_ld = out_odd + 11;
+    const int M_list[] = {1, 3, 4, 7, 8, 9, 13, 16, 17, 33, 48, 64, 65, 256, 257, 273};
+    const int max_m = 273;
+
+    cudaStream_t stream = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&stream));
+
+    float *d_x = nullptr, *d_yqkv = nullptr, *d_yz = nullptr, *d_yodd = nullptr;
+    uint16_t *d_xf16 = nullptr, *d_xbf16 = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_x, (size_t) max_m * x_ld * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_xf16, (size_t) max_m * x_ld * sizeof(uint16_t)));
+    CHECK_CUDA(cudaMalloc(&d_xbf16, (size_t) max_m * x_ld * sizeof(uint16_t)));
+    CHECK_CUDA(cudaMalloc(&d_yqkv, (size_t) max_m * y_qkv_ld * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_yz, (size_t) max_m * y_z_ld * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_yodd, (size_t) max_m * y_odd_ld * sizeof(float)));
+
+    for (int rank : {8, 16}) {
+        const float alpha = (float) (2 * rank);
+        const float eff_scale = 2.0f;
+        const auto a_qkv = rand_vec((size_t) rank * in_dim, rng, 0.08f);
+        const auto b_qkv = rand_vec((size_t) out_qkv * rank, rng, 0.08f);
+        const auto a_z   = rand_vec((size_t) rank * in_dim, rng, 0.08f);
+        const auto b_z   = rand_vec((size_t) out_z * rank, rng, 0.08f);
+        const auto a_out = rand_vec((size_t) rank * in_dim, rng, 0.08f);
+        const auto b_out = rand_vec((size_t) out_odd * rank, rng, 0.08f);
+
+        const auto dir = tmp_root / ("lora_fast_r" + std::to_string(rank));
+        write_safetensors_dir(dir, rank, alpha, {
+            {"base_model.model.model.layers.0.linear_attn.in_proj_qkv.lora_A.weight", {rank, in_dim}, a_qkv},
+            {"base_model.model.model.layers.0.linear_attn.in_proj_qkv.lora_B.weight", {out_qkv, rank}, b_qkv},
+            {"base_model.model.model.layers.0.linear_attn.in_proj_z.lora_A.weight",   {rank, in_dim}, a_z},
+            {"base_model.model.model.layers.0.linear_attn.in_proj_z.lora_B.weight",   {out_z, rank}, b_z},
+            {"base_model.model.model.layers.0.linear_attn.out_proj.lora_A.weight",    {rank, in_dim}, a_out},
+            {"base_model.model.model.layers.0.linear_attn.out_proj.lora_B.weight",    {out_odd, rank}, b_out},
+        });
+
+        setenv("STRATA_LORA_STATIC_MERGE_Q8", "0", 1);
+        setenv("STRATA_LORA_FAST_BF16", "1", 1);
+        strata::kernels::LoraGeometrySpec geo;
+        geo.n_layers = 2; geo.n_embd = in_dim; geo.hc = 4; geo.validate_geometry = false;
+        std::string sum, err;
+        CHECK(strata::kernels::loop_lora_load(dir.string(), geo, sum, err), ("r8/r16 load failed: " + err).c_str());
+        CHECK(strata::kernels::loop_lora_prepare_stage(0, 1, nullptr, 0, err), ("r8/r16 prepare failed: " + err).c_str());
+
+        double w_f32 = 0.0, w_f16 = 0.0, w_bf16 = 0.0, w_pair = 0.0, w_pair_f16 = 0.0, w_split = 0.0;
+        for (int M : M_list) {
+            const auto h_x = rand_vec((size_t) M * x_ld, rng, 1.0f);
+            std::vector<uint16_t> h_xf16(h_x.size()), h_xbf16(h_x.size());
+            std::vector<float> h_xf16_f32(h_x.size()), h_xbf16_f32(h_x.size());
+            for (size_t i = 0; i < h_x.size(); ++i) {
+                h_xf16[i] = strata::kernels::f16_from_f32(h_x[i]);
+                h_xf16_f32[i] = strata::kernels::f32_from_f16(h_xf16[i]);
+                h_xbf16[i] = strata::kernels::bf16_from_f32(h_x[i]);
+                h_xbf16_f32[i] = strata::kernels::f32_from_bf16(h_xbf16[i]);
+            }
+            const auto y0_qkv = rand_vec((size_t) M * y_qkv_ld, rng, 0.5f);
+            const auto y0_z   = rand_vec((size_t) M * y_z_ld, rng, 0.5f);
+            const auto y0_odd = rand_vec((size_t) M * y_odd_ld, rng, 0.5f);
+
+            CHECK_CUDA(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_xf16, h_xf16.data(), h_xf16.size() * 2, cudaMemcpyHostToDevice, stream));
+            CHECK_CUDA(cudaMemcpyAsync(d_xbf16, h_xbf16.data(), h_xbf16.size() * 2, cudaMemcpyHostToDevice, stream));
+
+            // 5A: F32 single hook (kGdnQkv)
+            {
+                CHECK_CUDA(cudaMemcpyAsync(d_yqkv, y0_qkv.data(), y0_qkv.size() * 4, cudaMemcpyHostToDevice, stream));
+                strata::kernels::loop_lora_add(d_x, x_ld, d_yqkv, y_qkv_ld, 0, 0, strata::kernels::LoopTarget::kGdnQkv, M, stream);
+                std::vector<float> got(y0_qkv.size());
+                CHECK_CUDA(cudaMemcpyAsync(got.data(), d_yqkv, got.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                auto ref = y0_qkv;
+                cpu_lora_ref(h_x, x_ld, a_qkv, b_qkv, eff_scale, ref, y_qkv_ld, M, in_dim, out_qkv, rank);
+                const auto es = compare_vecs(ref, got, M, out_qkv, y_qkv_ld);
+                w_f32 = std::max(w_f32, es.nmse);
+                CHECK(es.nmse < 5e-5, ("r" + std::to_string(rank) + " f32 failed at M=" + std::to_string(M)).c_str());
+            }
+            // 5B: F16 single hook (kGdnOut odd out_dim=197)
+            {
+                CHECK_CUDA(cudaMemcpyAsync(d_yodd, y0_odd.data(), y0_odd.size() * 4, cudaMemcpyHostToDevice, stream));
+                strata::kernels::loop_lora_add_f16(d_xf16, x_ld, d_yodd, y_odd_ld, 0, 0, strata::kernels::LoopTarget::kGdnOut, M, stream);
+                std::vector<float> got(y0_odd.size());
+                CHECK_CUDA(cudaMemcpyAsync(got.data(), d_yodd, got.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                auto ref = y0_odd;
+                cpu_lora_ref(h_xf16_f32, x_ld, a_out, b_out, eff_scale, ref, y_odd_ld, M, in_dim, out_odd, rank);
+                const auto es = compare_vecs(ref, got, M, out_odd, y_odd_ld);
+                w_f16 = std::max(w_f16, es.nmse);
+                CHECK(es.nmse < 5e-5, ("r" + std::to_string(rank) + " f16 failed at M=" + std::to_string(M)).c_str());
+            }
+            // 5C: BF16 single hook (loop_lora_add_bf16, kGdnOut odd out_dim=197)
+            {
+                CHECK_CUDA(cudaMemcpyAsync(d_yodd, y0_odd.data(), y0_odd.size() * 4, cudaMemcpyHostToDevice, stream));
+                strata::kernels::loop_lora_add_bf16(d_xbf16, x_ld, d_yodd, y_odd_ld, 0, 0, strata::kernels::LoopTarget::kGdnOut, M, stream);
+                std::vector<float> got(y0_odd.size());
+                CHECK_CUDA(cudaMemcpyAsync(got.data(), d_yodd, got.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                auto ref = y0_odd;
+                cpu_lora_ref(h_xbf16_f32, x_ld, a_out, b_out, eff_scale, ref, y_odd_ld, M, in_dim, out_odd, rank);
+                const auto es = compare_vecs(ref, got, M, out_odd, y_odd_ld);
+                w_bf16 = std::max(w_bf16, es.nmse);
+                CHECK(es.nmse < 5e-5, ("r" + std::to_string(rank) + " bf16 failed at M=" + std::to_string(M)).c_str());
+            }
+            // 5D: Fused pair F32 (kGdnQkv + kGdnZ)
+            {
+                CHECK_CUDA(cudaMemcpyAsync(d_yqkv, y0_qkv.data(), y0_qkv.size() * 4, cudaMemcpyHostToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_yz,   y0_z.data(),   y0_z.size() * 4,   cudaMemcpyHostToDevice, stream));
+                strata::kernels::loop_lora_add_pair(d_x, x_ld, d_yqkv, y_qkv_ld, d_yz, y_z_ld, 0, 0,
+                                                    strata::kernels::LoopTarget::kGdnQkv,
+                                                    strata::kernels::LoopTarget::kGdnZ, M, stream);
+                std::vector<float> g0(y0_qkv.size()), g1(y0_z.size());
+                CHECK_CUDA(cudaMemcpyAsync(g0.data(), d_yqkv, g0.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaMemcpyAsync(g1.data(), d_yz,   g1.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                auto r0 = y0_qkv, r1 = y0_z;
+                cpu_lora_ref(h_x, x_ld, a_qkv, b_qkv, eff_scale, r0, y_qkv_ld, M, in_dim, out_qkv, rank);
+                cpu_lora_ref(h_x, x_ld, a_z,   b_z,   eff_scale, r1, y_z_ld,   M, in_dim, out_z,   rank);
+                const auto e0 = compare_vecs(r0, g0, M, out_qkv, y_qkv_ld);
+                const auto e1 = compare_vecs(r1, g1, M, out_z,   y_z_ld);
+                w_pair = std::max(w_pair, std::max(e0.nmse, e1.nmse));
+                CHECK(e0.nmse < 5e-5 && e1.nmse < 5e-5, ("r" + std::to_string(rank) + " pair failed at M=" + std::to_string(M)).c_str());
+            }
+            // 5E: Fused pair F16 (kGdnQkv + kGdnZ)
+            {
+                CHECK_CUDA(cudaMemcpyAsync(d_yqkv, y0_qkv.data(), y0_qkv.size() * 4, cudaMemcpyHostToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_yz,   y0_z.data(),   y0_z.size() * 4,   cudaMemcpyHostToDevice, stream));
+                strata::kernels::loop_lora_add_pair_f16(d_xf16, x_ld, d_yqkv, y_qkv_ld, d_yz, y_z_ld, 0, 0,
+                                                        strata::kernels::LoopTarget::kGdnQkv,
+                                                        strata::kernels::LoopTarget::kGdnZ, M, stream);
+                std::vector<float> g0(y0_qkv.size()), g1(y0_z.size());
+                CHECK_CUDA(cudaMemcpyAsync(g0.data(), d_yqkv, g0.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaMemcpyAsync(g1.data(), d_yz,   g1.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                auto r0 = y0_qkv, r1 = y0_z;
+                cpu_lora_ref(h_xf16_f32, x_ld, a_qkv, b_qkv, eff_scale, r0, y_qkv_ld, M, in_dim, out_qkv, rank);
+                cpu_lora_ref(h_xf16_f32, x_ld, a_z,   b_z,   eff_scale, r1, y_z_ld,   M, in_dim, out_z,   rank);
+                const auto e0 = compare_vecs(r0, g0, M, out_qkv, y_qkv_ld);
+                const auto e1 = compare_vecs(r1, g1, M, out_z,   y_z_ld);
+                w_pair_f16 = std::max(w_pair_f16, std::max(e0.nmse, e1.nmse));
+                CHECK(e0.nmse < 5e-5 && e1.nmse < 5e-5, ("r" + std::to_string(rank) + " pair_f16 failed at M=" + std::to_string(M)).c_str());
+            }
+            // 5F: Split-deferred pair (M <= 256)
+            if (M <= 256) {
+                CHECK_CUDA(cudaMemcpyAsync(d_yqkv, y0_qkv.data(), y0_qkv.size() * 4, cudaMemcpyHostToDevice, stream));
+                CHECK_CUDA(cudaMemcpyAsync(d_yz,   y0_z.data(),   y0_z.size() * 4,   cudaMemcpyHostToDevice, stream));
+                CHECK(strata::kernels::loop_lora_a_pair_precompute(
+                    d_x, x_ld, 0, 0, strata::kernels::LoopTarget::kGdnQkv, strata::kernels::LoopTarget::kGdnZ, M, stream),
+                    "r8/r16 precompute failed");
+                strata::kernels::loop_lora_b_from_tmp(d_yqkv, y_qkv_ld, 0, 0, strata::kernels::LoopTarget::kGdnQkv, 0, M, stream);
+                strata::kernels::loop_lora_b_from_tmp(d_yz,   y_z_ld,   0, 0, strata::kernels::LoopTarget::kGdnZ,   1, M, stream);
+                std::vector<float> g0(y0_qkv.size()), g1(y0_z.size());
+                CHECK_CUDA(cudaMemcpyAsync(g0.data(), d_yqkv, g0.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaMemcpyAsync(g1.data(), d_yz,   g1.size() * 4, cudaMemcpyDeviceToHost, stream));
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                auto r0 = y0_qkv, r1 = y0_z;
+                cpu_lora_ref(h_x, x_ld, a_qkv, b_qkv, eff_scale, r0, y_qkv_ld, M, in_dim, out_qkv, rank);
+                cpu_lora_ref(h_x, x_ld, a_z,   b_z,   eff_scale, r1, y_z_ld,   M, in_dim, out_z,   rank);
+                const auto e0 = compare_vecs(r0, g0, M, out_qkv, y_qkv_ld);
+                const auto e1 = compare_vecs(r1, g1, M, out_z,   y_z_ld);
+                w_split = std::max(w_split, std::max(e0.nmse, e1.nmse));
+                CHECK(e0.nmse < 5e-5 && e1.nmse < 5e-5, ("r" + std::to_string(rank) + " split failed at M=" + std::to_string(M)).c_str());
+            }
+        }
+
+        // 5G: CUDA Graph capture + replay across M={1, 4, 8, 16, 65}
+        for (int M : {1, 4, 8, 16, 65}) {
+            const auto h_x = rand_vec((size_t) M * x_ld, rng, 1.0f);
+            const auto y0_qkv = rand_vec((size_t) M * y_qkv_ld, rng, 0.5f);
+            const auto y0_z   = rand_vec((size_t) M * y_z_ld, rng, 0.5f);
+            CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_yqkv, y0_qkv.data(), y0_qkv.size() * 4, cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_yz,   y0_z.data(),   y0_z.size() * 4,   cudaMemcpyHostToDevice));
+
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            strata::kernels::loop_lora_add_pair(d_x, x_ld, d_yqkv, y_qkv_ld, d_yz, y_z_ld, 0, 0,
+                                                strata::kernels::LoopTarget::kGdnQkv,
+                                                strata::kernels::LoopTarget::kGdnZ, M, stream);
+            CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+            CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            CHECK_CUDA(cudaGraphLaunch(exec, stream));
+            CHECK_CUDA(cudaStreamSynchronize(stream));
+            CHECK_CUDA(cudaGraphExecDestroy(exec));
+            CHECK_CUDA(cudaGraphDestroy(graph));
+
+            std::vector<float> g0(y0_qkv.size()), g1(y0_z.size());
+            CHECK_CUDA(cudaMemcpy(g0.data(), d_yqkv, g0.size() * 4, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(g1.data(), d_yz,   g1.size() * 4, cudaMemcpyDeviceToHost));
+            auto r0 = y0_qkv, r1 = y0_z;
+            cpu_lora_ref(h_x, x_ld, a_qkv, b_qkv, eff_scale, r0, y_qkv_ld, M, in_dim, out_qkv, rank);
+            cpu_lora_ref(h_x, x_ld, a_z,   b_z,   eff_scale, r1, y_z_ld,   M, in_dim, out_z,   rank);
+            const auto e0 = compare_vecs(r0, g0, M, out_qkv, y_qkv_ld);
+            const auto e1 = compare_vecs(r1, g1, M, out_z,   y_z_ld);
+            CHECK(e0.nmse < 5e-5 && e1.nmse < 5e-5, ("r" + std::to_string(rank) + " graph failed at M=" + std::to_string(M)).c_str());
+        }
+
+        std::printf("  r=%-2d worst NMSE (16 shapes): f32=%.3e f16=%.3e bf16=%.3e pair=%.3e pair_f16=%.3e split=%.3e (Graphs PASS)\n",
+                    rank, w_f32, w_f16, w_bf16, w_pair, w_pair_f16, w_split);
+        strata::kernels::loop_adapter_free();
+    }
+
+    CHECK_CUDA(cudaFree(d_x));
+    CHECK_CUDA(cudaFree(d_xf16));
+    CHECK_CUDA(cudaFree(d_xbf16));
+    CHECK_CUDA(cudaFree(d_yqkv));
+    CHECK_CUDA(cudaFree(d_yz));
+    CHECK_CUDA(cudaFree(d_yodd));
+    CHECK_CUDA(cudaStreamDestroy(stream));
+    std::printf("  [PASS TEST 5]\n");
+}
+
 int main() {
     // Enable STRATA_BOOT_WEIGHT_CRC before the first boot_weight_crc_enabled() static init
     setenv("STRATA_BOOT_WEIGHT_CRC", "1", 1);
@@ -888,6 +1307,7 @@ int main() {
     test_static_merge_q8(tmp_root);
     test_online_bf16_and_legacy(tmp_root);
     test_split_same_two_stages(tmp_root);
+    test_fast_r8_and_r16_online_bf16(tmp_root);
     std::filesystem::remove_all(tmp_root);
     std::printf("ALL LORA ZERO-TAX PARITY TESTS PASSED!\n");
     return 0;

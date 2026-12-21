@@ -18,6 +18,7 @@ import array
 import bisect
 import collections
 import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -550,6 +551,92 @@ def _decode_messages_payload(raw: Any) -> list[dict] | None:
     return None
 
 
+_MAX_RESPONSE_OBJ_BYTES = 2 * 1024 * 1024
+
+
+def _encode_response_object_payload(obj: dict | None, max_bytes: int = _MAX_RESPONSE_OBJ_BYTES) -> bytes | None:
+    """Serialize and zlib-compress a /v1/responses object, skipping payloads above max_bytes."""
+    if not isinstance(obj, dict):
+        return None
+    raw = _fast_json_bytes(obj)
+    if len(raw) > max_bytes:
+        logger.debug("Skipping response_json persistence: payload %d bytes > cap %d", len(raw), max_bytes)
+        return None
+    return _MSG_MAGIC_ZLIB + zlib.compress(raw, level=3)
+
+
+def _decode_response_object_payload(raw: Any) -> dict | None:
+    """Decode compressed (zlib/zstd) or plain JSON response_json column values."""
+    val = _decode_messages_payload(raw)
+    return val if isinstance(val, dict) else None
+
+
+def _messages_to_input_items(messages: list[dict] | None) -> list[dict]:
+    """Convert stored chat-template messages into OpenAI Responses input_items list entries."""
+    items: list[dict] = []
+    if not isinstance(messages, list):
+        return items
+    for idx, m in enumerate(messages):
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "user")
+        if role == "tool":
+            call_id = str(m.get("_call_id") or m.get("tool_call_id") or f"call_{idx}")
+            content = m.get("content")
+            if isinstance(content, str):
+                output: Any = content
+            elif isinstance(content, list):
+                texts = [str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text")]
+                output = "\n".join(texts) if texts else content
+            else:
+                output = "" if content is None else str(content)
+            items.append({
+                "id": f"fco_{idx}",
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output,
+            })
+            continue
+        if role == "assistant" and isinstance(m.get("tool_calls"), list):
+            for c_idx, tc in enumerate(m["tool_calls"]):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                args = fn.get("arguments", {})
+                args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+                call_id = str(tc.get("_call_id") or tc.get("id") or f"call_{idx}_{c_idx}")
+                items.append({
+                    "id": f"fc_{idx}_{c_idx}",
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": str(fn.get("name") or ""),
+                    "arguments": args_str,
+                })
+        content = m.get("content")
+        part_type = "output_text" if role == "assistant" else "input_text"
+        parts: list[dict] = []
+        if isinstance(content, str):
+            if content or role != "assistant" or not m.get("tool_calls"):
+                parts.append({"type": part_type, "text": content})
+        elif isinstance(content, list):
+            for p in content:
+                if not isinstance(p, dict):
+                    continue
+                pk = p.get("type")
+                if pk in ("text", "input_text", "output_text"):
+                    parts.append({"type": part_type, "text": str(p.get("text") or "")})
+                elif pk in ("image", "image_url"):
+                    parts.append(dict(p))
+        if parts:
+            items.append({
+                "id": f"msg_{idx}",
+                "type": "message",
+                "role": role,
+                "content": parts,
+            })
+    return items
+
+
 def _should_store_response_messages(
     endpoint: str = "",
     response_id: str = "",
@@ -621,6 +708,8 @@ class ResponseLineageStore:
             self.ttl_sec = float(env_int("STRATA_LINEAGE_TTL_SEC", 604800))
         else:
             self.ttl_sec = float(env_int("STRATA_NVME_TTL_SEC", 604800))
+        self.max_db_responses = max(16, env_int("STRATA_RESPONSES_STORE_MAX_ITEMS", 4096))
+        self._resp_write_count = 0
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._mem_lock = threading.Lock()
@@ -656,10 +745,14 @@ class ResponseLineageStore:
                 seq_len INTEGER NOT NULL,
                 prompt_crc32 INTEGER NOT NULL DEFAULT 0,
                 messages_json TEXT,
+                response_json TEXT,
                 updated_at REAL NOT NULL
             )
             """
         )
+        rl_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(response_lineage)").fetchall()}
+        if "response_json" not in rl_cols:
+            conn.execute("ALTER TABLE response_lineage ADD COLUMN response_json TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS conversation_lineage (
@@ -742,33 +835,43 @@ class ResponseLineageStore:
         prepared: list[tuple] = []
         for item in batch:
             if item[0] == "response":
-                _, response_id, session_key, session_id, seq_len, prompt_crc32, messages, now = item
+                if len(item) >= 9:
+                    _, response_id, session_key, session_id, seq_len, prompt_crc32, messages, response_obj, now = item
+                else:
+                    _, response_id, session_key, session_id, seq_len, prompt_crc32, messages, now = item
+                    response_obj = None
                 msg_json = _encode_messages_payload(messages)
-                prepared.append(("response", response_id, session_key, session_id, int(seq_len), int(prompt_crc32), msg_json, now))
+                resp_json = _encode_response_object_payload(response_obj)
+                prepared.append(("response", response_id, session_key, session_id, int(seq_len), int(prompt_crc32), msg_json, resp_json, now))
             else:
                 prepared.append(item)
         with self._lock:
             if self._closed:
                 return
             conn = self._ensure_conn()
+            wrote_resp_obj = False
             for item in prepared:
                 op = item[0]
                 if op == "response":
-                    _, response_id, session_key, session_id, seq_len, prompt_crc32, msg_json, now = item
+                    _, response_id, session_key, session_id, seq_len, prompt_crc32, msg_json, resp_json, now = item
                     conn.execute(
                         """
-                        INSERT INTO response_lineage(response_id, session_key, session_id, seq_len, prompt_crc32, messages_json, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO response_lineage(response_id, session_key, session_id, seq_len, prompt_crc32, messages_json, response_json, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(response_id) DO UPDATE SET
                             session_key=excluded.session_key,
                             session_id=excluded.session_id,
                             seq_len=excluded.seq_len,
                             prompt_crc32=excluded.prompt_crc32,
                             messages_json=excluded.messages_json,
+                            response_json=COALESCE(excluded.response_json, response_lineage.response_json),
                             updated_at=excluded.updated_at
                         """,
-                        (response_id, session_key, session_id, seq_len, prompt_crc32, msg_json, now),
+                        (response_id, session_key, session_id, seq_len, prompt_crc32, msg_json, resp_json, now),
                     )
+                    if resp_json is not None:
+                        self._resp_write_count += 1
+                        wrote_resp_obj = True
                 elif op == "conversation":
                     _, conversation_id, session_key, session_id, last_response_id, seq_len, now = item
                     conn.execute(
@@ -799,6 +902,19 @@ class ResponseLineageStore:
                         """,
                         (alias_hash, session_key, session_id, int(seq_len), int(prefix_crc32), now),
                     )
+            if wrote_resp_obj and self.max_db_responses > 0 and (self._resp_write_count % 64 == 0):
+                conn.execute(
+                    """
+                    DELETE FROM response_lineage
+                    WHERE response_id IN (
+                        SELECT response_id FROM response_lineage
+                        WHERE response_json IS NOT NULL
+                        ORDER BY updated_at DESC
+                        LIMIT -1 OFFSET ?
+                    )
+                    """,
+                    (self.max_db_responses,),
+                )
             conn.commit()
 
     def _worker_loop(self) -> None:
@@ -892,25 +1008,109 @@ class ResponseLineageStore:
         *,
         endpoint: str = "",
         store_messages: bool | None = None,
+        response_obj: dict | None = None,
     ) -> None:
-        if not response_id or not session_key:
+        if not response_id or (not session_key and response_obj is None):
             return
+        eff_skey = session_key or f"resp:{response_id}"
         now = time.time()
         keep_msgs = _should_store_response_messages(endpoint, response_id, store_messages)
         msgs_copy = list(messages) if (keep_msgs and messages is not None) else None
+        resp_copy = None
+        if isinstance(response_obj, dict):
+            raw_obj = _fast_json_bytes(response_obj)
+            if len(raw_obj) <= _MAX_RESPONSE_OBJ_BYTES:
+                resp_copy = copy.deepcopy(response_obj)
+        entry = {
+            "response_id": response_id,
+            "session_key": eff_skey,
+            "session_id": session_id,
+            "seq_len": int(seq_len),
+            "prompt_crc32": int(prompt_crc32),
+            "messages": msgs_copy,
+            "updated_at": now,
+        }
+        if resp_copy is not None:
+            entry["response_obj"] = resp_copy
+        self._mem_put_response(response_id, entry)
+        self._enqueue(("response", response_id, eff_skey, session_id, int(seq_len), int(prompt_crc32), msgs_copy, resp_copy, now))
+
+    def get_response_object(self, response_id: str) -> dict | None:
+        if not response_id:
+            return None
+        hit = self._mem_get(self._mem_responses, response_id)
+        if hit is not None and isinstance(hit.get("response_obj"), dict):
+            return copy.deepcopy(hit["response_obj"])
+        w = self._worker
+        if not self._closed and w is not None and w.is_alive() and w is not threading.current_thread():
+            self.flush(timeout=1.0)
+        with self._lock:
+            if self._closed:
+                return None
+            conn = self._ensure_conn()
+            row = conn.execute(
+                "SELECT session_key, session_id, seq_len, prompt_crc32, messages_json, response_json, updated_at FROM response_lineage WHERE response_id=?",
+                (response_id,),
+            ).fetchone()
+        if not row or not row[5]:
+            return None
+        updated_at = float(row[6])
+        if self.ttl_sec > 0 and (time.time() - updated_at) > self.ttl_sec:
+            return None
+        try:
+            obj = _decode_response_object_payload(row[5])
+        except Exception:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        msgs = None
+        if row[4]:
+            try:
+                msgs = _decode_messages_payload(row[4])
+            except Exception:
+                msgs = None
         self._mem_put_response(
             response_id,
             {
                 "response_id": response_id,
-                "session_key": session_key,
-                "session_id": session_id,
-                "seq_len": int(seq_len),
-                "prompt_crc32": int(prompt_crc32),
-                "messages": msgs_copy,
-                "updated_at": now,
+                "session_key": row[0],
+                "session_id": row[1],
+                "seq_len": int(row[2]),
+                "prompt_crc32": int(row[3]),
+                "messages": msgs,
+                "response_obj": copy.deepcopy(obj),
+                "updated_at": updated_at,
             },
         )
-        self._enqueue(("response", response_id, session_key, session_id, int(seq_len), int(prompt_crc32), msgs_copy, now))
+        return copy.deepcopy(obj)
+
+    def get_response_input_items(self, response_id: str) -> list[dict] | None:
+        row = self.get_response(response_id)
+        if row is None:
+            return None
+        return _messages_to_input_items(row.get("messages"))
+
+    def delete_response(self, response_id: str) -> bool:
+        if not response_id:
+            return False
+        w = self._worker
+        if not self._closed and w is not None and w.is_alive() and w is not threading.current_thread():
+            self.flush(timeout=2.0)
+        existed_mem = False
+        with self._mem_lock:
+            if response_id in self._mem_responses:
+                self._mem_responses.pop(response_id, None)
+                ev_sz = self._mem_response_sizes.pop(response_id, 0)
+                self._mem_response_bytes = max(0, self._mem_response_bytes - ev_sz)
+                existed_mem = True
+        existed_db = False
+        with self._lock:
+            if not self._closed:
+                conn = self._ensure_conn()
+                cur = conn.execute("DELETE FROM response_lineage WHERE response_id=?", (response_id,))
+                conn.commit()
+                existed_db = cur.rowcount > 0
+        return existed_mem or existed_db
 
     def get_response(self, response_id: str) -> dict | None:
         if not response_id:
@@ -1932,7 +2132,8 @@ def resolve_and_acquire_session(
 
     # Priority 1a: /v1/responses previous_response_id lineage chain.
     prev_resp_id = str(req_dict.get("previous_response_id") or "").strip() if endpoint == "responses" else ""
-    if unified_on and prev_resp_id and lineage_store is not None:
+    resp_store_on = env_flag("STRATA_RESPONSES_STORE", "0")
+    if (unified_on or resp_store_on) and prev_resp_id and lineage_store is not None:
         row = lineage_store.get_response(prev_resp_id)
         if row is not None:
             return SessionResolution(
@@ -2101,7 +2302,7 @@ def resolve_and_acquire_session(
             endpoint=endpoint,
             store_response=store_resp,
         )
-    if unified_on and endpoint == "responses" and (allow_hash_v2 or not hash_v2_on):
+    if (unified_on or resp_store_on) and endpoint == "responses" and (allow_hash_v2 or not hash_v2_on):
         skey = hashlib.sha256(uuid.uuid4().bytes).hexdigest()
         return SessionResolution(
             session_id=f"resp-{skey[:16]}",
@@ -2147,6 +2348,7 @@ def record_turn_lineage(
     endpoint: str = "",
     store_messages: bool | None = None,
     cache_role: str = "session",
+    response_obj: dict | None = None,
 ) -> None:
     """Register post-turn response_id, conversation_id, and O(completion_tokens) hash_v2 aliases."""
     if cache_role == "ephemeral" or getattr(resolution, "cache_role", "session") == "ephemeral":
@@ -2199,6 +2401,7 @@ def record_turn_lineage(
                     messages=updated_msgs,
                     endpoint=eff_ep,
                     store_messages=keep_msgs,
+                    response_obj=response_obj,
                 )
             if resolution.conversation_id:
                 lineage_store.put_conversation(
@@ -2360,27 +2563,119 @@ def _assistant_variants(msg: dict, tools: list[dict] | None = None, *, _already_
     return out
 
 
-def _anthropic_cache_control_cut(req: dict, messages: list[dict]) -> list[dict] | None:
-    """Extract prefix up to last Anthropic cache_control block when located inside messages."""
-    raw_msgs = req.get("messages")
-    if not isinstance(raw_msgs, list):
-        return None
-    # Count leading system messages added by anthropic_to_messages.
-    lead_sys = 0
-    while lead_sys < len(messages) and messages[lead_sys].get("role") == "system":
-        lead_sys += 1
-    last_cc_raw_idx = -1
-    for idx, rm in enumerate(raw_msgs):
-        if not isinstance(rm, dict):
+def _anthropic_block_has_cache_control(blk: Any) -> bool:
+    """Return True if an Anthropic block (or nested tool_result.content[] block) carries cache_control."""
+    if not isinstance(blk, dict):
+        return False
+    if isinstance(blk.get("cache_control"), dict):
+        return True
+    if blk.get("type") == "tool_result":
+        nested = blk.get("content")
+        if isinstance(nested, list):
+            for nb in nested:
+                if isinstance(nb, dict) and isinstance(nb.get("cache_control"), dict):
+                    return True
+    return False
+
+
+def _anthropic_emitted_counts(rm: dict) -> tuple[int, int, bool]:
+    """Mirror frontend.anthropic_to_messages emission count for one raw Anthropic message.
+    Returns (tool_result_count, total_emitted_count, has_residual_message)."""
+    content = rm.get("content")
+    if isinstance(content, str):
+        return 0, 1, True
+    if not isinstance(content, list):
+        return 0, 0, False
+    has_tr = any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    has_img = any(isinstance(b, dict) and b.get("type") in ("image", "image_url") for b in content)
+    if rm.get("role") == "user" and has_img and not has_tr:
+        return 0, 1, True
+    tr_count = 0
+    has_residual = False
+    for b in content:
+        if not isinstance(b, dict):
             continue
-        content = rm.get("content")
-        if isinstance(content, list):
-            if any(isinstance(b, dict) and b.get("cache_control") is not None for b in content):
-                last_cc_raw_idx = idx
-    if last_cc_raw_idx < 0 or last_cc_raw_idx >= len(raw_msgs) - 1:
-        return None
-    cut = min(len(messages) - 1, lead_sys + last_cc_raw_idx + 1)
-    return messages[:cut] if cut > 0 else None
+        kind = b.get("type")
+        if kind == "tool_result":
+            tr_count += 1
+        elif kind in ("text", "image", "image_url", "thinking", "tool_use"):
+            has_residual = True
+        elif kind == "tool_addition" and rm.get("role") == "system":
+            if isinstance(b.get("tool"), dict) and b["tool"].get("name"):
+                has_residual = True
+    return tr_count, tr_count + (1 if has_residual else 0), has_residual
+
+
+def _anthropic_cache_control_cut(req: dict, messages: list[dict]) -> list[dict] | None:
+    """Extract prefix up to the last valid Anthropic cache_control breakpoint (up to Anthropic's 4-breakpoint limit).
+    Correctly aligns emitted counts when tool_result blocks expand to multiple role='tool' messages,
+    handles nested tool_result.content[] cache_control, top-level/system/tools-only cache_control,
+    and falls back to the previous breakpoint or system prefix when cache_control sits on the final message."""
+    raw_msgs = req.get("messages")
+    lead_sys = 0
+    while lead_sys < len(messages) and isinstance(messages[lead_sys], dict) and messages[lead_sys].get("role") == "system":
+        lead_sys += 1
+
+    top_cc = isinstance(req.get("cache_control"), dict)
+    bp_count = 0
+    sys_has_cc = False
+    sys_val = req.get("system")
+    if isinstance(sys_val, list):
+        for blk in sys_val:
+            if isinstance(blk, dict) and isinstance(blk.get("cache_control"), dict):
+                sys_has_cc = True
+                bp_count += 1
+    tools_has_cc = False
+    tools_val = req.get("tools")
+    if isinstance(tools_val, list):
+        for tool in tools_val:
+            if isinstance(tool, dict) and isinstance(tool.get("cache_control"), dict):
+                tools_has_cc = True
+                bp_count += 1
+
+    valid_cuts: list[int] = []
+    if sys_has_cc or tools_has_cc:
+        if lead_sys > 0:
+            valid_cuts.append(lead_sys)
+
+    if isinstance(raw_msgs, list):
+        emitted_cursor = lead_sys
+        for rm in raw_msgs:
+            if not isinstance(rm, dict):
+                continue
+            tr_count, total_emitted, has_residual = _anthropic_emitted_counts(rm)
+            content = rm.get("content")
+            if isinstance(content, list):
+                tr_seen = 0
+                raw_msg_bp_cuts: list[int] = []
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        continue
+                    is_tr = blk.get("type") == "tool_result"
+                    if is_tr:
+                        tr_seen += 1
+                    if _anthropic_block_has_cache_control(blk):
+                        bp_count += 1
+                        if bp_count > 4:
+                            logger.warning("Anthropic request has %d cache_control breakpoints (>4); ignoring extras", bp_count)
+                            continue
+                        if is_tr and not has_residual:
+                            raw_msg_bp_cuts.append(emitted_cursor + tr_seen)
+                        elif is_tr and has_residual:
+                            raw_msg_bp_cuts.append(emitted_cursor + min(tr_seen, tr_count))
+                        else:
+                            raw_msg_bp_cuts.append(emitted_cursor + total_emitted)
+                for c in raw_msg_bp_cuts:
+                    if 0 < c < len(messages):
+                        valid_cuts.append(c)
+            emitted_cursor += total_emitted
+
+    if valid_cuts:
+        cut = max(valid_cuts)
+        return messages[:cut] if 0 < cut < len(messages) else None
+    if top_cc and lead_sys > 0 and lead_sys < len(messages):
+        return messages[:lead_sys]
+    return None
 
 
 def _fast_cut_root_ids_from_hint(
