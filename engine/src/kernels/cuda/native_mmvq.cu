@@ -3173,7 +3173,7 @@ __global__ void native_mmvq_il_pf_kernel(const typename I::F::Block* __restrict_
 #if defined(STRATA_Q4_OPT) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
                         if constexpr (!FAST && DB == 0 && R == 2 &&
                                       ((std::is_same_v<I, IlQ4K> && NC == 4) ||
-                                       (std::is_same_v<I, IlQ5K> && NC == 3))) {
+                                       (std::is_same_v<I, IlQ5K> && (NC == 3 || NC == 4)))) {
                             I::template applyr_col1<NC>(wv[v][i], x, kbx * F::KBY, kqs, o);
                         } else
 #endif
