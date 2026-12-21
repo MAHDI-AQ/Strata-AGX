@@ -3426,9 +3426,11 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const char* iq_2cta_v = std::getenv("STRATA_QWEN4_PF_IQ_INT8_2CTA");
     const bool iq_2cta_on = iq_2cta_v != nullptr && (iq_2cta_v[0] == '1' || iq_2cta_v[0] == '2') && iq_2cta_v[1] == '\0';
+    const char* e4m3_fp16acc_v = std::getenv("STRATA_QWEN4_PF_E4M3_FP16ACC");
+    const bool e4m3_fp16acc_on = e4m3_fp16acc_v != nullptr && (e4m3_fp16acc_v[0] == '1' || e4m3_fp16acc_v[0] == '2') && e4m3_fp16acc_v[1] == '\0';
     if (strata::core::q4_opt_enabled() &&
-        (env_exactly_1("STRATA_QWEN4_PF_MOE_KSCALAR_FP8") || env_exactly_1("STRATA_QWEN4_PF_MOE_IQ1M_FUSED") || iq_2cta_on)) {
-        // K-scalar FP8 E4M3, IQ1_M E4M3, and IQ_INT8_2CTA MoE prefill write full FP16 H (T * K * kFF * 2 B) across every T in
+        (env_exactly_1("STRATA_QWEN4_PF_MOE_KSCALAR_FP8") || env_exactly_1("STRATA_QWEN4_PF_MOE_IQ1M_FUSED") || iq_2cta_on || e4m3_fp16acc_on)) {
+        // K-scalar FP8 E4M3, IQ1_M E4M3, IQ_INT8_2CTA, and E4M3_FP16ACC MoE prefill write full FP16 H (T * K * kFF * 2 B) across every T in
         // fused_layout (including T=512..4096 and tail=0 lent layouts); moe_set_bytes() calls moe_bufs() so both stay in sync.
         h_p1a = std::max<size_t>(h_p1a, (T * K * kFF * sizeof(uint16_t) + 3) / 4);
     }

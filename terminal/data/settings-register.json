@@ -79348,6 +79348,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PF_E4M3_FP16ACC",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 7764,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 3429,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_89+ only via cc >= 89, default=0): =1 enables full 2x-rate (660.6 TFLOPS) Ada FP16-accum E4M3 Tensor Core (mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16) async MoE prefill across all 6 IQ formats (IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, both GU and Down, T >= 256) with exact power-of-two kHMax=7.0 Down H scaling (zero FP16 overflow) and per-K256 FP32 flush for IQ1_M; =2 forces all T >= 1 for odd-tail parity.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PF_F16A_FAST",
    "backends": [
     "cuda-hip"
