@@ -916,9 +916,9 @@ inline bool piped_mtp_wide_enabled() {
 #endif
 }
 
-/// Opt-in (STRATA_QWEN4_PF_W8I8_KGRP=1, default 0): enable per-K_GRP=256 head-grouped INT8
+/// Opt-in (STRATA_QWEN4_PF_W8I8_KGRP=1, default 0): enable per-K_GRP=32 fine-grained INT8
 /// IMMA.16832 (660.6/284.7 TOPS) for un-normalized K>=N output projections (ssm_out, attn_output),
-/// isolating each QSA head (hd=256) and pair of GDN heads (2*128=256) with independent FP32 scales
+/// matching native Q8_0 32-element block granularity with independent FP32 scales per MMA K-step
 /// while leaving STRATA_QWEN4_W8_SAFE N>K protection intact when off.
 inline bool qwen4_pf_w8i8_kgrp_enabled() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
@@ -930,9 +930,9 @@ inline bool qwen4_pf_w8i8_kgrp_enabled() {
 }
 
 /// Opt-in (STRATA_QWEN4_PF_HC_IMMA=1, default 0): route Qwen4 hyper-connection down+SiLU and
-/// up+mix projections directly through Q8_0 (AoS or SOA128, 0 extra VRAM) / BF16 -> INT8
-/// IMMA.16832, unblock STRATA_PF_GR_FUSED_UPMIX alongside STRATA_PF_HCDOWN_CUDA=1, and extend
-/// L2-strip-mined HC fusion to both FP32 R and STRATA_PF_R16=1 scaled-FP16 R16.
+/// up+mix projections directly through Q8_0 (AoS or warp-coalesced uint4 SOA128, 0 extra VRAM) /
+/// BF16 -> INT8 IMMA.16832, unblock STRATA_PF_GR_FUSED_UPMIX alongside STRATA_PF_HCDOWN_CUDA=1,
+/// and extend L2-strip-mined HC fusion to both FP32 R and STRATA_PF_R16=1 scaled-FP16 R16.
 inline bool qwen4_pf_hc_imma_enabled() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
     return false;
@@ -942,10 +942,10 @@ inline bool qwen4_pf_hc_imma_enabled() {
 #endif
 }
 
-/// Opt-in (STRATA_QWEN4_PF_SHEXP_IMMA=1, default 0): allow native Q8_0 shared-expert projections
-/// (MIN_MIB=1 override, RMSNorm'd 512x2048 gate/up and 2048x512 down) onto INT8 IMMA.16832 with
-/// fused gate+up (1024x2048) and fused y_i32_to_f32 scale epilogue (eliminating separate epilogue
-/// DRAM pass).
+/// Opt-in (STRATA_QWEN4_PF_SHEXP_IMMA=1, default 0): unpack native Q8_0 shared-expert projections
+/// directly at native K_GRP=32 granularity (0 weight re-quantization loss, MIN_MIB=1 override for
+/// RMSNorm'd 512x2048 gate/up and W8_SAFE=0 2048x512 down) onto INT8 IMMA.16832 with fused gate+up
+/// (1024x2048) and fused FP32 scale accumulation.
 inline bool qwen4_pf_shexp_imma_enabled() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
     return false;

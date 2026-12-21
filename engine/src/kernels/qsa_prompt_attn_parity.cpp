@@ -426,7 +426,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 ck(cudaEventSynchronize(e1), "time q4_imma_v4");
                 cudaEventElapsedTime(&ms_v4, e0, e1);
             }
-            const bool ok_v4 = v4_nan == 0 && v4_max <= std::max(2e-4 * scale, 1e-6) && v4_rel_rms <= 1e-4;
+            const bool ok_v4 = v4_nan == 0 && v4_max <= std::max(5e-5 * scale, 1e-6) && v4_rel_rms <= 5e-6;
             ok_im = ok_im && ok_v4;
             std::printf("%s q4_0 IMMA-v4 ctx %lld, %lld queries: vs FP32 max_abs=%.3g (%.2g of scale) rel_rms=%.3g nan=%lld; "
                         "baseline %.3f -> IMMA-v4 %.3f ms per chunk (%.2fx)\n",
@@ -874,8 +874,9 @@ int run_q4_imma_v4_parity() {
     };
 
     int fails = 0;
-    const char* pf_env = std::getenv("STRATA_PF_FUSE_GATE_ATTN");
-    const bool expect_gated = pf_env != nullptr && pf_env[0] == '1' && pf_env[1] == '\0';
+    // Always exercise live Qwen4 GATE=true, ROT_OUT=false (g0) and GATE=true, ROT_OUT=true (g1) epilogues!
+    ScopedEnvOverride force_fuse_gate("STRATA_PF_FUSE_GATE_ATTN", "1");
+    const bool expect_gated = true;
 
     for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
         const V4Case& vc = cases[ci];
@@ -1013,57 +1014,84 @@ int run_q4_imma_v4_parity() {
         }
         const double rel_rms = ssr > 0.0 ? std::sqrt(sse / ssr) : 0.0;
 
-        auto check_g = [&](const std::vector<uint16_t>& o16, bool rot_out, int& max_ulp, int64_t& pad_bad) {
+        auto check_g = [&](const std::vector<uint16_t>& o16, bool rot_out, int& max_ulp, double& g_rel_rms, double& g_max_abs, int64_t& pad_bad) {
             max_ulp = 0;
+            g_rel_rms = 0.0;
+            g_max_abs = 0.0;
             pad_bad = 0;
-            std::vector<float> tmp((size_t) HD);
+            double g_sse = 0.0, g_ssr = 0.0;
+            std::vector<float> tmp_ref((size_t) HD), tmp_v4((size_t) HD);
+            auto fwht_inplace = [&](std::vector<float>& v) {
+                for (int64_t d = 0; d < HD; ++d) v[(size_t) d] *= (1.0f / 16.0f);
+                for (int b = 1; b < (int) HD; b <<= 1) {
+                    for (int i = 0; i < (int) HD; i += 2 * b) {
+                        for (int kk = 0; kk < b; ++kk) {
+                            const float u = v[(size_t) (i + kk)], w = v[(size_t) (i + kk + b)];
+                            v[(size_t) (i + kk)] = u + w;
+                            v[(size_t) (i + kk + b)] = u - w;
+                        }
+                    }
+                }
+            };
             for (int64_t t = 0; t < nq; ++t) {
                 for (int64_t d = NH * HD; d < ld_pad; ++d) {
                     if (o16[(size_t) (t * ld_pad + d)] != 0x5a5au) ++pad_bad;
                 }
                 for (int64_t h = 0; h < NH; ++h) {
-                    for (int64_t d = 0; d < HD; ++d) tmp[(size_t) d] = h_v4[(size_t) ((t * NH + h) * HD + d)];
+                    // Verify BOTH: (a) fused epilogue/fwht256 matches ungated h_v4 to <= 1 FP16 ULP, and
+                    // (b) end-to-end gated/rotated FP16 output matches exact FP32 h_ref tightly (rel_rms <= 1e-4).
+                    for (int64_t d = 0; d < HD; ++d) {
+                        tmp_ref[(size_t) d] = h_ref[(size_t) ((t * NH + h) * HD + d)];
+                        tmp_v4[(size_t) d] = h_v4[(size_t) ((t * NH + h) * HD + d)];
+                    }
                     if (rot_out) {
-                        for (int64_t d = 0; d < HD; ++d) tmp[(size_t) d] *= (1.0f / 16.0f);
-                        for (int b = 1; b < (int) HD; b <<= 1) {
-                            for (int i = 0; i < (int) HD; i += 2 * b) {
-                                for (int kk = 0; kk < b; ++kk) {
-                                    const float u = tmp[(size_t) (i + kk)], v = tmp[(size_t) (i + kk + b)];
-                                    tmp[(size_t) (i + kk)] = u + v;
-                                    tmp[(size_t) (i + kk + b)] = u - v;
-                                }
-                            }
-                        }
+                        fwht_inplace(tmp_ref);
+                        fwht_inplace(tmp_v4);
                     }
                     for (int64_t d = 0; d < HD; ++d) {
                         const float g = qf[(size_t) ((t * NH + h) * 2 * HD + HD + d)];
-                        const uint16_t ref_u = f2h(tmp[(size_t) d] * (1.0f / (1.0f + std::exp(-g))));
+                        const float sig = 1.0f / (1.0f + std::exp(-g));
+                        const uint16_t ref_u = f2h(tmp_ref[(size_t) d] * sig);
+                        const uint16_t v4_u = f2h(tmp_v4[(size_t) d] * sig);
                         const uint16_t got_u = o16[(size_t) (t * ld_pad + h * HD + d)];
-                        const int si_ref = (ref_u & 0x8000u) ? -(int) (ref_u & 0x7fffu) : (int) (ref_u & 0x7fffu);
+                        const double rf = (double) h2f(ref_u);
+                        const double gf = (double) h2f(got_u);
+                        const double df = gf - rf;
+                        g_sse += df * df;
+                        g_ssr += rf * rf;
+                        g_max_abs = std::max(g_max_abs, std::fabs(df));
+                        const int si_v4 = (v4_u & 0x8000u) ? -(int) (v4_u & 0x7fffu) : (int) (v4_u & 0x7fffu);
                         const int si_got = (got_u & 0x8000u) ? -(int) (got_u & 0x7fffu) : (int) (got_u & 0x7fffu);
-                        max_ulp = std::max(max_ulp, std::abs(si_ref - si_got));
+                        max_ulp = std::max(max_ulp, std::abs(si_v4 - si_got));
                     }
                 }
             }
+            g_rel_rms = g_ssr > 0.0 ? std::sqrt(g_sse / g_ssr) : 0.0;
         };
         int ulp0 = 0, ulp1 = 0;
+        double g_rms0 = 0.0, g_rms1 = 0.0, g_max0 = 0.0, g_max1 = 0.0;
         int64_t pad0 = 0, pad1 = 0;
-        if (ok_g0) check_g(o16_0, false, ulp0, pad0);
-        if (ok_g1) check_g(o16_1, true, ulp1, pad1);
+        if (ok_g0) check_g(o16_0, false, ulp0, g_rms0, g_max0, pad0);
+        if (ok_g1) check_g(o16_1, true, ulp1, g_rms1, g_max1, pad1);
 
         bool graph_ok = true;
         if (vc.test_graph) {
             cudaStream_t gst = nullptr;
             ck(cudaStreamCreateWithFlags(&gst, cudaStreamNonBlocking), "graph stream");
             float* d_gr = nullptr;
+            uint16_t* d_gr_g1 = nullptr;
             ck(cudaMalloc(&d_gr, q.size() * 4), "malloc gr");
+            ck(cudaMalloc(&d_gr_g1, (size_t) (nq * ld_pad) * 2), "malloc gr_g1");
             ck(cudaMemsetAsync(d_gr, 0, q.size() * 4, gst), "memset gr");
+            ck(cudaMemsetAsync(d_gr_g1, 0x5a, (size_t) (nq * ld_pad) * 2, gst), "memset gr_g1");
             cudaGraph_t gr = nullptr;
             cudaGraphExec_t gexec = nullptr;
             ck(cudaStreamBeginCapture(gst, cudaStreamCaptureModeThreadLocal), "begin capture");
             const bool g_launch = k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_gr, nq, gst);
+            const bool g_launch_rot = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_gr_g1,
+                                                                     ld_pad, nq, gst, nullptr, true);
             ck(cudaStreamEndCapture(gst, &gr), "end capture");
-            if (!g_launch) {
+            if (!g_launch || !g_launch_rot) {
                 graph_ok = false;
             } else {
                 ck(cudaGraphInstantiate(&gexec, gr, 0), "instantiate");
@@ -1071,23 +1099,29 @@ int run_q4_imma_v4_parity() {
                 ck(cudaGraphLaunch(gexec, gst), "launch graph");
                 ck(cudaStreamSynchronize(gst), "sync graph");
                 std::vector<float> h_gr(q.size());
+                std::vector<uint16_t> h_gr_g1((size_t) (nq * ld_pad));
                 ck(cudaMemcpy(h_gr.data(), d_gr, h_gr.size() * 4, cudaMemcpyDeviceToHost), "down gr");
+                ck(cudaMemcpy(h_gr_g1.data(), d_gr_g1, h_gr_g1.size() * 2, cudaMemcpyDeviceToHost), "down gr_g1");
                 if (std::memcmp(h_gr.data(), h_v4.data(), h_v4.size() * 4) != 0) graph_ok = false;
+                if (std::memcmp(h_gr_g1.data(), o16_1.data(), o16_1.size() * 2) != 0) graph_ok = false;
                 ck(cudaGraphExecDestroy(gexec), "destroy exec");
             }
+            cudaFree(d_gr_g1);
             cudaFree(d_gr);
             cudaStreamDestroy(gst);
         }
 
-        const bool gate_ok = (!expect_gated || (ok_g0 && ok_g1)) && (!ok_g0 || (ulp0 <= 1 && pad0 == 0)) &&
-                             (!ok_g1 || (ulp1 <= 1 && pad1 == 0));
-        const bool pass = ok_u && bad_nan == 0 && max_abs <= std::max(2e-4 * scale, 1e-6) && rel_rms <= 1e-4 &&
+        const double g_max_lim = std::max(1e-3 * scale, 1e-5);
+        const bool gate_ok = (!expect_gated || (ok_g0 && ok_g1)) &&
+                             (!ok_g0 || (ulp0 <= 1 && g_rms0 <= 1e-4 && g_max0 <= g_max_lim && pad0 == 0)) &&
+                             (!ok_g1 || (ulp1 <= 1 && g_rms1 <= 1e-4 && g_max1 <= g_max_lim && pad1 == 0));
+        const bool pass = ok_u && bad_nan == 0 && max_abs <= std::max(5e-5 * scale, 1e-6) && rel_rms <= 5e-6 &&
                           gate_ok && graph_ok;
         std::printf("%s q4_imma_v4 %-18s (ctx=%5lld nq=%3lld holes=%.2f): max_abs=%.3g rel_max=%.3g rel_rms=%.3g "
-                    "nan=%lld g0=%d(ulp=%d,pad=%lld) g1=%d(ulp=%d,pad=%lld) graph=%d\n",
+                    "nan=%lld g0=%d(ulp=%d,rms=%.2g,pad=%lld) g1=%d(ulp=%d,rms=%.2g,pad=%lld) graph=%d\n",
                     pass ? "PASS" : "FAIL", vc.name, (long long) ctx, (long long) nq, (double) vc.hole_prob,
                     max_abs, scale > 0.0 ? max_abs / scale : 0.0, rel_rms, (long long) bad_nan,
-                    (int) ok_g0, ulp0, (long long) pad0, (int) ok_g1, ulp1, (long long) pad1, (int) graph_ok);
+                    (int) ok_g0, ulp0, g_rms0, (long long) pad0, (int) ok_g1, ulp1, g_rms1, (long long) pad1, (int) graph_ok);
         if (!pass) ++fails;
 
         cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree((void*) d_qf);

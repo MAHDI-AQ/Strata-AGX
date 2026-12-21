@@ -8644,7 +8644,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     wd = &wd_q8; wu = &wu_q8;
                     return true;
                 };
-                if (!defer_hc_q8_view && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
+                if (!upmixed_ready && !defer_hc_q8_view && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
 #else
                 if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
 #endif
@@ -12976,19 +12976,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const size_t grs_sz = (size_t) T * (size_t) HC * sizeof(float);
                         const size_t inj_sz = (size_t) T * (size_t) HC * sizeof(float);
                         const size_t xn_sz = (size_t) T * (size_t) ldx * sizeof(uint16_t);
+                        const size_t lo_f32_sz = want_fused_imma ? size_t(0) : ((size_t) T * (size_t) LR * sizeof(float));
                         const size_t lo_sz = (size_t) T * (size_t) LR * sizeof(uint16_t);
                         const size_t mx_sz = (size_t) T * (size_t) N * sizeof(float);
                         const size_t m16_sz = (size_t) T * (size_t) N * sizeof(uint16_t);
                         const std::pair<const void*, size_t> outs[] = {
                             {m.grs, grs_sz}, {next_inj_out, inj_sz},
-                            {m.xn16, xn_sz}, {m.lo16, lo_sz},
+                            {m.xn16, xn_sz}, {m.lo, lo_f32_sz}, {m.lo16, lo_sz},
                             {next_mixed_out, mx_sz}, {m.mixed_bf, m16_sz}, {next_mixed_h_out, m16_sz},
                         };
                         bool scratch_disjoint = true;
-                        for (size_t oi = 0; oi < 7 && scratch_disjoint; ++oi) {
+                        for (size_t oi = 0; oi < 8 && scratch_disjoint; ++oi) {
                             if (ovl(outs[oi].first, outs[oi].second, m.R, r_sz)) scratch_disjoint = false;
                             if (ovl(outs[oi].first, outs[oi].second, inj_cur, inj_sz)) scratch_disjoint = false;
-                            for (size_t oj = oi + 1; oj < 7 && scratch_disjoint; ++oj) {
+                            for (size_t oj = oi + 1; oj < 8 && scratch_disjoint; ++oj) {
                                 if (ovl(outs[oi].first, outs[oi].second, outs[oj].first, outs[oj].second))
                                     scratch_disjoint = false;
                             }
@@ -13027,6 +13028,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     next_mixed_out, m.mixed_bf, next_mixed_h_out,
                                     T, m.cs, /*write_full_xn16=*/win == nullptr);
                             } else {
+                                // L2-strip-mined FP32 producer-consumer fusion keeping cuBLAS Split-K bf16 gr_down + gr_silu
+                                // so T <= 1024 is 0-ULP bit-exact to baseline (zero K=8192 linear-accum BF16 midpoint flips,
+                                // zero small-T SM starvation) while keeping R_s + xn_s + lo + lo16 L2-resident on 72 MiB L2.
+                                static std::atomic<int> bf16_strip_dev[64]{};
+                                int cur_dev = -1;
+                                int strip_t = -1;
+                                if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
+                                    strip_t = bf16_strip_dev[cur_dev].load(std::memory_order_acquire);
+                                    if (strip_t == 0) {
+                                        int maj = 0, l2 = 0;
+                                        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, cur_dev) == cudaSuccess &&
+                                            strata::cc_major_of(maj) >= 8) {
+                                            (void) cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, cur_dev);
+                                            strip_t = (l2 >= (32 << 20)) ? 1024 : 2048;
+                                        } else {
+                                            strip_t = -1;
+                                        }
+                                        (void) cudaGetLastError();
+                                        bf16_strip_dev[cur_dev].store(strip_t, std::memory_order_release);
+                                    }
+                                }
                                 const bool deq_next = (!wdn->data && wdn->hc_q8) || (!wun->data && wun->hc_q8);
                                 const uint16_t* const wdn_bf = wdn->data
                                     ? reinterpret_cast<const uint16_t*>(wdn->data)
@@ -13034,23 +13056,77 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const uint16_t* const wun_bf = wun->data
                                     ? reinterpret_cast<const uint16_t*>(wun->data)
                                     : core::NativeDense::hc_bf16_view(*wun, m.cs, 1, 0);
-                                if (wdn_bf && wun_bf) {
-                                    fuse_ok = gr_write_norm_rs_fused_upmix(
-                                        m.R, m.bo,
-                                        fc ? (const void*) m.Dm : nullptr,
-                                        fc ? m.slot_dev : nullptr,
-                                        fc ? m.w : nullptr,
-                                        fc ? m.shared : nullptr,
-                                        fc ? m.sg : nullptr,
-                                        fc, moe_combine_dm16,
-                                        inj_cur, HC,
-                                        (const float*) wnn->data,
-                                        win ? (const uint16_t*) win->data : nullptr,
-                                        wdn_bf, wun_bf,
-                                        EPS, m.grs, m.xn16, ldx,
-                                        m.lo16, next_inj_out,
-                                        next_mixed_out, m.mixed_bf, next_mixed_h_out,
-                                        T, m.cs, /*write_full_xn16=*/win == nullptr);
+                                const bool align_ok = strip_t > 0 && wdn_bf != nullptr && wun_bf != nullptr &&
+                                    m.lo != nullptr && m.lo16 != nullptr && (ldx & 7) == 0 &&
+                                    (((uintptr_t) m.R | (uintptr_t) wnn->data | (uintptr_t) wdn_bf | (uintptr_t) wun_bf |
+                                      (uintptr_t) m.grs | (uintptr_t) m.xn16 | (uintptr_t) m.lo | (uintptr_t) m.lo16 |
+                                      (uintptr_t) next_mixed_out | (uintptr_t) m.mixed_bf | (uintptr_t) next_mixed_h_out) & 15u) == 0 &&
+                                    (fc ? ((((uintptr_t) m.Dm | (uintptr_t) m.shared) & 15u) == 0)
+                                        : ((((uintptr_t) m.bo) & 15u) == 0)) &&
+                                    (!win || (((uintptr_t) win->data) & 15u) == 0);
+                                if (align_ok) {
+                                    const bool write_full_xn = (win == nullptr);
+                                    const float* const wn_f = reinterpret_cast<const float*>(wnn->data);
+                                    const uint16_t* const wi_u16 = win ? reinterpret_cast<const uint16_t*>(win->data) : nullptr;
+                                    const int64_t eff_ldx_arg = (ldx != D) ? ldx : 0;
+                                    bool all_ok = true;
+                                    for (int64_t t0 = 0; t0 < T && all_ok; t0 += strip_t) {
+                                        const int64_t len = (T - t0 < strip_t) ? (T - t0) : strip_t;
+                                        float* const R_s = m.R + t0 * D;
+                                        const float* const bo_s = fc ? nullptr : (m.bo + t0 * N);
+                                        const int32_t* const slot_s = fc ? (m.slot_dev + t0 * K) : nullptr;
+                                        const float* const mw_s = fc ? (m.w + t0 * K) : nullptr;
+                                        const float* const sh_s = fc ? (m.shared + t0 * N) : nullptr;
+                                        const float* const sg_s = fc ? (m.sg + t0) : nullptr;
+                                        const float* const inj_s = inj_cur + t0 * HC;
+                                        float* const rs_s = m.grs + t0 * HC;
+                                        uint16_t* const xn_s = write_full_xn ? (m.xn16 + t0 * ldx) : m.xn16;
+                                        float* const inj_out_s = next_inj_out ? (next_inj_out + t0 * HC) : nullptr;
+                                        float* const mix_s = next_mixed_out ? (next_mixed_out + t0 * N) : nullptr;
+                                        uint16_t* const mix16_s = m.mixed_bf ? (m.mixed_bf + t0 * N) : nullptr;
+                                        uint16_t* const mixh_s = next_mixed_h_out ? (next_mixed_h_out + t0 * N) : nullptr;
+
+                                        // Phase 1: FP32 residual write + RMSNorm + optional inject (vec128) into L2 strip.
+                                        bool p1_ok = false;
+                                        if (fc) {
+                                            if (moe_combine_dm16) {
+                                                const uint16_t* dm16p = reinterpret_cast<const uint16_t*>(m.Dm);
+                                                p1_ok = wi_u16
+                                                    ? gr_combine_f16_write_norm_rs_inject(R_s, dm16p, slot_s, mw_s, sh_s, sg_s,
+                                                          inj_s, HC, wn_f, wi_u16, EPS, rs_s, xn_s, inj_out_s, len, m.cs, nullptr, ldx, false)
+                                                    : gr_combine_f16_write_norm_rs(R_s, dm16p, slot_s, mw_s, sh_s, sg_s,
+                                                          inj_s, HC, wn_f, EPS, rs_s, xn_s, len, m.cs, nullptr, ldx, false);
+                                            } else {
+                                                p1_ok = wi_u16
+                                                    ? gr_combine_f32_write_norm_rs_inject(R_s, m.Dm, slot_s, mw_s, sh_s, sg_s,
+                                                          inj_s, HC, wn_f, wi_u16, EPS, rs_s, xn_s, inj_out_s, len, m.cs, nullptr, ldx, false)
+                                                    : gr_combine_f32_write_norm_rs(R_s, m.Dm, slot_s, mw_s, sh_s, sg_s,
+                                                          inj_s, HC, wn_f, EPS, rs_s, xn_s, len, m.cs, nullptr, ldx, false);
+                                            }
+                                        } else if (wi_u16) {
+                                            p1_ok = gr_write_norm_rs_inject(R_s, bo_s, inj_s, HC, wn_f, wi_u16,
+                                                EPS, rs_s, xn_s, inj_out_s, len, m.cs, nullptr, ldx, false, false);
+                                        } else {
+                                            gr_write_norm_rs(R_s, bo_s, inj_s, HC, wn_f, EPS, rs_s, xn_s, len, m.cs, nullptr, ldx, false, false);
+                                            p1_ok = true;
+                                        }
+                                        if (!p1_ok) { all_ok = false; break; }
+
+                                        // Phase 2: Exact cuBLAS Split-K bf16 down projection + gr_silu inside L2 strip.
+                                        if (deq_next) m.gemm.set_bf16_nocache(true);
+                                        m.gemm.bf16(xn_s, wdn_bf, m.lo, len, LR, D, LR, 0.0f, eff_ldx_arg);
+                                        if (deq_next) m.gemm.set_bf16_nocache(false);
+                                        gr_silu(m.lo, m.lo16, len, m.cs);
+
+                                        // Phase 3: Exact FP32 vec128 gr_upmix reading L2-resident R_s + lo16.
+                                        if (!gr_upmix(m.lo16, wun_bf, R_s, rs_s, wn_f, mix_s, mix16_s, mixh_s, len, m.cs)) {
+                                            if (deq_next) m.gemm.set_bf16_nocache(true);
+                                            m.gemm.bf16(m.lo16, wun_bf, m.gated, len, D, LR);
+                                            if (deq_next) m.gemm.set_bf16_nocache(false);
+                                            gr_mix_r(R_s, rs_s, wn_f, m.gated, mix_s, mix16_s, len, m.cs, mixh_s);
+                                        }
+                                    }
+                                    fuse_ok = all_ok;
                                 }
                                 if (deq_next) {
                                     if (!wdn->data && wdn_bf) core::NativeDense::hc_bf16_release(m.cs, 0, 0);
