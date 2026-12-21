@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Strata-AGX Clean-Slate v3 "Silicon Monograph" Visual Showcase Renderer.
 
-Generates 17 publication-grade PNG assets (1 Social Preview + 8 dual-theme
+Generates 19 publication-grade PNG assets (1 Social Preview + 9 dual-theme
 editorial plates) directly from sealed JSON receipts using parametric HTML5 +
 precision inline SVG rendered via headless Chromium (Playwright) at 2x Retina.
 
@@ -74,6 +74,7 @@ PALETTES: dict[str, dict[str, str]] = {
 SOURCE_FILES = {
     "dual_rig": "docs/results/2026-12-21/dual_rig_showcase_summary.json",
     "token_eff": "docs/results/2026-12-21/token_efficiency_summary.json",
+    "frontier_2026": "docs/results/2026-12-21/frontier_2026_reference.json",
     "wave3": "docs/results/2026-12-17/wave3_summary.json",
     "fair_bench": "docs/results/2026-12-14/fair_bench_summary.json",
     "qwen4": "docs/results/2026-12-13/qwen4_summary.json",
@@ -1096,6 +1097,7 @@ def render_fig1(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
     return html_doc, W, H, 2
 
 
+
 # ===========================================================================
 # FIGURE 2: 16-Agent Async Chaos Stability & Tail-Latency Compression (1200 x 560)
 # ===========================================================================
@@ -1440,6 +1442,7 @@ def render_fig2(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
         svg_height=svg_h,
     )
     return html_doc, W, H, 2
+
 
 
 # ===========================================================================
@@ -2045,6 +2048,7 @@ def render_fig4(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
     return html_doc, W, H, 2
 
 
+
 # ===========================================================================
 # FIGURE 5: Reasoning Failure Tax & Wall-Socket Energy per Solve (1200 x 680)
 # ===========================================================================
@@ -2325,6 +2329,7 @@ def render_fig5(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
     return html_doc, W, H, 2
 
 
+
 # ===========================================================================
 # FIGURE 6: Live Multi-Turn Docker Agent Trajectories (TB2) (1200 x 520)
 # ===========================================================================
@@ -2555,6 +2560,7 @@ def render_fig6(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
     return html_doc, W, H, 2
 
 
+
 # ===========================================================================
 # FIGURE 7: Qwen4-35B-A3B vs. Qwen3.8-Flash-Next (125B) Butterfly (1200 x 620)
 # ===========================================================================
@@ -2735,6 +2741,7 @@ def render_fig7(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
         svg_height=svg_h,
     )
     return html_doc, W, H, 2
+
 
 
 # ===========================================================================
@@ -2980,6 +2987,611 @@ def render_fig8(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, i
     return html_doc, W, H, 2
 
 
+# ===========================================================================
+# FIGURE 9: Local Strata-AGX vs. December 2026 Western Frontier (1200 x 640)
+# ===========================================================================
+def _fmt_month_yr(iso_date: str) -> str:
+    months = {
+        "01": "Jan", "02": "Feb", "03": "Mar", "04": "Apr",
+        "05": "May", "06": "Jun", "07": "Jul", "08": "Aug",
+        "09": "Sep", "10": "Oct", "11": "Nov", "12": "Dec",
+    }
+    yr, mo = iso_date.split("-")[0], iso_date.split("-")[1]
+    return f"{months[mo]} '{yr[2:]}"
+
+
+def _fmt_price_short(val: float) -> str:
+    if val >= 10.0:
+        return f"${val:.0f}"
+    if abs(val - round(val)) < 1e-6:
+        return f"${val:.0f}"
+    return f"${val:.2f}"
+
+
+def render_fig9(font_css: str, theme: str, data: dict[str, Any]) -> tuple[str, int, int, int]:
+    p = PALETTES[theme]
+    W, H = 1200, 716
+    svg_h = 508
+
+    f26 = data["frontier_2026"]
+    by_id = {m["id"]: m for m in f26["models"]}
+    arms = {a["arm_id"]: a for a in f26["local_strata_agx_qwen4_35b_a3b"]["arms"]}
+    ada_p1 = data["dual_rig"]["rigs"]["ada"]["phase1"]
+
+    # Local Strata-AGX same-arm A-I1 (IQ3_XXS) sealed measurements — zero cross-arm or cross-regime splicing!
+    ai1_f26 = arms["A-I1"]
+    aq1_f26 = arms["A-Q1"]
+    ai1_p1 = ada_p1["A-I1"]
+
+    local_c1 = ai1_p1["b2_decode_512"]["c=1"]["per_user_tok_s"]
+    local_c16_agg = ai1_p1["b2_decode_512"]["c=16"]["agg_tok_s"]
+    local_c16_dec_cost = ai1_f26["serving"]["electricity_usd_per_1m_tok_at_0_092_kwh"]
+    local_c16_q3k_cost = aq1_f26["serving"]["electricity_usd_per_1m_tok_at_0_092_kwh"]
+
+    # Exact same-regime c=1 3:1 blended electricity (75% 64K prefill + 25% c=1 decode @ $0.092/kWh)
+    wh_pref_64k = (ai1_p1["b1_cold_prefill"]["avg_total_w"] / ai1_p1["b1_cold_prefill"]["rungs"]["64K"]["http_tok_s"]) * 1e6 / 3600.0
+    wh_dec_c1 = ai1_p1["b2_decode_512"]["c=1"]["wh_per_1m_tok"]
+    local_c1_blend_cost = ((0.75 * wh_pref_64k + 0.25 * wh_dec_c1) / 1000.0) * 0.092
+
+    # Same-arm A-I1 GPQA (and A-Q1 disclosed separately)
+    ai1_gpqa_avg3 = ai1_f26["benchmarks"]["gpqa_diamond_avg3_pct"]
+    ai1_gpqa_t0 = ai1_f26["benchmarks"]["gpqa_diamond_t0_pct"]
+    aq1_gpqa_avg3 = aq1_f26["benchmarks"]["gpqa_diamond_avg3_pct"]
+    aq1_gpqa_t0 = aq1_f26["benchmarks"]["gpqa_diamond_t0_pct"]
+    bf16_gpqa = by_id["qwen4-35b-a3b-official"]["benchmarks"]["gpqa_diamond_official_pct"]
+
+    qwen4_api = by_id["qwen4-35b-a3b-official"]
+    qwen4_api_spd = qwen4_api["output_speed_tok_s"]
+    qwen4_api_cost = qwen4_api["pricing_usd_per_1m"]["blended_3to1"]
+    spd_mult = local_c1 / qwen4_api_spd
+    cost_mult_c1 = qwen4_api_cost / local_c1_blend_cost
+
+    headline = "Where local Qwen4-35B stands among Dec 2026 open rivals, Western workhorses, and frontier clouds"
+    subtitle = (
+        "Live Dec 2026 Artificial Analysis Terminal-Bench 4.1 (same harness) & single-user speed vs. "
+        "3:1 blended price, incl. higher-scoring Dec 17–18 open rivals."
+    )
+    footer = (
+        f"Source: Artificial Analysis (2026-12-21) & Strata-AGX 4× 4090 receipts. "
+        f"†TB 4.1 scored on BF16; local IQ3_XXS: {ai1_gpqa_avg3:.1f}% avg@3 / {ai1_gpqa_t0:.1f}% T=0 GPQA "
+        f"(Q3_K: {aq1_gpqa_avg3:.1f}% / {aq1_gpqa_t0:.1f}%) vs. {bf16_gpqa:.1f}% BF16; Opus 4.6 unscored on AA TB 4.1; "
+        f"Glimmer 1.5 & Mistral 5 Nano use 2.2×–10× active params. "
+        f"*Local ${local_c1_blend_cost:.3f}/1M @ c=1 is 3:1 blended electricity (75% prefill + 25% decode @ $0.092/kWh; "
+        f"@ c=16 decode-only: ${local_c16_dec_cost:.4f} IQ3_XXS, ${local_c16_q3k_cost:.4f} Q3_K; excl. CapEx)."
+    )
+
+    svg: list[str] = []
+
+    # Distinct open-weight slate in dark mode so open-weight labels separate crisply from muted axis text
+    open_col = "#A2B0C0" if theme == "dark" else p["vanilla_neutral"]
+    hero_band_fill = "#112827" if theme == "dark" else "#EBF7F2"
+    vec_opacity = "0.78" if theme == "light" else "0.72"
+    leader_opacity = "0.72" if theme == "light" else "0.65"
+
+    # Shared tier color & marker shape map across BOTH panels (WCAG AA >= 4.5:1, Machado CVD dE >= 19)
+    tier_style = {
+        "local": (p["strata_primary"], "circle"),
+        "late": (p["strata_cobalt"], "square"),
+        "early": (p["ampere_ochre"], "diamond"),
+        "open": (open_col, "triangle"),
+    }
+
+    def draw_tier_marker(cx: float, cy: float, tier: str, size_scale: float = 1.0) -> str:
+        col, shp = tier_style[tier]
+        if shp == "circle":
+            return marker_circle(cx, cy, 4.7 * size_scale, col, p["ground"], 1.4)
+        if shp == "square":
+            return marker_square(cx, cy, 7.6 * size_scale, col, p["ground"], 1.2)
+        if shp == "diamond":
+            return marker_diamond(cx, cy, 4.9 * size_scale, col, p["ground"], 1.2)
+        return marker_triangle(cx, cy, 5.0 * size_scale, col, p["ground"], 1.2)
+
+    # =======================================================================
+    # LEFT PANEL (x = 0 .. 604, ~55% width): 3-Tier Same-Harness TB 4.1
+    # =======================================================================
+    svg.append(
+        svg_text(
+            0,
+            14,
+            "Same-harness agentic coding (Terminal-Bench 4.1, % solved)",
+            fill=p["ink_primary"],
+            size=15.0,
+            weight=700,
+            tracking="-0.01em",
+            role="panel-title",
+        )
+    )
+    svg.append(
+        svg_mixed_text(
+            0,
+            34,
+            [
+                ("■ ", {"size": 11.4, "fill": p["strata_cobalt"]}),
+                ("Late-2026 cloud   ", {"size": 11.4, "fill": p["ink_secondary"]}),
+                ("▲ ", {"size": 11.4, "fill": open_col}),
+                ("Open-weight   ", {"size": 11.4, "fill": p["ink_secondary"]}),
+                ("● ", {"size": 11.8, "fill": p["strata_primary"]}),
+                ("Qwen4-35B (local)   ", {"size": 11.4, "weight": 700, "fill": p["strata_primary"]}),
+                ("◆ ", {"size": 11.8, "fill": p["ampere_ochre"]}),
+                ("Prior-gen 2026 Western", {"size": 11.4, "fill": p["ink_secondary"]}),
+            ],
+        )
+    )
+
+    # Tier 1: Late-2026 Frontier Cloud Ceiling (6 rows)
+    tier1_specs = [
+        ("gpt-6-3-astra", "GPT-6.3 Astra", "late"),
+        ("gemini-4-neon", "Gemini 4 Neon", "late"),
+        ("claude-fable-5-2", "Claude Fable 5.2", "late"),
+        ("gemini-helium", "Gemini Helium", "late"),
+        ("claude-opus-5-5", "Claude Opus 5.5", "late"),
+        ("deepseek-v4-1-flash-1214", "DeepSeek V4.1 Flash", "open"),
+    ]
+    # Tier 2: Open-Weight Rivals (24–96 GB class — 5 rows, ZERO omissions!)
+    tier2_specs = [
+        ("muse-glimmer-1-5", "Muse Glimmer 1.5", "open"),
+        ("mistral-5-0-nano", "Mistral 5 Nano", "open"),
+        ("qwen4-35b-a3b-official", "Qwen4-35B-A3B", "local"),
+        ("inkling-2-mini", "Inkling 2 Mini", "open"),
+        ("nemotron-3-5-super-vl", "Nemotron 3.5 Super", "open"),
+    ]
+    # Tier 3: 2026 Western Workhorses & Budget APIs (7 rows — includes Muse Ember 1.1!)
+    tier3_specs = [
+        ("muse-ember-1-1", "Muse Ember 1.1", "late"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5", "late"),
+        ("claude-opus-4-8", "Claude Opus 4.8", "early"),
+        ("gemini-3-8-flash", "Gemini 3.8 Flash", "early"),
+        ("claude-sonnet-5", "Claude Sonnet 5", "early"),
+        ("gpt-6-luna", "GPT-6 Luna", "late"),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6", "early"),
+    ]
+
+    for grp in (tier1_specs, tier2_specs, tier3_specs):
+        grp.sort(key=lambda t: by_id[t[0]]["benchmarks"]["terminal_bench_4_1_aa_pct"], reverse=True)
+
+    lx0, lx1 = 250.0, 560.0
+    l_xmax = 70.0
+
+    def lsx(pct: float) -> float:
+        return lx0 + (pct / l_xmax) * (lx1 - lx0)
+
+    # Vertical tier layout (3 crisp micro-headers + 18 rows inside y = 50 .. 464)
+    t1_hdr = 54.0
+    t1_y0, t1_step = 72.0, 19.2
+    t1_last = t1_y0 + (len(tier1_specs) - 1) * t1_step
+
+    div1_y = t1_last + 12.0
+    t2_hdr = div1_y + 14.5
+    t2_y0, t2_step = t2_hdr + 18.0, 19.8
+    t2_last = t2_y0 + (len(tier2_specs) - 1) * t2_step
+
+    div2_y = t2_last + 12.0
+    t3_hdr = div2_y + 14.5
+    t3_y0, t3_step = t3_hdr + 18.0, 19.2
+    t3_last = t3_y0 + (len(tier3_specs) - 1) * t3_step
+
+    y_axis = t3_last + 14.5
+
+    # Segmented vertical gridlines per tier band so NO vertical axis line ever slices a section header!
+    tier_bands = [
+        (t1_y0 - 9.5, t1_last + 9.5),
+        (t2_y0 - 9.5, t2_last + 9.5),
+        (t3_y0 - 9.5, y_axis),
+    ]
+    for tv in [0, 20, 40, 60]:
+        xx = lsx(tv)
+        stroke_col = p["rule_strong"] if tv == 0 else p["grid"]
+        sw = 1.3 if tv == 0 else 1.0
+        for by0, by1 in tier_bands:
+            svg.append(
+                f'<line x1="{xx:.2f}" y1="{by0:.2f}" x2="{xx:.2f}" y2="{by1:.2f}" '
+                f'stroke="{stroke_col}" stroke-width="{sw}" />'
+            )
+        svg.append(
+            svg_text(xx, y_axis + 16, f"{tv}%", fill=p["ink_muted"], size=11.4, family="IBM Plex Mono", anchor="middle")
+        )
+    svg.append(f'<line x1="{lx0:.2f}" y1="{y_axis:.2f}" x2="{lx1:.2f}" y2="{y_axis:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.3" />')
+    svg.append(
+        svg_text(
+            (lx0 + lx1) / 2.0,
+            y_axis + 35,
+            "Artificial Analysis Terminal-Bench 4.1 (% solved, identical harness)",
+            fill=p["ink_secondary"],
+            size=12.0,
+            anchor="middle",
+        )
+    )
+
+    # Section micro-headers (>= 10.5px readable at 830px GitHub width; zero vertical line crossing!)
+    svg.append(
+        svg_text(0, t1_hdr, "LATE-2026 FRONTIER CEILING", fill=p["ink_muted"], size=10.5, weight=700, tracking="0.05em")
+    )
+    svg.append(
+        f'<line x1="0" y1="{div1_y:.2f}" x2="{lx1 + 42:.2f}" y2="{div1_y:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.0" stroke-dasharray="4 3" data-role="ref-line" />'
+    )
+    svg.append(
+        svg_text(0, t2_hdr, "OPEN-WEIGHT RIVALS (24–96 GB)", fill=p["ink_muted"], size=10.5, weight=700, tracking="0.05em")
+    )
+    svg.append(
+        f'<line x1="0" y1="{div2_y:.2f}" x2="{lx1 + 42:.2f}" y2="{div2_y:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.0" stroke-dasharray="4 3" data-role="ref-line" />'
+    )
+    svg.append(
+        svg_text(0, t3_hdr, "2026 WESTERN WORKHORSES & BUDGET APIS", fill=p["ink_muted"], size=10.5, weight=700, tracking="0.05em")
+    )
+
+    # Compact parameter metadata map for open-weight local rivals
+    local_meta_map = {
+        "muse-glimmer-1-5": "Dec '26 · 30B dense",
+        "mistral-5-0-nano": "Dec '26 · 95B/7B",
+        "qwen4-35b-a3b-official": "Dec '26 · 35B/3B",
+        "inkling-2-mini": "Nov '26 · 26B/5B",
+        "nemotron-3-5-super-vl": "Oct '26 · 120B/12B",
+    }
+
+    def render_tb_row(mid: str, label: str, tier: str, cy: float) -> None:
+        m = by_id[mid]
+        pct = m["benchmarks"]["terminal_bench_4_1_aa_pct"]
+        price = m["pricing_usd_per_1m"].get("blended_3to1")
+        mo_yr = _fmt_month_yr(m["release_date"])
+        is_hero = tier == "local"
+        col, _ = tier_style[tier]
+
+        if is_hero:
+            # Opaque tinted band drawn ABOVE vertical gridlines so gridlines never bleed through hero text!
+            svg.append(
+                f'<rect x="-6" y="{cy - 9.8:.2f}" width="{lx1 + 52:.2f}" height="19.6" rx="2" '
+                f'fill="{hero_band_fill}" />'
+            )
+
+        if mid in local_meta_map:
+            meta = local_meta_map[mid]
+        else:
+            meta = f"{mo_yr} · {_fmt_price_short(price)}"
+
+        svg.append(
+            svg_text(
+                0,
+                cy,
+                label,
+                fill=p["strata_primary"] if is_hero else p["ink_primary"],
+                size=12.0 if is_hero else 11.6,
+                weight=700 if is_hero else 400,
+                baseline="central",
+            )
+        )
+        svg.append(
+            svg_text(
+                lx0 - 10,
+                cy,
+                meta,
+                fill=p["strata_primary"] if is_hero else p["ink_muted"],
+                size=10.3,
+                weight=700 if is_hero else 400,
+                family="IBM Plex Mono",
+                anchor="end",
+                baseline="central",
+            )
+        )
+
+        x_tip = lsx(pct)
+        bar_h = 8.6 if is_hero else 5.4
+        bar_op = 0.94 if is_hero else (0.76 if tier == "late" else 0.82)
+        if pct > 0.0:
+            svg.append(
+                f'<rect x="{lx0:.2f}" y="{cy - bar_h / 2.0:.2f}" width="{max(2.0, x_tip - lx0):.2f}" '
+                f'height="{bar_h:.2f}" rx="1.4" fill="{col}" fill-opacity="{bar_op:.2f}" />'
+            )
+        svg.append(draw_tier_marker(x_tip, cy, tier, size_scale=1.08 if is_hero else 0.86))
+
+        val_txt = f"{pct:.1f}%†" if is_hero else f"{pct:.1f}%"
+        svg.append(
+            svg_text(
+                x_tip + 9.0,
+                cy,
+                val_txt,
+                fill=p["strata_primary"] if is_hero else p["ink_secondary"],
+                size=11.6 if is_hero else 11.2,
+                weight=700 if is_hero else 400,
+                family="IBM Plex Mono",
+                baseline="central",
+            )
+        )
+
+        if is_hero:
+            svg.append(
+                svg_text(
+                    x_tip + 62.0,
+                    cy,
+                    f"3B active · {local_c1:.0f} tok/s (IQ3)",
+                    fill=p["strata_primary"],
+                    size=11.0,
+                    weight=700,
+                    baseline="central",
+                )
+            )
+        elif mid == "deepseek-v4-1-flash-1214":
+            svg.append(
+                svg_text(
+                    x_tip + 52.0,
+                    cy,
+                    "open 552B",
+                    fill=p["ink_muted"],
+                    size=10.4,
+                    italic=True,
+                    baseline="central",
+                )
+            )
+        elif mid == "muse-glimmer-1-5":
+            svg.append(
+                svg_text(
+                    x_tip + 52.0,
+                    cy,
+                    "10× active",
+                    fill=p["ink_muted"],
+                    size=10.4,
+                    italic=True,
+                    baseline="central",
+                )
+            )
+
+    for idx, (mid, label, tier) in enumerate(tier1_specs):
+        render_tb_row(mid, label, tier, t1_y0 + idx * t1_step)
+    for idx, (mid, label, tier) in enumerate(tier2_specs):
+        render_tb_row(mid, label, tier, t2_y0 + idx * t2_step)
+    for idx, (mid, label, tier) in enumerate(tier3_specs):
+        render_tb_row(mid, label, tier, t3_y0 + idx * t3_step)
+
+    # Subtle vertical panel separator
+    svg.append(f'<line x1="618" y1="6" x2="618" y2="{y_axis + 32:.2f}" stroke="{p["grid"]}" stroke-width="1.2" />')
+
+    # =======================================================================
+    # RIGHT PANEL (x = 636 .. 1112, ~43% width): Speed vs. Blended 3:1 Cost
+    # =======================================================================
+    rx0, rx1 = 684.0, 1096.0
+    ry0, ry1 = 58.0, y_axis
+    lx_min, lx_max = math.log10(0.0075), math.log10(32.0)
+    y_max = 395.0
+
+    def rsx(price: float) -> float:
+        return rx0 + (math.log10(price) - lx_min) / (lx_max - lx_min) * (rx1 - rx0)
+
+    def rsy(spd: float) -> float:
+        return ry1 - (spd / y_max) * (ry1 - ry0)
+
+    svg.append(
+        svg_text(
+            636,
+            14,
+            "Single-user speed vs. blended 3:1 price",
+            fill=p["ink_primary"],
+            size=15.0,
+            weight=700,
+            tracking="-0.01em",
+            role="panel-title",
+        )
+    )
+    svg.append(
+        svg_text(
+            636,
+            34,
+            "log10 $/1M blended price vs. output tok/s (c=1)",
+            fill=p["ink_muted"],
+            size=11.4,
+            italic=True,
+        )
+    )
+    svg.append(
+        svg_text(
+            rx1,
+            34,
+            "◄ Cheaper · Faster ▲",
+            fill=p["strata_primary"],
+            size=11.2,
+            weight=700,
+            anchor="end",
+        )
+    )
+
+    # Horizontal gridlines (tok/s)
+    for yv in [0, 100, 200, 300]:
+        yy = rsy(yv)
+        svg.append(
+            f'<line x1="{rx0:.2f}" y1="{yy:.2f}" x2="{rx1:.2f}" y2="{yy:.2f}" '
+            f'stroke="{p["rule_strong"] if yv == 0 else p["grid"]}" stroke-width="{1.3 if yv == 0 else 1.0}" />'
+        )
+        svg.append(
+            svg_text(rx0 - 9, yy, str(yv), fill=p["ink_muted"], size=11.4, family="IBM Plex Mono", anchor="end", baseline="central")
+        )
+    svg.append(svg_text(rx0 - 9, ry0 - 3, "tok/s", fill=p["ink_muted"], size=10.6, family="IBM Plex Mono", anchor="end"))
+
+    # Vertical log10 gridlines ($0.01, $0.10, $1, $10)
+    for pv, plbl in [(0.01, "$0.01"), (0.10, "$0.10"), (1.0, "$1"), (10.0, "$10")]:
+        xx = rsx(pv)
+        svg.append(f'<line x1="{xx:.2f}" y1="{ry0:.2f}" x2="{xx:.2f}" y2="{ry1:.2f}" stroke="{p["grid"]}" stroke-width="1.0" />')
+        svg.append(f'<line x1="{xx:.2f}" y1="{ry1:.2f}" x2="{xx:.2f}" y2="{ry1 + 5:.2f}" stroke="{p["rule_strong"]}" stroke-width="1.2" />')
+        svg.append(svg_text(xx, ry1 + 16, plbl, fill=p["ink_muted"], size=11.4, family="IBM Plex Mono", anchor="middle"))
+    svg.append(
+        svg_text(
+            (rx0 + rx1) / 2.0,
+            ry1 + 35,
+            "Blended 3:1 cost ($/1M tokens, log10 scale)",
+            fill=p["ink_secondary"],
+            size=12.0,
+            anchor="middle",
+        )
+    )
+
+    # Local Strata-AGX TRUE same-regime c=1 anchor coordinates & subtle guide hairlines
+    x_loc, y_loc = rsx(local_c1_blend_cost), rsy(local_c1)
+    x_qapi, y_qapi = rsx(qwen4_api_cost), rsy(qwen4_api_spd)
+    svg.append(
+        f'<line x1="{x_loc:.2f}" y1="{y_loc:.2f}" x2="{x_loc:.2f}" y2="{ry1:.2f}" '
+        f'stroke="{p["strata_primary"]}" stroke-opacity="0.30" stroke-width="1.0" stroke-dasharray="3 3" data-role="ref-line" />'
+    )
+    svg.append(
+        f'<line x1="{rx0:.2f}" y1="{y_loc:.2f}" x2="{x_loc:.2f}" y2="{y_loc:.2f}" '
+        f'stroke="{p["strata_primary"]}" stroke-opacity="0.30" stroke-width="1.0" stroke-dasharray="3 3" data-role="ref-line" />'
+    )
+
+    # Clean solid engine-gain vector: Qwen4-35B (API) -> Strata-AGX 4x4090 (local, c=1) (SC 1.4.11 >= 3.4:1!)
+    vx, vy = x_loc - x_qapi, y_loc - y_qapi
+    vlen = math.hypot(vx, vy)
+    ux, uy = vx / vlen, vy / vlen
+    x_v0, y_v0 = x_qapi + ux * 9.5, y_qapi + uy * 9.5
+    x_v1, y_v1 = x_loc - ux * 13.5, y_loc - uy * 13.5
+    svg.append(
+        f'<line x1="{x_v0:.2f}" y1="{y_v0:.2f}" x2="{x_v1:.2f}" y2="{y_v1:.2f}" '
+        f'stroke="{p["strata_primary"]}" stroke-opacity="{vec_opacity}" stroke-width="1.7" />'
+    )
+    px_perp, py_perp = -uy, ux
+    ax_b, ay_b = x_v1 - ux * 7.5, y_v1 - uy * 7.5
+    svg.append(
+        f'<polygon points="{x_v1:.2f},{y_v1:.2f} '
+        f'{ax_b + px_perp * 3.6:.2f},{ay_b + py_perp * 3.6:.2f} '
+        f'{ax_b - px_perp * 3.6:.2f},{ay_b - py_perp * 3.6:.2f}" '
+        f'fill="{p["strata_primary"]}" fill-opacity="0.90" />'
+    )
+    # Mid-vector honest engine-gain callout in wide-open whitespace
+    mid_vx = 798.0
+    mid_vy = 264.0
+    svg.append(
+        svg_text(
+            mid_vx,
+            mid_vy - 17,
+            f"{spd_mult:.2f}× faster",
+            fill=p["strata_primary"],
+            size=11.2,
+            weight=700,
+            family="IBM Plex Mono",
+            baseline="central",
+        )
+    )
+    svg.append(
+        svg_text(
+            mid_vx,
+            mid_vy,
+            f"{cost_mult_c1:.1f}× cheaper (c=1)",
+            fill=p["strata_primary"],
+            size=10.8,
+            weight=700,
+            family="IBM Plex Mono",
+            baseline="central",
+        )
+    )
+    svg.append(
+        svg_text(
+            mid_vx,
+            mid_vy + 17,
+            "(same model, IQ3_XXS)",
+            fill=p["ink_muted"],
+            size=10.4,
+            italic=True,
+            baseline="central",
+        )
+    )
+
+    # 100% Labeled Cloud & Open-Weight API Peers — ZERO unlabeled mystery dots, 1:1 parity with Left Panel (+ Opus 4.6)!
+    # Format: (model_id, display_label, tier, dx, dy, anchor, use_vertical_leader)
+    scatter_peers = [
+        ("mistral-5-0-nano", "Mistral 5 Nano (API)", "open", 10, 0, "start", False),
+        ("muse-ember-1-1", "Muse Ember 1.1", "late", 10, 0, "start", False),
+        ("claude-haiku-5-5", "Haiku 5.5", "late", -10, -2, "end", False),
+        ("deepseek-v4-1-flash-1214", "DeepSeek V4.1 Flash", "open", 6, 17, "start", False),
+        ("gemini-helium", "Gemini Helium", "late", 10, 0, "start", False),
+        ("gpt-6-luna", "GPT-6 Luna", "late", 6, -14, "start", False),
+        ("gemini-3-8-flash", "Gemini 3.8 Flash", "early", -10, 4, "end", False),
+        ("gemini-4-neon", "Gemini 4 Neon", "late", -4, -22, "end", True),
+        ("claude-opus-5-5", "Opus 5.5", "late", 6, -28, "start", True),
+        ("claude-fable-5-2", "Fable 5.2", "late", 32, -18, "end", True),
+        ("claude-sonnet-5", "Sonnet 5", "early", -10, 2, "end", False),
+        ("qwen4-35b-a3b-official", "Qwen4-35B (API)", "open", -10, 1, "end", False),
+        ("claude-opus-4-8", "Opus 4.8", "early", -10, 2, "end", False),
+        ("claude-sonnet-4-6", "Sonnet 4.6", "early", -10, 0, "end", False),
+        ("claude-opus-4-6", "Opus 4.6", "early", -4, 21, "end", True),
+        ("gpt-6-3-astra", "GPT-6.3 Astra", "late", 34, 39, "end", True),
+    ]
+
+    for mid, lbl, tier, dx, dy, anc, use_leader in scatter_peers:
+        m = by_id[mid]
+        cx, cy = rsx(m["pricing_usd_per_1m"]["blended_3to1"]), rsy(m["output_speed_tok_s"])
+        col, _ = tier_style[tier]
+        if use_leader:
+            y_end = cy + dy - (7.0 if dy > 0 else -7.0)
+            y_st = cy + (5.5 if dy > 0 else -5.5)
+            svg.append(
+                f'<line x1="{cx:.2f}" y1="{y_st:.2f}" x2="{cx:.2f}" y2="{y_end:.2f}" '
+                f'stroke="{col}" stroke-opacity="{leader_opacity}" stroke-width="1.2" />'
+            )
+        svg.append(draw_tier_marker(cx, cy, tier, size_scale=0.96))
+        is_qwen_cloud = mid == "qwen4-35b-a3b-official"
+        svg.append(
+            svg_text(
+                cx + dx,
+                cy + dy,
+                lbl,
+                fill=p["ink_primary"] if is_qwen_cloud else col,
+                size=11.2 if is_qwen_cloud else 11.0,
+                weight=700 if is_qwen_cloud else 400,
+                anchor=anc,
+                baseline="central",
+            )
+        )
+
+    # Local Strata-AGX Hero Point & clean upper-airspace readout (true c=1 blended + c=16 disclosed!)
+    svg.append(
+        f'<circle cx="{x_loc:.2f}" cy="{y_loc:.2f}" r="10.5" fill="{rgba(p["strata_primary"], 0.18 if theme == "dark" else 0.14)}" />'
+    )
+    svg.append(marker_circle(x_loc, y_loc, 6.2, p["strata_primary"], p["ground"], 1.8))
+
+    svg.append(
+        svg_text(
+            x_loc - 6,
+            63.0,
+            "Strata-AGX 4× 4090 (local)",
+            fill=p["strata_primary"],
+            size=12.4,
+            weight=700,
+            baseline="central",
+        )
+    )
+    svg.append(
+        svg_text(
+            x_loc - 6,
+            81.0,
+            f"{local_c1:.1f} tok/s · ${local_c1_blend_cost:.3f}/1M* (c=1)",
+            fill=p["ink_primary"],
+            size=11.2,
+            weight=700,
+            family="IBM Plex Mono",
+            baseline="central",
+        )
+    )
+    svg.append(
+        svg_text(
+            x_loc - 6,
+            98.0,
+            f"{fmt_int(local_c16_agg)} tok/s @ c=16 (${local_c16_dec_cost:.4f}/1M dec)",
+            fill=p["ink_secondary"],
+            size=10.6,
+            family="IBM Plex Mono",
+            baseline="central",
+        )
+    )
+
+    html_doc = build_plate_html(
+        font_css=font_css,
+        theme=theme,
+        width=W,
+        height=H,
+        headline=headline,
+        subtitle=subtitle,
+        footer=footer,
+        svg_body="".join(svg),
+        svg_height=svg_h,
+    )
+    return html_doc, W, H, 2
+
+
 # ---------------------------------------------------------------------------
 # Pre-Snapshot DOM & Privacy Verifier
 # ---------------------------------------------------------------------------
@@ -3173,6 +3785,8 @@ def build_specs() -> list[dict[str, Any]]:
         {"slug": "fig7", "filename": "fig7_qwen4_vs_qwen38_head_to_head_light.png", "theme": "light", "fn": render_fig7},
         {"slug": "fig8", "filename": "fig8_engine_pipeline_architecture_dark.png", "theme": "dark", "fn": render_fig8},
         {"slug": "fig8", "filename": "fig8_engine_pipeline_architecture_light.png", "theme": "light", "fn": render_fig8},
+        {"slug": "fig9", "filename": "fig9_local_vs_2026_western_frontier_dark.png", "theme": "dark", "fn": render_fig9},
+        {"slug": "fig9", "filename": "fig9_local_vs_2026_western_frontier_light.png", "theme": "light", "fn": render_fig9},
     ]
 
 

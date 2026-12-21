@@ -212,16 +212,63 @@ Every row below runs the **exact same benchmark, harness, and sample count** on 
 
 ---
 
-## 5. Energy Efficiency and Dec 2026 ROI
+## 5. Dec 2026 Open Rivals, Western Frontier Context & Energy ROI
 
-All wall-power measurements apply **`(GPU_W + CPU_Package_W) × 1.10`** (`+10%` motherboard, RAM, NVMe, fans, and PSU overhead). Electricity is priced at **`$0.092/kWh`** (international USD reference rate), compared strictly against **fair December 2026 open-weight serverless APIs and 6–9 month old Western workhorse peers** — never current-month Western flagship pricing:
+Live December 21, 2026 [Artificial Analysis](https://artificialanalysis.ai/) & official model-card context ([docs/results/2026-12-21/frontier_2026_reference.json](results/2026-12-21/frontier_2026_reference.json)). **Never mix `Terminal-Bench` versions** (`2.0` vs. `2.1` vs. `Hard` vs. `4.1`) or **`AA Intelligence Index` versions** (`v4.x` vs. `v5.1`). Early-2026 Western models (`Claude Opus 4.6`, `Gemini 3.1 Pro`, `GPT-5.4`) predate `AA v5.1` and carry `—` in that column; `Qwen4-35B-A3B`'s `AA v5.1` (`23.92`) and `TB 4.1` (`21.21%`) scores reflect full **`BF16` weights**, not local quantized `IQ3_XXS` / `Q3_K_XXS`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/fig9_local_vs_2026_western_frontier_dark.png">
+  <img src="assets/fig9_local_vs_2026_western_frontier_light.png" alt="Where Local Qwen4-35B Stands Among Dec 2026 Open Rivals, Western Workhorses, and Frontier Clouds">
+</picture>
+
+### 5A. Three-Tier Live Peer Table (Artificial Analysis Snapshot `2026-12-21`)
+
+| Tier | Model | Release | Weights / Params | AA v5.1 | TB 4.1 | FrontierCode 2.0 | GPQA-D (AA / Off.) | `3:1` Blended `$/1M` | Speed (`tok/s`) | Source |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **Late-2026 Frontier Cloud** | **`GPT-6.3 Astra`** | Dec '26 | Closed | 61.46 | **66.16%** | 48.36% | — | $16.00 | 55.6 | [AA](https://artificialanalysis.ai/models/gpt-6-3-astra) |
+| **Late-2026 Frontier Cloud** | **`Gemini 4 Neon`** | Nov '26 | Closed | 59.10 | 65.15% | 44.41% | — | $6.00 | 132.4 | [AA](https://artificialanalysis.ai/models/gemini-4-neon) |
+| **Late-2026 Frontier Cloud** | **`Claude Sonnet 5.5`** | Sep '26 | Closed | 51.96 | 65.15% | 41.94% | — | $4.00 | 153.6 | [AA](https://artificialanalysis.ai/models/claude-sonnet-5-5) |
+| **Late-2026 Frontier Cloud** | **`Claude Fable 5.2`** | Nov '26 | Closed | **61.62** | 61.62% | **48.76%** | — | $16.00 | 110.2 | [AA](https://artificialanalysis.ai/models/claude-fable-5-2) |
+| **Late-2026 Frontier Cloud** | **`Gemini Helium`** | Dec '26 | Closed | 54.76 | 61.62% | 40.16% | — | $3.00 | 246.2 | [AA](https://artificialanalysis.ai/models/gemini-helium) |
+| **Late-2026 Frontier Cloud** | **`Claude Opus 5.5`** | Sep '26 | Closed | 55.13 | 59.09% | 46.90% | — | $8.00 | 119.0 | [AA](https://artificialanalysis.ai/models/claude-opus-5-5) |
+| **Late-2026 Frontier Cloud** | **`DeepSeek V4.1 Flash`** | Dec '26 | Open `~552B/16B` | 37.67 | 53.03% | 28.40% | — | $0.525 | 246.2 | [AA](https://artificialanalysis.ai/models/deepseek-v4-1-flash) |
+| **Local Open-Weight Rival** | **`Muse Glimmer 1.5`** | Dec 18 '26 | Open `30B` dense | 30.96 | **34.85%** | 26.22% | — | — *(self-host)* | — | [AA](https://artificialanalysis.ai/models/muse-glimmer-1-5) |
+| **Local Open-Weight Rival** | **`Mistral 5 Nano`** | Dec 17 '26 | Open `95B/7B` MoE | **33.28** | 32.83% | **28.16%** | — | $0.154 | **320.7** | [AA](https://artificialanalysis.ai/models/mistral-5-0-nano) |
+| **Local Target (`BF16` ref)** | **`Qwen4-35B-A3B`** | Dec 4 '26 | Open `35B/3B` MoE | 23.92 | 21.21%† | 16.06% | — / 86.9% | $0.135 | 101.8 | [AA](https://artificialanalysis.ai/models/qwen4-35b-a3b) |
+| **Local Target (quantized)** | **`Strata-AGX` `IQ3_XXS` (`4× 4090`)** | Dec '26 | `3`-bit `35B/3B` | — | —† | — | 81.0% `avg@3` / 81.3% `T=0` | **$0.0201**\* (`$0.0145` `c=16` dec) | **337.2** (`2,537` `c=16`) | Receipt |
+| **Local Target (quantized)** | **`Strata-AGX` `Q3_K_XXS` (`4× 4090`)** | Dec '26 | `3`-bit `35B/3B` | — | —† | — | 80.0% `avg@3` / 82.8% `T=0` | **$0.0171**\* (`$0.0124` `c=16` dec) | **278.1** (`2,262` `c=16`) | Receipt |
+| **Local Open-Weight Rival** | **`Inkling 2 Mini`** | Nov '26 | Open `26B/5B` | 19.01 | 5.56% | 15.10% | — | $0.238 | 105.1 | [AA](https://artificialanalysis.ai/models/inkling-2-mini) |
+| **Local Open-Weight Rival** | **`Nemotron 3.5 Super VL`** | Oct '26 | Open `120B/12B` | 12.51 | 0.00% | 6.11% | — | $0.238 | 387.4 | [AA](https://artificialanalysis.ai/models/nemotron-3-5-super-vl) |
+| **Workhorse & Budget API** | **`Muse Ember 1.1`** | Dec '26 | Closed API | **37.09** | **54.04%** | 29.73% | — | **$0.140** | 289.6 | [AA](https://artificialanalysis.ai/models/muse-ember-1-1) |
+| **Workhorse & Budget API** | **`Claude Haiku 5.5`** | Oct '26 | Closed | 34.05 | 33.33% | **34.93%** | — | $0.200 | 260.2 | [AA](https://artificialanalysis.ai/models/claude-haiku-5-5) |
+| **Workhorse & Budget API** | **`Claude Opus 4.8`** | May '26 | Closed | — | 21.72% | — | 92.0% / — | $10.00 | 88.2 | [AA](https://artificialanalysis.ai/models/claude-opus-4-8) |
+| **Workhorse & Budget API** | **`Gemini 3.8 Flash`** | Sep '26 | Closed | — | 18.18% | 18.74% | **95.3%** / — | $1.50 | 132.6 | [AA](https://artificialanalysis.ai/models/gemini-3-8-flash) |
+| **Workhorse & Budget API** | **`Claude Sonnet 5`** | Jun '26 | Closed | — | 14.65% | 17.62% | 91.1% / — | $4.00 | 107.3 | [AA](https://artificialanalysis.ai/models/claude-sonnet-5) |
+| **Workhorse & Budget API** | **`GPT-6 Luna`** | Sep '26 | Closed | 24.39 | 12.63% | — | — | $0.200 | 143.3 | [AA](https://artificialanalysis.ai/models/gpt-6-luna) |
+| **Workhorse & Budget API** | **`Gemini 3.1 Pro Preview`** | Feb '26 | Closed | — | 4.04% | — | 94.1% / 94.3% | $4.50 | 125.4 | [AA](https://artificialanalysis.ai/models/gemini-3-1-pro-preview) |
+| **Workhorse & Budget API** | **`Claude Sonnet 4.6`** | Feb '26 | Closed | — | 2.53% | — | 87.5% / 89.9% | $6.00 | 61.1 | [AA](https://artificialanalysis.ai/models/claude-sonnet-4-6) |
+| **Workhorse & Budget API** | **`Claude Opus 4.6`** | Feb '26 | Closed | — | — *(TB 2.0: 65.4%)* | — | 89.6% / 91.3% | $10.00 | 55.0 | [AA](https://artificialanalysis.ai/models/claude-opus-4-6) |
+| **Workhorse & Budget API** | **`GPT-5.4` / `GPT-5.4 mini`** | Mar '26 | Closed | — | — / 2.02% | — | 92.0% / 87.5% (AA) | $5.625 / $1.688 | 86.5 / 192.4 | [AA](https://artificialanalysis.ai/models/gpt-5-4) |
+
+<sub>\*Local electricity-only marginal cost at `$0.092/kWh` (`excl. CapEx`): `c=1` `3:1` blended uses `75%` cold prefill (`64K`) + `25%` `c=1` decode (`IQ3_XXS`: `7.67` / `849.36 Wh/1M` → `$0.0201/1M`; `Q3_K_XXS`: `8.98` / `715.79 Wh/1M` → `$0.0171/1M`). `c=16` decode-only is `$0.0145/1M` (`IQ3_XXS`, `157.6 Wh/1M`) and `$0.0124/1M` (`Q3_K_XXS`, `135.0 Wh/1M`). †AA `TB 4.1` (`21.21%`) and `AA v5.1` (`23.92`) were measured on `BF16` weights; local `Strata-AGX` arms run quantized `IQ3_XXS` / `Q3_K_XXS` weights and were not scored on AA `TB 4.1`. Note: `BFCL v4` raw CSV rows for `Opus 4.5`, `Sonnet 4.5`, and `Gemini 3 Pro` are frequently mislabeled as 2026 models by aggregators; `aider.chat` froze in Oct 2025.</sub>
+
+### 5B. Honest `Qwen4-35B-A3B` Trade-Offs & Known Community Disclosures
+
+1. **Thinking-Token Verbosity & Long-Context Loops:** On Artificial Analysis `v5.1`, `Qwen4-35B-A3B` burns **`213.03M` output tokens** (`205.1K/task`) — `2.5×–3.1×` more than `Muse Glimmer 1.5` (`84.59M` / `66.2K/task`). Community reports ([HF Discussion #179](https://huggingface.co/Qwen/Qwen4-35B-A3B/discussions/179)) document `25K–51K`-character reasoning loops during `112K–165K` agentic tool-history replay even on official `Q8_0` shards, and repetition loops past `240K` context. This matches our own measured `2.7×–12.7×` failed-to-solved output-token tax in Section 3.
+2. **Hybrid Trunk & `20B` `PLE` Quantization Sensitivity:** Because the `56.8B` on-disk footprint mixes a `20B` layer-2 n-gram `PLE` table with `30` Gated DeltaNet + `10` QSA trunk layers, community quant audits warn of sharp quality degradation and runaway thinking when the attention trunk or `PLE` table is aggressively quantized. Keeping `PLE` in `Q8_0` or `BF16` RAM (and protecting trunk precision) is essential — directly motivating `Strata-AGX`'s `2 MiB` THP `PLE` lock and optional `BF16 PLE` mode (`+17.9 GiB` RAM).
+3. **Outpaced on Coding Depth Two Weeks After Launch:** `Mistral 5 Nano` (`95B/7B`, Dec 17: `33.28` AA `v5.1`, `32.8%` `TB 4.1`, `17.6%` hallucination) and `Muse Glimmer 1.5` (`30B` dense, Dec 18: `30.96` AA `v5.1`, `34.9%` `TB 4.1`, `74.1%` `DeepSWE`, `2.5×` leaner outputs, though `33.9%` hallucination vs. `Qwen4`'s `20.4%`) beat `Qwen4-35B-A3B` on coding depth. Meanwhile, Meta's closed **`Muse Ember 1.1`** API (`$0.14/1M` blended, `37.09` AA `v5.1`, `54.0%` `TB 4.1`) shows why local `35B-A3B` makes sense for **privacy, offline sovereignty, zero rate limits, custom fine-tunes, and `3B`-active MoE multi-agent throughput (`2,537 tok/s` at `c=16` with `16 × 512K` KV)** — not for pretending to beat cloud APIs on raw intelligence.
+4. **Instruction-Following & Tool-Parser Quirks:** Independent benchmarks ([HF Discussion #141](https://huggingface.co/Qwen/Qwen4-35B-A3B/discussions/141)) report lower non-thinking/instruction-following scores versus `Qwen3.8-27B` (`IFBench` `46.2%` vs. `69.8%`, `IFEval` `84.3%` vs. `92.8%`) alongside wins on agentic tool benchmarks (`MCP Atlas` `69.0%` vs. `62.0%`). Omitting the exact `qwen4` tool/reasoning parser flags causes raw tool-text leaks or repeated identical tool invocations.
+
+### 5C. Energy Efficiency & High-Volume Hardware Break-Even (`$0.092/kWh`)
+
+All wall-power measurements apply **`(GPU_W + CPU_Package_W) × 1.10`** (`+10%` motherboard, RAM, NVMe, fans, and PSU overhead). Electricity is priced at **`$0.092/kWh`** (international USD reference rate):
 
 | Workload Mix (`90%` in [`80%` cached] + `10%` out, `1B` tokens) | Rate / 1B Tokens (USD) | Local Wall Power Cost (`$0.092/kWh` + NVMe) | Local Net Margin | Break-Even at `30B tok/mo` (`$12,000` estate) |
 | --- | ---: | ---: | ---: | ---: |
 | **`DeepSeek-V4.1-Flash`** (24/7 Blended API) | $107.73 | $4.24 | **96.1%** | **3.87 mo (`118 d`)** |
 | **`Alibaba Qwen4-35B-A3B`** (Exact-Model Floor) | $48.96 | $4.24 | **91.3%** | **8.94 mo (`272 d`)** |
-| **`Gemini 3 Flash`** (6–8 mo Western workhorse) | $426.00 | $4.24 | **99.0%** | **0.95 mo (`29 d`)** |
-| **`GPT-5.4 mini`** (6–8 mo Western workhorse) | $639.00 | $4.24 | **99.3%** | **0.63 mo (`19 d`)** |
+| **`Gemini 3 Flash`** (prior-gen Western workhorse) | $426.00 | $4.24 | **99.0%** | **0.95 mo (`29 d`)** |
+| **`GPT-5.4 mini`** (prior-gen Western workhorse) | $639.00 | $4.24 | **99.3%** | **0.63 mo (`19 d`)** |
 | **Dedicated Cloud `4× 4090 + 2× 3090`** (24/7 rental) | ~$1,577/mo | ~$72/mo | — | **8.0 mo** |
 
 <sub>At light usage (`1.5B tok/mo`), owning hardware loses money due to idle standby power (`~398 W` wall on `4× RTX 4090`). Self-hosting wins decisively above `~12–15B tok/mo` or `>= 6–8 hr/day` of multi-agent workloads. Avoided API spend is an economic comparison, not cash revenue.</sub>
@@ -234,7 +281,7 @@ Reproduce smoke and benchmark checks locally with [`scripts/reproduce_showcase.s
 
 | Campaign Date | Scope | Commit Reference | Primary Receipts |
 | --- | --- | --- | --- |
-| **2026-12-21** | Dual-rig (`4× RTX 4090` + `2× RTX 3090`) serving, energy, chaos, `2×4` quality-lift, `EVAL-1`/`EVAL-2` rescored full certification, token efficiency & Terminal-Bench 2.0 trajectories | `Strata-AGX` `61cb995f5` | [dual_rig_showcase_summary.json](results/2026-12-21/dual_rig_showcase_summary.json), [token_efficiency_summary.json](results/2026-12-21/token_efficiency_summary.json) |
+| **2026-12-21** | Dual-rig (`4× RTX 4090` + `2× RTX 3090`) serving, energy, chaos, `2×4` quality-lift, `EVAL-1`/`EVAL-2` rescored full certification, token efficiency, Terminal-Bench 2.0 trajectories & Dec 2026 peer reference | `Strata-AGX` `61cb995f5` | [dual_rig_showcase_summary.json](results/2026-12-21/dual_rig_showcase_summary.json), [token_efficiency_summary.json](results/2026-12-21/token_efficiency_summary.json), [frontier_2026_reference.json](results/2026-12-21/frontier_2026_reference.json) |
 | **2026-12-17** | Matched-gateway `Qwen4` vs. `Qwen3.8` serving & parity baseline (Section 4B reference rows) | `Strata-AGX` `494641132` | [wave3_summary.json](results/2026-12-17/wave3_summary.json) |
 | **2026-12-14** | Matched `Qwen4` vs. `Qwen3.8` cross-model gateway run | `Strata-AGX` `a754e3e24` vs. Vanilla `c6957016d` | [fair_bench_summary.json](results/2026-12-14/fair_bench_summary.json) |
 | **2026-12-13** | `Qwen4-35B-A3B` 27-suite capability & Vision-5 | `Strata-AGX` `36fa869ea` / `a754e3e24` | [qwen4_summary.json](results/2026-12-13/qwen4_summary.json) |

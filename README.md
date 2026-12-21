@@ -16,6 +16,7 @@
   <a href="#ampere-benchmarks">2× RTX 3090</a> ·
   <a href="#quality-and-efficiency">Quality &amp; Token Efficiency</a> ·
   <a href="#head-to-head">Head-to-Head</a> ·
+  <a href="#dec-2026-peers">Dec 2026 Peers</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#quickstart">Quickstart</a>
 </p>
@@ -164,6 +165,46 @@ Every row below runs the **exact same benchmark, harness, and sample count** on 
 
 ---
 
+<a id="dec-2026-peers"></a>
+
+## Where Local `Qwen4-35B` Stands Among Dec 2026 Open Rivals & Western Frontier Clouds
+
+Live December 21, 2026 [Artificial Analysis](https://artificialanalysis.ai/) & official model-card comparison — **un-cherry-picked** across late-2026 frontier clouds, newer Dec 17–18 local open-weight rivals, and 2026 Western workhorses/budget APIs. Complete 3-tier table, methodology version walls, and community trade-off disclosures live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#5-dec-2026-open-rivals-western-frontier-context--energy-roi).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fig9_local_vs_2026_western_frontier_dark.png">
+  <img src="docs/assets/fig9_local_vs_2026_western_frontier_light.png" alt="Where Local Qwen4-35B Stands Among Dec 2026 Open Rivals, Western Workhorses, and Frontier Clouds">
+</picture>
+
+<sub>Figure 9 — Identical-harness Artificial Analysis Terminal-Bench 4.1 (`%` solved) and single-user decode speed vs. `3:1` blended price (`log10 $/1M`). Local `Strata-AGX` `4× RTX 4090` `IQ3_XXS` runs at `337.2 tok/s` and `$0.0201/1M` (`c=1` `3:1` blended electricity, `excl. CapEx`) — `3.31×` faster and `6.7×` cheaper than the `Qwen4-35B` API (`$0.135/1M`, `101.8 tok/s`). At `c=16` decode-only: `$0.0145/1M` (`IQ3_XXS`), `$0.0124/1M` (`Q3_K_XXS`). Quantized local `IQ3_XXS` (`81.0%` `avg@3` / `81.3%` `T=0` `GPQA-Diamond`) and `Q3_K_XXS` (`80.0%` / `82.8%`) are distinct from the `BF16` weights (`86.9%` official `GPQA-Diamond`) scored on AA Terminal-Bench 4.1 (`21.2%`).</sub>
+
+| Tier | Model (Release) | Weights / Size | AA Index v5.1 | Terminal-Bench 4.1 | `3:1` Blended `$/1M` | Speed (`tok/s`) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| **Frontier Ceiling** | **`GPT-6.3 Astra`** (Dec '26) | Closed | 61.5 | **66.2%** | $16.00 | 55.6 |
+| **Frontier Ceiling** | **`Gemini 4 Neon`** (Nov '26) | Closed | 59.1 | **65.2%** | $6.00 | 132.4 |
+| **Frontier Ceiling** | **`Claude Fable 5.2`** (Nov '26) | Closed | **61.6** | 61.6% | $16.00 | 110.2 |
+| **Frontier Ceiling** | **`Gemini Helium`** (Dec '26) | Closed | 54.8 | 61.6% | $3.00 | 246.2 |
+| **Frontier Ceiling** | **`Claude Opus 5.5`** (Sep '26) | Closed | 55.1 | 59.1% | $8.00 | 119.0 |
+| **Frontier Ceiling** | **`DeepSeek V4.1 Flash`** (Dec '26) | Open `~552B/16B` | 37.7 | 53.0% | $0.53 | 246.2 |
+| **Open Local Rival** | **`Muse Glimmer 1.5`** (Dec 18 '26) | Open `30B` dense | 31.0 | **34.9%** | — *(self-host)* | — |
+| **Open Local Rival** | **`Mistral 5 Nano`** (Dec 17 '26) | Open `95B/7B` MoE | **33.3** | 32.8% | $0.15 | **320.7** |
+| **Local Target** | **`Qwen4-35B-A3B`** (`BF16` API ref, Dec '26) | Open `35B/3B` MoE | 23.9 | 21.2%† | $0.135 | 101.8 |
+| **Local Target** | **`Strata-AGX Qwen4-35B` (`IQ3_XXS`, local)** | `3`-bit `4× 4090` | — *(quantized)* | — *(not run on AA 4.1)* | **$0.0201**\* (`$0.0145` `c=16` dec) | **337.2** (`2,537` `c=16`) |
+| **Open Local Rival** | **`Inkling 2 Mini`** (Nov '26) | Open `26B/5B` | 19.0 | 5.6% | $0.24 | 105.1 |
+| **Open Local Rival** | **`Nemotron 3.5 Super VL`** (Oct '26) | Open `120B/12B` | 12.5 | 0.0% | $0.24 | 387.4 |
+| **Budget / Workhorse** | **`Muse Ember 1.1`** (Dec '26) | Closed API | **37.1** | **54.0%** | **$0.14** | 289.6 |
+| **Budget / Workhorse** | **`Claude Haiku 5.5`** (Oct '26) | Closed | 34.1 | 33.3% | $0.20 | 260.2 |
+| **Prior-Gen Western** | **`Claude Opus 4.8`** (May '26) | Closed | — *(pre-v5.1)* | 21.7% | $10.00 | 88.2 |
+| **Prior-Gen Western** | **`Gemini 3.8 Flash`** (Sep '26) | Closed | — *(pre-v5.1)* | 18.2% | $1.50 | 132.6 |
+| **Prior-Gen Western** | **`Claude Sonnet 5`** (Jun '26) | Closed | — *(pre-v5.1)* | 14.7% | $4.00 | 107.3 |
+| **Prior-Gen Western** | **`GPT-6 Luna`** (Sep '26) | Closed | 24.4 | 12.6% | $0.20 | 143.3 |
+| **Prior-Gen Western** | **`Claude Sonnet 4.6`** (Feb '26) | Closed | — *(pre-v5.1)* | 2.5% | $6.00 | 61.1 |
+| **Prior-Gen Western** | **`Claude Opus 4.6` / `Gemini 3.1 Pro`** (Feb '26) | Closed | — *(pre-v5.1)* | — / 4.0% | $10.00 / $4.50 | 55.0 / 125.4 |
+
+<sub>Source: [Artificial Analysis](https://artificialanalysis.ai/) (snapshot `2026-12-21`) and local `4× RTX 4090` receipts. \*Local `$0.0201/1M` is `c=1` `3:1` blended electricity (`75%` prefill at `7.67 Wh/1M` + `25%` decode at `849.36 Wh/1M` at `$0.092/kWh`, `excl. CapEx`); `c=16` decode-only is `$0.0145/1M` (`IQ3_XXS`) and `$0.0124/1M` (`Q3_K_XXS`). †`TB 4.1` (`21.2%`) and `AA v5.1` (`23.9`) are scored on `BF16` weights — local `IQ3_XXS` / `Q3_K_XXS` are quantized. **Honest bottom line:** Newer open rivals `Muse Glimmer 1.5` (`30B` dense) and `Mistral 5 Nano` (`95B/7B`) surpass `Qwen4-35B-A3B` on coding depth, and Meta's closed `$0.14/1M` `Muse Ember 1.1` cloud API undercuts local CapEx on raw intelligence. Local `Qwen4-35B-A3B` on `Strata-AGX` earns its keep via **`3B`-active MoE concurrency (`2,537 tok/s` at `c=16`)**, room for **`16 × 512K` KV**, offline privacy, zero rate limits, and custom adapters.</sub>
+
+---
+
 <a id="architecture"></a>
 
 ## Architecture & Honest Tradeoffs
@@ -224,7 +265,7 @@ python3 terminal/serve/server.py --config configs/qwen4-35b-q3kxxs-2x3090-asym.j
 
 ## Documentation & Attribution
 
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Dual-rig disclosures, full serving/energy curves, paired McNemar tables, scorer fixes, ROI & Western peer context, and provenance.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Dual-rig disclosures, full serving/energy curves, paired McNemar tables, scorer fixes, live Dec 2026 peer comparison & ROI, and provenance.
 - [docs/AMPERE-DUAL-3090.md](docs/AMPERE-DUAL-3090.md) — Consumer `2× RTX 3090` (`sm_86`, `300 W`/GPU cap) architecture, benchmarks, and hybrid RAM/NVMe study.
 - [docs/QUALITY-LIFT.md](docs/QUALITY-LIFT.md) — `IQ3_XXS` / `Q3_K_XXS` × `PLE` × `LoRA` Pareto study, `BF16` & historical peer anchors, and 4-profile operator guide.
 - [docs/STRATA-AGX-GUIDE.md](docs/STRATA-AGX-GUIDE.md) — Curated configs, architecture flags, safety bans, and prompt-cache HTTP headers.

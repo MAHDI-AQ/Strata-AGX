@@ -353,12 +353,13 @@ class TestPublishScorecard(unittest.TestCase):
             "fig6_terminal_bench_trajectories",
             "fig7_qwen4_vs_qwen38_head_to_head",
             "fig8_engine_pipeline_architecture",
+            "fig9_local_vs_2026_western_frontier",
         )
         manifest_path = _REPO_ROOT / "docs" / "assets" / "showcase_manifest.json"
         self.assertTrue(manifest_path.is_file(), f"Missing showcase manifest: {manifest_path}")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertTrue(manifest.get("all_verified"), "showcase_manifest.json all_verified must be True")
-        self.assertEqual(manifest.get("asset_count"), 17)
+        self.assertEqual(manifest.get("asset_count"), 19)
         manifest_by_name = {item["filename"]: item for item in manifest.get("assets", [])}
         for stem in stems:
             for th in ("dark", "light"):
