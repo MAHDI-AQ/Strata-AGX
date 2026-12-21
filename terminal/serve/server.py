@@ -878,6 +878,10 @@ try:
     HASH_V2_PREHYDRATE = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
     BADMIT_THINK_REWIND = os.environ.get("STRATA_BADMIT_THINK_REWIND", "0").strip() == "1"
     BADMIT_ZERO_WAIT_BYPASS = os.environ.get("STRATA_BADMIT_ZERO_WAIT_BYPASS", "0").strip() == "1"
+    _ic_raw = os.environ.get("STRATA_BADMIT_IDLE_COALESCE_MS", "").strip()
+    BADMIT_IDLE_COALESCE_MS = max(0.0, min(20.0, float(_ic_raw) if _ic_raw != "" else 0.0))
+    _ps_raw = os.environ.get("STRATA_BADMIT_PREP_SLIDE_MAX_MS", "").strip()
+    BADMIT_PREP_SLIDE_MAX_MS = max(0.0, min(24.0, float(_ps_raw) if _ps_raw != "" else 0.0))
     FAST_BINARY_PREFIX = os.environ.get("STRATA_FAST_BINARY_PREFIX", "0").strip() == "1"
     NVME_SINGLEFLIGHT = os.environ.get("STRATA_NVME_SINGLEFLIGHT", "0").strip() == "1"
     SINGLEFLIGHT_HIERARCHY = os.environ.get("STRATA_SINGLEFLIGHT_HIERARCHY", "0").strip() == "1"
@@ -908,6 +912,8 @@ except ValueError:
     HASH_V2_PREHYDRATE = False
     BADMIT_THINK_REWIND = False
     BADMIT_ZERO_WAIT_BYPASS = False
+    BADMIT_IDLE_COALESCE_MS = 0.0
+    BADMIT_PREP_SLIDE_MAX_MS = 0.0
     FAST_BINARY_PREFIX = False
     NVME_SINGLEFLIGHT = False
     SINGLEFLIGHT_HIERARCHY = False
@@ -1071,6 +1077,31 @@ def _badmit_zero_wait_bypass_on() -> bool:
     return bool(BADMIT_ZERO_WAIT_BYPASS)
 
 
+_BADMIT_PREP_SLIDE_GAP_MS = 4.0
+
+
+def _badmit_idle_coalesce_ms() -> float:
+    if "STRATA_BADMIT_IDLE_COALESCE_MS" in os.environ:
+        raw = os.environ["STRATA_BADMIT_IDLE_COALESCE_MS"].strip()
+        if raw != "":
+            try:
+                return max(0.0, min(20.0, float(raw)))
+            except ValueError:
+                return 0.0
+    return float(BADMIT_IDLE_COALESCE_MS)
+
+
+def _badmit_prep_slide_max_ms() -> float:
+    if "STRATA_BADMIT_PREP_SLIDE_MAX_MS" in os.environ:
+        raw = os.environ["STRATA_BADMIT_PREP_SLIDE_MAX_MS"].strip()
+        if raw != "":
+            try:
+                return max(0.0, min(24.0, float(raw)))
+            except ValueError:
+                return 0.0
+    return float(BADMIT_PREP_SLIDE_MAX_MS)
+
+
 def _fast_binary_prefix_on() -> bool:
     if "STRATA_FAST_BINARY_PREFIX" in os.environ:
         return os.environ["STRATA_FAST_BINARY_PREFIX"].strip() == "1"
@@ -1193,6 +1224,7 @@ def _refresh_env_settings() -> None:
     global BADMIT_STEAL_IDLE_LEASE, BATCH_ADMIT_PREP_WINDOW_MS, BADMIT_HEAVY_MAX_DELTA, BADMIT_HEAVY_PREP_WINDOW_MS
     global SLOT_HELD_FAST_META, HASH_V2_PREHYDRATE
     global BADMIT_THINK_REWIND, BADMIT_ZERO_WAIT_BYPASS, FAST_BINARY_PREFIX, NVME_SINGLEFLIGHT, SINGLEFLIGHT_HIERARCHY
+    global BADMIT_IDLE_COALESCE_MS, BADMIT_PREP_SLIDE_MAX_MS
     global QWEN4_PP4_GROUP_BALANCE, QWEN4_SCHED_HRRN_LREM, QWEN4_BADMIT_CONC_PREFILL
     global QWEN4_BADMIT_COLD_CAP, QWEN4_BADMIT_COLD_MAX_DELTA
     global QWEN4_BADMIT_COLD_COHORT_BUDGET, QWEN4_BADMIT_MIXED_COLD_BUDGET
@@ -1220,6 +1252,10 @@ def _refresh_env_settings() -> None:
         HASH_V2_PREHYDRATE = os.environ.get("STRATA_HASH_V2_PREHYDRATE", "0").strip() == "1"
         BADMIT_THINK_REWIND = os.environ.get("STRATA_BADMIT_THINK_REWIND", "0").strip() == "1"
         BADMIT_ZERO_WAIT_BYPASS = os.environ.get("STRATA_BADMIT_ZERO_WAIT_BYPASS", "0").strip() == "1"
+        _ic_raw = os.environ.get("STRATA_BADMIT_IDLE_COALESCE_MS", "").strip()
+        BADMIT_IDLE_COALESCE_MS = max(0.0, min(20.0, float(_ic_raw) if _ic_raw != "" else 0.0))
+        _ps_raw = os.environ.get("STRATA_BADMIT_PREP_SLIDE_MAX_MS", "").strip()
+        BADMIT_PREP_SLIDE_MAX_MS = max(0.0, min(24.0, float(_ps_raw) if _ps_raw != "" else 0.0))
         FAST_BINARY_PREFIX = os.environ.get("STRATA_FAST_BINARY_PREFIX", "0").strip() == "1"
         NVME_SINGLEFLIGHT = os.environ.get("STRATA_NVME_SINGLEFLIGHT", "0").strip() == "1"
         SINGLEFLIGHT_HIERARCHY = os.environ.get("STRATA_SINGLEFLIGHT_HIERARCHY", "0").strip() == "1"
@@ -1250,6 +1286,8 @@ def _refresh_env_settings() -> None:
         HASH_V2_PREHYDRATE = False
         BADMIT_THINK_REWIND = False
         BADMIT_ZERO_WAIT_BYPASS = False
+        BADMIT_IDLE_COALESCE_MS = 0.0
+        BADMIT_PREP_SLIDE_MAX_MS = 0.0
         FAST_BINARY_PREFIX = False
         NVME_SINGLEFLIGHT = False
         SINGLEFLIGHT_HIERARCHY = False
@@ -3244,6 +3282,7 @@ class StrataEngine:
             self.slot_cv = threading.Condition()
             self._ctl_seq = 0                           # WAKE: control-line release generation
             self._pre_admit = 0                         # WAKE: requests inside svc.prepare()
+            self._idle_coalesce_waiters = 0             # BADMIT idle micro-coalesce waiters
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
@@ -4966,18 +5005,33 @@ class StrataEngine:
         window = BATCH_ADMIT_WINDOW_MS / 1000.0
         prep_ms = _batch_admit_prep_window_ms() if BATCH_ADMIT_WAKE else 0
         heavy_prep_ms = _badmit_heavy_prep_window_ms() if BATCH_ADMIT_WAKE else 0
+        idle_coalesce_ms = _badmit_idle_coalesce_ms()
+        slide_max_ms = _badmit_prep_slide_max_ms() if BATCH_ADMIT_WAKE else 0.0
+        slide_gap_s = _BADMIT_PREP_SLIDE_GAP_MS / 1000.0
         started = time.monotonic()
         deadline = started + window
         prep_deadline = started + max(window, prep_ms / 1000.0) if prep_ms > 0 else deadline
         heavy_prep_deadline = started + max(window, heavy_prep_ms / 1000.0) if heavy_prep_ms > 0 else deadline
+        slide_cap_deadline = started + max(window, slide_max_ms / 1000.0) if slide_max_ms > 0.0 else deadline
         prev_cold_count = 0
         last_cold_arrival = started
         cold_stage2_armed = False
+        seen_ticket_ids: set[int] = set()
+        last_enqueue = started
         while True:
             with self.slot_cv:
                 cand = [t for t in self._admit_tickets
                         if t.state == "waiting" and not t.cancel.is_set() and t.prompt is not None]
                 now = time.monotonic()
+                if slide_max_ms > 0.0 and cand:
+                    new_arrival = False
+                    for t_seen in cand:
+                        tid = id(t_seen)
+                        if tid not in seen_ticket_ids:
+                            seen_ticket_ids.add(tid)
+                            new_arrival = True
+                    if new_arrival:
+                        last_enqueue = now
                 recent = sum(1 for ts in self.arrivals if now - ts <= window)
                 active_decode = self._active_decode_slots() if cold_conc_on else 0
                 eff_cold_budget = (
@@ -4986,6 +5040,7 @@ class StrataEngine:
                     else min(cold_cohort_budget_cfg, mixed_cold_budget)
                 )
                 pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
+                idle_waiters_now = int(getattr(self, "_idle_coalesce_waiters", 0) or 0) if idle_coalesce_ms > 0.0 else 0
                 burst_cold = (
                     [t for t in cand if 1024 <= t.plen <= ticket_max_delta]
                     if cold_conc_on
@@ -5028,6 +5083,10 @@ class StrataEngine:
                         eff_deadline = started      # 0 ms hold when active_decode > 0, full, over-delta, or init=0
                 elif prep_ms > 0 and pre_admit > 0:
                     eff_deadline = prep_deadline
+                elif (slide_max_ms > 0.0 and pre_admit > 0 and cand
+                      and all(t.plen <= BATCH_ADMIT_MAX_DELTA and not _is_heavy_turn(t, t.plen) for t in cand)):
+                    slide_deadline = min(slide_cap_deadline, last_enqueue + slide_gap_s)
+                    eff_deadline = max(deadline, slide_deadline)
                 elif heavy_prep_ms > 0 and pre_admit > 0 and cand:
                     has_heavy = any(_is_heavy_turn(t, t.plen) for t in cand)
                     has_short = any(not _is_heavy_turn(t, t.plen) for t in cand)
@@ -5042,12 +5101,13 @@ class StrataEngine:
                         break
                     if lead_over_delta and len(eligible_cand) < 2:
                         break
-                    if len(eligible_cand) < 2 and pre_admit == 0 and inflight_tok == 0 and self.waiting <= len(cand):
+                    if (len(eligible_cand) < 2 and pre_admit == 0 and inflight_tok == 0
+                            and self.waiting <= len(cand) and idle_waiters_now == 0):
                         break
                 if (enough or now >= eff_deadline
                         or (lead is not None and lead.cancel.is_set())
                         or ((not cold_hold_active) and len(cand) < 2 and self.waiting == 0
-                            and pre_admit == 0 and recent < 2)):
+                            and pre_admit == 0 and recent < 2 and idle_waiters_now == 0)):
                     break
                 self.slot_cv.wait(timeout=min(0.05, max(0.0005, eff_deadline - now)))
         now_sort = time.monotonic()
@@ -5446,6 +5506,87 @@ class StrataEngine:
         # no AdmitTicket, no BADMIT, no slot_cv wait - the solo/serial wire path is unchanged.
         zero_wait_bypass = _badmit_zero_wait_bypass_on()
         bypass_ticket_create = False
+        use_fifo = ADMIT_FIFO
+        fair_o1 = _sched_fair_max_cold_on() and not use_fifo
+        idle_coalesce_ms = _badmit_idle_coalesce_ms()
+        entry = None
+        my_ev = None
+        enqueued_early = False
+
+        def _enqueue_entry_locked(now_enq: float) -> None:
+            nonlocal entry, ticket, my_ev, enqueued_early
+            entry = [plen, now_enq, new, prompt, cancel, after_epoch]  # (length, arrival, ordered, prompt, cancel, after_epoch)
+            self.waiting += 1
+            self.wait_lens.append(entry)
+            self.arrivals.append(entry[1])
+            if fair_o1:
+                my_ev = self._sched_entry_meta(entry)["ev"]
+            if (BATCH_ADMIT and not ADMIT_FIFO and new and not bypass_ticket_create
+                    and prompt is not None and lines_q is not None):
+                ticket = AdmitTicket(entry, cancel, list(prompt), plen, admit_opts,
+                                     getattr(cancel, "_strata_session_id", None), max_new, born)
+                self._admit_tickets.append(ticket)
+                setattr(cancel, "_strata_admit_ticket", ticket)
+            if has_active_guard:
+                prep_guard.release(under_slot_cv=True)
+            elif ticket is not None:
+                self.slot_cv.notify_all()
+            if fair_o1:
+                self._schedule_and_wake_next_locked()
+            enqueued_early = True
+
+        def _wait_idle_coalesce_locked(own_pre: int, idle_ok: bool) -> tuple[bool, bool]:
+            """Wait up to idle_coalesce_ms for concurrent peer arrivals before taking idle bypass.
+            Caller holds self.slot_cv. Returns (should_bypass, cancelled)."""
+            if not (idle_coalesce_ms > 0.0 and idle_ok and not (bypass_ticket_create and self.waiting == 0)):
+                return idle_ok, False
+            other_waiters = int(getattr(self, "_idle_coalesce_waiters", 0) or 0)
+            if other_waiters > 0:
+                self._idle_coalesce_gen = int(getattr(self, "_idle_coalesce_gen", 0) or 0) + 1
+                _enqueue_entry_locked(time.monotonic())
+                self.slot_cv.notify_all()
+                return False, False
+            my_ic_gen = int(getattr(self, "_idle_coalesce_gen", 0) or 0)
+            self._idle_coalesce_waiters = other_waiters + 1
+            try:
+                ic_deadline = time.monotonic() + idle_coalesce_ms / 1000.0
+                while True:
+                    rem = ic_deadline - time.monotonic()
+                    if rem <= 0.0 or cancel.is_set():
+                        break
+                    self.slot_cv.wait(timeout=rem)
+                    if int(getattr(self, "_idle_coalesce_gen", 0) or 0) != my_ic_gen:
+                        idle_ok = False
+                        break
+                    cur_raw_pre = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
+                    cur_other_pre = max(0, cur_raw_pre - own_pre)
+                    cur_other_waiters = max(0, int(getattr(self, "_idle_coalesce_waiters", 0) or 0) - 1)
+                    cur_inf = int(getattr(tok_proxy_tc, "inflight_count", 0) or 0) if (zero_wait_bypass and tok_proxy_tc is not None) else 0
+                    if (self.waiting > 0 or cur_other_pre > 0 or cur_other_waiters > 0
+                            or self._admit_tickets or cur_inf > 0):
+                        idle_ok = False
+                        break
+                if cancel.is_set():
+                    if has_active_guard:
+                        prep_guard.release(under_slot_cv=True)
+                    return False, True
+                if idle_ok:
+                    now_ic = time.monotonic()
+                    rec_ic = sum(1 for t in self.arrivals if now_ic - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
+                    cur_raw_pre = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
+                    cur_other_pre = max(0, cur_raw_pre - own_pre)
+                    cur_other_waiters = max(0, int(getattr(self, "_idle_coalesce_waiters", 0) or 0) - 1)
+                    cur_inf = int(getattr(tok_proxy_tc, "inflight_count", 0) or 0) if (zero_wait_bypass and tok_proxy_tc is not None) else 0
+                    idle_ok = (
+                        self.waiting == 0 and cur_other_pre == 0 and cur_other_waiters == 0
+                        and (rec_ic < 2 or (zero_wait_bypass and cur_inf == 0 and not self._admit_tickets))
+                    )
+                if not idle_ok:
+                    _enqueue_entry_locked(time.monotonic())
+                return idle_ok, False
+            finally:
+                self._idle_coalesce_waiters = max(0, int(getattr(self, "_idle_coalesce_waiters", 0) or 0) - 1)
+
         if (BATCH_ADMIT and not ADMIT_FIFO and new
                 and prompt is not None and lines_q is not None):
             now = time.monotonic()
@@ -5484,7 +5625,10 @@ class StrataEngine:
                     own_pre = 1 if (BATCH_ADMIT_WAKE and prep_guard.active) else 0
                     other_pre_admit = max(0, raw_pre - own_pre)
                     _idle_bypass = (waiting == 0 and other_pre_admit == 0 and (recent < 2 or (zero_wait_bypass and inflight_tok_tc == 0 and not self._admit_tickets)))
-                    if (_idle_bypass or (bypass_ticket_create and waiting == 0)) and self.ctl.acquire(blocking=False):
+                    _idle_bypass, _ic_cancelled = _wait_idle_coalesce_locked(own_pre, _idle_bypass)
+                    if _ic_cancelled:
+                        return False
+                    if (_idle_bypass or (bypass_ticket_create and self.waiting == 0)) and self.ctl.acquire(blocking=False):
                         prep_guard.release(under_slot_cv=True)
                         if cancel.is_set():
                             self.ctl.release()
@@ -5497,46 +5641,49 @@ class StrataEngine:
                         self.slot_cv.notify_all()
                         return True
             else:
-                with self.slot_cv:
-                    recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
-                    waiting = self.waiting
-                    pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
-                    _idle_bypass2 = (waiting == 0 and pre_admit == 0 and (recent < 2 or (zero_wait_bypass and inflight_tok_tc == 0 and not self._admit_tickets)))
-                if (_idle_bypass2 or (bypass_ticket_create and waiting == 0)) and self.ctl.acquire(blocking=False):
-                    if cancel.is_set():
-                        self.ctl.release()
-                        return False
-                    if not self.alive() and not getattr(self, "starting", False):
-                        self.ctl.release()
-                        raise EngineDied("the engine stopped while this request waited; it was not sent")
+                if idle_coalesce_ms > 0.0:
                     with self.slot_cv:
-                        self.arrivals.append(time.monotonic())
-                        self.ctl_epoch += 1
-                        self._schedule_and_wake_next_locked()
-                        self.slot_cv.notify_all()
-                    return True
-        entry = [plen, time.monotonic(), new, prompt, cancel, after_epoch]  # (length, arrival, ordered, prompt, cancel, after_epoch)
-        use_fifo = ADMIT_FIFO
-        fair_o1 = _sched_fair_max_cold_on() and not use_fifo
-        my_ev = None
-        with self.slot_cv:
-            self.waiting += 1
-            self.wait_lens.append(entry)
-            self.arrivals.append(entry[1])
-            if fair_o1:
-                my_ev = self._sched_entry_meta(entry)["ev"]
-            if (BATCH_ADMIT and not ADMIT_FIFO and new and not bypass_ticket_create
-                    and prompt is not None and lines_q is not None):
-                ticket = AdmitTicket(entry, cancel, list(prompt), plen, admit_opts,
-                                     getattr(cancel, "_strata_session_id", None), max_new, born)
-                self._admit_tickets.append(ticket)
-                setattr(cancel, "_strata_admit_ticket", ticket)
-            if has_active_guard:
-                prep_guard.release(under_slot_cv=True)
-            elif ticket is not None:
-                self.slot_cv.notify_all()
-            if fair_o1:
-                self._schedule_and_wake_next_locked()
+                        recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
+                        waiting = self.waiting
+                        pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
+                        _idle_bypass2 = (waiting == 0 and pre_admit == 0 and (recent < 2 or (zero_wait_bypass and inflight_tok_tc == 0 and not self._admit_tickets)))
+                        _idle_bypass2, _ic_cancelled2 = _wait_idle_coalesce_locked(0, _idle_bypass2)
+                        if _ic_cancelled2:
+                            return False
+                        if (_idle_bypass2 or (bypass_ticket_create and self.waiting == 0)) and self.ctl.acquire(blocking=False):
+                            if cancel.is_set():
+                                self.ctl.release()
+                                return False
+                            if not self.alive() and not getattr(self, "starting", False):
+                                self.ctl.release()
+                                raise EngineDied("the engine stopped while this request waited; it was not sent")
+                            self.arrivals.append(time.monotonic())
+                            self.ctl_epoch += 1
+                            self._schedule_and_wake_next_locked()
+                            self.slot_cv.notify_all()
+                            return True
+                else:
+                    with self.slot_cv:
+                        recent = sum(1 for t in self.arrivals if now - t <= BATCH_ADMIT_WINDOW_MS / 1000.0)
+                        waiting = self.waiting
+                        pre_admit = getattr(self, "_pre_admit", 0) if BATCH_ADMIT_WAKE else 0
+                        _idle_bypass2 = (waiting == 0 and pre_admit == 0 and (recent < 2 or (zero_wait_bypass and inflight_tok_tc == 0 and not self._admit_tickets)))
+                    if (_idle_bypass2 or (bypass_ticket_create and waiting == 0)) and self.ctl.acquire(blocking=False):
+                        if cancel.is_set():
+                            self.ctl.release()
+                            return False
+                        if not self.alive() and not getattr(self, "starting", False):
+                            self.ctl.release()
+                            raise EngineDied("the engine stopped while this request waited; it was not sent")
+                        with self.slot_cv:
+                            self.arrivals.append(time.monotonic())
+                            self.ctl_epoch += 1
+                            self._schedule_and_wake_next_locked()
+                            self.slot_cv.notify_all()
+                        return True
+        if not enqueued_early:
+            with self.slot_cv:
+                _enqueue_entry_locked(time.monotonic())
 
             if use_fifo:
                 fifo_q = self.__dict__.setdefault("_ctl_fifo_q", collections.deque())
@@ -10276,10 +10423,10 @@ class Service:
 
     def begin_admission_prep(self, cancel: threading.Event | None) -> AdmissionPrepGuard:
         """Start an AdmissionPrepGuard spanning prepare -> resolve -> base_prefix -> _pre_admit_nvme
-        when STRATA_BATCH_ADMIT_PREP_WINDOW_MS > 0; no-op when disabled."""
+        when STRATA_BATCH_ADMIT_PREP_WINDOW_MS > 0 or STRATA_BADMIT_PREP_SLIDE_MAX_MS > 0; no-op when disabled."""
         eng = getattr(self, "engine", None)
         guard = AdmissionPrepGuard(eng)
-        if cancel is not None and _batch_admit_prep_window_ms() > 0:
+        if cancel is not None and (_batch_admit_prep_window_ms() > 0 or _badmit_prep_slide_max_ms() > 0.0):
             guard.enter()
             if guard.active:
                 setattr(cancel, "_strata_prep_guard", guard)
