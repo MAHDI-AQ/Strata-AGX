@@ -8880,13 +8880,14 @@ bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_
         ? ((gu_base || gu_iq) && (dn_base || dn_iq) &&
            (native_expert_sh9_base_enabled(native_expert_sh9_env_tri()) || iq3s || ksc || gu_vec || dn_vec || gu_iq || dn_iq))
         : (gu_base && dn_base);
-    const bool em_ok = exp_mode() == 8 ||
-                       (!iq_en && iq3s && g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr &&
-                        (gu_type == 21 || gu_type == 22) && (d_type == 21 || d_type == 22)) ||
-                       (ksc && g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr &&
-                        moe_sh9_kscalar_type_ok(gu_type) && moe_sh9_kscalar_type_ok(d_type)) ||
-                       (vec_mode > 0 && g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr &&
-                        gu_vec && dn_vec);
+    const bool auto_em = g_exp_mode < 0 && std::getenv("STRATA_EXP_MODE") == nullptr;
+    const bool gu_em_auto = (!iq_en && iq3s && (gu_type == 21 || gu_type == 22)) ||
+                            (ksc && moe_sh9_kscalar_type_ok(gu_type)) ||
+                            gu_vec || gu_iq;
+    const bool dn_em_auto = (!iq_en && iq3s && (d_type == 21 || d_type == 22)) ||
+                            (ksc && moe_sh9_kscalar_type_ok(d_type)) ||
+                            dn_vec || dn_iq;
+    const bool em_ok = exp_mode() == 8 || (auto_em && gu_em_auto && dn_em_auto);
     return n_embd == 2048 && n_ff == 512 && types_ok &&
            !g_grouped_v1 && em_ok && iq3_sh9_nt512_ok(iq_en || vec_mode > 0) && g_exp_phase == 0;
 #else
@@ -9452,8 +9453,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int sh9_vec_mode = moe_sh9_vec128_mode();
     const bool iq_vec_gu_ok = sh9_vec_mode > 0 && moe_sh9_iq_type_ok(L.gu_type) && moe_sh9_vec128_type_ok(L.gu_type, sh9_vec_mode);
     const bool iq_vec_dn_ok = sh9_vec_mode > 0 && moe_sh9_iq_type_ok(L.d_type) && moe_sh9_vec128_type_ok(L.d_type, sh9_vec_mode);
+    const bool iq_mixed_gu_ok = moe_sh9_iq3s_enabled() && (L.gu_type == 21 || L.gu_type == 22) && iq_vec_dn_ok;
     if (!v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && em0 == 8 && g_exp_phase == 0 &&
-        L.n_embd == 2048 && L.n_ff == 512 && (iq3_sh9_env() || iq_vec_gu_ok) && iq3_sh9_nt512_ok(true) && sh9_dev_cc_ok() &&
+        L.n_embd == 2048 && L.n_ff == 512 && (iq3_sh9_env() || iq_vec_gu_ok || iq_mixed_gu_ok) && iq3_sh9_nt512_ok(true) && sh9_dev_cc_ok() &&
         moe_sh9_iq_type_ok(L.gu_type) && (moe_sh9_iq_type_ok(L.d_type) || moe_sh9_type_ok(L.d_type))) {
         const dim3 gl_gu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh_gu = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);

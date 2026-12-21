@@ -6620,6 +6620,27 @@ bool MtpDrafter::capture_quad_chain(int front_tier, int attn_tier, int64_t activ
     quad_ctrl_rec_ = false;
     quad_ctrl_dev_ = nullptr;
     if (!finish_capture(cs_, ok, out_exec, coupled ? "quad_chain (coupled)" : "quad_chain", err)) return false;
+#ifdef STRATA_Q4_OPT
+    static std::atomic<bool> quad_vocab_logged{false};
+    if (!quad_vocab_logged.exchange(true, std::memory_order_relaxed)) {
+        const bool quad_opt = strata::core::qwen4_mtp_quad_opt_enabled();
+        if (dhead_ != nullptr && vocab_tier_.enabled()) {
+            if (quad_opt) {
+                std::fprintf(stderr, "strata mtp: quad_chain: 2-tier vocab active "
+                                     "(STRATA_MTP_QUAD_OPT=1, tier0=%lld / full=%lld tokens)\n",
+                             (long long) vocab_tier_.n_tier1, (long long) vocab_tier_.n_total);
+            } else {
+                std::fprintf(stderr, "strata mtp: quad_chain: 2-tier vocab BYPASSED -> full draft head "
+                                     "(%lld tokens; set STRATA_MTP_QUAD_OPT=1 to enable tier0=%lld)\n",
+                             (long long) n_dvocab_, (long long) vocab_tier_.n_tier1);
+            }
+        } else {
+            std::fprintf(stderr, "strata mtp: quad_chain: draft head=%lld tokens "
+                                 "(2-tier vocab inactive, STRATA_MTP_QUAD_OPT=%d)\n",
+                         (long long) (dhead_ != nullptr ? n_dvocab_ : n_vocab_), quad_opt ? 1 : 0);
+        }
+    }
+#endif
     return true;
 }
 
@@ -7428,6 +7449,27 @@ bool MtpDrafter::capture_wide_chain(int n_slots, int front_tier, int attn_tier, 
         if (ok) mtp_select_wide_ctrl(ws_R_, HCN, ws_out_ids_, ws_Rin_, ws_tok_, d_wide_sel_ctrl_, n_slots, j, cs_, ws_probs_);
     }
     if (!finish_capture(cs_, ok, out_exec, coupled ? "wide_chain (coupled)" : "wide_chain", err)) return false;
+#ifdef STRATA_Q4_OPT
+    static std::atomic<bool> wide_vocab_logged{false};
+    if (!wide_vocab_logged.exchange(true, std::memory_order_relaxed)) {
+        const bool quad_opt = strata::core::qwen4_mtp_quad_opt_enabled();
+        if (dhead_ != nullptr && vocab_tier_.enabled()) {
+            if (quad_opt) {
+                std::fprintf(stderr, "strata mtp: wide_chain: 2-tier vocab active "
+                                     "(n_slots=%d, STRATA_MTP_QUAD_OPT=1, tier0=%lld / full=%lld tokens)\n",
+                             n_slots, (long long) vocab_tier_.n_tier1, (long long) vocab_tier_.n_total);
+            } else {
+                std::fprintf(stderr, "strata mtp: wide_chain: 2-tier vocab BYPASSED -> full draft head "
+                                     "(n_slots=%d, %lld tokens; set STRATA_MTP_QUAD_OPT=1 to enable tier0=%lld)\n",
+                             n_slots, (long long) n_dvocab_, (long long) vocab_tier_.n_tier1);
+            }
+        } else {
+            std::fprintf(stderr, "strata mtp: wide_chain: draft head=%lld tokens "
+                                 "(n_slots=%d, 2-tier vocab inactive, STRATA_MTP_QUAD_OPT=%d)\n",
+                         (long long) (dhead_ != nullptr ? n_dvocab_ : n_vocab_), n_slots, quad_opt ? 1 : 0);
+        }
+    }
+#endif
     return true;
 }
 

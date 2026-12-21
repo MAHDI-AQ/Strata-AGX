@@ -493,4 +493,187 @@ void native_ple_postops_slot_batch(float* key, float* hidden, const float* value
     postops_slots_kernel<<<slot_blocks, 256, 0, st>>>(hs, query_norm, w.conv1d_f16, hidden, gated, T, groups, snap);
     launch_check();
 }
+
+#ifdef STRATA_Q4_OPT
+namespace {
+// Single-node batched Stage-0 PLE postops + history advance + optional snapshot for collapsed-meta
+// verify windows (T = 1..16 -> 1 CUDA graph node instead of 8*T sequential nodes).
+// Launches H (=4) CTAs x 1024 threads; each CTA owns one HC stream across all n_rows in strict row
+// order, preserving 0-ULP bitwise identity with native_gr_rms_norm_weighted + gate_kernel +
+// broadcast_kernel + conv_residual_meta_kernel + history_advance_meta_kernel + hist_snap_meta_kernel
+// even when multiple rows in a step map to the same slot.
+__global__ void __launch_bounds__(1024, 1) ple_postops_meta_batch_kernel(
+    const float* __restrict__ projected_key,
+    float* __restrict__ hidden,
+    const float* __restrict__ value,
+    int row_t0,
+    int n_rows,
+    const BatchStepMeta* __restrict__ meta,
+    float* const* __restrict__ slot_hists,
+    const float* __restrict__ w_norm_key,
+    const float* __restrict__ w_norm_query,
+    const float* __restrict__ w_norm_conv,
+    const uint16_t* __restrict__ w_conv1d_f16,
+    float* __restrict__ hist_snap,
+    long long hs,
+    int n_cols,
+    float epsilon,
+    float gate_scale) {
+    static_assert(N >= 1024 && N <= 4096, "ple_postops_meta_batch_kernel requires 1024 <= N <= 4096");
+    const int h = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float s_sums[32];
+    __shared__ float s_prod[N];
+    __shared__ float s_gate;
+
+    const float* gn_k = w_norm_key + (size_t) h * N;
+    const float* gn_q = w_norm_query + (size_t) h * N;
+    const float* gn_c = w_norm_conv + (size_t) h * N;
+    const int active_s = meta->active_S;
+
+    for (int ti = 0; ti < n_rows; ++ti) {
+        const int row_t = row_t0 + ti;
+        if (row_t >= active_s) break;
+
+        const int slot = meta->row_slot[row_t];
+        float* slot_hist = slot_hists[slot];
+        const float* pk = projected_key + (size_t) ti * D + (size_t) h * N;
+        float* hd = hidden + (size_t) ti * D + (size_t) h * N;
+        const float* val = value + (size_t) ti * N;
+
+        // 1. Key weighted RMS norm (exact weighted_rms_norm<1024> order) -> s_prod[col]
+        float partial = 0.0f;
+        for (int col = tid; col < n_cols; col += 1024) {
+            const float v = pk[col];
+            partial += v * v;
+        }
+        partial = norm_warp_sum(partial);
+        if (lane == 0) s_sums[warp] = partial;
+        __syncthreads();
+        partial = (lane < 32) ? s_sums[lane] : 0.0f;
+        partial = norm_warp_sum(partial);
+        const float scale_k = rsqrtf(partial / n_cols + epsilon);
+        for (int col = tid; col < n_cols; col += 1024) {
+            s_prod[col] = scale_k * pk[col] * gn_k[col];
+        }
+        __syncthreads();
+
+        // 2. Query (hidden) weighted RMS norm -> materialized __fmul_rn(key, query) in s_prod[col]
+        partial = 0.0f;
+        for (int col = tid; col < n_cols; col += 1024) {
+            const float v = hd[col];
+            partial += v * v;
+        }
+        partial = norm_warp_sum(partial);
+        if (lane == 0) s_sums[warp] = partial;
+        __syncthreads();
+        partial = (lane < 32) ? s_sums[lane] : 0.0f;
+        partial = norm_warp_sum(partial);
+        const float scale_q = rsqrtf(partial / n_cols + epsilon);
+        for (int col = tid; col < n_cols; col += 1024) {
+            const float qn = scale_q * hd[col] * gn_q[col];
+            s_prod[col] = __fmul_rn(s_prod[col], qn);
+        }
+        __syncthreads();
+
+        // 3. Gate reduction (exact 512-thread gate_kernel sums[8] reduction order)
+        if (tid < 512) {
+            float sums[8] = {};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = tid + j * 512;
+                const float p = (d < N) ? s_prod[d] : 0.0f;
+                sums[j] += p;
+            }
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sum += sums[j];
+            sum = warp_sum(sum);
+            if (lane == 0) s_sums[warp] = sum;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            float sum = (lane < 16) ? s_sums[lane] : 0.0f;
+            sum = warp_sum(sum);
+            if (tid == 0) {
+                const float s = __fmaf_rn(gate_scale, sum, 0.0f);
+                const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+                const float sign = float((s > 0.0f) - (s < 0.0f));
+                s_gate = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
+            }
+        }
+        __syncthreads();
+        const float gate_v = s_gate;
+
+        // 4. Broadcast value * gate + conv-input weighted RMS norm
+        partial = 0.0f;
+        for (int col = tid; col < n_cols; col += 1024) {
+            const float gv = __fmul_rn(val[col], gate_v);
+            partial += gv * gv;
+        }
+        partial = norm_warp_sum(partial);
+        if (lane == 0) s_sums[warp] = partial;
+        __syncthreads();
+        partial = (lane < 32) ? s_sums[lane] : 0.0f;
+        partial = norm_warp_sum(partial);
+        const float scale_c = rsqrtf(partial / n_cols + epsilon);
+
+        // 5. Dilated causal conv + SiLU + residual + in-place history shift + optional snapshot
+        for (int col = tid; col < n_cols; col += 1024) {
+            const int c = h * N + col;
+            const float gv = __fmul_rn(val[col], gate_v);
+            const float norm_v = scale_c * gv * gn_c[col];
+            float* hcol = slot_hist + (size_t) c * HISTORY;
+            const uint16_t* cw = w_conv1d_f16 + (size_t) c * 4;
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float x = (k == 3) ? norm_v : hcol[3 * k];
+                const float wk = __half2float(__ushort_as_half(cw[k]));
+                const float term = __fmul_rn(x, wk);
+                sum = (k == 0) ? term : __fadd_rn(sum, term);
+            }
+            const float activation = sum / (1.0f + expf(-sum));
+            hd[col] = __fadd_rn(hd[col], __fadd_rn(gv, activation));
+            if (hist_snap != nullptr) {
+                float* dst = hist_snap + (size_t) row_t * (size_t) hs + (size_t) c * HISTORY;
+#pragma unroll
+                for (int r = 0; r < HISTORY - 1; ++r) {
+                    const float hv = hcol[r + 1];
+                    hcol[r] = hv;
+                    dst[r] = hv;
+                }
+                hcol[HISTORY - 1] = norm_v;
+                dst[HISTORY - 1] = norm_v;
+            } else {
+#pragma unroll
+                for (int r = 0; r < HISTORY - 1; ++r) hcol[r] = hcol[r + 1];
+                hcol[HISTORY - 1] = norm_v;
+            }
+        }
+        if (ti + 1 < n_rows) __syncthreads();
+    }
+}
+} // namespace
+
+void native_ple_postops_meta_batch(const float* projected_key, float* hidden, const float* value,
+                                   int row_t0, int n_rows, const BatchStepMeta* meta,
+                                   float* const* slot_hists, const PleWeights& w,
+                                   float* hist_snap, int64_t hs, void* stream) {
+    if (!stream || n_rows <= 0 || row_t0 < 0 || !projected_key || !hidden || !value || !meta || !slot_hists ||
+        !w.norm_key || !w.norm_query || !w.norm_conv || !w.conv1d_f16)
+        throw std::invalid_argument("native PLE postops meta batch: null input or invalid range");
+    if (hist_snap != nullptr && hs != (int64_t) HISTORY * D)
+        throw std::invalid_argument("native PLE postops meta batch: hist_snap stride mismatch");
+    auto st = static_cast<cudaStream_t>(stream);
+    ple_postops_meta_batch_kernel<<<unsigned(H), 1024, 0, st>>>(
+        projected_key, hidden, value, row_t0, n_rows, meta, slot_hists,
+        w.norm_key, w.norm_query, w.norm_conv, w.conv1d_f16,
+        hist_snap, (long long) hs, N, NG_RMS_EPS, 1.0f / std::sqrt(float(N)));
+    launch_check();
+}
+#endif
 } // namespace strata::kernels

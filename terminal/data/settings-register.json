@@ -80392,6 +80392,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_PLE_BATCH_GATHER",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 966,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): collapse Stage-0 per-token PLE meta postops + history advance + snapshot loops (8 nodes/token: 96 nodes at T=12, 128 at T=16) into a single CUDA-graph-capturable kernel covering T=1..16 at 0-ULP parity, compatible with both the hot VRAM BF16/Q8_0 PLE cache and host-UVA/mapped fallback.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PLE_COMPACT_Q8",
    "backends": [
     "cuda-hip"

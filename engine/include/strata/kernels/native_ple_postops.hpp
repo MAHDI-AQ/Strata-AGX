@@ -53,4 +53,15 @@ void native_ple_postops_slot_batch(float* key, float* hidden, const float* value
                                    const PleWeights& w, float* query_norm, float* gated, float* gate, int T,
                                    float* snap, void* stream);
 
+#ifdef STRATA_Q4_OPT
+/// Opt-in (STRATA_QWEN4_PLE_BATCH_GATHER=1, default 0): single-node CUDA-graph-capturable
+/// batched Stage-0 PLE postops + history advance + optional history snapshot across `n_rows`
+/// collapsed-meta rows [row_t0, row_t0 + n_rows), 0-ULP bitwise identical to `n_rows` sequential
+/// ple_block_projected_meta + ple_history_advance_meta + ple_hist_snap_meta launches.
+void native_ple_postops_meta_batch(const float* projected_key, float* hidden, const float* value,
+                                   int row_t0, int n_rows, const BatchStepMeta* meta,
+                                   float* const* slot_hists, const PleWeights& weights,
+                                   float* hist_snap, int64_t hs, void* stream);
+#endif
+
 } // namespace strata::kernels
