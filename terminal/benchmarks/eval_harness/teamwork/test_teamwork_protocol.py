@@ -1133,6 +1133,413 @@ class TestTeamworkProtocol(unittest.IsolatedAsyncioTestCase):
         rf_sum = summarize_records([reg_no_flip], benchmark_name="NoFlipReg")
         self.assertEqual(rf_sum["recommendation"], "NOT RECOMMENDED (accuracy regression vs 1x)")
 
+    async def test_teamwork_cli_main_dry_run_and_end_to_end(self) -> None:
+        from benchmarks.eval_harness.teamwork.__main__ import (
+            load_cases_from_jsonl,
+            main as teamwork_cli_main,
+            resolve_api_key,
+            row_to_teamwork_case,
+        )
+
+        # Multi-schema loader + anti-cheat invariant (target never appears in prompt)
+        aime_case = row_to_teamwork_case(
+            {"id": "aime-1", "problem": "Find x if x + 2 = 5.", "answer": "SECRET_AIME_3"},
+            index=0,
+            default_domain="math",
+        )
+        self.assertEqual(aime_case.domain, "math")
+        self.assertEqual(aime_case.target, "SECRET_AIME_3")
+        self.assertNotIn("SECRET_AIME_3", aime_case.prompt)
+
+        gpqa_case = row_to_teamwork_case(
+            {
+                "record_id": "gpqa-1",
+                "Question": "Which gas dominates Earth's atmosphere?",
+                "options": ["Oxygen", "Nitrogen", "Argon", "CO2"],
+                "Correct Answer": "B",
+            },
+            index=1,
+            default_domain="general",
+        )
+        self.assertIn("B) Nitrogen", gpqa_case.prompt)
+        self.assertEqual(gpqa_case.target, "B")
+
+        lcb_case = row_to_teamwork_case(
+            {
+                "question_id": "lcb-1",
+                "question_content": "Return a + b.",
+                "public_test_cases": "assert add(1, 2) == 3",
+            },
+            index=2,
+            default_domain="auto",
+        )
+        self.assertEqual(lcb_case.domain, "code")
+        self.assertEqual(lcb_case.public_smoke_test, "assert add(1, 2) == 3")
+
+        def responder(_payload: dict[str, Any], hdrs: dict[str, str], round_num: int, peer_idx: int) -> dict[str, Any]:
+            # Verify env-file bearer token arrived on header without being printed
+            self.assertEqual(hdrs.get("Authorization"), "Bearer synthetic-test-token")
+            if round_num == 1:
+                ans = "7" if peer_idx == 0 else "42"
+                return _make_chat_json(f"Reasoning {peer_idx}\nFINAL_ANSWER: {ans}")
+            if round_num == 2:
+                return _make_chat_json("Check arithmetic carefully.")
+            return _make_chat_json("DECISION: FLIPPED\nJUSTIFICATION: arithmetic fixed\nFINAL_ANSWER: 42")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tasks_jsonl = root / "aime2026_sample.jsonl"
+            tasks_jsonl.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"id": "a1", "problem": "Compute 6 * 7.", "answer": "42"}),
+                        json.dumps({"id": "a2", "problem": "Compute 21 + 21.", "answer": "42"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            env_file = root / "gateway.env"
+            env_file.write_text("OPENAI_API_KEY='synthetic-test-token'\n", encoding="utf-8")
+            self.assertEqual(resolve_api_key(env_file=env_file), "synthetic-test-token")
+
+            loaded = load_cases_from_jsonl(tasks_jsonl, default_domain="math")
+            self.assertEqual(len(loaded), 2)
+
+            out_jsonl = root / "out.jsonl"
+            sum_json = root / "summary.json"
+            rep_md = root / "report.md"
+
+            # Raw engine port :8096 must be blocked
+            with self.assertRaises(ValueError):
+                teamwork_cli_main(
+                    [
+                        "--base-url",
+                        "http://127.0.0.1:8096/v1",
+                        "--model",
+                        "Qwen4-35B-A3B",
+                        "--input",
+                        str(tasks_jsonl),
+                        "--output",
+                        str(out_jsonl),
+                        "--dry-run",
+                    ]
+                )
+
+            # Dry-run discloses 7 * 3 = 21 effective slots
+            import io
+            from contextlib import redirect_stdout
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_dry = teamwork_cli_main(
+                    [
+                        "--base-url",
+                        "https://gateway.example.com:18443/v1",
+                        "--model",
+                        "Qwen4-35B-A3B",
+                        "--suite",
+                        "aime2026",
+                        "--input",
+                        str(tasks_jsonl),
+                        "--concurrency",
+                        "7",
+                        "--output",
+                        str(out_jsonl),
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc_dry, 0)
+            plan = json.loads(buf.getvalue())
+            self.assertEqual(plan["effective_concurrent_slots"], 21)
+            self.assertIn("3x equal-peer", plan["test_time_compute_disclosure"])
+
+            # End-to-end mock-HTTP run (run inside worker thread via asyncio.to_thread so server stays responsive)
+            async with _MockOpenAIServer(responder) as srv:
+                buf_run = io.StringIO()
+                with redirect_stdout(buf_run):
+                    rc = await asyncio.to_thread(
+                        teamwork_cli_main,
+                        [
+                            "--base-url",
+                            srv.base_url,
+                            "--model",
+                            "Qwen4-35B-A3B",
+                            "--suite",
+                            "aime2026",
+                            "--mode",
+                            "anti_sycophancy",
+                            "--input",
+                            str(tasks_jsonl),
+                            "--concurrency",
+                            "2",
+                            "--no-sandbox",
+                            "--env-file",
+                            str(env_file),
+                            "--output",
+                            str(out_jsonl),
+                            "--summary-json",
+                            str(sum_json),
+                            "--report-md",
+                            str(rep_md),
+                        ],
+                    )
+                self.assertEqual(rc, 0)
+                self.assertNotIn("synthetic-test-token", buf_run.getvalue())
+                summary = json.loads(sum_json.read_text(encoding="utf-8"))
+                self.assertEqual(summary["n_cases"], 2)
+                self.assertEqual(summary["single_agent_1x"]["pct"], 0.0)
+                self.assertEqual(summary["teamwork_3x"]["pct"], 100.0)
+                self.assertEqual(summary["anti_sycophancy"]["flip_wrong_to_right"], 2)
+                self.assertEqual(summary["anti_sycophancy"]["flip_right_to_wrong"], 0)
+                self.assertTrue(rep_md.is_file())
+                self.assertIn("AIME 2026", rep_md.read_text(encoding="utf-8"))
+
+                # Confirm summarize_teamwork.py CLI consumes __main__.py JSONL end-to-end
+                cli_sum_json = root / "cli_summary.json"
+                cli_rep_md = root / "cli_report.md"
+                rc_sum = summarize_cli_main(
+                    [
+                        "--input",
+                        str(out_jsonl),
+                        "--benchmark",
+                        "AIME 2026",
+                        "--json-out",
+                        str(cli_sum_json),
+                        "--markdown-out",
+                        str(cli_rep_md),
+                    ]
+                )
+                self.assertEqual(rc_sum, 0)
+                cli_summary = json.loads(cli_sum_json.read_text(encoding="utf-8"))
+                self.assertEqual(cli_summary["teamwork_3x"]["pct"], 100.0)
+                self.assertNotIn("synthetic-test-token", cli_rep_md.read_text(encoding="utf-8"))
+
+    async def test_harbor_peer_teamwork_runner_plan_anti_cheat_and_end_to_end(self) -> None:
+        from benchmarks.eval_harness.teamwork.harbor_peer_teamwork_runner import (
+            build_peer_harbor_plan,
+            main as harbor_tw_cli_main,
+            run_harbor_peer_teamwork,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jobs_dir = root / "harbor_jobs"
+
+            # Plan checks: 7 * 3 = 21 slots, zero secrets in argv, blocks :8096
+            plan_tw = build_peer_harbor_plan(
+                suite="terminal_bench_2_full",
+                base_url="https://gateway.example.com:18443/v1",
+                model="Qwen4-35B-A3B",
+                jobs_dir=jobs_dir,
+                mode="anti_sycophancy",
+                execution_mode="docker",
+                concurrency=7,
+                n_tasks=10,
+            )
+            self.assertEqual(plan_tw["n_peers"], 3)
+            self.assertEqual(plan_tw["effective_concurrent_slots"], 21)
+            self.assertEqual(len(plan_tw["peer_jobs"]), 3)
+            for pj in plan_tw["peer_jobs"]:
+                self.assertNotIn("OPENAI_API_KEY=", " ".join(pj["cmd"]))
+
+            plan_1x = build_peer_harbor_plan(
+                suite="swe_bench_verified",
+                base_url="https://gateway.example.com:18443/v1",
+                model="Qwen4-35B-A3B",
+                jobs_dir=jobs_dir / "single",
+                mode="single",
+                execution_mode="host",
+                concurrency=4,
+                n_tasks=5,
+            )
+            self.assertEqual(plan_1x["n_peers"], 1)
+            self.assertEqual(plan_1x["effective_concurrent_slots"], 4)
+
+            with self.assertRaises(ValueError):
+                build_peer_harbor_plan(
+                    suite="terminal_bench_2_full",
+                    base_url="http://127.0.0.1:8096/v1",
+                    model="Qwen4-35B-A3B",
+                    jobs_dir=jobs_dir,
+                )
+
+            # End-to-end mock Harbor + mock HTTP R2/R3 critique verifying zero reward leakage
+            seen_prompts: list[str] = []
+
+            def responder(payload: dict[str, Any], _hdrs: dict[str, str], round_num: int, peer_idx: int) -> dict[str, Any]:
+                user_msg = str(payload["messages"][-1]["content"])
+                seen_prompts.append(user_msg)
+                if round_num == 2:
+                    return _make_chat_json(
+                        f"Defect analysis by peer {peer_idx}: fix off-by-one.",
+                        prompt_tokens=600,
+                        cached_tokens=500,
+                        completion_tokens=120,
+                    )
+                # Peer 0 adopts Candidate X/Y (mapped to peer 1 or 2 which passed!)
+                if peer_idx == 0:
+                    return _make_chat_json(
+                        "DECISION: FLIPPED\nJUSTIFICATION: peer patch fixes off-by-one\nFINAL_CANDIDATE: X",
+                        prompt_tokens=700,
+                        cached_tokens=600,
+                        completion_tokens=150,
+                    )
+                return _make_chat_json(
+                    "DECISION: KEPT\nJUSTIFICATION: minimal verified diff\nFINAL_CANDIDATE: KEEP",
+                    prompt_tokens=700,
+                    cached_tokens=600,
+                    completion_tokens=100,
+                )
+
+            def fake_harbor_runner(job: dict[str, Any]) -> list[dict[str, Any]]:
+                pidx = int(job["peer_index"])
+                if pidx == 0:
+                    return [
+                        {
+                            "task_id": "tb-001",
+                            "passed": False,
+                            "wall_ms": 1000.0,
+                            "prompt_tokens": 1000,
+                            "cached_tokens": 800,
+                            "completion_tokens": 200,
+                            "reasoning_tokens": 80,
+                            "patch_text": "def f(x):\n    return x - 1  # buggy\n",
+                        }
+                    ]
+                # Peers 1 and 2 emit identical correct patches -> 2-1 majority wins
+                return [
+                    {
+                        "task_id": "tb-001",
+                        "passed": True,
+                        "wall_ms": 1100.0,
+                        "prompt_tokens": 1000,
+                        "cached_tokens": 900,
+                        "completion_tokens": 210,
+                        "reasoning_tokens": 90,
+                        "patch_text": "def f(x):\n    return x + 1\n",
+                    }
+                ]
+
+            out_jsonl = root / "harbor_tw.jsonl"
+            sum_json = root / "harbor_tw_summary.json"
+            rep_md = root / "harbor_tw_report.md"
+
+            async with _MockOpenAIServer(responder) as srv:
+                res = await run_harbor_peer_teamwork(
+                    plan=plan_tw,
+                    base_url=srv.base_url,
+                    model="Qwen4-35B-A3B",
+                    mode="anti_sycophancy",
+                    suite="terminal_bench_2_full",
+                    run_id="htw-test",
+                    harbor_runner_fn=fake_harbor_runner,
+                    output_jsonl=out_jsonl,
+                    summary_json=sum_json,
+                    report_md=rep_md,
+                )
+            self.assertEqual(res["schema_version"], "agx-harbor-teamwork-summary/v1")
+            self.assertEqual(res["n_tasks"], 1)
+            s = res["summary"]
+            self.assertEqual(s["single_agent_1x"]["pct"], 0.0)
+            self.assertEqual(s["majvote_3x"]["pct"], 100.0)
+            self.assertEqual(s["teamwork_3x"]["pct"], 100.0)
+            self.assertEqual(s["anti_sycophancy"]["flip_wrong_to_right"], 1)
+            self.assertEqual(s["anti_sycophancy"]["flip_right_to_wrong"], 0)
+            self.assertGreater(s["tokens"]["aggregate_output_token_multiplier_vs_1x"], 3.0)
+            self.assertGreater(s["tokens"]["prefill_cache_hit_pct"], 80.0)
+
+            # Anti-cheat: verifier reward words never leaked into R2/R3 critique prompts
+            for ptxt in seen_prompts:
+                self.assertNotIn("reward", ptxt.lower())
+                self.assertNotIn("verifier_result", ptxt.lower())
+
+            # summarize_teamwork.py CLI accepts harbor_peer_teamwork_runner JSONL
+            rc_sum = summarize_cli_main(
+                [
+                    "--input",
+                    str(out_jsonl),
+                    "--benchmark",
+                    "Terminal-Bench 2.0",
+                ]
+            )
+            self.assertEqual(rc_sum, 0)
+
+            # --from-existing-dirs CLI test with Harbor result.json + patch.diff fixtures
+            peer_dirs: list[Path] = []
+            for pidx in range(3):
+                pdir = root / f"existing-peer-{pidx}"
+                tdir = pdir / "trial-tb-002"
+                (tdir / "agent").mkdir(parents=True, exist_ok=True)
+                (tdir / "agent" / "patch.diff").write_text(
+                    "def solve():\n    return 2\n" if pidx != 0 else "def solve():\n    return 1\n",
+                    encoding="utf-8",
+                )
+                (tdir / "agent" / "trajectory.json").write_text(
+                    json.dumps(
+                        {
+                            "final_message": "done",
+                            "steps": [
+                                {
+                                    "metrics": {
+                                        "prompt_tokens": 500,
+                                        "cached_tokens": 400,
+                                        "completion_tokens": 100,
+                                        "reasoning_tokens": 30,
+                                    }
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (tdir / "result.json").write_text(
+                    json.dumps(
+                        {
+                            "task_name": "tb-002",
+                            "trial_name": f"trial-{pidx}",
+                            "reward": 1.0 if pidx != 0 else 0.0,
+                            "duration_sec": 2.5,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                peer_dirs.append(pdir)
+
+            ex_jsonl = root / "existing_majvote.jsonl"
+            ex_sum = root / "existing_majvote.json"
+            import io
+            from contextlib import redirect_stdout
+
+            buf_ex = io.StringIO()
+            with redirect_stdout(buf_ex):
+                rc_ex = await asyncio.to_thread(
+                    harbor_tw_cli_main,
+                    [
+                        "--suite",
+                        "terminal_bench_2_full",
+                        "--mode",
+                        "majvote",
+                        "--base-url",
+                        "https://gateway.example.com:18443/v1",
+                        "--model",
+                        "Qwen4-35B-A3B",
+                        "--jobs-dir",
+                        str(jobs_dir),
+                        "--from-existing-dirs",
+                        *[str(p) for p in peer_dirs],
+                        "--output-jsonl",
+                        str(ex_jsonl),
+                        "--summary-json",
+                        str(ex_sum),
+                    ],
+                )
+            self.assertEqual(rc_ex, 0)
+            ex_payload = json.loads(ex_sum.read_text(encoding="utf-8"))
+            self.assertEqual(ex_payload["summary"]["single_agent_1x"]["pct"], 0.0)
+            self.assertEqual(ex_payload["summary"]["majvote_3x"]["pct"], 100.0)
+            self.assertEqual(ex_payload["summary"]["agreement_patterns"]["2-1"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
