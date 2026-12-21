@@ -46214,7 +46214,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/loop_adapter.cu",
-     "line": 3364,
+     "line": 3379,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -46242,6 +46242,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LORA_STATIC_MERGE_PROMOTE_Q8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/loop_adapter.cu",
+     "line": 3371,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Single-pass boot-time host FP32 dequant + LoRA merge + Q8_0 promotion inside NativeDense::load() for 4-to-6-bit quantized LoRA dense weights (zero DenseArena leak, zero double-quant, auto-implies STRATA_LORA_STATIC_MERGE_Q8=1 so online_hooks drops to 0; default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LORA_STATIC_MERGE_Q8",
    "backends": [
     "cuda-hip"
@@ -46249,7 +46282,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/loop_adapter.cu",
-     "line": 3359,
+     "line": 3374,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -79580,7 +79613,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 6888,
+     "line": 6815,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -79596,7 +79629,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): =1 enables unified sm_80+ paired-tile TR=128 INT8 Tensor Core (IMMA.16832.S8.S8, <= 40 KiB SMEM, 2 CTAs/SM, 0 spills) MoE prefill kernel (native_iq3_i8tc_tr128_kernel) for IQ3_XXS and IQ3_S layers (min==0, planar per-64 Q8_64 activations via vectorized q4_x16_to_q8_64_kernel, split H0/H1 pipelined pc[5|6] weight loads, low-reg mma_half<0|1> with float2 dx LDS.64, bank-conflict-free ep_h[128][68] GU epilogue; T >= 64 or T >= 128 when STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1); =2 forces all T >= 1 for odd-tail parity.",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, CUDA sm_80+, default=0): =1 enables unified sm_80+ IQ3_I8TC-v4 NT=512 (16 warps, 1 CTA/SM, 38.4/39.4 KiB SMEM + 36 KiB L1, STACK=0 LOCAL=0 on sm_86/sm_89) TR=128 WR=128 unified planar Q8_64 INT8 Tensor Core (IMMA.16832.S8.S8) MoE prefill kernel (native_iq3_i8tc_tr128_kernel) for IQ3_XXS and IQ3_S layers (min==0, vectorized 8-lane/64 q4_x16_to_q8_64_kernel, pre-halved IQ3_XXS grid >> 1, warp-uniform uh=warp&1 16-wt/thread decode, uint8_t sc5 paired K=64 exact int32 accumulation with 1 FP32 rescale/stage, bank-conflict-free ep_h[128][68] Q8_64 GU epilogue; T >= 64 or T >= 128 when STRATA_QWEN4_DECODE_MOE_FUSED_IQ=1); =2 forces all T >= 1 for odd-tail parity.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -79825,7 +79858,7 @@
    "last_date": "2026-12-14",
    "status": "opt-in",
    "owner": "",
-   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap — producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
+   "note": "Opt-in (#ifdef STRATA_Q4_OPT, default=0): full PP=4 prefill pipeline overlap \u2014 producer-side piece-by-piece Q8_0 H2D prefetch into double-buffered device recv slots before next_run_.get(), next_run_ submission before on_stage_chunk (with compute-stream sync only on actual checkpoint chunks), async_defer_drain unlocked when kv_prefetches==0, and last-stage double-buffered R snapshot + FIFO worker overlapping on_chunk (MTP prefill) with subsequent chunks (0-ULP bitwise).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -80404,6 +80437,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QWEN4_QSA_PA_IMMA",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 4968,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    "engine/src/kernels/qsa_prompt_attn_parity.cpp"
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "engine",
+   "note": "Opt-in (STRATA_Q4_OPT, default=0): sm_80+ Q4-IMMA-v4 prompt attention (32-cell chunks, 3-op SWAR Q4_0->INT8 unpack, 0-way LDS.32/ldmatrix.x4, transposed split2 Q*K^T + Free-Half signed s16 P*V via IMMA.16832.S8.S8, ungated/gated/fwht256 epilogues, 24 KiB SMEM, 0 spills on sm_86 and sm_89)."
+  },
+  {
    "name": "STRATA_QWEN4_QSA_TPSCORE_FP16_TC",
    "backends": [
     "cuda-hip"
@@ -80611,6 +80677,39 @@
    "note": "q4_lite (STRATA_Q4_OPT): non-P2P 50/50 split-head verify across primary and preceding stage GPU using portable pinned-host bounce and CUDA-graph-safe event/stream sync (0-ULP exact, default 0).",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_TP_SCORE1_I8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 80,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    "engine/src/kernels/qsa_slots_parity.cpp"
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "engine",
+   "note": "Opt-in (STRATA_Q4_OPT, default=0): sm_80+ INT8 Tensor Core (IMMA.16832.S8.S8) two-pass QSA indexer Pass-1 scorer writing 2 B/block FP16 scores paired with FP16 band scan, exact 3xTF32 band rescore with 3-level FP16 sentinels, and 2-pass FP16 top-k (0 top-k error, automatic FP32 full-tile fallback on FP16 overflow)."
   },
   {
    "name": "STRATA_QWEN4_W8_RESERVE_MIB",
