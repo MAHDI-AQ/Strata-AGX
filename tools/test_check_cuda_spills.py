@@ -300,6 +300,16 @@ class BaselineFile(unittest.TestCase):
             self.assertEqual(CS.missing_required_archives(targets), [])
             partial = [t for t in targets if os.path.basename(t[0]) not in ("libstrata_pf_own.a", "libstrata_prefill.a")]
             self.assertEqual(CS.missing_required_archives(partial), ["libstrata_pf_own.a", "libstrata_prefill.a"])
+            msvc_libs = [
+                "build/Release/strata_core.lib",
+                "build/Release/strata_engine.lib",
+                "build/Release/strata_kernels.lib",
+                "build/Release/strata_pf_own.lib",
+                "build/Release/strata_prefill.lib",
+                "build/Release/strata_qwen35.lib",
+            ]
+            self.assertEqual(CS.missing_required_archives(msvc_libs), [])
+            self.assertEqual(CS.missing_required_archives(msvc_libs[:-2]), ["libstrata_prefill.a", "libstrata_qwen35.a"])
 
     def test_zero_spill_rule_blocks_spills_on_both_sm89_and_sm86(self):
         iq3 = "strata::prefill::fused::{anonymous}::native_iq3_i8tc_tr128_kernel<21, true>"

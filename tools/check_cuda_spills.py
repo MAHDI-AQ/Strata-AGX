@@ -677,10 +677,23 @@ def _normalize_strict_archs(strict_archs):
     return out
 
 
+def _archive_stem(path_or_name):
+    """Normalize static archive path/basename across POSIX (`libstrata_*.a`) and Windows MSVC (`strata_*.lib`)."""
+    base = os.path.basename(str(path_or_name)).lower()
+    if base.endswith(".a"):
+        base = base[:-2]
+    elif base.endswith(".lib"):
+        base = base[:-4]
+    if base.startswith("lib"):
+        base = base[3:]
+    return base
+
+
 def missing_required_archives(targets):
-    """Return missing basenames from REQUIRED_CUDA_ARCHIVES absent from `targets` (paths or (path, opt) pairs)."""
-    present = {os.path.basename(t[0] if isinstance(t, tuple) else t) for t in targets}
-    return [name for name in REQUIRED_CUDA_ARCHIVES if name not in present]
+    """Return missing basenames from REQUIRED_CUDA_ARCHIVES absent from `targets` (paths or (path, opt) pairs).
+    Matches both POSIX (`libstrata_*.a`) and Windows MSVC (`strata_*.lib`) static archive naming."""
+    present = {_archive_stem(t[0] if isinstance(t, tuple) else t) for t in targets}
+    return [name for name in REQUIRED_CUDA_ARCHIVES if _archive_stem(name) not in present]
 
 
 def find_violations(rows, names, strict_archs=(), zero_spill_re=None):
