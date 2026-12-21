@@ -17150,7 +17150,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6399,
+     "line": 6386,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -17266,13 +17266,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6632,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 9214,
+     "line": 6619,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
