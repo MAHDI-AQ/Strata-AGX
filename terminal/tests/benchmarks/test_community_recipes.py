@@ -368,10 +368,20 @@ class TestCommunityRecipes(unittest.TestCase):
     def test_docs_honesty_and_verified_numbers(self) -> None:
         text = DOC_PATH.read_text(encoding="utf-8")
         summary = json.loads(SUMMARY_PATH.read_text(encoding="utf-8"))
-        # Unmeasured tiers must be marked TBD honestly
-        self.assertIn("TBD (pending multi-GPU sweep)", text)
-        for unmeasured in ("1× RTX 3090", "1× RTX 4090", "2× RTX 4090", "3× RTX 4090"):
-            self.assertIn(unmeasured, text)
+        scaling_path = REPO_ROOT / "docs" / "results" / "2026-12-22" / "community_scaling_summary.json"
+        if scaling_path.is_file():
+            scaling = json.loads(scaling_path.read_text(encoding="utf-8"))
+            self.assertNotIn("TBD", text)
+            for topo_lbl in ("1× RTX 3090", "2× RTX 3090", "1× RTX 4090", "2× RTX 4090", "3× RTX 4090", "4× RTX 4090"):
+                self.assertIn(topo_lbl, text)
+            for tk in ("1x3090", "1x4090", "2x4090", "3x4090"):
+                cmax = scaling["topologies"][tk]["agx"]["decode_cmax"]["agg_tok_s"]
+                self.assertIn(f"{cmax:.1f}", text)
+        else:
+            # Unmeasured tiers must be marked TBD honestly
+            self.assertIn("TBD (pending multi-GPU sweep)", text)
+            for unmeasured in ("1× RTX 3090", "1× RTX 4090", "2× RTX 4090", "3× RTX 4090"):
+                self.assertIn(unmeasured, text)
         # Spot-check exact verified numbers against sealed summary JSON
         ada_i1 = summary["rigs"]["ada"]["phase1"]["A-I1"]
         amp_i3 = summary["rigs"]["ampere"]["phase1"]["M-I3"]

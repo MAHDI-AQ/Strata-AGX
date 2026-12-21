@@ -9,10 +9,10 @@
     "ram_tier": "mid-ram-64g",
     "quant": "iq3_xxs",
     "ple": "q8",
-    "batch": 6,
-    "max_context": 262144,
+    "batch": 4,
+    "max_context": 524288,
     "power_cap_w_per_gpu": null,
-    "measurement_status": "tbd",
+    "measurement_status": "measured",
     "recommended_build": "cmake -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=\"89\" -DCMAKE_CXX_COMPILER=g++-13 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_SPLIT=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_OWN_CPU_QUANT=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_ADA_FP8=ON && cmake --build build-q4lite -j"
   },
   "exe": "./build-q4lite/strata",
@@ -49,7 +49,7 @@
     "STRATA_BASE_CLONE_DIRECT": "1",
     "STRATA_BASE_PREFIX_CLONE": "1",
     "STRATA_BATCH_ADMIT": "1",
-    "STRATA_BATCH_ADMIT_MAX": "6",
+    "STRATA_BATCH_ADMIT_MAX": "4",
     "STRATA_BATCH_MTP": "1",
     "STRATA_BATCH_MTP_MODE": "shared",
     "STRATA_BATCH_SELF_COMMIT": "0",
@@ -119,7 +119,7 @@
     "STRATA_QSA_TAU_PRUNE": "0",
     "STRATA_QSA_TOPK_GVR": "1",
     "STRATA_QSA_TOPK_REG_NOSPILL": "1",
-    "STRATA_QWEN4_BADMIT_COLD_CAP": "6",
+    "STRATA_QWEN4_BADMIT_COLD_CAP": "4",
     "STRATA_QWEN4_DECODE_MOE_FUSED_IQ": "1",
     "STRATA_QWEN4_DEC_HANDOFF_BF16": "1",
     "STRATA_QWEN4_GDN_PINGPONG": "1",
@@ -258,12 +258,12 @@
     "--conversation-cache-min-free-mib",
     "8192",
     "--batch",
-    "6",
+    "4",
     "--batch-groups",
     "2",
     "--max-context",
-    "262144",
+    "524288",
     "--kv-resident",
-    "262144"
+    "524288"
   ]
 }

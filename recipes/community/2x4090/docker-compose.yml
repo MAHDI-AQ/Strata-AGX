@@ -25,8 +25,8 @@ services:
       FAMILY: qwen4
       MODEL: ${STRATA_MODEL:-IQ3_XXS}
       MODEL_PATH: /data/models
-      CONTEXT: ${STRATA_CONTEXT:-256k}
-      PARALLEL: ${STRATA_PARALLEL:-6}
+      CONTEXT: ${STRATA_CONTEXT:-512k}
+      PARALLEL: ${STRATA_PARALLEL:-4}
       KV: q4_0
       PORT: "8080"
       PRESET: 2x4090

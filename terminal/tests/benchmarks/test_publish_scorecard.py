@@ -344,7 +344,7 @@ class TestPublishScorecard(unittest.TestCase):
                 },
             )
 
-        stems = (
+        stems = [
             "fig1_ada_serving_scaling",
             "fig2_multi_agent_stability_and_latency",
             "fig3_ampere_workstation",
@@ -354,12 +354,17 @@ class TestPublishScorecard(unittest.TestCase):
             "fig7_qwen4_vs_qwen38_head_to_head",
             "fig8_engine_pipeline_architecture",
             "fig9_local_vs_2026_western_frontier",
-        )
+            "fig11_tokens_to_answer_pareto",
+        ]
+        has_fig10 = (_REPO_ROOT / "docs" / "results" / "2026-12-22" / "community_scaling_summary.json").is_file()
+        if has_fig10:
+            stems.append("fig10_community_gpu_scaling")
+        expected_asset_count = 1 + 2 * len(stems)
         manifest_path = _REPO_ROOT / "docs" / "assets" / "showcase_manifest.json"
         self.assertTrue(manifest_path.is_file(), f"Missing showcase manifest: {manifest_path}")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertTrue(manifest.get("all_verified"), "showcase_manifest.json all_verified must be True")
-        self.assertEqual(manifest.get("asset_count"), 19)
+        self.assertEqual(manifest.get("asset_count"), expected_asset_count)
         manifest_by_name = {item["filename"]: item for item in manifest.get("assets", [])}
         for stem in stems:
             for th in ("dark", "light"):
