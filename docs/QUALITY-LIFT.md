@@ -88,7 +88,7 @@ To situate local 3-bit `Qwen4-35B-A3B` performance honestly in history and again
 | **`Claude Opus 4.6`** *(6–9 mo prior)* | Feb 2026 | Closed API | ~91.3% | — | — | ~65.4% | Anthropic / Terminal-Bench leaderboard |
 | **`Claude Opus 4.8`** *(6–9 mo prior)* | May 2026 | Closed API | ~92.0%–93.6% | — | — | ~74.6% *(Terminal-Bench 2.1)* | Published leaderboard reports |
 
-**Honest Positioning:** On a single `4× RTX 4090` box running 3-bit weights, `Strata-AGX (Qwen4-35B-A3B)` matches or exceeds **mid-2025 Western frontier APIs** (`Sonnet 4` / `Opus 4`) on graduate science (`81.0%–82.8%` GPQA), competition math (`80.0%` AIME 2025 `t=0`), and agentic terminal tasks (`73.3%` Terminal-Bench 2.0), while trailing **6–9 month old Western flagships** (`Opus 4.6` / `Opus 4.8`) by roughly `~9–11 pp` on graduate science (`GPQA-Diamond`) — at a fraction of the operating cost (see [docs/BENCHMARKS.md#5-energy-efficiency-and-dec-2026-roi](BENCHMARKS.md#5-energy-efficiency-and-dec-2026-roi)).
+**Honest Positioning:** On a single `4× RTX 4090` box running 3-bit weights, `Strata-AGX (Qwen4-35B-A3B)` matches or exceeds **mid-2025 Western frontier APIs** (`Sonnet 4` / `Opus 4`) on graduate science (`81.0%–82.8%` GPQA), competition math (`80.0%` AIME 2025 `t=0`), and agentic terminal tasks (`73.3%` Terminal-Bench 2.0), while trailing **6–9 month old Western flagships** (`Opus 4.6` / `Opus 4.8`) by roughly `~9–11 pp` on graduate science (`GPQA-Diamond`) — at a fraction of the operating cost (see [docs/BENCHMARKS.md](BENCHMARKS.md#5-dec-2026-open-rivals-western-frontier-context--energy-roi)).
 
 ---
 
