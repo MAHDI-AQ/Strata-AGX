@@ -22,6 +22,9 @@
 #include "strata/kernels/batch_meta.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/core/geometry.hpp"
+#ifdef STRATA_Q4_OPT
+#include "strata/core/q4_opt.hpp"
+#endif
 #include "strata/kernels/native_gr_norm.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -657,6 +660,392 @@ __global__ void __launch_bounds__(1024, 1) ple_postops_meta_batch_kernel(
         if (ti + 1 < n_rows) __syncthreads();
     }
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+// STRATA_QWEN4_PLE_POSTOPS_FAST=1: H x max_runs parallel CTAs (24 active CTAs at BG=4 / 6 runs,
+// up to 48 at 12 runs) with bank-conflict-free coalesced SMEM staging for HISTORY=9 shifts and
+// register-resident history across each slot's contiguous run, preserving 0-ULP bitwise identity
+// with ple_postops_meta_batch_kernel (including exact fallback when meta->n_runs <= 0).
+__global__ void __launch_bounds__(1024, 1) ple_postops_meta_batch_fast_kernel(
+    const float* __restrict__ projected_key,
+    float* __restrict__ hidden,
+    const float* __restrict__ value,
+    int row_t0,
+    int n_rows,
+    const BatchStepMeta* __restrict__ meta,
+    float* const* __restrict__ slot_hists,
+    const float* __restrict__ w_norm_key,
+    const float* __restrict__ w_norm_query,
+    const float* __restrict__ w_norm_conv,
+    const uint16_t* __restrict__ w_conv1d_f16,
+    float* __restrict__ hist_snap,
+    long long hs,
+    int n_cols,
+    float epsilon,
+    float gate_scale) {
+    static_assert(N >= 1024 && N <= 4096, "ple_postops_meta_batch_fast_kernel requires 1024 <= N <= 4096");
+    const int h = (int) blockIdx.x;
+    const int ri = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const int active_s = meta->active_S;
+    const int n_runs = meta->n_runs;
+
+    int lo = 0;
+    int hi = 0;
+    bool seq_fallback = false;
+    if (n_runs > 0) {
+        if (ri >= n_runs) return;
+        const int r_first = meta->run_first[ri];
+        const int r_end_raw = r_first + meta->run_ntok[ri];
+        const int r_end = r_end_raw < active_s ? r_end_raw : active_s;
+        lo = r_first > row_t0 ? r_first : row_t0;
+        hi = r_end < (row_t0 + n_rows) ? r_end : (row_t0 + n_rows);
+        if (lo >= hi) return;
+    } else {
+        if (ri > 0) return;
+        lo = row_t0;
+        hi = (row_t0 + n_rows) < active_s ? (row_t0 + n_rows) : active_s;
+        if (lo >= hi) return;
+        seq_fallback = true;
+    }
+
+    __shared__ float s_sums[32];
+    __shared__ float s_prod[N];
+    __shared__ float s_gate;
+    constexpr int kHistTileElems = (N == 2048) ? (1024 * HISTORY) : 1;
+    __shared__ float s_hist_tile[kHistTileElems];
+
+    const float* gn_k = w_norm_key + (size_t) h * N;
+    const float* gn_q = w_norm_query + (size_t) h * N;
+    const float* gn_c = w_norm_conv + (size_t) h * N;
+
+    if constexpr (N == 2048) {
+    if (!seq_fallback && n_cols == 2048) {
+        const int slot = meta->run_slot[ri];
+        float* const slot_hist = slot_hists[slot];
+        float* const hist_h0 = slot_hist + (size_t) h * (size_t) N * (size_t) HISTORY;
+        float* const hist_h1 = hist_h0 + (size_t) 1024 * (size_t) HISTORY;
+
+        // 100% coalesced load of [0..1023] x 9 and [1024..2047] x 9 into register-resident scalars.
+        // Bank = (tid * 9 + r) % 32 -> gcd(9, 32) == 1 -> zero SMEM bank conflicts.
+#pragma unroll
+        for (int p = 0; p < HISTORY; ++p) {
+            const int idx = p * 1024 + tid;
+            s_hist_tile[idx] = hist_h0[idx];
+        }
+        __syncthreads();
+        float h0_0 = s_hist_tile[tid * HISTORY + 0];
+        float h0_1 = s_hist_tile[tid * HISTORY + 1];
+        float h0_2 = s_hist_tile[tid * HISTORY + 2];
+        float h0_3 = s_hist_tile[tid * HISTORY + 3];
+        float h0_4 = s_hist_tile[tid * HISTORY + 4];
+        float h0_5 = s_hist_tile[tid * HISTORY + 5];
+        float h0_6 = s_hist_tile[tid * HISTORY + 6];
+        float h0_7 = s_hist_tile[tid * HISTORY + 7];
+        float h0_8 = s_hist_tile[tid * HISTORY + 8];
+        __syncthreads();
+
+#pragma unroll
+        for (int p = 0; p < HISTORY; ++p) {
+            const int idx = p * 1024 + tid;
+            s_hist_tile[idx] = hist_h1[idx];
+        }
+        __syncthreads();
+        float h1_0 = s_hist_tile[tid * HISTORY + 0];
+        float h1_1 = s_hist_tile[tid * HISTORY + 1];
+        float h1_2 = s_hist_tile[tid * HISTORY + 2];
+        float h1_3 = s_hist_tile[tid * HISTORY + 3];
+        float h1_4 = s_hist_tile[tid * HISTORY + 4];
+        float h1_5 = s_hist_tile[tid * HISTORY + 5];
+        float h1_6 = s_hist_tile[tid * HISTORY + 6];
+        float h1_7 = s_hist_tile[tid * HISTORY + 7];
+        float h1_8 = s_hist_tile[tid * HISTORY + 8];
+        __syncthreads();
+
+        for (int row_t = lo; row_t < hi; ++row_t) {
+            const int ti = row_t - row_t0;
+            const float* pk = projected_key + (size_t) ti * D + (size_t) h * N;
+            float* hd = hidden + (size_t) ti * D + (size_t) h * N;
+            const float* val = value + (size_t) ti * N;
+
+            // 1. Key weighted RMS norm (exact weighted_rms_norm<1024> order)
+            const float pk0 = pk[tid];
+            const float pk1 = pk[tid + 1024];
+            float partial = 0.0f;
+            partial += pk0 * pk0;
+            partial += pk1 * pk1;
+            partial = norm_warp_sum(partial);
+            if (lane == 0) s_sums[warp] = partial;
+            __syncthreads();
+            partial = (lane < 32) ? s_sums[lane] : 0.0f;
+            partial = norm_warp_sum(partial);
+            const float scale_k = rsqrtf(partial / 2048 + epsilon);
+            s_prod[tid] = scale_k * pk0 * gn_k[tid];
+            s_prod[tid + 1024] = scale_k * pk1 * gn_k[tid + 1024];
+            __syncthreads();
+
+            // 2. Query (hidden) weighted RMS norm -> materialized __fmul_rn(key, query)
+            const float hd0 = hd[tid];
+            const float hd1 = hd[tid + 1024];
+            partial = 0.0f;
+            partial += hd0 * hd0;
+            partial += hd1 * hd1;
+            partial = norm_warp_sum(partial);
+            if (lane == 0) s_sums[warp] = partial;
+            __syncthreads();
+            partial = (lane < 32) ? s_sums[lane] : 0.0f;
+            partial = norm_warp_sum(partial);
+            const float scale_q = rsqrtf(partial / 2048 + epsilon);
+            s_prod[tid] = __fmul_rn(s_prod[tid], scale_q * hd0 * gn_q[tid]);
+            s_prod[tid + 1024] = __fmul_rn(s_prod[tid + 1024], scale_q * hd1 * gn_q[tid + 1024]);
+            __syncthreads();
+
+            // 3. Gate reduction (exact 512-thread gate_kernel sums[8] reduction order)
+            if (tid < 512) {
+                float sums[8] = {};
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int d = tid + j * 512;
+                    const float p = (d < N) ? s_prod[d] : 0.0f;
+                    sums[j] += p;
+                }
+                float sum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) sum += sums[j];
+                sum = warp_sum(sum);
+                if (lane == 0) s_sums[warp] = sum;
+            }
+            __syncthreads();
+            if (tid < 32) {
+                float sum = (lane < 16) ? s_sums[lane] : 0.0f;
+                sum = warp_sum(sum);
+                if (tid == 0) {
+                    const float s = __fmaf_rn(gate_scale, sum, 0.0f);
+                    const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+                    const float sign = float((s > 0.0f) - (s < 0.0f));
+                    s_gate = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
+                }
+            }
+            __syncthreads();
+            const float gate_v = s_gate;
+
+            // 4. Broadcast value * gate + conv-input weighted RMS norm
+            const float gv0 = __fmul_rn(val[tid], gate_v);
+            const float gv1 = __fmul_rn(val[tid + 1024], gate_v);
+            partial = 0.0f;
+            partial += gv0 * gv0;
+            partial += gv1 * gv1;
+            partial = norm_warp_sum(partial);
+            if (lane == 0) s_sums[warp] = partial;
+            __syncthreads();
+            partial = (lane < 32) ? s_sums[lane] : 0.0f;
+            partial = norm_warp_sum(partial);
+            const float scale_c = rsqrtf(partial / 2048 + epsilon);
+
+            // 5a. Col 0 = tid: dilated causal conv + SiLU + residual + register history shift
+            {
+                const int c0 = h * N + tid;
+                const float norm_v0 = scale_c * gv0 * gn_c[tid];
+                const uint2 cw0 = *reinterpret_cast<const uint2*>(w_conv1d_f16 + (size_t) c0 * 4);
+                float sum0 = __fmul_rn(h0_0, __half2float(__ushort_as_half((uint16_t) (cw0.x & 0xFFFFu))));
+                sum0 = __fadd_rn(sum0, __fmul_rn(h0_3, __half2float(__ushort_as_half((uint16_t) (cw0.x >> 16)))));
+                sum0 = __fadd_rn(sum0, __fmul_rn(h0_6, __half2float(__ushort_as_half((uint16_t) (cw0.y & 0xFFFFu)))));
+                sum0 = __fadd_rn(sum0, __fmul_rn(norm_v0, __half2float(__ushort_as_half((uint16_t) (cw0.y >> 16)))));
+                const float act0 = sum0 / (1.0f + expf(-sum0));
+                hd[tid] = __fadd_rn(hd0, __fadd_rn(gv0, act0));
+                h0_0 = h0_1; h0_1 = h0_2; h0_2 = h0_3; h0_3 = h0_4;
+                h0_4 = h0_5; h0_5 = h0_6; h0_6 = h0_7; h0_7 = h0_8;
+                h0_8 = norm_v0;
+            }
+            // 5b. Col 1 = tid + 1024: dilated causal conv + SiLU + residual + register history shift
+            {
+                const int c1 = h * N + tid + 1024;
+                const float norm_v1 = scale_c * gv1 * gn_c[tid + 1024];
+                const uint2 cw1 = *reinterpret_cast<const uint2*>(w_conv1d_f16 + (size_t) c1 * 4);
+                float sum1 = __fmul_rn(h1_0, __half2float(__ushort_as_half((uint16_t) (cw1.x & 0xFFFFu))));
+                sum1 = __fadd_rn(sum1, __fmul_rn(h1_3, __half2float(__ushort_as_half((uint16_t) (cw1.x >> 16)))));
+                sum1 = __fadd_rn(sum1, __fmul_rn(h1_6, __half2float(__ushort_as_half((uint16_t) (cw1.y & 0xFFFFu)))));
+                sum1 = __fadd_rn(sum1, __fmul_rn(norm_v1, __half2float(__ushort_as_half((uint16_t) (cw1.y >> 16)))));
+                const float act1 = sum1 / (1.0f + expf(-sum1));
+                hd[tid + 1024] = __fadd_rn(hd1, __fadd_rn(gv1, act1));
+                h1_0 = h1_1; h1_1 = h1_2; h1_2 = h1_3; h1_3 = h1_4;
+                h1_4 = h1_5; h1_5 = h1_6; h1_6 = h1_7; h1_7 = h1_8;
+                h1_8 = norm_v1;
+            }
+
+            const bool is_last = (row_t + 1 == hi);
+            if (hist_snap != nullptr || is_last) {
+                float* dst0 = hist_snap != nullptr
+                    ? (hist_snap + (size_t) row_t * (size_t) hs + (size_t) h * (size_t) N * (size_t) HISTORY)
+                    : nullptr;
+                float* dst1 = dst0 != nullptr ? (dst0 + (size_t) 1024 * (size_t) HISTORY) : nullptr;
+
+                s_hist_tile[tid * HISTORY + 0] = h0_0;
+                s_hist_tile[tid * HISTORY + 1] = h0_1;
+                s_hist_tile[tid * HISTORY + 2] = h0_2;
+                s_hist_tile[tid * HISTORY + 3] = h0_3;
+                s_hist_tile[tid * HISTORY + 4] = h0_4;
+                s_hist_tile[tid * HISTORY + 5] = h0_5;
+                s_hist_tile[tid * HISTORY + 6] = h0_6;
+                s_hist_tile[tid * HISTORY + 7] = h0_7;
+                s_hist_tile[tid * HISTORY + 8] = h0_8;
+                __syncthreads();
+#pragma unroll
+                for (int p = 0; p < HISTORY; ++p) {
+                    const int idx = p * 1024 + tid;
+                    const float hv = s_hist_tile[idx];
+                    if (is_last) hist_h0[idx] = hv;
+                    if (dst0 != nullptr) dst0[idx] = hv;
+                }
+                __syncthreads();
+
+                s_hist_tile[tid * HISTORY + 0] = h1_0;
+                s_hist_tile[tid * HISTORY + 1] = h1_1;
+                s_hist_tile[tid * HISTORY + 2] = h1_2;
+                s_hist_tile[tid * HISTORY + 3] = h1_3;
+                s_hist_tile[tid * HISTORY + 4] = h1_4;
+                s_hist_tile[tid * HISTORY + 5] = h1_5;
+                s_hist_tile[tid * HISTORY + 6] = h1_6;
+                s_hist_tile[tid * HISTORY + 7] = h1_7;
+                s_hist_tile[tid * HISTORY + 8] = h1_8;
+                __syncthreads();
+#pragma unroll
+                for (int p = 0; p < HISTORY; ++p) {
+                    const int idx = p * 1024 + tid;
+                    const float hv = s_hist_tile[idx];
+                    if (is_last) hist_h1[idx] = hv;
+                    if (dst1 != nullptr) dst1[idx] = hv;
+                }
+                if (!is_last) __syncthreads();
+            } else {
+                __syncthreads();
+            }
+        }
+        return;
+    }
+    }
+
+    // General geometry or meta->n_runs == 0 fallback (exact 0-ULP semantics).
+    for (int row_t = lo; row_t < hi; ++row_t) {
+        const int ti = row_t - row_t0;
+        const int slot = seq_fallback ? meta->row_slot[row_t] : meta->run_slot[ri];
+        float* slot_hist = slot_hists[slot];
+        const float* pk = projected_key + (size_t) ti * D + (size_t) h * N;
+        float* hd = hidden + (size_t) ti * D + (size_t) h * N;
+        const float* val = value + (size_t) ti * N;
+
+        float partial = 0.0f;
+        for (int col = tid; col < n_cols; col += 1024) {
+            const float v = pk[col];
+            partial += v * v;
+        }
+        partial = norm_warp_sum(partial);
+        if (lane == 0) s_sums[warp] = partial;
+        __syncthreads();
+        partial = (lane < 32) ? s_sums[lane] : 0.0f;
+        partial = norm_warp_sum(partial);
+        const float scale_k = rsqrtf(partial / n_cols + epsilon);
+        for (int col = tid; col < n_cols; col += 1024) {
+            s_prod[col] = scale_k * pk[col] * gn_k[col];
+        }
+        __syncthreads();
+
+        partial = 0.0f;
+        for (int col = tid; col < n_cols; col += 1024) {
+            const float v = hd[col];
+            partial += v * v;
+        }
+        partial = norm_warp_sum(partial);
+        if (lane == 0) s_sums[warp] = partial;
+        __syncthreads();
+        partial = (lane < 32) ? s_sums[lane] : 0.0f;
+        partial = norm_warp_sum(partial);
+        const float scale_q = rsqrtf(partial / n_cols + epsilon);
+        for (int col = tid; col < n_cols; col += 1024) {
+            const float qn = scale_q * hd[col] * gn_q[col];
+            s_prod[col] = __fmul_rn(s_prod[col], qn);
+        }
+        __syncthreads();
+
+        if (tid < 512) {
+            float sums[8] = {};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = tid + j * 512;
+                const float p = (d < N) ? s_prod[d] : 0.0f;
+                sums[j] += p;
+            }
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sum += sums[j];
+            sum = warp_sum(sum);
+            if (lane == 0) s_sums[warp] = sum;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            float sum = (lane < 16) ? s_sums[lane] : 0.0f;
+            sum = warp_sum(sum);
+            if (tid == 0) {
+                const float s = __fmaf_rn(gate_scale, sum, 0.0f);
+                const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+                const float sign = float((s > 0.0f) - (s < 0.0f));
+                s_gate = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
+            }
+        }
+        __syncthreads();
+        const float gate_v = s_gate;
+
+        partial = 0.0f;
+        for (int col = tid; col < n_cols; col += 1024) {
+            const float gv = __fmul_rn(val[col], gate_v);
+            partial += gv * gv;
+        }
+        partial = norm_warp_sum(partial);
+        if (lane == 0) s_sums[warp] = partial;
+        __syncthreads();
+        partial = (lane < 32) ? s_sums[lane] : 0.0f;
+        partial = norm_warp_sum(partial);
+        const float scale_c = rsqrtf(partial / n_cols + epsilon);
+
+        for (int col = tid; col < n_cols; col += 1024) {
+            const int c = h * N + col;
+            const float gv = __fmul_rn(val[col], gate_v);
+            const float norm_v = scale_c * gv * gn_c[col];
+            float* hcol = slot_hist + (size_t) c * HISTORY;
+            const uint16_t* cw = w_conv1d_f16 + (size_t) c * 4;
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float x = (k == 3) ? norm_v : hcol[3 * k];
+                const float wk = __half2float(__ushort_as_half(cw[k]));
+                const float term = __fmul_rn(x, wk);
+                sum = (k == 0) ? term : __fadd_rn(sum, term);
+            }
+            const float activation = sum / (1.0f + expf(-sum));
+            hd[col] = __fadd_rn(hd[col], __fadd_rn(gv, activation));
+            if (hist_snap != nullptr) {
+                float* dst = hist_snap + (size_t) row_t * (size_t) hs + (size_t) c * HISTORY;
+#pragma unroll
+                for (int r = 0; r < HISTORY - 1; ++r) {
+                    const float hv = hcol[r + 1];
+                    hcol[r] = hv;
+                    dst[r] = hv;
+                }
+                hcol[HISTORY - 1] = norm_v;
+                dst[HISTORY - 1] = norm_v;
+            } else {
+#pragma unroll
+                for (int r = 0; r < HISTORY - 1; ++r) hcol[r] = hcol[r + 1];
+                hcol[HISTORY - 1] = norm_v;
+            }
+        }
+        if (row_t + 1 < hi) __syncthreads();
+    }
+}
+#endif
 } // namespace
 
 void native_ple_postops_meta_batch(const float* projected_key, float* hidden, const float* value,
@@ -669,6 +1058,18 @@ void native_ple_postops_meta_batch(const float* projected_key, float* hidden, co
     if (hist_snap != nullptr && hs != (int64_t) HISTORY * D)
         throw std::invalid_argument("native PLE postops meta batch: hist_snap stride mismatch");
     auto st = static_cast<cudaStream_t>(stream);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (strata::core::qwen4_ple_postops_fast_enabled()) {
+        const int max_runs = (row_t0 == 0 && n_rows < kBatchMaxRuns) ? n_rows : kBatchMaxRuns;
+        const dim3 grid(unsigned(H), unsigned(max_runs), 1u);
+        ple_postops_meta_batch_fast_kernel<<<grid, 1024, 0, st>>>(
+            projected_key, hidden, value, row_t0, n_rows, meta, slot_hists,
+            w.norm_key, w.norm_query, w.norm_conv, w.conv1d_f16,
+            hist_snap, (long long) hs, N, NG_RMS_EPS, 1.0f / std::sqrt(float(N)));
+        launch_check();
+        return;
+    }
+#endif
     ple_postops_meta_batch_kernel<<<unsigned(H), 1024, 0, st>>>(
         projected_key, hidden, value, row_t0, n_rows, meta, slot_hists,
         w.norm_key, w.norm_query, w.norm_conv, w.conv1d_f16,

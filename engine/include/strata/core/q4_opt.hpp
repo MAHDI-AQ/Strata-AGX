@@ -996,6 +996,19 @@ inline bool qwen4_group_distributed_mtp_enabled() {
 #endif
 }
 
+/// Opt-in (STRATA_SHARED_KV_BATCH_PREP=1, default 0): batch per-window SharedKvPool page-table
+/// prepare_write under one arena lock, zero fresh pages and scatter page-table updates via a single
+/// fused CUDA kernel (`shared_kv_zero_pages_kernel`), skip redundant empty `upload_ingraph_zero_desc`,
+/// and fast-guard `PleVramCache::maybe_install_promoted` before `cudaStreamIsCapturing` (0-ULP exact).
+inline bool shared_kv_batch_prep_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_SHARED_KV_BATCH_PREP");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
+}
+
 /// Opt-in (STRATA_QWEN4_PF_HC_VEC128=1, default 0): decouple 128-bit vectorized HC write+norm+inject
 /// (gr_write_norm_rs_tok_vec128_kernel) from STRATA_PF_GR_FUSED_UPMIX=1 so both half==0 and half==1
 /// use uint4 Dm16/xn16/w_inj transfers and L2 next-stream prefetch even under --prefill-slim-workspace.
@@ -1030,6 +1043,18 @@ inline int qwen4_pf_hc_fp8_mode() {
 inline bool qwen4_pf_hc_fp8_enabled(int64_t T = 256) {
     const int mode = qwen4_pf_hc_fp8_mode();
     return mode == 2 || (mode == 1 && T >= 256);
+}
+
+/// Opt-in (STRATA_QWEN4_PLE_POSTOPS_FAST=1, default 0): upgrade Stage-0 batched PLE postops to a
+/// parallel H x n_runs (24-CTA at BG=4) coalesced-history register-resident kernel (0-ULP exact)
+/// and enable BF16 Tensor Core `bf16_gemm_tc_kernel<1>` at n_tok >= 4 (unlocks c=16 T=8 TC path).
+inline bool qwen4_ple_postops_fast_enabled() {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL)
+    return false;
+#else
+    const char* v = std::getenv("STRATA_QWEN4_PLE_POSTOPS_FAST");
+    return q4_opt_enabled() && v != nullptr && v[0] == '1' && v[1] == '\0';
+#endif
 }
 #endif
 
