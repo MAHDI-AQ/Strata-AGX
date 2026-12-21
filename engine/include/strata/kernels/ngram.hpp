@@ -280,6 +280,9 @@ public:
     PleFormat format_id() const;
     uint32_t raw_row_bytes() const;
     bool is_hugetlb_backed() const;
+    /// Ensure an anonymous RAM-backed PLE table has PROT_READ | PROT_WRITE before cudaHostRegister
+    /// (no-op on Windows or file-mmap; needed on Linux where cudaHostRegister pins with FOLL_WRITE).
+    bool prepare_uva_writable();
     /// Anti-Xid teardown hook invoked inside `close()` strictly BEFORE `munlock`/`munmap`/`delete file`
     /// so any `cudaHostRegister` UVA mapping is unregistered before host pages are freed.
     void set_pre_close_hook(void (*fn)(void*), void* ctx);

@@ -17,6 +17,10 @@
 
 #include <cuda_runtime.h>
 
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -91,6 +95,26 @@ bool compare_bitwise(PleVramFormat fmt, const std::vector<float>& got, const std
     return true;
 }
 
+void fill_synthetic_table(PleVramFormat fmt, uint8_t* dst, uint64_t n_rows) {
+    const uint32_t rb_host = ple_vram_row_stride_host(fmt);
+    const size_t table_bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(rb_host);
+    std::mt19937 rng(fmt == PleVramFormat::BF16 ? 20261221u : 20261222u);
+    for (size_t i = 0; i < table_bytes; ++i) {
+        dst[i] = static_cast<uint8_t>(rng() & 0xFFu);
+    }
+    if (fmt == PleVramFormat::Q8_0) {
+        // Keep fp16 scales finite across most rows while leaving some negative zero / edge values.
+        for (uint64_t r = 0; r < n_rows; ++r) {
+            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+                uint8_t* blk = dst + static_cast<size_t>(r) * rb_host + static_cast<size_t>(b) * 34u;
+                uint16_t hbits = static_cast<uint16_t>((rng() & 0x3BFFu) | 0x0400u);
+                if ((r & 63u) == 0u && b == 0) hbits = 0x8000u;  // -0.0f fp16 scale edge
+                std::memcpy(blk, &hbits, 2);
+            }
+        }
+    }
+}
+
 void run_format_suite(PleVramFormat fmt, const char* tag_name) {
     // 8192 rows, 64 sets (log2=6) -> 256 VRAM slots, 128 colliding tags per set (0..127 < 0xFF).
     constexpr uint64_t kNRows = 8192;
@@ -112,21 +136,7 @@ void run_format_suite(PleVramFormat fmt, const char* tag_name) {
     check_cond(cudaHostGetDevicePointer(reinterpret_cast<void**>(&m_table), h_table, 0) == cudaSuccess,
                "cudaHostGetDevicePointer synthetic host PLE table");
 
-    std::mt19937 rng(fmt == PleVramFormat::BF16 ? 20261221u : 20261222u);
-    for (size_t i = 0; i < table_bytes; ++i) {
-        h_table[i] = static_cast<uint8_t>(rng() & 0xFFu);
-    }
-    if (fmt == PleVramFormat::Q8_0) {
-        // Keep fp16 scales finite across most rows while leaving some negative zero / edge values.
-        for (uint64_t r = 0; r < kNRows; ++r) {
-            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
-                uint8_t* blk = h_table + static_cast<size_t>(r) * rb_host + static_cast<size_t>(b) * 34u;
-                uint16_t hbits = static_cast<uint16_t>((rng() & 0x3BFFu) | 0x0400u);
-                if ((r & 63u) == 0u && b == 0) hbits = 0x8000u;  // -0.0f fp16 scale edge
-                std::memcpy(blk, &hbits, 2);
-            }
-        }
-    }
+    fill_synthetic_table(fmt, h_table, kNRows);
 
     uint32_t* d_tag4 = nullptr;
     uint8_t* d_pool = nullptr;
@@ -230,6 +240,7 @@ void run_format_suite(PleVramFormat fmt, const char* tag_name) {
     batch.push_back(static_cast<uint32_t>(kNRows));
     batch.push_back(static_cast<uint32_t>(kNRows + 17));
     batch.push_back(0xFFFFFFFEu);
+    std::mt19937 rng(fmt == PleVramFormat::BF16 ? 20261231u : 20261232u);
     while (batch.size() < 387u) {
         batch.push_back(static_cast<uint32_t>(rng() % kNRows));
     }
@@ -479,6 +490,60 @@ void run_e2e_async_cache_stress(PleVramFormat fmt, const char* tag_name) {
     cudaFree(d_out);
     cudaFreeHost(h_ids);
 }
+
+#if !defined(_WIN32)
+// Regression test for Linux anonymous 2 MiB THP mmap + PROT_READ|PROT_WRITE + cudaHostRegister UVA.
+void run_posix_thp_mmap_uva_check() {
+    constexpr uint32_t kLog2Sets = 8;    // 256 sets x 4 ways = 1024 slots
+    constexpr uint64_t kNRows = 16384;   // 16384 * 256 B = 4 MiB (q4_lite) or 5 MiB (flash_next)
+    const uint32_t rb_h = ple_vram_row_stride_host(PleVramFormat::BF16);
+    const size_t table_bytes = static_cast<size_t>(kNRows) * rb_h;
+    const size_t map_len = (table_bytes + (2ull << 20) - 1ull) & ~((2ull << 20) - 1ull);
+    void* p = ::mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check_cond(p != MAP_FAILED, "posix anon mmap succeeded");
+    if (p == MAP_FAILED) return;
+#ifdef MADV_HUGEPAGE
+    (void) ::madvise(p, map_len, MADV_HUGEPAGE);
+#endif
+    uint8_t* raw_ptr = static_cast<uint8_t*>(p);
+    fill_synthetic_table(PleVramFormat::BF16, raw_ptr, kNRows);
+
+    int cur_dev = 0;
+    (void) cudaGetDevice(&cur_dev);
+    PleVramCache cache;
+    std::string err;
+    check_cond(cache.init_raw_for_test(raw_ptr, kNRows, PleVramFormat::BF16, cur_dev, kLog2Sets, kNRows / 2, err, true),
+               "posix anon THP mmap cudaHostRegister UVA succeeded");
+    if (!cache.active()) {
+        std::fprintf(stderr, "FAIL: posix THP UVA err=%s\n", err.c_str());
+    } else {
+        cudaStream_t stream = nullptr;
+        check_cond(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess, "posix stream create");
+        uint32_t* h_ids = nullptr;
+        uint32_t* m_ids = nullptr;
+        float* d_out = nullptr;
+        constexpr size_t kN = 32;
+        check_cond(cudaHostAlloc(reinterpret_cast<void**>(&h_ids), kN * sizeof(uint32_t),
+                                 cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess, "posix alloc h_ids");
+        check_cond(cudaHostGetDevicePointer(reinterpret_cast<void**>(&m_ids), h_ids, 0) == cudaSuccess, "posix get m_ids");
+        check_cond(cudaMalloc(reinterpret_cast<void**>(&d_out), kN * PLE_HEAD_DIM * sizeof(float)) == cudaSuccess, "posix alloc d_out");
+        std::vector<float> want(kN * PLE_HEAD_DIM), got(kN * PLE_HEAD_DIM);
+        for (size_t i = 0; i < kN; ++i) {
+            h_ids[i] = static_cast<uint32_t>((i * 257u) % kNRows);
+            decode_ref_row(PleVramFormat::BF16, raw_ptr, kNRows, h_ids[i], want.data() + i * PLE_HEAD_DIM);
+        }
+        ple_gather_hybrid_vram_uva(m_ids, static_cast<int64_t>(kN), cache.dev(), d_out, stream);
+        check_cond(cudaStreamSynchronize(stream) == cudaSuccess, "posix gather sync");
+        check_cond(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess, "posix D2H");
+        compare_bitwise(PleVramFormat::BF16, got, want, "posix THP mmap UVA BF16 0-ULP parity");
+        cache.shutdown();
+        cudaStreamDestroy(stream);
+        cudaFree(d_out);
+        cudaFreeHost(h_ids);
+    }
+    (void) ::munmap(p, map_len);
+}
+#endif
 #endif
 
 }  // namespace
@@ -505,6 +570,9 @@ int main() {
     run_format_suite(strata::kernels::PleVramFormat::Q8_0, "Q8_0 hybrid VRAM+UVA 0-ULP parity");
     run_e2e_async_cache_stress(strata::kernels::PleVramFormat::BF16, "BF16 e2e PleVramCache async stress");
     run_e2e_async_cache_stress(strata::kernels::PleVramFormat::Q8_0, "Q8_0 e2e PleVramCache async stress");
+#if !defined(_WIN32)
+    run_posix_thp_mmap_uva_check();
+#endif
 
     std::printf("ple_vram_cache_parity: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;

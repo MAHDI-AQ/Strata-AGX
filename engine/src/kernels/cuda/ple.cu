@@ -660,7 +660,7 @@ struct PleVramCache::Impl {
     PleTable* table = nullptr;
     int device = 0;
     bool active = false;
-    bool uva_registered = false;
+    std::vector<void*> uva_reg_ptrs;
     const uint8_t* host_raw = nullptr;
     uint64_t table_bytes = 0;
     uint64_t pool_bytes = 0;
@@ -886,7 +886,7 @@ struct PleVramCache::Impl {
         const bool had_resources =
             d_tag4 || d_vram_pool || d_miss_head || d_prom_rows || d_prom_set || d_prom_way || d_prom_tag4 ||
             h_miss_ring || h_miss_head || h_prom_rows[0] || h_prom_rows[1] || ev_prom_done[0] || ev_prom_done[1] ||
-            uva_registered;
+            !uva_reg_ptrs.empty();
         if (had_resources) {
             const strata::core::OnDevice on_dev(device);
             // Anti-Xid teardown guard: drain ALL streams on this device (including Verifier/Prefill
@@ -913,10 +913,10 @@ struct PleVramCache::Impl {
             if (d_prom_tag4) { (void) cudaFree(d_prom_tag4); d_prom_tag4 = nullptr; }
             if (h_miss_ring) { (void) cudaFreeHost(h_miss_ring); h_miss_ring = nullptr; m_miss_ring = nullptr; }
             if (h_miss_head) { (void) cudaFreeHost(h_miss_head); h_miss_head = nullptr; }
-            if (uva_registered && host_raw != nullptr) {
-                (void) cudaHostUnregister(const_cast<uint8_t*>(host_raw));
-                uva_registered = false;
+            for (void* p : uva_reg_ptrs) {
+                if (p != nullptr) (void) cudaHostUnregister(p);
             }
+            uva_reg_ptrs.clear();
             (void) cudaGetLastError();
         }
         if (!from_table_hook && table != nullptr) {
@@ -927,6 +927,72 @@ struct PleVramCache::Impl {
         dev_desc = {};
         ready_buf.store(-1, std::memory_order_relaxed);
     }
+    // Register a page-aligned host range for GPU UVA access (tries monolithic first, then 1 GiB
+    // contiguous chunks, then cudaHostRegisterReadOnly if supported on the target GPU).
+    bool try_register_uva_flags(uintptr_t reg_start, size_t reg_bytes, unsigned int flags,
+                                void*& out_base_dev_ptr, cudaError_t& out_err) {
+        out_base_dev_ptr = nullptr;
+        out_err = cudaSuccess;
+        auto cleanup_partial = [&] {
+            for (void* p : uva_reg_ptrs) {
+                if (p != nullptr) (void) cudaHostUnregister(p);
+            }
+            uva_reg_ptrs.clear();
+            (void) cudaGetLastError();
+        };
+
+        // 1. Monolithic registration (fastest and identical to PinnedArena on Linux/Windows).
+        cudaError_t e = cudaHostRegister(reinterpret_cast<void*>(reg_start), reg_bytes, flags);
+        if (e == cudaSuccess) {
+            uva_reg_ptrs.push_back(reinterpret_cast<void*>(reg_start));
+            void* dp = nullptr;
+            const cudaError_t dp_e = cudaHostGetDevicePointer(&dp, reinterpret_cast<void*>(reg_start), 0);
+            if (dp_e == cudaSuccess && dp != nullptr) {
+                out_base_dev_ptr = dp;
+                return true;
+            }
+            out_err = (dp_e != cudaSuccess) ? dp_e : cudaErrorInvalidValue;
+            cleanup_partial();
+            return false;
+        }
+        out_err = e;
+        (void) cudaGetLastError();
+
+        // 2. Chunked 1 GiB registration for very large (20-40+ GiB) tables; requires contiguous UVA.
+        constexpr size_t kChunkBytes = size_t(1) << 30;
+        if (reg_bytes <= kChunkBytes) {
+            return false;
+        }
+        void* dp0 = nullptr;
+        for (size_t off = 0; off < reg_bytes; off += kChunkBytes) {
+            const size_t chunk = std::min<size_t>(kChunkBytes, reg_bytes - off);
+            void* cptr = reinterpret_cast<void*>(reg_start + off);
+            const cudaError_t ce = cudaHostRegister(cptr, chunk, flags);
+            if (ce != cudaSuccess) {
+                out_err = ce;
+                cleanup_partial();
+                return false;
+            }
+            uva_reg_ptrs.push_back(cptr);
+            void* dpi = nullptr;
+            const cudaError_t dpe = cudaHostGetDevicePointer(&dpi, cptr, 0);
+            if (dpe != cudaSuccess || dpi == nullptr) {
+                out_err = (dpe != cudaSuccess) ? dpe : cudaErrorInvalidValue;
+                cleanup_partial();
+                return false;
+            }
+            if (off == 0) {
+                dp0 = dpi;
+            } else if (reinterpret_cast<uintptr_t>(dpi) != reinterpret_cast<uintptr_t>(dp0) + off) {
+                out_err = cudaErrorInvalidValue;
+                cleanup_partial();
+                return false;
+            }
+        }
+        out_base_dev_ptr = dp0;
+        return dp0 != nullptr;
+    }
+
     bool init_common(const uint8_t* raw_ptr, uint64_t n_rows, PleVramFormat fmt, int dev_idx,
                      uint32_t log2_s, uint64_t bigram_end, PleTable* table_ptr, bool register_uva,
                      std::string& err) {
@@ -945,44 +1011,73 @@ struct PleVramCache::Impl {
         const uint64_t p_bytes = (uint64_t) kPleVramWays * n_sets * (uint64_t) rb_dev;
         const uint64_t t_bytes = n_sets * sizeof(uint32_t);
 
+        const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw_ptr);
+        const uintptr_t reg_start = raw_addr & ~static_cast<uintptr_t>(4095u);
+        const uintptr_t reg_end = (raw_addr + static_cast<uintptr_t>(tbl_bytes) + 4095u) & ~static_cast<uintptr_t>(4095u);
+        const size_t reg_bytes = static_cast<size_t>(reg_end - reg_start);
+        const size_t subpage_off = static_cast<size_t>(raw_addr - reg_start);
+
         const strata::core::OnDevice on_dev(dev_idx);
-        bool did_register = false;
+        void* base_dev_ptr = nullptr;
         if (register_uva) {
-            unsigned int reg_flags = cudaHostRegisterMapped | cudaHostRegisterPortable;
-#ifdef cudaHostRegisterReadOnly
-            cudaError_t reg_e = cudaHostRegister(const_cast<uint8_t*>(raw_ptr), (size_t) tbl_bytes,
-                                                 reg_flags | cudaHostRegisterReadOnly);
-            if (reg_e != cudaSuccess) {
-                (void) cudaGetLastError();
-                reg_e = cudaHostRegister(const_cast<uint8_t*>(raw_ptr), (size_t) tbl_bytes, reg_flags);
+            if (table_ptr != nullptr) {
+                (void) table_ptr->prepare_uva_writable();
             }
+            cudaError_t last_e = cudaSuccess;
+            bool reg_ok = try_register_uva_flags(
+                reg_start, reg_bytes, cudaHostRegisterPortable | cudaHostRegisterMapped, base_dev_ptr, last_e);
+            int ro_supported = 0;
+#ifdef cudaHostRegisterReadOnly
+            if (!reg_ok) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+                if (cudaDeviceGetAttribute(&ro_supported, cudaDevAttrHostRegisterReadOnlySupported, dev_idx) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ro_supported = 0;
+                }
 #else
-            cudaError_t reg_e = cudaHostRegister(const_cast<uint8_t*>(raw_ptr), (size_t) tbl_bytes, reg_flags);
+                ro_supported = 1;
 #endif
-            if (reg_e != cudaSuccess) {
+                if (ro_supported != 0) {
+                    reg_ok = try_register_uva_flags(
+                        reg_start, reg_bytes,
+                        cudaHostRegisterReadOnly | cudaHostRegisterPortable | cudaHostRegisterMapped,
+                        base_dev_ptr, last_e);
+                    if (!reg_ok) {
+                        reg_ok = try_register_uva_flags(
+                            reg_start, reg_bytes,
+                            cudaHostRegisterReadOnly | cudaHostRegisterPortable,
+                            base_dev_ptr, last_e);
+                    }
+                }
+            }
+#endif
+            if (!reg_ok || base_dev_ptr == nullptr) {
                 (void) cudaGetLastError();
-                err = std::string("ple_vram_cache: cudaHostRegister UVA failed: ") + cudaGetErrorString(reg_e);
+                const char* tier = (table_ptr != nullptr) ? table_ptr->ram_backing_tier() : "raw";
+                char msg[256];
+                std::snprintf(msg, sizeof msg,
+                              "ple_vram_cache: cudaHostRegister UVA failed (%s; tier=%s, bytes=%zu, ro_attr=%d)",
+                              cudaGetErrorString(last_e), tier, reg_bytes, ro_supported);
+                err = msg;
                 return false;
             }
-            did_register = true;
+        } else {
+            const cudaError_t dp_e = cudaHostGetDevicePointer(&base_dev_ptr, reinterpret_cast<void*>(reg_start), 0);
+            if (dp_e != cudaSuccess || base_dev_ptr == nullptr) {
+                (void) cudaGetLastError();
+                err = std::string("ple_vram_cache: cudaHostGetDevicePointer failed: ") + cudaGetErrorString(dp_e);
+                return false;
+            }
         }
 
         device = dev_idx;
         table = table_ptr;
         host_raw = raw_ptr;
         table_bytes = tbl_bytes;
-        uva_registered = did_register;
         pool_bytes = p_bytes;
         tag_bytes = t_bytes;
 
-        void* uva_dev_ptr = nullptr;
-        const cudaError_t dp_e = cudaHostGetDevicePointer(&uva_dev_ptr, const_cast<uint8_t*>(raw_ptr), 0);
-        if (dp_e != cudaSuccess || uva_dev_ptr == nullptr) {
-            (void) cudaGetLastError();
-            err = std::string("ple_vram_cache: cudaHostGetDevicePointer failed: ") + cudaGetErrorString(dp_e);
-            shutdown_internal(false);
-            return false;
-        }
+        const uint8_t* uva_dev_ptr = static_cast<const uint8_t*>(base_dev_ptr) + subpage_off;
 
         if (!dir.init(log2_s, n_rows, bigram_end)) {
             err = "ple_vram_cache: host directory initialization failed";
@@ -1033,7 +1128,7 @@ struct PleVramCache::Impl {
 
         dev_desc.tag4 = d_tag4;
         dev_desc.vram_pool = d_vram_pool;
-        dev_desc.host_uva_ple = static_cast<const uint8_t*>(uva_dev_ptr);
+        dev_desc.host_uva_ple = uva_dev_ptr;
         dev_desc.miss_ring = m_miss_ring;
         dev_desc.miss_head = d_miss_head;
         dev_desc.set_mask = (uint32_t) (n_sets - 1ull);

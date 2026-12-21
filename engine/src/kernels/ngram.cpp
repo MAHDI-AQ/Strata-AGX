@@ -529,7 +529,7 @@ struct PleAnonHugeMapping {
     const char* tier = "none";
 };
 
-inline bool ple_try_alloc_hugepage_anon(uint64_t need, PleAnonHugeMapping& out) {
+inline bool ple_try_alloc_hugepage_anon(uint64_t need, PleAnonHugeMapping& out, bool allow_hugetlb) {
     out = PleAnonHugeMapping{};
     if (need == 0) return false;
     constexpr uint64_t k2MiB = uint64_t(2) << 20;
@@ -537,7 +537,8 @@ inline bool ple_try_alloc_hugepage_anon(uint64_t need, PleAnonHugeMapping& out) 
 
 #if defined(__linux__) && defined(MAP_HUGETLB)
     // Rung 1a: 1 GiB explicit hugetlbfs pages (for real multi-GiB PLE tables when boot pool is provisioned).
-    if (need >= (uint64_t(512) << 20)) {
+    // Skipped when Stage-0 UVA cudaHostRegister is requested because Linux nvidia.ko rejects VM_HUGETLB with EINVAL.
+    if (allow_hugetlb && need >= (uint64_t(512) << 20)) {
         const uint64_t len1g = ple_align_up_u64(need, k1GiB);
         if (len1g != 0 && len1g <= (uint64_t) std::numeric_limits<size_t>::max()) {
             void* p = ::mmap(nullptr, (size_t) len1g, PROT_READ | PROT_WRITE,
@@ -552,7 +553,7 @@ inline bool ple_try_alloc_hugepage_anon(uint64_t need, PleAnonHugeMapping& out) 
         }
     }
     // Rung 1b: 2 MiB explicit hugetlbfs pages when pre-provisioned in HugePages_Total.
-    if (need >= k2MiB) {
+    if (allow_hugetlb && need >= k2MiB) {
         const uint64_t len2m = ple_align_up_u64(need, k2MiB);
         if (len2m != 0 && len2m <= (uint64_t) std::numeric_limits<size_t>::max()) {
             void* p = ::mmap(nullptr, (size_t) len2m, PROT_READ | PROT_WRITE,
@@ -609,7 +610,8 @@ inline bool ple_try_alloc_hugepage_anon(uint64_t need, PleAnonHugeMapping& out) 
 
 inline bool ple_try_load_hugepage_ram(const std::string& gguf_path, uint64_t table_offset, uint64_t need,
                                       PleAnonHugeMapping& out) {
-    if (!ple_try_alloc_hugepage_anon(need, out)) return false;
+    const bool uva_needed = strata::core::ple_vram_cache_mib() > 0;
+    if (!ple_try_alloc_hugepage_anon(need, out, !uva_needed)) return false;
     const int fd = ::open(gguf_path.c_str(), O_RDONLY);
     if (fd < 0) {
         (void) ::munmap(out.base, out.map_len);
@@ -662,7 +664,11 @@ inline bool ple_try_load_hugepage_ram(const std::string& gguf_path, uint64_t tab
         return false;
     }
 
-    (void) ::mprotect(out.base, out.map_len, PROT_READ);
+    // Keep PROT_READ | PROT_WRITE when Stage-0 PLE VRAM cache will register this mapping via
+    // cudaHostRegister (Linux pin_user_pages(FOLL_WRITE) returns EINVAL on PROT_READ VMAs).
+    if (!uva_needed) {
+        (void) ::mprotect(out.base, out.map_len, PROT_READ);
+    }
     out.huge_bytes = ple_measure_smaps_hugepage_bytes(out.base, out.map_len);
     if (out.is_hugetlb && out.huge_bytes == 0) out.huge_bytes = (uint64_t) out.map_len;
     if (!out.is_hugetlb) out.tier = (out.huge_bytes > 0) ? "2 MiB THP" : "4 KiB anon fallback";
@@ -891,7 +897,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     if (io.mode == PleIo::Mmap && impl_->data != nullptr) {
         impl_->ram_backing = "file-mmap";
     }
-    if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr && strata::core::ple_hugepage_ram_enabled()) {
+    if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr &&
+        (strata::core::ple_hugepage_ram_enabled() || strata::core::ple_vram_cache_mib() > 0)) {
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
         PleAnonHugeMapping hm;
         if (ple_try_load_hugepage_ram(gguf_path, table_offset, need, hm)) {
@@ -1182,6 +1189,14 @@ bool PleTable::is_hugetlb_backed() const {
 #else
     return false;
 #endif
+}
+bool PleTable::prepare_uva_writable() {
+#if !defined(_WIN32)
+    if (impl_->anon_buf != nullptr && impl_->anon_map_len > 0 && !impl_->anon_is_hugetlb) {
+        return ::mprotect(impl_->anon_buf, impl_->anon_map_len, PROT_READ | PROT_WRITE) == 0;
+    }
+#endif
+    return true;
 }
 void PleTable::set_pre_close_hook(void (*fn)(void*), void* ctx) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
