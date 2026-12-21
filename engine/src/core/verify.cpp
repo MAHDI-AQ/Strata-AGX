@@ -6167,7 +6167,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_Q4_OPT
                         if (zero_dram_topk_rec_) {
                             bool zd_used = false;
-                            split_head_argmax_skipped_ = true;
                             head_->run_verify_split(xq_, xil_, nullptr, h0, HT, g_mmvq_il(), arg_scratch_,
                                                     m_out_ + h0, nf_dst, cs, /*skip_argmax=*/true,
                                                     /*zero_dram_topk=*/true, &zd_used);
@@ -6210,7 +6209,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (split_single) {
                     if (zero_dram_topk_rec_) {
                         bool zd_used = false;
-                        split_head_argmax_skipped_ = true;
                         head_->run_verify_split(xq_, xil_, nullptr, 0, T, g_mmvq_il(), arg_scratch_, m_out_, nf_dst, cs,
                                                 /*skip_argmax=*/true, /*zero_dram_topk=*/true, &zd_used);
                         if (!zd_used) {
@@ -8009,7 +8007,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (!head_->sample_split_dist_topk_uniform(nullptr, T, nullptr, 0, gsp, m_out_, cs_)) {
                 ensure_full_logits(T, false);
                 ensure_head_logits(T, false);
-                head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
+                if (argmax_rows_wanted()) {
+                    argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs_);
+                } else {
+                    sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, gsp, m_out_, cs_);
+                }
             }
         } else {
             head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
@@ -9219,9 +9221,11 @@ inline bool q4_graph_collapse_enabled() {
 inline bool zero_dram_debug_or_sampler_blocked() {
     auto env_active = [](const char* name) {
         const char* v = std::getenv(name);
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
     };
     if (std::getenv("STRATA_LOGITS_DUMP") != nullptr ||
+        std::getenv("STRATA_DUMP_FIRST_LOGITS") != nullptr ||
+        std::getenv("STRATA_R9700_TEACHER_DUMP") != nullptr ||
         std::getenv("STRATA_DBG_NAN") != nullptr ||
         std::getenv("STRATA_LOGPOS") != nullptr ||
         std::getenv("STRATA_FOLLOW_LOGPOS") != nullptr ||
@@ -12102,7 +12106,14 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync, bool* async_pendi
                                                      nullptr, nullptr, 0, m_out_, cs_)) {
                 ensure_full_logits(S, false);
                 ensure_head_logits(S, false);
-                head_->run_split_argmax(head_logits_, S, arg_scratch_, m_out_, cs_);
+                if (strata::kernels::argmax_rows_wanted()) {
+                    strata::kernels::argmax_rows(head_logits_, S, (int) n_vocab_, arg_scratch_, m_out_, cs_);
+                } else {
+                    strata::kernels::SamplerParams gsp{};
+                    gsp.greedy = true;
+                    gsp.temperature = 0.0f;
+                    strata::kernels::sample_tokens(head_logits_, S, (int) n_vocab_, nullptr, 0, gsp, m_out_, cs_);
+                }
             }
         } else {
             head_->run_split_argmax(head_logits_, S, arg_scratch_, m_out_, cs_);
@@ -13326,7 +13337,11 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
             if (!head_->sample_split_dist_topk_uniform(nullptr, T, nullptr, 0, gsp, m_out_, cs_)) {
                 ensure_full_logits(T, false);
                 ensure_head_logits(T, false);
-                head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);
+                if (argmax_rows_wanted()) {
+                    argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs_);
+                } else {
+                    sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, gsp, m_out_, cs_);
+                }
             }
         } else {
             head_->run_split_argmax(head_logits_, T, arg_scratch_, m_out_, cs_);

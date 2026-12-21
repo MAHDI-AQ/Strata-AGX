@@ -35732,6 +35732,22 @@ int main(int argc, char** argv) {
             }
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
+#ifdef STRATA_Q4_OPT
+            struct NeedLogitsGuard {
+                strata::core::Verifier& a;
+                strata::core::Verifier* b;
+                bool active;
+                ~NeedLogitsGuard() {
+                    if (!active) return;
+                    a.set_need_logits(false);
+                    if (b != nullptr) b->set_need_logits(false);
+                }
+            } need_logits_guard{ver, pipe ? &ver_b : nullptr, req_logprobs >= 0};
+            if (need_logits_guard.active) {
+                ver.set_need_logits(true);
+                if (pipe) ver_b.set_need_logits(true);
+            }
+#endif
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
             if (use_mtp && strata::core::mtp_pair_t2_coupled_on())
                 for (auto& sd : slot_mtp) sd->set_draft_sampling(req_sp);   // the batch's proposing drafters

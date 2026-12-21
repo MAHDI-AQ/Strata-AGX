@@ -779,8 +779,10 @@ void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_
         const bool capturing = (cudaStreamIsCapturing(cs0, &cap_st) == cudaSuccess &&
                                 cap_st != cudaStreamCaptureStatusNone);
         bool bufs_ok = (dist_cand0_ != nullptr && dist_cand1_ != nullptr && dist_peer_cand_ != nullptr &&
+                        dist_rows0_ != nullptr && h_dist_rows0_ != nullptr && ev_dist_host_done_ != nullptr &&
                         (!peer_host_bounce_ || h_dist_peer_cand_ != nullptr) &&
                         dist_cand_rows_cap_ >= (size_t) (h0 + HT) &&
+                        dist_rows_cap_ >= (size_t) (h0 + HT) &&
                         dist_nb0_cap_ >= nb0 && dist_nb1_cap_ >= nb1);
         bool kern_ok = false;
         if (bufs_ok) {
