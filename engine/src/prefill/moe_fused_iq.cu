@@ -4192,7 +4192,6 @@ native_iq3_i8tc_tr128_kernel(const WideBatch b, const NativeGeom geo, const Tabl
     const int b_off0 = (nb0 + 8 * (lm >> 1) + l8) * AB_E8 + 16 * ((lm & 1) ^ swiz_l8);
     const int wt_off = ur * WLD_E8 + 16 * ((2 * uj + uh) ^ ((ur >> 1) & 3));
     const int act_dst_off = dr * AB_E8 + 16 * (dq ^ ((dr >> 1) & 3));
-    bool need_entry_sync = false;
 
     for (int work = blockIdx.x; work < nwork; work += gridDim.x) {
         const int pair_idx = work / NFB, fb = work % NFB;
@@ -9032,7 +9031,8 @@ bool q4_f16a_will_use_async(int gu_type, int d_type, int64_t n, size_t h_bytes, 
             return h_bytes >= (size_t) n * (size_t) D_ROWS_K * sizeof(uint16_t);
         }
         if (q4_iq_int8_2cta_pair_active(gu_type, d_type, d)) {
-            if (n >= q4_iq_int8_2cta_min_t() * k_used &&
+            if ((n >= q4_iq_int8_2cta_min_t() * k_used ||
+                 (gu_type == T_IQ1_M && !q4_iq1m_fused_pair_active(gu_type, d_type, d))) &&
                 x16 != nullptr && xa != nullptr && xa != x16 &&
                 ((reinterpret_cast<uintptr_t>(x16) | reinterpret_cast<uintptr_t>(xa)) & 15u) == 0 &&
                 h_bytes >= act_bytes(n, D_ROWS_K)) {
@@ -9518,7 +9518,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                      (long long) g_q4_f16a_tokens, g_q4_f16a_h_bytes, iq1m_need_h_b);
         std::exit(1);
     }
-    const bool iq_2cta_b = iq_2cta_pair && (ks_tok_b >= q4_iq_int8_2cta_min_t()) && !g_rot_on &&
+    const bool iq_2cta_b = iq_2cta_pair &&
+                           ((ks_tok_b >= q4_iq_int8_2cta_min_t()) ||
+                            (g.gu_type == T_IQ1_M && !q4_iq1m_fused_pair_active(g.gu_type, g.d_type, d))) &&
+                           !g_rot_on &&
                            g_q4_f16a_x16 != nullptr && xa != nullptr && xa != g_q4_f16a_x16 && ha != nullptr &&
                            ((reinterpret_cast<uintptr_t>(g_q4_f16a_x16) | reinterpret_cast<uintptr_t>(xa) | reinterpret_cast<uintptr_t>(ha)) & 15u) == 0 &&
                            g_q4_f16a_tokens > 0 &&
@@ -9823,7 +9826,9 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
                 return;
             }
         }
-        if ((ks_tok >= q4_iq_int8_2cta_min_t()) && q4_iq_int8_2cta_pair_active(g.gu_type, g.d_type, d)) {
+        if (((ks_tok >= q4_iq_int8_2cta_min_t()) ||
+             (g.gu_type == T_IQ1_M && !q4_iq1m_fused_pair_active(g.gu_type, g.d_type, d))) &&
+            q4_iq_int8_2cta_pair_active(g.gu_type, g.d_type, d)) {
             const size_t iq2c_need_h = act_bytes(n, D_ROWS_K);
             const bool iq2c_bufs_ok =
                 !g_rot_on && g_q4_f16a_x16 != nullptr && xa != nullptr && xa != g_q4_f16a_x16 && ha != nullptr &&
