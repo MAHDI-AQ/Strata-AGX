@@ -57,9 +57,13 @@ def build_harbor_docker_command(
     ca_cert_path: Path | None = None,
     agent: str = "terminus-2",
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
+    allow_isolated_test_port: bool = False,
 ) -> list[str]:
     """Construct hardened off-box `docker run ... harbor run` command with zero secrets in argv."""
-    clean_url = validate_gateway_base_url(base_url)
+    clean_url = validate_gateway_base_url(
+        base_url,
+        allow_isolated_test_port=bool(allow_isolated_test_port),
+    )
     clean_model = assert_no_banned_model_identifier(model)
     harbor_model = clean_model if clean_model.startswith(("openai/", "openai-api/")) else f"openai/{clean_model}"
     assert_no_banned_model_identifier(harbor_model)
@@ -415,9 +419,13 @@ def build_harbor_host_command(
     agent: str = "terminus-2",
     harbor_bin: str = "harbor",
     dry_run: bool = False,
+    allow_isolated_test_port: bool = False,
 ) -> list[str]:
     """Construct native Windows/host `harbor run` command (outside `--network none`, zero secrets in argv)."""
-    clean_url = validate_gateway_base_url(base_url)
+    clean_url = validate_gateway_base_url(
+        base_url,
+        allow_isolated_test_port=bool(allow_isolated_test_port),
+    )
     clean_model = assert_no_banned_model_identifier(model)
     harbor_model = clean_model if clean_model.startswith(("openai/", "openai-api/")) else f"openai/{clean_model}"
     assert_no_banned_model_identifier(harbor_model)
