@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave 11 3-Peer Equal-Teamwork Wrapper for Sandbox-Gated Harbor Benchmarks.
+"""3-Peer Equal-Teamwork Wrapper for Sandbox-Gated Harbor Benchmarks.
 
 Orchestrates strict apples-to-apples `1x Single` vs `3x MajVote` vs
 `3x Peer-Teamwork` evaluations on sandbox-gated coding/terminal benchmarks
@@ -10,8 +10,11 @@ Design invariants:
 - Gateway-only routing (`validate_gateway_base_url`, blocks raw engine port 8096).
 - Zero secrets in argv, logs, or emitted JSON/Markdown summaries.
 - Strict anti-cheat isolation: Round-2 anonymous cross-critique sees ONLY peer
-  candidate patches / concise trajectory summaries — NEVER hidden verifier tests
-  or `result.json` reward outcomes.
+  candidate patches / concise trajectory summaries and task `instruction.md` —
+  NEVER hidden verifier tests or `result.json` reward outcomes.
+- Stateless Round-3 candidate selection shows Peer `i` its own Round-1 patch
+  plus Peer `i`'s exact anonymized `Candidate X` / `Candidate Y` diffs mapped
+  from `r2_maps[lens.index]` alongside the anti-sycophancy rule.
 - Emits both structured apples-to-apples JSON (`agx-harbor-teamwork-summary/v1`)
   and `TeamworkCaseRecord`-compatible JSONL so `summarize_teamwork.py` can
   aggregate Harbor and Inspect runs with identical Wilson CIs, McNemar p-values,
@@ -48,13 +51,15 @@ from benchmarks.eval_harness.teamwork.client import AsyncOpenAIChatClient, Token
 from benchmarks.eval_harness.teamwork.consensus import classify_agreement_pattern
 from benchmarks.eval_harness.teamwork.prompts import (
     DEFAULT_PEER_LENSES,
+    SHARED_SYSTEM_PROMPT,
     PeerLens,
     anonymize_other_peers,
     build_round2_messages,
-    build_round3_messages,
+    build_shared_problem_prefix,
     canonicalize_code,
     extract_revision_decision,
     normalize_answer,
+    strip_thinking,
 )
 from benchmarks.eval_harness.teamwork.protocol import TeamworkCaseRecord
 from benchmarks.eval_harness.teamwork.summarize_teamwork import (
@@ -66,8 +71,11 @@ from benchmarks.serving_eval.agx_stateful_goodput_sweep import validate_gateway_
 HarborJobRunnerFn = Callable[[dict[str, Any]], list[dict[str, Any]]]
 
 _MAX_PATCH_CHARS = 12000
+_MAX_INSTRUCTION_CHARS = 8000
+# Matches optional markdown bold, optional `Candidate ` prefix, and explicit labels X/Y/Z/A/B/C/0-2/KEEP.
 _CANDIDATE_PICK_RE = re.compile(
-    r"FINAL_CANDIDATE\s*:\s*([X-Zx-zA-Ca-c0-2]|PEER[_\s-]?[0-2]|KEEP)",
+    r"(?:\*\*\s*)?FINAL_CANDIDATE(?:\s*\*\*)?\s*:\s*(?:\*\*\s*)?"
+    r"(?:Candidate\s+)?(KEEP|PEER[_\s-]?[0-2]|[XYZABC0-2])(?:\s*\*\*)?\b",
     re.IGNORECASE,
 )
 
@@ -87,6 +95,7 @@ class PeerHarborTrial:
     patch_text: str = ""
     trajectory_summary: str = ""
     patch_signature: str = ""
+    instruction_text: str = ""
 
 
 def _resolve_harbor_suite_spec(suite: str) -> dict[str, Any]:
@@ -117,11 +126,24 @@ def _extract_patch_signature(patch_text: str, trajectory_summary: str, peer_inde
     clean_traj = (trajectory_summary or "").strip()
     if clean_traj:
         return f"traj:{normalize_answer(clean_traj)[:120]}"
-    return f"empty:peer-{peer_index}"
+    # Keep signature distinct per empty peer internally without leaking peer index into prompts.
+    return f"empty:slot-{peer_index}"
 
 
-def extract_peer_trial_artifact(trial_dir: Path) -> tuple[str, str]:
-    """Read ONLY candidate patch/diff or sanitized agent trajectory text (never verifier tests)."""
+def _load_instruction_text(trial_dir: Path) -> str:
+    """Read ONLY task `instruction.md` if present (NEVER tests/ or verifier files)."""
+    for rel in ("instruction.md", "task/instruction.md", "agent/instruction.md"):
+        cand = trial_dir / rel
+        if cand.is_file():
+            try:
+                return cand.read_text(encoding="utf-8", errors="replace").strip()[:_MAX_INSTRUCTION_CHARS]
+            except OSError:
+                return ""
+    return ""
+
+
+def extract_peer_trial_artifact(trial_dir: Path) -> tuple[str, str, str]:
+    """Read ONLY candidate patch/diff, sanitized trajectory summary, and `instruction.md`."""
     patch_text = ""
     for rel in (
         "agent/patch.diff",
@@ -151,13 +173,14 @@ def extract_peer_trial_artifact(trial_dir: Path) -> tuple[str, str]:
                         traj_summary = str(msg)[:2000]
         except (OSError, json.JSONDecodeError, ValueError):
             traj_summary = ""
-    return patch_text, traj_summary
+
+    instruction_text = _load_instruction_text(trial_dir)
+    return patch_text, traj_summary, instruction_text
 
 
 def load_peer_harbor_trials(job_dir: Path, peer_index: int) -> dict[str, PeerHarborTrial]:
     """Load Harbor trial verdicts, 9-field telemetry, and candidate patches keyed by `task_id`."""
     rows = parse_harbor_job_results_with_telemetry(job_dir)
-    # Build mapping from task_id -> trial dir containing its result.json
     task_dirs: dict[str, Path] = {}
     for rf in sorted(job_dir.rglob("result.json")):
         try:
@@ -182,7 +205,9 @@ def load_peer_harbor_trials(job_dir: Path, peer_index: int) -> dict[str, PeerHar
     for row in rows:
         tid = str(row["task_id"])
         tdir = task_dirs.get(tid)
-        patch_text, traj_summary = extract_peer_trial_artifact(tdir) if tdir is not None else ("", "")
+        patch_text, traj_summary, instruction_text = (
+            extract_peer_trial_artifact(tdir) if tdir is not None else ("", "", "")
+        )
         sig = _extract_patch_signature(patch_text, traj_summary, peer_index)
         trials[tid] = PeerHarborTrial(
             peer_index=peer_index,
@@ -196,6 +221,7 @@ def load_peer_harbor_trials(job_dir: Path, peer_index: int) -> dict[str, PeerHar
             patch_text=patch_text,
             trajectory_summary=traj_summary,
             patch_signature=sig,
+            instruction_text=instruction_text,
         )
     return trials
 
@@ -215,6 +241,7 @@ def build_peer_harbor_plan(
     attempt_timeout_s: int | None = None,
     ca_cert_path: Path | None = None,
     docker_image: str = DEFAULT_OFFBOX_IMAGE,
+    allow_isolated_test_port: bool = False,
     peer_lenses: Sequence[PeerLens] = DEFAULT_PEER_LENSES,
 ) -> dict[str, Any]:
     """Build hardened Harbor job commands for `single` (1 peer) or `3-peer` runs.
@@ -230,7 +257,10 @@ def build_peer_harbor_plan(
     if int(concurrency) < 1:
         raise ValueError("concurrency must be >= 1")
 
-    clean_url = validate_gateway_base_url(base_url)
+    clean_url = validate_gateway_base_url(
+        base_url,
+        allow_isolated_test_port=bool(allow_isolated_test_port),
+    )
     clean_model = assert_no_banned_model_identifier(model)
     spec = _resolve_harbor_suite_spec(suite)
     dataset_or_path = str(spec["dataset_or_path"])
@@ -256,6 +286,7 @@ def build_peer_harbor_plan(
                 max_retries=1,
                 max_tokens=eff_max_tokens,
                 n_tasks=eff_tasks,
+                allow_isolated_test_port=bool(allow_isolated_test_port),
             )
         else:
             cmd = build_harbor_docker_command(
@@ -271,6 +302,7 @@ def build_peer_harbor_plan(
                 n_tasks=eff_tasks,
                 ca_cert_path=ca_cert_path,
                 docker_image=docker_image,
+                allow_isolated_test_port=bool(allow_isolated_test_port),
             )
         peer_jobs.append(
             {
@@ -282,6 +314,10 @@ def build_peer_harbor_plan(
                 "dataset_or_path": dataset_or_path,
                 "n_tasks": eff_tasks,
                 "concurrency": int(concurrency),
+                "max_tokens": eff_max_tokens,
+                "request_timeout_s": eff_timeout,
+                "attempt_timeout_s": eff_attempt_timeout,
+                "docker_image": docker_image,
                 "cmd": cmd,
             }
         )
@@ -298,6 +334,14 @@ def build_peer_harbor_plan(
         "n_peers": n_peers,
         "concurrency_per_peer": int(concurrency),
         "effective_concurrent_slots": int(concurrency) * n_peers,
+        "max_tokens": eff_max_tokens,
+        "request_timeout_s": eff_timeout,
+        "attempt_timeout_s": eff_attempt_timeout,
+        "docker_image": docker_image,
+        "harbor_r1_lens_note": (
+            "Orthogonal peer temperature/seed lenses are applied directly in R2/R3 critique; "
+            "Harbor R1 runs execute concurrently in isolated peer job dirs."
+        ),
         "test_time_compute_disclosure": (
             "1x single-agent Harbor baseline"
             if mode == "single"
@@ -327,17 +371,75 @@ def _parse_r3_peer_selection(
     own_idx: int,
     label_to_peer: Mapping[str, int],
 ) -> tuple[int, str]:
-    """Parse peer's Round-3 decision (`KEPT` vs `FLIPPED`) and selected candidate index."""
-    decision, _just = extract_revision_decision(text)
-    m = _CANDIDATE_PICK_RE.search(text or "")
-    if decision == "FLIPPED" and m:
-        tok = m.group(1).upper().replace("-", "_").replace(" ", "_")
-        if tok in label_to_peer:
-            return label_to_peer[tok], "FLIPPED"
-        for lbl, src_idx in label_to_peer.items():
-            if tok == f"PEER_{src_idx}" or tok == str(src_idx):
+    """Parse peer's visible Round-3 decision (`KEPT` vs `FLIPPED`) and selected candidate index.
+
+    Strips `<think>` blocks first and takes the LAST visible `FINAL_CANDIDATE` directive
+    so internal scratchpad deliberation never corrupts consensus or flip counts.
+    """
+    visible = strip_thinking(text or "")
+    decision, _just = extract_revision_decision(visible)
+    matches = list(_CANDIDATE_PICK_RE.finditer(visible))
+    if decision == "FLIPPED" and matches:
+        raw_tok = matches[-1].group(1).upper().replace("-", "_").replace(" ", "_")
+        if raw_tok == "KEEP":
+            return own_idx, "KEPT"
+        if raw_tok in label_to_peer:
+            return label_to_peer[raw_tok], "FLIPPED"
+        for src_idx in label_to_peer.values():
+            if raw_tok in (f"PEER_{src_idx}", str(src_idx)):
                 return src_idx, "FLIPPED"
-    return own_idx, ("KEPT" if decision != "FLIPPED" else "FLIPPED")
+    # Never record a phantom FLIPPED decision when no valid peer candidate was selected.
+    return own_idx, "KEPT"
+
+
+def build_harbor_r3_messages(
+    *,
+    problem_prompt: str,
+    own_draft: str,
+    own_candidates: Sequence[tuple[str, int, str]],
+    peer_critiques: Sequence[str],
+    peer_critique_labels: Sequence[str],
+) -> list[dict[str, str]]:
+    """Build a self-contained stateless Round-3 patch-selection prompt.
+
+    Explicitly includes Peer `i`'s own Round-1 patch (`KEEP`), Peer `i`'s exact
+    anonymized `Candidate X` / `Candidate Y` diffs matching `label_to_peer`, the
+    reviewers' critiques, and the anti-sycophancy gate.
+    """
+    shared_prefix = build_shared_problem_prefix(problem_prompt)
+    candidate_blocks = [
+        f"[{label} — selectable]\n{strip_thinking(draft)}"
+        for label, _src_idx, draft in own_candidates
+    ]
+    joined_candidates = "\n\n---\n\n".join(candidate_blocks)
+    critique_blocks: list[str] = []
+    for i, critique in enumerate(peer_critiques):
+        label_note = ""
+        if i < len(peer_critique_labels) and peer_critique_labels[i]:
+            label_note = (
+                f" — note: this reviewer's local anonymization labeled YOUR draft as "
+                f"{peer_critique_labels[i]}; use only the selectable labels above for FINAL_CANDIDATE"
+            )
+        critique_blocks.append(f"[Anonymous Critique {i + 1}{label_note}]\n{strip_thinking(critique)}")
+    joined_critiques = "\n\n".join(critique_blocks)
+
+    suffix = (
+        "\n\n[Round 3: Blind Final Patch Selection]\n"
+        "Anti-sycophancy rule: output `DECISION: FLIPPED` and adopt another candidate ONLY "
+        "if you cite a specific concrete technical defect, edge-case bug, or missing requirement "
+        "in your Round 1 patch — never flip merely because another peer disagreed.\n\n"
+        f"[KEEP / Your Round 1 Patch]\n{strip_thinking(own_draft)}\n\n"
+        f"[Other Anonymized Peer Patches (Select by These Labels)]\n{joined_candidates}\n\n"
+        f"{joined_critiques}\n\n"
+        "Output:\n"
+        "DECISION: KEPT or FLIPPED\n"
+        "JUSTIFICATION: <specific technical defect or verification reason>\n"
+        "FINAL_CANDIDATE: KEEP or Candidate X or Candidate Y"
+    )
+    return [
+        {"role": "system", "content": SHARED_SYSTEM_PROMPT},
+        {"role": "user", "content": f"{shared_prefix}{suffix}"},
+    ]
 
 
 async def _run_r2_r3_patch_critique(
@@ -351,18 +453,25 @@ async def _run_r2_r3_patch_critique(
     max_tokens_r3: int,
     peer_lenses: Sequence[PeerLens],
 ) -> tuple[list[int], list[str], TokenUsage, float]:
-    """Run blinded Round-2 anonymous patch critique + Round-3 revision selection.
+    """Run blinded Round-2 anonymous patch critique + stateless Round-3 revision selection.
 
     Anti-cheat invariant: NEVER passes `trial.passed` or verifier output into prompts.
     """
     drafts = [
-        (p.patch_text.strip() or p.trajectory_summary.strip() or f"(no diff emitted for peer {p.peer_index})")
+        (p.patch_text.strip() or p.trajectory_summary.strip() or "(no diff emitted)")
         for p in peers
     ]
-    problem_prompt = (
-        f"Harbor task `{task_id}`: review candidate patches strictly for correctness, edge cases, "
-        "regressions, and minimal scope. Do not assume any test results."
-    )
+    instruction = next((p.instruction_text.strip() for p in peers if p.instruction_text.strip()), "")
+    if instruction:
+        problem_prompt = (
+            f"Harbor task `{task_id}` specification:\n{instruction}\n\n"
+            "Review candidate patches strictly for correctness, edge cases, regressions, and minimal scope."
+        )
+    else:
+        problem_prompt = (
+            f"Harbor task `{task_id}`: review candidate patches strictly for correctness, edge cases, "
+            "regressions, and minimal scope. Do not assume any test results."
+        )
     usage = TokenUsage()
     t0 = asyncio.get_running_loop().time()
 
@@ -393,13 +502,14 @@ async def _run_r2_r3_patch_critique(
     r3_coros = []
     label_maps: list[dict[str, int]] = []
     for lens in peer_lenses:
-        critiques_from_others: list[str] = []
-        critique_labels: list[str] = []
         label_to_peer: dict[str, int] = {}
         for lbl, src_idx, _draft in r2_maps[lens.index]:
             short_key = lbl.split()[-1].upper()
             label_to_peer[short_key] = src_idx
         label_maps.append(label_to_peer)
+
+        critiques_from_others: list[str] = []
+        critique_labels: list[str] = []
         for other_idx in range(3):
             if other_idx == lens.index:
                 continue
@@ -409,17 +519,13 @@ async def _run_r2_r3_patch_critique(
                 "",
             )
             critique_labels.append(my_label)
-        r3_msgs = build_round3_messages(
-            problem_prompt,
-            domain="code",
-            own_round1_draft=drafts[lens.index],
+
+        r3_msgs = build_harbor_r3_messages(
+            problem_prompt=problem_prompt,
+            own_draft=drafts[lens.index],
+            own_candidates=r2_maps[lens.index],
             peer_critiques=critiques_from_others,
             peer_critique_labels=critique_labels,
-        )
-        # Append explicit candidate selection contract for Harbor patch arbitration.
-        r3_msgs[-1]["content"] += (
-            "\nAlso include `FINAL_CANDIDATE: KEEP` to retain your own patch, or "
-            "`FINAL_CANDIDATE: <X|Y>` to adopt one anonymized peer candidate."
         )
         r3_coros.append(
             client.chat_completion(
@@ -691,68 +797,85 @@ async def run_harbor_peer_teamwork(
     report_md: Path | None = None,
     bootstrap_resamples: int = 2000,
 ) -> dict[str, Any]:
-    """Execute or aggregate a 1x or 3-peer Harbor teamwork evaluation."""
+    """Execute or aggregate a 1x or 3-peer Harbor teamwork evaluation concurrently."""
     eff_run_id = run_id or f"htw-{uuid.uuid4().hex[:10]}"
     peer_jobs = list(plan.get("peer_jobs", []))
     if not peer_jobs:
         raise ValueError("plan must contain at least one peer_job")
 
-    peer_trial_maps: list[dict[str, PeerHarborTrial]] = []
-    if existing_peer_dirs is not None:
-        for idx, pdir in enumerate(existing_peer_dirs):
-            peer_trial_maps.append(load_peer_harbor_trials(Path(pdir), idx))
-    else:
-        for job in peer_jobs:
-            pdir = Path(job["jobs_dir"])
-            pdir.mkdir(parents=True, exist_ok=True)
-            if harbor_runner_fn is not None:
-                rows = harbor_runner_fn(dict(job))
-                trials: dict[str, PeerHarborTrial] = {}
-                for row in rows:
-                    tid = str(row["task_id"])
-                    patch = str(row.get("patch_text") or "")
-                    traj = str(row.get("trajectory_summary") or "")
-                    pidx = int(job["peer_index"])
-                    trials[tid] = PeerHarborTrial(
-                        peer_index=pidx,
-                        task_id=tid,
-                        passed=bool(row["passed"]),
-                        wall_ms=max(0.001, float(row.get("wall_ms") or (float(row.get("wall_s", 1.0)) * 1000.0))),
-                        prompt_tokens=max(0, int(row.get("prompt_tokens", 0))),
-                        cached_tokens=max(0, int(row.get("cached_tokens", 0))),
-                        completion_tokens=max(0, int(row.get("completion_tokens", 0))),
-                        reasoning_tokens=max(0, int(row.get("reasoning_tokens", 0))),
-                        patch_text=patch,
-                        trajectory_summary=traj,
-                        patch_signature=_extract_patch_signature(patch, traj, pidx),
-                    )
-                peer_trial_maps.append(trials)
-            else:
-                from benchmarks.eval_harness.harbor_runner import run_harbor_host_suite, run_harbor_suite
+    def _run_one_harbor_job(job: Mapping[str, Any]) -> dict[str, PeerHarborTrial]:
+        pdir = Path(job["jobs_dir"])
+        pdir.mkdir(parents=True, exist_ok=True)
+        pidx = int(job["peer_index"])
+        if harbor_runner_fn is not None:
+            rows = harbor_runner_fn(dict(job))
+            trials: dict[str, PeerHarborTrial] = {}
+            for row in rows:
+                tid = str(row["task_id"])
+                patch = str(row.get("patch_text") or "")
+                traj = str(row.get("trajectory_summary") or "")
+                instr = str(row.get("instruction_text") or "")
+                trials[tid] = PeerHarborTrial(
+                    peer_index=pidx,
+                    task_id=tid,
+                    passed=bool(row["passed"]),
+                    wall_ms=max(0.001, float(row.get("wall_ms") or (float(row.get("wall_s", 1.0)) * 1000.0))),
+                    prompt_tokens=max(0, int(row.get("prompt_tokens", 0))),
+                    cached_tokens=max(0, int(row.get("cached_tokens", 0))),
+                    completion_tokens=max(0, int(row.get("completion_tokens", 0))),
+                    reasoning_tokens=max(0, int(row.get("reasoning_tokens", 0))),
+                    patch_text=patch,
+                    trajectory_summary=traj,
+                    patch_signature=_extract_patch_signature(patch, traj, pidx),
+                    instruction_text=instr,
+                )
+            return trials
 
-                if plan.get("execution_mode") == "host":
-                    run_harbor_host_suite(
-                        dataset_or_path=str(job["dataset_or_path"]),
-                        base_url=base_url,
-                        model=model,
-                        jobs_dir=pdir,
-                        concurrency=int(job["concurrency"]),
-                        n_tasks=int(job["n_tasks"]),
-                        api_key=api_key,
-                        ca_cert_path=ca_cert_path,
-                    )
-                else:
-                    run_harbor_suite(
-                        dataset_or_path=str(job["dataset_or_path"]),
-                        base_url=base_url,
-                        model=model,
-                        jobs_dir=pdir,
-                        concurrency=int(job["concurrency"]),
-                        n_tasks=int(job["n_tasks"]),
-                        api_key=api_key,
-                        ca_cert_path=ca_cert_path,
-                    )
-                peer_trial_maps.append(load_peer_harbor_trials(pdir, int(job["peer_index"])))
+        from benchmarks.eval_harness.harbor_runner import run_harbor_host_suite, run_harbor_suite
+
+        eff_max_tokens = int(job.get("max_tokens") or plan.get("max_tokens") or 4096)
+        eff_req_timeout = int(job.get("request_timeout_s") or plan.get("request_timeout_s") or 300)
+        eff_attempt_timeout = int(job.get("attempt_timeout_s") or plan.get("attempt_timeout_s") or 300)
+        eff_docker_image = str(job.get("docker_image") or plan.get("docker_image") or DEFAULT_OFFBOX_IMAGE)
+
+        if plan.get("execution_mode") == "host":
+            run_harbor_host_suite(
+                dataset_or_path=str(job["dataset_or_path"]),
+                base_url=base_url,
+                model=model,
+                jobs_dir=pdir,
+                concurrency=int(job["concurrency"]),
+                request_timeout_s=eff_req_timeout,
+                attempt_timeout_s=eff_attempt_timeout,
+                max_tokens=eff_max_tokens,
+                n_tasks=int(job["n_tasks"]),
+                api_key=api_key,
+                ca_cert_path=ca_cert_path,
+            )
+        else:
+            run_harbor_suite(
+                dataset_or_path=str(job["dataset_or_path"]),
+                base_url=base_url,
+                model=model,
+                jobs_dir=pdir,
+                concurrency=int(job["concurrency"]),
+                request_timeout_s=eff_req_timeout,
+                attempt_timeout_s=min(300, eff_attempt_timeout),
+                max_tokens=eff_max_tokens,
+                n_tasks=int(job["n_tasks"]),
+                api_key=api_key,
+                ca_cert_path=ca_cert_path,
+                docker_image=eff_docker_image,
+            )
+        return load_peer_harbor_trials(pdir, pidx)
+
+    if existing_peer_dirs is not None:
+        peer_trial_maps = [load_peer_harbor_trials(Path(pdir), idx) for idx, pdir in enumerate(existing_peer_dirs)]
+    else:
+        # Execute all peer Harbor jobs concurrently (matches effective_concurrent_slots).
+        peer_trial_maps = list(
+            await asyncio.gather(*(asyncio.to_thread(_run_one_harbor_job, job) for job in peer_jobs))
+        )
 
     critique_outcomes: dict[str, tuple[list[int], list[str], TokenUsage, float]] = {}
     if mode == "anti_sycophancy" and len(peer_trial_maps) == 3:
@@ -766,10 +889,12 @@ async def run_harbor_peer_teamwork(
             timeout_s=request_timeout_s,
             allow_isolated_test_port=allow_isolated_test_port,
         )
-        try:
-            for tid in common_tasks:
+        sem = asyncio.Semaphore(max(1, int(plan.get("concurrency_per_peer") or 1)))
+
+        async def _critique_one(tid: str) -> tuple[str, tuple[list[int], list[str], TokenUsage, float]]:
+            async with sem:
                 peers = [peer_trial_maps[i][tid] for i in range(3)]
-                critique_outcomes[tid] = await _run_r2_r3_patch_critique(
+                outcome = await _run_r2_r3_patch_critique(
                     task_id=tid,
                     peers=peers,
                     client=active_client,
@@ -779,6 +904,11 @@ async def run_harbor_peer_teamwork(
                     max_tokens_r3=max_tokens_r3,
                     peer_lenses=DEFAULT_PEER_LENSES,
                 )
+                return tid, outcome
+
+        try:
+            for tid, outcome in await asyncio.gather(*(_critique_one(t) for t in common_tasks)):
+                critique_outcomes[tid] = outcome
         finally:
             if owns_client:
                 await active_client.close()
@@ -808,7 +938,7 @@ async def run_harbor_peer_teamwork(
 def build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Run or aggregate Wave 11 3-peer equal-teamwork evaluations on sandbox-gated "
+            "Run or aggregate 3-peer equal-teamwork evaluations on sandbox-gated "
             "Harbor suites (Terminal-Bench 2.0, SWE-bench Verified, SWE-bench Live)."
         )
     )
@@ -832,6 +962,9 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--concurrency", type=int, default=7)
     parser.add_argument("--n-tasks", type=int, default=None)
     parser.add_argument("--max-tokens", type=int, default=None)
+    parser.add_argument("--request-timeout-s", type=int, default=None)
+    parser.add_argument("--attempt-timeout-s", type=int, default=None)
+    parser.add_argument("--docker-image", default=DEFAULT_OFFBOX_IMAGE)
     parser.add_argument("--api-key", default="")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--env-file", type=Path, default=None)
@@ -877,7 +1010,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         concurrency=int(args.concurrency),
         n_tasks=args.n_tasks,
         max_tokens=args.max_tokens,
+        request_timeout_s=args.request_timeout_s,
+        attempt_timeout_s=args.attempt_timeout_s,
         ca_cert_path=args.ca_cert,
+        docker_image=args.docker_image,
+        allow_isolated_test_port=bool(args.allow_isolated_test_port),
     )
 
     if args.dry_run:
@@ -900,6 +1037,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ca_cert_path=args.ca_cert,
             run_id=(args.run_id or "").strip(),
             seed=int(args.seed),
+            request_timeout_s=float(args.request_timeout_s or 180.0),
             allow_isolated_test_port=bool(args.allow_isolated_test_port),
             existing_peer_dirs=args.from_existing_dirs,
             output_jsonl=args.output_jsonl,

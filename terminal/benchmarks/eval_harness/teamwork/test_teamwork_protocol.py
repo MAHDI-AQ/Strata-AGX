@@ -55,7 +55,7 @@ from benchmarks.eval_harness.teamwork.summarize_teamwork import main as summariz
 
 def _detect_round_from_messages(messages: list[dict[str, Any]]) -> int:
     user_text = str(messages[-1].get("content", ""))
-    if "[Round 3: Blind Final Revision]" in user_text:
+    if "[Round 3: Blind Final Revision]" in user_text or "[Round 3: Blind Final Patch Selection]" in user_text:
         return 3
     if "[Round 2: Anonymous Adversarial Cross-Critique]" in user_text:
         return 2
@@ -1539,6 +1539,160 @@ class TestTeamworkProtocol(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ex_payload["summary"]["single_agent_1x"]["pct"], 0.0)
             self.assertEqual(ex_payload["summary"]["majvote_3x"]["pct"], 100.0)
             self.assertEqual(ex_payload["summary"]["agreement_patterns"]["2-1"], 1)
+
+    async def test_redteam_regressions_lcb_r3_parser_anonymity_and_mcq(self) -> None:
+        from benchmarks.eval_harness.teamwork.__main__ import (
+            build_default_evaluator,
+            build_lcb_smoke_test_script,
+            evaluate_lcb_case,
+            load_cases_from_jsonl,
+            parse_lcb_public_test_cases,
+            row_to_teamwork_case,
+        )
+        from benchmarks.eval_harness.teamwork.harbor_peer_teamwork_runner import (
+            PeerHarborTrial,
+            _parse_r3_peer_selection,
+            _run_r2_r3_patch_critique,
+            build_peer_harbor_plan,
+        )
+
+        # 1. R3 parser: strip <think>, match last bold `Candidate X`, never match "C" in "Candidate"
+        idx, dec = _parse_r3_peer_selection(
+            "<think>DECISION: FLIPPED\nFINAL_CANDIDATE: Y</think>\n"
+            "DECISION: FLIPPED\nJUSTIFICATION: edge case\n**FINAL_CANDIDATE**: Candidate X",
+            own_idx=0,
+            label_to_peer={"X": 1, "Y": 2},
+        )
+        self.assertEqual((idx, dec), (1, "FLIPPED"))
+
+        # Bogus/missing label must NOT record a phantom FLIPPED count
+        idx_bad, dec_bad = _parse_r3_peer_selection(
+            "DECISION: FLIPPED\nFINAL_CANDIDATE: Candidate Z",
+            own_idx=0,
+            label_to_peer={"X": 1, "Y": 2},
+        )
+        self.assertEqual((idx_bad, dec_bad), (0, "KEPT"))
+
+        # 2. Stateless R3 self-contained prompt + instruction.md + empty-diff anonymity
+        captured_r2_r3: list[tuple[int, int, str]] = []
+
+        def r_handler(payload: dict[str, Any], _hdrs: dict[str, str], round_num: int, peer_idx: int) -> dict[str, Any]:
+            user_txt = str(payload["messages"][-1]["content"])
+            captured_r2_r3.append((round_num, peer_idx, user_txt))
+            if round_num == 2:
+                return _make_chat_json("Critique: verify boundary case.")
+            return _make_chat_json("DECISION: KEPT\nJUSTIFICATION: sound\nFINAL_CANDIDATE: KEEP")
+
+        peers_empty = [
+            PeerHarborTrial(
+                peer_index=i,
+                task_id="tb-empty",
+                passed=(i == 2),
+                wall_ms=100.0,
+                prompt_tokens=100,
+                cached_tokens=80,
+                completion_tokens=20,
+                reasoning_tokens=5,
+                patch_text="" if i != 2 else "PATCH_UNIQUE_PEER_TWO",
+                trajectory_summary="",
+                patch_signature=f"sig-{i}",
+                instruction_text="FIX_WIDGET_SPEC_TOKEN: handle empty input cleanly.",
+            )
+            for i in range(3)
+        ]
+        async with _MockOpenAIServer(r_handler) as srv:
+            async with AsyncOpenAIChatClient(base_url=srv.base_url, model="Qwen4-35B-A3B") as client:
+                await _run_r2_r3_patch_critique(
+                    task_id="tb-empty",
+                    peers=peers_empty,
+                    client=client,
+                    run_id="rt",
+                    seed=7,
+                    max_tokens_r2=256,
+                    max_tokens_r3=256,
+                    peer_lenses=build_peer_harbor_plan(
+                        suite="terminal_bench_2_full",
+                        base_url="http://127.0.0.1:18096/v1",
+                        model="Qwen4-35B-A3B",
+                        jobs_dir=Path("unused"),
+                        allow_isolated_test_port=True,
+                    ) and __import__(
+                        "benchmarks.eval_harness.teamwork.prompts", fromlist=["DEFAULT_PEER_LENSES"]
+                    ).DEFAULT_PEER_LENSES,
+                )
+
+        for rnum, _pidx, txt in captured_r2_r3:
+            self.assertIn("FIX_WIDGET_SPEC_TOKEN", txt)
+            self.assertNotIn("for peer 0", txt)
+            self.assertNotIn("for peer 1", txt)
+            self.assertNotIn("for peer 2", txt)
+        r3_p0 = next(txt for rnum, pidx, txt in captured_r2_r3 if rnum == 3 and pidx == 0)
+        self.assertIn("[KEEP / Your Round 1 Patch]", r3_p0)
+        self.assertIn("selectable]", r3_p0)
+        self.assertIn("PATCH_UNIQUE_PEER_TWO", r3_p0)
+        self.assertIn("Anti-sycophancy rule:", r3_p0)
+
+        # 3. LiveCodeBench structured stdin + functional test parsing & real grading
+        stdin_tc_raw = json.dumps(
+            [{"input": "2 3\n", "output": "5\n", "testtype": "stdin"}]
+        )
+        lcb_stdin_row = {
+            "question_id": "lcb-stdin-1",
+            "question_content": "Read two ints and print their sum.",
+            "public_test_cases": stdin_tc_raw,
+            "contest_date": "2025-06-15",
+            "starter_code": "",
+        }
+        c_stdin = row_to_teamwork_case(lcb_stdin_row, index=0, default_domain="code")
+        self.assertNotIn('"testtype"', c_stdin.public_smoke_test)
+        self.assertTrue(
+            evaluate_lcb_case(c_stdin, "", "a, b = map(int, input().split())\nprint(a + b)\n")
+        )
+        self.assertFalse(
+            evaluate_lcb_case(c_stdin, "", "a, b = map(int, input().split())\nprint(a - b)\n")
+        )
+
+        func_tc = [{"input": "2\n3\n", "output": "5", "testtype": "functional"}]
+        func_row = {
+            "question_id": "lcb-func-1",
+            "question_content": "Add two ints.",
+            "starter_code": "class Solution:\n    def add(self, a: int, b: int) -> int:\n        pass",
+            "public_test_cases": json.dumps(func_tc),
+            "contest_date": "2025-04-01",
+        }
+        c_func = row_to_teamwork_case(func_row, index=1, default_domain="code")
+        self.assertIn("Starter code:", c_func.prompt)
+        smoke_func = build_lcb_smoke_test_script(parse_lcb_public_test_cases(json.dumps(func_tc)), starter_code=func_row["starter_code"])
+        self.assertIn("_AGX_ENTRY = 'add'", smoke_func)
+        self.assertTrue(
+            evaluate_lcb_case(c_func, "", "class Solution:\n    def add(self, a, b):\n        return a + b\n")
+        )
+        self.assertFalse(
+            evaluate_lcb_case(c_func, "", "class Solution:\n    def add(self, a, b):\n        return a * b\n")
+        )
+
+        # Fresh contest_date cutoff filters out 2025-04-01 and keeps 2025-06-15
+        with tempfile.TemporaryDirectory() as td:
+            jf = Path(td) / "lcb.jsonl"
+            jf.write_text(
+                json.dumps(lcb_stdin_row) + "\n" + json.dumps(func_row) + "\n",
+                encoding="utf-8",
+            )
+            fresh = load_cases_from_jsonl(jf, default_domain="code", min_contest_date="2025-05-01")
+            self.assertEqual([c.case_id for c in fresh], ["lcb-stdin-1"])
+
+        # 4. problem_idx=0 preserved, "DNA)" doesn't drop MCQ options, case-insensitive MCQ grading
+        c_zero = row_to_teamwork_case({"problem_idx": 0, "problem": "1+1?", "answer": "2"}, index=9, default_domain="math")
+        self.assertEqual(c_zero.case_id, "0")
+        c_dna = row_to_teamwork_case(
+            {"id": "mcq-dna", "question": "Which enzyme cuts DNA)?", "options": ["Opt0", "Opt1", "Opt2", "Opt3"], "answer": "D"},
+            index=0,
+            default_domain="general",
+        )
+        self.assertIn("D) Opt3", c_dna.prompt)
+        ev = build_default_evaluator()
+        self.assertTrue(ev(c_dna, "d", ""))
+        self.assertFalse(ev(c_dna, "a", ""))
 
 
 if __name__ == "__main__":
